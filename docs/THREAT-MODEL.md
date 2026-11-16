@@ -22,7 +22,13 @@ See `docs/OBJECTS.md`. Every persistent secret is ciphertext. The only plaintext
 | --- | --- |
 | Read anonymous memory via `/proc/pid/mem`, `process_vm_readv`, `PTRACE_PEEKDATA` | Attacker succeeds. Ordinary RAM is not a boundary. |
 | Same three reads against `memfd_secret` | Attacker fails (`EIO` / `EFAULT` / `EIO`). |
-| `PTRACE_ATTACH` + `PTRACE_GETREGS` on the broker | Attacker succeeds. Secret pages do not stop tracing. |
+| `pidfd_getfd` + `mmap` while the secret fd is open | Attacker reads the canary. The broker closes the fd. After close, `pidfd_getfd` returns `EBADF`. |
+| `map_files` open of the secret range | `EPERM` in this environment. |
+| `PTRACE_POKEDATA`, `process_vm_writev`, `/proc/pid/mem` write | Failed (`EIO` / `EFAULT` / `EIO`). Secret byte unchanged. |
+| Core dump, process dumpable | Secret canary present, including with `MADV_DONTDUMP`. |
+| Core dump, `PR_SET_DUMPABLE=0` | No core file. Broker denies later `prctl`. |
+| `PTRACE_ATTACH` + `PTRACE_GETREGS` on the broker | Attacker succeeds unless the optional watcher is alive. The watcher loses if it is stopped first. |
+| Single-step during `GET` | A 16-byte half of the DEK was on the stack. It was not found in readable maps after the call returned. |
 | `kill(pid, 0)` and `SIGTERM` | Signal is permitted. `SIGTERM` runs the wipe path. `SIGKILL` is not handled. |
 | KVM guest using secret pages as RAM | `KVM_RUN` returns `EFAULT`. Not a usable hiding place for guest RAM. |
 | Open `/dev/mem` and `/proc/kcore` as uid 0 | `EPERM` in this environment. Do not generalize. A stock VPS kernel with `CONFIG_DEVMEM` may differ. This kernel's config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`; the open was still refused, consistent with a container policy rather than a kernel guarantee. |

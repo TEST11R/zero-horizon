@@ -51,6 +51,7 @@ static int selftest(void) {
     if (arcum_x25519_shared(eph_priv, x_pub, shared1) != 0) return 1;
     if (arcum_x25519_shared(x_priv, eph_pub, shared2) != 0) return 1;
     if (memcmp(shared1, shared2, 32) != 0) return 1;
+    if (arcum_aead_selfcheck() != 0) return 1;
     uint8_t key[32], nonce[12], pt[32], ct[32], tag[16], out[32];
     if (arcum_random(key, 32) || arcum_random(nonce, 12) || arcum_random(pt, 32)) return 1;
     if (arcum_aead_encrypt(key, nonce, (const uint8_t *)"aad", 3, pt, 32, ct, tag) != 0) return 1;

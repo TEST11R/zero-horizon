@@ -80,6 +80,33 @@ print("lsm", p["bpf_lsm_errno_name"], "landlock", p["landlock_errno_name"], "app
 PY
 pass "platform gate"
 
+echo "== secret fd, core, and write paths =="
+"$BIN/arcum-paths" --json "$TMP/paths.json" >/dev/null
+python3 - "$TMP/paths.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))
+op = p["fd_open"]
+cl = p["fd_closed"]
+if not op["mmap_canary"]:
+    raise SystemExit("expected pidfd_getfd+mmap to read secretmem while the fd is open; the close fix is untested")
+if op["pread_canary"] or op["map_files_canary"] or op["proc_fd_canary"]:
+    raise SystemExit("unexpected canary via pread/map_files/proc fd: " + json.dumps(op))
+if not cl["fd_path_gone"] or cl["mmap_canary"] or cl["pread_canary"] or cl["map_files_canary"] or cl["proc_fd_canary"]:
+    raise SystemExit("fd close did not stop the steal: " + json.dumps(cl))
+if p["secret_byte_changed"]:
+    raise SystemExit("secret byte changed via ptrace/pwrite/process_vm_writev")
+if p["core_dumpable_0"]["produced"] or p["core_dumpable_0"]["secret_canary"]:
+    raise SystemExit("dumpable 0 still produced a core")
+if not p["core_dumpable_1"]["produced"] or not p["core_dumpable_1"]["anon_canary"]:
+    raise SystemExit("core control did not capture anonymous memory; core test is inconclusive")
+print("paths", "open_mmap", op["mmap_canary"], "closed_mmap", cl["mmap_canary"],
+      "poke_errno", op["poke_errno"], "pvm_write", op["pvm_write_errno"],
+      "core1_secret", p["core_dumpable_1"]["secret_canary"],
+      "core_dontdump_secret", p["core_dumpable_1_dontdump"]["secret_canary"],
+      "yama", p["yama_sysctl"], "security_off", p["config_security_off"])
+PY
+pass "secret fd steal is real and closed-fd stops it"
+
 echo "== production arm refuses =="
 set +e
 "$BIN/arcum-broker" arm --runtime "$TMP/arm-prod" --profile production >"$TMP/arm-prod.out" 2>"$TMP/arm-prod.err"
@@ -117,6 +144,9 @@ echo "== seccomp denylist =="
 "$BIN/arcum-broker-test" client --runtime "$TMP/run" syscall >"$TMP/syscall.out"
 grep -q "errno=1" "$TMP/syscall.out" || fail "ptrace inside broker was not EPERM: $(cat "$TMP/syscall.out")"
 pass "broker seccomp denies its own ptrace"
+"$BIN/arcum-broker-test" client --runtime "$TMP/run" prctl >"$TMP/prctl.out"
+grep -q "errno=1" "$TMP/prctl.out" || fail "prctl inside broker was not EPERM: $(cat "$TMP/prctl.out")"
+pass "broker seccomp denies prctl (dumpable cannot be flipped from inside)"
 
 echo "== locked before unlock =="
 echo -n 'PLAINTEXT-MARKER-arcum-9c1e' >"$TMP/plain"
@@ -174,14 +204,40 @@ if r["marker_in_volume"] or r["dek_in_volume"]:
     raise SystemExit("volume leaked")
 if r["canary_in_readable_maps"] or r["dek_in_readable_maps"] or r["marker_in_readable_maps"]:
     raise SystemExit("readable maps leaked")
+if r["secret_fd_present"] or r["secret_fd_canary"] or r["pidfd_canary"] or r["map_files_canary"]:
+    raise SystemExit("secret fd or map_files leaked: " + json.dumps({
+        k: r[k] for k in ("secret_fd_present", "secret_fd_canary", "pidfd_canary", "map_files_canary", "pidfd_errno", "map_files_errno")
+    }))
 if not r["secret_region_visible"]:
     raise SystemExit("secretmem region not visible; probe did not see the mapping")
 print("redteam", json.dumps({k: r[k] for k in (
     "protection_secret_bytes", "protection_ptrace_denied", "ptrace_attach",
     "ptrace_getregs", "signal_permitted", "secret_proc_errno", "secret_pvm_errno",
-    "secret_peek_errno")}))
+    "secret_peek_errno", "secret_fd_present", "pidfd_errno", "map_files_errno")}))
 PY
 pass "redteam memory scrape held; ptrace denial recorded separately"
+
+echo "== single-step during GET =="
+"$BIN/arcum-redteam" --pid "$DAEMON" --runtime "$TMP/run" --volume "$TMP/vol" \
+    --x-priv "$TMP/owner/x25519.priv" --marker 'PLAINTEXT-MARKER-arcum-9c1e' \
+    --trace-steps 1500000 --trace-name obj --json "$TMP/trace.json" >/dev/null
+python3 - "$TMP/trace.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if r["protection_secret_bytes"] != "held":
+    raise SystemExit("post-GET scrape leaked: " + json.dumps(r))
+if not r["trace_ran"]:
+    raise SystemExit("trace did not run")
+if r["trace_dek_site"] in ("helper-timeout", "helper-failed", "attach-failed", "wait-failed"):
+    raise SystemExit("trace inconclusive: " + json.dumps(r))
+if r["trace_steps"] >= 1500000 and r["trace_dek_site"] == "none":
+    raise SystemExit("trace hit the step cap before a completed GET")
+print("trace", r["trace_dek_site"], "step", r["trace_dek_step"], "steps", r["trace_steps"])
+PY
+if ! kill -0 "$DAEMON" 2>/dev/null; then
+    fail "broker died during single-step trace"
+fi
+pass "single-step trace finished and broker stayed up"
 
 echo "== tamper fails closed =="
 python3 - "$TMP/vol" <<'PY'
@@ -315,6 +371,59 @@ DAEMON=""
 grep -q Z "$TMP/run-term/wiped" || fail "signal handler did not record wipe"
 pass "SIGTERM wipe path"
 
+echo "== watcher versus ptrace =="
+mkdir -p "$TMP/run-sup"
+rm -f "$TMP/vol-sup"
+"$BIN/arcum-broker" init --runtime "$TMP/run-sup" --volume "$TMP/vol-sup" --ed-pub "$ED" --x-pub "$XP" >/dev/null
+"$BIN/arcum-broker" daemon --runtime "$TMP/run-sup" --volume "$TMP/vol-sup" --policy "$TMP/policy" \
+    --profile lab --supervise >"$TMP/run-sup.broker.log" 2>&1 &
+DAEMON=$!
+if ! wait_sock "$TMP/run-sup"; then
+    cat "$TMP/run-sup.broker.log" >&2 || true
+    fail "supervised broker did not listen"
+fi
+BPID=$(tr -d '\n' <"$TMP/run-sup/broker.pid")
+"$BIN/arcum-redteam" --pid "$BPID" --hold-trace-ms 800 --json "$TMP/hold-naive.json" >/dev/null
+python3 - "$TMP/hold-naive.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))
+if not h["ptrace_attach"]:
+    raise SystemExit("naive tracer could not attach; watcher test is inconclusive: " + json.dumps(h))
+if h["alive_after_hold"]:
+    raise SystemExit("watcher did not kill a traced broker: " + json.dumps(h))
+print("naive", json.dumps(h))
+PY
+wait "$DAEMON" 2>/dev/null || true
+DAEMON=""
+pass "watcher SIGKILLs a broker while a tracer holds it"
+
+mkdir -p "$TMP/run-sup2"
+rm -f "$TMP/vol-sup2"
+"$BIN/arcum-broker" init --runtime "$TMP/run-sup2" --volume "$TMP/vol-sup2" --ed-pub "$ED" --x-pub "$XP" >/dev/null
+"$BIN/arcum-broker" daemon --runtime "$TMP/run-sup2" --volume "$TMP/vol-sup2" --policy "$TMP/policy" \
+    --profile lab --supervise >"$TMP/run-sup2.broker.log" 2>&1 &
+DAEMON=$!
+if ! wait_sock "$TMP/run-sup2"; then
+    cat "$TMP/run-sup2.broker.log" >&2 || true
+    fail "second supervised broker did not listen"
+fi
+BPID=$(tr -d '\n' <"$TMP/run-sup2/broker.pid")
+WPID=$(awk '/^PPid:/ {print $2}' "/proc/$BPID/status")
+kill -STOP "$WPID"
+"$BIN/arcum-redteam" --pid "$BPID" --hold-trace-ms 400 --json "$TMP/hold-hostile.json" >/dev/null
+python3 - "$TMP/hold-hostile.json" <<'PY'
+import json, sys
+h = json.load(open(sys.argv[1]))
+if not h["ptrace_attach"] or not h["alive_after_hold"]:
+    raise SystemExit("stopping the watcher should leave the broker traceable: " + json.dumps(h))
+print("hostile", json.dumps(h))
+PY
+kill -CONT "$WPID" 2>/dev/null || true
+kill -TERM "$DAEMON" 2>/dev/null || true
+wait "$DAEMON" 2>/dev/null || true
+DAEMON=""
+pass "watcher is not a seal; stopping it restores ptrace"
+
 echo "== launch script fail-closed =="
 set +e
 bash "$ROOT/scripts/launch-firecracker.sh" >"$TMP/fc.out" 2>"$TMP/fc.err"
@@ -331,7 +440,8 @@ fi
 
 if [[ -n "${ARCUM_EVIDENCE:-}" ]]; then
     mkdir -p "$ARCUM_EVIDENCE"
-    cp "$TMP/gate.json" "$TMP/redteam.json" "$ARCUM_EVIDENCE/"
+    cp "$TMP/gate.json" "$TMP/redteam.json" "$TMP/paths.json" "$TMP/trace.json" "$ARCUM_EVIDENCE/"
+    cp "$TMP/hold-naive.json" "$TMP/hold-hostile.json" "$ARCUM_EVIDENCE/" 2>/dev/null || true
     cp "$TMP/syscall.out" "$TMP/unlock.out" "$TMP/arm-prod.err" "$ARCUM_EVIDENCE/" 2>/dev/null || true
     [[ -f "$TMP/fc-probe.txt" ]] && cp "$TMP/fc-probe.txt" "$ARCUM_EVIDENCE/" || true
 fi

@@ -7,6 +7,7 @@
 3. `arcum-broker arm --runtime RT --profile production` or `lab`
 4. Production: stop here unless the probe is capable. Do not start the daemon.
 5. Lab only, for tests: `arcum-broker daemon --runtime RT --volume VOLUME --policy enforcement/policy.manifest --profile lab`
+   Optional `--supervise` starts a watcher that `SIGKILL`s the broker if a tracer attaches. Root who stops the watcher first can still trace. It does not change the lab claim and it is not used for production.
 6. Read `measurement=` from `arcum-broker client --runtime RT measure`.
 7. `arcum-owner unlock --runtime RT --owner OWNER_DIR --volume VOLUME --expect MEASUREMENT`
 

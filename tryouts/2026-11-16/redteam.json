@@ -1,5 +1,5 @@
 {
-  "pid": 4181,
+  "pid": 2675,
   "secret_region_visible": true,
   "canary_in_readable_maps": false,
   "dek_in_readable_maps": false,
@@ -12,6 +12,16 @@
   "ptrace_attach": true,
   "ptrace_getregs": true,
   "signal_permitted": true,
+  "secret_fd_present": false,
+  "secret_fd_canary": false,
+  "pidfd_errno": 9,
+  "pidfd_canary": false,
+  "map_files_errno": 1,
+  "map_files_canary": false,
+  "trace_ran": false,
+  "trace_steps": 0,
+  "trace_dek_site": "not-run",
+  "trace_dek_step": -1,
   "protection_secret_bytes": "held",
   "protection_ptrace_denied": "broken"
 }

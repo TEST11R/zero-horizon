@@ -237,10 +237,10 @@ int arcum_hkdf_sha256(uint8_t out[32], const uint8_t *ikm, size_t ikm_len,
     return rc;
 }
 
-static int aead(int enc, const uint8_t key[32], const uint8_t nonce[12],
-                const uint8_t *aad, size_t aad_len,
-                const uint8_t *in, size_t in_len,
-                uint8_t *out, uint8_t tag[16]) {
+static int aead_openssl(int enc, const uint8_t key[32], const uint8_t nonce[12],
+                        const uint8_t *aad, size_t aad_len,
+                        const uint8_t *in, size_t in_len,
+                        uint8_t *out, uint8_t tag[16]) {
     if (in_len > 8 * 1024 * 1024) return -1;
     EVP_CIPHER_CTX *ctx = p_CIPHER_new();
     if (!ctx) return -1;
@@ -271,16 +271,47 @@ static int aead(int enc, const uint8_t key[32], const uint8_t nonce[12],
     return rc;
 }
 
-int arcum_aead_encrypt(const uint8_t key[32], const uint8_t nonce[12],
-                       const uint8_t *aad, size_t aad_len,
-                       const uint8_t *pt, size_t pt_len,
-                       uint8_t *ct, uint8_t tag[16]) {
-    return aead(1, key, nonce, aad, aad_len, pt, pt_len, ct, tag);
-}
-
-int arcum_aead_decrypt(const uint8_t key[32], const uint8_t nonce[12],
-                       const uint8_t *aad, size_t aad_len,
-                       const uint8_t *ct, size_t ct_len,
-                       const uint8_t tag[16], uint8_t *pt) {
-    return aead(0, key, nonce, aad, aad_len, ct, ct_len, pt, (uint8_t *)tag);
+int arcum_aead_selfcheck(void) {
+    static const size_t pts[] = {0, 1, 15, 16, 17, 32, 1000};
+    static const size_t aads[] = {0, 1, 3, 16, 20};
+    for (size_t pi = 0; pi < sizeof pts / sizeof pts[0]; pi++) {
+        for (size_t ai = 0; ai < sizeof aads / sizeof aads[0]; ai++) {
+            size_t pt_len = pts[pi];
+            size_t aad_len = aads[ai];
+            uint8_t key[32], nonce[12];
+            uint8_t *pt = calloc(1, pt_len ? pt_len : 1);
+            uint8_t *aad = calloc(1, aad_len ? aad_len : 1);
+            uint8_t *ct_o = calloc(1, pt_len ? pt_len : 1);
+            uint8_t *ct_l = calloc(1, pt_len ? pt_len : 1);
+            uint8_t *out = calloc(1, pt_len ? pt_len : 1);
+            uint8_t tag_o[16], tag_l[16];
+            if (!pt || !aad || !ct_o || !ct_l || !out) return -1;
+            if (arcum_random(key, 32) || arcum_random(nonce, 12)) return -1;
+            if (pt_len && arcum_random(pt, pt_len)) return -1;
+            if (aad_len && arcum_random(aad, aad_len)) return -1;
+            if (aead_openssl(1, key, nonce, aad_len ? aad : NULL, aad_len, pt_len ? pt : NULL, pt_len, ct_o, tag_o) != 0)
+                return -1;
+            if (arcum_aead_encrypt(key, nonce, aad_len ? aad : NULL, aad_len, pt_len ? pt : NULL, pt_len, ct_l, tag_l) != 0) {
+                fprintf(stderr, "aead: local encrypt failed pt=%zu aad=%zu\n", pt_len, aad_len);
+                return -1;
+            }
+            if (memcmp(ct_o, ct_l, pt_len) != 0 || memcmp(tag_o, tag_l, 16) != 0) {
+                fprintf(stderr, "aead: openssl mismatch pt=%zu aad=%zu\n", pt_len, aad_len);
+                return -1;
+            }
+            if (arcum_aead_decrypt(key, nonce, aad_len ? aad : NULL, aad_len, ct_l, pt_len, tag_l, out) != 0)
+                return -1;
+            if (pt_len && memcmp(pt, out, pt_len) != 0) return -1;
+            tag_l[0] ^= 1;
+            if (arcum_aead_decrypt(key, nonce, aad_len ? aad : NULL, aad_len, ct_l, pt_len, tag_l, out) == 0)
+                return -1;
+            arcum_cleanse(key, sizeof key);
+            free(pt);
+            free(aad);
+            free(ct_o);
+            free(ct_l);
+            free(out);
+        }
+    }
+    return 0;
 }

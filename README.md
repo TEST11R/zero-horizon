@@ -45,34 +45,31 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-16, second implementation revision (LSM seal, Landlock, AppArmor)
+## Checkpoint — 2026-11-16, third implementation revision
 
-- **Stage:** in progress. Cryptographic object store, measurement-bound broker, platform gate, BPF LSM seal engine, Landlock filesystem restriction, and AppArmor confinement integration are implemented. Production arming strictly fail-closes when any seal prerequisite is unfulfilled.
+- **Stage:** in progress. The LSM seal loader, Landlock, and AppArmor integration from the previous revision are in the tree and still do not attach on this kernel. This revision closed a secret-fd read, moved volume AEAD off the OpenSSL heap context, and measured a stack spill that is still open.
 - **Completed:**
-  - `arcum-gate` live probe (KVM guest execution, secretmem, BPF socket filter, BPF LSM load attempt, Landlock syscall, AppArmor/securityfs, `/dev/mem`, `/proc/kcore`, userns).
-  - `arcum-broker` / `arcum-owner`: AES-256-GCM volume, X25519 wrap, Ed25519 measurement unlock, secretmem DEK, seccomp denylist, image/policy/stable-header self-check, lab vs production profiles.
-  - `src/seal.c`: Standalone BPF LSM seal engine using raw `bpf()` syscalls and BTF parsing without libbpf build dependencies. Hooks `ptrace_access_check` and `task_kill` to deny root attach and signals to protected PIDs.
-  - `src/landlock.c`: Landlock filesystem restriction module locking the broker daemon to only its runtime socket/state directory and volume file.
-  - `src/apparmor.c`: AppArmor profile loader (`securityfs/.load` and `apparmor_parser`) and process confinement transition (`changeprofile`).
-  - Production arming enforcement pipeline in `src/broker.c` (Seal -> AppArmor -> Landlock -> Seccomp).
-  - `arcum-redteam` root scrape of a live broker.
-  - Fail-closed Firecracker/jailer launcher. Upstream Firecracker 1.12.0 binary verified; jailer did not start; no guest was booted.
-  - `make test` passed on this host (`tryouts/2026-11-16/suite.log`, exit 0).
+  - Platform gate, measurement unlock, red-team scrape, inward seccomp, production fail-closed arm, Firecracker launcher refusal (T-001–T-011).
+  - `src/seal.c`, `src/landlock.c`, `src/apparmor.c`, wired into production arming as Seal, then AppArmor, then Landlock, then seccomp (T-012, T-013). Attachment is BLOCKED here (`CONFIG_SECURITY` is off, Landlock is `ENOSYS`, BPF LSM returns `EPERM`, no BTF).
+  - In-tree AES-256-GCM checked against OpenSSL. The key schedule is built in a `memfd_secret` scratch. That removed the EVP heap copy. It did not remove a stack spill (T-017).
+  - The broker closes the secretmem fd after `mmap`. `pidfd_getfd` plus `mmap` reads the page while the fd is open and fails with `EBADF` after close (T-014).
+  - Seccomp denies `prctl`. The broker's own `PR_GET_DUMPABLE` returns `EPERM` (T-019).
+  - Optional `--supervise` watcher. It `SIGKILL`s the broker when `TracerPid` is non-zero, and it loses if stopped first (T-018). Not a seal. Production arming does not depend on it.
 - **Outstanding:**
-  - AppArmor tracee-side profile load and a ptrace denial test on a kernel that actually has AppArmor.
-  - BPF LSM seal program activation on a kernel with `CONFIG_BPF_LSM` and BTF (`/sys/kernel/btf/vmlinux`).
-  - Landlock confinement verification on a kernel exposing syscall 444.
-  - Firecracker guest boot under jailer with a measured kernel and ciphertext rootfs over vsock.
-  - Denying `PTRACE_ATTACH` / `PTRACE_GETREGS` via the active LSM seal.
-  - Validation across stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images.
+  - A kernel where the seal actually attaches: AppArmor in `/sys/kernel/security/lsm`, `CONFIG_BPF_LSM`, BTF, Landlock syscall 444. This kernel has none of those. Yama's sysctl is also absent (T-016).
+  - `PTRACE_ATTACH` / `PTRACE_GETREGS` denied from root. Not observed.
+  - An AEAD round function that the single-step scan does not report as `stack`.
+  - Firecracker guest boot under jailer. Guest RAM still cannot be secret pages (`KVM_RUN` returns `EFAULT`).
+  - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images.
 - **Decisions and rationale:**
-  - Production arming fail-closed when the seal cannot be installed. A lab profile exists so crypto, measurement, and self-checks can be exercised, labeled `lab-only-not-a-sealed-environment`.
-  - Self-contained BPF LSM engine (`src/seal.c`): implements raw `bpf()` syscalls, runtime BTF traversal to locate `task_struct.tgid`, and direct instruction generation, avoiding external `libbpf-dev` or `clang` runtime dependencies.
-  - Multi-layered defense-in-depth: BPF LSM handles ptrace/signal denials; Landlock restricts filesystem paths; AppArmor provides mandatory access control; seccomp blocks dangerous inward syscalls.
-  - Secretmem is used for the DEK because tests showed it blocks bulk memory reads.
+  - Production arming stays fail-closed when the seal cannot be installed. Lab remains `lab-only-not-a-sealed-environment`.
+  - The seal sources are the intended ptrace and signal boundary on a kernel that can load them. They are not evidence of a seal on this host.
+  - Closing the secret fd is mandatory. `map_files` returned `EPERM` here; `pidfd_getfd` did not.
+  - `MADV_DONTDUMP` did not keep a secret canary out of a core of a dumpable process. Non-dumpable produced no core file. Denying `prctl` is the inward control against flipping that bit.
+  - The watcher is not a substitute for an LSM.
   - Hardware confidential computing stays out of scope.
-- **Risks and residuals:** Root can ptrace the broker and signal it on kernels where LSMs cannot load. `SIGKILL` skips the wipe handler. OpenSSL may copy key bytes into ordinary memory during an operation; a scan after the operation returned did not find them, which does not prove they never appear. `/dev/mem` and `/proc/kcore` opens returned `EPERM` here; that is an environment restriction, not a kernel guarantee.
-- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk.
+- **Risks and residuals:** Root who single-steps `GET` observed a 16-byte half of the DEK on the stack. After the call, readable maps did not contain the 32-byte DEK. `SIGKILL` skips the wipe handler. Stopping the watcher restores ptrace. `/dev/mem` and `/proc/kcore` remain an environment `EPERM`.
+- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk. Re-run T-017 after the round function changes; `stack` is still a failure.
 
 ## Tryouts (Tested Methods and Results)
 
@@ -217,22 +214,94 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Method:** `src/landlock.c` invoked by `arcum-broker` during startup. Checked `arcum_landlock_available()` ABI probe.
 - **Expected result:** On kernels with Landlock, daemon cannot access unauthorized directories. On kernels with `ENOSYS`, production mode fail-closes, and lab mode logs unsealed and continues.
 - **Observed result:** `landlock_errno_name=ENOSYS` on this kernel. Production profile exits 2 (`block_reason` includes `landlock`). Lab mode cleanly handles `abi < 0` without crash, allowing testing to proceed.
-- **Verdict:** PASS for the implementation, ABI detection, and fail-closed gate enforcement.
-- **Interpretation:** Software-only filesystem restriction is integrated. Proof of confinement is deferred to an environment with Landlock enabled.
-- **Residual risk / follow-up:** Validate Landlock enforcement on Ubuntu 24.04 stock cloud image.
+- **Verdict:** PASS for the implementation, ABI detection, and fail-closed gate enforcement. BLOCKED for an actual confinement test. The syscall is `ENOSYS`, so no ruleset was installed.
+- **Interpretation:** The loader is integrated. It is not evidence that a directory was denied.
+- **Residual risk / follow-up:** Validate Landlock enforcement on a kernel where syscall 444 exists.
 - **Evidence:** `src/landlock.c`, `tryouts/2026-11-16/gate.json`, `tryouts/2026-11-16/suite.log`
 
 ### T-013 — Standalone BPF LSM seal loader
 
 - **ID and date:** T-013, 2026-11-16
 - **Threat/action tested:** Load BPF LSM program attaching to `lsm/ptrace_access_check` and `lsm/task_kill` using raw `bpf()` syscalls and BTF inspection to deny root ptrace.
-- **Method:** `src/seal.c` compiles BPF instructions dynamically, parses `/sys/kernel/btf/vmlinux` for `task_struct.tgid` offset, and creates pinned maps.
-- **Expected result:** On kernels with `CONFIG_BPF_LSM=y` and BTF, attaches LSM hooks and sets `sealed=1`. On kernels lacking BPF LSM/BTF, reports error and fails closed in production.
-- **Observed result:** This kernel lacks BTF (`access("/sys/kernel/btf/vmlinux", R_OK) != 0`) and returns `EPERM` for `BPF_PROG_TYPE_LSM`. Production launch cleanly reports refusal and exits 2 without running an unsealed daemon.
-- **Verdict:** PASS for error handling and fail-closed property. BLOCKED for actual LSM attachment on this specific kernel.
-- **Interpretation:** The BPF LSM loader eliminates libbpf dependencies and operates autonomously via raw syscalls, maintaining the software-only constraint without extra tooling.
-- **Residual risk / follow-up:** Test on a stock kernel with BTF (`/sys/kernel/btf/vmlinux`) and `CONFIG_BPF_LSM=y`.
-- **Evidence:** `src/seal.c`, `enforcement/bpf/seal_lsm.bpf.c`, `tryouts/2026-11-16/gate.json`
+- **Method:** `src/seal.c` builds BPF instructions, parses `/sys/kernel/btf/vmlinux` for `task_struct.tgid`, and creates pinned maps. Production arming calls it and exits if it fails.
+- **Expected result:** On kernels with `CONFIG_BPF_LSM=y` and BTF, the program attaches. On this kernel, production refuses and lab does not claim a seal.
+- **Observed result:** No `/sys/kernel/btf/vmlinux`. `BPF_PROG_TYPE_LSM` returns `EPERM`. `CONFIG_SECURITY` is not set. Production `arm` exits 2. The program was not attached.
+- **Verdict:** PASS for fail-closed refusal. BLOCKED for attachment. Not a ptrace denial.
+- **Interpretation:** The loader is in the tree and does not need libbpf to compile. It did not install a hook here.
+- **Residual risk / follow-up:** Re-run on a kernel with BTF and `CONFIG_BPF_LSM=y`, then repeat T-009's attach from root.
+- **Evidence:** `src/seal.c`, `tryouts/2026-11-16/gate.json`, `tryouts/2026-11-16/arm-prod.err`
+
+### T-014 — `pidfd_getfd` and `map_files` on a secret page
+
+- **ID and date:** T-014, 2026-11-16
+- **Threat/action tested:** Root takes the `memfd_secret` file descriptor with `pidfd_getfd`, reopens `/proc/pid/fd/N`, and opens `/proc/pid/map_files/<range>`.
+- **Method:** `bin/arcum-paths`. Canary `ARCM-CANARY-SECRET-7f3a9c`. Two phases: fd still open, then the child closes it.
+- **Expected result:** Unknown. `memfd_secret` is documented as visible only to the owning process. A stolen fd might still map.
+- **Observed result:** Fd open: `pidfd_getfd` errno 0, `mmap` errno 0, `mmap_canary=true`. `pread` errno 29 (`ESPIPE`), canary not returned that way. `/proc/pid/fd` reopen errno 6 (`ENXIO`). `map_files` errno 1 (`EPERM`). Fd closed: fd path gone, `pidfd_getfd` errno 9 (`EBADF`), `mmap_canary=false`, `map_files` still `EPERM`.
+- **Verdict:** FAIL for an open secret fd (root read the canary). PASS for the broker's close-after-mmap posture, confirmed on the live broker (`secret_fd_present=false`, `pidfd_errno=9`).
+- **Interpretation:** The secret mapping is not enough if the fd remains in the table. `pidfd_getfd` duplicates it and `mmap` honors it. Closing the fd removes that path on this kernel. `map_files` was not a read path here.
+- **Residual risk / follow-up:** A broker that reopens or leaks the fd regresses this. The suite asserts `mmap_canary=false` after close.
+- **Evidence:** `tryouts/2026-11-16/paths.json`, `tryouts/2026-11-16/redteam.json`
+
+### T-015 — Writes into secretmem, and core dumps
+
+- **ID and date:** T-015, 2026-11-16
+- **Threat/action tested:** Root writes the secret page with `process_vm_writev`, `/proc/pid/mem` `pwrite`, and `PTRACE_POKEDATA`. Separately, a child aborts with the canary in secretmem.
+- **Method:** `bin/arcum-paths`. Core pattern on this host is the literal `core` (not a systemd pipe). Anonymous canary `ARCM-CANARY-ANON-bbbbbbbb` is the control that the core file was actually readable.
+- **Expected result:** Writes might fail the same way reads do. A core might include secret pages.
+- **Observed result:** `pvm_write_errno=14` (`EFAULT`), `proc_mem_pwrite_errno=5` (`EIO`), `poke_errno=5` (`EIO`). The child reported the first secret byte unchanged. Dumpable 1: core produced, secret canary present, anon canary present. Dumpable 1 with `MADV_DONTDUMP`: core produced, secret canary still present. Dumpable 0: no core file.
+- **Verdict:** PASS for those three writes. FAIL for `MADV_DONTDUMP` as a substitute for non-dumpable. PASS for `PR_SET_DUMPABLE=0` on this host (no core file).
+- **Interpretation:** Secret pages are not writable by those three calls here. They are included in a core if the process is dumpable, and `MADV_DONTDUMP` did not stop that. The broker sets dumpable to 0 and denies `prctl`.
+- **Residual risk / follow-up:** T-019 tests the filter from inside the broker. A tracer redirecting `rip` onto a `syscall` instruction was not executed as its own case; seccomp still applies to that syscall.
+- **Evidence:** `tryouts/2026-11-16/paths.json`
+
+### T-016 — Yama `ptrace_scope` on this kernel
+
+- **ID and date:** T-016, 2026-11-16
+- **Threat/action tested:** Can `kernel.yama.ptrace_scope=3` deny `PTRACE_ATTACH` from root, and can root lower it afterwards?
+- **Method:** `arcum-paths` checks `/proc/sys/kernel/yama/ptrace_scope`. `zcat /proc/config.gz` looks for `CONFIG_SECURITY`.
+- **Expected result:** The config string contains `yama`. The sysctl might still be absent if the LSM framework is off.
+- **Observed result:** `yama_sysctl=false`. `config_security_off=true`. `CONFIG_LSM="yama,loadpin,safesetid,integrity"` is present and `CONFIG_SECURITY` is not set. No scope was written. Attach in the same run succeeded.
+- **Verdict:** BLOCKED. The control is not in this kernel. Not a failed write.
+- **Interpretation:** There is no software ptrace-scope to arm. Production refusal stays correct.
+- **Residual risk / follow-up:** Do not cite the `CONFIG_LSM` string as a live Yama.
+- **Evidence:** `tryouts/2026-11-16/paths.json`
+
+### T-017 — Single-step the broker during `GET`
+
+- **ID and date:** T-017, 2026-11-16
+- **Threat/action tested:** While the lab broker decrypts an object, root single-steps and looks for the DEK in general-purpose registers (two aligned 8-byte slices, or one non-zero slice), XMM registers (16-byte half), the stack, and other readable mappings.
+- **Method:** `bin/arcum-redteam --trace-steps 1500000 --trace-name obj` after unlock and `PUT` of `PLAINTEXT-MARKER-arcum-9c1e`. The helper issues `GET` only after attach. Cap was not hit.
+- **Expected result:** Unknown. The key schedule is in secretmem. Compiler spills or a stack copy would still show the raw key.
+- **Observed result:** `trace_dek_site=stack`, `trace_dek_step=251960`, `trace_steps=720130`. The post-`GET` scrape in the same run reported `protection_secret_bytes=held` and `dek_in_readable_maps=false`. The broker stayed up.
+- **Verdict:** FAIL for "the DEK is not in ordinary memory during AEAD". PASS for the scanner, and PASS for "not found after the call returned" on this run.
+- **Interpretation:** Moving the schedule into `memfd_secret` removed the long-lived EVP heap copy and did not stop a 16-byte half of the DEK from appearing on the stack during the operation. A tracer who single-steps `GET` can take it. Sampling is bounded; absence on other sites is not a proof those sites never hold a shorter fragment.
+- **Residual risk / follow-up:** Rewrite the round function so the same scan reports `none`. Do not treat `none` from a capped run as success; an earlier attempt at 250000 steps never reached the end of `GET`.
+- **Evidence:** `tryouts/2026-11-16/trace.json`, `tryouts/2026-11-16/suite-r2.log`
+
+### T-018 — Watcher versus a tracer
+
+- **ID and date:** T-018, 2026-11-16
+- **Threat/action tested:** A second process polls `TracerPid` and `SIGKILL`s the broker. Case A leaves the watcher running. Case B `SIGSTOP`s the watcher first.
+- **Method:** `arcum-broker daemon --supervise`, then `arcum-redteam --hold-trace-ms`. Alive means `/proc/pid/status` state is not `Z` or gone. `kill(pid, 0)` on a zombie was tried first and falsely reported alive; that check was replaced before this evidence.
+- **Expected result:** Case A dies. Case B stays attachable. Neither is a seal.
+- **Observed result:** Case A: `ptrace_attach=true`, `alive_after_hold=false`. Case B: `ptrace_attach=true`, `alive_after_hold=true`.
+- **Verdict:** PARTIAL as a mitigation. PASS for both observations. Not a production control.
+- **Interpretation:** The watcher beats a tracer who does not touch it. Root stops the watcher, then traces. Production arming does not enable this and still refuses.
+- **Residual risk / follow-up:** None that would turn this into a seal without an LSM.
+- **Evidence:** `tryouts/2026-11-16/hold-naive.json`, `tryouts/2026-11-16/hold-hostile.json`
+
+### T-019 — Seccomp denies `prctl` inside the broker
+
+- **ID and date:** T-019, 2026-11-16
+- **Threat/action tested:** After the filter is installed, the broker calls `prctl(PR_GET_DUMPABLE)`.
+- **Method:** `arcum-broker-test client prctl` in `tests/run-tests.sh`.
+- **Expected result:** `EPERM`, because T-015 showed a dumpable process cores secretmem.
+- **Observed result:** `OK ret=-1 errno=1`. Suite line `PASS broker seccomp denies prctl`.
+- **Verdict:** PASS for the inward filter. The tracer-redirect case was not executed separately.
+- **Interpretation:** The broker cannot turn dumpable back on through `prctl`. Combined with T-015, a normal abort does not write a core. A tracer who only attaches still has `GETREGS` and the T-017 stack window.
+- **Residual risk / follow-up:** Execute one redirected `syscall` instruction under the filter and record the errno. Expected to match; not yet done.
+- **Evidence:** `tryouts/2026-11-16/suite-r2.log`
 
 ## Engineering Rules (software-only)
 
@@ -264,4 +333,4 @@ From a live root shell after arming, the following must be denied or produce onl
 
 Any pass-through by root is recorded as residual, not hidden.
 
-Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. Binary swap (T-007), volume ciphertext (T-007), and secret-page bulk reads (T-002) held. The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.
+Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-017 records a DEK half on the stack during `GET`. T-018 records that stopping the watcher restores ptrace. Binary swap (T-007), volume ciphertext (T-007), secret-page bulk reads (T-002), and the closed secret fd (T-014) held. Landlock and the BPF LSM loader are present and did not attach (T-012, T-013). The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.

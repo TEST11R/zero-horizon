@@ -10,8 +10,8 @@ What can still work without confidential-computing hardware:
 
 1. **Ciphertext at rest.** The volume file is AES-256-GCM. Root reading the file sees ciphertext and a wrapped data key.
 2. **Key release bound to a measurement.** The owner signs `measurement || nonce || session wrap`. The broker verifies the pinned Ed25519 key before it unwraps the DEK into `memfd_secret`. A bad signature zeroes state and halts.
-3. **Secret pages for the DEK.** On this kernel, `memfd_secret` pages are not returned by `/proc/pid/mem`, `process_vm_readv`, or `PTRACE_PEEKDATA`. The mapping is still visible as `/secretmem`.
-4. **A seal that denies ptrace itself.** Register state is still visible: `PTRACE_ATTACH` and `PTRACE_GETREGS` succeed here. Only an LSM (AppArmor tracee `readby`/`tracedby`, or BPF LSM `ptrace_access_check`) can make attach fail. This kernel has neither. Production arming therefore refuses to start.
+3. **Secret pages for the DEK.** On this kernel, `memfd_secret` pages are not returned by `/proc/pid/mem`, `process_vm_readv`, or `PTRACE_PEEKDATA`. The mapping is still visible as `/secretmem`. The fd must be closed after `mmap`. While it is open, `pidfd_getfd` plus `mmap` returns the bytes (T-014).
+4. **A seal that denies ptrace itself.** Register state is still visible: `PTRACE_ATTACH` and `PTRACE_GETREGS` succeed here. Only an LSM (AppArmor tracee `readby`/`tracedby`, or BPF LSM `ptrace_access_check`) can make attach fail. This kernel has neither: `CONFIG_SECURITY` is not set, and `/proc/sys/kernel/yama` does not exist. `src/seal.c` is the loader for a kernel that has BPF LSM and BTF; it did not attach here (T-013). An optional watcher `SIGKILL`s the broker if `TracerPid` becomes non-zero. Root who stops the watcher first still attaches (T-018). Production arming therefore refuses to start.
 
 ## Components
 
@@ -42,6 +42,7 @@ Guest RAM backed by `memfd_secret` is accepted by `KVM_SET_USER_MEMORY_REGION` a
 - On unlock the broker publishes a session X25519 key and the measurement.
 - The owner checks the measurement, signs the canonical unlock message with Ed25519, and wraps the DEK to the session key (`arcum-zero-session-wrap-v1`, AAD `ARCZ-SESSION-v1`).
 - The broker verifies the signature before unwrap. Nonces are single-use. Replay returns `ERR replay` and does not halt. A bad signature, a bad volume tag, a changed binary, or a changed policy zeroes the secret page and exits.
+- Volume AEAD is AES-256-GCM implemented in `src/aead.c` and checked against OpenSSL. The schedule is allocated in a fresh `memfd_secret` scratch for the duration of the call. That stopped the EVP heap copy. It did not stop a 16-byte half of the DEK from appearing on the stack during `GET` (T-017). After the call, a scan of readable mappings did not find the 32-byte DEK.
 
 ## Measurement
 

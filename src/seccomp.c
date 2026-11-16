@@ -67,6 +67,9 @@ int arcum_seccomp_deny_dangerous(void) {
 #ifdef __NR_open_by_handle_at
     DENY(__NR_open_by_handle_at);
 #endif
+#ifdef __NR_prctl
+    DENY(__NR_prctl);
+#endif
 #ifdef __NR_kcmp
     DENY(__NR_kcmp);
 #endif

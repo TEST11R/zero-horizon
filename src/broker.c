@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef __NR_memfd_secret
@@ -39,6 +40,58 @@ static uint8_t g_stable[32];
 static int g_key_held;
 static int g_seccomp;
 static int g_sealed;
+static int g_supervise;
+static volatile pid_t g_watch_target;
+
+static void watcher_on_signal(int sig) {
+    pid_t t = g_watch_target;
+    if (t > 0) kill(t, SIGTERM);
+    for (int i = 0; i < 50; i++) {
+        if (t <= 0 || kill(t, 0) < 0) break;
+        struct timespec ts = {.tv_nsec = 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    if (t > 0) kill(t, SIGKILL);
+    _exit(128 + sig);
+}
+
+/* Separate process. Polls TracerPid and SIGKILLs the broker. This is not a
+ * seal: root stops this process first, then attaches. It only catches a
+ * tracer who leaves the watcher running. */
+static int watcher_main(pid_t target) {
+    g_watch_target = target;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = watcher_on_signal;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    char wpid[420];
+    snprintf(wpid, sizeof wpid, "%s/watcher.pid", g_runtime);
+    char body[32];
+    snprintf(body, sizeof body, "%d\n", (int)getpid());
+    arcum_write_file_mode(wpid, body, strlen(body), 0600);
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/status", (int)target);
+    for (;;) {
+        if (kill(target, 0) < 0) _exit(0);
+        FILE *f = fopen(path, "r");
+        int tracer = 0;
+        if (f) {
+            char line[256];
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "TracerPid: %d", &tracer) == 1) break;
+            }
+            fclose(f);
+        }
+        if (tracer > 0) {
+            kill(target, SIGKILL);
+            _exit(0);
+        }
+        struct timespec ts = {.tv_nsec = 2 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
 
 static void write_state(const char *state) {
     char path[420];
@@ -390,6 +443,14 @@ static void handle(int cfd, char *line) {
         send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
         return;
     }
+    if (strcmp(cmd, "PRCTL") == 0) {
+        errno = 0;
+        long r = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+        int e = errno;
+        snprintf(resp, sizeof resp, "OK ret=%ld errno=%d\n", r, e);
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        return;
+    }
 #endif
     snprintf(resp, sizeof resp, "ERR unsupported\n");
     send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
@@ -397,6 +458,11 @@ static void handle(int cfd, char *line) {
 
 static int daemon_main(void) {
     if (arcum_mkdir_p(g_runtime, 0700) != 0) arcum_die("mkdir runtime");
+    if (g_supervise) {
+        pid_t child = fork();
+        if (child < 0) arcum_die("supervise fork: %s", strerror(errno));
+        if (child > 0) return watcher_main(child);
+    }
     if (arcum_crypto_init() != 0) return 1;
     struct arcum_probe probe;
     if (arcum_probe_run(&probe) != 0) arcum_die("probe failed");
@@ -418,6 +484,9 @@ static int daemon_main(void) {
     if (ftruncate(sfd, (off_t)g_secret_len) < 0) arcum_die("secret truncate: %s", strerror(errno));
     g_secret = mmap(NULL, g_secret_len, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
     if (g_secret == MAP_FAILED) arcum_die("secret mmap: %s", strerror(errno));
+    /* pidfd_getfd of this fd, then mmap, returns the secret bytes. The
+     * mapping holds its own reference. Drop the fd. */
+    close(sfd);
     explicit_bzero(g_secret, g_secret_len);
     mlock(g_secret, g_secret_len);
     madvise(g_secret, g_secret_len, MADV_DONTDUMP);
@@ -562,7 +631,8 @@ static int cmd_client(int argc, char **argv) {
     const char *sub = argv[0];
     char *req = NULL;
     if (strcmp(sub, "status") == 0 || strcmp(sub, "measure") == 0 || strcmp(sub, "session") == 0 ||
-        strcmp(sub, "zero") == 0 || strcmp(sub, "hold") == 0 || strcmp(sub, "syscall") == 0) {
+        strcmp(sub, "zero") == 0 || strcmp(sub, "hold") == 0 || strcmp(sub, "syscall") == 0 ||
+        strcmp(sub, "prctl") == 0) {
         char tmp[64];
         snprintf(tmp, sizeof tmp, "%s", sub);
         for (char *p = tmp; *p; p++) {
@@ -639,7 +709,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  arcum-broker init --runtime DIR --volume PATH --ed-pub HEX --x-pub HEX\n"
-            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production --self PATH\n"
+            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--supervise] [--self PATH]\n"
             "  arcum-broker arm --runtime DIR --profile lab|production\n"
             "  arcum-broker client --runtime DIR status|measure|session|put|get|zero|hold|syscall|raw\n");
 }
@@ -654,6 +724,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) snprintf(g_policy, sizeof g_policy, "%s", argv[++i]);
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) snprintf(g_profile, sizeof g_profile, "%s", argv[++i]);
         else if (strcmp(argv[i], "--self") == 0 && i + 1 < argc) snprintf(g_self, sizeof g_self, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--supervise") == 0) g_supervise = 1;
         else if (strcmp(argv[i], "--ed-pub") == 0 && i + 1 < argc) ed = argv[++i];
         else if (strcmp(argv[i], "--x-pub") == 0 && i + 1 < argc) xpub = argv[++i];
         else if (argv[i][0] != '-' && !cmd) cmd = argv[i];

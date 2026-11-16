@@ -113,6 +113,7 @@ int arcum_aead_decrypt(const uint8_t key[32], const uint8_t nonce[12],
                        const uint8_t *aad, size_t aad_len,
                        const uint8_t *ct, size_t ct_len,
                        const uint8_t tag[16], uint8_t *pt);
+int arcum_aead_selfcheck(void);
 int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
 int arcum_unlock_message(char *out, size_t cap, const char *measurement,
                          const char *nonce, const char *eph, const char *wn,

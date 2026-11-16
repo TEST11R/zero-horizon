@@ -49,6 +49,13 @@
 #define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
 #endif
 
+/* Installed uapi headers can define EXECUTE..REFER and still omit TRUNCATE
+ * (ABI 3, bit 14). The kernel on a newer box reports that bit; the constant
+ * has to exist or this file does not compile. */
+#ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+
 #ifndef LANDLOCK_RULE_PATH_BENEATH
 #define LANDLOCK_RULE_PATH_BENEATH 1
 #endif
