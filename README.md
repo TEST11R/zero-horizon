@@ -45,19 +45,19 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-16, fourth implementation revision
+## Checkpoint — 2026-11-16, fifth implementation revision
 
-- **Stage:** in progress. The stack copy of a DEK half during `GET` is gone on this host's AES-NI path. The half is still visible in XMM to a tracer who single-steps. The LSM seal still does not attach.
+- **Stage:** in progress. AES-NI removed the stack copy of a DEK half. A tracer who can attach can still take the whole DEK, by single-stepping XMM or by redirecting the broker into `write`. The LSM seal still does not attach.
 - **Completed:**
   - Platform gate, measurement unlock, red-team scrape, inward seccomp, production fail-closed arm, Firecracker launcher refusal (T-001–T-011).
   - `src/seal.c`, `src/landlock.c`, `src/apparmor.c`, wired into production arming as Seal, then AppArmor, then Landlock, then seccomp (T-012, T-013). Attachment is BLOCKED here (`CONFIG_SECURITY` is off, Landlock is `ENOSYS`, BPF LSM returns `EPERM`, no BTF). `LANDLOCK_ACCESS_FS_TRUNCATE` is defined locally when the uapi header stops at `REFER`, so the tree builds.
   - In-tree AES-256-GCM checked against OpenSSL. The key schedule is built in a `memfd_secret` scratch. AES-NI expand and encrypt are noinline asm with no stack frame (T-020). The portable path keeps block state in that scratch.
   - The broker closes the secretmem fd after `mmap`. `pidfd_getfd` plus `mmap` reads the page while the fd is open and fails with `EBADF` after close (T-014).
-  - Seccomp denies `prctl`. The broker's own `PR_GET_DUMPABLE` returns `EPERM` (T-019).
+  - Seccomp denies `prctl`. The broker's own `PR_GET_DUMPABLE` returns `EPERM` (T-019). A tracer who redirects RIP to a libc `syscall` instruction still gets `-EPERM` from `prctl`, and still gets a successful `write` of the secret page because `write` is not on the denylist (T-021).
   - Optional `--supervise` watcher. It `SIGKILL`s the broker when `TracerPid` is non-zero, and it loses if stopped first (T-018). Not a seal. Production arming does not depend on it.
 - **Outstanding:**
   - A kernel where the seal actually attaches: AppArmor in `/sys/kernel/security/lsm`, `CONFIG_BPF_LSM`, BTF, Landlock syscall 444. This kernel has none of those. Yama's sysctl is also absent (T-016).
-  - `PTRACE_ATTACH` / `PTRACE_GETREGS` denied from root. Not observed. Without that, XMM during AES is enough for root to take a DEK half.
+  - `PTRACE_ATTACH` denied from root. Not observed. Without that, both the XMM window and an injected `write` leak the DEK.
   - Firecracker guest boot under jailer. Guest RAM still cannot be secret pages (`KVM_RUN` returns `EFAULT`).
   - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images.
 - **Decisions and rationale:**
@@ -67,9 +67,10 @@ Distinguish a successful test execution from a successful security result. A tes
   - `MADV_DONTDUMP` did not keep a secret canary out of a core of a dumpable process. Non-dumpable produced no core file. Denying `prctl` is the inward control against flipping that bit.
   - The watcher is not a substitute for an LSM.
   - AES-NI was chosen over more C `volatile` because the spill was the block state after AddRoundKey of a zero block, and a C local array is that state. Register-only round keys are the instruction set's requirement. Clearing XMM at `ret` does not hide them from single-step.
+  - A seccomp check on `instruction_pointer` would not stop T-021. The injected call uses a real `syscall` insn in an executable mapping, the same one glibc uses. The filter cannot tell them apart. `write` and `openat` also have to stay allowed for the broker to serve the volume.
   - Hardware confidential computing stays out of scope.
-- **Risks and residuals:** Root who single-steps `GET` observes a 16-byte half of the DEK in XMM (T-020). It was not reported on the stack or the heap in that run. After the call, readable maps did not contain the 32-byte DEK. Sampling of the whole stack mapping is still every 80 steps; the leaf window and XMM are every step. `SIGKILL` skips the wipe handler. Stopping the watcher restores ptrace. `/dev/mem` and `/proc/kcore` remain an environment `EPERM`.
-- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk. Re-run T-020 there. `stack` or `heap` during `GET` is still a failure. `xmm` remains a failure of the seal, not of the round function.
+- **Risks and residuals:** Root who single-steps `GET` observes a 16-byte half of the DEK in XMM (T-020). Root who redirects one `syscall` instruction copies all 32 bytes out through `write` (T-021). The broker stayed in `KEY_HELD` after registers were restored. Sampling of the whole stack mapping is still every 80 steps; the leaf window and XMM are every step. `SIGKILL` skips the wipe handler. Stopping the watcher restores ptrace. `/dev/mem` and `/proc/kcore` remain an environment `EPERM`.
+- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk. Re-run T-020 and T-021 there. `stack` or `heap` during `GET` is still a failure. `xmm`, and an injected `write` that matches the DEK, remain failures of the seal.
 
 ## Tryouts (Tested Methods and Results)
 
@@ -298,9 +299,9 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Method:** `arcum-broker-test client prctl` in `tests/run-tests.sh`.
 - **Expected result:** `EPERM`, because T-015 showed a dumpable process cores secretmem.
 - **Observed result:** `OK ret=-1 errno=1`. Suite line `PASS broker seccomp denies prctl`.
-- **Verdict:** PASS for the inward filter. The tracer-redirect case was not executed separately.
+- **Verdict:** PASS for the inward filter. Redirected RIP is T-021, not this entry.
 - **Interpretation:** The broker cannot turn dumpable back on through `prctl`. Combined with T-015, a normal abort does not write a core. A tracer who only attaches still has `GETREGS`, and T-020 shows a DEK half in XMM during `GET`.
-- **Residual risk / follow-up:** Execute one redirected `syscall` instruction under the filter and record the errno. Expected to match; not yet done.
+- **Residual risk / follow-up:** Redirected `prctl` and redirected `write` are measured in T-021.
 - **Evidence:** `tryouts/2026-11-16/suite-r2.log`
 
 ### T-020 — AES-NI round function, single-step `GET` again
@@ -314,6 +315,18 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Interpretation:** Removing the stack state fixed the T-017 spill. It did not remove the round key from the architectural registers the instruction uses. A tracer who single-steps `GET` still takes the half. Absence from the stack is for this sampling pattern: every instruction in the `rsp` window and XMM, and every 80 steps for the rest of `[stack]`. It is not a proof about a different compiler or a CPU without AES-NI (that path still exists and was not the one this broker executed).
 - **Residual risk / follow-up:** Only a ptrace deny (the seal, still BLOCKED) closes this. Do not treat another round-function tweak as a substitute.
 - **Evidence:** `tryouts/2026-11-16/trace.json`, `tryouts/2026-11-16/suite-r3.log`
+
+### T-021 — Tracer redirects RIP onto a `syscall` instruction
+
+- **ID and date:** T-021, 2026-11-16
+- **Threat/action tested:** Root attaches to the lab broker after unlock, points RIP at a real `syscall` insn in an executable mapping, and runs two calls. First `prctl(PR_GET_DUMPABLE)`, which seccomp denies. Then `openat` of a fresh path plus `write` of 32 bytes from the `secretmem` mapping. The file is compared to the DEK unwrapped with the owner key, then unlinked. Registers are restored and the broker is detached.
+- **Method:** `bin/arcum-redteam --inject` in `tests/run-tests.sh`, after the T-020 trace, while the daemon is in `KEY_HELD`. A standalone probe of the same sequence against a paused child was run first (`prctl` rax `-1`, `write` rax `32`, file matched); the suite measurement is the broker.
+- **Expected result:** `prctl` still returns `-EPERM` (`-1`). `write` is not on the denylist, the process can read its own secret page, and the file matches the DEK. The broker keeps running if registers are restored.
+- **Observed result:** `prctl_ret=-1`, `openat_ret=7`, `write_ret=32`, `exfil_match=true`, `regs_restored=true`, `alive_after=true`. The next `status` was still `state=KEY_HELD`. Later tamper, bad signature, policy swap, and binary swap still halted that same daemon. The exfil file was unlinked inside the harness after the compare; it is not in the evidence directory.
+- **Verdict:** FAIL for "secretmem stops a tracer." PASS for the denylist still applying to a redirected `prctl`. PASS for the observation that `write` copies the key. Not a seal.
+- **Interpretation:** Outside reads of secretmem fail (T-002). They are irrelevant once the tracer runs the broker's own `write`. Filtering on `instruction_pointer` does not separate this from glibc, because both execute the same `syscall` opcode. Closing it requires `PTRACE_ATTACH` to fail.
+- **Residual risk / follow-up:** Re-run on a kernel where the seal attaches. Expect `ptrace_attach=false` and no file. Do not add `write` to the denylist; the broker needs it.
+- **Evidence:** `tryouts/2026-11-16/inject.json`, `tryouts/2026-11-16/suite-r4.log`
 
 ## Engineering Rules (software-only)
 
@@ -345,4 +358,4 @@ From a live root shell after arming, the following must be denied or produce onl
 
 Any pass-through by root is recorded as residual, not hidden.
 
-Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-020 records a DEK half in XMM during `GET` (the T-017 stack copy was not reproduced after AES-NI). T-018 records that stopping the watcher restores ptrace. Binary swap (T-007), volume ciphertext (T-007), secret-page bulk reads (T-002), and the closed secret fd (T-014) held. Landlock and the BPF LSM loader are present and did not attach (T-012, T-013). The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.
+Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-020 records a DEK half in XMM during `GET` (the T-017 stack copy was not reproduced after AES-NI). T-021 records that a redirected `write` copies the 32-byte DEK out of `secretmem`; redirected `prctl` still returns `-EPERM`. T-018 records that stopping the watcher restores ptrace. Binary swap (T-007), volume ciphertext (T-007), secret-page bulk reads (T-002), and the closed secret fd (T-014) held. Landlock and the BPF LSM loader are present and did not attach (T-012, T-013). The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.

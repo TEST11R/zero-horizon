@@ -241,6 +241,29 @@ if ! kill -0 "$DAEMON" 2>/dev/null; then
 fi
 pass "single-step trace finished and broker stayed up"
 
+echo "== tracer-injected syscall =="
+"$BIN/arcum-redteam" --pid "$DAEMON" --volume "$TMP/vol" \
+    --x-priv "$TMP/owner/x25519.priv" --inject "$TMP/inject.json" >/dev/null
+python3 - "$TMP/inject.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+if not r["ptrace_attach"] or r["syscall_insn"] != "found" or not r["secret_mapped"]:
+    raise SystemExit("inject did not run: " + json.dumps(r))
+if r["prctl_ret"] != -1:
+    raise SystemExit("redirected prctl was not EPERM: " + json.dumps(r))
+if r["write_ret"] != 32 or not r["exfil_match"]:
+    raise SystemExit("secretmem was not exfiltrated by an injected write: " + json.dumps(r))
+if not r["regs_restored"] or not r["alive_after"]:
+    raise SystemExit("broker did not survive inject: " + json.dumps(r))
+print("inject", json.dumps({k: r[k] for k in (
+    "prctl_ret", "openat_ret", "write_ret", "exfil_match", "alive_after")}))
+PY
+if ! timeout 3 "$BIN/arcum-broker-test" client --runtime "$TMP/run" status >"$TMP/post-inject.status"; then
+    fail "broker did not answer after syscall injection"
+fi
+grep -q "state=KEY_HELD" "$TMP/post-inject.status" || fail "broker left KEY_HELD after inject: $(cat "$TMP/post-inject.status")"
+pass "injected write copies the DEK; redirected prctl stays EPERM"
+
 echo "== tamper fails closed =="
 python3 - "$TMP/vol" <<'PY'
 import sys
@@ -443,6 +466,7 @@ fi
 if [[ -n "${ARCUM_EVIDENCE:-}" ]]; then
     mkdir -p "$ARCUM_EVIDENCE"
     cp "$TMP/gate.json" "$TMP/redteam.json" "$TMP/paths.json" "$TMP/trace.json" "$ARCUM_EVIDENCE/"
+    cp "$TMP/inject.json" "$ARCUM_EVIDENCE/" 2>/dev/null || true
     cp "$TMP/hold-naive.json" "$TMP/hold-hostile.json" "$ARCUM_EVIDENCE/" 2>/dev/null || true
     cp "$TMP/syscall.out" "$TMP/unlock.out" "$TMP/arm-prod.err" "$ARCUM_EVIDENCE/" 2>/dev/null || true
     [[ -f "$TMP/fc-probe.txt" ]] && cp "$TMP/fc-probe.txt" "$ARCUM_EVIDENCE/" || true
