@@ -28,7 +28,7 @@ See `docs/OBJECTS.md`. Every persistent secret is ciphertext. The only plaintext
 | Core dump, process dumpable | Secret canary present, including with `MADV_DONTDUMP`. |
 | Core dump, `PR_SET_DUMPABLE=0` | No core file. Broker denies later `prctl`. |
 | `PTRACE_ATTACH` + `PTRACE_GETREGS` on the broker | Attacker succeeds unless the optional watcher is alive. The watcher loses if it is stopped first. |
-| Single-step during `GET` | A 16-byte half of the DEK was on the stack. It was not found in readable maps after the call returned. |
+| Single-step during `GET` | T-017, portable C state on the stack: a 16-byte half was on the stack. T-020, AES-NI asm with a per-step XMM and stack-window sample: `trace_dek_site=xmm` at step 293813 of 675620. Stack and heap were not reported. Readable maps after the call still did not contain the DEK. A tracer who single-steps still takes the half from XMM. |
 | `kill(pid, 0)` and `SIGTERM` | Signal is permitted. `SIGTERM` runs the wipe path. `SIGKILL` is not handled. |
 | KVM guest using secret pages as RAM | `KVM_RUN` returns `EFAULT`. Not a usable hiding place for guest RAM. |
 | Open `/dev/mem` and `/proc/kcore` as uid 0 | `EPERM` in this environment. Do not generalize. A stock VPS kernel with `CONFIG_DEVMEM` may differ. This kernel's config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`; the open was still refused, consistent with a container policy rather than a kernel guarantee. |

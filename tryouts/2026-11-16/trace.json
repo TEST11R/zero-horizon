@@ -1,5 +1,5 @@
 {
-  "pid": 2675,
+  "pid": 3606,
   "secret_region_visible": true,
   "canary_in_readable_maps": false,
   "dek_in_readable_maps": false,
@@ -19,9 +19,9 @@
   "map_files_errno": 1,
   "map_files_canary": false,
   "trace_ran": true,
-  "trace_steps": 720130,
-  "trace_dek_site": "stack",
-  "trace_dek_step": 251960,
+  "trace_steps": 675620,
+  "trace_dek_site": "xmm",
+  "trace_dek_step": 293813,
   "protection_secret_bytes": "held",
   "protection_ptrace_denied": "broken"
 }

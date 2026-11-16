@@ -12,7 +12,7 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 ## `dek` (runtime)
 
 - Lives at offset 0 of a `memfd_secret` mapping in the broker. The fd is closed after `mmap`. Not written to the state file, the socket directory, or the volume.
-- Reachable by the broker process itself, and by anything that can read that process's ordinary memory or registers while the key is in a register or on the stack. During `GET`, a single-step scan found a 16-byte half on the stack (T-017). `pidfd_getfd` cannot steal the fd after it is closed (T-014). `PTRACE_POKEDATA`, `process_vm_writev`, and `/proc/pid/mem` `pwrite` did not change the secret byte (T-015).
+- Reachable by the broker process itself, and by anything that can read that process's registers while a round key is live. During `GET`, AES-NI asm kept the schedule in secretmem; a per-step single-step scan reported a 16-byte half in XMM and did not report the stack or the heap (T-020). The previous portable state array did report the stack (T-017). `pidfd_getfd` cannot steal the fd after it is closed (T-014). `PTRACE_POKEDATA`, `process_vm_writev`, and `/proc/pid/mem` `pwrite` did not change the secret byte (T-015).
 - A core of a dumpable process contained the secret canary even with `MADV_DONTDUMP`. The broker sets itself non-dumpable and denies `prctl`. `PTRACE_GETREGS` still succeeded, so a tracer who single-steps a cryptographic operation can still observe the key. That residual is why production mode will not arm without an LSM that denies ptrace.
 
 ## `measurement`

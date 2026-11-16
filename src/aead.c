@@ -10,14 +10,18 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <cpuid.h>
 
-/* AES-256-GCM with the key schedule kept in a memfd_secret scratch.
- * OpenSSL's EVP copies the key into an ordinary heap context. Callers that
- * pass a secretmem DEK still had that copy. This implementation is the broker
- * path. It is checked against OpenSSL in arcum_aead_selfcheck().
+/* AES-256-GCM. The key schedule lives in a memfd_secret scratch, not in an
+ * OpenSSL EVP context. On a CPU with AES-NI the schedule and the block
+ * function are inline asm: round-key bytes are loaded into XMM and are not
+ * written to a C stack array. The portable path keeps the block state in
+ * that same scratch. A zero block's first AddRoundKey equals the raw key,
+ * which is why a stack-resident state showed up under single-step.
  *
- * Compiler spills of round-key bytes onto the stack are still possible. The
- * red-team single-step scan is the evidence for whether that happened.
+ * A tracer who single-steps still sees the round key in XMM for the
+ * instruction that uses it. That is a register residual, not a stack copy.
+ * arcum_aead_selfcheck() compares this code to OpenSSL.
  */
 
 #ifndef __NR_memfd_secret
@@ -118,9 +122,10 @@ static void mix_columns(uint8_t st[16]) {
     }
 }
 
-static void aes_encrypt_block(const uint8_t *rk, const uint8_t in[16], uint8_t out[16]) {
-    uint8_t st[16];
-    memcpy(st, in, 16);
+static void aes_encrypt_block(const uint8_t *rk, const uint8_t in[16], uint8_t out[16], uint8_t st[16]) {
+    volatile uint8_t *s = st;
+    const volatile uint8_t *vin = in;
+    for (int i = 0; i < 16; i++) s[i] = vin[i];
     const volatile uint8_t *vrk = rk;
     add_round(st, vrk);
     for (int round = 1; round <= 13; round++) {
@@ -132,8 +137,8 @@ static void aes_encrypt_block(const uint8_t *rk, const uint8_t in[16], uint8_t o
     sub_bytes(st);
     shift_rows(st);
     add_round(st, vrk + 14u * 16u);
-    memcpy(out, st, 16);
-    arcum_cleanse(st, sizeof st);
+    for (int i = 0; i < 16; i++) out[i] = s[i];
+    for (int i = 0; i < 16; i++) s[i] = 0;
 }
 
 static void gcm_mul(uint8_t y[16], const uint8_t h[16]) {
@@ -223,6 +228,122 @@ static int tag_equal(const uint8_t *a, const uint8_t *b) {
     return diff == 0;
 }
 
+static int aesni_ok(void) {
+    static int cached = -1;
+    unsigned int a, b, c, d;
+    if (cached >= 0) return cached;
+    cached = 0;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c & bit_AES)) cached = 1;
+    return cached;
+}
+
+/* AES-256 assist. xmm1 is the current low block, xmm3 the high block.
+ * ASSIST1 consumes xmm3 and writes a new low block. ASSIST2 consumes that
+ * and writes a new high block. Offsets are bytes from the schedule base.
+ */
+#define AESNI_ASSIST1(OFF, RCON)                                      \
+    "aeskeygenassist $" RCON ", %%xmm3, %%xmm2\n\t"                   \
+    "pshufd $0xff, %%xmm2, %%xmm2\n\t"                                \
+    "movdqa %%xmm1, %%xmm4\n\t"                                       \
+    "pslldq $4, %%xmm4\n\t"                                           \
+    "pxor %%xmm4, %%xmm1\n\t"                                         \
+    "pslldq $4, %%xmm4\n\t"                                           \
+    "pxor %%xmm4, %%xmm1\n\t"                                         \
+    "pslldq $4, %%xmm4\n\t"                                           \
+    "pxor %%xmm4, %%xmm1\n\t"                                         \
+    "pxor %%xmm2, %%xmm1\n\t"                                         \
+    "movdqu %%xmm1, " OFF "(%[rk])\n\t"
+
+#define AESNI_ASSIST2(OFF)                                            \
+    "aeskeygenassist $0x00, %%xmm1, %%xmm2\n\t"                       \
+    "pshufd $0xaa, %%xmm2, %%xmm2\n\t"                                \
+    "movdqa %%xmm3, %%xmm4\n\t"                                       \
+    "pslldq $4, %%xmm4\n\t"                                           \
+    "pxor %%xmm4, %%xmm3\n\t"                                         \
+    "pslldq $4, %%xmm4\n\t"                                           \
+    "pxor %%xmm4, %%xmm3\n\t"                                         \
+    "pslldq $4, %%xmm4\n\t"                                           \
+    "pxor %%xmm4, %%xmm3\n\t"                                         \
+    "pxor %%xmm2, %%xmm3\n\t"                                         \
+    "movdqu %%xmm3, " OFF "(%[rk])\n\t"
+
+#define AESNI_WIPE                                                        \
+    "pxor %%xmm0, %%xmm0\n\t"                                             \
+    "pxor %%xmm1, %%xmm1\n\t"                                             \
+    "pxor %%xmm2, %%xmm2\n\t"                                             \
+    "pxor %%xmm3, %%xmm3\n\t"                                             \
+    "pxor %%xmm4, %%xmm4\n\t"
+
+__attribute__((noinline)) static void aesni_expand(const uint8_t *key, uint8_t *rk) {
+    __asm__ volatile(
+        "movdqu (%[key]), %%xmm1\n\t"
+        "movdqu 16(%[key]), %%xmm3\n\t"
+        "movdqu %%xmm1, 0(%[rk])\n\t"
+        "movdqu %%xmm3, 16(%[rk])\n\t"
+        AESNI_ASSIST1("32", "0x01")
+        AESNI_ASSIST2("48")
+        AESNI_ASSIST1("64", "0x02")
+        AESNI_ASSIST2("80")
+        AESNI_ASSIST1("96", "0x04")
+        AESNI_ASSIST2("112")
+        AESNI_ASSIST1("128", "0x08")
+        AESNI_ASSIST2("144")
+        AESNI_ASSIST1("160", "0x10")
+        AESNI_ASSIST2("176")
+        AESNI_ASSIST1("192", "0x20")
+        AESNI_ASSIST2("208")
+        AESNI_ASSIST1("224", "0x40")
+        AESNI_WIPE
+        :
+        : [key] "r"(key), [rk] "r"(rk)
+        : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory");
+}
+
+__attribute__((noinline)) static void aesni_encrypt(const uint8_t *rk, const uint8_t *in, uint8_t *out) {
+    __asm__ volatile(
+        "movdqu (%[in]), %%xmm0\n\t"
+        "movdqu 0(%[rk]), %%xmm1\n\t"
+        "pxor %%xmm1, %%xmm0\n\t"
+        "movdqu 16(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 32(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 48(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 64(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 80(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 96(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 112(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 128(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 144(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 160(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 176(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 192(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 208(%[rk]), %%xmm1\n\t"
+        "aesenc %%xmm1, %%xmm0\n\t"
+        "movdqu 224(%[rk]), %%xmm1\n\t"
+        "aesenclast %%xmm1, %%xmm0\n\t"
+        "movdqu %%xmm0, (%[out])\n\t"
+        AESNI_WIPE
+        :
+        : [rk] "r"(rk), [in] "r"(in), [out] "r"(out)
+        : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory");
+}
+
+static void encrypt_block(const uint8_t *rk, const uint8_t in[16], uint8_t out[16], uint8_t *st) {
+    if (aesni_ok()) aesni_encrypt(rk, in, out);
+    else aes_encrypt_block(rk, in, out, st);
+}
+
 static int gcm_crypt(int enc, const uint8_t key[32], const uint8_t nonce[12],
                      const uint8_t *aad, size_t aad_len,
                      const uint8_t *in, size_t in_len,
@@ -234,15 +355,17 @@ static int gcm_crypt(int enc, const uint8_t key[32], const uint8_t nonce[12],
     struct scratch sc;
     if (scratch_open(&sc) != 0) return -1;
     uint8_t *rk = sc.p;
-    expand_key(key, rk);
+    uint8_t *st = sc.p + 512;
+    if (aesni_ok()) aesni_expand(key, rk);
+    else expand_key(key, rk);
     uint8_t h[16], j0[16], e0[16], y[16];
     uint8_t zero[16];
     memset(zero, 0, 16);
-    aes_encrypt_block(rk, zero, h);
+    encrypt_block(rk, zero, h, st);
     memset(j0, 0, 16);
     memcpy(j0, nonce, 12);
     j0[15] = 1;
-    aes_encrypt_block(rk, j0, e0);
+    encrypt_block(rk, j0, e0, st);
     memset(y, 0, 16);
 
     uint8_t block[16];
@@ -262,7 +385,7 @@ static int gcm_crypt(int enc, const uint8_t key[32], const uint8_t nonce[12],
     off = 0;
     while (off < in_len) {
         uint8_t ks[16];
-        aes_encrypt_block(rk, ctr, ks);
+        encrypt_block(rk, ctr, ks, st);
         inc32(ctr);
         size_t n = in_len - off;
         if (n > 16) n = 16;

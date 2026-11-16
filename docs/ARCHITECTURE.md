@@ -42,7 +42,7 @@ Guest RAM backed by `memfd_secret` is accepted by `KVM_SET_USER_MEMORY_REGION` a
 - On unlock the broker publishes a session X25519 key and the measurement.
 - The owner checks the measurement, signs the canonical unlock message with Ed25519, and wraps the DEK to the session key (`arcum-zero-session-wrap-v1`, AAD `ARCZ-SESSION-v1`).
 - The broker verifies the signature before unwrap. Nonces are single-use. Replay returns `ERR replay` and does not halt. A bad signature, a bad volume tag, a changed binary, or a changed policy zeroes the secret page and exits.
-- Volume AEAD is AES-256-GCM implemented in `src/aead.c` and checked against OpenSSL. The schedule is allocated in a fresh `memfd_secret` scratch for the duration of the call. That stopped the EVP heap copy. It did not stop a 16-byte half of the DEK from appearing on the stack during `GET` (T-017). After the call, a scan of readable mappings did not find the 32-byte DEK.
+- Volume AEAD is AES-256-GCM implemented in `src/aead.c` and checked against OpenSSL. The schedule is built in a fresh `memfd_secret` scratch. On AES-NI the expand and the block function are noinline asm: round-key bytes go into XMM and into that scratch, not into a C stack array. A per-step single-step of `GET` reported a 16-byte half in XMM and did not report the stack (T-020). The earlier portable state array did report the stack (T-017). After the call, a scan of readable mappings did not find the 32-byte DEK. XMM during the instruction is still visible to a tracer.
 
 ## Measurement
 

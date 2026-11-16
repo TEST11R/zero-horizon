@@ -181,7 +181,11 @@ static int trace_get(pid_t pid, const char *runtime, const char *name, const uin
             int gr = gpr_rank(&regs, dek);
             if (gr >= 16) NOTE(20, "gpr");
             else if (gr == 8) NOTE(10, "gpr8");
-            if (regs.rsp > 256 && (step % 20) == 0) {
+            /* Every instruction. A one-instruction spill sits in the leaf
+             * frame; 512 bytes covers that frame and the red zone. The full
+             * [stack] mapping is scanned below, less often.
+             */
+            if (regs.rsp > 256) {
                 uint8_t win[512];
                 int n = read_remote(pid, regs.rsp - 256, sizeof win, win);
                 if (n > 0) {
@@ -191,7 +195,7 @@ static int trace_get(pid_t pid, const char *runtime, const char *name, const uin
                 }
             }
         }
-        if ((step % 8) == 0) {
+        {
             struct user_fpregs_struct fp;
             memset(&fp, 0, sizeof fp);
             if (ptrace(PTRACE_GETFPREGS, pid, NULL, &fp) == 0 && xmm_has_dek(&fp, dek)) NOTE(30, "xmm");

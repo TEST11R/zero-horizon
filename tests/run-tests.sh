@@ -232,6 +232,8 @@ if r["trace_dek_site"] in ("helper-timeout", "helper-failed", "attach-failed", "
     raise SystemExit("trace inconclusive: " + json.dumps(r))
 if r["trace_steps"] >= 1500000 and r["trace_dek_site"] == "none":
     raise SystemExit("trace hit the step cap before a completed GET")
+if r["trace_dek_site"] in ("stack", "stack8", "heap", "heap8"):
+    raise SystemExit("DEK bytes in ordinary memory during GET: " + r["trace_dek_site"])
 print("trace", r["trace_dek_site"], "step", r["trace_dek_step"], "steps", r["trace_steps"])
 PY
 if ! kill -0 "$DAEMON" 2>/dev/null; then
