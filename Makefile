@@ -1,0 +1,32 @@
+CC ?= gcc
+CFLAGS ?= -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
+LDFLAGS ?= -ldl
+BIN := bin
+
+.PHONY: all test clean
+
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam
+
+$(BIN):
+	mkdir -p $(BIN)
+
+$(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c
+
+$(BIN)/arcum-broker: src/broker.c src/volume.c src/crypto.c src/util.c src/probe.c src/seccomp.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/broker.c src/volume.c src/crypto.c src/util.c src/probe.c src/seccomp.c $(LDFLAGS)
+
+$(BIN)/arcum-broker-test: src/broker.c src/volume.c src/crypto.c src/util.c src/probe.c src/seccomp.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/volume.c src/crypto.c src/util.c src/probe.c src/seccomp.c $(LDFLAGS)
+
+$(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/util.c $(LDFLAGS)
+
+$(BIN)/arcum-redteam: src/redteam.c src/volume.c src/crypto.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/redteam.c src/volume.c src/crypto.c src/util.c $(LDFLAGS)
+
+test: all
+	bash tests/run-tests.sh
+
+clean:
+	rm -rf $(BIN)

@@ -1,0 +1,8 @@
+VERSION Firecracker v1.12.0
+JAILER Jailer v1.12.0
+JAILER_EXIT 134
+JAILER_LOG 
+JAILER_LOG thread 'main' panicked at src/jailer/src/main.rs:355:27:
+JAILER_LOG Jailer error: Failed to change owner for /: Invalid argument (os error 22)
+JAILER_LOG note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+KERNEL_BOOT NOT_RUN no guest kernel in tree

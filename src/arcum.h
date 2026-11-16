@@ -1,0 +1,134 @@
+#ifndef ARCUM_H
+#define ARCUM_H
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/types.h>
+
+#define ARCUM_VERSION "0.1.0"
+
+/* On-disk volume header. Stable prefix [0, ARCUM_STABLE_LEN) is covered by
+ * measurement and must not change after init. Layout is little-endian.
+ *  0 magic[8] "ARCZVOL1"
+ *  8 version u32 = 1
+ * 12 header_size u32 = 4096
+ * 16 flags u32 = 0
+ * 20 reserved u32 = 0
+ * 24 owner_ed25519_pub[32]
+ * 56 owner_x25519_pub[32]
+ * 88 wrap_eph_pub[32]
+ * 120 wrap_nonce[12]
+ * 132 wrapped_dek[48]   32-byte ciphertext + 16-byte GCM tag
+ * 180 stable end
+ * 180 index_nonce[12]
+ * 192 index_ct_len u32
+ * 196 index_tag[16]
+ * 212 index ciphertext
+ */
+#define ARCUM_HEADER_SIZE 4096
+#define ARCUM_STABLE_LEN 180
+#define ARCUM_INDEX_OFF 212
+#define ARCUM_INDEX_MAX 3072
+#define ARCUM_MAX_OBJECTS 16
+#define ARCUM_MAX_PLAIN (256u * 1024u)
+#define ARCUM_OFF_OWNER_ED 24
+#define ARCUM_OFF_OWNER_X 56
+#define ARCUM_OFF_WRAP_EPH 88
+#define ARCUM_OFF_WRAP_NONCE 120
+#define ARCUM_OFF_WRAPPED_DEK 132
+#define ARCUM_OFF_INDEX_NONCE 180
+#define ARCUM_OFF_INDEX_CT_LEN 192
+#define ARCUM_OFF_INDEX_TAG 196
+
+enum {
+    AR_OK = 0,
+    AR_ERR = 1,
+    AR_INTEGRITY = 2,
+    AR_NOTFOUND = 3,
+    AR_DENIED = 4,
+    AR_FULL = 5,
+    AR_SYMLINK = 6,
+    AR_EXISTS = 7
+};
+
+struct arcum_probe {
+    int kvm_ok;
+    int kvm_api;
+    int kvm_exit_reason;
+    int kvm_io_ok;
+    int secretmem_ok;
+    int secret_proc_errno;
+    int secret_pvm_errno;
+    int secret_peek_errno;
+    int landlock_ok;
+    int landlock_errno;
+    int bpf_socket_ok;
+    int bpf_lsm_ok;
+    int bpf_lsm_errno;
+    int apparmor;
+    int securityfs_errno; /* 0 if already mounted or mount succeeded */
+    int devmem_errno;
+    int kcore_errno;
+    int userns_ok;
+    int firecracker;
+    int jailer;
+    int btf;
+    int kvm_secret_errno; /* 0 if secretmem-backed KVM_RUN succeeded */
+    int production_capable;
+    char kernel[160];
+    char os_id[64];
+    char os_version[64];
+    char lsm[160];
+    char block_reason[512];
+    char canonical[512];
+};
+
+void arcum_die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
+void arcum_cleanse(void *p, size_t n);
+int arcum_random(void *buf, size_t n);
+int arcum_hex_encode(const uint8_t *in, size_t n, char *out, size_t cap);
+int arcum_hex_decode_exact(const char *in, uint8_t *out, size_t outlen);
+int arcum_sha256(const void *data, size_t n, uint8_t out[32]);
+int arcum_sha256_file(const char *path, uint8_t out[32]);
+int arcum_mkdir_p(const char *path, mode_t mode);
+int arcum_write_file_mode(const char *path, const void *data, size_t n, mode_t mode);
+int arcum_read_file(const char *path, uint8_t **out, size_t *out_len, size_t max);
+int arcum_crypto_init(void);
+int arcum_ed25519_keygen(uint8_t pub[32], uint8_t priv[32]);
+int arcum_x25519_keygen(uint8_t pub[32], uint8_t priv[32]);
+int arcum_ed25519_sign(const uint8_t priv[32], const uint8_t *msg, size_t len, uint8_t sig[64]);
+int arcum_ed25519_verify(const uint8_t pub[32], const uint8_t *msg, size_t len, const uint8_t sig[64]);
+int arcum_x25519_shared(const uint8_t priv[32], const uint8_t peer_pub[32], uint8_t shared[32]);
+int arcum_hkdf_sha256(uint8_t out[32], const uint8_t *ikm, size_t ikm_len,
+                      const uint8_t *salt, size_t salt_len, const char *info);
+int arcum_aead_encrypt(const uint8_t key[32], const uint8_t nonce[12],
+                       const uint8_t *aad, size_t aad_len,
+                       const uint8_t *pt, size_t pt_len,
+                       uint8_t *ct, uint8_t tag[16]);
+int arcum_aead_decrypt(const uint8_t key[32], const uint8_t nonce[12],
+                       const uint8_t *aad, size_t aad_len,
+                       const uint8_t *ct, size_t ct_len,
+                       const uint8_t tag[16], uint8_t *pt);
+int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
+int arcum_unlock_message(char *out, size_t cap, const char *measurement,
+                         const char *nonce, const char *eph, const char *wn,
+                         const char *wrapped);
+
+int volume_create(const char *path, const uint8_t ed_pub[32], const uint8_t x_pub[32]);
+int volume_read_header(const char *path, uint8_t hdr[ARCUM_HEADER_SIZE]);
+int volume_stable_hash(const char *path, uint8_t out[32]);
+int volume_owner_unwrap(const char *path, const uint8_t x_priv[32], uint8_t dek[32]);
+int volume_put(const char *path, const uint8_t dek[32], const char *name,
+               const uint8_t *pt, size_t pt_len);
+int volume_get(const char *path, const uint8_t dek[32], const char *name,
+               uint8_t **pt_out, size_t *pt_len);
+
+int arcum_probe_run(struct arcum_probe *p);
+void arcum_probe_json(const struct arcum_probe *p, FILE *out);
+int arcum_seccomp_deny_dangerous(void);
+
+#endif

@@ -1,0 +1,65 @@
+# Architecture
+
+Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
+
+## Trust inversion
+
+The host root is the adversary after arming. Controls that only constrain the guest (namespaces, seccomp, jailer) are inward. They stop the workload from attacking the host. They do not stop the host from reading the workload. Confidentiality therefore cannot depend on them.
+
+What can still work without confidential-computing hardware:
+
+1. **Ciphertext at rest.** The volume file is AES-256-GCM. Root reading the file sees ciphertext and a wrapped data key.
+2. **Key release bound to a measurement.** The owner signs `measurement || nonce || session wrap`. The broker verifies the pinned Ed25519 key before it unwraps the DEK into `memfd_secret`. A bad signature zeroes state and halts.
+3. **Secret pages for the DEK.** On this kernel, `memfd_secret` pages are not returned by `/proc/pid/mem`, `process_vm_readv`, or `PTRACE_PEEKDATA`. The mapping is still visible as `/secretmem`.
+4. **A seal that denies ptrace itself.** Register state is still visible: `PTRACE_ATTACH` and `PTRACE_GETREGS` succeed here. Only an LSM (AppArmor tracee `readby`/`tracedby`, or BPF LSM `ptrace_access_check`) can make attach fail. This kernel has neither. Production arming therefore refuses to start.
+
+## Components
+
+| Piece | Role |
+| --- | --- |
+| `arcum-gate` | Live probe. Writes JSON. Never claims a capability it did not just exercise. |
+| `arcum-broker` | Daemon. Holds the DEK only in secret memory. Serves one volume. |
+| `arcum-owner` | Offline owner. Ed25519 authorization and X25519 unwrap. Private keys stay in the owner directory. |
+| `arcum-redteam` | Root-side reads against a live broker. |
+| `scripts/launch-firecracker.sh` | Fail-closed jailer launch. Refuses to start without a measured kernel and rootfs. |
+| `enforcement/apparmor`, `enforcement/bpf` | Profiles for kernels that actually have those LSMs. Not loaded here. |
+
+## Arming profiles
+
+`lab` starts the broker on an incomplete kernel, stamps `claim=lab-only-not-a-sealed-environment`, and still enforces cryptography, measurement, and the input self-check. It is for tests. It is not a sealed environment.
+
+`production` calls the same probe and exits 2 unless KVM, secretmem, BPF LSM, AppArmor, Landlock, BTF, Firecracker, and jailer are all present. It does not create a socket and does not release a key.
+
+## What KVM does and does not do
+
+`/dev/kvm` on this host accepts `KVM_CREATE_VM`, `KVM_CREATE_VCPU`, and `KVM_RUN`. A real-mode guest executed `out dx, al` of the byte `A` to port `0x3f8` (`KVM_EXIT_IO`).
+
+Guest RAM backed by `memfd_secret` is accepted by `KVM_SET_USER_MEMORY_REGION` and then `KVM_RUN` returns `EFAULT`. Secret pages are not GUP-able, and KVM needs to access them. Guest RAM in a Firecracker or custom VMM therefore stays in ordinary mappings, which root can read through `/proc/pid/mem`, until an LSM denies those reads. Shipping a microVM does not hide it from same-kernel root.
+
+## Key hierarchy
+
+- Owner X25519 public key wraps the volume DEK at `init` (`arcum-zero-dek-wrap-v1`, AAD `ARCZ-WRAP-v1`).
+- On unlock the broker publishes a session X25519 key and the measurement.
+- The owner checks the measurement, signs the canonical unlock message with Ed25519, and wraps the DEK to the session key (`arcum-zero-session-wrap-v1`, AAD `ARCZ-SESSION-v1`).
+- The broker verifies the signature before unwrap. Nonces are single-use. Replay returns `ERR replay` and does not halt. A bad signature, a bad volume tag, a changed binary, or a changed policy zeroes the secret page and exits.
+
+## Measurement
+
+SHA-256 over:
+
+```text
+arcum-zero-measure-v1
+image=<sha256 of the executable path>
+volume_stable=<sha256 of the first 180 header bytes>
+policy=<sha256 of the policy manifest>
+gate=<sha256 of the canonical probe line sampled at daemon start>
+profile=<lab|production>
+```
+
+The stable header prefix is the magic, version, owner public keys, and the at-rest wrap. Object ciphertext is outside it, so a `PUT` does not change the measurement. Replacing the binary path, the policy file, or those 180 bytes does, and the daemon halts on the next command.
+
+## Inward controls
+
+After the socket is bound, the broker installs a seccomp denylist for `ptrace`, `process_vm_readv`/`writev`, module load, kexec, mount, `bpf`, `perf_event_open`, `io_uring_setup`, and related calls. A test hook confirms `ptrace` from inside the broker returns `EPERM`. This does not stop an outside tracer. It stops a compromised broker from using those calls.
+
+Core dumps are disabled (`PR_SET_DUMPABLE=0`, `RLIMIT_CORE=0`). `SIGTERM` zeroes the secret page and records a wipe marker. `SIGKILL` cannot be caught. That is an availability residual, not a confidentiality proof.

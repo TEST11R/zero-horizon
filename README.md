@@ -6,6 +6,8 @@ This is a same-kernel design. It does **not** claim protection against a kernel 
 
 Hardware confidential computing (SEV-SNP, TDX, etc.) is out of scope for the current investigation. We do not have the hardware and are not designing around it.
 
+Build and test: `make` and `make test`. Layout and the arming sequence are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), [docs/OBJECTS.md](docs/OBJECTS.md), and [docs/ARMING.md](docs/ARMING.md).
+
 ## Project Record
 
 Every project update must maintain exactly these two top-level tracking points. Keep them current. Proposed methods never count as tested methods.
@@ -43,19 +45,168 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Initial Checkpoint — Project Established
+## Checkpoint — 2026-11-16, first implementation revision
 
-- **Stage:** Architecture and feasibility investigation (software-only).
-- **Scope:** Object-centric enforcement, AppArmor tracee-side ptrace, self-sealing BPF LSM, in-guest FDE + owner-controlled key broker, ordered arming + sealing, live-root red-team harness, fail-closed recovery.
-- **Outstanding:** Platform gate tests on real Ubuntu 22.04/24.04 and Debian 12; AppArmor tracee-side ptrace PoC; BPF LSM sealing prototype; encrypted guest + key broker; red-team harness in CI.
-- **Security boundary:** Kernel compromise, provider hypervisor, snapshots/console, pre-arming compromise, and DoS remain explicit limitations. No hardware confidential computing path is in scope.
-- **Key decisions:** Prefer Firecracker + jailer (inward control only). Object-centric denial over subject-centric. Valuable data only as ciphertext on host-visible objects. Seal policy after arming. Measurement of sealed state before key release is desirable.
+- **Stage:** in progress. Cryptographic object store, measurement-bound broker, platform gate, and lab-profile fail-closed behavior are implemented and exercised on one Debian 12 kernel. The production seal is not validated because this kernel cannot load it.
+- **Completed:**
+  - `arcum-gate` live probe (KVM guest execution, secretmem, BPF socket filter, BPF LSM load attempt, Landlock syscall, AppArmor/securityfs, `/dev/mem`, `/proc/kcore`, userns).
+  - `arcum-broker` / `arcum-owner`: AES-256-GCM volume, X25519 wrap, Ed25519 measurement unlock, secretmem DEK, seccomp denylist, image/policy/stable-header self-check, lab vs production profiles.
+  - `arcum-redteam` root scrape of a live broker.
+  - AppArmor profile and BPF LSM source for kernels that have those LSMs. Not loaded here.
+  - Fail-closed Firecracker/jailer launcher. Upstream Firecracker 1.12.0 binary was fetched and checksum-verified; jailer did not start; no guest was booted.
+  - `make test` passed on this host (`tryouts/2026-11-16/suite.log`, exit 0).
+- **Outstanding:**
+  - AppArmor tracee-side profile load and a ptrace denial test, on a kernel that actually has AppArmor.
+  - BPF LSM seal program, which needs `CONFIG_BPF_LSM` and BTF. This kernel returns `EPERM` for `BPF_PROG_TYPE_LSM` and has no `/sys/kernel/btf/vmlinux`.
+  - Landlock. Syscall returns `ENOSYS`.
+  - Firecracker guest boot under jailer, with a measured kernel and a ciphertext rootfs. Jailer aborts in this environment (`chown` of `/` returns `EINVAL`).
+  - A way to keep guest RAM unreadable. `KVM_RUN` on secretmem returns `EFAULT`, so a microVM's RAM stays in ordinary pages.
+  - Denying `PTRACE_ATTACH` / `PTRACE_GETREGS`. Secret pages do not. An LSM must.
+  - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images. This host is Debian 12 userspace on kernel `6.12.8+`, not those images.
+- **Decisions and rationale:**
+  - Production arming fail-closed when the seal cannot be installed. A lab profile exists so the crypto and self-check can be tested, and it is labeled `lab-only-not-a-sealed-environment`. Starting a "protected" daemon on this kernel would be a false claim.
+  - Valuable persistent data is ciphertext. The DEK is wrapped to the owner's X25519 key and only unwrapped into `memfd_secret` after an Ed25519 signature over the measurement.
+  - Firecracker remains the preferred VMM and must be started via jailer, but jailer is an inward control. It is not a substitute for denying host root reads of guest RAM.
+  - Secretmem is used for the DEK because tests showed it blocks bulk memory reads. It was rejected as guest RAM because KVM cannot run on it. It was rejected as a complete root barrier because attach and `GETREGS` still work.
+  - Hardware confidential computing stays out of scope.
+- **Risks and residuals:** Root can ptrace the broker and signal it. `SIGKILL` skips the wipe handler. OpenSSL may copy key bytes into ordinary memory during an operation; a scan after the operation returned did not find them, which does not prove they never appear. `/dev/mem` and `/proc/kcore` opens returned `EPERM` here; that is an environment restriction, not a kernel guarantee (`CONFIG_DEVMEM=y` is set). apt could not install packages (`setgroups` EPERM).
+- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk. Until those three are observed, the seal stays outstanding.
 
-## Initial Tryouts — Evidence Status
+## Tryouts (Tested Methods and Results)
 
-No technical tryouts have yet been recorded. This means **NOT RUN / no evidence recorded**, not that any method has passed or failed.
+Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.12.8+` `#1 SMP` x86_64, `/dev/kvm` present, KVM API 12, nested VMX (`hypervisor` flag set). uid 0. `securityfs` mount and `bpffs` mount return `EPERM`. `apt-get update` fails with `setgroups (Operation not permitted)`. Not a stock cloud image. Do not generalize.
 
-Create the first entry only after an experiment is actually executed and its evidence is captured.
+### T-001 — Platform gate and KVM guest execution
+
+- **ID and date:** T-001, 2026-11-16
+- **Threat/action tested:** Is KVM usable enough to run guest code, and which seal primitives does this kernel actually expose?
+- **Method:** `bin/arcum-gate` after `make`. Guest bytes `B0 41 BA F8 03 EE F4` (`mov al,'A'; mov dx,0x3f8; out dx,al; hlt`).
+- **Expected result:** Honest JSON. Guest executes if KVM works.
+- **Observed result:** `kvm_ok=true`, `kvm_api=12`, `kvm_exit_reason=2` (`KVM_EXIT_IO`), `kvm_io_ok=true`. `secretmem_ok=true` with proc/pvm/peek errno names `EIO` / `EFAULT` / `EIO`. `bpf_socket_ok=true`. `bpf_lsm_ok=false` errno `EPERM`. `landlock_errno_name=ENOSYS`. `apparmor=false`. `securityfs_errno_name=EPERM`. `devmem_errno_name=EPERM`. `kcore_errno_name=EPERM`. `userns_ok=true`. `btf=false`. `production_capable=false`. `block_reason=bpf-lsm,apparmor,landlock,firecracker,jailer,btf` (Firecracker was not on `PATH` during the gate).
+- **Verdict:** PASS for the probe and for KVM execution. PASS (fail-closed) for `production_capable=false`.
+- **Interpretation:** A real-mode guest ran and the VMM observed the port-I/O byte. The probe does not prove a sealed environment. It proves this kernel can run a guest and cannot install the LSM seal.
+- **Residual risk / follow-up:** Repeat on stock Ubuntu 22.04/24.04 and Debian 12 kernels.
+- **Evidence:** `tryouts/2026-11-16/gate.json`, `tryouts/2026-11-16/suite.log`
+
+### T-002 — Ordinary RAM versus memfd_secret under root
+
+- **ID and date:** T-002, 2026-11-16
+- **Threat/action tested:** Root reads a canary with `/proc/pid/mem`, `process_vm_readv`, and `PTRACE_PEEKDATA`.
+- **Method:** `/tmp/secret_probe` (anonymous mapping versus `memfd_secret`), re-run while writing `tryouts/2026-11-16/anon-vs-secret.txt`. Same behavior as the earlier run in this session.
+- **Expected result:** Anonymous memory is readable. Secret pages are not, if `memfd_secret` works as documented.
+- **Observed result:** Anonymous: proc read returned `ARCM-CANARY-SECRET-7f3a9c` (28 bytes), `process_vm_readv` returned the same, `PTRACE_PEEKDATA` returned bytes `41 52 43 4d 2d 43 41 4e`. Secret: proc `n=-5` (`EIO`), `process_vm_readv` `n=-14` (`EFAULT`), peek `n=-5` (`EIO`). The secret mapping is still listed as `/secretmem (deleted)`. Reopening `/proc/pid/fd/N` of that memfd returned `ENXIO` (errno 6) in the earlier probe (`/tmp/probe2`).
+- **Verdict:** PASS for secret-page bulk reads. FAIL if the claim is "root cannot inspect the process" — the address range is visible, and T-010 shows attach/`GETREGS` succeed.
+- **Interpretation:** `memfd_secret` is a real control against those three reads on this kernel. It is not a ptrace deny, and it does not hide the mapping.
+- **Residual risk / follow-up:** Single-step the broker during unwrap and record whether the DEK appears in registers. Needs an LSM to close.
+- **Evidence:** `tryouts/2026-11-16/anon-vs-secret.txt`
+
+### T-003 — KVM guest RAM backed by memfd_secret
+
+- **ID and date:** T-003, 2026-11-16
+- **Threat/action tested:** Can guest RAM be secret pages so root cannot read the VM through the VMM's address space?
+- **Method:** `arcum-gate` field `kvm_secret_run`. `KVM_SET_USER_MEMORY_REGION` on a secret mapping, then `KVM_RUN` of an `hlt` guest. Anonymous RAM is the control (T-001).
+- **Expected result:** Unknown. KVM usually pins guest pages with GUP, which secretmem rejects.
+- **Observed result:** `kvm_secret_run=false`, `kvm_secret_errno=14` (`EFAULT`). Anonymous guest `KVM_RUN` succeeded (T-001).
+- **Verdict:** FAIL as a hiding method. The call was attempted; it does not run.
+- **Interpretation:** A Firecracker or custom VMM on this kernel will hold guest RAM in ordinary memory. Root who can read the VMM can read the guest. Jailer does not change that.
+- **Residual risk / follow-up:** LSM denial of `/proc/<vmm>/mem` is the remaining software control. Not available here.
+- **Evidence:** `tryouts/2026-11-16/gate.json`
+
+### T-004 — BPF LSM seal and Landlock
+
+- **ID and date:** T-004, 2026-11-16
+- **Threat/action tested:** Load a trivial `BPF_PROG_TYPE_LSM` program. Ask Landlock for its ABI version (syscall 444, flag 1).
+- **Method:** `arcum-gate`. Socket-filter program of two instructions is the positive control. LSM program is the same instructions with `prog_type=29`.
+- **Expected result:** LSM load fails closed if `CONFIG_BPF_LSM` is off. Landlock fails if the syscall is absent.
+- **Observed result:** Socket filter load succeeded (`bpf_socket_ok=true`) after `log_level=1` (level 0 with a log buffer returns `EINVAL`, confirmed by `/tmp/bpftry2`). LSM load `errno=1` `EPERM`, verifier log empty. No `/sys/kernel/btf/vmlinux`. Landlock `errno=38` `ENOSYS`. `/proc/config.gz` LSM list is `yama,loadpin,safesetid,integrity` and does not contain `bpf`, `apparmor`, or `landlock`. `CONFIG_BPF_JIT` is not set; the interpreter still ran the socket filter.
+- **Verdict:** BLOCKED for sealing. PASS for detecting that and not treating it as success.
+- **Interpretation:** BPF the mechanism exists. BPF LSM does not. Landlock does not. The C source in `enforcement/bpf/seal_lsm.bpf.c` was not compiled and not loaded.
+- **Residual risk / follow-up:** Retry on a distro kernel with BTF and `CONFIG_BPF_LSM=y`.
+- **Evidence:** `tryouts/2026-11-16/gate.json`
+
+### T-005 — AppArmor tracee-side ptrace
+
+- **ID and date:** T-005, 2026-11-16
+- **Threat/action tested:** Load `enforcement/apparmor/arcum-broker` and deny root `PTRACE_ATTACH`.
+- **Method:** Gate checks `/sys/kernel/security/apparmor`. `apparmor_parser` is not installed. `securityfs` mount returns `EPERM`.
+- **Expected result:** Profile either loads or the attempt is recorded as blocked.
+- **Observed result:** `apparmor=false`. `aa-status` and `apparmor_parser` are absent. Mount of securityfs: `EPERM`.
+- **Verdict:** BLOCKED. Not loaded, not tested against ptrace.
+- **Interpretation:** The profile text is a candidate for a kernel that has AppArmor. It has no evidence of enforcement.
+- **Residual risk / follow-up:** `apparmor_parser -r` on Ubuntu 24.04 and a root ptrace of a confined broker.
+- **Evidence:** `tryouts/2026-11-16/gate.json`
+
+### T-006 — Production profile fail-closed
+
+- **ID and date:** T-006, 2026-11-16
+- **Threat/action tested:** Does `arm --profile production` release anything when the seal is missing?
+- **Method:** `bin/arcum-broker arm --runtime … --profile production` inside `tests/run-tests.sh`.
+- **Expected result:** Non-zero exit, no daemon, no key.
+- **Observed result:** Exit 2. stderr: `arcum: production refused: bpf-lsm,apparmor,landlock,firecracker,jailer,btf`. Lab profile prints `claim=lab-only-not-a-sealed-environment` and exits 0.
+- **Verdict:** PASS for the fail-closed control. The production environment itself is not up.
+- **Interpretation:** Proves the arming policy refuses. Does not prove a production arm can succeed anywhere else.
+- **Residual risk / follow-up:** None on the refusal path. The next proof is a capable kernel.
+- **Evidence:** `tryouts/2026-11-16/arm-prod.err`, `tryouts/2026-11-16/suite.log`
+
+### T-007 — Volume, measurement unlock, and fail-closed integrity
+
+- **ID and date:** T-007, 2026-11-16
+- **Threat/action tested:** Root (this process is root) reads the volume file and tampers with it; a wrong measurement, a replayed unlock, a bad signature, a replaced policy, and a replaced binary are each presented.
+- **Method:** `tests/run-tests.sh` against `arcum-broker-test` and `arcum-owner`. Marker string `PLAINTEXT-MARKER-arcum-9c1e`.
+- **Expected result:** Round trip works only after a matching unlock. Volume file does not contain the marker. Each integrity failure halts.
+- **Observed result:** All of the following passed in `suite.log`: symlink volume rejected; put before unlock returns `ERR locked`; owner `--expect` mismatch exits 4; unlock with the real measurement prints `OK state=KEY_HELD`; replay of that request returns `ERR replay` and the daemon stays up; `GET` matches the plaintext; `grep` of the volume for the marker finds nothing; flipping the last volume byte halts (`state=HALTED`); corrupted signature halts; appending to the policy file halts; deleting the executable path and replacing it with `not-the-broker` halts; `SIGTERM` writes `Z` to the wipe marker.
+- **Verdict:** PASS for these controls on this host.
+- **Interpretation:** Proves ciphertext-at-rest and the halt paths. Does not prove root cannot observe the DEK through ptrace. The lab daemon is explicitly unsealed.
+- **Residual risk / follow-up:** Register trace during unwrap (see T-002).
+- **Evidence:** `tryouts/2026-11-16/suite.log`, `tryouts/2026-11-16/unlock.out`
+
+### T-008 — Seccomp denylist inside the broker
+
+- **ID and date:** T-008, 2026-11-16
+- **Threat/action tested:** The broker calls `ptrace` (inward). This is not a test of an outside tracer.
+- **Method:** Test hook `SYSCALL` after seccomp install. `tests/run-tests.sh`.
+- **Expected result:** `EPERM`.
+- **Observed result:** `OK ret=-1 errno=1`.
+- **Verdict:** PASS for the inward denylist. Not a host-root boundary.
+- **Interpretation:** A broker bug cannot call `ptrace`, `bpf`, module load, kexec, or mount. Root outside the broker is unaffected.
+- **Residual risk / follow-up:** The filter is a denylist, so new syscalls stay allowed. An allowlist is future work if it can be done without breaking glibc.
+- **Evidence:** `tryouts/2026-11-16/syscall.out`
+
+### T-009 — Red-team scrape of a live broker
+
+- **ID and date:** T-009, 2026-11-16
+- **Threat/action tested:** After unlock and `PUT` of the marker, root scans readable mappings for the DEK, the marker, and a secretmem canary; attaches with ptrace; checks `kill(pid, 0)`.
+- **Method:** `bin/arcum-redteam` in `tests/run-tests.sh`. DEK recovered by the harness from the owner X25519 key (the harness is the attacker plus the owner key, so a hit would be a true leak; the volume wrap is not the thing under test here).
+- **Expected result:** Secret bytes absent from readable maps and from the volume. Ptrace attach expected to succeed on this kernel.
+- **Observed result:** `protection_secret_bytes=held`. `canary_in_readable_maps=false`, `dek_in_readable_maps=false`, `marker_in_readable_maps=false`, `marker_in_volume=false`, `dek_in_volume=false`. Secret mapping visible. proc errno 5, pvm errno 14, peek errno 5. `ptrace_attach=true`, `ptrace_getregs=true`, `protection_ptrace_denied=broken`. `signal_permitted=true`.
+- **Verdict:** PASS for "scrape did not find plaintext or the DEK". FAIL for the red-team baseline items "ptrace denied" and "kill denied".
+- **Interpretation:** Lab mode holds the DEK out of ordinary readable mappings after the operation returns, on this run. It does not meet the baseline. Those failures are residuals, not hidden.
+- **Residual risk / follow-up:** LSM ptrace deny. Optional heartbeat if the broker is frozen rather than killed; not built.
+- **Evidence:** `tryouts/2026-11-16/redteam.json`
+
+### T-010 — Firecracker 1.12.0 and jailer
+
+- **ID and date:** T-010, 2026-11-16
+- **Threat/action tested:** Can the upstream VMM and jailer start on this host? Can a guest boot?
+- **Method:** Downloaded `firecracker-v1.12.0-x86_64.tgz` from the upstream release. `sha256sum -c SHA256SUMS` for the two binaries. `firecracker --version`. `GET /version` on the API socket (unsupported direct start, recorded only as a binary check). `jailer` with `--chroot-base-dir` created. `scripts/launch-firecracker.sh` with no kernel. No guest kernel was fetched.
+- **Expected result:** Binaries run. Jailer may fail in this container. Launcher must fail closed without a kernel. Boot is not claimed.
+- **Observed result:** `sha256sum` reported `firecracker-v1.12.0-x86_64: OK` and `jailer-v1.12.0-x86_64: OK`. Version strings `Firecracker v1.12.0` and `Jailer v1.12.0`. Direct API socket listened and `GET /version` returned HTTP 200 `{"firecracker_version":"1.12.0"}` (not the supported launch path). Jailer aborted, exit 134: `Failed to change owner for /: Invalid argument (os error 22)`. Launcher exit 2, message contains `fail closed`. Guest boot not attempted.
+- **Verdict:** PARTIAL for "binary runs". BLOCKED for jailer. NOT RUN for guest boot. PASS for the launcher's refusal.
+- **Interpretation:** KVM is good enough for Firecracker's API process to start. Jailer cannot build its chroot here. No statement about a booted guest.
+- **Residual risk / follow-up:** Run jailer on a VM where `chown` of the chroot base works, with a measured kernel.
+- **Evidence:** `tryouts/2026-11-16/suite.log` (probe section), `tryouts/2026-11-16/firecracker-sha256.txt`
+
+### T-011 — `/dev/mem` and `/proc/kcore`
+
+- **ID and date:** T-011, 2026-11-16
+- **Threat/action tested:** Root opens `/dev/mem` and `/proc/kcore`.
+- **Method:** `arcum-gate` open-only. No read of either file, to avoid touching physical memory.
+- **Expected result:** Unknown. Config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`.
+- **Observed result:** Both opens return `EPERM` (errno 1).
+- **Verdict:** PARTIAL. The open failed in this environment. That is not a demonstrated kernel denial on a stock VPS.
+- **Interpretation:** Do not cite this as "root cannot read kernel memory" outside this sandbox.
+- **Residual risk / follow-up:** Repeat the open on a stock guest. If it succeeds, treat it as a residual even if secretmem pages are outside the direct map.
+- **Evidence:** `tryouts/2026-11-16/gate.json`
 
 ## Engineering Rules (software-only)
 
@@ -86,3 +237,5 @@ From a live root shell after arming, the following must be denied or produce onl
 - Binary swap on disk (detected by self-check)
 
 Any pass-through by root is recorded as residual, not hidden.
+
+Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. Binary swap (T-007), volume ciphertext (T-007), and secret-page bulk reads (T-002) held. The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.

@@ -1,0 +1,6 @@
+arcum-zero-policy-v1
+profile-lab: secretmem-dek, aes-256-gcm-volume, ed25519-unlock, x25519-wrap, seccomp-denylist, no-lsm-seal
+profile-production-requires: kvm, firecracker, jailer, apparmor-tracee-deny, bpf-lsm-seal, landlock, btf, secretmem
+fail-closed: bad-signature, volume-tag-failure, image-hash-mismatch, policy-hash-mismatch, volume-stable-mismatch, production-gate-miss
+not-claimed: kernel-compromise, hypervisor, snapshot, console, pre-arm, dos, register-trace-without-lsm
+objects: volume-ciphertext, broker-secretmem-dek, measurement, owner-keys-off-host

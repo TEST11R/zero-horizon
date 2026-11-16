@@ -1,0 +1,33 @@
+# Tracee-side ptrace denial for the Arcum broker.
+# This profile is not loaded on kernels without AppArmor. Loading it is a
+# production-gate requirement; absence must fail closed.
+# AppArmor 3 / kernel 5.8+ "readby" / "tracedby" are the tracee-side controls.
+
+#include <tunables/global>
+
+profile arcum-broker /usr/local/sbin/arcum-broker flags=(attach_disconnected) {
+  #include <abstractions/base>
+  #include <abstractions/openssl>
+
+  capability dac_override,
+  capability ipc_lock,
+  network unix,
+
+  /run/arcum/** rw,
+  /var/lib/arcum/** rw,
+
+  # The broker must not ptrace anyone.
+  deny ptrace,
+
+  # Nobody, including unconfined root, may read or trace this task.
+  deny ptrace (readby, tracedby),
+  deny ptrace (readby, tracedby) peer=unconfined,
+
+  deny /proc/@{pid}/mem r,
+  deny /dev/mem r,
+  deny /proc/kcore r,
+
+  deny mount,
+  deny umount,
+  deny capability sys_module,
+}

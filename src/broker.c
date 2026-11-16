@@ -1,0 +1,674 @@
+#include "arcum.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#ifndef __NR_memfd_secret
+#define __NR_memfd_secret 447
+#endif
+#ifndef __NR_ptrace
+#define __NR_ptrace 101
+#endif
+
+static uint8_t *g_secret;
+static const size_t g_secret_len = 4096;
+static int g_wipe_fd = -1;
+static char g_runtime[384];
+static char g_volume[384];
+static char g_policy[384];
+static char g_self[384];
+static char g_profile[16];
+static char g_canonical[512];
+static char g_sock[400];
+static uint8_t g_image[32];
+static uint8_t g_policy_hash[32];
+static uint8_t g_stable[32];
+static int g_key_held;
+static int g_seccomp;
+
+static void write_state(const char *state) {
+    char path[420];
+    char body[1024];
+    snprintf(path, sizeof path, "%s/state", g_runtime);
+    snprintf(body, sizeof body,
+             "state=%s\nprofile=%s\nseal=unsealed\nseccomp=%s\nkey_held=%d\nclaim=%s\n",
+             state, g_profile, g_seccomp ? "denylist" : "off", g_key_held,
+             strcmp(g_profile, "production") == 0 ? "sealed-required" : "lab-only-not-a-sealed-environment");
+    arcum_write_file_mode(path, body, strlen(body), 0600);
+}
+
+static void wipe_secret(void) {
+    if (g_secret) explicit_bzero(g_secret, g_secret_len);
+    g_key_held = 0;
+}
+
+static void halt_now(int cfd, const char *why) __attribute__((noreturn));
+static void halt_now(int cfd, const char *why) {
+    char line[256];
+    snprintf(line, sizeof line, "ERR halt %s\n", why);
+    if (cfd >= 0) {
+        ssize_t w = send(cfd, line, strlen(line), MSG_NOSIGNAL);
+        (void)w;
+    }
+    wipe_secret();
+    g_key_held = 0;
+    write_state("HALTED");
+    if (g_wipe_fd >= 0) {
+        ssize_t w = write(g_wipe_fd, "H\n", 2);
+        (void)w;
+    }
+    _exit(3);
+}
+
+static void on_signal(int sig) {
+    if (g_secret) explicit_bzero(g_secret, g_secret_len);
+    if (g_wipe_fd >= 0) {
+        char b = 'Z';
+        ssize_t w = write(g_wipe_fd, &b, 1);
+        (void)w;
+    }
+    _exit(128 + sig);
+}
+
+static int guard_inputs(int cfd) {
+    uint8_t now[32];
+    if (arcum_sha256_file(g_self, now) != 0 || memcmp(now, g_image, 32) != 0) {
+        halt_now(cfd, "image");
+    }
+    if (arcum_sha256_file(g_policy, now) != 0 || memcmp(now, g_policy_hash, 32) != 0) {
+        halt_now(cfd, "policy");
+    }
+    if (volume_stable_hash(g_volume, now) != AR_OK || memcmp(now, g_stable, 32) != 0) {
+        halt_now(cfd, "volume-stable");
+    }
+    arcum_cleanse(now, sizeof now);
+    return 0;
+}
+
+static int measurement_hex(char out[65]) {
+    uint8_t image[32], stable[32], policy[32], gh[32], meas[32];
+    if (arcum_sha256_file(g_self, image) != 0) return -1;
+    if (volume_stable_hash(g_volume, stable) != AR_OK) return -1;
+    if (arcum_sha256_file(g_policy, policy) != 0) return -1;
+    if (arcum_sha256(g_canonical, strlen(g_canonical), gh) != 0) return -1;
+    char image_h[65], stable_h[65], policy_h[65], gate_h[65];
+    arcum_hex_encode(image, 32, image_h, sizeof image_h);
+    arcum_hex_encode(stable, 32, stable_h, sizeof stable_h);
+    arcum_hex_encode(policy, 32, policy_h, sizeof policy_h);
+    arcum_hex_encode(gh, 32, gate_h, sizeof gate_h);
+    char msg[1200];
+    int n = snprintf(msg, sizeof msg,
+                     "arcum-zero-measure-v1\nimage=%s\nvolume_stable=%s\npolicy=%s\ngate=%s\nprofile=%s\n",
+                     image_h, stable_h, policy_h, gate_h, g_profile);
+    if (n < 0 || (size_t)n >= sizeof msg) return -1;
+    if (arcum_sha256(msg, (size_t)n, meas) != 0) return -1;
+    arcum_hex_encode(meas, 32, out, 65);
+    arcum_cleanse(image, sizeof image);
+    arcum_cleanse(stable, sizeof stable);
+    arcum_cleanse(policy, sizeof policy);
+    arcum_cleanse(meas, sizeof meas);
+    arcum_cleanse(msg, sizeof msg);
+    return 0;
+}
+
+static int field_copy(const char *line, const char *key, char *out, size_t cap) {
+    size_t klen = strlen(key);
+    for (const char *p = line; (p = strstr(p, key)); p += klen) {
+        if ((p == line || p[-1] == ' ') && p[klen] == '=') {
+            const char *v = p + klen + 1;
+            size_t n = 0;
+            while (v[n] && v[n] != ' ' && v[n] != '\n') n++;
+            if (n + 1 > cap) return -1;
+            memcpy(out, v, n);
+            out[n] = 0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int nonce_seen(const uint8_t nonce[32]) {
+    uint8_t dig[32];
+    char hex[65];
+    char path[420];
+    if (arcum_sha256(nonce, 32, dig) != 0) return -1;
+    arcum_hex_encode(dig, 32, hex, sizeof hex);
+    snprintf(path, sizeof path, "%s/nonces", g_runtime);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[80];
+    int seen = 0;
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (strcmp(line, hex) == 0) seen = 1;
+    }
+    fclose(f);
+    return seen;
+}
+
+static int nonce_commit(const uint8_t nonce[32]) {
+    uint8_t dig[32];
+    char hex[80];
+    char path[420];
+    if (arcum_sha256(nonce, 32, dig) != 0) return -1;
+    arcum_hex_encode(dig, 32, hex, sizeof hex);
+    strcat(hex, "\n");
+    snprintf(path, sizeof path, "%s/nonces", g_runtime);
+    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (write(fd, hex, strlen(hex)) < 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+static void handle(int cfd, char *line) {
+    guard_inputs(cfd);
+    char *sp = strchr(line, ' ');
+    char cmd[32];
+    if (sp) {
+        size_t n = (size_t)(sp - line);
+        if (n >= sizeof cmd) n = sizeof cmd - 1;
+        memcpy(cmd, line, n);
+        cmd[n] = 0;
+    } else {
+        snprintf(cmd, sizeof cmd, "%s", line);
+    }
+    char resp[700000];
+    if (strcmp(cmd, "STATUS") == 0 || strcmp(cmd, "MEASURE") == 0) {
+        char meas[65];
+        if (measurement_hex(meas) != 0) halt_now(cfd, "measure");
+        char image[65];
+        arcum_hex_encode(g_image, 32, image, sizeof image);
+        snprintf(resp, sizeof resp,
+                 "OK state=%s seal=unsealed seccomp=%s profile=%s key_held=%d image=%s measurement=%s\n",
+                 g_key_held ? "KEY_HELD" : "GATED", g_seccomp ? "denylist" : "off", g_profile, g_key_held,
+                 image, meas);
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        return;
+    }
+    if (strcmp(cmd, "SESSION") == 0) {
+        uint8_t pub[32], priv[32];
+        if (arcum_x25519_keygen(pub, priv) != 0) halt_now(cfd, "session-key");
+        memcpy(g_secret + 32, priv, 32);
+        arcum_cleanse(priv, sizeof priv);
+        char pubh[65], meas[65];
+        arcum_hex_encode(pub, 32, pubh, sizeof pubh);
+        if (measurement_hex(meas) != 0) halt_now(cfd, "measure");
+        snprintf(resp, sizeof resp, "OK pub=%s measurement=%s\n", pubh, meas);
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        return;
+    }
+    if (strcmp(cmd, "UNLOCK") == 0) {
+        char nonce_h[80], sig_h[160], eph_h[80], wn_h[40], wrapped_h[128];
+        char meas[65];
+        if (measurement_hex(meas) != 0) halt_now(cfd, "measure");
+        if (field_copy(line, "nonce", nonce_h, sizeof nonce_h) != 0 ||
+            field_copy(line, "sig", sig_h, sizeof sig_h) != 0 ||
+            field_copy(line, "eph", eph_h, sizeof eph_h) != 0 ||
+            field_copy(line, "wn", wn_h, sizeof wn_h) != 0 ||
+            field_copy(line, "wrapped", wrapped_h, sizeof wrapped_h) != 0) {
+            snprintf(resp, sizeof resp, "ERR bad-args\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        char msg[2048];
+        if (arcum_unlock_message(msg, sizeof msg, meas, nonce_h, eph_h, wn_h, wrapped_h) != 0) {
+            halt_now(cfd, "bad-args");
+        }
+        uint8_t sig[64];
+        uint8_t hdr[ARCUM_HEADER_SIZE];
+        if (arcum_hex_decode_exact(sig_h, sig, 64) != 0 || volume_read_header(g_volume, hdr) != AR_OK) {
+            halt_now(cfd, "bad-signature");
+        }
+        uint8_t ed_pub[32];
+        memcpy(ed_pub, hdr + ARCUM_OFF_OWNER_ED, 32);
+        arcum_cleanse(hdr, sizeof hdr);
+        if (arcum_ed25519_verify(ed_pub, (uint8_t *)msg, strlen(msg), sig) != 0) {
+            arcum_cleanse(sig, sizeof sig);
+            halt_now(cfd, "bad-signature");
+        }
+        uint8_t nonce[32], eph[32], wn[12], wrapped[48];
+        if (arcum_hex_decode_exact(nonce_h, nonce, 32) != 0 ||
+            arcum_hex_decode_exact(eph_h, eph, 32) != 0 ||
+            arcum_hex_decode_exact(wn_h, wn, 12) != 0 ||
+            arcum_hex_decode_exact(wrapped_h, wrapped, 48) != 0) {
+            halt_now(cfd, "bad-args");
+        }
+        int seen = nonce_seen(nonce);
+        if (seen < 0) halt_now(cfd, "nonce-store");
+        if (seen) {
+            arcum_cleanse(nonce, sizeof nonce);
+            snprintf(resp, sizeof resp, "ERR replay\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        if (g_key_held) {
+            snprintf(resp, sizeof resp, "ERR already-held\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        uint8_t shared[32], key[32];
+        if (arcum_x25519_shared(g_secret + 32, eph, shared) != 0 ||
+            arcum_hkdf_sha256(key, shared, 32, wn, 12, "arcum-zero-session-wrap-v1") != 0 ||
+            arcum_aead_decrypt(key, wn, (const uint8_t *)"ARCZ-SESSION-v1", 15, wrapped, 32, wrapped + 32,
+                               g_secret) != 0) {
+            arcum_cleanse(shared, sizeof shared);
+            arcum_cleanse(key, sizeof key);
+            halt_now(cfd, "unwrap");
+        }
+        arcum_cleanse(shared, sizeof shared);
+        arcum_cleanse(key, sizeof key);
+        explicit_bzero(g_secret + 32, 32);
+        if (nonce_commit(nonce) != 0) halt_now(cfd, "nonce-store");
+        g_key_held = 1;
+        g_secret[64] = 1;
+        write_state("KEY_HELD");
+        snprintf(resp, sizeof resp, "OK state=KEY_HELD\n");
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        arcum_cleanse(nonce, sizeof nonce);
+        arcum_cleanse(wrapped, sizeof wrapped);
+        arcum_cleanse(msg, sizeof msg);
+        return;
+    }
+    if (strcmp(cmd, "PUT") == 0 || strcmp(cmd, "GET") == 0) {
+        if (!g_key_held) {
+            snprintf(resp, sizeof resp, "ERR locked\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        char name[64];
+        if (field_copy(line, "name", name, sizeof name) != 0) {
+            snprintf(resp, sizeof resp, "ERR bad-args\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        if (strcmp(cmd, "PUT") == 0) {
+            const char *pt_at = strstr(line, " pt=");
+            if (!pt_at) {
+                snprintf(resp, sizeof resp, "ERR bad-args\n");
+                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                return;
+            }
+            const char *pt_h = pt_at + 4;
+            size_t hexlen = strlen(pt_h);
+            if (hexlen % 2 || hexlen / 2 > ARCUM_MAX_PLAIN) {
+                snprintf(resp, sizeof resp, "ERR bad-args\n");
+                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                return;
+            }
+            size_t pt_len = hexlen / 2;
+            uint8_t *pt = malloc(pt_len ? pt_len : 1);
+            if (!pt) halt_now(cfd, "oom");
+            if (arcum_hex_decode_exact(pt_h, pt, pt_len) != 0) {
+                arcum_cleanse(pt, pt_len ? pt_len : 1);
+                free(pt);
+                snprintf(resp, sizeof resp, "ERR bad-args\n");
+                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                return;
+            }
+            int rc = volume_put(g_volume, g_secret, name, pt, pt_len);
+            arcum_cleanse(pt, pt_len ? pt_len : 1);
+            free(pt);
+            if (rc == AR_INTEGRITY) halt_now(cfd, "integrity");
+            if (rc != AR_OK) {
+                snprintf(resp, sizeof resp, "ERR put %d\n", rc);
+                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                return;
+            }
+            snprintf(resp, sizeof resp, "OK\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        uint8_t *pt = NULL;
+        size_t pt_len = 0;
+        int rc = volume_get(g_volume, g_secret, name, &pt, &pt_len);
+        if (rc == AR_INTEGRITY) halt_now(cfd, "integrity");
+        if (rc == AR_NOTFOUND) {
+            snprintf(resp, sizeof resp, "ERR notfound\n");
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        if (rc != AR_OK) {
+            snprintf(resp, sizeof resp, "ERR get %d\n", rc);
+            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            return;
+        }
+        char *hex = malloc(pt_len * 2 + 1);
+        if (!hex) {
+            arcum_cleanse(pt, pt_len);
+            free(pt);
+            halt_now(cfd, "oom");
+        }
+        arcum_hex_encode(pt, pt_len, hex, pt_len * 2 + 1);
+        arcum_cleanse(pt, pt_len ? pt_len : 1);
+        free(pt);
+        int n = snprintf(resp, sizeof resp, "OK pt=%s\n", hex);
+        arcum_cleanse(hex, pt_len * 2 + 1);
+        free(hex);
+        if (n < 0 || (size_t)n >= sizeof resp) halt_now(cfd, "oom");
+        ssize_t wr = send(cfd, resp, (size_t)n, MSG_NOSIGNAL);
+        (void)wr;
+        return;
+    }
+    if (strcmp(cmd, "ZERO") == 0) {
+        halt_now(cfd, "zero");
+    }
+#ifdef ARCUM_TEST_HOOKS
+    if (strcmp(cmd, "HOLD") == 0) {
+        uint8_t dig[32];
+        if (arcum_sha256("arcum-hold-v1", 14, dig) != 0) halt_now(cfd, "hold");
+        memcpy(g_secret + 128, dig, 16);
+        explicit_bzero(dig, sizeof dig);
+        snprintf(resp, sizeof resp, "OK hold\n");
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        return;
+    }
+    if (strcmp(cmd, "SYSCALL") == 0) {
+        errno = 0;
+        long r = syscall(__NR_ptrace, 0, 0, 0, 0);
+        int e = errno;
+        snprintf(resp, sizeof resp, "OK ret=%ld errno=%d\n", r, e);
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        return;
+    }
+#endif
+    snprintf(resp, sizeof resp, "ERR unsupported\n");
+    send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+}
+
+static int daemon_main(void) {
+    if (arcum_mkdir_p(g_runtime, 0700) != 0) arcum_die("mkdir runtime");
+    if (arcum_crypto_init() != 0) return 1;
+    struct arcum_probe probe;
+    if (arcum_probe_run(&probe) != 0) arcum_die("probe failed");
+    snprintf(g_canonical, sizeof g_canonical, "%s", probe.canonical);
+    if (strcmp(g_profile, "production") == 0 && !probe.production_capable) {
+        fprintf(stderr, "arcum: production arm refused: %s\n", probe.block_reason);
+        write_state("UNARMED");
+        return 2;
+    }
+    if (strcmp(g_profile, "production") != 0 && strcmp(g_profile, "lab") != 0) {
+        arcum_die("profile must be lab or production");
+    }
+    if (arcum_sha256_file(g_self, g_image) != 0) arcum_die("cannot hash executable");
+    if (arcum_sha256_file(g_policy, g_policy_hash) != 0) arcum_die("cannot hash policy");
+    if (volume_stable_hash(g_volume, g_stable) != AR_OK) arcum_die("cannot hash volume");
+
+    int sfd = (int)syscall(__NR_memfd_secret, 0);
+    if (sfd < 0) arcum_die("memfd_secret failed: %s", strerror(errno));
+    if (ftruncate(sfd, (off_t)g_secret_len) < 0) arcum_die("secret truncate: %s", strerror(errno));
+    g_secret = mmap(NULL, g_secret_len, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (g_secret == MAP_FAILED) arcum_die("secret mmap: %s", strerror(errno));
+    explicit_bzero(g_secret, g_secret_len);
+    mlock(g_secret, g_secret_len);
+    madvise(g_secret, g_secret_len, MADV_DONTDUMP);
+
+    prctl(PR_SET_DUMPABLE, 0);
+    struct rlimit rl = {.rlim_cur = 0, .rlim_max = 0};
+    setrlimit(RLIMIT_CORE, &rl);
+
+    char wiped[420];
+    snprintf(wiped, sizeof wiped, "%s/wiped", g_runtime);
+    g_wipe_fd = open(wiped, O_CREAT | O_RDWR | O_TRUNC | O_NOFOLLOW, 0600);
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+    signal(SIGHUP, on_signal);
+
+    char lockp[420];
+    snprintf(lockp, sizeof lockp, "%s/broker.lock", g_runtime);
+    int lfd = open(lockp, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
+    if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) < 0) arcum_die("broker already running or lock failed");
+
+    snprintf(g_sock, sizeof g_sock, "%s/broker.sock", g_runtime);
+    if (strlen(g_sock) >= sizeof(((struct sockaddr_un *)0)->sun_path)) arcum_die("runtime path too long");
+    unlink(g_sock);
+    int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (srv < 0) arcum_die("socket: %s", strerror(errno));
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, g_sock, strlen(g_sock) + 1);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof addr) < 0) arcum_die("bind: %s", strerror(errno));
+    if (chmod(g_sock, 0600) < 0) arcum_die("chmod socket");
+    if (listen(srv, 16) < 0) arcum_die("listen");
+    char pidp[420];
+    snprintf(pidp, sizeof pidp, "%s/broker.pid", g_runtime);
+    char pidb[32];
+    snprintf(pidb, sizeof pidb, "%d\n", (int)getpid());
+    arcum_write_file_mode(pidp, pidb, strlen(pidb), 0600);
+    if (arcum_seccomp_deny_dangerous() != 0) arcum_die("seccomp install failed: %s", strerror(errno));
+    g_seccomp = 1;
+    write_state("GATED");
+    fprintf(stderr, "arcum-broker: listening %s profile=%s seal=unsealed\n", g_sock, g_profile);
+
+    for (;;) {
+        int cfd = accept(srv, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        size_t cap = 700000;
+        char *buf = malloc(cap);
+        if (!buf) halt_now(cfd, "oom");
+        size_t n = 0;
+        int bad = 0;
+        while (n + 1 < cap) {
+            ssize_t r = recv(cfd, buf + n, cap - n - 1, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                bad = 1;
+                break;
+            }
+            if (r == 0) break;
+            n += (size_t)r;
+            buf[n] = 0;
+            if (memchr(buf, '\n', n)) break;
+        }
+        if (!bad && n > 0) {
+            char *nl = strchr(buf, '\n');
+            if (nl) *nl = 0;
+            handle(cfd, buf);
+        }
+        arcum_cleanse(buf, n ? n : 1);
+        free(buf);
+        close(cfd);
+    }
+    return 0;
+}
+
+static int cmd_init(const char *ed_hex, const char *x_hex) {
+    if (arcum_crypto_init() != 0) return 1;
+    uint8_t ed[32], x[32];
+    if (arcum_hex_decode_exact(ed_hex, ed, 32) != 0 || arcum_hex_decode_exact(x_hex, x, 32) != 0)
+        arcum_die("owner public keys must be 32-byte hex");
+    if (arcum_mkdir_p(g_runtime, 0700) != 0) arcum_die("mkdir runtime");
+    int rc = volume_create(g_volume, ed, x);
+    if (rc == AR_SYMLINK) arcum_die("volume path is a symlink");
+    if (rc == AR_EXISTS) arcum_die("volume already exists");
+    if (rc != AR_OK) arcum_die("volume create failed (%d)", rc);
+    g_key_held = 0;
+    snprintf(g_profile, sizeof g_profile, "lab");
+    write_state("GATED");
+    printf("OK volume=%s\n", g_volume);
+    return 0;
+}
+
+static int cmd_arm(void) {
+    struct arcum_probe probe;
+    if (arcum_probe_run(&probe) != 0) return 1;
+    char path[420];
+    snprintf(path, sizeof path, "%s/arm-decision.json", g_runtime);
+    if (arcum_mkdir_p(g_runtime, 0700) != 0) return 1;
+    FILE *f = fopen(path, "w");
+    if (!f) return 1;
+    arcum_probe_json(&probe, f);
+    fclose(f);
+    if (strcmp(g_profile, "production") == 0) {
+        if (!probe.production_capable) {
+            fprintf(stderr, "arcum: production refused: %s\n", probe.block_reason);
+            return 2;
+        }
+        printf("OK profile=production capable=1\n");
+        return 0;
+    }
+    printf("OK profile=lab capable=%d seal=unsealed claim=lab-only-not-a-sealed-environment\n",
+           probe.production_capable);
+    return 0;
+}
+
+static int cmd_client(int argc, char **argv) {
+    snprintf(g_sock, sizeof g_sock, "%s/broker.sock", g_runtime);
+    if (argc < 1) arcum_die("client command missing");
+    const char *sub = argv[0];
+    char *req = NULL;
+    if (strcmp(sub, "status") == 0 || strcmp(sub, "measure") == 0 || strcmp(sub, "session") == 0 ||
+        strcmp(sub, "zero") == 0 || strcmp(sub, "hold") == 0 || strcmp(sub, "syscall") == 0) {
+        char tmp[64];
+        snprintf(tmp, sizeof tmp, "%s", sub);
+        for (char *p = tmp; *p; p++) {
+            if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32);
+        }
+        if (strcmp(sub, "measure") == 0) snprintf(tmp, sizeof tmp, "MEASURE");
+        req = strdup(tmp);
+    } else if (strcmp(sub, "put") == 0) {
+        if (argc < 3) arcum_die("put <name> <file>");
+        uint8_t *data = NULL;
+        size_t n = 0;
+        if (arcum_read_file(argv[2], &data, &n, ARCUM_MAX_PLAIN) != 0) arcum_die("read plaintext");
+        char *hex = malloc(n * 2 + 1);
+        if (!hex) arcum_die("oom");
+        arcum_hex_encode(data, n, hex, n * 2 + 1);
+        arcum_cleanse(data, n ? n : 1);
+        free(data);
+        req = malloc(strlen(hex) + strlen(argv[1]) + 32);
+        if (!req) arcum_die("oom");
+        sprintf(req, "PUT name=%s pt=%s", argv[1], hex);
+        arcum_cleanse(hex, n * 2 + 1);
+        free(hex);
+    } else if (strcmp(sub, "get") == 0) {
+        if (argc < 3) arcum_die("get <name> <file>");
+        req = malloc(strlen(argv[1]) + 32);
+        sprintf(req, "GET name=%s", argv[1]);
+    } else if (strcmp(sub, "raw") == 0) {
+        if (argc < 2) arcum_die("raw <file>");
+        uint8_t *data = NULL;
+        size_t n = 0;
+        if (arcum_read_file(argv[1], &data, &n, 2000000) != 0) arcum_die("read raw");
+        req = malloc(n + 1);
+        memcpy(req, data, n);
+        req[n] = 0;
+        free(data);
+        char *nl = strchr(req, '\n');
+        if (nl) *nl = 0;
+    } else {
+        arcum_die("unknown client command");
+    }
+    char *resp = NULL;
+    if (arcum_rpc(g_sock, req, &resp) != 0) {
+        fprintf(stderr, "arcum: broker unreachable\n");
+        free(req);
+        return 1;
+    }
+    free(req);
+    printf("%s\n", resp);
+    int ok = strncmp(resp, "OK", 2) == 0;
+    if (ok && strcmp(sub, "get") == 0) {
+        char *pt = strstr(resp, "pt=");
+        if (!pt) ok = 0;
+        else {
+            pt += 3;
+            size_t hexlen = strlen(pt);
+            if (hexlen % 2) ok = 0;
+            else {
+                size_t n = hexlen / 2;
+                uint8_t *buf = malloc(n ? n : 1);
+                if (!buf || arcum_hex_decode_exact(pt, buf, n) != 0) ok = 0;
+                else if (arcum_write_file_mode(argv[2], buf, n, 0600) != 0) ok = 0;
+                if (buf) {
+                    explicit_bzero(buf, n ? n : 1);
+                    free(buf);
+                }
+            }
+        }
+    }
+    free(resp);
+    return ok ? 0 : 1;
+}
+
+static void usage(void) {
+    fprintf(stderr,
+            "usage:\n"
+            "  arcum-broker init --runtime DIR --volume PATH --ed-pub HEX --x-pub HEX\n"
+            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production --self PATH\n"
+            "  arcum-broker arm --runtime DIR --profile lab|production\n"
+            "  arcum-broker client --runtime DIR status|measure|session|put|get|zero|hold|syscall|raw\n");
+}
+
+int main(int argc, char **argv) {
+    const char *cmd = NULL;
+    const char *ed = NULL, *xpub = NULL;
+    snprintf(g_profile, sizeof g_profile, "lab");
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) snprintf(g_runtime, sizeof g_runtime, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) snprintf(g_volume, sizeof g_volume, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) snprintf(g_policy, sizeof g_policy, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) snprintf(g_profile, sizeof g_profile, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--self") == 0 && i + 1 < argc) snprintf(g_self, sizeof g_self, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--ed-pub") == 0 && i + 1 < argc) ed = argv[++i];
+        else if (strcmp(argv[i], "--x-pub") == 0 && i + 1 < argc) xpub = argv[++i];
+        else if (argv[i][0] != '-' && !cmd) cmd = argv[i];
+        else if (cmd) {
+            if (strcmp(cmd, "client") == 0) return cmd_client(argc - i, argv + i);
+            usage();
+            return 1;
+        }
+    }
+    if (!cmd) {
+        usage();
+        return 1;
+    }
+    if (!g_self[0]) {
+        char buf[384];
+        ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+        if (n < 0) arcum_die("readlink exe");
+        buf[n] = 0;
+        char *del = strstr(buf, " (deleted)");
+        if (del) *del = 0;
+        snprintf(g_self, sizeof g_self, "%s", buf);
+    }
+    if (strcmp(cmd, "init") == 0) {
+        if (!g_runtime[0] || !g_volume[0] || !ed || !xpub) arcum_die("init needs --runtime --volume --ed-pub --x-pub");
+        return cmd_init(ed, xpub);
+    }
+    if (strcmp(cmd, "daemon") == 0) {
+        if (!g_runtime[0] || !g_volume[0] || !g_policy[0]) arcum_die("daemon needs --runtime --volume --policy");
+        return daemon_main();
+    }
+    if (strcmp(cmd, "arm") == 0) {
+        if (!g_runtime[0]) arcum_die("arm needs --runtime");
+        return cmd_arm();
+    }
+    if (strcmp(cmd, "client") == 0) {
+        usage();
+        return 1;
+    }
+    usage();
+    return 1;
+}

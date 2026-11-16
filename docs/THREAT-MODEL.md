@@ -1,0 +1,33 @@
+# Threat model
+
+## In scope
+
+A person who becomes root on this kernel after arming, who does not have the owner's private keys, and who does not have a kernel exploit. They may use ptrace, `/proc`, `process_vm_readv`, signals, ordinary file reads, and the kernel's existing device nodes.
+
+## Out of scope, stated so they are not implied
+
+- Kernel exploit, malicious module, or arbitrary kernel memory read if `/proc/kcore` or `/dev/mem` is actually openable.
+- The hypervisor, the VPS provider, disk snapshots, and the serial console.
+- Compromise before arming. The owner key and the first boot are trusted.
+- Denial of service. Root can still signal and, on this kernel, can `SIGKILL`. Starve/freeze is not defeated.
+- Hardware confidential computing. Not used and not required.
+
+## Object map
+
+See `docs/OBJECTS.md`. Every persistent secret is ciphertext. The only plaintext DEK the broker keeps is inside a `memfd_secret` mapping. Plaintext object bytes exist in the client that called `GET`, which is outside the broker, and in broker scratch buffers only for the duration of the request. Those buffers are cleansed before the request returns. The red-team scan after `GET` did not find the marker or the DEK in readable broker mappings.
+
+## Residuals proven on this kernel
+
+| Vector | Result |
+| --- | --- |
+| Read anonymous memory via `/proc/pid/mem`, `process_vm_readv`, `PTRACE_PEEKDATA` | Attacker succeeds. Ordinary RAM is not a boundary. |
+| Same three reads against `memfd_secret` | Attacker fails (`EIO` / `EFAULT` / `EIO`). |
+| `PTRACE_ATTACH` + `PTRACE_GETREGS` on the broker | Attacker succeeds. Secret pages do not stop tracing. |
+| `kill(pid, 0)` and `SIGTERM` | Signal is permitted. `SIGTERM` runs the wipe path. `SIGKILL` is not handled. |
+| KVM guest using secret pages as RAM | `KVM_RUN` returns `EFAULT`. Not a usable hiding place for guest RAM. |
+| Open `/dev/mem` and `/proc/kcore` as uid 0 | `EPERM` in this environment. Do not generalize. A stock VPS kernel with `CONFIG_DEVMEM` may differ. This kernel's config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`; the open was still refused, consistent with a container policy rather than a kernel guarantee. |
+| AppArmor tracee ptrace, BPF LSM, Landlock | Not enforceable here. Production profile refuses to arm. |
+
+## Fail-closed rules implemented
+
+Integrity failures halt: bad owner signature, volume authentication-tag failure, executable path hash change, policy hash change, stable header change. The process zeroes the secret page, writes `state=HALTED`, and exits. A refused production arm never reaches `KEY_HELD`.

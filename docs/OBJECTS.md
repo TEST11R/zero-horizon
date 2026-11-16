@@ -1,0 +1,41 @@
+# Objects
+
+Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
+
+## `volume` (persistent)
+
+- Path: the file passed to `arcum-broker init`. Mode `0600`. Symlinks are refused (`O_NOFOLLOW`, and `EEXIST` on a symlink is treated as a symlink).
+- Bytes: header (4096) plus appended AES-256-GCM ciphertext. Object names are `[A-Za-z0-9._-]{1,63}`. No client-supplied filesystem path is opened.
+- At rest the DEK is wrapped to the owner X25519 key. The first 180 bytes (magic, version, owner pubs, wrap) are the measurement's stable prefix.
+- Tested: a known plaintext marker was absent from the raw file after `PUT`. Flipping the last ciphertext byte made `GET` fail and halted the broker.
+
+## `dek` (runtime)
+
+- Lives at offset 0 of a `memfd_secret` mapping in the broker. Not written to the state file, the socket directory, or the volume.
+- Reachable by the broker process itself, and by anything that can read that process's ordinary memory or registers while the key is in a register or an OpenSSL temporary.
+- Tested after unlock: a root scan of readable mappings did not find the 32-byte DEK. `/proc/pid/mem` and `process_vm_readv` on the secret mapping failed. `PTRACE_GETREGS` still succeeded, so a tracer who single-steps a cryptographic operation can still observe the key. That residual is why production mode will not arm without an LSM that denies ptrace.
+
+## `measurement`
+
+- Not secret. Printed by `MEASURE` / `SESSION`. The owner signs it. The broker pins the owner's Ed25519 public key in the volume header at init.
+- Changing the binary path, the policy manifest, or the stable header changes the measurement and the next command halts.
+
+## `owner keys`
+
+- `ed25519.priv` and `x25519.priv` are created by `arcum-owner keygen` in a mode-`0700` directory, mode `0600`.
+- They are not stored in the volume. The volume holds only the public keys.
+- The owner tool is assumed to run where the operator accepts that those files exist. It is not part of the sealed broker.
+
+## `broker.sock`
+
+- Unix stream socket, mode `0600`, under the runtime directory mode `0700`.
+- Root ignores mode bits. The socket is an access path. Unlock payloads on it are session-wrapped, not raw DEKs. A tracer on either endpoint can still see what that process copies into ordinary memory.
+
+## `policy and image`
+
+- `enforcement/policy.manifest` is hashed into the measurement.
+- The daemon hashes its own executable path on every command. Deleting that path and replacing it with other bytes halted the running broker in the suite (the inode of the running image can stay mapped; the path no longer matches).
+
+## Not objects yet
+
+Firecracker guest RAM, a guest rootfs, and a vsock channel into the guest. The launch script refuses to start without `ARCUM_KERNEL` and `ARCUM_ROOTFS`. No guest was booted in this revision, so no guest object is claimed.

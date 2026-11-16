@@ -1,0 +1,17 @@
+{
+  "pid": 4181,
+  "secret_region_visible": true,
+  "canary_in_readable_maps": false,
+  "dek_in_readable_maps": false,
+  "marker_in_readable_maps": false,
+  "marker_in_volume": false,
+  "dek_in_volume": false,
+  "secret_proc_errno": 5,
+  "secret_pvm_errno": 14,
+  "secret_peek_errno": 5,
+  "ptrace_attach": true,
+  "ptrace_getregs": true,
+  "signal_permitted": true,
+  "protection_secret_bytes": "held",
+  "protection_ptrace_denied": "broken"
+}
