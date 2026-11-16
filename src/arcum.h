@@ -131,4 +131,15 @@ int arcum_probe_run(struct arcum_probe *p);
 void arcum_probe_json(const struct arcum_probe *p, FILE *out);
 int arcum_seccomp_deny_dangerous(void);
 
+/* Outward enforcement: BPF LSM, Landlock, AppArmor */
+int arcum_seal_available(void);
+int arcum_seal_init(void);
+int arcum_seal_add_pid(pid_t pid);
+int arcum_seal_arm(void);
+int arcum_landlock_available(void);
+int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path);
+int arcum_apparmor_available(void);
+int arcum_apparmor_load(const char *profile_path);
+int arcum_apparmor_apply(const char *profile_name);
+
 #endif

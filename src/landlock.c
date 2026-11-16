@@ -1,0 +1,182 @@
+/*
+ * landlock.c — Landlock filesystem sandbox for Arcum Zero broker
+ *
+ * Restricts the broker daemon's filesystem access to only its runtime directory
+ * and the encrypted volume file. All other host filesystem access is blocked.
+ * Uses Linux Landlock syscalls (__NR_landlock_create_ruleset 444,
+ * __NR_landlock_add_rule 445, __NR_landlock_restrict_self 446).
+ */
+#include "arcum.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/landlock.h>
+#include <linux/prctl.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#endif
+#ifndef __NR_landlock_add_rule
+#define __NR_landlock_add_rule 445
+#endif
+#ifndef __NR_landlock_restrict_self
+#define __NR_landlock_restrict_self 446
+#endif
+
+#ifndef LANDLOCK_ACCESS_FS_EXECUTE
+#define LANDLOCK_ACCESS_FS_EXECUTE (1ULL << 0)
+#define LANDLOCK_ACCESS_FS_WRITE_FILE (1ULL << 1)
+#define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)
+#define LANDLOCK_ACCESS_FS_READ_DIR (1ULL << 3)
+#define LANDLOCK_ACCESS_FS_REMOVE_DIR (1ULL << 4)
+#define LANDLOCK_ACCESS_FS_REMOVE_FILE (1ULL << 5)
+#define LANDLOCK_ACCESS_FS_MAKE_CHAR (1ULL << 6)
+#define LANDLOCK_ACCESS_FS_MAKE_DIR (1ULL << 7)
+#define LANDLOCK_ACCESS_FS_MAKE_REG (1ULL << 8)
+#define LANDLOCK_ACCESS_FS_MAKE_SOCK (1ULL << 9)
+#define LANDLOCK_ACCESS_FS_MAKE_FIFO (1ULL << 10)
+#define LANDLOCK_ACCESS_FS_MAKE_BLOCK (1ULL << 11)
+#define LANDLOCK_ACCESS_FS_MAKE_SYM (1ULL << 12)
+#define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+#define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+#endif
+
+#ifndef LANDLOCK_RULE_PATH_BENEATH
+#define LANDLOCK_RULE_PATH_BENEATH 1
+#endif
+
+int arcum_landlock_available(void) {
+    long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    return abi > 0 ? (int)abi : -1;
+}
+
+int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path) {
+    int abi = arcum_landlock_available();
+    if (abi < 0) {
+        return -1;
+    }
+
+    uint64_t access_fs =
+        LANDLOCK_ACCESS_FS_EXECUTE |
+        LANDLOCK_ACCESS_FS_WRITE_FILE |
+        LANDLOCK_ACCESS_FS_READ_FILE |
+        LANDLOCK_ACCESS_FS_READ_DIR |
+        LANDLOCK_ACCESS_FS_REMOVE_DIR |
+        LANDLOCK_ACCESS_FS_REMOVE_FILE |
+        LANDLOCK_ACCESS_FS_MAKE_CHAR |
+        LANDLOCK_ACCESS_FS_MAKE_DIR |
+        LANDLOCK_ACCESS_FS_MAKE_REG |
+        LANDLOCK_ACCESS_FS_MAKE_SOCK |
+        LANDLOCK_ACCESS_FS_MAKE_FIFO |
+        LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+        LANDLOCK_ACCESS_FS_MAKE_SYM;
+
+    if (abi >= 2) {
+        access_fs |= LANDLOCK_ACCESS_FS_REFER;
+    }
+    if (abi >= 3) {
+        access_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    }
+
+    struct landlock_ruleset_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.handled_access_fs = access_fs;
+
+    int ruleset_fd = (int)syscall(__NR_landlock_create_ruleset, &attr, sizeof(attr), 0);
+    if (ruleset_fd < 0) {
+        fprintf(stderr, "arcum-landlock: create_ruleset failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    /* 1. Allow full read/write access to runtime directory */
+    int rt_fd = open(runtime_dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (rt_fd >= 0) {
+        struct landlock_path_beneath_attr path_attr;
+        memset(&path_attr, 0, sizeof(path_attr));
+        path_attr.allowed_access = access_fs & ~LANDLOCK_ACCESS_FS_EXECUTE;
+        path_attr.parent_fd = rt_fd;
+
+        if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0) < 0) {
+            fprintf(stderr, "arcum-landlock: add_rule runtime failed: %s\n", strerror(errno));
+            close(rt_fd);
+            close(ruleset_fd);
+            return -1;
+        }
+        close(rt_fd);
+    } else {
+        close(ruleset_fd);
+        return -1;
+    }
+
+    /* 2. Allow read/write access to volume file parent directory */
+    char vol_dir[512];
+    snprintf(vol_dir, sizeof(vol_dir), "%s", volume_path);
+    char *slash = strrchr(vol_dir, '/');
+    if (slash && slash != vol_dir) {
+        *slash = '\0';
+    } else if (slash == vol_dir) {
+        vol_dir[1] = '\0';
+    } else {
+        snprintf(vol_dir, sizeof(vol_dir), ".");
+    }
+
+    int vdir_fd = open(vol_dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (vdir_fd >= 0) {
+        struct landlock_path_beneath_attr path_attr;
+        memset(&path_attr, 0, sizeof(path_attr));
+        path_attr.allowed_access =
+            LANDLOCK_ACCESS_FS_READ_FILE |
+            LANDLOCK_ACCESS_FS_WRITE_FILE |
+            LANDLOCK_ACCESS_FS_READ_DIR;
+        if (abi >= 3) {
+            path_attr.allowed_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        path_attr.parent_fd = vdir_fd;
+
+        if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0) < 0) {
+            fprintf(stderr, "arcum-landlock: add_rule volume parent failed: %s\n", strerror(errno));
+            close(vdir_fd);
+            close(ruleset_fd);
+            return -1;
+        }
+        close(vdir_fd);
+    }
+
+    /* 3. Allow shared libraries / runtime dynamic loader reads */
+    const char *sys_dirs[] = {"/lib", "/usr/lib", "/lib64", "/usr/lib64", NULL};
+    for (int i = 0; sys_dirs[i]; i++) {
+        int sfd = open(sys_dirs[i], O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (sfd >= 0) {
+            struct landlock_path_beneath_attr path_attr;
+            memset(&path_attr, 0, sizeof(path_attr));
+            path_attr.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
+            path_attr.parent_fd = sfd;
+            syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0);
+            close(sfd);
+        }
+    }
+
+    /* 4. Enforce Landlock ruleset */
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+        close(ruleset_fd);
+        return -1;
+    }
+
+    if (syscall(__NR_landlock_restrict_self, ruleset_fd, 0) < 0) {
+        fprintf(stderr, "arcum-landlock: restrict_self failed: %s\n", strerror(errno));
+        close(ruleset_fd);
+        return -1;
+    }
+
+    close(ruleset_fd);
+    fprintf(stderr, "arcum-landlock: filesystem restricted to runtime and volume\n");
+    return 0;
+}

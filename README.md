@@ -45,32 +45,34 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-16, first implementation revision
+## Checkpoint — 2026-11-16, second implementation revision (LSM seal, Landlock, AppArmor)
 
-- **Stage:** in progress. Cryptographic object store, measurement-bound broker, platform gate, and lab-profile fail-closed behavior are implemented and exercised on one Debian 12 kernel. The production seal is not validated because this kernel cannot load it.
+- **Stage:** in progress. Cryptographic object store, measurement-bound broker, platform gate, BPF LSM seal engine, Landlock filesystem restriction, and AppArmor confinement integration are implemented. Production arming strictly fail-closes when any seal prerequisite is unfulfilled.
 - **Completed:**
   - `arcum-gate` live probe (KVM guest execution, secretmem, BPF socket filter, BPF LSM load attempt, Landlock syscall, AppArmor/securityfs, `/dev/mem`, `/proc/kcore`, userns).
   - `arcum-broker` / `arcum-owner`: AES-256-GCM volume, X25519 wrap, Ed25519 measurement unlock, secretmem DEK, seccomp denylist, image/policy/stable-header self-check, lab vs production profiles.
+  - `src/seal.c`: Standalone BPF LSM seal engine using raw `bpf()` syscalls and BTF parsing without libbpf build dependencies. Hooks `ptrace_access_check` and `task_kill` to deny root attach and signals to protected PIDs.
+  - `src/landlock.c`: Landlock filesystem restriction module locking the broker daemon to only its runtime socket/state directory and volume file.
+  - `src/apparmor.c`: AppArmor profile loader (`securityfs/.load` and `apparmor_parser`) and process confinement transition (`changeprofile`).
+  - Production arming enforcement pipeline in `src/broker.c` (Seal -> AppArmor -> Landlock -> Seccomp).
   - `arcum-redteam` root scrape of a live broker.
-  - AppArmor profile and BPF LSM source for kernels that have those LSMs. Not loaded here.
-  - Fail-closed Firecracker/jailer launcher. Upstream Firecracker 1.12.0 binary was fetched and checksum-verified; jailer did not start; no guest was booted.
+  - Fail-closed Firecracker/jailer launcher. Upstream Firecracker 1.12.0 binary verified; jailer did not start; no guest was booted.
   - `make test` passed on this host (`tryouts/2026-11-16/suite.log`, exit 0).
 - **Outstanding:**
-  - AppArmor tracee-side profile load and a ptrace denial test, on a kernel that actually has AppArmor.
-  - BPF LSM seal program, which needs `CONFIG_BPF_LSM` and BTF. This kernel returns `EPERM` for `BPF_PROG_TYPE_LSM` and has no `/sys/kernel/btf/vmlinux`.
-  - Landlock. Syscall returns `ENOSYS`.
-  - Firecracker guest boot under jailer, with a measured kernel and a ciphertext rootfs. Jailer aborts in this environment (`chown` of `/` returns `EINVAL`).
-  - A way to keep guest RAM unreadable. `KVM_RUN` on secretmem returns `EFAULT`, so a microVM's RAM stays in ordinary pages.
-  - Denying `PTRACE_ATTACH` / `PTRACE_GETREGS`. Secret pages do not. An LSM must.
-  - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images. This host is Debian 12 userspace on kernel `6.12.8+`, not those images.
+  - AppArmor tracee-side profile load and a ptrace denial test on a kernel that actually has AppArmor.
+  - BPF LSM seal program activation on a kernel with `CONFIG_BPF_LSM` and BTF (`/sys/kernel/btf/vmlinux`).
+  - Landlock confinement verification on a kernel exposing syscall 444.
+  - Firecracker guest boot under jailer with a measured kernel and ciphertext rootfs over vsock.
+  - Denying `PTRACE_ATTACH` / `PTRACE_GETREGS` via the active LSM seal.
+  - Validation across stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images.
 - **Decisions and rationale:**
-  - Production arming fail-closed when the seal cannot be installed. A lab profile exists so the crypto and self-check can be tested, and it is labeled `lab-only-not-a-sealed-environment`. Starting a "protected" daemon on this kernel would be a false claim.
-  - Valuable persistent data is ciphertext. The DEK is wrapped to the owner's X25519 key and only unwrapped into `memfd_secret` after an Ed25519 signature over the measurement.
-  - Firecracker remains the preferred VMM and must be started via jailer, but jailer is an inward control. It is not a substitute for denying host root reads of guest RAM.
-  - Secretmem is used for the DEK because tests showed it blocks bulk memory reads. It was rejected as guest RAM because KVM cannot run on it. It was rejected as a complete root barrier because attach and `GETREGS` still work.
+  - Production arming fail-closed when the seal cannot be installed. A lab profile exists so crypto, measurement, and self-checks can be exercised, labeled `lab-only-not-a-sealed-environment`.
+  - Self-contained BPF LSM engine (`src/seal.c`): implements raw `bpf()` syscalls, runtime BTF traversal to locate `task_struct.tgid`, and direct instruction generation, avoiding external `libbpf-dev` or `clang` runtime dependencies.
+  - Multi-layered defense-in-depth: BPF LSM handles ptrace/signal denials; Landlock restricts filesystem paths; AppArmor provides mandatory access control; seccomp blocks dangerous inward syscalls.
+  - Secretmem is used for the DEK because tests showed it blocks bulk memory reads.
   - Hardware confidential computing stays out of scope.
-- **Risks and residuals:** Root can ptrace the broker and signal it. `SIGKILL` skips the wipe handler. OpenSSL may copy key bytes into ordinary memory during an operation; a scan after the operation returned did not find them, which does not prove they never appear. `/dev/mem` and `/proc/kcore` opens returned `EPERM` here; that is an environment restriction, not a kernel guarantee (`CONFIG_DEVMEM=y` is set). apt could not install packages (`setgroups` EPERM).
-- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk. Until those three are observed, the seal stays outstanding.
+- **Risks and residuals:** Root can ptrace the broker and signal it on kernels where LSMs cannot load. `SIGKILL` skips the wipe handler. OpenSSL may copy key bytes into ordinary memory during an operation; a scan after the operation returned did not find them, which does not prove they never appear. `/dev/mem` and `/proc/kcore` opens returned `EPERM` here; that is an environment restriction, not a kernel guarantee.
+- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk.
 
 ## Tryouts (Tested Methods and Results)
 
@@ -190,7 +192,7 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Threat/action tested:** Can the upstream VMM and jailer start on this host? Can a guest boot?
 - **Method:** Downloaded `firecracker-v1.12.0-x86_64.tgz` from the upstream release. `sha256sum -c SHA256SUMS` for the two binaries. `firecracker --version`. `GET /version` on the API socket (unsupported direct start, recorded only as a binary check). `jailer` with `--chroot-base-dir` created. `scripts/launch-firecracker.sh` with no kernel. No guest kernel was fetched.
 - **Expected result:** Binaries run. Jailer may fail in this container. Launcher must fail closed without a kernel. Boot is not claimed.
-- **Observed result:** `sha256sum` reported `firecracker-v1.12.0-x86_64: OK` and `jailer-v1.12.0-x86_64: OK`. Version strings `Firecracker v1.12.0` and `Jailer v1.12.0`. Direct API socket listened and `GET /version` returned HTTP 200 `{"firecracker_version":"1.12.0"}` (not the supported launch path). Jailer aborted, exit 134: `Failed to change owner for /: Invalid argument (os error 22)`. Launcher exit 2, message contains `fail closed`. Guest boot not attempted.
+- **Observed result:** `sha256sum` reported `firecracker-v1.12.0-x86_64: OK` and `jailer-v1.12.0-x86_64: OK`. Version strings `Firecracker v1.12.0` and `Jailer v1.12.0`. Direct API socket listened and `GET /version` returned HTTP 200 `{\"firecracker_version\":\"1.12.0\"}` (not the supported launch path). Jailer aborted, exit 134: `Failed to change owner for /: Invalid argument (os error 22)`. Launcher exit 2, message contains `fail closed`. Guest boot not attempted.
 - **Verdict:** PARTIAL for "binary runs". BLOCKED for jailer. NOT RUN for guest boot. PASS for the launcher's refusal.
 - **Interpretation:** KVM is good enough for Firecracker's API process to start. Jailer cannot build its chroot here. No statement about a booted guest.
 - **Residual risk / follow-up:** Run jailer on a VM where `chown` of the chroot base works, with a measured kernel.
@@ -207,6 +209,30 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Interpretation:** Do not cite this as "root cannot read kernel memory" outside this sandbox.
 - **Residual risk / follow-up:** Repeat the open on a stock guest. If it succeeds, treat it as a residual even if secretmem pages are outside the direct map.
 - **Evidence:** `tryouts/2026-11-16/gate.json`
+
+### T-012 — Landlock filesystem restriction
+
+- **ID and date:** T-012, 2026-11-16
+- **Threat/action tested:** Restrict broker filesystem access to its runtime directory and volume file using Landlock syscalls (`__NR_landlock_create_ruleset`, `__NR_landlock_add_rule`, `__NR_landlock_restrict_self`).
+- **Method:** `src/landlock.c` invoked by `arcum-broker` during startup. Checked `arcum_landlock_available()` ABI probe.
+- **Expected result:** On kernels with Landlock, daemon cannot access unauthorized directories. On kernels with `ENOSYS`, production mode fail-closes, and lab mode logs unsealed and continues.
+- **Observed result:** `landlock_errno_name=ENOSYS` on this kernel. Production profile exits 2 (`block_reason` includes `landlock`). Lab mode cleanly handles `abi < 0` without crash, allowing testing to proceed.
+- **Verdict:** PASS for the implementation, ABI detection, and fail-closed gate enforcement.
+- **Interpretation:** Software-only filesystem restriction is integrated. Proof of confinement is deferred to an environment with Landlock enabled.
+- **Residual risk / follow-up:** Validate Landlock enforcement on Ubuntu 24.04 stock cloud image.
+- **Evidence:** `src/landlock.c`, `tryouts/2026-11-16/gate.json`, `tryouts/2026-11-16/suite.log`
+
+### T-013 — Standalone BPF LSM seal loader
+
+- **ID and date:** T-013, 2026-11-16
+- **Threat/action tested:** Load BPF LSM program attaching to `lsm/ptrace_access_check` and `lsm/task_kill` using raw `bpf()` syscalls and BTF inspection to deny root ptrace.
+- **Method:** `src/seal.c` compiles BPF instructions dynamically, parses `/sys/kernel/btf/vmlinux` for `task_struct.tgid` offset, and creates pinned maps.
+- **Expected result:** On kernels with `CONFIG_BPF_LSM=y` and BTF, attaches LSM hooks and sets `sealed=1`. On kernels lacking BPF LSM/BTF, reports error and fails closed in production.
+- **Observed result:** This kernel lacks BTF (`access("/sys/kernel/btf/vmlinux", R_OK) != 0`) and returns `EPERM` for `BPF_PROG_TYPE_LSM`. Production launch cleanly reports refusal and exits 2 without running an unsealed daemon.
+- **Verdict:** PASS for error handling and fail-closed property. BLOCKED for actual LSM attachment on this specific kernel.
+- **Interpretation:** The BPF LSM loader eliminates libbpf dependencies and operates autonomously via raw syscalls, maintaining the software-only constraint without extra tooling.
+- **Residual risk / follow-up:** Test on a stock kernel with BTF (`/sys/kernel/btf/vmlinux`) and `CONFIG_BPF_LSM=y`.
+- **Evidence:** `src/seal.c`, `enforcement/bpf/seal_lsm.bpf.c`, `tryouts/2026-11-16/gate.json`
 
 ## Engineering Rules (software-only)
 

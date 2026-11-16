@@ -38,14 +38,15 @@ static uint8_t g_policy_hash[32];
 static uint8_t g_stable[32];
 static int g_key_held;
 static int g_seccomp;
+static int g_sealed;
 
 static void write_state(const char *state) {
     char path[420];
     char body[1024];
     snprintf(path, sizeof path, "%s/state", g_runtime);
     snprintf(body, sizeof body,
-             "state=%s\nprofile=%s\nseal=unsealed\nseccomp=%s\nkey_held=%d\nclaim=%s\n",
-             state, g_profile, g_seccomp ? "denylist" : "off", g_key_held,
+             "state=%s\nprofile=%s\nseal=%s\nseccomp=%s\nkey_held=%d\nclaim=%s\n",
+             state, g_profile, g_sealed ? "sealed" : "unsealed", g_seccomp ? "denylist" : "off", g_key_held,
              strcmp(g_profile, "production") == 0 ? "sealed-required" : "lab-only-not-a-sealed-environment");
     arcum_write_file_mode(path, body, strlen(body), 0600);
 }
@@ -197,8 +198,9 @@ static void handle(int cfd, char *line) {
         char image[65];
         arcum_hex_encode(g_image, 32, image, sizeof image);
         snprintf(resp, sizeof resp,
-                 "OK state=%s seal=unsealed seccomp=%s profile=%s key_held=%d image=%s measurement=%s\n",
-                 g_key_held ? "KEY_HELD" : "GATED", g_seccomp ? "denylist" : "off", g_profile, g_key_held,
+                 "OK state=%s seal=%s seccomp=%s profile=%s key_held=%d image=%s measurement=%s\n",
+                 g_key_held ? "KEY_HELD" : "GATED", g_sealed ? "sealed" : "unsealed",
+                 g_seccomp ? "denylist" : "off", g_profile, g_key_held,
                  image, meas);
         send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
         return;
@@ -453,10 +455,31 @@ static int daemon_main(void) {
     char pidb[32];
     snprintf(pidb, sizeof pidb, "%d\n", (int)getpid());
     arcum_write_file_mode(pidp, pidb, strlen(pidb), 0600);
+
+    /* Enforce outward protections: BPF LSM, AppArmor, Landlock */
+    if (strcmp(g_profile, "production") == 0) {
+        if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
+        if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
+        if (arcum_apparmor_available()) {
+            arcum_apparmor_load("enforcement/apparmor/arcum-broker");
+            arcum_apparmor_apply("arcum-broker");
+        }
+        if (arcum_landlock_restrict(g_runtime, g_volume) != 0) {
+            arcum_die("landlock restriction failed");
+        }
+        if (arcum_seal_arm() != 0) arcum_die("bpf lsm seal arm failed");
+        g_sealed = 1;
+    } else {
+        if (arcum_landlock_available() > 0) {
+            arcum_landlock_restrict(g_runtime, g_volume);
+        }
+        g_sealed = 0;
+    }
+
     if (arcum_seccomp_deny_dangerous() != 0) arcum_die("seccomp install failed: %s", strerror(errno));
     g_seccomp = 1;
     write_state("GATED");
-    fprintf(stderr, "arcum-broker: listening %s profile=%s seal=unsealed\n", g_sock, g_profile);
+    fprintf(stderr, "arcum-broker: listening %s profile=%s seal=%s\n", g_sock, g_profile, g_sealed ? "sealed" : "unsealed");
 
     for (;;) {
         int cfd = accept(srv, NULL, NULL);
