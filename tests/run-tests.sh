@@ -239,6 +239,48 @@ mkdir -p "$TMP/run"
 pass "volume created"
 
 cp "$ROOT/enforcement/policy.manifest" "$TMP/policy"
+
+echo "== actual broker-test + owner CLI authenticated STATUS fixture =="
+mkdir -p "$TMP/run-auth"
+"$BIN/arcum-broker" init --runtime "$TMP/run-auth" --volume "$TMP/vol-auth" --ed-pub "$ED" --x-pub "$XP" >/dev/null
+"$BIN/arcum-broker-test" daemon --runtime "$TMP/run-auth" --volume "$TMP/vol-auth" \
+    --policy "$TMP/policy" --profile lab --auth-test \
+    >"$TMP/run-auth.broker.log" 2>&1 &
+DAEMON=$!
+if ! wait_sock "$TMP/run-auth"; then
+    cat "$TMP/run-auth.broker.log" >&2 || true
+    fail "lab authenticated fixture did not listen"
+fi
+[[ -f "$TMP/run-auth/broker-auth-pin.hex" ]] || fail "missing lab enrollment pin"
+AUTH_PIN=$(cat "$TMP/run-auth/broker-auth-pin.hex")
+AUTH_MEAS=$("$BIN/arcum-broker-test" client --runtime "$TMP/run-auth" measure |
+    sed -n 's/.*measurement=\([0-9a-f]\{64\}\).*/\1/p')
+[[ ${#AUTH_MEAS} -eq 64 ]] || fail "lab fixture did not report measurement"
+"$BIN/arcum-owner" auth-status --runtime "$TMP/run-auth" --owner "$TMP/owner" \
+    --broker-pin "$AUTH_PIN" --expect "$AUTH_MEAS" >"$TMP/auth-status.out"
+grep -q "authenticated=test-only" "$TMP/auth-status.out" || fail "authenticated STATUS failed"
+BAD_AUTH_PIN="0${AUTH_PIN:1}"
+[[ "${AUTH_PIN:0:1}" == "0" ]] && BAD_AUTH_PIN="1${AUTH_PIN:1}"
+set +e
+"$BIN/arcum-owner" auth-status --runtime "$TMP/run-auth" --owner "$TMP/owner" \
+    --broker-pin "$BAD_AUTH_PIN" --expect "$AUTH_MEAS" >"$TMP/auth-bad-pin.out" 2>&1
+bad_pin_rc=$?
+set -e
+[[ "$bad_pin_rc" -ne 0 ]] || fail "auth-status accepted substituted broker pin"
+BAD_AUTH_MEAS="0${AUTH_MEAS:1}"
+[[ "${AUTH_MEAS:0:1}" == "0" ]] && BAD_AUTH_MEAS="1${AUTH_MEAS:1}"
+set +e
+"$BIN/arcum-owner" auth-status --runtime "$TMP/run-auth" --owner "$TMP/owner" \
+    --broker-pin "$AUTH_PIN" --expect "$BAD_AUTH_MEAS" >"$TMP/auth-bad-measure.out" 2>&1
+bad_meas_rc=$?
+set -e
+[[ "$bad_meas_rc" -ne 0 ]] || fail "auth-status accepted substituted measurement"
+"$BIN/arcum-owner" auth-status --runtime "$TMP/run-auth" --owner "$TMP/owner" \
+    --broker-pin "$AUTH_PIN" --expect "$AUTH_MEAS" >"$TMP/auth-retry.out"
+grep -q "authenticated=test-only" "$TMP/auth-retry.out" || fail "healthy auth retry failed"
+stop_daemon
+pass "actual owner and lab broker exchange signed encrypted STATUS; forged pin/measure denied"
+
 start_daemon "$TMP/run" "$TMP/vol" "$TMP/policy"
 pass "lab daemon listening (unsealed)"
 
