@@ -34,6 +34,14 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 - Required controls: pre-pinned broker signing identity provisioned before adversarial root, fresh challenge proof, AEAD-protected request/response, replay defense, and matching server/client key confirmation. No claim of protection until independently tested.
 
 
+## `ephemeral_broker_identity` (pre-arming secret object)
+
+- Private Ed25519 seed: generated before hostile root access and placed in an anonymous-to-userspace `memfd_secret` mapping; FD closed immediately to prevent `pidfd_getfd` duplication. No persistent private-key file is created by `src/broker_identity.c`.
+- Public Ed25519 key: released for **trusted owner pinning before arming only**. Its provenance must be authenticated independently of the potentially hostile socket it will later protect.
+- `PR_SET_DUMPABLE=0` and zero core limit applied. Test T-046 confirms these primitive behaviors locally. No actual protected daemon lifecycle is integrated yet.
+- If the process exits or identity is wiped, operator must enroll a new pin. Persistence without a trusted hardware key store is not assumed.
+- Residual: root with ptrace capability can still observe signing intermediates or force the process to disclose memory; both BPF LSM and AppArmor enforcement plus self-protection need successful root-adversarial validation.
+
 ## `owner_channel` (experimental runtime protocol objects)
 
 - A pre-pinned broker Ed25519 identity is required; the private key must not remain on a root-readable file after arming. **No live broker identity has been provisioned yet.**
