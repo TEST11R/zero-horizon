@@ -13,6 +13,16 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Authenticated encrypted-volume index tamper regression
+
+```sh
+make test-volume-integrity
+```
+
+This target compiles a dedicated test linked to the real `src/volume.c`, `src/crypto.c`, `src/aead.c` and `src/util.c`. It creates temporary owner keys and an encrypted volume, authenticates the empty and populated indexes, then edits the on-disk index length and tag/ciphertext bytes. The expected result is `AR_INTEGRITY` for both GET and PUT, followed by successful GET once original authenticated header bytes are restored.
+
+The program returns 77 (BLOCKED) if the kernel does not expose the secretmem scratch required by Arcum's AES implementation. CI saves `volume-index-integrity.log` and distinguishes PASS, FAIL and BLOCKED. The source-equivalent unit test of the index guard passed under UBSan on Linux 6.18.57 (T-057); the actual repo-linked command and supported Ubuntu/Debian jobs have **not run**.
+
 ## Landlock layout requirement and focused regression
 
 Keep the runtime directory separate from both the encrypted volume and the policy manifest. Files must be existing, distinct regular inodes; do not use symlinks, hardlinks to each other, or store either file below the writable runtime tree. The previous parent-directory volume write permission is removed by design.
