@@ -89,6 +89,10 @@ echo "== owner channel canonical challenge transcript =="
 "$BIN/arcum-owner-channel-test" | grep -q "PASS channel transcript"
 pass "owner session transcript deterministic and challenge-bound (signature not yet implemented)"
 
+echo "== encrypted owner channel frame adversarial regression =="
+"$BIN/arcum-channel-frame-test" | grep -q "PASS channel frames"
+pass "transcript-bound AEAD framing denies replay, reflection, tamper and key mismatch"
+
 echo "== production RPC ownership boundary =="
 "$BIN/arcum-rpc-policy-test" | grep -q "PASS rpc policy"
 pass "production GET/PUT/UNLOCK denied until authenticated owner channel exists"
