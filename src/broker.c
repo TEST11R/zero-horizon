@@ -11,6 +11,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
@@ -588,6 +589,16 @@ static int daemon_main(void) {
          * this file after an adversarial host-root phase has begun. */
         if (arcum_write_file_mode(path, pin, strlen(pin), 0600) != 0)
             arcum_die("write test enrollment public key");
+        /* Trusted pre-arm TEST artifact only; unlike a plaintext MEASURE
+         * RPC it is never served from the authenticated fixture socket.
+         * A root adversary could replace this file: do not use it after
+         * the trusted enrollment phase or in production. */
+        char measurement[65];
+        if (measurement_hex(measurement) != 0)
+            arcum_die("test enrollment measurement");
+        snprintf(path, sizeof path, "%s/broker-auth-measurement.hex", g_runtime);
+        if (arcum_write_file_mode(path, measurement, strlen(measurement), 0600) != 0)
+            arcum_die("write test measurement");
     }
 #endif
     snprintf(g_sock, sizeof g_sock, "%s/broker.sock", g_runtime);
@@ -645,15 +656,24 @@ static int daemon_main(void) {
         }
 #ifdef ARCUM_TEST_HOOKS
         if (g_auth_test) {
-            unsigned char first = 0;
-            ssize_t peek;
-            do { peek = recv(cfd, &first, 1, MSG_PEEK); }
-            while (peek < 0 && errno == EINTR);
-            if (peek == 1 && first == 'A') {
-                handle_authenticated_status_test(cfd);
-                close(cfd);
-                continue;
+            /* Auth-test is a STRICT binary-only fixture. Never silently
+             * downgrade to legacy plaintext commands on this socket.
+             * A stalled client must not hold the single-threaded broker
+             * accept loop open indefinitely. */
+            struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
+            if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO,
+                           &timeout, sizeof timeout) == 0 &&
+                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO,
+                           &timeout, sizeof timeout) == 0) {
+                unsigned char first = 0;
+                ssize_t peek;
+                do { peek = recv(cfd, &first, 1, MSG_PEEK); }
+                while (peek < 0 && errno == EINTR);
+                if (peek == 1 && first == 'A')
+                    handle_authenticated_status_test(cfd);
             }
+            close(cfd);
+            continue;
         }
 #endif
         size_t cap = 700000;
