@@ -1,5 +1,17 @@
 # Arming
 
+## T-060–T-062 client and AppArmor regression commands
+
+```sh
+make test-portable
+bin/arcum-owner-reply-test
+bin/arcum-apparmor-label-test
+```
+
+The first test verifies exact, length-delimited SESSION and UNLOCK replies and denial of forged success prefixes, hidden NUL bytes and mismatched measurements. The second tests the *pure* AppArmor enforcement-label readback parser, including exact profile identity, `(enforce)` mode, permitted terminal NUL and refusal of extra or unrelated tokens. Both are included in the main test runner. The local owner-reply test passed on the **exact committed** parser and test source files under GCC UBSan; the AppArmor label function passed a **source-equivalent** local compile/run. `make test-portable` from a complete GitHub checkout was NOT RUN here.
+
+Do not copy the owner private key onto the broker VPS in a real deployment. T-059 deliberately used an owner key file inside the guest solely for its boot harness. A broker pin first obtained from the untrusted host after hostile-root access does not constitute secure enrollment. No Firecracker jail or root-resistant BPF link-detachment result is established by these parser tests.
+
 ## Order
 
 1. `arcum-owner keygen --out OWNER_DIR`
