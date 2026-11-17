@@ -75,7 +75,7 @@ Run `make` to build the following additional non-production test binaries:
 
 `make test-portable` includes the unprivileged relay test; `make test` includes the kernel-dependent identity and enrolled tests with explicit BLOCKED outcomes. Local sandbox T-046–T-048 were tested using source-equivalent C modules and OpenSSL EVP shims; the full GitHub checkout has not yet been compiled on a target distro kernel.
 
-**No persistent private broker key** is created by these prototypes. The real `arcum-broker` daemon and `arcum-owner` CLI still do not perform pre-arm pin enrollment or invoke the new auth protocol. Production arming remains disabled by the explicit `owner-channel-required` gate. A root-readable identity private key on disk would break this security objective; do not introduce one to speed up deployment.
+**Broker identity:** the production daemon generates an Ed25519 key in `memfd_secret`, closes the fd, and writes only `broker-identity.pub` plus `broker-measurement.hex`. There is no private key file. `arcum-owner auth-unlock` requires `--broker-pin` and `--expect` from the operator. Reading those files after a host-root adversary is present is not enrollment. T-059 read them inside the same guest boot, which is a trusted operator, and recorded that limit.
 
 ## Tested socket handshake (not production arming)
 
@@ -93,11 +93,11 @@ and `arcum-handshake-simulation` (combined Ed25519, X25519 and authenticated req
 
 These tests exercise cryptographic primitives only. They do not create an authenticated AF_UNIX service. The socket's original legacy handlers remain available only in `lab`; **all** legacy production RPC commands are denied, including `SESSION` and `ZERO` (T-042). Production arm remains disabled until the broker identity can be pinned before hostile root, its private key remains protected after arming, and both sides run a verified authenticated channel with encrypted commands and responses.
 
-## Current production stop condition
+## Production arm
 
-This engineering revision intentionally **does not arm production**. The previous protocol could return plaintext to an untrusted local client and accept a session public key without authenticating the broker. `arcum-broker arm --profile production` and `daemon --profile production` now return 2 with `owner-channel-required` (unless kernel capability checks already refuse). The function `arcum_production_owner_channel_ready()` returns false; it must only be enabled after owner-pinned broker identity, authenticated key agreement and AEAD request/response framing are implemented and tested.
+Plaintext production RPC stays denied. `arm --profile production` and the daemon proceed only when the kernel probe passes. The daemon then requires the pinned handshake before `SESSION` or `UNLOCK`. `arcum_production_owner_channel_ready()` returns true because that is the code path, not because every host is sealed. On this sandbox the probe still refuses production (`bpf-lsm` and the rest). T-059 is the guest where the probe passed and `auth-unlock` reached `KEY_HELD`.
 
-Use `lab` for earlier functionality and tests. A mode-`0600` socket does not exclude host root. Do not use lab for real confidential workloads.
+Use `lab` for the old plaintext RPC. A mode-`0600` socket does not exclude host root. Do not use lab for a confidential workload.
 
 ## States
 

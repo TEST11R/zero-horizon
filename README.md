@@ -45,7 +45,31 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-17, twenty-fifth implementation revision (authenticated index and least-privilege GET)
+## Checkpoint — 2026-11-18, twenty-sixth implementation revision (production owner channel on the sealed guest)
+
+- **Stage:** production arm is no longer a hard `owner-channel-required` stop. The broker generates an ephemeral Ed25519 identity in a closed-fd `memfd_secret` page, publishes only the public pin and measurement, refuses every plaintext production command, and serves `SESSION`/`UNLOCK` only after `arcum_handshake_broker`. A Debian 6.1 guest reached `KEY_HELD` on that path (T-059). This host is still not a sealed environment. No Firecracker microVM was started. The owner private key used by the harness was a file on the guest disk.
+- **Completed:**
+  - Integrated the branch handshake (`src/secure_handshake.c`, channel frames, broker identity) into `arcum-broker` and `arcum-owner auth-unlock`. `arcum_rpc_command_allowed` still denies plaintext production verbs. `arcum_production_owner_channel_ready` is true because that path is what the daemon runs, not because this kernel is sealed.
+  - AppArmor load no longer treats a raw securityfs write as success. The guest parser loaded `enforcement/apparmor/arcum-broker` and the broker read back `arcum-broker (enforce)`.
+  - BPF map freeze runs before the AppArmor transition. Under the enforcing profile, `bpf(2)` returned `EPERM` and `seal_arm` could not freeze (first T-059 attempt). After the reorder, the daemon logged `map state frozen` and then entered the profile.
+  - Landlock exact-inode policy outside `/run` (`/arcum/policy.manifest`, `/vol/volume`) restricted the guest broker.
+  - Host `make test-portable` and `make test-auth-lab` passed on this sandbox, including the forked handshake, the relay substitution test, and the lab broker/owner STATUS fixture. Two handshake tests had omitted `arcum_crypto_init()` and segfaulted on the real `dlopen` crypto; that call was added. They are not a production seal.
+- **Outstanding:**
+  - This host (`6.12.8+`, `CONFIG_SECURITY` off) still cannot seal. `production_capable` stays false here.
+  - Outer-host root can read the QEMU guest's RAM. The guest is not a Firecracker jail.
+  - Guest root who reads `/owner/ed25519.priv` can complete `auth-unlock`. The bad-pin result only shows a wrong pin fails. The pin file is written by the broker into the runtime during the same boot; it is not an out-of-band enrollment onto another machine.
+  - BPF link detach, `force_sig`, and a `GET` trace under the seal were not run. `SIGKILL` was denied with errno 13 (`EACCES`) and the broker stayed alive; that does not identify which layer returned the errno.
+  - Stock Ubuntu 22.04/24.04 and Debian 12 as this machine's own kernel.
+- **Decisions and rationale:**
+  - Do not leave production permanently refused once the channel the branch asked for is actually on the accept path. Do not treat readiness as a seal of this host.
+  - Freeze maps before AppArmor. The profile is a useful confinement, and it also blocks the broker's own later `bpf(2)`.
+  - Keep plaintext production RPC denied. Lab keeps the old verbs, explicitly not a seal.
+- **Risks and residuals:** same-kernel root, hypervisor, snapshots, console, pre-arm compromise, guest RAM on the outer host, owner key at rest on the same machine, BPF link teardown, index rollback of a previously valid ciphertext.
+- **Next checkpoint:** enroll the broker pin from outside the adversary machine, then repeat `KEY_HELD` plus attach denial on a stock host kernel rather than under QEMU. Record link detach on a disposable guest.
+
+Previous revision, kept as history:
+
+### Checkpoint — 2026-11-17, twenty-fifth implementation revision (authenticated index and least-privilege GET)
 
 - **Stage:** implemented cryptographic channel primitives with isolated sandbox tests; NOT integrated into production RPC. The **current branch refuses production arming** with `owner-channel-required`. The historical Debian 6.1 guest `KEY_HELD` and root-attach denial (T-025) were from an earlier revision and do not validate today's production build. Ubuntu/Debian stock host validation remains outstanding.
 - **Completed:**
@@ -109,6 +133,22 @@ Distinguish a successful test execution from a successful security result. A tes
 ## Tryouts (Tested Methods and Results)
 
 Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) userspace, kernel `6.12.8+` `#1 SMP` x86_64, `/dev/kvm` present, KVM API 12, nested VMX (`hypervisor` flag set). uid 0. `securityfs` mount and `bpffs` mount return `EPERM`. `apt-get update` fails with `setgroups (Operation not permitted)`. Not a stock cloud image. Do not generalize.
+
+### T-059 — Production owner channel, AppArmor enforce, frozen seal, guest KEY_HELD
+
+- **ID and date:** T-059, 2026-11-18
+- **Target:** QEMU 7.2.22, KVM, Debian `linux-image-6.1.0-50-cloud-amd64` (`6.1.176-1`), 1024 MiB, `secretmem.enable=1`, nested `kvm-intel`. Not this host's kernel. Firecracker and jailer v1.12.1 were on `PATH` inside the guest and were not started.
+- **Threat/action tested:** After a production arm, can guest root (a) plaintext `SESSION`, (b) `auth-unlock` with a zero broker pin, (c) `auth-unlock` with the broker's published pin and the owner key, (d) `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL`.
+- **Method:** `src/guest_boot.c` pid 1. Broker identity in `memfd_secret`, public pin and measurement written under `/run` before the profile transition. Policy `/arcum/policy.manifest` (outside the writable runtime). Volume `/vol/volume`. AppArmor parser 3.0.8 in the initrd. `apparmor_parser -r` then read back `attr/apparmor/current`. BPF maps frozen before that transition.
+- **Expected result:** Plaintext refused. Wrong pin fails and the broker stays up. Right pin reaches `KEY_HELD`. Attach and signal do not kill or attach. This does not seal the outer host.
+- **Observed result:** One line from `/tmp/guest-channel4.log`, copied to the evidence file:
+  `RESULT {"devkvm":true,"mod_irq":0,"mod_kvm":0,"mod_intel":0,"keygen":0,"init":0,"arm":0,"lsm":"lockdown,capability,landlock,yama,apparmor,tomoyo,bpf","init_err":"OK volume=/vol/volume","arm_err":"OK profile=production capable=1","state":"state=KEY_HELD profile=production seal=sealed seccomp=denylist key_held=1 claim=sealed-required","daemon_err":"... SEALED — LSM links active; map state frozen ... enforcing profile verified: arcum-broker (enforce) ... filesystem restricted to runtime, volume inode and read-only policy ... listening /run/broker.sock profile=production seal=sealed","plain":0,"plain_resp":"ERR owner-channel-required","badpin":1,"unlock":0,"unlock_err":"OK state=KEY_HELD","apparmor_current":"arcum-broker (enforce)","apparmor_enforce":true,"attach":1,"pvm":1,"sigkill":13,"broker_alive":true}`
+  Earlier boots of the same tree, before the fixes, exited 1: AppArmor readback `EACCES` on `thread-self`, then `BPF_MAP_FREEZE` `EPERM` while already in the enforcing profile. Those are failures of those builds, not of this result.
+  Same sandbox, host kernel, not the guest: `make test-portable` printed PASS for rpc policy, channel transcript, owner auth, frames, handshake simulation, AF_UNIX frames, forked handshake, relay MITM, owner CLI auth-status, and Landlock layout. `make test-auth-lab` printed `PASS actual lab broker/owner authenticated STATUS; legacy downgrade, fake pin and measurement rejected`.
+- **Verdict:** PASS for this guest build: plaintext denial, bad-pin denial, authenticated `KEY_HELD`, AppArmor `(enforce)`, Landlock, frozen-map log line, `PTRACE_ATTACH` errno 1, `process_vm_readv` errno 1, `SIGKILL` errno 13, broker still alive. PASS for the host portable/auth-lab commands as regressions only. Not a PASS for sealing this host or for hiding guest RAM from outer root.
+- **Interpretation:** The channel is on the production accept path and the older guest seal still holds with the branch's map freeze, exact-inode Landlock, and a real enforcing AppArmor profile. Errno 13 on `SIGKILL` is denial, not delivery. It does not prove which LSM returned it.
+- **Residual risk / follow-up:** Owner private key file on the guest disk. Pin file written by the broker and read in the same boot. No link-detach test. No `GET` under the seal. Outer host root can read QEMU RAM. This host still has no BPF LSM.
+- **Evidence:** `tryouts/2026-11-18/guest-channel.log`
 
 ### T-001 — Platform gate and KVM guest execution
 

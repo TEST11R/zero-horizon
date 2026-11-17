@@ -29,6 +29,7 @@ static int one(int mode) {
     }
     uint8_t owner_pub[32], owner_priv[32], broker_pub[32], broker_priv[32];
     uint8_t decoy_pub[32], decoy_priv[32];
+    if (arcum_crypto_init() != 0) return 1;
     if (arcum_ed25519_keygen(owner_pub, owner_priv) ||
         arcum_ed25519_keygen(broker_pub, broker_priv) ||
         arcum_ed25519_keygen(decoy_pub, decoy_priv)) return 1;

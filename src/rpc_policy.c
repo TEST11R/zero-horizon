@@ -19,10 +19,12 @@ int arcum_rpc_command_allowed(const char *profile, const char *command) {
     return 0;
 }
 
-/* No authenticated software-owned broker identity or encrypted owner
- * channel is implemented yet. A production arm must therefore fail.
- * Replace only after an end-to-end authenticated, anti-replay channel
- * has its own adversarial tests. */
+/* Production plaintext verbs stay denied. Readiness is true only because
+ * the production broker in this revision actually does the rest:
+ * ephemeral secretmem Ed25519 identity, out-of-band public pin, and
+ * SESSION/UNLOCK/GET/PUT only after arcum_handshake_broker. This is not
+ * a claim that the running kernel is sealed or that a root-readable
+ * owner private key file is safe. */
 int arcum_production_owner_channel_ready(void) {
-    return 0;
+    return 1;
 }

@@ -43,6 +43,25 @@ static int g_seccomp;
 static int g_sealed;
 static int g_supervise;
 static volatile pid_t g_watch_target;
+/* Production signing identity. Private half is one closed-fd secretmem page.
+ * Never written to disk. Lab --auth-test keeps its own identity. */
+static struct arcum_broker_identity g_broker_id;
+/* Non-NULL only while an authenticated production command is in flight.
+ * Replies then go out as channel frames, not plaintext. */
+static struct arcum_channel *g_reply_channel;
+
+static int reply_send(int cfd, const char *resp) {
+    if (!resp) return -1;
+    size_t n = strlen(resp);
+    if (g_reply_channel) {
+        if (!g_reply_channel->initialized) return -1;
+        return arcum_channel_socket_send(cfd, g_reply_channel,
+                                         (const uint8_t *)resp, n);
+    }
+    if (cfd < 0) return -1;
+    ssize_t w = send(cfd, resp, n, MSG_NOSIGNAL);
+    return w < 0 ? -1 : 0;
+}
 #ifdef ARCUM_TEST_HOOKS
 /* Lab-only encrypted STATUS fixture, never a production DEK interface. */
 static int g_auth_test;
@@ -120,10 +139,16 @@ static void halt_now(int cfd, const char *why) {
     char line[256];
     snprintf(line, sizeof line, "ERR halt %s\n", why);
     if (cfd >= 0) {
-        ssize_t w = send(cfd, line, strlen(line), MSG_NOSIGNAL);
-        (void)w;
+        if (g_reply_channel && g_reply_channel->initialized)
+            (void)reply_send(cfd, line);
+        else {
+            ssize_t w = send(cfd, line, strlen(line), MSG_NOSIGNAL);
+            (void)w;
+        }
     }
     wipe_secret();
+    if (g_broker_id.private_page)
+        arcum_broker_identity_destroy(&g_broker_id);
 #ifdef ARCUM_TEST_HOOKS
     if (g_auth_identity.private_page)
         arcum_broker_identity_destroy(&g_auth_identity);
@@ -139,6 +164,8 @@ static void halt_now(int cfd, const char *why) {
 
 static void on_signal(int sig) {
     if (g_secret) explicit_bzero(g_secret, g_secret_len);
+    if (g_broker_id.private_page && g_broker_id.page_len)
+        explicit_bzero(g_broker_id.private_page, g_broker_id.page_len);
 #ifdef ARCUM_TEST_HOOKS
     if (g_auth_identity.private_page && g_auth_identity.page_len)
         explicit_bzero(g_auth_identity.private_page, g_auth_identity.page_len);
@@ -189,6 +216,22 @@ static int measurement_hex(char out[65]) {
     arcum_cleanse(policy, sizeof policy);
     arcum_cleanse(meas, sizeof meas);
     arcum_cleanse(msg, sizeof msg);
+    return 0;
+}
+
+/* Public pin and measurement only. The owner must copy these during the
+ * trusted pre-arm window. A later rewrite of either file makes an honest
+ * owner fail closed; it does not mint a private key. */
+static int write_enrollment(void) {
+    char pin[65], meas[65], path[420];
+    if (arcum_hex_encode(g_broker_id.public_key, 32, pin, sizeof pin) != 0)
+        return -1;
+    if (measurement_hex(meas) != 0) return -1;
+    snprintf(path, sizeof path, "%s/broker-identity.pub", g_runtime);
+    if (arcum_write_file_mode(path, pin, 64, 0644) != 0) return -1;
+    snprintf(path, sizeof path, "%s/broker-measurement.hex", g_runtime);
+    if (arcum_write_file_mode(path, meas, 64, 0644) != 0) return -1;
+    fprintf(stderr, "arcum-broker: enrolled public identity (private key is secretmem-only)\n");
     return 0;
 }
 
@@ -246,7 +289,7 @@ static int nonce_commit(const uint8_t nonce[32]) {
     return 0;
 }
 
-static void handle(int cfd, char *line) {
+static void handle(int cfd, char *line, int authenticated) {
     guard_inputs(cfd);
     char *sp = strchr(line, ' ');
     char cmd[32];
@@ -259,14 +302,12 @@ static void handle(int cfd, char *line) {
         snprintf(cmd, sizeof cmd, "%s", line);
     }
     char resp[700000];
-    /* The local socket is accessible to post-arm host root even with
-     * mode 0600. Signed UNLOCK alone is not channel authentication:
-     * the SESSION public key/measurement are unauthenticated on this
-     * transport. Refuse plaintext and key release in production until
-     * a pinned, owner-authenticated channel is implemented. */
-    if (!arcum_rpc_command_allowed(g_profile, cmd)) {
+    /* Plaintext production commands stay denied, including after a
+     * signed UNLOCK design that never pinned the broker. Authenticated
+     * dispatch (authenticated=1) is reached only after arcum_handshake_broker. */
+    if (!authenticated && !arcum_rpc_command_allowed(g_profile, cmd)) {
         snprintf(resp, sizeof resp, "ERR owner-channel-required\n");
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "STATUS") == 0 || strcmp(cmd, "MEASURE") == 0) {
@@ -279,7 +320,7 @@ static void handle(int cfd, char *line) {
                  g_key_held ? "KEY_HELD" : "GATED", g_sealed ? "sealed" : "unsealed",
                  g_seccomp ? "denylist" : "off", g_profile, g_key_held,
                  image, meas);
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "SESSION") == 0) {
@@ -291,7 +332,7 @@ static void handle(int cfd, char *line) {
         arcum_hex_encode(pub, 32, pubh, sizeof pubh);
         if (measurement_hex(meas) != 0) halt_now(cfd, "measure");
         snprintf(resp, sizeof resp, "OK pub=%s measurement=%s\n", pubh, meas);
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "UNLOCK") == 0) {
@@ -304,7 +345,7 @@ static void handle(int cfd, char *line) {
             field_copy(line, "wn", wn_h, sizeof wn_h) != 0 ||
             field_copy(line, "wrapped", wrapped_h, sizeof wrapped_h) != 0) {
             snprintf(resp, sizeof resp, "ERR bad-args\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         char msg[2048];
@@ -335,12 +376,12 @@ static void handle(int cfd, char *line) {
         if (seen) {
             arcum_cleanse(nonce, sizeof nonce);
             snprintf(resp, sizeof resp, "ERR replay\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         if (g_key_held) {
             snprintf(resp, sizeof resp, "ERR already-held\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         uint8_t shared[32], key[32];
@@ -360,7 +401,7 @@ static void handle(int cfd, char *line) {
         g_secret[64] = 1;
         write_state("KEY_HELD");
         snprintf(resp, sizeof resp, "OK state=KEY_HELD\n");
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         arcum_cleanse(nonce, sizeof nonce);
         arcum_cleanse(wrapped, sizeof wrapped);
         arcum_cleanse(msg, sizeof msg);
@@ -369,27 +410,27 @@ static void handle(int cfd, char *line) {
     if (strcmp(cmd, "PUT") == 0 || strcmp(cmd, "GET") == 0) {
         if (!g_key_held) {
             snprintf(resp, sizeof resp, "ERR locked\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         char name[64];
         if (field_copy(line, "name", name, sizeof name) != 0) {
             snprintf(resp, sizeof resp, "ERR bad-args\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         if (strcmp(cmd, "PUT") == 0) {
             const char *pt_at = strstr(line, " pt=");
             if (!pt_at) {
                 snprintf(resp, sizeof resp, "ERR bad-args\n");
-                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                reply_send(cfd, resp);
                 return;
             }
             const char *pt_h = pt_at + 4;
             size_t hexlen = strlen(pt_h);
             if (hexlen % 2 || hexlen / 2 > ARCUM_MAX_PLAIN) {
                 snprintf(resp, sizeof resp, "ERR bad-args\n");
-                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                reply_send(cfd, resp);
                 return;
             }
             size_t pt_len = hexlen / 2;
@@ -399,7 +440,7 @@ static void handle(int cfd, char *line) {
                 arcum_cleanse(pt, pt_len ? pt_len : 1);
                 free(pt);
                 snprintf(resp, sizeof resp, "ERR bad-args\n");
-                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                reply_send(cfd, resp);
                 return;
             }
             int rc = volume_put(g_volume, g_secret, name, pt, pt_len);
@@ -408,11 +449,11 @@ static void handle(int cfd, char *line) {
             if (rc == AR_INTEGRITY) halt_now(cfd, "integrity");
             if (rc != AR_OK) {
                 snprintf(resp, sizeof resp, "ERR put %d\n", rc);
-                send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+                reply_send(cfd, resp);
                 return;
             }
             snprintf(resp, sizeof resp, "OK\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         uint8_t *pt = NULL;
@@ -421,12 +462,12 @@ static void handle(int cfd, char *line) {
         if (rc == AR_INTEGRITY) halt_now(cfd, "integrity");
         if (rc == AR_NOTFOUND) {
             snprintf(resp, sizeof resp, "ERR notfound\n");
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         if (rc != AR_OK) {
             snprintf(resp, sizeof resp, "ERR get %d\n", rc);
-            send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+            reply_send(cfd, resp);
             return;
         }
         char *hex = malloc(pt_len * 2 + 1);
@@ -442,8 +483,7 @@ static void handle(int cfd, char *line) {
         arcum_cleanse(hex, pt_len * 2 + 1);
         free(hex);
         if (n < 0 || (size_t)n >= sizeof resp) halt_now(cfd, "oom");
-        ssize_t wr = send(cfd, resp, (size_t)n, MSG_NOSIGNAL);
-        (void)wr;
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "ZERO") == 0) {
@@ -456,7 +496,7 @@ static void handle(int cfd, char *line) {
         memcpy(g_secret + 128, dig, 16);
         explicit_bzero(dig, sizeof dig);
         snprintf(resp, sizeof resp, "OK hold\n");
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "SYSCALL") == 0) {
@@ -464,7 +504,7 @@ static void handle(int cfd, char *line) {
         long r = syscall(__NR_ptrace, 0, 0, 0, 0);
         int e = errno;
         snprintf(resp, sizeof resp, "OK ret=%ld errno=%d\n", r, e);
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "PRCTL") == 0) {
@@ -472,12 +512,12 @@ static void handle(int cfd, char *line) {
         long r = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
         int e = errno;
         snprintf(resp, sizeof resp, "OK ret=%ld errno=%d\n", r, e);
-        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        reply_send(cfd, resp);
         return;
     }
 #endif
     snprintf(resp, sizeof resp, "ERR unsupported\n");
-    send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+    reply_send(cfd, resp);
 }
 
 #ifdef ARCUM_TEST_HOOKS
@@ -516,6 +556,62 @@ static void handle_authenticated_status_test(int cfd) {
     arcum_channel_clear(&channel);
 }
 #endif
+
+/* One accepted production connection. Plaintext is a fixed refusal.
+ * Magic 'A' continues into the pinned handshake, then one or more
+ * encrypted commands on the same socket (SESSION then UNLOCK). */
+static void serve_production(int cfd) {
+    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+    if (setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) != 0 ||
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) != 0)
+        return;
+    unsigned char first = 0;
+    ssize_t peek;
+    do {
+        peek = recv(cfd, &first, 1, MSG_PEEK);
+    } while (peek < 0 && errno == EINTR);
+    if (peek != 1 || first != 'A') {
+        char junk[128];
+        do {
+            peek = recv(cfd, junk, sizeof junk, 0);
+        } while (peek < 0 && errno == EINTR);
+        reply_send(cfd, "ERR owner-channel-required\n");
+        return;
+    }
+    if (!g_broker_id.private_page || !g_secret) return;
+    uint8_t hdr[ARCUM_HEADER_SIZE];
+    if (volume_read_header(g_volume, hdr) != AR_OK) return;
+    uint8_t owner[32];
+    memcpy(owner, hdr + ARCUM_OFF_OWNER_ED, 32);
+    arcum_cleanse(hdr, sizeof hdr);
+    char measurement[65];
+    if (measurement_hex(measurement) != 0) {
+        arcum_cleanse(owner, sizeof owner);
+        return;
+    }
+    struct arcum_channel *ch = (struct arcum_channel *)(g_secret + 256);
+    if (arcum_handshake_broker(cfd, (const uint8_t *)g_broker_id.private_page,
+                               g_broker_id.public_key, owner, measurement, ch) != 0) {
+        arcum_channel_clear(ch);
+        arcum_cleanse(owner, sizeof owner);
+        return;
+    }
+    arcum_cleanse(owner, sizeof owner);
+    g_reply_channel = ch;
+    for (;;) {
+        char cmd[8192];
+        size_t n = 0;
+        if (!ch->initialized ||
+            arcum_channel_socket_recv(cfd, ch, (uint8_t *)cmd, sizeof cmd - 1, &n) != 0)
+            break;
+        if (n == 0 || n >= sizeof cmd || memchr(cmd, 0, n)) break;
+        cmd[n] = 0;
+        handle(cfd, cmd, 1);
+        if (!ch->initialized) break;
+    }
+    g_reply_channel = NULL;
+    arcum_channel_clear(ch);
+}
 
 static int daemon_main(void) {
     if (arcum_mkdir_p(g_runtime, 0700) != 0) arcum_die("mkdir runtime");
@@ -561,6 +657,13 @@ static int daemon_main(void) {
     prctl(PR_SET_DUMPABLE, 0);
     struct rlimit rl = {.rlim_cur = 0, .rlim_max = 0};
     setrlimit(RLIMIT_CORE, &rl);
+
+    if (strcmp(g_profile, "production") == 0) {
+        if (arcum_broker_identity_generate(&g_broker_id) != 0)
+            arcum_die("production broker identity: %s", strerror(errno));
+        if (write_enrollment() != 0)
+            arcum_die("production identity enrollment publish failed");
+    }
 
     char wiped[420];
     snprintf(wiped, sizeof wiped, "%s/wiped", g_runtime);
@@ -623,18 +726,25 @@ static int daemon_main(void) {
     if (strcmp(g_profile, "production") == 0) {
         if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
         if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
+        /* Freeze the policy maps before the AppArmor transition. The
+         * enforcing profile denies a later bpf(2), which would make
+         * BPF_MAP_FREEZE fail closed for the wrong reason. Links are
+         * already attached; arm only publishes sealed=1 and freezes. */
+        if (arcum_seal_arm() != 0) arcum_die("bpf lsm seal arm failed");
+        const char *aa_profile = "enforcement/apparmor/arcum-broker";
+        if (access(aa_profile, R_OK) != 0)
+            aa_profile = "/arcum/apparmor/arcum-broker";
         /* Presence of AppArmor is not proof of enforcement. T-025 only
          * observed a securityfs directory, not an active broker profile.
          * Refuse key release unless loading AND entering the profile work. */
         if (!arcum_apparmor_available() ||
-            arcum_apparmor_load("enforcement/apparmor/arcum-broker") != 0 ||
+            arcum_apparmor_load(aa_profile) != 0 ||
             arcum_apparmor_apply("arcum-broker") != 0) {
             arcum_die("production requires an enforcing AppArmor broker profile");
         }
         if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
             arcum_die("landlock restriction failed");
         }
-        if (arcum_seal_arm() != 0) arcum_die("bpf lsm seal arm failed");
         g_sealed = 1;
     } else {
         if (arcum_landlock_available() > 0) {
@@ -653,6 +763,11 @@ static int daemon_main(void) {
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (strcmp(g_profile, "production") == 0) {
+            serve_production(cfd);
+            close(cfd);
+            continue;
         }
 #ifdef ARCUM_TEST_HOOKS
         if (g_auth_test) {
@@ -696,12 +811,14 @@ static int daemon_main(void) {
         if (!bad && n > 0) {
             char *nl = strchr(buf, '\n');
             if (nl) *nl = 0;
-            handle(cfd, buf);
+            handle(cfd, buf, 0);
         }
         arcum_cleanse(buf, n ? n : 1);
         free(buf);
         close(cfd);
     }
+    if (g_broker_id.private_page)
+        arcum_broker_identity_destroy(&g_broker_id);
 #ifdef ARCUM_TEST_HOOKS
     if (g_auth_identity.private_page)
         arcum_broker_identity_destroy(&g_auth_identity);

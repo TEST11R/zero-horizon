@@ -44,7 +44,8 @@ static int one(int attack) {
     char measurement[65];
     memset(measurement, 'a', 64);
     measurement[64] = 0;
-    if (arcum_ed25519_keygen(op, os) || arcum_ed25519_keygen(bp, bs))
+    if (arcum_crypto_init() != 0 ||
+        arcum_ed25519_keygen(op, os) || arcum_ed25519_keygen(bp, bs))
         return 1;
 
     pid_t owner = fork();

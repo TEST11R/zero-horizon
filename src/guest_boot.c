@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/reboot.h>
@@ -16,6 +18,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -92,6 +95,7 @@ static int run_cmd(char *const argv[], const char *logfile) {
     return 128;
 }
 
+static int copy_file(const char *src, const char *dst) __attribute__((unused));
 static int copy_file(const char *src, const char *dst) {
     int in = open(src, O_RDONLY);
     if (in < 0) return -1;
@@ -145,6 +149,83 @@ static int read_trim(const char *path, char *buf, size_t cap) {
     return 0;
 }
 
+static int read_tail(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        snprintf(buf, cap, "errno=%d", errno);
+        return -1;
+    }
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (end < 0) {
+        close(fd);
+        snprintf(buf, cap, "errno=%d", errno);
+        return -1;
+    }
+    size_t want = cap - 1;
+    off_t start = end > (off_t)want ? end - (off_t)want : 0;
+    if (lseek(fd, start, SEEK_SET) < 0) {
+        close(fd);
+        snprintf(buf, cap, "errno=%d", errno);
+        return -1;
+    }
+    ssize_t n = read(fd, buf, want);
+    close(fd);
+    if (n < 0) {
+        snprintf(buf, cap, "errno=%d", errno);
+        return -1;
+    }
+    buf[n] = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        if (buf[i] == '\n' || buf[i] == '\r' || buf[i] == '"') buf[i] = ' ';
+    }
+    while (n > 0 && buf[n - 1] == ' ') buf[--n] = 0;
+    return 0;
+}
+
+static int probe_plain_session(char *out, size_t cap) {
+    snprintf(out, cap, "not-run");
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        snprintf(out, cap, "socket-errno-%d", errno);
+        return -1;
+    }
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof addr.sun_path, "/run/broker.sock");
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        snprintf(out, cap, "connect-errno-%d", errno);
+        close(fd);
+        return -1;
+    }
+    const char *msg = "SESSION\n";
+    if (send(fd, msg, strlen(msg), MSG_NOSIGNAL) < 0) {
+        snprintf(out, cap, "send-errno-%d", errno);
+        close(fd);
+        return -1;
+    }
+    char buf[160];
+    ssize_t n = recv(fd, buf, sizeof buf - 1, 0);
+    close(fd);
+    if (n < 0) {
+        snprintf(out, cap, "recv-errno-%d", errno);
+        return -1;
+    }
+    buf[n] = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c < 32 || c == '"' || c == '\\') buf[i] = ' ';
+    }
+    while (n > 0 && buf[n - 1] == ' ') buf[--n] = 0;
+    snprintf(out, cap, "%s", buf);
+    return strstr(buf, "owner-channel-required") != NULL ? 0 : 1;
+}
+
 static void poweroff(void) {
     sync();
     syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, NULL);
@@ -159,8 +240,9 @@ int main(void) {
     setrlimit(RLIMIT_MEMLOCK, &rl);
     setenv("PATH", "/arcum/bin:/usr/bin:/bin", 1);
     setenv("LD_LIBRARY_PATH", "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu", 1);
-    if (copy_file("/arcum/policy.manifest", "/run/policy.manifest") != 0)
-        fprintf(stderr, "guest-boot: policy copy failed\n");
+    /* Policy must sit outside the writable runtime. Landlock refuses a
+     * manifest nested under /run because a runtime write rule would
+     * override the exact-inode read rule. */
 
     int mod_irq = load_mod("/modules/irqbypass.ko", "");
     int mod_kvm = load_mod("/modules/kvm.ko", "");
@@ -199,7 +281,7 @@ int main(void) {
                 if (fd > 2) close(fd);
             }
             execl("/arcum/bin/arcum-broker", "arcum-broker", "daemon", "--runtime", "/run",
-                  "--volume", "/vol/volume", "--policy", "/run/policy.manifest",
+                  "--volume", "/vol/volume", "--policy", "/arcum/policy.manifest",
                   "--profile", "production", "--self", "/arcum/bin/arcum-broker", (char *)NULL);
             _exit(127);
         }
@@ -222,12 +304,29 @@ int main(void) {
         if (*p == '\n' || *p == '\r' || *p == '"') *p = ' ';
     }
 
-    int unlock_rc = -1;
+    int plain_rc = -1, badpin_rc = -1, unlock_rc = -1;
+    char plain_resp[160];
+    snprintf(plain_resp, sizeof plain_resp, "not-run");
     if (broker > 0 && strstr(state, "seal=sealed")) {
-        char *un[] = {"/arcum/bin/arcum-owner", "unlock", "--runtime", "/run", "--owner", "/owner",
-                      "--volume", "/vol/volume", NULL};
-        unlock_rc = run_cmd(un, "/run/unlock.err");
-        read_trim("/run/state", state, sizeof state);
+        plain_rc = probe_plain_session(plain_resp, sizeof plain_resp);
+        char pin[80], meas[80];
+        snprintf(pin, sizeof pin, "missing");
+        snprintf(meas, sizeof meas, "missing");
+        read_trim("/run/broker-identity.pub", pin, sizeof pin);
+        read_trim("/run/broker-measurement.hex", meas, sizeof meas);
+        if (strlen(pin) == 64 && strlen(meas) == 64) {
+            char *bad[] = {"/arcum/bin/arcum-owner", "auth-unlock", "--runtime", "/run",
+                           "--owner", "/owner", "--volume", "/vol/volume",
+                           "--broker-pin",
+                           "0000000000000000000000000000000000000000000000000000000000000000",
+                           "--expect", meas, NULL};
+            badpin_rc = run_cmd(bad, "/run/badpin.err");
+            char *un[] = {"/arcum/bin/arcum-owner", "auth-unlock", "--runtime", "/run",
+                          "--owner", "/owner", "--volume", "/vol/volume",
+                          "--broker-pin", pin, "--expect", meas, NULL};
+            unlock_rc = run_cmd(un, "/run/unlock.err");
+            read_trim("/run/state", state, sizeof state);
+        }
     }
 
     /* Observed, not inferred: test the target broker's AppArmor profile.
@@ -268,7 +367,7 @@ int main(void) {
         alive = waitpid(broker, &st, WNOHANG) == 0;
     }
 
-    char lsm[200], reason[400], daemon_err[500], init_err[200], unlock_err[300];
+    char lsm[200], reason[400], daemon_err[700], init_err[200], unlock_err[300];
     snprintf(lsm, sizeof lsm, "missing");
     snprintf(reason, sizeof reason, "missing");
     snprintf(daemon_err, sizeof daemon_err, "missing");
@@ -276,18 +375,19 @@ int main(void) {
     snprintf(unlock_err, sizeof unlock_err, "missing");
     read_trim("/sys/kernel/security/lsm", lsm, sizeof lsm);
     read_trim("/run/arm.err", reason, sizeof reason);
-    read_trim("/run/daemon.err", daemon_err, sizeof daemon_err);
+    read_tail("/run/daemon.err", daemon_err, sizeof daemon_err);
     read_trim("/run/init.err", init_err, sizeof init_err);
     read_trim("/run/unlock.err", unlock_err, sizeof unlock_err);
 
     printf("RESULT {\"devkvm\":%s,\"mod_irq\":%d,\"mod_kvm\":%d,\"mod_intel\":%d,"
            "\"keygen\":%d,\"init\":%d,\"arm\":%d,\"lsm\":\"%s\",\"init_err\":\"%s\","
-           "\"arm_err\":\"%s\",\"state\":\"%s\",\"daemon_err\":\"%s\",\"unlock\":%d,"
+           "\"arm_err\":\"%s\",\"state\":\"%s\",\"daemon_err\":\"%s\","
+           "\"plain\":%d,\"plain_resp\":\"%s\",\"badpin\":%d,\"unlock\":%d,"
            "\"unlock_err\":\"%s\",\"apparmor_current\":\"%s\",\"apparmor_enforce\":%s,\"attach\":%d,\"pvm\":%d,"
            "\"sigkill\":%d,\"broker_alive\":%s}\n",
            devkvm ? "true" : "false", mod_irq, mod_kvm, mod_intel,
            keygen, init_rc, arm_rc, lsm, init_err, reason, state, daemon_err,
-           unlock_rc, unlock_err, apparmor_current,
+           plain_rc, plain_resp, badpin_rc, unlock_rc, unlock_err, apparmor_current,
            apparmor_enforce ? "true" : "false",
            attach, pvm, sigkill, alive ? "true" : "false");
     fflush(stdout);

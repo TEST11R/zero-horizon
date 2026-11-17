@@ -87,7 +87,7 @@ static int test(void) {
     uint8_t broker_pin[32], owner_pub[32], owner_priv[32];
     int ok = full_read(trusted[0], broker_pin, 32) == 0;
     close(trusted[0]);
-    if (ok) ok = arcum_ed25519_keygen(owner_pub, owner_priv) == 0;
+    if (ok) ok = arcum_crypto_init() == 0 && arcum_ed25519_keygen(owner_pub, owner_priv) == 0;
     if (ok) ok = full_write(pin[1], owner_pub, 32) == 0;
     close(pin[1]);
     struct arcum_channel channel = {0};

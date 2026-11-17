@@ -32,7 +32,7 @@ int arcum_apparmor_load(const char *profile_path) {
     pid_t pid = fork();
     if (pid == 0) {
         close(STDIN_FILENO);
-        execlp("apparmor_parser", "apparmor_parser", "-r", "-W", profile_path, (char *)NULL);
+        execlp("apparmor_parser", "apparmor_parser", "-r", profile_path, (char *)NULL);
         _exit(127);
     } else if (pid > 0) {
         int st = 0;
@@ -59,41 +59,65 @@ int arcum_apparmor_apply(const char *profile_name) {
 
     /* Transition via /proc/self/attr/current or /proc/thread-self/attr/current */
     const char *attr_paths[] = {
+        "/proc/thread-self/attr/apparmor/current",
+        "/proc/self/attr/apparmor/current",
         "/proc/thread-self/attr/current",
         "/proc/self/attr/current",
         NULL
     };
 
     char cmd[256];
-    snprintf(cmd, sizeof(cmd), "changeprofile %s\n", profile_name);
+    snprintf(cmd, sizeof(cmd), "changeprofile %s", profile_name);
     size_t cmd_len = strlen(cmd);
 
     for (int i = 0; attr_paths[i]; i++) {
         int fd = open(attr_paths[i], O_WRONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t w = write(fd, cmd, cmd_len);
-            close(fd);
-            if (w == (ssize_t)cmd_len) {
-                /* A successful attr/current write alone is insufficient:
-                 * read back kernel confinement and require enforce mode. */
-                int rfd = open("/proc/self/attr/current", O_RDONLY | O_CLOEXEC);
-                if (rfd < 0) return -1;
-                char current[512];
-                ssize_t n = read(rfd, current, sizeof current - 1);
-                close(rfd);
-                if (n <= 0) return -1;
-                current[n] = 0;
-                size_t plen = strlen(profile_name);
-                if (strncmp(current, profile_name, plen) == 0 &&
-                    current[plen] == ' ' &&
-                    strstr(current + plen, "(enforce)") != NULL) {
-                    fprintf(stderr, "arcum-apparmor: enforcing profile verified: %s\n", current);
-                    return 0;
-                }
-                fprintf(stderr, "arcum-apparmor: confinement not enforced: %s\n", current);
-                return -1;
-            }
+        if (fd < 0) {
+            fprintf(stderr, "arcum-apparmor: open %s: %s\n", attr_paths[i], strerror(errno));
+            continue;
         }
+        ssize_t w = write(fd, cmd, cmd_len);
+        int werr = errno;
+        close(fd);
+        if (w != (ssize_t)cmd_len) {
+            fprintf(stderr, "arcum-apparmor: write %s returned %zd errno=%d (%s)\n",
+                    attr_paths[i], w, werr, strerror(werr));
+            continue;
+        }
+        /* thread-self is a symlink. After the transition the new profile
+         * may refuse that symlink even though the write succeeded. Read
+         * the confinement label back through /proc/self, which the profile
+         * allows explicitly. */
+        const char *reads[] = {
+            "/proc/self/attr/apparmor/current",
+            "/proc/self/attr/current",
+            attr_paths[i],
+            NULL
+        };
+        int verified = 0;
+        for (int r = 0; reads[r]; r++) {
+            int rfd = open(reads[r], O_RDONLY | O_CLOEXEC);
+            if (rfd < 0) {
+                fprintf(stderr, "arcum-apparmor: readback open %s: %s\n",
+                        reads[r], strerror(errno));
+                continue;
+            }
+            char current[512];
+            ssize_t n = read(rfd, current, sizeof current - 1);
+            close(rfd);
+            if (n <= 0) continue;
+            current[n] = 0;
+            size_t plen = strlen(profile_name);
+            if (strncmp(current, profile_name, plen) == 0 &&
+                strstr(current, "(enforce)") != NULL) {
+                fprintf(stderr, "arcum-apparmor: enforcing profile verified: %s\n", current);
+                verified = 1;
+                break;
+            }
+            fprintf(stderr, "arcum-apparmor: confinement via %s: %s\n", reads[r], current);
+        }
+        if (verified) return 0;
+        return -1;
     }
 
     return -1;
