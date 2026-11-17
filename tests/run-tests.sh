@@ -85,6 +85,10 @@ else
     fail "BPF map mutator regression returned $mutator_rc"
 fi
 
+echo "== production RPC ownership boundary =="
+"$BIN/arcum-rpc-policy-test" | grep -q "PASS rpc policy"
+pass "production GET/PUT/UNLOCK denied until authenticated owner channel exists"
+
 echo "== platform gate =="
 "$BIN/arcum-gate" >"$TMP/gate.json"
 python3 - "$TMP/gate.json" <<'PY'
