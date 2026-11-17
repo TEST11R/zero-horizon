@@ -529,9 +529,13 @@ static int daemon_main(void) {
     if (strcmp(g_profile, "production") == 0) {
         if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
         if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
-        if (arcum_apparmor_available()) {
-            arcum_apparmor_load("enforcement/apparmor/arcum-broker");
-            arcum_apparmor_apply("arcum-broker");
+        /* Presence of AppArmor is not proof of enforcement. T-025 only
+         * observed a securityfs directory, not an active broker profile.
+         * Refuse key release unless loading AND entering the profile work. */
+        if (!arcum_apparmor_available() ||
+            arcum_apparmor_load("enforcement/apparmor/arcum-broker") != 0 ||
+            arcum_apparmor_apply("arcum-broker") != 0) {
+            arcum_die("production requires an enforcing AppArmor broker profile");
         }
         if (arcum_landlock_restrict(g_runtime, g_volume) != 0) {
             arcum_die("landlock restriction failed");
