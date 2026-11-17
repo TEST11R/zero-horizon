@@ -36,6 +36,14 @@ What can still work without confidential-computing hardware:
 
 Guest RAM backed by `memfd_secret` is accepted by `KVM_SET_USER_MEMORY_REGION` and then `KVM_RUN` returns `EFAULT`. Secret pages are not GUP-able, and KVM needs to access them. Guest RAM in a Firecracker or custom VMM therefore stays in ordinary mappings, which root can read through `/proc/pid/mem`, until an LSM denies those reads. Shipping a microVM does not hide it from same-kernel root.
 
+## Hardened BPF policy maps (branch experiment, 2026-11-17)
+
+The production LSM loader now creates `sealed` (array) and `pids` (hash) with `BPF_F_RDONLY_PROG`. During `arcum_seal_arm()` it freezes the PID set, sets `sealed=1`, freezes the flag map, verifies the live values and requires that subsequent userspace `BPF_MAP_UPDATE_ELEM` calls return `EPERM`. Missing links/maps or a failed freeze refuse arming before any key release.
+
+**Both controls are required.** `BPF_MAP_FREEZE` alone blocks userspace writes, but a new BPF program can still write a frozen map. T-029 demonstrates this on Linux 6.18.57. The `BPF_F_RDONLY_PROG` creation flag makes that BPF-program write path reject at verification, while syscall initialization is still possible before freezing (T-030). A readonly BPF socket-filter successfully read the flag after freezing (T-031).
+
+These are *disposable-map kernel experiments*, not a successful production broker seal. In particular, `BPF_LINK_DETACH`, pin replacement/removal, and host-root attacks against policy management remain unresolved. Kernel-level compromise and provider/hypervisor inspection remain out of scope.
+
 ## Key hierarchy
 
 - Owner X25519 public key wraps the volume DEK at `init` (`arcum-zero-dek-wrap-v1`, AAD `ARCZ-WRAP-v1`).
