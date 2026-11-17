@@ -46,6 +46,12 @@
 #ifndef BPF_MAP_UPDATE_ELEM
 #define BPF_MAP_UPDATE_ELEM 2
 #endif
+#ifndef BPF_MAP_LOOKUP_ELEM
+#define BPF_MAP_LOOKUP_ELEM 1
+#endif
+#ifndef BPF_MAP_FREEZE
+#define BPF_MAP_FREEZE 22
+#endif
 #ifndef BPF_PROG_LOAD
 #define BPF_PROG_LOAD 5
 #endif
@@ -214,6 +220,30 @@ static int bpf_map_update(int fd, const void *key, const void *val, uint64_t fla
     attr.value = (uint64_t)(uintptr_t)val;
     attr.flags = flags;
     return (int)sys_bpf(BPF_MAP_UPDATE_ELEM, &attr, sizeof attr);
+}
+
+/* BPF_MAP_FREEZE blocks later user-space updates on this map object,
+ * even if another privileged process obtains its fd. It does NOT stop
+ * BPF program writes, link detachment, pin removal, or kernel compromise.
+ * Freeze is mandatory before the production broker can release a key. */
+static int bpf_map_freeze(int fd) {
+    struct { uint32_t map_fd; } attr = {.map_fd = (uint32_t)fd};
+    return (int)sys_bpf(BPF_MAP_FREEZE, &attr, sizeof attr);
+}
+
+static int bpf_map_lookup(int fd, const void *key, void *val) {
+    struct {
+        uint32_t map_fd;
+        uint32_t pad0;
+        uint64_t key;
+        uint64_t value;
+        uint64_t flags;
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)fd;
+    attr.key = (uint64_t)(uintptr_t)key;
+    attr.value = (uint64_t)(uintptr_t)val;
+    return (int)sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof attr);
 }
 
 static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
@@ -676,13 +706,53 @@ int arcum_seal_add_pid(pid_t pid) {
 }
 
 int arcum_seal_arm(void) {
-    if (g_sealed_fd < 0) return -1;
-    uint32_t k = 0, v = 1;
-    if (bpf_map_update(g_sealed_fd, &k, &v, 0) != 0) {
+    if (g_sealed_fd < 0 || g_pids_fd < 0 ||
+        g_ptrace_link < 0 || g_kill_link < 0) {
+        fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
+        return -1;
+    }
+    const uint32_t sealed_key = 0, one = 1;
+    const uint32_t pid_key = (uint32_t)getpid();
+    uint8_t pid_val = 0;
+    uint32_t sealed_val = 0;
+
+    /* The protected PID set is complete before publishing sealed=1.
+     * User-space map updates must become impossible before key release. */
+    if (bpf_map_lookup(g_pids_fd, &pid_key, &pid_val) != 0 ||
+        pid_val != 1) {
+        fprintf(stderr, "arcum-seal: missing protected broker pid\n");
+        return -1;
+    }
+    if (bpf_map_freeze(g_pids_fd) != 0) {
+        fprintf(stderr, "arcum-seal: freeze pids map: %s\n", strerror(errno));
+        return -1;
+    }
+    if (bpf_map_update(g_pids_fd, &pid_key, &pid_val, 0) == 0 ||
+        errno != EPERM) {
+        fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
+        return -1;
+    }
+
+    if (bpf_map_update(g_sealed_fd, &sealed_key, &one, 0) != 0) {
         fprintf(stderr, "arcum-seal: arm sealed flag: %s\n", strerror(errno));
         return -1;
     }
-    fprintf(stderr, "arcum-seal: SEALED — ptrace and signal denial active\n");
+    if (bpf_map_freeze(g_sealed_fd) != 0) {
+        fprintf(stderr, "arcum-seal: freeze sealed map: %s\n", strerror(errno));
+        return -1;
+    }
+    if (bpf_map_lookup(g_sealed_fd, &sealed_key, &sealed_val) != 0 ||
+        sealed_val != 1) {
+        fprintf(stderr, "arcum-seal: sealed flag verification failed\n");
+        return -1;
+    }
+    if (bpf_map_update(g_sealed_fd, &sealed_key, &one, 0) == 0 ||
+        errno != EPERM) {
+        fprintf(stderr, "arcum-seal: sealed flag is still writable\n");
+        return -1;
+    }
+
+    fprintf(stderr, "arcum-seal: SEALED — LSM links active; map state frozen\n");
     return 0;
 }
 
