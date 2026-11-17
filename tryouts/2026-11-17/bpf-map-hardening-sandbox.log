@@ -1,0 +1,49 @@
+Arcum Zero — BPF map-hardening sandbox evidence
+Date (UTC): 2026-11-17
+Environment: ChatGPT container, Linux 6.18.57 x86_64, UID 0, no /dev/kvm exposed.
+Scope: disposable BPF array/hash maps only. No Arcum LSM links or protected broker present.
+Build: gcc -Wall -Wextra -Werror -O2 -std=c11
+Prototypes: bpf-map-freeze.c, bpf-frozen-program-write.c,
+            bpf-frozen-program-write-readonly.c, bpf-readonly-reader.c,
+            bpf-mutator-regression.c
+The repository test source was committed separately and has not been compiled as a full repository checkout in this environment.
+
+$ ./bpf-map-freeze
+{"kernel":"6.18.57","uid":0,"test":"bpf-map-freeze"}
+{"map":"sealed-array","result":"PASS","initial_update":0,"freeze":0,"post_freeze_update":-1,"post_freeze_errno":1,"initial_errno":0,"freeze_errno":0}
+{"map":"pids-hash","result":"PASS","initial_update":0,"freeze":0,"post_freeze_update":-1,"post_freeze_errno":1,"initial_errno":1,"freeze_errno":1}
+exit=0
+
+$ ./arcum-freeze-size4
+initial=0 freeze_size4=0 freeze_errno=0 update_after=-1 after_errno=1
+exit=0
+
+$ ./bpf-frozen-program-write
+freeze=0 freeze_errno=0 syscall_update=-1 update_errno=1 value_before_prog=1 prog_run=0 run_errno=1 value_after_prog=0 readback=0
+exit=0
+Interpretation: frozen map STILL writable by a BPF program; freezer alone fails security goal.
+
+$ ./bpf-readonly-reader
+RDONLY_PROG lookup program load=0 update=0 freeze=0 run=0 retval=7
+exit=0
+Interpretation: read-only BPF program still reads flag=1.
+
+$ ./bpf-mutator-regression
+kernel=6.18.57 uid=0
+map=array readonly=0 result=PASS freeze=0 user_errno=1 prog_fd=4 load_errno=0 run=0 run_errno=0 final=0
+map=array readonly=1 result=PASS freeze=0 user_errno=1 prog_fd=-1 load_errno=13 run=-1 run_errno=0 final=1
+map=hash readonly=0 result=PASS freeze=0 user_errno=1 prog_fd=4 load_errno=0 run=0 run_errno=0 final=0
+map=hash readonly=1 result=PASS freeze=0 user_errno=1 prog_fd=-1 load_errno=13 run=-1 run_errno=0 final=1
+exit=0
+Interpretation: this kernel's verifier denied BPF mutator loads with
+'write into map forbidden' for BPF_F_RDONLY_PROG flags. With flag absent,
+the mutator successfully set the frozen map value to 0.
+NOTE: PASS here means the regression's expected outcome was observed, including
+the intended negative control. It DOES NOT mean freeze-only security passed.
+
+Limitations:
+- No stock Ubuntu 22.04/24.04 or Debian 12 host-kernel regression run.
+- No BPF LSM attachment in this sandbox; src/seal.c production arming untested.
+- No bpftool link detach, map pin removal, or kernel force_sig test.
+- A privileged attacker can still detach links or exploit policy management
+  paths; the combined map controls do not address those risks.
