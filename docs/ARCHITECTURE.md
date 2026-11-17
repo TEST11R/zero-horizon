@@ -84,6 +84,16 @@ The separate `src/owner_auth_client.c`, linked into the real `arcum-owner` CLI a
 
 This is a temporary, deliberately nonconfidential lab path. The public pin file and legacy lab measurement cannot establish trust if obtained after hostile root access. In a production design, the identity must be enrolled and pinned before hostile root, the exact same process must then arm BPF/AppArmor/other controls, session state must stay in protected memory, and *every* command/reply including key release and object data must use the authenticated channel. Production readiness remains false.
 
+## Object-granular Landlock rules (T-055 to T-056)
+
+Previously, an armed broker could be denied access to its own policy manifest during the per-command integrity rehash. Meanwhile the volume-parent allowance granted unnecessary rights to sibling files.
+
+The new Landlock API takes runtime, encrypted volume and policy paths. It grants READ_FILE on the exact regular policy inode and READ_FILE/WRITE_FILE (plus TRUNCATE on ABI >= 3) on the exact regular encrypted volume inode. Runtime state and socket files retain their existing rights. The volume is modified in place, so an entire writable parent directory is unnecessary.
+
+Landlock grants are additive: a volume or policy inside writable runtime inherits broader rights. The pure arcum_landlock_layout_safe check rejects both overlaps, symlinked files, policy/volume hardlink identity, missing paths, and runtime set to root. This may intentionally reject earlier layouts storing protected files inside runtime.
+
+T-055: the separate-process kernel probe compiled, but this sandbox's Landlock syscall returned ENOSYS (errno 38), so kernel enforcement is BLOCKED. T-056: ten source-equivalent portable layout scenarios passed under GCC UBSan. A real repository-linked build and Landlock-enabled distro kernel run remain outstanding. No production confidentiality assertion follows.
+
 ## Pre-arming broker identity custody and enrollment (T-046–T-048)
 
 `src/broker_identity.c` provides an **ephemeral, nonpersistent Ed25519 identity**. Before the root adversary arrives, the process sets `PR_SET_DUMPABLE=0` and `RLIMIT_CORE=0`, opens `memfd_secret`, maps one page, **immediately closes the descriptor**, generates an Ed25519 seed, copies it into the secret page, wipes the ordinary stack seed and retains only the public key in ordinary memory. Signing reads the private seed from the secret page. The identity must be explicitly destroyed/wiped and cannot be generated a second time on the same live object. Kernel sandbox T-046 confirmed closed descriptor count, non-dumpability, signing and cleanup with UBSan on Linux 6.18.57. This is key custody, **not protection against a root process able to ptrace, inject syscalls or detach LSM policy**.
