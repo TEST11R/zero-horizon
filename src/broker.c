@@ -565,6 +565,23 @@ static int daemon_main(void) {
     int lfd = open(lockp, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
     if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) < 0) arcum_die("broker already running or lock failed");
 
+#ifdef ARCUM_TEST_HOOKS
+    if (g_auth_test) {
+        if (strcmp(g_profile, "lab") != 0)
+            arcum_die("--auth-test is lab-only");
+        if (arcum_broker_identity_generate(&g_auth_identity) != 0)
+            arcum_die("lab auth identity requires memfd_secret: %s", strerror(errno));
+        char pin[65], path[420];
+        if (arcum_hex_encode(g_auth_identity.public_key, 32,
+                             pin, sizeof pin) != 0)
+            arcum_die("identity pin hex");
+        snprintf(path, sizeof path, "%s/broker-auth-pin.hex", g_runtime);
+        /* Only a TEST enrollment artifact. Never infer a trusted pin from
+         * this file after an adversarial host-root phase has begun. */
+        if (arcum_write_file_mode(path, pin, strlen(pin), 0600) != 0)
+            arcum_die("write test enrollment public key");
+    }
+#endif
     snprintf(g_sock, sizeof g_sock, "%s/broker.sock", g_runtime);
     if (strlen(g_sock) >= sizeof(((struct sockaddr_un *)0)->sun_path)) arcum_die("runtime path too long");
     unlink(g_sock);
@@ -618,6 +635,19 @@ static int daemon_main(void) {
             if (errno == EINTR) continue;
             break;
         }
+#ifdef ARCUM_TEST_HOOKS
+        if (g_auth_test) {
+            unsigned char first = 0;
+            ssize_t peek;
+            do { peek = recv(cfd, &first, 1, MSG_PEEK); }
+            while (peek < 0 && errno == EINTR);
+            if (peek == 1 && first == 'A') {
+                handle_authenticated_status_test(cfd);
+                close(cfd);
+                continue;
+            }
+        }
+#endif
         size_t cap = 700000;
         char *buf = malloc(cap);
         if (!buf) halt_now(cfd, "oom");
