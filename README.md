@@ -45,15 +45,6 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-17, root-boundary audit tooling (proposed branch)
-
-- **Stage:** implemented audit helper; protected-broker execution NOT RUN on this sandbox.
-- **Completed:** Added `scripts/audit-root-boundary.py` to gather timestamped, non-destructive JSON observations for /proc maps, environ, invalid-address process_vm_readv and signal-zero against a supplied live PID. Existing broker, gate, and seal unchanged.
-- **Outstanding:** Run the helper as root against an actual armed broker on a stock Ubuntu 22.04/24.04 or Debian 12 host. Extend with controlled ptrace, bpftool detach, and kernel-specific policy-teardown experiments in disposable guests. Confirm Firecracker jailer actually starts before treating a runtime as microVM protected.
-- **Decisions and rationale:** Separate observational tests from destructive adversarial tests; do not equate EFAULT, successful signal-zero, or readable maps with key disclosure. Do not change production capability claims based on binary presence alone.
-- **Risks and residuals:** The tool does not verify BPF pin protection, AppArmor teardown, or kernel memory paths; it must not be used to assert that host root is sealed. A host without process_vm_readv support can return ENOSYS.
-- **Next checkpoint:** Run against a sealed broker with captured kernel, root uid, process PID and evidence; then implement and test a controlled BPF LSM detach resistance harness.
-
 ## Checkpoint — 2026-11-17, ninth implementation revision
 
 - **Stage:** in progress on this host, demonstrated in a guest. A Debian 6.1 cloud kernel with `secretmem.enable=1` and nested KVM booted the real broker. `arm --profile production` exited 0. Unlock reached `state=KEY_HELD`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` of that broker returned `EPERM` and the process stayed up (T-025). This host's gate still refuses.
@@ -76,7 +67,7 @@ Distinguish a successful test execution from a successful security result. A tes
   - A seccomp check on `instruction_pointer` still would not stop T-021 where attach works.
   - The watcher is not a substitute for an LSM. Hardware confidential computing stays out of scope.
 - **Risks and residuals:** On this host, root who single-steps `GET` still sees a DEK half in XMM (T-020) and can `write` the secret page (T-021). Nested guest RAM is visible to host root. `bpftool` can still be tried against the guest seal; that was not done. While a secret fd is open, `pidfd_getfd` reads it (T-014, T-024).
-- **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
+- **2026-11-17 audit tooling extension (branch):** Added `scripts/audit-root-boundary.py`, a read-only root-side JSON collector for proc maps/environ, invalid-address process_vm_readv, and signal-zero. Sandbox prototype on Linux 6.18.57 against unprotected sleep showed proc readable, signal-zero permitted, process_vm_readv ENOSYS; NOT RUN against Arcum broker. This does not validate production protection. Next: run against stock host and sealed broker, then controlled BPF detach experiments. Residual: no BPF/AppArmor teardown coverage; preserve existing gate and seal. See T-026.\n- **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
 
