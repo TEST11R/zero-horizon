@@ -21,10 +21,10 @@ int main(void) {
         failed |= require(0, "production", danger[i]);
         failed |= require(1, "lab", danger[i]);
     }
-    const char *safe[] = {"STATUS", "MEASURE", "SESSION", "ZERO"};
-    for (size_t i = 0; i < sizeof safe / sizeof safe[0]; i++) {
-        failed |= require(1, "production", safe[i]);
-        failed |= require(1, "lab", safe[i]);
+    const char *formerly_open[] = {"STATUS", "MEASURE", "SESSION", "ZERO", "UNSUPPORTED"};
+    for (size_t i = 0; i < sizeof formerly_open / sizeof formerly_open[0]; i++) {
+        failed |= require(0, "production", formerly_open[i]);
+        failed |= require(1, "lab", formerly_open[i]);
     }
     failed |= require(0, "experimental", "GET");
     failed |= require(0, "", "UNLOCK");
