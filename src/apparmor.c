@@ -16,6 +16,27 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* The kernel returns e.g. "arcum-broker (enforce)\\n".
+ * Prefix matching with strstr("(enforce)") is unsafe: a differently named
+ * profile such as "arcum-broker-backup (enforce)" is NOT our confinement.
+ * Reject label stacking and extra tokens until separately modeled/tested. */
+int arcum_apparmor_label_enforcing(const char *label, const char *profile) {
+    if (!label || !profile || !*profile) return 0;
+    size_t len = strlen(profile);
+    if (strpbrk(profile, " \\t\\r\\n()") != NULL ||
+        strncmp(label, profile, len) != 0 || label[len] != ' ')
+        return 0;
+    const char *mode = label + len + 1;
+    static const char expected[] = "(enforce)";
+    if (strncmp(mode, expected, sizeof expected - 1) != 0)
+        return 0;
+    mode += sizeof expected - 1;
+    while (*mode == ' ' || *mode == '\\t' ||
+           *mode == '\\r' || *mode == '\\n')
+        mode++;
+    return *mode == 0;
+}
+
 int arcum_apparmor_available(void) {
     if (access("/sys/kernel/security/apparmor", F_OK) == 0) {
         return 1;
@@ -107,9 +128,7 @@ int arcum_apparmor_apply(const char *profile_name) {
             close(rfd);
             if (n <= 0) continue;
             current[n] = 0;
-            size_t plen = strlen(profile_name);
-            if (strncmp(current, profile_name, plen) == 0 &&
-                strstr(current, "(enforce)") != NULL) {
+            if (arcum_apparmor_label_enforcing(current, profile_name)) {
                 fprintf(stderr, "arcum-apparmor: enforcing profile verified: %s\n", current);
                 verified = 1;
                 break;
