@@ -185,7 +185,7 @@ static int decrypt_index(const uint8_t dek[32], const uint8_t hdr[ARCUM_HEADER_S
         return AR_INTEGRITY;
     }
     uint32_t n = get_u32(plain);
-    if (n > ARCUM_MAX_OBJECTS || 8 + (size_t)n * REC_SIZE > ct_len) {
+    if (n > ARCUM_MAX_OBJECTS || 8 + (size_t)n * REC_SIZE != ct_len) {
         arcum_cleanse(plain, ct_len);
         free(plain);
         return AR_INTEGRITY;
