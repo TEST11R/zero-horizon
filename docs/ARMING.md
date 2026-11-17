@@ -50,12 +50,19 @@ rdinit=/init console=ttyS0 secretmem.enable=1 arcum.link_detach_test=1
 
 The probe logs `LINK-DETACH {...}` before its existing `RESULT {...}` line. It never detaches arbitrary host links; the exact link ID is derived from the disposable test's own loaded ptrace hook. Do **not** enable the flag when testing a shared or production host. `BPF_LINK_GET_FD_BY_ID` or `BPF_LINK_DETACH` failing is not enough to conclude that all teardown methods are prevented.
 
-## Building
+## Building and tests
 
 ```sh
 make
-make test
+make test-portable   # nonprivileged Ed25519/X25519/HKDF/AEAD and RPC policy tests
+make test            # legacy integration / kernel-dependent red-team suite
 ```
+
+`make test-portable` requires only the C compiler and `libcrypto.so.3`.
+It does **not** prove a BPF LSM seal or production readiness. Ubuntu CI
+is configured to run it before isolated disposable-map BPF probes, but
+the previous GitHub-hosted runs failed before a runner started (T-032).
+No successful portable-suite CI execution is claimed yet.
 
 The broker dlopens `libcrypto.so.3`. Debian 12 and Ubuntu 22.04/24.04 ship it in `libssl3`. Development headers are not required.
 
