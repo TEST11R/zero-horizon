@@ -230,6 +230,20 @@ int main(void) {
         read_trim("/run/state", state, sizeof state);
     }
 
+    /* Observed, not inferred: test the target broker's AppArmor profile.
+     * The old guest gate only checked securityfs directory presence. */
+    char apparmor_current[256];
+    snprintf(apparmor_current, sizeof apparmor_current, "not-read");
+    int apparmor_enforce = 0;
+    if (broker > 0) {
+        char attrpath[96];
+        snprintf(attrpath, sizeof attrpath, "/proc/%d/attr/current", (int)broker);
+        if (read_trim(attrpath, apparmor_current, sizeof apparmor_current) == 0) {
+            apparmor_enforce = strstr(apparmor_current, "arcum-broker") != NULL &&
+                              strstr(apparmor_current, "(enforce)") != NULL;
+        }
+    }
+
     int attach = -1, pvm = -1;
     if (broker > 0) {
         if (ptrace(PTRACE_ATTACH, broker, NULL, NULL) != 0) attach = errno;
@@ -269,11 +283,13 @@ int main(void) {
     printf("RESULT {\"devkvm\":%s,\"mod_irq\":%d,\"mod_kvm\":%d,\"mod_intel\":%d,"
            "\"keygen\":%d,\"init\":%d,\"arm\":%d,\"lsm\":\"%s\",\"init_err\":\"%s\","
            "\"arm_err\":\"%s\",\"state\":\"%s\",\"daemon_err\":\"%s\",\"unlock\":%d,"
-           "\"unlock_err\":\"%s\",\"attach\":%d,\"pvm\":%d,"
+           "\"unlock_err\":\"%s\",\"apparmor_current\":\"%s\",\"apparmor_enforce\":%s,\"attach\":%d,\"pvm\":%d,"
            "\"sigkill\":%d,\"broker_alive\":%s}\n",
            devkvm ? "true" : "false", mod_irq, mod_kvm, mod_intel,
            keygen, init_rc, arm_rc, lsm, init_err, reason, state, daemon_err,
-           unlock_rc, unlock_err, attach, pvm, sigkill, alive ? "true" : "false");
+           unlock_rc, unlock_err, apparmor_current,
+           apparmor_enforce ? "true" : "false",
+           attach, pvm, sigkill, alive ? "true" : "false");
     fflush(stdout);
     poweroff();
     return 0;
