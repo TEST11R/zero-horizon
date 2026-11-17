@@ -85,6 +85,10 @@ else
     fail "BPF map mutator regression returned $mutator_rc"
 fi
 
+echo "== strict production owner SESSION/UNLOCK reply semantics =="
+"$BIN/arcum-owner-reply-test" | grep -q "PASS strict owner SESSION and UNLOCK reply parsing"
+pass "authenticated owner refuses partial OK, ambiguous SESSION, wrong measurement and NUL extensions"
+
 echo "== owner channel canonical challenge transcript =="
 "$BIN/arcum-owner-channel-test" | grep -q "PASS channel transcript"
 pass "owner session transcript deterministic and challenge-bound (signature not yet implemented)"
