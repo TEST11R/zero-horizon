@@ -193,14 +193,23 @@ static int owner_connect(const char *runtime) {
 }
 
 static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
-                            char *resp, size_t cap) {
+                            char *resp, size_t cap, size_t *reply_len) {
     size_t n = 0;
-    if (!cmd || cap < 2) return -1;
+    if (reply_len) *reply_len = 0;
+    if (!cmd || !resp || !reply_len || cap < 2) return -1;
     if (arcum_channel_socket_send(fd, ch, (const uint8_t *)cmd, strlen(cmd)) != 0)
         return -1;
     if (arcum_channel_socket_recv(fd, ch, (uint8_t *)resp, cap - 1, &n) != 0)
         return -1;
+    /* Treat the wire frame as counted binary bytes until the exact
+     * protocol grammar has been verified. Hidden NUL/suffix bytes
+     * may never be silently discarded by string parsers. */
+    if (n == 0 || n >= cap || memchr(resp, 0, n) != NULL) {
+        arcum_cleanse(resp, cap);
+        return -1;
+    }
     resp[n] = 0;
+    *reply_len = n;
     return 0;
 }
 
@@ -240,16 +249,14 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     fd = owner_connect(runtime);
     if (fd < 0) goto done;
     if (arcum_handshake_owner(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
-    if (channel_exchange(fd, &ch, "SESSION", sess, sizeof sess) != 0) goto done;
-    char session_pub[80] = {0};
-    char measurement[80] = {0};
-    const char *sp = strstr(sess, "pub=");
-    const char *mp = strstr(sess, "measurement=");
-    if (!sp || !mp) goto done;
-    if (sscanf(sp, "pub=%79s", session_pub) != 1) goto done;
-    if (sscanf(mp, "measurement=%79s", measurement) != 1) goto done;
-    if (strcmp(expect, measurement) != 0) {
-        rc = 4;
+    size_t sess_len = 0, reply_len = 0;
+    if (channel_exchange(fd, &ch, "SESSION", sess, sizeof sess, &sess_len) != 0)
+        goto done;
+    char session_pub[65] = {0};
+    int session_rc = arcum_owner_parse_session_reply((const uint8_t *)sess,
+                         sess_len, expect, session_pub);
+    if (session_rc != 0) {
+        if (session_rc == -2) rc = 4;
         goto done;
     }
     if (arcum_hex_decode_exact(session_pub, spub, 32) != 0) goto done;
@@ -264,15 +271,23 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     arcum_hex_encode(wn, 12, wh, sizeof wh);
     arcum_hex_encode(wrapped, 48, hh, sizeof hh);
     arcum_hex_encode(nonce, 32, nh, sizeof nh);
-    if (arcum_unlock_message(message, sizeof message, measurement, nh, eh, wh, hh) != 0) goto done;
+    /* Sign the owner's pretrusted expected measurement, never a
+     * string extracted from a loosely parsed broker reply. */
+    if (arcum_unlock_message(message, sizeof message, expect, nh, eh, wh, hh) != 0) goto done;
     if (arcum_ed25519_sign(ed_priv, (uint8_t *)message, strlen(message), sig) != 0) goto done;
     arcum_hex_encode(sig, 64, sigh, sizeof sigh);
     int kn = snprintf(req, sizeof req, "UNLOCK nonce=%s sig=%s eph=%s wn=%s wrapped=%s",
                       nh, sigh, eh, wh, hh);
     if (kn < 0 || (size_t)kn >= sizeof req) goto done;
-    if (channel_exchange(fd, &ch, req, resp, sizeof resp) != 0) goto done;
-    printf("%s\n", resp);
-    rc = strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+    if (channel_exchange(fd, &ch, req, resp, sizeof resp, &reply_len) != 0)
+        goto done;
+    /* A verified AEAD record is not a successful unlock receipt merely
+     * because it begins with OK. Do not accept OKAY, bare OK, partial
+     * success, NUL-suffix, or unrelated authenticated command replies. */
+    if (!arcum_owner_unlock_reply_success((const uint8_t *)resp, reply_len))
+        goto done;
+    puts("OK state=KEY_HELD");
+    rc = 0;
 done:
     if (fd >= 0) close(fd);
     arcum_channel_clear(&ch);
@@ -285,6 +300,13 @@ done:
     arcum_cleanse(shared, sizeof shared);
     arcum_cleanse(key, sizeof key);
     arcum_cleanse(wrapped, sizeof wrapped);
+    arcum_cleanse(spub, sizeof spub);
+    arcum_cleanse(eph_pub, sizeof eph_pub);
+    arcum_cleanse(wn, sizeof wn);
+    arcum_cleanse(nonce, sizeof nonce);
+    arcum_cleanse(sig, sizeof sig);
+    arcum_cleanse(sess, sizeof sess);
+    arcum_cleanse(resp, sizeof resp);
     arcum_cleanse(message, sizeof message);
     arcum_cleanse(req, sizeof req);
     return rc;
