@@ -6,6 +6,12 @@ Even a signed handshake is unsafe if the same socket silently falls back to plai
 
 An encrypted, authenticated `OK` reply may still describe an unexpected operation or stale measurement. T-053 added an exact response-schema and expected-measurement check to the owner `auth-status` client, plus bounded socket I/O. The exact GitHub owner client and repository test source files were compiled with existing OpenSSL EVP shims; a correct response passed, while forged pin, wrong expected measurement, malformed authenticated response and wrong authenticated response measurement were rejected. **No live protected production broker was tested.**
 
+## Mutable encrypted index zero-length bypass and snapshot rollback
+
+T-057 found a source-level authentication bypass: `decrypt_index()` treated untrusted `index_ct_len==0` as a valid empty index without verifying AES-GCM. Since `volume_create()` always encrypts an 8-byte empty index, zero is never a legitimate on-disk value. The code now returns `AR_INTEGRITY` for index length under 8 or above `ARCUM_INDEX_MAX`, and requires the authenticated count to match the entire index length exactly.
+
+The local source-equivalent OpenSSL unit test passes normal empty-index validation and rejects zero/short/oversize length and wrong GCM tag; a full throwaway-volume test with GET/PUT and ciphertext edits is committed but not yet executed. This closes the identified fail-open parser path in source, **not** the possibility of a complete ciphertext snapshot rollback. A post-arming root with storage write access can replay older *valid* encrypted data until the system checks an independently trusted, fresh owner-held commitment.
+
 ## Landlock path rights and additive-policy hazards
 
 The broker's policy rehash needs read access after sandbox installation. It must not gain write access to a whole volume parent directory. T-055 changes this to exact regular file inode grants, read-only for the policy and read/write for the encrypted volume. File aliases or placement inside writable runtime are rejected because additive Landlock rules would defeat those narrower permissions.
