@@ -52,6 +52,16 @@ The production LSM loader now creates `sealed` (array) and `pids` (hash) with `B
 
 These are *disposable-map kernel experiments*, not a successful production broker seal. In particular, `BPF_LINK_DETACH`, pin replacement/removal, and host-root attacks against policy management remain unresolved. Kernel-level compromise and provider/hypervisor inspection remain out of scope.
 
+## Unauthenticated local RPC: production stop condition (2026-11-17)
+
+**Security finding:** In the existing v1 broker, `GET` returns plaintext and `PUT` changes encrypted objects after the broker reaches `KEY_HELD`, without authenticating each local client. The socket's file mode `0600` is not a boundary against the in-scope *post-arming host root*. More seriously, the owner obtains the broker session public key and the measurement over unauthenticated AF_UNIX and signs the resulting unlock transcript. A root-controlled fake endpoint could substitute its own ephemeral key and relay/proxy that signed request; a measurement value alone does not establish which broker owns the private key.
+
+**Implemented immediate mitigation:** A separately tested RPC policy rejects `GET`, `PUT`, and `UNLOCK` on the production profile. The production `arm` command and `daemon` now refuse startup with `owner-channel-required` until the owner-channel readiness gate is satisfied. This gate is deliberately **false** in the current revision. `lab` retains its previous RPC interface so regression and cryptography experiments remain possible, but it is not production-safe. Historical T-025 is evidence of an older version's guest-only ptrace protection, **not** evidence that the current revision can release a key in production.
+
+**Implementation path, software-only:** Provision a broker *identity signing key* and pin its public key to the owner using an authenticated channel **before** the host-root adversary arrives. Keep the broker private key solely in protected runtime memory after arming. Owner sends a fresh challenge and verifies a broker signature over protocol version, expected measurement, session ephemeral public key, challenge and key identifiers. Then derive directional AEAD keys with transcript-bound X25519/HKDF; encrypt and authenticate commands **and responses**, especially `GET` output, and reject replay/counter rollback. Root must not be able to impersonate either endpoint or substitute the encryption keys. A newly generated unsigned identity received after arming is NOT a trust anchor. This does not provide hardware attestation or protect against a compromised kernel or hypervisor.
+
+**Acceptance criteria before enabling production:** fake socket, substituted session key, replay, cross-session reflection, plaintext wire sniff, forged `PUT`, decrypted `GET`, kill/restart and binary substitution tests; full root ptrace/link tamper baseline; independent pinned-key verification and stock supported kernel results. The readiness gate must remain false while any of these are unresolved.
+
 ## Key hierarchy
 
 - Owner X25519 public key wraps the volume DEK at `init` (`arcum-zero-dek-wrap-v1`, AAD `ARCZ-WRAP-v1`).
