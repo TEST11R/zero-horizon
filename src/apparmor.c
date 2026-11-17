@@ -43,23 +43,11 @@ int arcum_apparmor_load(const char *profile_path) {
         }
     }
 
-    /* Fallback: direct write to securityfs .load interface if available */
-    int load_fd = open("/sys/kernel/security/apparmor/.load", O_WRONLY | O_CLOEXEC);
-    if (load_fd >= 0) {
-        uint8_t *data = NULL;
-        size_t len = 0;
-        if (arcum_read_file(profile_path, &data, &len, 1024 * 1024) == 0) {
-            ssize_t w = write(load_fd, data, len);
-            free(data);
-            close(load_fd);
-            if (w > 0) {
-                fprintf(stderr, "arcum-apparmor: profile loaded via securityfs/.load\n");
-                return 0;
-            }
-        } else {
-            close(load_fd);
-        }
-    }
+    /* The securityfs .load interface expects compiled policy, NOT the
+     * plaintext parser source. Never mistake a successful raw write for
+     * an installed profile. Production fails closed without a working
+     * apparmor_parser and later verifies (enforce) through attr/current. */
+    errno = EACCES;
 
     return -1;
 }
