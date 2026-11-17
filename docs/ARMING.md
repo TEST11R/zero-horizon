@@ -13,6 +13,12 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Tested socket handshake (not production arming)
+
+`make test-portable` now builds `arcum-secure-handshake-test`. This test forks two independent processes with a real AF_UNIX socketpair, performs challenge-signed broker identity proof, owner-signed authorization, X25519/HKDF directional key agreement and AEAD key confirmation, then sends an encrypted request and reply. It also rejects wrong broker pin, wrong owner pin and expected measurement mismatch. T-045 records the source-equivalent local test pass; a full checkout build and on-host `make test-portable` remain outstanding.
+
+**Trust precondition:** Both public identity pins must have been acquired through a trusted, pre-arming channel. A key fetched from the socket being authenticated is not trusted. Neither the broker's secret-memory identity lifetime nor production integration has been implemented. Production must continue to refuse with `owner-channel-required`.
+
 ## Experimental authenticated-channel test targets
 
 The branch includes four standalone test binaries from `make`:
