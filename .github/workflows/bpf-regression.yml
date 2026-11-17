@@ -33,6 +33,23 @@ jobs:
           mkdir -p evidence
           set -o pipefail
           make test-portable 2>&1 | tee evidence/portable-tests.log
+      - name: Verify authenticated volume-index tamper rejection
+        shell: bash
+        run: |
+          mkdir -p evidence
+          set +e
+          make test-volume-integrity >evidence/volume-index-integrity.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/volume-index-integrity.log
+          if [ "$rc" -eq 0 ]; then
+            echo "PASS authenticated index tamper regression"
+          elif [ "$rc" -eq 77 ]; then
+            echo "::notice::volume index test BLOCKED (memfd_secret unavailable)"
+          else
+            echo "::error::volume index regression FAIL exit $rc"
+            exit "$rc"
+          fi
       - name: Run actual broker-owner authenticated lab integration
         shell: bash
         run: |
