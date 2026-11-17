@@ -1,0 +1,46 @@
+Arcum Zero T-056 — portable Landlock layout safety test
+Date: 2026-11-17
+Sandbox: Linux 6.18.57 x86_64, GCC, UID 0
+Kernel Landlock create_ruleset ABI check: ENOSYS (errno 38).
+No BPF LSM/KVM. No complete private repository checkout.
+
+Source implementation:
+- src/landlock.c now exposes arcum_landlock_layout_safe().
+- It validates runtime is a genuine directory and policy/volume are
+  distinct regular file inodes (rejects symlinks, hardlink alias).
+- It resolves canonical paths, rejects either protected file inside
+  writable runtime tree, including runtime="/".
+- src/landlock.c calls this pure check BEFORE attempting Landlock syscalls.
+- tests/landlock-layout-test.c added to make test-portable and make test.
+- tests/landlock-path-test.c is separate kernel-dependent child test,
+  and remains BLOCKED on this sandbox.
+
+Actually executed locally:
+$ gcc -Wall -Wextra -Werror -O2 -std=c11 -fsanitize=undefined \
+  -fno-omit-frame-pointer \
+  /mnt/data/arcum_work/landlock_layout_standalone.c \
+  -o /mnt/data/arcum_work/landlock_layout_standalone
+$ /mnt/data/arcum_work/landlock_layout_standalone
+PASS Landlock path layout 10 standalone cases, no kernel dependency
+exit=0, no UBSan diagnostics.
+
+Ten tested cases (source-equivalent C copy of the pure layout helper,
+not the complete GitHub repository-linked function):
+1. distinct runtime dir / encrypted volume inode / policy inode PASS
+2. encrypted volume inside writable runtime DENIED
+3. policy inside writable runtime DENIED
+4. policy-volume hardlink inode alias DENIED
+5. symlinked policy DENIED
+6. symlinked volume DENIED
+7. runtime directory "/" DENIED
+8. nonexistent volume DENIED
+9. nonexistent policy DENIED
+10. null runtime path DENIED
+
+Verdict: PASS for source-equivalent pure path validator and UBSan test.
+NOT RUN for actual repo compiled test target; kernel Landlock enforcement
+BLOCKED (ENOSYS). This neither establishes live broker filesystem
+confinement nor root-resistance.
+Cause/cure: runtime Landlock grants are additive; exact-file grants
+cannot override a broader writable runtime rule. Deny overlapping
+layouts before sandbox activation, and test on stock enabled kernels.
