@@ -84,6 +84,12 @@ The separate `src/owner_auth_client.c`, linked into the real `arcum-owner` CLI a
 
 This is a temporary, deliberately nonconfidential lab path. The public pin file and legacy lab measurement cannot establish trust if obtained after hostile root access. In a production design, the identity must be enrolled and pinned before hostile root, the exact same process must then arm BPF/AppArmor/other controls, session state must stay in protected memory, and *every* command/reply including key release and object data must use the authenticated channel. Production readiness remains false.
 
+## Read-only encrypted object GET (T-058)
+
+`volume_get()` previously reused `load_for_update()`, which opened the encrypted volume using `O_RDWR` even for a read-only operation. The storage API now has a shared checked loader and distinct access modes: GET uses `O_RDONLY|O_NOFOLLOW|O_CLOEXEC`, while PUT uses `O_RDWR|O_NOFOLLOW|O_CLOEXEC`. This limits the rights of a read operation's file descriptor and permits inspection of encrypted volumes on read-only mounts or under read-only DAC permissions.
+
+The throwaway storage regression checks GET on a mode-0400 file and PUT rejection when run as a non-root user; it explicitly SKIPs this particular DAC assertion under effective UID 0 because root may bypass mode-bit write restrictions. A separate source-equivalent Linux test forked into UID 65534 and confirmed O_RDONLY success, O_RDWR failure and symlink refusal with no UBSan diagnostics. The actual full linked storage test is NOT RUN yet. These permission changes are inward least privilege, not protection against host-root disk access.
+
 ## Authenticated encrypted-index integrity (T-057)
 
 A freshly initialized volume always contains an **AES-256-GCM authenticated index**, even when it has zero objects. The plaintext of that empty index is 8 bytes (count=0, reserved=0); the index length stored in the mutable header must therefore never be zero.
