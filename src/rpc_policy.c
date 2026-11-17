@@ -12,10 +12,11 @@
 int arcum_rpc_command_allowed(const char *profile, const char *command) {
     if (!profile || !command) return 0;
     if (strcmp(profile, "lab") == 0) return 1;
-    if (strcmp(profile, "production") != 0) return 0;
-    if (strcmp(command, "GET") == 0 || strcmp(command, "PUT") == 0 ||
-        strcmp(command, "UNLOCK") == 0) return 0;
-    return 1;
+    /* Deny every legacy plaintext-command handler in production, including
+     * SESSION, STATUS, MEASURE and ZERO. A separate authenticated dispatch
+     * path must be introduced for the future owner channel. A blacklist
+     * of only GET/PUT/UNLOCK could accidentally admit new unsafe verbs. */
+    return 0;
 }
 
 /* No authenticated software-owned broker identity or encrypted owner
