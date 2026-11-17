@@ -23,7 +23,6 @@ For each checkpoint record:
 - **Outstanding:** next work, dependencies, blockers
 - **Decisions and rationale:** selected architecture, rejected alternatives, and why
 - **Risks and residuals:** assumptions, known limitations, unresolved threats
-- **2026-11-17 BPF pin inventory extension (branch):** Added `scripts/inventory-bpf-seal.py` for read-only inspection of the `sealed` and `pids` pins. This is inventory, not BPF self-protection. The current sandbox has no `/sys/fs/bpf/arcum` and no `bpftool`; controlled map-update and detach tests remain BLOCKED here. Next: run against the T-025 guest or a stock distro host with a live seal; capture bpftool/map/link IDs, then test adversarial update and detach in a disposable guest. Existing production claims unchanged.
 - **Next checkpoint:** measurable acceptance criteria
 
 Do not mark a design or component complete merely because it has been proposed or documented.
@@ -46,7 +45,7 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-17, ninth implementation revision
+## Checkpoint — 2026-11-17, tenth implementation revision (BPF map integrity)
 
 - **Stage:** in progress on this host, demonstrated in a guest. A Debian 6.1 cloud kernel with `secretmem.enable=1` and nested KVM booted the real broker. `arm --profile production` exited 0. Unlock reached `state=KEY_HELD`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` of that broker returned `EPERM` and the process stayed up (T-025). This host's gate still refuses.
 - **Completed:**
@@ -55,7 +54,10 @@ Distinguish a successful test execution from a successful security result. A tes
   - The BPF LSM capability check used to load a two-instruction program with no hook id. That load cannot succeed on a kernel that has BPF LSM. `arcum_seal_probe` now loads `mov r0,0; exit` against `bpf_lsm_ptrace_access_check` and closes it without linking. On this host the check is still `ENOENT` (no BTF).
   - Landlock allows the directory of the broker binary so the per-request image hash can be read. Without that, the first client call halted a healthy broker.
   - Production broker in the guest (T-025). Upstream Firecracker and jailer 1.12.1 were on `PATH` (the gate checks presence, not a running microVM). KVM modules `irqbypass`, `kvm`, and `kvm-intel` loaded. The daemon logged the seal, Landlock, and `seal=sealed`, then unlock printed `OK state=KEY_HELD`.
+  - **New branch implementation (T-028–T-031):** `src/seal.c` now creates both policy maps with `BPF_F_RDONLY_PROG` and freezes and verifies each map before completing `arcum_seal_arm()`. Included compiled standalone regression sources (`tests/bpf-map-freeze.c`, `tests/bpf-mutator-regression.c`) in `make` and `tests/run-tests.sh`, and recorded sandbox kernel evidence. The original LSM guest runtime has not yet been rerun with this revision.
 - **Outstanding:**
+  - Rerun the changed `src/seal.c` production code in a stock Ubuntu/Debian BPF-LSM-capable environment and repeat T-025. No new live-broker PASS is claimed.
+  - Test BPF link detach, bpffs pin replacement/unpin, map by-ID access, and AppArmor policy changes from post-arm root. Host kernel compromise remains out of scope.
   - This host (kernel `6.12.8+`, `CONFIG_SECURITY` off) still has no BPF LSM. `production_capable` is false. T-021 still applies here.
   - The guest broker was not inside a Firecracker jailer. The gate does not require that. Same-kernel root on the outer host can still read guest RAM.
   - No `GET` under the seal, so XMM was not sampled. The injected `write` was not executed because attach returned `EPERM`.
@@ -68,11 +70,14 @@ Distinguish a successful test execution from a successful security result. A tes
   - A seccomp check on `instruction_pointer` still would not stop T-021 where attach works.
   - The watcher is not a substitute for an LSM. Hardware confidential computing stays out of scope.
 - **Risks and residuals:** On this host, root who single-steps `GET` still sees a DEK half in XMM (T-020) and can `write` the secret page (T-021). Nested guest RAM is visible to host root. `bpftool` can still be tried against the guest seal; that was not done. While a secret fd is open, `pidfd_getfd` reads it (T-014, T-024).
-- **2026-11-17 audit tooling extension (branch):** Added `scripts/audit-root-boundary.py`, a read-only root-side JSON collector for proc maps/environ, invalid-address process_vm_readv, and signal-zero. Sandbox prototype on Linux 6.18.57 against unprotected sleep showed proc readable, signal-zero permitted, process_vm_readv ENOSYS; NOT RUN against Arcum broker. This does not validate production protection. Next: run against stock host and sealed broker, then controlled BPF detach experiments. Residual: no BPF/AppArmor teardown coverage; preserve existing gate and seal. See T-026.\n- **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
+- **2026-11-17 audit tooling extension (branch):** Added `scripts/audit-root-boundary.py`, a read-only root-side JSON collector for proc maps/environ, invalid-address process_vm_readv, and signal-zero. Sandbox prototype on Linux 6.18.57 against unprotected sleep showed proc readable, signal-zero permitted, process_vm_readv ENOSYS; NOT RUN against Arcum broker. This does not validate production protection. Next: run against stock host and sealed broker, then controlled BPF detach experiments. Residual: no BPF/AppArmor teardown coverage; preserve existing gate and seal. See T-026.
+- **2026-11-17 BPF pin inventory extension (branch):** Added `scripts/inventory-bpf-seal.py` for read-only inspection of the `sealed` and `pids` pins. This is inventory, not BPF self-protection. The current sandbox has no `/sys/fs/bpf/arcum` and no `bpftool`; controlled map-update and detach tests remain BLOCKED here. Next: run against the T-025 guest or a stock distro host with a live seal; capture bpftool/map/link IDs, then test adversarial update and detach in a disposable guest. Existing production claims unchanged.
+- **2026-11-17 map-integrity decision:** T-029 proved that `BPF_MAP_FREEZE` alone is bypassable by privileged BPF program-side writes. T-030 demonstrated that `BPF_F_RDONLY_PROG` blocks this class of program write while freeze stops syscall writes. Both are required; neither prevents removal of the attached BPF LSM links. Branch implementation is pending a broker-level regression on a capable host.
+- **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
 
-Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.12.8+` `#1 SMP` x86_64, `/dev/kvm` present, KVM API 12, nested VMX (`hypervisor` flag set). uid 0. `securityfs` mount and `bpffs` mount return `EPERM`. `apt-get update` fails with `setgroups (Operation not permitted)`. Not a stock cloud image. Do not generalize.
+Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) userspace, kernel `6.12.8+` `#1 SMP` x86_64, `/dev/kvm` present, KVM API 12, nested VMX (`hypervisor` flag set). uid 0. `securityfs` mount and `bpffs` mount return `EPERM`. `apt-get update` fails with `setgroups (Operation not permitted)`. Not a stock cloud image. Do not generalize.
 
 ### T-001 — Platform gate and KVM guest execution
 
@@ -397,6 +402,54 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Interpretation:** No seal was available to attack. This says nothing about BPF tamper resistance on the Debian guest or stock VPS.
 - **Residual risk / follow-up:** On a disposable sealed guest, run the inventory, then attempt controlled map writes, link detach, and pin removal while recording process survival and ptrace denial.
 - **Evidence:** Commands and observations recorded in this entry; reproduce with `python3 scripts/inventory-bpf-seal.py`.
+
+### T-028 — Freeze userspace BPF map mutation (2026-11-17)
+
+- **Target:** ChatGPT container, kernel `6.18.57` x86_64, UID 0. No /dev/kvm or Arcum broker.
+- **Threat/action tested:** Is a BPF array or hash map writable using `BPF_MAP_UPDATE_ELEM` after `BPF_MAP_FREEZE`?
+- **Method:** Compile and run an independent C test with `gcc -Wall -Wextra -Werror -O2 -std=c11`; create disposable maps, initialize value 1, freeze, try writing value 2, check readback. Also verify the freeze command using the four-byte `map_fd` attribute form used in `src/seal.c`.
+- **Expected result:** Post-freeze userspace writes return `EPERM`, original value persists.
+- **Observed result:** Both array and hash succeeded in create/update/freeze, later update returned `-1/EPERM` (errno 1), readback preserved value 1. Four-byte BPF_MAP_FREEZE command also returned 0 and denied subsequent update. Exit 0 for each positive control.
+- **Verdict:** PASS for syscall update denial and readback on disposable maps. NOT RUN on an armed broker.
+- **Interpretation:** A frozen map is not immutable against privileged BPF programs. See T-029.
+- **Residual risk / follow-up:** Test BPF program helper mutation and BPF link lifecycle.
+- **Evidence:** `tryouts/2026-11-17/bpf-map-hardening-sandbox.log`; `tests/bpf-map-freeze.c` (new regression source).
+
+### T-029 — BPF program modifies frozen map (2026-11-17)
+
+- **Target:** Same Linux 6.18.57 container, UID 0. Disposable array and hash maps.
+- **Threat/action tested:** Can a root-loaded BPF program invoke `bpf_map_update_elem` after the map is frozen?
+- **Method:** Load a socket-filter BPF program referencing the test map; initialize to 1, freeze, confirm syscall update yields EPERM; execute program with `BPF_PROG_TEST_RUN` and read map.
+- **Expected result:** From kernel documentation, BPF-program writes can still modify frozen map state.
+- **Observed result:** `BPF_PROG_TEST_RUN` returned 0 and changed frozen map from 1 to 0 for both map types; syscall writes remained denied.
+- **Verdict:** FAIL for freeze-only protection against privileged BPF writes; PASS for adversarial reproduction.
+- **Interpretation:** Freezing alone cannot secure Arcum's seal when host root can load a BPF mutator.
+- **Residual risk / follow-up:** Prevent BPF program-side write at map creation and then freeze. Done on disposable maps in T-030.
+- **Evidence:** `tryouts/2026-11-17/bpf-map-hardening-sandbox.log`; `tests/bpf-mutator-regression.c`.
+
+### T-030 — BPF_F_RDONLY_PROG plus freeze (2026-11-17)
+
+- **Target:** Same Linux 6.18.57 container, UID 0. Disposable array and hash maps, NOT the production LSM links.
+- **Threat/action tested:** Can a new BPF program mutate a map created with `BPF_F_RDONLY_PROG`, and can userspace mutate it after freeze?
+- **Method:** Set map flag `BPF_F_RDONLY_PROG`, initialize value 1, try loading the same BPF mutator as T-029, freeze, attempt syscall update, readback.
+- **Expected result:** Kernel verifier rejects helper writes for the readonly-program map; syscall updates fail after freeze.
+- **Observed result:** On both map types, BPF program load failed errno 13 (EACCES) with verifier `write into map forbidden`; after freeze, syscall update returned EPERM and value remained 1. Four test cases, including both positive controls, exited 0.
+- **Verdict:** PASS for the two combined controls on disposable maps. NOT RUN for the updated production LSM broker.
+- **Interpretation:** The combination prevents these two demonstrated map-value update methods. It is not a solution for BPF link detach.
+- **Residual risk / follow-up:** Run `arcum_seal_arm` inside a stock supported kernel with BPF LSM, confirm freeze on live maps, then attempt privileged link detach and unpin.
+- **Evidence:** `tryouts/2026-11-17/bpf-map-hardening-sandbox.log`; `tests/bpf-mutator-regression.c`, `src/seal.c`.
+
+### T-031 — Readonly BPF program still reads frozen policy map (2026-11-17)
+
+- **Target:** Linux 6.18.57 container, UID 0. Disposable `BPF_F_RDONLY_PROG` array map.
+- **Threat/action tested:** Does the combined control interfere with the LSM-style BPF lookup of the sealed flag?
+- **Method:** Load a socket-filter read-only program using `bpf_map_lookup_elem` that returns 7 if map value is 1; initialize to 1, freeze, run with `BPF_PROG_TEST_RUN`.
+- **Expected result:** Program still reads the flag while write operations are constrained.
+- **Observed result:** Program load 0, syscall init 0, freeze 0, test run 0, return value 7. Exit 0.
+- **Verdict:** PASS for BPF socket-filter lookup on the disposable map. NOT RUN for `bpf_lsm_ptrace_access_check`.
+- **Interpretation:** Read-only access remains possible for this program type on this kernel. LSM verifier and attachment require separate testing.
+- **Residual risk / follow-up:** Repeat the full LSM broker seal tests using the modified `src/seal.c`.
+- **Evidence:** `tryouts/2026-11-17/bpf-map-hardening-sandbox.log`; production selfcheck source `src/seal.c`.
 
 ## Engineering Rules (software-only)
 
