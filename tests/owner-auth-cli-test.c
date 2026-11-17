@@ -71,9 +71,12 @@ static int one(int mode) {
                                             sizeof command, &n) == 0 &&
                  n == sizeof "STATUS" - 1 && memcmp(command, "STATUS", n) == 0;
             if (ok) {
-                const char reply[] = "OK profile=lab authenticated=test-only";
+                const char *reply =
+                    mode == 3 ? "OK profile=lab authenticated=test-only" :
+                    mode == 4 ? "OK profile=lab authenticated=test-only measurement=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" :
+                    "OK profile=lab authenticated=test-only measurement=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
                 ok = arcum_channel_socket_send(fd, &channel,
-                              (const uint8_t *)reply, sizeof reply - 1) == 0;
+                        (const uint8_t *)reply, strlen(reply)) == 0;
             }
         }
         arcum_channel_clear(&channel);
@@ -95,14 +98,15 @@ static int one(int mode) {
     arcum_cleanse(owner_priv, sizeof owner_priv);
     arcum_cleanse(broker_priv, sizeof broker_priv);
     if (mode == 0) return ok && server_ok ? 0 : 1;
+    if (mode >= 3) return !ok && server_ok ? 0 : 1;
     return !ok && !server_ok ? 0 : 1;
 }
 
 int main(void) {
-    if (one(0) || one(1) || one(2)) {
+    if (one(0) || one(1) || one(2) || one(3) || one(4)) {
         puts("FAIL owner CLI authenticated STATUS test");
         return 1;
     }
-    puts("PASS owner CLI auth-status accepts correct pin, rejects fake pin and measurement");
+    puts("PASS owner CLI auth-status correct pin, fake pin, measurement, malformed signed reply and wrong signed reply measurement");
     return 0;
 }
