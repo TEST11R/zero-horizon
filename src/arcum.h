@@ -147,6 +147,12 @@ int arcum_channel_open(struct arcum_channel *s, const uint8_t *frame,
                        size_t frame_len, uint8_t *plain, size_t capacity,
                        size_t *written);
 void arcum_channel_clear(struct arcum_channel *s);
+/* Experimental binary AF_UNIX framing only; not enabled in production. */
+int arcum_channel_socket_send(int fd, struct arcum_channel *s,
+                              const uint8_t *plain, size_t n);
+int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
+                              uint8_t *plain, size_t capacity,
+                              size_t *written);
 
 /* Experimental owner Ed25519 authorization, with both ephemeral
  * X25519 public keys and the pinned broker Ed25519 identity in transcript. */
