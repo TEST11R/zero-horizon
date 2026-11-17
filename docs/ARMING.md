@@ -13,6 +13,27 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Test-only authenticated owner and broker executable path
+
+The actual `arcum-broker-test` and `arcum-owner` sources now contain an **experimental lab-only** authenticated STATUS path. It is behind `ARCUM_TEST_HOOKS`, so the normal production broker does **not** load this feature and the production readiness gate remains false.
+
+Example for an already-initialized test volume with a trusted pre-arm operator (substitute the correct owner directory, volume and policy):
+
+```sh
+bin/arcum-broker-test daemon --runtime RT --volume VOL \
+  --policy enforcement/policy.manifest --profile lab --auth-test
+# In a second terminal, BEFORE any hostile-root phase:
+PIN=$(cat RT/broker-auth-pin.hex)
+MEAS=$(bin/arcum-broker-test client --runtime RT measure |
+  sed -n 's/.*measurement=\\([0-9a-f]\\{64\\}\\).*/\\1/p')
+bin/arcum-owner auth-status --runtime RT --owner OWNER_DIR \
+  --broker-pin "$PIN" --expect "$MEAS"
+```
+
+The daemon stores its Ed25519 private identity seed in `memfd_secret` with the FD closed, exposes only the public pin for trusted pre-arm test enrollment, reads the owner Ed25519 key from the volume header, performs an Ed25519/X25519 authenticated handshake, and returns **only encrypted test STATUS**. A wrong pin or expected measurement must fail. `tests/run-tests.sh` contains reproducible positive, negative and retry cases.
+
+**Important:** Reading `RT/broker-auth-pin.hex` *after hostile root has control* is NOT trusted pinning; likewise the legacy lab `measure` command is not a production attestation. These commands demonstrate functional wiring only, not a secure deployment. No authenticated GET, PUT or UNLOCK has been enabled, and production `arcum-broker` refuses key release as before. T-050 is NOT RUN as a full checkout in the current sandbox; T-051 validates the isolated owner client with a real AF_UNIX listener.
+
 ## Pre-arming identity tests (not a production enrollment command)
 
 Run `make` to build the following additional non-production test binaries:
