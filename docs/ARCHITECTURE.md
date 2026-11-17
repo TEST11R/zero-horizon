@@ -76,6 +76,14 @@ The engineering branch now includes three distinct cryptographic building blocks
 
 The production readiness function stays false until end-to-end wired tests and kernel adversarial experiments pass.
 
+## Experimental mutually authenticated connection handshake (T-045)
+
+`src/secure_handshake.c` is now a **real AF_UNIX two-process handshake primitive**, rather than only an in-memory simulation. It takes explicitly pre-pinned owner and broker Ed25519 public identities as parameters and assumes signing keys are already held in trusted memory. The owner sends an unpredictable 32-byte challenge; the broker signs the challenge, exact expected measurement, its ephemeral X25519 session key, and identity. The owner validates this Ed25519 proof using its independent broker pin before sending its own fresh ephemeral X25519 public key and Ed25519 authorization, which binds **both pinned identities, both ephemerals, challenge and measurement**. The broker verifies the owner against the volume-pinned Ed25519 public key. Both peers then derive a transcript-bound directional AES-GCM channel, send/verify encrypted `BROKER-READY` and `OWNER-READY`, and only then accept application frames.
+
+T-045 used an actual Linux `socketpair(AF_UNIX, SOCK_STREAM)` across a fork, including encrypted request and response and wrong pinned identity/measurement negative controls. The test is isolated from the production broker and uses OpenSSL-based crypto shims. *No live broker identity has been pinned before hostile root or stored safely in a sealed process.* The actual `src/broker.c` / `src/owner.c` CLI does not call the handshake module yet. Production remains **disabled**, not merely missing an optional feature.
+
+For production the broker signing key and channel keys must be allocated inside protected memory before the post-arm root adversary arrives; a root-readable file containing that private key destroys authentication. Plan an explicit pre-arm enrollment phase and operator-confirmed out-of-band broker public key pin, with irreversible sealing in the **same process** and a fresh identity/pin required for each new process lifetime. Do not treat kernel reboot or process restart as maintaining identity without tested key custody.
+
 ## Experimental encrypted AF_UNIX transport
 
 `src/channel_socket.c` now serializes the verified AEAD frames over blocking AF_UNIX `SOCK_STREAM` file descriptors. It sends exactly `13-byte header | ciphertext | 16-byte tag`, handles partial reads/writes and `EINTR`, rejects lengths above `ARCUM_CHANNEL_MAX_PLAIN`, and destroys the channel key/counter state on truncated, tampered, oversize or I/O-error frames. The caller must close the socket after failure, because any partial write makes stream resynchronization and nonce accounting unsafe.
