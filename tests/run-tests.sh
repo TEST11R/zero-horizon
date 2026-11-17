@@ -127,6 +127,20 @@ else
     fail "AppArmor profile parse failed rc=$aa_rc"
 fi
 
+echo "== ephemeral broker Ed25519 identity in secretmem =="
+set +e
+"$BIN/arcum-broker-identity-test" >"$TMP/broker-identity.log" 2>&1
+identity_rc=$?
+set -e
+cat "$TMP/broker-identity.log"
+if [[ "$identity_rc" -eq 0 ]]; then
+    pass "ephemeral broker signing key remained in closed-fd secret memory"
+elif [[ "$identity_rc" -eq 77 ]]; then
+    echo "BLOCKED memfd_secret broker identity test (kernel/runtime not capable)"
+else
+    fail "broker identity secretmem test returned $identity_rc"
+fi
+
 echo "== platform gate =="
 "$BIN/arcum-gate" >"$TMP/gate.json"
 python3 - "$TMP/gate.json" <<'PY'
