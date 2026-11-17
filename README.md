@@ -45,9 +45,9 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-17, thirteenth implementation revision (owner identity transcript foundation)
+## Checkpoint — 2026-11-17, fourteenth implementation revision (mutual authentication primitives and AEAD)
 
-- **Stage:** in progress on this host, demonstrated in a guest. A Debian 6.1 cloud kernel with `secretmem.enable=1` and nested KVM booted the real broker. `arm --profile production` exited 0. Unlock reached `state=KEY_HELD`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` of that broker returned `EPERM` and the process stayed up (T-025). This host's gate still refuses.
+- **Stage:** implemented cryptographic channel primitives with isolated sandbox tests; NOT integrated into production RPC. The **current branch refuses production arming** with `owner-channel-required`. The historical Debian 6.1 guest `KEY_HELD` and root-attach denial (T-025) were from an earlier revision and do not validate today's production build. Ubuntu/Debian stock host validation remains outstanding.
 - **Completed:**
   - Platform gate, measurement unlock, red-team scrape, inward seccomp, production fail-closed arm, Firecracker launcher refusal (T-001–T-011).
   - Seal loader (T-022, T-023) and the combined secret-page holder (T-024).
@@ -80,6 +80,9 @@ Distinguish a successful test execution from a successful security result. A tes
 - **2026-11-17 critical newly identified boundary (T-035):** `src/broker.c` previously offered plaintext `GET` and mutating `PUT` to arbitrary connected clients once an owner `UNLOCK` completed; a post-arming host root can access the mode-0600 Unix socket. `SESSION` also exposes its ephemeral public key and measurement without authenticating the broker to the owner, making substitution of a session key a credible root-MITM avenue. The owner signature authorizes unlock but is not a pinned-key broker channel. As an immediate **fail-closed implementation**, production RPC `GET`/`PUT`/`UNLOCK` are rejected and production `arm` and `daemon` refuse with `owner-channel-required` whenever required kernel primitives otherwise pass. `arcum_production_owner_channel_ready()` is deliberately false. This means **production is currently NOT OPERATIONAL**. `lab` continues to support prior RPC, explicitly insecure against post-arm root. No crypto identity/channel is claimed implemented.
 - **2026-11-17 actual tests (T-035–T-036):** An isolated C build of the RPC policy and its regression logic on Linux 6.18.57 compiled with `gcc -Wall -Wextra -Werror -O2 -std=c11` and exited 0: production rejects GET/PUT/UNLOCK, lab accepts, invalid/null profiles fail closed, and the readiness gate remains false. The full broker was NOT compiled/run here. An exact copy of the AppArmor profile parsed offline with `apparmor_parser 4.1.0 -Q -K` (exit 0), but kernel enforcement remains NOT RUN. The unsafe securityfs raw-text fallback was removed because `.load` expects compiled AppArmor policy, not its plaintext source. Evidence: `tryouts/2026-11-17/host-rpc-and-apparmor-regression.log`.
 - **2026-11-17 implemented authenticated-channel foundation (T-037):** Added `src/owner_channel.c` with a domain-separated, role-labeled canonical broker hello transcript binding a pre-pinned Ed25519 identity pubkey, expected measurement, owner challenge, and ephemeral X25519 session key. Strict lowercase fixed-length hexadecimal validation prevents ambiguous field representations; out-of-range and null inputs fail closed. Added `tests/owner-channel-test.c` to the Makefile and test runner. An isolated C implementation/test compiled with `gcc -Wall -Wextra -Werror -O2 -std=c11` and exited 0 for determinism, challenge substitution, invalid/uppercase input and truncation checks. This is **only canonicalization**, not signature verification or authenticated transport; no production unlock is enabled. See T-037 and `tryouts/2026-11-17/host-channel-transcript-test.log`.
+- **2026-11-17 current engineering work (T-038–T-041):** Added `src/owner_channel.c` Ed25519 signing and pinned-identity verification; `src/owner_auth.c` binds the owner's Ed25519 authorization to the owner's existing volume identity, pinned broker identity, expected measurement, owner challenge and BOTH X25519 ephemeral public keys; and `src/channel_frame.c` derives independent directional AEAD keys from X25519 shared secret + transcript hash, uses authenticated binary frame headers and 64-bit per-direction counters, denies replay/out-of-order/reflection, and zeroizes failed decrypt output. Added tests `owner-channel-test.c`, `owner-auth-test.c`, `channel-frame-test.c`, `handshake-simulation.c` to Makefile/test runner. **Actual isolated OpenSSL 3.5.5 sandbox experiments:** signed broker proof PASS; owner signature tamper cases PASS; AEAD encrypt/decrypt/tamper/replay PASS; 54 single-byte mutations all denied; zero-length frame authenticated; UBSan produced no diagnostics; simulated Ed25519+X25519+AEAD exchange PASS. These used source-equivalent replicas and OpenSSL EVP shims, **NOT** a full repository build or a live broker. Evidence: `tryouts/2026-11-17/isolated-owner-channel-crypto-tests.log`.
+- **Remaining security boundaries / rationale:** Production stays disabled. Neither provisioning/pinning the broker identity before hostile root, nor storing the broker private key safely after arming, nor an authenticated real socket handshake, nor encrypted broker RPC handling, nor BPF link-detach prevention is implemented. Keep lab's legacy plaintext interface explicitly nonsecure. No TPM, SEV-SNP, TDX or hardware trust roots introduced. Avoid nonce reuse: never duplicate a live channel state and require fresh ephemeral ECDH keys for every new session.
+- **Next milestone after isolated simulations:** Implement pre-arm trusted broker identity pinning, owner- and broker-verified handshake over actual IPC, bind ECDH keys to the full canonical authorized transcript, decrypt commands only after client authentication, encrypt all replies, and replay-test a running broker. Then rerun BPF root-detach, AppArmor enforcement, and fail-closed tests on stock supported kernels.
 - **Next engineering milestone:** Implement and test a software-only, *pre-pinned* broker identity and challenge-signed ephemeral session transcript, then AEAD-encrypted, authenticated requests and replies with replay defense; only after that may production arming be re-enabled. Continue T-033 root BPF link-detach experiments and full stock-kernel regression. The owner can never trust a broker identity key received for the first time over a host-root-controlled channel after arming.
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
@@ -534,6 +537,48 @@ Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) 
 - **Interpretation:** A canonical signed transcript format is groundwork for authenticated software-only ownership. The function is not called by the broker or owner yet and does not authorize production.
 - **Residual risk / follow-up:** Implement software broker identity pinned in a trusted pre-arming phase, signature generation/verification, mutually authenticated X25519/HKDF and AEAD RPC, response confidentiality, replay and reflection tests. Production channel readiness must remain false.
 - **Evidence:** `src/owner_channel.c`, `tests/owner-channel-test.c`, `tryouts/2026-11-17/host-channel-transcript-test.log`.
+
+### T-038 — Broker pinned-key Ed25519 signed hello (2026-11-17)
+
+- **Target:** ChatGPT sandbox Linux 6.18.57, x86_64, UID 0, GCC 14.2.0, OpenSSL 3.5.5; not a KVM guest or production broker.
+- **Threat/action:** Root substitutes the broker identity, session public key, measurement, signed challenge, or signature in the owner's view.
+- **Method:** Use the `arcum_owner_hello_sign` / `verify` API's signature-bound canonical transcript; compile an isolated C replica with OpenSSL EVP Ed25519 and run positive and negative identity/key/challenge/measurement/signature tests.
+- **Expected:** Correct pre-pinned identity verifies. Forged identity, changed ephemeral, stale challenge and altered measurement/signature are rejected.
+- **Observed:** `PASS pinned identity signature; reject forged identity, replayed challenge, substituted key, measurement and signature`; exit 0, compiled `gcc -Wall -Wextra -Werror -O2 -std=c11`.
+- **Verdict:** PASS for isolated signed transcript. NOT RUN for actual provisioned broker identity, owner pinning or socket MITM.
+- **Limit:** A key acquired for the first time from the same untrusted socket is **not** pre-pinned. Real provisioning, protected broker private-key lifetime, and boot/restart trust remain unresolved.
+- **Evidence:** `src/owner_channel.c`, `tests/owner-channel-test.c`, `tryouts/2026-11-17/isolated-owner-channel-crypto-tests.log`.
+
+### T-039 — Directional AEAD, counters and wire tamper (2026-11-17)
+
+- **Target:** Same Linux 6.18.57 container, GCC 14.2.0, OpenSSL 3.5.5; isolated C replica with OpenSSL-compatible SHA256/HKDF/AES-256-GCM shims; not the full Arcum build.
+- **Threat/action:** Root reads or changes ciphertext, flips header/tag bytes, reflects requests as responses, replays frames, changes transcript, skips sequence values or causes nonce overflow.
+- **Method:** `src/channel_frame.c` derives separate owner-to-broker and broker-to-owner keys from X25519 shared secret and the authenticated transcript hash. Frame header `type(1)|sequence(8)|length(4)` is authenticated with GCM; nonce derives from direction and counter; unsigned 64-bit counters advance only after valid frames. Tests cover both directions, modified ciphertext/tag, length, replay/out-of-order, wrong shared secret/transcript, counter saturation, output wiping and zero-length frames. One full single-byte flip of each frame byte is attempted. Run with `-fsanitize=undefined`.
+- **Expected:** AEAD confidentiality/integrity and strict order, no counter advancement on rejected frames, no unauthenticated plaintext left in output.
+- **Observed:** `PASS channel frames: AEAD, direction separation, tamper/replay, zeroization`; exit 0 with and without UBSan; `PASS 54 single-byte mutations rejected, empty frame authenticated`; exit 0. UBSan gave no diagnostics.
+- **Verdict:** PASS for isolated AEAD framing logic. NOT RUN for actual socket transport, full GitHub checkout build, protected broker secret memory or production replay resistance.
+- **Cause/cure:** Legacy broker returned plaintext `GET` and unauthenticated `PUT`. This module offers an encrypted framing primitive but **is not yet called by broker/owner**. No production claim follows.
+- **Evidence:** `src/channel_frame.c`, `tests/channel-frame-test.c`, `tryouts/2026-11-17/isolated-owner-channel-crypto-tests.log`.
+
+### T-040 — Owner-signed mutual-auth authorization (2026-11-17)
+
+- **Target:** Same isolated Linux 6.18.57 container, OpenSSL EVP Ed25519 shim; no network or live owner/broker.
+- **Threat/action:** An attacker forges owner authorization or substitutes either X25519 ephemeral, pinned identity, challenge or expected measurement.
+- **Method:** Add `src/owner_auth.c` owner Ed25519 signature over canonical role-separated transcript containing both owner/broker Ed25519 identity keys, expected measurement, challenge and both ephemeral X25519 keys; verify against the volume-pinned owner public key (in a real integration). Compile standalone replicas and test negative tampering.
+- **Observed:** `PASS owner mutual authentication proof (isolated)`; exit 0. Forged owner identity, switched broker identity, altered challenge, measurement, both ephemerals, signature rejected.
+- **Verdict:** PASS for isolated signed authorization proof. NOT RUN for broker integration or provisioned identities.
+- **Residual:** Owner must verify the broker-signed proof *first*; a forged identity or compromised kernel remains beyond these primitives. Signature replay must be blocked by fresh challenges and session lifetimes in the eventual IPC.
+- **Evidence:** `src/owner_auth.c`, `tests/owner-auth-test.c`, `tryouts/2026-11-17/isolated-owner-channel-crypto-tests.log`.
+
+### T-041 — Combined authenticated owner–broker exchange (2026-11-17)
+
+- **Target:** ChatGPT Linux 6.18.57 container, GCC 14.2.0, OpenSSL 3.5.5; isolated source-equivalent test harness, NOT the complete Arcum repository.
+- **Threat/action:** Can both sides authenticate each other with pinned Ed25519 keys, derive equal X25519 secrets, exchange encrypted requests/responses and reject a substituted broker ephemeral and replay?
+- **Method:** Generate two Ed25519 identity pairs and two X25519 ephemeral pairs. Owner checks signed broker hello; broker checks signed owner authorization over both ephemerals and pinned identities; both derive X25519 shared secret, directional transcript-bound AEAD keys; exchange encrypted `GET` and response. Attempt fake broker ephemeral, changed owner signature transcript, and repeated request.
+- **Observed:** `PASS full isolated authenticated-channel exchange`; exit 0. Shared secrets matched, request and response round-tripped; fake key and replay were rejected.
+- **Verdict:** PASS for isolated combined cryptographic algorithm and simulated channel. **NOT RUN** for connected owner/broker executables, actual AF_UNIX MITM, pinned identity provisioning, live broker integration, host-root detachment or stock VPS kernel.
+- **Interpretation:** This is an executable cryptographic integration prototype, not a deployable Arcum Zero production channel. `arcum_production_owner_channel_ready()` remains false.
+- **Evidence:** `tests/handshake-simulation.c`, `tryouts/2026-11-17/isolated-owner-channel-crypto-tests.log`.
 
 ## Engineering Rules (software-only)
 
