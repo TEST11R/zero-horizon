@@ -482,6 +482,12 @@ static int daemon_main(void) {
         write_state("UNARMED");
         return 2;
     }
+    if (strcmp(g_profile, "production") == 0 &&
+        !arcum_production_owner_channel_ready()) {
+        fprintf(stderr, "arcum: production arm refused: owner-channel-required\n");
+        write_state("UNARMED");
+        return 2;
+    }
     if (strcmp(g_profile, "production") != 0 && strcmp(g_profile, "lab") != 0) {
         arcum_die("profile must be lab or production");
     }
@@ -629,6 +635,10 @@ static int cmd_arm(void) {
     if (strcmp(g_profile, "production") == 0) {
         if (!probe.production_capable) {
             fprintf(stderr, "arcum: production refused: %s\n", probe.block_reason);
+            return 2;
+        }
+        if (!arcum_production_owner_channel_ready()) {
+            fprintf(stderr, "arcum: production refused: owner-channel-required\n");
             return 2;
         }
         printf("OK profile=production capable=1\n");
