@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation
+
+$(BIN)/arcum-handshake-simulation: tests/handshake-simulation.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/handshake-simulation.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 $(BIN)/arcum-owner-auth-test: tests/owner-auth-test.c src/owner_auth.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-auth-test.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
