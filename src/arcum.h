@@ -193,6 +193,15 @@ int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
 
 /* Experimental owner Ed25519 authorization, with both ephemeral
  * X25519 public keys and the pinned broker Ed25519 identity in transcript. */
+/* Strict production owner application-reply semantics.
+ * SESSION parser: 0 exact, -1 malformed, -2 unexpected measurement.
+ * Output public hex is cleared on any failure.
+ * No key release or attestation claim is made by these parsers. */
+int arcum_owner_parse_session_reply(const uint8_t *wire, size_t length,
+                                    const char *expected_measurement,
+                                    char out_session_pub_hex[65]);
+int arcum_owner_unlock_reply_success(const uint8_t *wire, size_t length);
+
 int arcum_owner_auth_transcript(char *out, size_t cap,
                                 const char *owner_ed_pub,
                                 const char *pinned_broker_ed_pub,
