@@ -34,6 +34,21 @@ int main(void) {
     REQUIRE(memcmp(frame + 13, req, sizeof req - 1) != 0, "request ciphertext not plaintext");
 
     struct arcum_channel pristine_broker = broker;
+    /* Every one-bit mutation of every wire byte must be rejected,
+     * including header type, sequence, length, ciphertext and tag. */
+    for (size_t i = 0; i < nf; i++) {
+        memcpy(mutated, frame, nf);
+        mutated[i] ^= 0x01;
+        struct arcum_channel untouched = pristine_broker;
+        size_t output_bytes = 999;
+        REQUIRE(arcum_channel_open(&untouched, mutated, nf, plain, sizeof plain,
+                                    &output_bytes) != 0,
+                "every single-byte wire mutation rejected");
+        REQUIRE(output_bytes == 0 && untouched.recv_seq == 0,
+                "mutated frame cannot advance receive counter");
+        arcum_channel_clear(&untouched);
+    }
+
     memset(plain, 0xaa, sizeof plain);
     REQUIRE(arcum_channel_open(&attacker, frame, nf, plain, sizeof plain, &np) != 0,
             "wrong shared secret rejected");
@@ -96,6 +111,13 @@ int main(void) {
             "expected sequence accepted");
     REQUIRE(arcum_channel_open(&broker, f2, n2, plain, sizeof plain, &np) == 0,
             "next sequence accepted");
+    /* An authenticated empty frame must not be confused with EOF. */
+    size_t empty_len = 0;
+    REQUIRE(arcum_channel_seal(&owner, NULL, 0, f1, sizeof f1, &empty_len) == 0 &&
+            empty_len == 29, "authenticated empty request");
+    REQUIRE(arcum_channel_open(&broker, f1, empty_len, plain, sizeof plain, &np) == 0 &&
+            np == 0, "empty request authenticated");
+
 
     REQUIRE(arcum_channel_seal(&owner, req, sizeof req - 1, f1, 28, &n1) != 0,
             "small destination denied");
