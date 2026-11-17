@@ -163,6 +163,10 @@ else
     fail "broker identity secretmem test returned $identity_rc"
 fi
 
+echo "== Landlock fail-closed path layout (unprivileged) =="
+"$BIN/arcum-landlock-layout-test" | grep -q "PASS Landlock path layout"
+pass "Landlock refuses overlapping runtime, symlinked and hardlinked secret paths"
+
 echo "== Landlock exact policy and volume inode isolation =="
 set +e
 "$BIN/arcum-landlock-path-test" >"$TMP/landlock-path.log" 2>&1
