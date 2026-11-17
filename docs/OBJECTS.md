@@ -2,6 +2,14 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `authenticated_index` (persistent encrypted metadata)
+
+- A zero-object index is **still authenticated AES-GCM ciphertext**, 8 bytes of count/reserved fields. Mutable on-disk `index_ct_len=0` is invalid, not shorthand for an empty index.
+- `decrypt_index()` must authenticate the tag before exposing any object count; accept only lengths from 8 through the configured maximum and require `ct_len == 8 + count*REC_SIZE` after tag verification.
+- An untrusted header edit changing the length to zero previously produced false NOTFOUND/empty-index semantics (T-057). The corrected code returns `AR_INTEGRITY` and prevents an update from reinitializing metadata without checking its original index.
+- `make test-volume-integrity` exercises a disposable actual volume and malformed length/tag/ciphertext. Local source-equivalent AES-GCM unit tests passed; the full repo-linked target remains NOT RUN.
+- Whole-volume rollback of an old valid authenticated ciphertext snapshot is an unresolved separate freshness problem; a remote owner-held monotonic checkpoint may provide a software-only alternative.
+
 ## `volume` (persistent)
 
 - Path: the file passed to `arcum-broker init`. Mode `0600`. Symlinks are refused (`O_NOFOLLOW`, and `EEXIST` on a symlink is treated as a symlink).
