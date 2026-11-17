@@ -702,6 +702,11 @@ static int daemon_main(void) {
         free(buf);
         close(cfd);
     }
+#ifdef ARCUM_TEST_HOOKS
+    if (g_auth_identity.private_page)
+        arcum_broker_identity_destroy(&g_auth_identity);
+#endif
+    wipe_secret();
     return 0;
 }
 
