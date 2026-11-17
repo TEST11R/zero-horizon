@@ -146,6 +146,17 @@ int main(void) {
           "corrupted GCM tag denied");
     CHECK(overwrite(fd, ARCUM_OFF_INDEX_TAG, tag, sizeof tag) == 0,
           "restore authentic GCM tag");
+    uint8_t index_byte;
+    CHECK(pread(fd, &index_byte, 1, ARCUM_INDEX_OFF) == 1,
+          "read encrypted index byte");
+    uint8_t changed_index = (uint8_t)(index_byte ^ 1);
+    CHECK(overwrite(fd, ARCUM_INDEX_OFF, &changed_index, 1) == 0,
+          "flip encrypted index ciphertext");
+    CHECK(expect_integrity(volume, dek, "entry", "modified index ciphertext") == 0,
+          "index ciphertext modification denied");
+    CHECK(overwrite(fd, ARCUM_INDEX_OFF, &index_byte, 1) == 0,
+          "restore encrypted index ciphertext");
+
 
     const uint8_t short_length[4] = {7,0,0,0};
     CHECK(overwrite(fd, ARCUM_OFF_INDEX_CT_LEN, short_length, 4) == 0,
