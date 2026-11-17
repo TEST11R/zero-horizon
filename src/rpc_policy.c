@@ -21,10 +21,11 @@ int arcum_rpc_command_allowed(const char *profile, const char *command) {
 
 /* Production plaintext verbs stay denied. Readiness is true only because
  * the production broker in this revision actually does the rest:
- * ephemeral secretmem Ed25519 identity, out-of-band public pin, and
+ * ephemeral secretmem Ed25519 identity, caller-provided broker pin, and
  * SESSION/UNLOCK/GET/PUT only after arcum_handshake_broker. This is not
  * a claim that the running kernel is sealed or that a root-readable
- * owner private key file is safe. */
+ * owner private key file is safe. T-059 read the pin from the same guest,
+ * which is NOT an out-of-band enrollment that resists hostile root. */
 int arcum_production_owner_channel_ready(void) {
     return 1;
 }
