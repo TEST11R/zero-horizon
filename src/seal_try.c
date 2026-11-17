@@ -320,7 +320,12 @@ static int detach_owned_ptrace_link_as_other_root(uint32_t id,
             if (dup2(p[1], 3) < 0) _exit(120);
             close(p[1]);
         }
-        for (int fd = 4; fd < 4096; fd++) close(fd);
+        /* close_range (Linux 5.9+) prevents inheritance of unexpected
+         * high-numbered BPF FDs; fallback is for older test kernels. */
+#ifdef __NR_close_range
+        if (syscall(__NR_close_range, 4, ~0U, 0U) != 0)
+#endif
+            for (int fd = 4; fd < 65536; fd++) close(fd);
         struct link_detach_attempt result = {0};
         union bpf_attr a;
         memset(&a, 0, sizeof a);
@@ -448,7 +453,7 @@ int main(void) {
         struct link_detach_attempt attack = {0};
         int id_rc = arm_rc == 0 && attach_after == EPERM ?
             arcum_seal_test_ptrace_link_id(&link_id) : -1;
-        int id_errno = id_rc == 0 ? 0 : errno;
+        int id_errno = id_rc == 0 ? 0 : (arm_rc == 0 ? errno : ENOTSUP);
         int attempt_rc = id_rc == 0 ?
             detach_owned_ptrace_link_as_other_root(link_id, &attack) : -1;
         int attach_post_detach = attempt_rc == 0 ? try_attach(holder) : -1;
