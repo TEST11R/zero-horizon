@@ -1,10 +1,16 @@
 # Threat model
 
+## Owner–broker cryptographic protocol prototype (isolated)
+
+A production-ready owner channel must authenticate both parties against independently pinned Ed25519 identities, bind both X25519 ephemeral keys, expected measurement and fresh owner challenge, and encrypt every request AND response. T-038–T-041 exercise those cryptographic properties in standalone code; they do not test real IPC. The production legacy RPC dispatcher is now a **default-deny** path, rather than a blacklist of only GET/PUT/UNLOCK (T-042). The new cryptographic modules are not yet connected to that dispatcher and the readiness gate is deliberately false.
+
+In-scope root may replay old public proofs or substitute unauthenticated socket responses; signature and transcript checks reject the tested variants but no live protocol resumption or restart binding has been verified. Counter state must never restart with identical AEAD keys; forced shutdown and clean restart must generate fresh session ephemerals.
+
 ## Newly confirmed protocol threat — unauthorized local broker commands
 
 Host root can connect to a mode-`0600` AF_UNIX broker socket. The v1 `GET` and `PUT` handlers did not authenticate the caller after signed unlock; the owner may authenticate its *unlock authorization* but did not authenticate the broker's SESSION identity. Substituting a fake ephemeral session key and copying an expected measurement can undermine key release. T-035 explicitly tests the production deny policy, not a complete authenticated channel.
 
-The engineering branch now rejects production `GET`, `PUT`, `UNLOCK` and refuses `arm` / `daemon` in production until an authenticated owner channel is implemented. That means there is no working production key release in this branch. Lab crypto and earlier historical production-guest tests remain useful but are not security evidence for production readiness.
+The engineering branch now denies **every** production legacy RPC command and refuses `arm` / `daemon` in production until an authenticated owner channel is implemented. That means there is no working production key release in this branch. Lab crypto and earlier historical production-guest tests remain useful but are not security evidence for production readiness.
 
 ## In scope
 
