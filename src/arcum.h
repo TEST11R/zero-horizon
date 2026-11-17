@@ -124,6 +124,30 @@ int arcum_owner_hello_transcript(char *out, size_t cap,
                                  const char *expected_measurement,
                                  const char *owner_challenge,
                                  const char *session_pub);
+/* Experimental transcript-bound AEAD frame primitive.
+ * MUST NOT be used until the broker identity and transcript are verified.
+ * Allocate state in secret memory on the broker. 0=owner, 1=broker. */
+#define ARCUM_CHANNEL_MAX_PLAIN (256u * 1024u)
+struct arcum_channel {
+    uint8_t send_key[32];
+    uint8_t recv_key[32];
+    uint8_t transcript_hash[32];
+    uint64_t send_seq;
+    uint64_t recv_seq;
+    uint8_t role;
+    uint8_t initialized;
+};
+int arcum_channel_init(struct arcum_channel *s, const uint8_t shared[32],
+                       const uint8_t *verified_transcript, size_t transcript_len,
+                       int role);
+int arcum_channel_seal(struct arcum_channel *s, const uint8_t *plain,
+                       size_t n, uint8_t *frame, size_t capacity,
+                       size_t *written);
+int arcum_channel_open(struct arcum_channel *s, const uint8_t *frame,
+                       size_t frame_len, uint8_t *plain, size_t capacity,
+                       size_t *written);
+void arcum_channel_clear(struct arcum_channel *s);
+
 int arcum_owner_hello_sign(uint8_t sig[64],
                            const uint8_t identity_priv[32],
                            const uint8_t identity_pub[32],
