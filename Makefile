@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator
+
+$(BIN)/arcum-bpf-mutator: tests/bpf-mutator-regression.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ tests/bpf-mutator-regression.c
 
 $(BIN)/arcum-bpf-freeze: tests/bpf-map-freeze.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ tests/bpf-map-freeze.c
