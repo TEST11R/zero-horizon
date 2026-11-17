@@ -1,0 +1,73 @@
+Arcum Zero T-052 / T-053 — downgrade closure and exact-source owner validation
+Date: 2026-11-17
+Target sandbox: Linux 6.18.57, x86_64, GCC 14.2.0,
+OpenSSL 3.5.5, UID 0.
+No /dev/kvm; no live BPF-LSM sealed production broker.
+Private GitHub repository checkout unavailable on this container.
+Source ref: engineering/root-boundary-audit-20261117.
+
+T-052: Lab authenticated endpoint no plaintext downgrade
+Implementation committed (src/broker.c, tests/run-tests.sh):
+- --auth-test is only available to ARCUM_TEST_HOOKS lab executable.
+- Its accepted AF_UNIX socket is now STRICTLY binary-only; all
+  other connections are closed, never dispatched to legacy handler.
+- Socket read/write timeouts are set to 3 seconds; on setsockopt failure
+  socket is closed. Received first byte 'A' is only a protocol-dispatch
+  prefilter; exact magic and signatures are verified by the handshake.
+- Lab enrollment measurement is now published as public
+  RT/broker-auth-measurement.hex during trusted pre-arm testing, rather
+  than delivered by plaintext MEASURE on an auth-only socket.
+- tests/run-tests.sh now requires legacy plaintext STATUS and SESSION to
+  be rejected by the auth-only broker fixture, then runs signed STATUS,
+  incorrect pin and incorrect measurement checks, followed by retry.
+- Identity private seed is wiped on normal accept-loop return as well
+  as existing HALT and signal paths.
+Expected: authenticated binary request succeeds; plain text never reaches
+legacy handler; idle connection times out and is closed.
+Observed: source changes and test script committed; full actual
+arcum-broker-test + owner test DID NOT RUN. No proof of live downgrade
+resistance or kernel isolation is claimed.
+Verdict: IMPLEMENTED / NOT RUN (actual broker integration).
+Cause/cure: previous --auth-test dispatched non-'A' messages to the
+same plaintext lab handler, creating an avoidable downgrade surface.
+
+T-053: Exact GitHub owner client source and strict STATUS semantics
+Implementation:
+- src/owner_auth_client.c now sets 5-second SO_RCVTIMEO/SO_SNDTIMEO.
+- After verified Ed25519/X25519 and GCM transport, the response must
+  match exactly:
+    OK profile=lab authenticated=test-only measurement=<expected 64 hex>
+  No additional/truncated bytes, wrong measurement or arbitrary signed
+  'OK ' result is accepted.
+- tests/owner-auth-cli-test.c adds malformed signed reply and
+  wrong-measurement signed reply negative cases.
+
+Observed local test:
+  Fetched the EXACT committed GitHub src/owner_auth_client.c.
+  Locally saved as owner_auth_client_from_repo.c.
+  $ git hash-object owner_auth_client_from_repo.c
+  7bc6a5baa225ad2f1a06db29b49df030987769d8
+  (matches GitHub blob SHA).
+  $ gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined
+    -fno-omit-frame-pointer -std=c11 -D_GNU_SOURCE -I.
+    owner_auth_client_from_repo.c owner_auth_client_test.c
+    owner_client_io_shim.c secure_handshake.c owner_channel.c
+    owner_auth_local.c channel_frame.c channel_socket.c
+    combined_channel_crypto.c crypto_shim.c crypto_ext.c
+    random_shim.c -lcrypto -o owner_auth_client_repo_test
+  $ timeout 30 ./owner_auth_client_repo_test
+  OK profile=lab authenticated=test-only
+  measurement=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  PASS owner CLI auth-status with genuine and substituted broker pin
+  exit 0; no UBSan diagnostics.
+
+Negative cases actually run locally: substituted broker identity pin,
+validly encrypted but malformed response schema, and validly encrypted
+response with wrong measurement; all refused. Good path accepted.
+Tests used source-equivalent crypto/IO shims and an AF_UNIX test listener.
+NOT RUN: full repo-linked real arcum-owner binary, changed
+tests/owner-auth-cli-test.c inside full repo, actual arcum-broker-test,
+stock Ubuntu/Debian KVM test, host root attacker or production release.
+Verdict: PASS for exact-source owner client in isolated test
+environment, NOT RUN for live Arcum binary integration.
+Security status: production gate still returns owner-channel-required.
