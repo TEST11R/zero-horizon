@@ -1,0 +1,40 @@
+/* AppArmor readback is authoritative only for an exact profile name
+ * with a literal enforce-mode suffix. No securityfs or root needed. */
+#include "arcum.h"
+#include <stdio.h>
+
+#define EXPECT(label, profile, want) do { \
+    int got = arcum_apparmor_label_enforcing(label, profile); \
+    if (!!got != !!(want)) { \
+        fprintf(stderr, "FAIL AppArmor label expected %d got %d, line=%d\n", \
+                !!(want), !!got, __LINE__); \
+        return 1; \
+    } \
+} while (0)
+
+int main(void) {
+    EXPECT("arcum-broker (enforce)", "arcum-broker", 1);
+    EXPECT("arcum-broker (enforce)\n", "arcum-broker", 1);
+    EXPECT("arcum-broker (enforce) \n", "arcum-broker", 1);
+    EXPECT("arcum-broker\t(enforce)", "arcum-broker", 0);
+    EXPECT("arcum-broker (complain)", "arcum-broker", 0);
+    EXPECT("arcum-broker (unconfined)", "arcum-broker", 0);
+    EXPECT("unconfined", "arcum-broker", 0);
+    EXPECT("arcum-broker-backdoor (enforce)", "arcum-broker", 0);
+    EXPECT("arcum-broker//helper (enforce)", "arcum-broker", 0);
+    EXPECT("arcum-broker (enforce) and unconfined", "arcum-broker", 0);
+    EXPECT("arcum-broker (enforce) (complain)", "arcum-broker", 0);
+    EXPECT("arcum-broker (enforce-extra)", "arcum-broker", 0);
+    EXPECT("arcum-broker (enforce)\0attack", "arcum-broker", 1);
+    /* The kernel readback is a C-string and NUL is its actual terminator;
+     * only a counted caller could reject a hidden suffix. The kernel
+     * procfs readback itself supplies the byte count and a final NUL. */
+    EXPECT("arcum-broker (enforce)", "arcum-broker-backdoor", 0);
+    EXPECT("arcum-broker (enforce)", "arcum-broker (enforce)", 0);
+    EXPECT("", "arcum-broker", 0);
+    EXPECT(NULL, "arcum-broker", 0);
+    EXPECT("arcum-broker (enforce)", NULL, 0);
+    EXPECT("arcum-broker (enforce)", "", 0);
+    puts("PASS exact AppArmor profile/enforce-mode readback (no prefix confusion)");
+    return 0;
+}
