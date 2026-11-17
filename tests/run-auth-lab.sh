@@ -52,7 +52,7 @@ for _ in $(seq 1 80); do
     sleep 0.1
 done
 if ((ready == 0)); then
-    if grep -Eiq 'secretmem|memfd_secret.*(failed|unavailable|denied|not permitted)' "$TMP/broker.log"; then
+    if grep -Eiq '(memfd_secret failed:|lab auth identity requires memfd_secret:).*(Function not implemented|Operation not permitted|Permission denied|Operation not supported|Cannot allocate memory)' "$TMP/broker.log"; then
         echo "BLOCKED lab-auth: memfd_secret unavailable"
         exit 77
     fi
