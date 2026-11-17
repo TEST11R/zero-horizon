@@ -43,6 +43,13 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 - These objects are **not yet connected** to actual broker RPC or owner CLI. Production remains disabled.
 - In the current version root can still attack BPF LSM links and the host/hypervisor; no software-only guarantee about a compromised kernel follows.
 
+## `authenticated_socket_frames` (experimental, not broker-integrated)
+
+- `src/channel_socket.c` wraps `arcum_channel_seal/open` in bounded exact-read/exact-write AF_UNIX stream operations. It carries binary authenticated ciphertext, not plaintext commands.
+- Unexpected EOF, invalid length, GCM failure, or transport error wipes the channel keys and counters; the caller must close the socket instead of attempting to resynchronize. Body size is limited to 256 KiB, including no extra allocations based on unbounded attacker length.
+- T-044 used actual Linux socketpairs with source-equivalent local code. This is not an active production broker endpoint, and no post-root attack against a live daemon was carried out.
+- On the eventual live implementation, decrypted plaintext must remain in memory protected by the already-verified kernel seal, and every command must be backed by the volume-pinned owner identity.
+
 ## `policy and image`
 
 - `enforcement/policy.manifest` is hashed into the measurement.
