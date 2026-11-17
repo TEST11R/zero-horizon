@@ -33,6 +33,23 @@ jobs:
           mkdir -p evidence
           set -o pipefail
           make test-portable 2>&1 | tee evidence/portable-tests.log
+      - name: Run actual broker-owner authenticated lab integration
+        shell: bash
+        run: |
+          mkdir -p evidence
+          set +e
+          make test-auth-lab >evidence/auth-lab.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/auth-lab.log
+          if [ "$rc" -eq 0 ]; then
+            echo "PASS full broker-owner lab-auth integration"
+          elif [ "$rc" -eq 77 ]; then
+            echo "::notice::auth-lab integration BLOCKED (secretmem unavailable)"
+          else
+            echo "::error::auth-lab integration FAIL exit $rc"
+            exit "$rc"
+          fi
       - name: Run non-destructive disposable-map regression probes
         shell: bash
         run: |
