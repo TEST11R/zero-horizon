@@ -2,6 +2,14 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `authenticated_owner_receipts` (owner-side security boundary)
+
+- `SESSION` reply must be exactly `OK pub=<64 lowerhex> measurement=<64 lowerhex>\\n`. The expected measurement must match the independently pinned owner expectation; failure clears the public-key output.
+- `UNLOCK` succeeds only on `OK state=KEY_HELD\\n`, not an arbitrary `OK` prefix. Hidden NULs, suffixes and other signed-but-wrong responses fail.
+- `src/owner_reply.c` is pure/portable; its exact committed GitHub test and parser files passed local GCC with UBSan (T-060). Live guest production unlock with these new changes is NOT RUN.
+- Incoming production request buffers and used plaintext GET reply bytes are wiped immediately after processing (T-061 source implementation; no runtime verification on sealed host).
+- AppArmor profile readback now checks an exact byte-counted `arcum-broker (enforce)` label, accepting only harmless terminal whitespace or one final NUL (T-062 source-equivalent test PASS; real profile transition NOT RUN for these changes).
+
 ## `read_only_volume_get` (least-privilege handle)
 
 - `volume_get()` acquires an `O_RDONLY|O_NOFOLLOW|O_CLOEXEC` encrypted-volume descriptor. It does not request write permission merely to decrypt an object.
