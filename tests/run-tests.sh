@@ -71,6 +71,20 @@ else
     fail "BPF map freeze returned $freeze_rc"
 fi
 
+echo "== adversarial BPF program-side map mutation =="
+set +e
+"$BIN/arcum-bpf-mutator" >"$TMP/bpf-mutator.log"
+mutator_rc=$?
+set -e
+cat "$TMP/bpf-mutator.log"
+if [[ "$mutator_rc" -eq 0 ]]; then
+    pass "RDONLY_PROG + freeze prevent program-side and syscall map changes"
+elif [[ "$mutator_rc" -eq 77 ]]; then
+    echo "BLOCKED BPF map mutator regression: kernel BPF unavailable"
+else
+    fail "BPF map mutator regression returned $mutator_rc"
+fi
+
 echo "== platform gate =="
 "$BIN/arcum-gate" >"$TMP/gate.json"
 python3 - "$TMP/gate.json" <<'PY'
