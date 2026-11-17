@@ -30,9 +30,18 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 
 - Unix stream socket, mode `0600`, under runtime directory mode `0700`. **Host root bypasses those mode bits.**
 - Previously, any connected client could send `GET` after unlock and receive plaintext, or `PUT` to change objects. Neither was independently owner-authenticated. `SESSION` returns an unauthenticated ephemeral public key and measurement, so a fake endpoint can potentially substitute its key during owner unlock.
-- **Current branch:** Production RPC `GET`, `PUT`, `UNLOCK` are denied, and production arming itself is disabled pending an authenticated pinned-key session channel. Lab mode retains old behavior only for testing.
+- **Current branch:** All legacy production RPC commands are denied (including `SESSION`, `ZERO`, `STATUS`, and `MEASURE`), and production arming itself is disabled pending an authenticated pinned-key session channel. Lab mode retains old behavior only for testing.
 - Required controls: pre-pinned broker signing identity provisioned before adversarial root, fresh challenge proof, AEAD-protected request/response, replay defense, and matching server/client key confirmation. No claim of protection until independently tested.
 
+
+## `owner_channel` (experimental runtime protocol objects)
+
+- A pre-pinned broker Ed25519 identity is required; the private key must not remain on a root-readable file after arming. **No live broker identity has been provisioned yet.**
+- The owner Ed25519 key is already pinned by the volume header; owner authorization transcript binds both identities, measurement, challenge and both X25519 ephemerals (`src/owner_auth.c`).
+- A channel state contains two independent AES-256-GCM keys, transcript hash and 64-bit send/receive counters (`src/channel_frame.c`). After verification, the broker must keep these in protected runtime memory, never persist or reuse them across process restarts.
+- Tests T-038–T-041 establish only isolated algorithm behavior, including roundtrip of encrypted GET and response and rejection of the tested tampering and replay.
+- These objects are **not yet connected** to actual broker RPC or owner CLI. Production remains disabled.
+- In the current version root can still attack BPF LSM links and the host/hypervisor; no software-only guarantee about a compromised kernel follows.
 
 ## `policy and image`
 
