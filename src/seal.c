@@ -52,6 +52,9 @@
 #ifndef BPF_MAP_FREEZE
 #define BPF_MAP_FREEZE 22
 #endif
+#ifndef BPF_F_RDONLY_PROG
+#define BPF_F_RDONLY_PROG (1U << 7)
+#endif
 #ifndef BPF_PROG_LOAD
 #define BPF_PROG_LOAD 5
 #endif
@@ -181,7 +184,7 @@ static long sys_bpf(int cmd, void *attr, unsigned int size) {
     return syscall(__NR_bpf, cmd, attr, size);
 }
 
-static int bpf_map_create(int type, int key_sz, int val_sz, int max) {
+static int bpf_map_create(int type, int key_sz, int val_sz, int max, uint32_t flags) {
     struct {
         uint32_t map_type;
         uint32_t key_size;
@@ -203,6 +206,7 @@ static int bpf_map_create(int type, int key_sz, int val_sz, int max) {
     attr.key_size = (uint32_t)key_sz;
     attr.value_size = (uint32_t)val_sz;
     attr.max_entries = (uint32_t)max;
+    attr.map_flags = flags;
     int fd = (int)sys_bpf(BPF_MAP_CREATE, &attr, sizeof attr);
     return fd;
 }
@@ -629,14 +633,18 @@ int arcum_seal_init(void) {
 
     btf_free(&btf);
 
+    /* BPF_F_RDONLY_PROG prevents any eBPF program (including a malicious
+     * BPF program loaded by host root) from writing map state. The broker
+     * initializes via bpf(2); arcum_seal_arm() then freezes that syscall
+     * path too. Neither protects against detaching the LSM links. */
     /* Create maps. */
-    g_sealed_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1);
+    g_sealed_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, BPF_F_RDONLY_PROG);
     if (g_sealed_fd < 0) {
         fprintf(stderr, "arcum-seal: sealed map create: %s\n", strerror(errno));
         return -1;
     }
 
-    g_pids_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 1, 64);
+    g_pids_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 1, 64, BPF_F_RDONLY_PROG);
     if (g_pids_fd < 0) {
         fprintf(stderr, "arcum-seal: pids map create: %s\n", strerror(errno));
         return -1;
@@ -986,7 +994,7 @@ int arcum_seal_selfcheck(void) {
     int socket_ok = 0;
     int run_unsealed = -1, run_sealed = -1, run_other = -1;
     int run_errno = 0;
-    int map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1);
+    int map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, BPF_F_RDONLY_PROG);
     char log[2048];
     int prog = -1;
     if (map_fd >= 0) {
