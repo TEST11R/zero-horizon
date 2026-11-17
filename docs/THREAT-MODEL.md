@@ -1,5 +1,9 @@
 # Threat model
 
+## Signed two-process socket handshake evidence
+
+T-045 proves that the stand-alone prototype can perform actual AF_UNIX owner/broker signatures, owner/broker ephemeral key exchange and encrypted key confirmation across a process boundary, and reject wrong identity pins and measurement. It does **not** prove that an authenticated service is bound to the real broker, that signing keys are protected after seal, or that BPF policy cannot be detached by root. An unpinned identity received from hostile root remains an impersonation risk. No production key should be released until all of these are addressed.
+
 ## Owner–broker cryptographic protocol prototype (isolated)
 
 A production-ready owner channel must authenticate both parties against independently pinned Ed25519 identities, bind both X25519 ephemeral keys, expected measurement and fresh owner challenge, and encrypt every request AND response. T-038–T-041 exercise those cryptographic properties in standalone code; they do not test real IPC. The production legacy RPC dispatcher is now a **default-deny** path, rather than a blacklist of only GET/PUT/UNLOCK (T-042). The new cryptographic modules are not yet connected to that dispatcher and the readiness gate is deliberately false.
