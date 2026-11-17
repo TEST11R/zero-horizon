@@ -42,6 +42,12 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 - Exchange: authenticated handshake, encrypted STATUS command and encrypted `OK profile=lab authenticated=test-only ...` reply. No encrypted GET/PUT/UNLOCK exposed; legacy plaintext lab socket commands remain available in **ordinary lab mode only**. The `--auth-test` fixture is binary-only and refuses legacy commands.
 - Test state: T-050 actual code and regression harness committed but NOT RUN as full binaries; T-051 isolated owner-client socket test PASS. No live post-arm root confidentiality claims.
 
+## landlock_policy_and_volume (inward exact-object grants)
+
+The regular policy manifest receives READ_FILE only, so the broker can hash it after arming. The encrypted volume receives READ_FILE, WRITE_FILE and ABI-supported TRUNCATE on its exact inode, not its parent directory. Runtime retains broader write rights for state/nonce/socket metadata.
+
+The additive runtime rule requires both policy and volume to live outside that writable subtree. The portable layout gate denies overlapping paths, missing files, final-component symlinks and policy-volume hardlink aliases. Local pure C layout tests pass (T-056); actual Landlock kernel enforcement is BLOCKED on this sandbox by ENOSYS (T-055). Outward root containment is not established by this rule.
+
 ## `ephemeral_broker_identity` (pre-arming secret object)
 
 - Private Ed25519 seed: generated before hostile root access and placed in an anonymous-to-userspace `memfd_secret` mapping; FD closed immediately to prevent `pidfd_getfd` duplication. No persistent private-key file is created by `src/broker_identity.c`.
