@@ -1,5 +1,11 @@
 # Threat model
 
+## Broker identity custody and active relay
+
+T-046 validates ephemeral `memfd_secret` broker signing-key storage and closed FD in one local process; it is not an LSM security seal. T-047 validates pre-arming public-key enrollment simulated with trusted pipes between separately key-generating processes. T-048 exercises an active third-party AF_UNIX relay that modifies an ephemeral key, challenge, or owner signature; all three variations fail handshake. A root attacker arriving **before** that public-key enrollment can substitute pins, and a root attacker arriving **after** can still attack the broker's memory if the outward kernel seal can be detached. Neither condition is solved by these tests.
+
+The production broker remains disabled. Merely generating a private key inside secretmem without verifying the entire root-resistance boundary is insufficient for live DEK release.
+
 ## Signed two-process socket handshake evidence
 
 T-045 proves that the stand-alone prototype can perform actual AF_UNIX owner/broker signatures, owner/broker ephemeral key exchange and encrypted key confirmation across a process boundary, and reject wrong identity pins and measurement. It does **not** prove that an authenticated service is bound to the real broker, that signing keys are protected after seal, or that BPF policy cannot be detached by root. An unpinned identity received from hostile root remains an impersonation risk. No production key should be released until all of these are addressed.
