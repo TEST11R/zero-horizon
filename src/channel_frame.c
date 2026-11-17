@@ -1,4 +1,4 @@
-/* Authenticated-channel frame primitive (NOT yet wired to production RPC).
+/* Authenticated-channel frame primitive (production RPC since T-059).
  *
  * The caller MUST first verify an Ed25519 broker identity against a key
  * pinned before hostile host-root access, and validate a fresh challenge
