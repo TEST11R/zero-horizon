@@ -163,6 +163,20 @@ else
     fail "broker identity secretmem test returned $identity_rc"
 fi
 
+echo "== AES-GCM volume index zero-length and tag tamper regression =="
+set +e
+"$BIN/arcum-volume-index-integrity-test" >"$TMP/volume-index-integrity.log" 2>&1
+volume_integrity_rc=$?
+set -e
+cat "$TMP/volume-index-integrity.log"
+if [[ "$volume_integrity_rc" -eq 0 ]]; then
+    pass "zero-length and malformed index never bypass AES-GCM authentication"
+elif [[ "$volume_integrity_rc" -eq 77 ]]; then
+    echo "BLOCKED index-integrity test (memfd_secret unavailable)"
+else
+    fail "encrypted index integrity test returned $volume_integrity_rc"
+fi
+
 echo "== Landlock fail-closed path layout (unprivileged) =="
 "$BIN/arcum-landlock-layout-test" | grep -q "PASS Landlock path layout"
 pass "Landlock refuses overlapping runtime, symlinked and hardlinked secret paths"
