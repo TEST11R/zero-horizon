@@ -45,6 +45,15 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
+## Checkpoint — 2026-11-17, root-boundary audit tooling (proposed branch)
+
+- **Stage:** implemented audit helper; protected-broker execution NOT RUN on this sandbox.
+- **Completed:** Added `scripts/audit-root-boundary.py` to gather timestamped, non-destructive JSON observations for /proc maps, environ, invalid-address process_vm_readv and signal-zero against a supplied live PID. Existing broker, gate, and seal unchanged.
+- **Outstanding:** Run the helper as root against an actual armed broker on a stock Ubuntu 22.04/24.04 or Debian 12 host. Extend with controlled ptrace, bpftool detach, and kernel-specific policy-teardown experiments in disposable guests. Confirm Firecracker jailer actually starts before treating a runtime as microVM protected.
+- **Decisions and rationale:** Separate observational tests from destructive adversarial tests; do not equate EFAULT, successful signal-zero, or readable maps with key disclosure. Do not change production capability claims based on binary presence alone.
+- **Risks and residuals:** The tool does not verify BPF pin protection, AppArmor teardown, or kernel memory paths; it must not be used to assert that host root is sealed. A host without process_vm_readv support can return ENOSYS.
+- **Next checkpoint:** Run against a sealed broker with captured kernel, root uid, process PID and evidence; then implement and test a controlled BPF LSM detach resistance harness.
+
 ## Checkpoint — 2026-11-17, ninth implementation revision
 
 - **Stage:** in progress on this host, demonstrated in a guest. A Debian 6.1 cloud kernel with `secretmem.enable=1` and nested KVM booted the real broker. `arm --profile production` exited 0. Unlock reached `state=KEY_HELD`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` of that broker returned `EPERM` and the process stayed up (T-025). This host's gate still refuses.
@@ -374,6 +383,18 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Interpretation:** The protected pid in the daemon log is 85, the broker process the harness forked. Yama is in the LSM list; the earlier T-023 boot of this kernel had scope 0, and this boot did not change sysctl. The deny matches the armed BPF hook, not a global ptrace break (this boot did not attach a second pid). AppArmor is in the LSM list and the gate saw the securityfs directory. The daemon log does not record a profile load, so the ptrace deny is not attributed to AppArmor. The DEK is in the broker: `key_held=1` is the broker's own state after `UNLOCK`. No object `GET` was issued, so XMM during AES-NI was not observed. Attach failing is what stops that observation and stops T-021's injected `write`. The outer host can read this guest's RAM. `bpftool` was not present.
 - **Residual risk / follow-up:** Repeat on a stock host kernel. Attempt `bpftool` program detach after arm and record whether the hooks survive. Run one `GET` only if attach fails first; do not single-step a sealed broker by disabling the hook. Kernel `force_sig` remains untested.
 - **Evidence:** `tryouts/2026-11-17/guest-production.log`, `tryouts/2026-11-17/host-gate.json`
+
+### T-026 — Non-destructive root-boundary evidence collector (2026-11-17)
+
+- **Target:** ChatGPT sandbox, Linux kernel `6.18.57`, uid 0, container environment; ordinary `sleep` target, NOT Arcum broker.
+- **Threat/action tested:** Read /proc/PID/maps and /proc/PID/environ; invalid-address process_vm_readv; signal-zero. No ptrace attach or destructive signal.
+- **Method:** Local Python prototype of `scripts/audit-root-boundary.py`; target a live child `sleep` process, record JSON.
+- **Expected result:** Unprotected target permits /proc reads. Invalid-address process_vm_readv can be inconclusive.
+- **Observed result:** /proc maps and environ readable, signal-zero permitted; process_vm_readv returned ENOSYS (38). Prototype exited 1 (FAIL). The committed helper is a non-destructive revision of this prototype and was not independently executed after upload.
+- **Verdict:** FAIL for ordinary target confidentiality. NOT RUN against a protected Arcum broker. NOT RUN for BPF LSM self-protection.
+- **Interpretation:** Demonstrates the audit harness concept and unprotected-process baseline only; it does not establish a vulnerability in Arcum's sealed broker.
+- **Residual risk / follow-up:** Run committed helper on stock supported host against both unprotected control and Arcum broker. Add controlled ptrace and bpftool detach testing separately.
+- **Evidence:** Local sandbox prototype output, not committed as a repository test artifact. Reproduce with `python3 scripts/audit-root-boundary.py --pid PID --output audit.json`.
 
 ## Engineering Rules (software-only)
 
