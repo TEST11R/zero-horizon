@@ -126,6 +126,24 @@ int main(void) {
     CHECK(expect_value(volume, dek, "entry", value, sizeof value - 1) == 0,
           "normal authenticated GET");
 
+    /* This is a genuine DAC test when not root. The previous GET used
+     * O_RDWR and was denied by a mode-0400 encrypted-volume file even
+     * though it never wrote data. Never claim DAC proof as root (which
+     * may have CAP_DAC_OVERRIDE). */
+    if (geteuid() != 0) {
+        CHECK(chmod(volume, 0400) == 0, "make encrypted volume read-only");
+        CHECK(expect_value(volume, dek, "entry", value, sizeof value - 1) == 0,
+              "GET requires only read permission");
+        static const uint8_t forbidden[] = "not-written";
+        CHECK(volume_put(volume, dek, "entry", forbidden,
+                         sizeof forbidden - 1) != AR_OK,
+              "PUT must not succeed on mode-0400 volume");
+        CHECK(chmod(volume, 0600) == 0, "restore writable encrypted volume");
+    } else {
+        puts("SKIP mode-0400 DAC regression: effective UID 0");
+    }
+
+
     CHECK(pread(fd, length, sizeof length, ARCUM_OFF_INDEX_CT_LEN) ==
           (ssize_t)sizeof length, "read populated index length");
     CHECK(pread(fd, tag, sizeof tag, ARCUM_OFF_INDEX_TAG) ==
