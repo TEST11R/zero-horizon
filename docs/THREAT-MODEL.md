@@ -33,7 +33,7 @@ See `docs/OBJECTS.md`. Every persistent secret is ciphertext. The only plaintext
 | `kill(pid, 0)` and `SIGTERM` | Signal is permitted. `SIGTERM` runs the wipe path. `SIGKILL` is not handled. |
 | KVM guest using secret pages as RAM | `KVM_RUN` returns `EFAULT`. Not a usable hiding place for guest RAM. |
 | Open `/dev/mem` and `/proc/kcore` as uid 0 | `EPERM` in this environment. Do not generalize. A stock VPS kernel with `CONFIG_DEVMEM` may differ. This kernel's config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`; the open was still refused, consistent with a container policy rather than a kernel guarantee. |
-| AppArmor tracee ptrace, BPF LSM, Landlock | Not enforceable on this host. Production profile refuses to arm. T-022 checks the fixed walker and a socket-filter twin of the sealed flag (`run=3/7/3`). The LSM load here still returns `EPERM`. On a Debian 6.1 cloud guest the same program attached: protected `PTRACE_ATTACH` returned `EPERM`, an unprotected pid stayed attachable, and `kill(2)` including `SIGKILL` returned `EPERM` while the target kept running (T-023). That guest had no secretmem and no broker. Landlock and AppArmor were listed, not exercised. |
+| AppArmor tracee ptrace, BPF LSM, Landlock | Not enforceable on this host. Production profile refuses to arm. On a Debian 6.1 cloud guest the hook attached (T-023). With `secretmem.enable=1` on that guest, a secret-page canary was unreadable before the seal (`EIO`/`EFAULT`) and, after the seal, root `PTRACE_ATTACH` was `EPERM`, `/proc/pid/mem` was `EACCES`, and `process_vm_readv` was `EPERM` for both the secret page and an ordinary page. An unprotected pid stayed attachable (T-024). The holder was not the broker. Landlock was not called. |
 
 ## Fail-closed rules implemented
 

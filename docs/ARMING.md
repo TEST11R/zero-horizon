@@ -29,6 +29,6 @@ make test
 
 The broker dlopens `libcrypto.so.3`. Debian 12 and Ubuntu 22.04/24.04 ship it in `libssl3`. Development headers are not required.
 
-On a host that will actually seal, install AppArmor userspace, clang, libbpf, and a kernel with `CONFIG_BPF_LSM`, BTF, and Landlock. This tree's profiles are not loaded until those exist. `arcum-broker arm --profile production` is the gate. A Debian 6.1 cloud guest accepted the BPF LSM program and denied `PTRACE_ATTACH` (T-023). That boot was `arcum-seal-try` as pid 1, not `arm --profile production`, and that kernel config has no `CONFIG_MEMFD_SECRET`.
+On a host that will actually seal, install AppArmor userspace, clang, libbpf, and a kernel with `CONFIG_BPF_LSM`, BTF, and Landlock. This tree's profiles are not loaded until those exist. `arcum-broker arm --profile production` is the gate. A Debian 6.1 cloud guest with `secretmem.enable=1` denied `PTRACE_ATTACH`, `/proc/pid/mem`, and `process_vm_readv` of a holder that had a secret-page canary (T-024). That boot was `arcum-seal-try` as pid 1, not `arm --profile production`. The cloud kernel needs the `secretmem.enable=1` parameter or `memfd_secret` returns `ENOSYS`.
 
 Firecracker is optional and external. `scripts/launch-firecracker.sh` exits 2 unless `firecracker`, `jailer`, `/dev/kvm`, `ARCUM_KERNEL`, and `ARCUM_ROOTFS` are all present. Jailer is mandatory. A direct Firecracker start is not the supported path.
