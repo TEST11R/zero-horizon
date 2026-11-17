@@ -3,7 +3,7 @@ CFLAGS ?= -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
 LDFLAGS ?= -ldl
 BIN := bin
 
-.PHONY: all test clean
+.PHONY: all test test-portable clean
 
 all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation
 
@@ -54,6 +54,15 @@ $(BIN)/arcum-redteam: src/redteam.c src/volume.c src/crypto.c src/aead.c src/uti
 
 $(BIN)/arcum-paths: src/paths.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/paths.c
+
+# No KVM, BPF LSM, AppArmor, bpffs, or root required.
+# Run these fast regressions before privileged/hardware-dependent tests.
+test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation
+	$(BIN)/arcum-rpc-policy-test
+	$(BIN)/arcum-owner-channel-test
+	$(BIN)/arcum-owner-auth-test
+	$(BIN)/arcum-channel-frame-test
+	$(BIN)/arcum-handshake-simulation
 
 test: all
 	bash tests/run-tests.sh
