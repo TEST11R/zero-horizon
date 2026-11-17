@@ -30,7 +30,9 @@
 #define BPF_PROG_TYPE_LSM 29
 #endif
 #ifndef BPF_LSM_MAC
-#define BPF_LSM_MAC 10
+/* uapi enum value. 10 is BPF_CGROUP_INET4_CONNECT; that made the 6.1
+ * verifier return EINVAL with "processed 0 insns" and no other text. */
+#define BPF_LSM_MAC 27
 #endif
 #ifndef BPF_MAP_TYPE_HASH
 #define BPF_MAP_TYPE_HASH 1
@@ -144,6 +146,9 @@ struct bpf_raw_insn {
 #define I_STX_W(d, s, o)   INSN(0x63, (d), (s), (o), 0)
 /* LDX r = *(u32*)(src + off) */
 #define I_LDX_W(d, s, o)   INSN(0x61, (d), (s), (o), 0)
+/* LDX r = *(u64*)(src + off). LSM/tracing passes a ctx pointer in r1;
+ * argument 0 is an 8-byte slot at offset 0, not the pointer itself. */
+#define I_LDX_DW(d, s, o)  INSN(0x79, (d), (s), (o), 0)
 /* JEQ reg, imm, +off */
 #define I_JEQ_IMM(r, i, o) INSN(0x15, (r), 0, (o), (i))
 /* JNE reg, imm, +off */
@@ -437,8 +442,8 @@ static int build_ptrace_prog(struct bpf_raw_insn *out, int max,
     int n = 0;
     if (max < 24) return -1;
 
-    /* r6 = child */
-    out[n++] = I_MOV64_REG(R6, R1);
+    /* r6 = child = *(struct task_struct **)(ctx + 0) */
+    out[n++] = I_LDX_DW(R6, R1, 0);
 
     /* Check sealed map: key=0 on stack */
     out[n++] = I_MOV32_IMM(R0, 0);
@@ -482,8 +487,9 @@ static int build_ptrace_prog(struct bpf_raw_insn *out, int max,
  * Hook signature: int bpf_lsm_task_kill(struct task_struct *p,
  *                                       struct kernel_siginfo *info,
  *                                       int sig, const struct cred *cred)
- * Deny signals to protected PIDs (SIGKILL/SIGSTOP are enforced by kernel
- * above the LSM and cannot be blocked — this is a residual).
+ * Deny signals to protected PIDs. On 6.1, kill(2) of SIGTERM and SIGKILL
+ * both reach security_task_kill and this hook can return -EPERM. Kernel
+ * force_sig paths (OOM, fatal kernel signals) do not, and are untested.
  */
 static int build_kill_prog(struct bpf_raw_insn *out, int max,
                             int sealed_fd, int pids_fd, int tgid_off) {
@@ -491,7 +497,7 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     int n = 0;
     if (max < 24) return -1;
 
-    out[n++] = I_MOV64_REG(R6, R1);   /* r6 = target task */
+    out[n++] = I_LDX_DW(R6, R1, 0);   /* r6 = target task from ctx arg0 */
 
     out[n++] = I_MOV32_IMM(R0, 0);
     out[n++] = I_STX_W(R10, R0, -4);
@@ -559,6 +565,8 @@ int arcum_seal_init(void) {
         btf_free(&btf);
         return -1;
     }
+    fprintf(stderr, "arcum-seal: btf ptrace=%d kill=%d attach_type=%d\n",
+            ptrace_btf, kill_btf, BPF_LSM_MAC);
 
     btf_free(&btf);
 

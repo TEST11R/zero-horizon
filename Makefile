@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try
+
+$(BIN)/arcum-seal-try: src/seal_try.c src/seal.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -static -o $@ src/seal_try.c src/seal.c src/util.c
 
 $(BIN):
 	mkdir -p $(BIN)
