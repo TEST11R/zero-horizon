@@ -30,6 +30,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <linux/reboot.h>
+#include <linux/bpf.h>
+
 
 #ifndef __NR_memfd_secret
 #define __NR_memfd_secret 447
@@ -291,6 +293,62 @@ static void pidfd_read(pid_t pid, int remote_fd, int *err, int *match) {
     munmap(m, 4096);
 }
 
+/* The harness owns both LSM links. Only in a disposable PID-1 guest,
+ * obtain the ptrace link ID from our own fd, then fork a separate uid-0
+ * attacker process with all inherited BPF FDs closed. The attacker opens
+ * that exact link BY ID and attempts BPF_LINK_DETACH.
+ * Never enumerate/detach unrelated system links.
+ */
+struct link_detach_attempt {
+    int getfd_errno;
+    int detach_errno;
+    int acquired;
+    int detached;
+};
+
+static int detach_owned_ptrace_link_as_other_root(uint32_t id,
+                                                   struct link_detach_attempt *r) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    pid_t attacker = fork();
+    if (attacker < 0) { close(p[0]); close(p[1]); return -1; }
+    if (attacker == 0) {
+        close(p[0]);
+        /* Keep one pipe endpoint at FD 3. Drop all inherited broker-side
+         * link/map FDs so link access must come through GET_FD_BY_ID. */
+        if (p[1] != 3) {
+            if (dup2(p[1], 3) < 0) _exit(120);
+            close(p[1]);
+        }
+        for (int fd = 4; fd < 4096; fd++) close(fd);
+        struct link_detach_attempt result = {0};
+        union bpf_attr a;
+        memset(&a, 0, sizeof a);
+        a.link_id = id;
+        int linkfd = (int)syscall(__NR_bpf, BPF_LINK_GET_FD_BY_ID, &a, sizeof a);
+        if (linkfd < 0) result.getfd_errno = errno;
+        else {
+            result.acquired = 1;
+            memset(&a, 0, sizeof a);
+            a.link_detach.link_fd = (uint32_t)linkfd;
+            if (syscall(__NR_bpf, BPF_LINK_DETACH, &a, sizeof a) == 0)
+                result.detached = 1;
+            else result.detach_errno = errno;
+            close(linkfd);
+        }
+        ssize_t nw = write(3, &result, sizeof result);
+        close(3);
+        _exit(nw == (ssize_t)sizeof result ? 0 : 121);
+    }
+    close(p[1]);
+    ssize_t n = read(p[0], r, sizeof *r);
+    close(p[0]);
+    int st = 0;
+    if (waitpid(attacker, &st, 0) < 0 || !WIFEXITED(st) ||
+        WEXITSTATUS(st) != 0 || n != (ssize_t)sizeof *r) return -1;
+    return 0;
+}
+
 static void poweroff(void) {
     if (getpid() != 1) return;
     sync();
@@ -320,6 +378,9 @@ int main(void) {
     read_small("/proc/cmdline", cmd, sizeof cmd);
     int btf = access("/sys/kernel/btf/vmlinux", R_OK) == 0;
     int secretmem_flag = strstr(cmd, "secretmem.enable=") != NULL;
+    /* Destructive negative test is only opt-in from a disposable PID-1 guest. */
+    int try_link_detach = getpid() == 1 &&
+        strstr(cmd, "arcum.link_detach_test=1") != NULL;
 
     struct holder_info info;
     memset(&info, 0, sizeof info);
@@ -381,6 +442,31 @@ int main(void) {
     int sigkill = holder > 0 ? try_signal(holder, SIGKILL) : -1;
     usleep(100000);
     int alive = holder > 0 && still_running(holder);
+
+    if (try_link_detach) {
+        uint32_t link_id = 0;
+        struct link_detach_attempt attack = {0};
+        int id_rc = arm_rc == 0 && attach_after == EPERM ?
+            arcum_seal_test_ptrace_link_id(&link_id) : -1;
+        int id_errno = id_rc == 0 ? 0 : errno;
+        int attempt_rc = id_rc == 0 ?
+            detach_owned_ptrace_link_as_other_root(link_id, &attack) : -1;
+        int attach_post_detach = attempt_rc == 0 ? try_attach(holder) : -1;
+        const char *verdict = id_rc != 0 || attempt_rc != 0 ?
+            "BLOCKED" : (attach_post_detach == 0 ? "FAIL" : "PARTIAL");
+        /* FAIL means a separately forked root regained ptrace of the
+         * protected canary holder. PARTIAL is not a proof of permanence. */
+        printf("LINK-DETACH {\"kernel\":\"%s\",\"link_id\":%u,"
+               "\"id_errno\":%d,\"getfd_errno\":%d,"
+               "\"link_acquired\":%s,\"detach_errno\":%d,"
+               "\"detach_called_success\":%s,\"attach_after_detach\":%d,"
+               "\"verdict\":\"%s\"}\n",
+               ut.release, link_id, id_errno, attack.getfd_errno,
+               attack.acquired ? "true" : "false", attack.detach_errno,
+               attack.detached ? "true" : "false", attach_post_detach,
+               verdict);
+        fflush(stdout);
+    }
 
     printf("RESULT {\"kernel\":\"%s\",\"lsm\":\"%s\",\"yama\":\"%s\",\"btf\":%s,"
            "\"secretmem_flag\":%s,\"secret_errno\":%d,"
