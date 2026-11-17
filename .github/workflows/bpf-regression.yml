@@ -1,0 +1,53 @@
+name: Arcum Zero - build and BPF regression probes
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-and-probe:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build all Arcum binaries
+        run: make -j2
+      - name: Run non-destructive disposable-map regression probes
+        shell: bash
+        run: |
+          mkdir -p evidence
+          uname -a | tee evidence/kernel.txt
+          id | tee -a evidence/kernel.txt
+          for probe in arcum-bpf-freeze arcum-bpf-mutator; do
+            set +e
+            "./bin/$probe" >"evidence/$probe.log" 2>&1
+            code=$?
+            set -e
+            cat "evidence/$probe.log"
+            if [ "$code" -eq 0 ]; then
+              echo "PASS $probe on this runner kernel"
+            elif [ "$code" -eq 77 ]; then
+              echo "::notice::$probe BLOCKED (insufficient BPF privileges or unsupported kernel)"
+            else
+              echo "::error::$probe FAIL exit $code"
+              exit "$code"
+            fi
+          done
+      - name: Preserve exact evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcum-bpf-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: warn
