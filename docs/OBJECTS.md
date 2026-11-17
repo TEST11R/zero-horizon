@@ -2,6 +2,14 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `read_only_volume_get` (least-privilege handle)
+
+- `volume_get()` acquires an `O_RDONLY|O_NOFOLLOW|O_CLOEXEC` encrypted-volume descriptor. It does not request write permission merely to decrypt an object.
+- `volume_put()` explicitly acquires `O_RDWR|O_NOFOLLOW|O_CLOEXEC`, preserving update behavior.
+- Both paths validate the volume header and return integrity errors for malformed metadata.
+- Test T-058's source-equivalent unprivileged child confirmed read-only access, denied write access and symlink refusal; the actual linked GET/PUT DAC regression remains NOT RUN.
+- Read-only local file handles do not stop a different privileged host-root process from mutating or reverting ciphertext.
+
 ## `authenticated_index` (persistent encrypted metadata)
 
 - A zero-object index is **still authenticated AES-GCM ciphertext**, 8 bytes of count/reserved fields. Mutable on-disk `index_ct_len=0` is invalid, not shorthand for an empty index.
