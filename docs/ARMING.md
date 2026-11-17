@@ -20,6 +20,20 @@
 `KEY_HELD` — unlock verified and the DEK is in secret memory.
 `HALTED` — integrity failure or `ZERO` or `SIGTERM`. Secret page wiped. Process exited.
 
+## Required AppArmor enforcement
+
+The production broker now fails closed if AppArmor is unavailable, loading the `arcum-broker` profile fails, switching to that profile fails, **or** `/proc/self/attr/current` does not show `arcum-broker (enforce)`. A directory at `/sys/kernel/security/apparmor` is only a capability indicator, not proof that a broker is confined. This may cause the earlier Debian guest image, which did not install `apparmor_parser`, to refuse production until the initrd and profile are updated. Record that as a blocker, not as a production PASS.
+
+## Disposable guest link-detach test (opt-in, may remove its own hook)
+
+Build the existing `arcum-seal-try` target, then package it as PID 1 of a **throwaway VM** as in T-023/T-024. Add this guest kernel command-line flag:
+
+```text
+rdinit=/init console=ttyS0 secretmem.enable=1 arcum.link_detach_test=1
+```
+
+The probe logs `LINK-DETACH {...}` before its existing `RESULT {...}` line. It never detaches arbitrary host links; the exact link ID is derived from the disposable test's own loaded ptrace hook. Do **not** enable the flag when testing a shared or production host. `BPF_LINK_GET_FD_BY_ID` or `BPF_LINK_DETACH` failing is not enough to conclude that all teardown methods are prevented.
+
 ## Building
 
 ```sh
