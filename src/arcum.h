@@ -124,6 +124,17 @@ int arcum_owner_hello_transcript(char *out, size_t cap,
                                  const char *expected_measurement,
                                  const char *owner_challenge,
                                  const char *session_pub);
+int arcum_owner_hello_sign(uint8_t sig[64],
+                           const uint8_t identity_priv[32],
+                           const uint8_t identity_pub[32],
+                           const char *expected_measurement,
+                           const char *owner_challenge,
+                           const char *session_pub);
+int arcum_owner_hello_verify(const uint8_t pinned_identity_pub[32],
+                             const char *expected_measurement,
+                             const char *owner_challenge,
+                             const char *session_pub,
+                             const uint8_t sig[64]);
 int arcum_unlock_message(char *out, size_t cap, const char *measurement,
                          const char *nonce, const char *eph, const char *wn,
                          const char *wrapped);
