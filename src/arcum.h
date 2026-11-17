@@ -117,6 +117,7 @@ int arcum_aead_selfcheck(void);
 int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
 /* Fail-closed local RPC policy. This is not a substitute for owner auth. */
 int arcum_rpc_command_allowed(const char *profile, const char *command);
+int arcum_production_owner_channel_ready(void);
 int arcum_unlock_message(char *out, size_t cap, const char *measurement,
                          const char *nonce, const char *eph, const char *wn,
                          const char *wrapped);
