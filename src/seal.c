@@ -212,7 +212,7 @@ static int bpf_map_update(int fd, const void *key, const void *val, uint64_t fla
 }
 
 static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
-                              int btf_id, const char *name) {
+                              int btf_id, const char *name, int complain) {
     char license[] = "GPL";
     char log[4096];
     memset(log, 0, sizeof log);
@@ -256,7 +256,7 @@ static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
         memcpy(attr.prog_name, name, nl);
     }
     int fd = (int)sys_bpf(BPF_PROG_LOAD, &attr, sizeof attr);
-    if (fd < 0) {
+    if (fd < 0 && complain) {
         fprintf(stderr, "arcum-seal: prog_load %s failed: %s\nverifier: %s\n",
                 name ? name : "?", strerror(errno), log);
     }
@@ -264,9 +264,10 @@ static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
 }
 
 static int bpf_link_create(int prog_fd, int target_fd, int attach_type) {
+    /* Must match the kernel's BPF_LINK_CREATE prefix. A pad word here
+     * shifts attach_type into flags and the link is not the one we asked for. */
     struct {
         uint32_t prog_fd;
-        uint32_t pad0;
         union {
             uint32_t target_fd;
             uint32_t target_ifindex;
@@ -276,6 +277,7 @@ static int bpf_link_create(int prog_fd, int target_fd, int attach_type) {
     } attr;
     memset(&attr, 0, sizeof attr);
     attr.prog_fd = (uint32_t)prog_fd;
+    attr.target_fd = (uint32_t)target_fd;
     attr.attach_type = (uint32_t)attach_type;
     return (int)sys_bpf(BPF_LINK_CREATE, &attr, sizeof attr);
 }
@@ -306,19 +308,30 @@ struct btf_blob {
     const char    *str_sec;
 };
 
-static int btf_load(struct btf_blob *b) {
+static int btf_open_buf(struct btf_blob *b, uint8_t *data, size_t len) {
     memset(b, 0, sizeof *b);
-    if (arcum_read_file("/sys/kernel/btf/vmlinux", &b->data, &b->len,
-                        64 * 1024 * 1024) != 0)
-        return -1;
+    b->data = data;
+    b->len = len;
     if (b->len < sizeof(struct btf_header)) return -1;
     b->hdr = (const struct btf_header *)b->data;
     if (b->hdr->magic != BTF_MAGIC || b->hdr->version != 1) return -1;
     uint32_t off = b->hdr->hdr_len;
-    if (off + b->hdr->type_off + b->hdr->type_len > b->len) return -1;
-    if (off + b->hdr->str_off + b->hdr->str_len > b->len) return -1;
+    if ((size_t)off + b->hdr->type_off + b->hdr->type_len > b->len) return -1;
+    if ((size_t)off + b->hdr->str_off + b->hdr->str_len > b->len) return -1;
     b->type_sec = b->data + off + b->hdr->type_off;
     b->str_sec  = (const char *)b->data + off + b->hdr->str_off;
+    return 0;
+}
+
+static int btf_load(struct btf_blob *b) {
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (arcum_read_file("/sys/kernel/btf/vmlinux", &data, &len, 64 * 1024 * 1024) != 0)
+        return -1;
+    if (btf_open_buf(b, data, len) != 0) {
+        free(data);
+        return -1;
+    }
     return 0;
 }
 
@@ -327,40 +340,52 @@ static const char *btf_str(const struct btf_blob *b, uint32_t off) {
     return b->str_sec + off;
 }
 
+/* Bytes that follow struct btf_type for this kind. Getting this wrong
+ * desynchronizes every later type id, so a real vmlinux blob would not
+ * resolve task_struct.tgid or the LSM hook funcs. */
+static size_t btf_extra_len(int kind, int vlen) {
+    switch (kind) {
+    case 1: return 4;                              /* INT */
+    case 3: return 12;                             /* ARRAY */
+    case 4: case 5: return (size_t)vlen * 12;      /* STRUCT / UNION */
+    case 6: return (size_t)vlen * 8;               /* ENUM */
+    case 13: return (size_t)vlen * 8;              /* FUNC_PROTO */
+    case 14: return 4;                             /* VAR */
+    case 15: return (size_t)vlen * 12;             /* DATASEC */
+    case 17: return 4;                             /* DECL_TAG */
+    case 19: return (size_t)vlen * 12;             /* ENUM64 */
+    default: return 0;                             /* PTR, FWD, TYPEDEF, CONST, FUNC, ... */
+    }
+}
+
+static const uint8_t *btf_step(const uint8_t *p, const uint8_t *end,
+                               const struct btf_type_s **t_out, int *kind_out, int *vlen_out) {
+    if (p + sizeof(struct btf_type_s) > end) return NULL;
+    const struct btf_type_s *t = (const struct btf_type_s *)p;
+    int kind = BTF_INFO_KIND(t->info);
+    int vlen = BTF_INFO_VLEN(t->info);
+    size_t extra = btf_extra_len(kind, vlen);
+    const uint8_t *next = p + sizeof(struct btf_type_s) + extra;
+    if (next > end) return NULL;
+    if (t_out) *t_out = t;
+    if (kind_out) *kind_out = kind;
+    if (vlen_out) *vlen_out = vlen;
+    return next;
+}
+
 /* Iterate BTF types. type_id is 1-based. */
 static int btf_find_func(const struct btf_blob *b, const char *name) {
     const uint8_t *p = b->type_sec;
     const uint8_t *end = p + b->hdr->type_len;
     int id = 1;
     while (p < end) {
-        if (p + sizeof(struct btf_type_s) > end) break;
-        const struct btf_type_s *t = (const struct btf_type_s *)p;
-        int kind = BTF_INFO_KIND(t->info);
-        int vlen = BTF_INFO_VLEN(t->info);
-        const char *tname = btf_str(b, t->name_off);
-        if (kind == BTF_KIND_FUNC && strcmp(tname, name) == 0)
+        const struct btf_type_s *t = NULL;
+        int kind = 0;
+        const uint8_t *next = btf_step(p, end, &t, &kind, NULL);
+        if (!next) break;
+        if (kind == BTF_KIND_FUNC && strcmp(btf_str(b, t->name_off), name) == 0)
             return id;
-        /* Advance past this type's variable-length data. */
-        p += sizeof(struct btf_type_s);
-        switch (kind) {
-        case 1: /* INT */      p += 4; break;
-        case 2: case 3: case 11: case 12: case 13: /* PTR/ARRAY/... */
-            break;
-        case 4: case 5: /* STRUCT/UNION */
-            p += (size_t)vlen * sizeof(struct btf_member_s);
-            break;
-        case 6: /* ENUM */     p += (size_t)vlen * 8; break;
-        case 8: /* FWD */      break;
-        case 9: /* TYPEDEF */  break;
-        case 10:/* VOLATILE/CONST/RESTRICT */ break;
-        case 14:/* VAR */      p += 4; break;
-        case 15:/* DATASEC */  p += (size_t)vlen * 12; break;
-        case 16:/* FLOAT */    break;
-        case 17:/* DECL_TAG */ p += 4; break;
-        case 18:/* TYPE_TAG */ break;
-        case 19:/* ENUM64 */   p += (size_t)vlen * 12; break;
-        default: break;
-        }
+        p = next;
         id++;
     }
     return -1;
@@ -371,36 +396,22 @@ static int btf_struct_member_offset(const struct btf_blob *b,
     const uint8_t *p = b->type_sec;
     const uint8_t *end = p + b->hdr->type_len;
     while (p < end) {
-        if (p + sizeof(struct btf_type_s) > end) break;
-        const struct btf_type_s *t = (const struct btf_type_s *)p;
-        int kind = BTF_INFO_KIND(t->info);
-        int vlen = BTF_INFO_VLEN(t->info);
-        int kflag = BTF_INFO_KFLAG(t->info);
-        const char *tname = btf_str(b, t->name_off);
-        p += sizeof(struct btf_type_s);
-        if (kind == BTF_KIND_STRUCT && strcmp(tname, sname) == 0) {
-            const struct btf_member_s *m = (const struct btf_member_s *)p;
+        const struct btf_type_s *t = NULL;
+        int kind = 0, vlen = 0;
+        const uint8_t *next = btf_step(p, end, &t, &kind, &vlen);
+        if (!next) break;
+        if (kind == BTF_KIND_STRUCT && strcmp(btf_str(b, t->name_off), sname) == 0) {
+            int kflag = BTF_INFO_KFLAG(t->info);
+            const struct btf_member_s *m = (const struct btf_member_s *)(p + sizeof(struct btf_type_s));
             for (int i = 0; i < vlen; i++) {
-                const char *mn = btf_str(b, m[i].name_off);
-                if (strcmp(mn, mname) == 0) {
-                    uint32_t off = m[i].offset;
-                    if (kflag) off = off & 0xFFFFFF; /* lower 24 bits */
-                    return (int)(off / 8); /* bits → bytes */
-                }
+                if (strcmp(btf_str(b, m[i].name_off), mname) != 0) continue;
+                uint32_t off = m[i].offset;
+                if (kflag) off &= 0x00FFFFFFu;
+                return (int)(off / 8);
             }
             return -1;
         }
-        /* Skip variable data (same switch as above). */
-        switch (kind) {
-        case 1: p += 4; break;
-        case 4: case 5: p += (size_t)vlen * sizeof(struct btf_member_s); break;
-        case 6: p += (size_t)vlen * 8; break;
-        case 14: p += 4; break;
-        case 15: p += (size_t)vlen * 12; break;
-        case 17: p += 4; break;
-        case 19: p += (size_t)vlen * 12; break;
-        default: break;
-        }
+        p = next;
     }
     return -1;
 }
@@ -437,9 +448,10 @@ static int build_ptrace_prog(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 11); /* if NULL → allow (skip 11 insns) */
+    /* +12 lands on the allow mov, not on the deny exit. */
+    out[n++] = I_JEQ_IMM(R0, 0, 12);
     out[n++] = I_LDX_W(R0, R0, 0);   /* r0 = *sealed */
-    out[n++] = I_JNE_IMM(R0, 1, 9);  /* if !=1 → allow (skip 9 insns) */
+    out[n++] = I_JNE_IMM(R0, 1, 10); /* not sealed → allow */
 
     /* Read child->tgid (direct access — BPF LSM with BTF allows this) */
     out[n++] = I_LDX_W(R7, R6, (int16_t)tgid_off);
@@ -488,9 +500,9 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 11);
+    out[n++] = I_JEQ_IMM(R0, 0, 12);
     out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 9);
+    out[n++] = I_JNE_IMM(R0, 1, 10);
 
     out[n++] = I_LDX_W(R7, R6, (int16_t)tgid_off);
 
@@ -570,7 +582,7 @@ int arcum_seal_init(void) {
     if (ptrace_n < 0) return -1;
 
     int ptrace_prog = bpf_prog_load_lsm(ptrace_insns, ptrace_n,
-                                          ptrace_btf, "arcum_ptrace");
+                                          ptrace_btf, "arcum_ptrace", 1);
     if (ptrace_prog < 0) return -1;
 
     g_ptrace_link = bpf_link_create(ptrace_prog, 0, BPF_LSM_MAC);
@@ -587,7 +599,7 @@ int arcum_seal_init(void) {
     if (kill_n < 0) return -1;
 
     int kill_prog = bpf_prog_load_lsm(kill_insns, kill_n,
-                                        kill_btf, "arcum_kill");
+                                        kill_btf, "arcum_kill", 1);
     if (kill_prog < 0) return -1;
 
     g_kill_link = bpf_link_create(kill_prog, 0, BPF_LSM_MAC);
@@ -635,5 +647,286 @@ int arcum_seal_arm(void) {
         return -1;
     }
     fprintf(stderr, "arcum-seal: SEALED — ptrace and signal denial active\n");
+    return 0;
+}
+
+/* Every conditional jump must land on `mov r0, 0; exit`, never on the deny exit. */
+static int jumps_land_on_allow(const struct bpf_raw_insn *ins, int n) {
+    int allow = -1;
+    int jumps = 0;
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 && ins[i].imm == 0)
+            allow = i;
+    }
+    if (allow < 0 || allow + 1 >= n || ins[allow + 1].code != 0x95) return -1;
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code != 0x15 && ins[i].code != 0x55) continue;
+        jumps++;
+        if (i + 1 + ins[i].off != allow) return -1;
+    }
+    return jumps == 3 ? 0 : -1;
+}
+
+static void btf_put_u32(unsigned char *p, size_t *n, uint32_t v) {
+    memcpy(p + *n, &v, 4);
+    *n += 4;
+}
+
+static int selfcheck_btf(int *tgid_off, int *ptrace_id, int *kill_id, int *kflag_off) {
+    char strs[160];
+    memset(strs, 0, sizeof strs);
+    int s = 1;
+    int o_int = 0, o_arr = 0, o_decoy = 0, o_task = 0, o_tgid = 0, o_pt = 0, o_kill = 0, o_kf = 0, o_m = 0;
+#define PUTS(var, lit)                                 \
+    do {                                               \
+        var = s;                                       \
+        memcpy(strs + s, lit, sizeof(lit));           \
+        s += (int)sizeof(lit);                         \
+    } while (0)
+    PUTS(o_int, "int");
+    PUTS(o_arr, "arr");
+    PUTS(o_decoy, "decoy_func");
+    PUTS(o_task, "task_struct");
+    PUTS(o_tgid, "tgid");
+    PUTS(o_pt, "bpf_lsm_ptrace_access_check");
+    PUTS(o_kill, "bpf_lsm_task_kill");
+    PUTS(o_kf, "kflag_s");
+    PUTS(o_m, "field");
+#undef PUTS
+
+    unsigned char types[256];
+    size_t tp = 0;
+    /* 1 INT */
+    btf_put_u32(types, &tp, (uint32_t)o_int);
+    btf_put_u32(types, &tp, (uint32_t)(1u << 24));
+    btf_put_u32(types, &tp, 4);
+    btf_put_u32(types, &tp, 0);
+    /* 2 ARRAY, 12-byte trailer that a bad walker skips */
+    btf_put_u32(types, &tp, (uint32_t)o_arr);
+    btf_put_u32(types, &tp, (uint32_t)(3u << 24));
+    btf_put_u32(types, &tp, 0);
+    btf_put_u32(types, &tp, 1);
+    btf_put_u32(types, &tp, 1);
+    btf_put_u32(types, &tp, 4);
+    /* 3 FUNC_PROTO vlen 2, 16-byte trailer */
+    btf_put_u32(types, &tp, 0);
+    btf_put_u32(types, &tp, (uint32_t)((13u << 24) | 2u));
+    btf_put_u32(types, &tp, 1);
+    btf_put_u32(types, &tp, 0);
+    btf_put_u32(types, &tp, 1);
+    btf_put_u32(types, &tp, 0);
+    btf_put_u32(types, &tp, 1);
+    /* 4 FUNC decoy */
+    btf_put_u32(types, &tp, (uint32_t)o_decoy);
+    btf_put_u32(types, &tp, (uint32_t)(12u << 24));
+    btf_put_u32(types, &tp, 3);
+    /* 5 STRUCT task_struct, tgid at bit offset 32 → byte 4 */
+    btf_put_u32(types, &tp, (uint32_t)o_task);
+    btf_put_u32(types, &tp, (uint32_t)((4u << 24) | 1u));
+    btf_put_u32(types, &tp, 8);
+    btf_put_u32(types, &tp, (uint32_t)o_tgid);
+    btf_put_u32(types, &tp, 1);
+    btf_put_u32(types, &tp, 32);
+    /* 6 FUNC ptrace hook */
+    btf_put_u32(types, &tp, (uint32_t)o_pt);
+    btf_put_u32(types, &tp, (uint32_t)(12u << 24));
+    btf_put_u32(types, &tp, 3);
+    /* 7 FUNC task_kill hook */
+    btf_put_u32(types, &tp, (uint32_t)o_kill);
+    btf_put_u32(types, &tp, (uint32_t)(12u << 24));
+    btf_put_u32(types, &tp, 3);
+    /* 8 STRUCT kflag_s, bit offset 64 with a high size nibble that must be masked */
+    btf_put_u32(types, &tp, (uint32_t)o_kf);
+    btf_put_u32(types, &tp, (uint32_t)((4u << 24) | 1u | 0x80000000u));
+    btf_put_u32(types, &tp, 16);
+    btf_put_u32(types, &tp, (uint32_t)o_m);
+    btf_put_u32(types, &tp, 1);
+    btf_put_u32(types, &tp, (3u << 24) | 64u);
+
+    unsigned char *raw = calloc(1, sizeof(struct btf_header) + tp + (size_t)s);
+    if (!raw) return -1;
+    struct btf_header *hdr = (struct btf_header *)raw;
+    hdr->magic = BTF_MAGIC;
+    hdr->version = 1;
+    hdr->hdr_len = sizeof *hdr;
+    hdr->type_off = 0;
+    hdr->type_len = (uint32_t)tp;
+    hdr->str_off = (uint32_t)tp;
+    hdr->str_len = (uint32_t)s;
+    memcpy(raw + sizeof *hdr, types, tp);
+    memcpy(raw + sizeof *hdr + tp, strs, (size_t)s);
+
+    struct btf_blob blob;
+    if (btf_open_buf(&blob, raw, sizeof(struct btf_header) + tp + (size_t)s) != 0) {
+        free(raw);
+        return -1;
+    }
+    *tgid_off = btf_struct_member_offset(&blob, "task_struct", "tgid");
+    *ptrace_id = btf_find_func(&blob, "bpf_lsm_ptrace_access_check");
+    *kill_id = btf_find_func(&blob, "bpf_lsm_task_kill");
+    *kflag_off = btf_struct_member_offset(&blob, "kflag_s", "field");
+    int decoy = btf_find_func(&blob, "decoy_func");
+    btf_free(&blob);
+    if (*tgid_off != 4 || *ptrace_id != 6 || *kill_id != 7 || *kflag_off != 8 || decoy != 4)
+        return -1;
+    return 0;
+}
+
+#ifndef BPF_PROG_TYPE_SOCKET_FILTER
+#define BPF_PROG_TYPE_SOCKET_FILTER 1
+#endif
+#ifndef BPF_PROG_TEST_RUN
+#define BPF_PROG_TEST_RUN 10
+#endif
+
+static int load_socket_prog(struct bpf_raw_insn *insns, int insn_cnt, char *log, size_t log_sz) {
+    char license[] = "GPL";
+    memset(log, 0, log_sz);
+    struct {
+        uint32_t prog_type;
+        uint32_t insn_cnt;
+        uint64_t insns;
+        uint64_t license;
+        uint32_t log_level;
+        uint32_t log_size;
+        uint64_t log_buf;
+        uint32_t kern_version;
+        uint32_t prog_flags;
+        char prog_name[16];
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    attr.insn_cnt = (uint32_t)insn_cnt;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_level = 1;
+    attr.log_size = (uint32_t)log_sz;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    memcpy(attr.prog_name, "arcum_sealchk", 13);
+    return (int)sys_bpf(BPF_PROG_LOAD, &attr, sizeof attr);
+}
+
+static int test_run_retval(int prog, int *retval) {
+    unsigned char pkt[16];
+    memset(pkt, 0, sizeof pkt);
+    unsigned char outb[16];
+    memset(outb, 0, sizeof outb);
+    struct {
+        uint32_t prog_fd;
+        uint32_t retval;
+        uint32_t data_size_in;
+        uint32_t data_size_out;
+        uint64_t data_in;
+        uint64_t data_out;
+        uint32_t repeat;
+        uint32_t duration;
+        uint32_t ctx_size_in;
+        uint32_t ctx_size_out;
+        uint64_t ctx_in;
+        uint64_t ctx_out;
+        uint32_t flags;
+        uint32_t cpu;
+        uint32_t batch_size;
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.prog_fd = (uint32_t)prog;
+    attr.data_size_in = sizeof pkt;
+    attr.data_size_out = sizeof outb;
+    attr.data_in = (uint64_t)(uintptr_t)pkt;
+    attr.data_out = (uint64_t)(uintptr_t)outb;
+    attr.repeat = 1;
+    if (sys_bpf(BPF_PROG_TEST_RUN, &attr, sizeof attr) != 0) return -1;
+    *retval = (int)attr.retval;
+    return 0;
+}
+
+/* Socket-filter twin of the sealed-flag check. Returns 7 when the map
+ * value is 1, and 3 for NULL, 0, or any other value. The old jump offsets
+ * returned the raw map value on the "not 1" path. */
+static int build_sealed_socket(struct bpf_raw_insn *out, int map_fd) {
+    int n = 0;
+    out[n++] = I_MOV32_IMM(R0, 0);
+    out[n++] = I_STX_W(R10, R0, -4);
+    out[n++] = I_LD_MAP_FD_LO(R1, map_fd);
+    out[n++] = I_LD_MAP_FD_HI();
+    out[n++] = I_MOV64_REG(R2, R10);
+    out[n++] = I_ADD64_IMM(R2, -4);
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
+    out[n++] = I_JEQ_IMM(R0, 0, 4); /* NULL → return 3 */
+    out[n++] = I_LDX_W(R0, R0, 0);
+    out[n++] = I_JNE_IMM(R0, 1, 2); /* not sealed → return 3 */
+    out[n++] = I_MOV64_IMM(R0, 7);
+    out[n++] = I_EXIT();
+    out[n++] = I_MOV64_IMM(R0, 3);
+    out[n++] = I_EXIT();
+    return n;
+}
+
+int arcum_seal_selfcheck(void) {
+    struct bpf_raw_insn ins[32];
+    int n = build_ptrace_prog(ins, 32, 3, 4, 64);
+    int nk = build_kill_prog(ins, 32, 3, 4, 64);
+    int jumps_ok = n > 0 && nk == n && jumps_land_on_allow(ins, n) == 0;
+    /* rebuild ptrace into ins for the check; kill was last. Check both. */
+    int np = build_ptrace_prog(ins, 32, 3, 4, 64);
+    int jumps_ptrace = np > 0 && jumps_land_on_allow(ins, np) == 0;
+    jumps_ok = jumps_ok && jumps_ptrace;
+
+    int tgid_off = -1, ptrace_id = -1, kill_id = -1, kflag_off = -1;
+    int btf_ok = selfcheck_btf(&tgid_off, &ptrace_id, &kill_id, &kflag_off) == 0;
+
+    int socket_ok = 0;
+    int run_unsealed = -1, run_sealed = -1, run_other = -1;
+    int run_errno = 0;
+    int map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1);
+    char log[2048];
+    int prog = -1;
+    if (map_fd >= 0) {
+        struct bpf_raw_insn sock[16];
+        int ns = build_sealed_socket(sock, map_fd);
+        int allow = -1, jumps = 0, jump_bad = 0;
+        for (int i = 0; i < ns; i++) {
+            if (sock[i].code == 0xb7 && sock[i].imm == 3) allow = i;
+        }
+        for (int i = 0; i < ns; i++) {
+            if (sock[i].code != 0x15 && sock[i].code != 0x55) continue;
+            jumps++;
+            if (i + 1 + sock[i].off != allow) jump_bad = 1;
+        }
+        prog = load_socket_prog(sock, ns, log, sizeof log);
+        if (prog >= 0 && !jump_bad && jumps == 2) {
+            socket_ok = 1;
+            uint32_t key = 0, val = 0;
+            if (bpf_map_update(map_fd, &key, &val, 0) != 0 || test_run_retval(prog, &run_unsealed) != 0)
+                run_errno = errno;
+            val = 1;
+            if (run_errno == 0 &&
+                (bpf_map_update(map_fd, &key, &val, 0) != 0 || test_run_retval(prog, &run_sealed) != 0))
+                run_errno = errno;
+            val = 2;
+            if (run_errno == 0 &&
+                (bpf_map_update(map_fd, &key, &val, 0) != 0 || test_run_retval(prog, &run_other) != 0))
+                run_errno = errno;
+        }
+    }
+    int lsm_errno = 0;
+    struct bpf_raw_insn tiny[2];
+    tiny[0] = I_MOV64_IMM(R0, 0);
+    tiny[1] = I_EXIT();
+    int lsm = bpf_prog_load_lsm(tiny, 2, 0, "arcum_lsmprobe", 0);
+    if (lsm < 0) lsm_errno = errno;
+    else close(lsm);
+
+    int ran = run_errno == 0 && run_unsealed == 3 && run_sealed == 7 && run_other == 3;
+    fprintf(stderr,
+            "seal-selfcheck jumps=%s btf=%s tgid_off=%d ptrace_id=%d kill_id=%d kflag_off=%d "
+            "socket=%s run=%d/%d/%d run_errno=%d lsm_errno=%d\n",
+            jumps_ok ? "ok" : "BAD", btf_ok ? "ok" : "BAD", tgid_off, ptrace_id, kill_id, kflag_off,
+            socket_ok ? "ok" : "BAD", run_unsealed, run_sealed, run_other, run_errno, lsm_errno);
+    if (prog >= 0 && !ran && log[0]) fprintf(stderr, "seal-selfcheck verifier: %s\n", log);
+
+    if (prog >= 0) close(prog);
+    if (map_fd >= 0) close(map_fd);
+    if (!jumps_ok || !btf_ok || !socket_ok || !ran) return -1;
     return 0;
 }

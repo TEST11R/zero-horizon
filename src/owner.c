@@ -37,6 +37,7 @@ static int write_hex_key(const char *path, const uint8_t *key, size_t n) {
 
 static int selftest(void) {
     if (arcum_crypto_init() != 0) return 1;
+    if (arcum_seal_selfcheck() != 0) return 1;
     uint8_t ed_pub[32], ed_priv[32], x_pub[32], x_priv[32];
     uint8_t sig[64];
     const char *msg = "arcum-selftest";

@@ -137,6 +137,7 @@ int arcum_seal_available(void);
 int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 int arcum_seal_arm(void);
+int arcum_seal_selfcheck(void);
 int arcum_landlock_available(void);
 int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path);
 int arcum_apparmor_available(void);

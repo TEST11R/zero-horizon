@@ -45,32 +45,29 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-16, fifth implementation revision
+## Checkpoint — 2026-11-16, sixth implementation revision
 
-- **Stage:** in progress. AES-NI removed the stack copy of a DEK half. A tracer who can attach can still take the whole DEK, by single-stepping XMM or by redirecting the broker into `write`. The LSM seal still does not attach.
+- **Stage:** in progress. The seal still does not attach on this kernel. The loader's BTF walker and branch targets were wrong and are now checked. Confidentiality against root ptrace is unchanged: XMM during `GET`, and an injected `write` of the whole DEK.
 - **Completed:**
   - Platform gate, measurement unlock, red-team scrape, inward seccomp, production fail-closed arm, Firecracker launcher refusal (T-001–T-011).
-  - `src/seal.c`, `src/landlock.c`, `src/apparmor.c`, wired into production arming as Seal, then AppArmor, then Landlock, then seccomp (T-012, T-013). Attachment is BLOCKED here (`CONFIG_SECURITY` is off, Landlock is `ENOSYS`, BPF LSM returns `EPERM`, no BTF). `LANDLOCK_ACCESS_FS_TRUNCATE` is defined locally when the uapi header stops at `REFER`, so the tree builds.
-  - In-tree AES-256-GCM checked against OpenSSL. The key schedule is built in a `memfd_secret` scratch. AES-NI expand and encrypt are noinline asm with no stack frame (T-020). The portable path keeps block state in that scratch.
-  - The broker closes the secretmem fd after `mmap`. `pidfd_getfd` plus `mmap` reads the page while the fd is open and fails with `EBADF` after close (T-014).
-  - Seccomp denies `prctl`. The broker's own `PR_GET_DUMPABLE` returns `EPERM` (T-019). A tracer who redirects RIP to a libc `syscall` instruction still gets `-EPERM` from `prctl`, and still gets a successful `write` of the secret page because `write` is not on the denylist (T-021).
-  - Optional `--supervise` watcher. It `SIGKILL`s the broker when `TracerPid` is non-zero, and it loses if stopped first (T-018). Not a seal. Production arming does not depend on it.
+  - `src/seal.c`, `src/landlock.c`, `src/apparmor.c`, wired into production arming as Seal, then AppArmor, then Landlock, then seccomp (T-012, T-013). Attachment is BLOCKED here (`CONFIG_SECURITY` is off, Landlock is `ENOSYS`, BPF LSM returns `EPERM`, no BTF).
+  - Seal loader fixes, not an attached seal (T-022). The BTF walker skipped `ARRAY` and `FUNC_PROTO`, so later type ids on a real vmlinux blob would be wrong. The LSM jumps landed on the deny `exit` instead of the allow instruction. `BPF_LINK_CREATE` had a pad word that shifted `attach_type`. A socket-filter twin of the sealed-flag check runs in the kernel verifier and returns 3/7/3 for map values 0/1/2. An LSM `BPF_PROG_LOAD` still returns `EPERM`.
+  - In-tree AES-256-GCM checked against OpenSSL. AES-NI expand and encrypt are noinline asm with no stack frame (T-020).
+  - The broker closes the secretmem fd after `mmap` (T-014). Seccomp denies `prctl` from inside the broker (T-019) and from a redirected `syscall` instruction, and it does not stop `write` of the secret page (T-021).
+  - Optional `--supervise` watcher. It loses if stopped first (T-018). Not a seal.
 - **Outstanding:**
-  - A kernel where the seal actually attaches: AppArmor in `/sys/kernel/security/lsm`, `CONFIG_BPF_LSM`, BTF, Landlock syscall 444. This kernel has none of those. Yama's sysctl is also absent (T-016).
+  - A kernel where the seal actually attaches: AppArmor in `/sys/kernel/security/lsm`, `CONFIG_BPF_LSM`, BTF, Landlock syscall 444. This kernel has none of those. Yama's sysctl is also absent (T-016). The full ptrace program reads `task_struct.tgid`; that was not verified by an LSM verifier here, only the map-and-branch prefix was.
   - `PTRACE_ATTACH` denied from root. Not observed. Without that, both the XMM window and an injected `write` leak the DEK.
   - Firecracker guest boot under jailer. Guest RAM still cannot be secret pages (`KVM_RUN` returns `EFAULT`).
   - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 cloud images.
 - **Decisions and rationale:**
   - Production arming stays fail-closed when the seal cannot be installed. Lab remains `lab-only-not-a-sealed-environment`.
-  - The seal sources are the intended ptrace and signal boundary on a kernel that can load them. They are not evidence of a seal on this host.
-  - Closing the secret fd is mandatory. `map_files` returned `EPERM` here; `pidfd_getfd` did not.
-  - `MADV_DONTDUMP` did not keep a secret canary out of a core of a dumpable process. Non-dumpable produced no core file. Denying `prctl` is the inward control against flipping that bit.
-  - The watcher is not a substitute for an LSM.
-  - AES-NI was chosen over more C `volatile` because the spill was the block state after AddRoundKey of a zero block, and a C local array is that state. Register-only round keys are the instruction set's requirement. Clearing XMM at `ret` does not hide them from single-step.
-  - A seccomp check on `instruction_pointer` would not stop T-021. The injected call uses a real `syscall` insn in an executable mapping, the same one glibc uses. The filter cannot tell them apart. `write` and `openat` also have to stay allowed for the broker to serve the volume.
-  - Hardware confidential computing stays out of scope.
-- **Risks and residuals:** Root who single-steps `GET` observes a 16-byte half of the DEK in XMM (T-020). Root who redirects one `syscall` instruction copies all 32 bytes out through `write` (T-021). The broker stayed in `KEY_HELD` after registers were restored. Sampling of the whole stack mapping is still every 80 steps; the leaf window and XMM are every step. `SIGKILL` skips the wipe handler. Stopping the watcher restores ptrace. `/dev/mem` and `/proc/kcore` remain an environment `EPERM`.
-- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and a Firecracker jailer guest boots from a measured kernel with only ciphertext on the host-visible disk. Re-run T-020 and T-021 there. `stack` or `heap` during `GET` is still a failure. `xmm`, and an injected `write` that matches the DEK, remain failures of the seal.
+  - Fixing the loader is not evidence the loader attached. T-022 is a bytecode and parser test.
+  - A seccomp check on `instruction_pointer` would not stop T-021. The injected call uses a real `syscall` insn. `write` and `openat` stay allowed because the broker needs them.
+  - AES-NI removed the stack spill. It did not remove the round key from XMM.
+  - The watcher is not a substitute for an LSM. Hardware confidential computing stays out of scope.
+- **Risks and residuals:** Root who single-steps `GET` observes a 16-byte half of the DEK in XMM (T-020). Root who redirects one `syscall` instruction copies all 32 bytes out through `write` (T-021). The seal program's task_struct load is untested against an LSM verifier. `SIGKILL` skips the wipe handler. Stopping the watcher restores ptrace. `/dev/mem` and `/proc/kcore` remain an environment `EPERM`.
+- **Next checkpoint:** On a stock Ubuntu 24.04 or Debian 12 KVM guest whose kernel shows `bpf` and `apparmor` in `/sys/kernel/security/lsm` and has BTF, production `arm` exits 0, a sealed broker denies `PTRACE_ATTACH` from root, and T-021's injected `write` does not run. Re-run T-020 there. `stack` or `heap` during `GET` is still a failure. `xmm`, and an injected `write` that matches the DEK, remain failures of the seal.
 
 ## Tryouts (Tested Methods and Results)
 
@@ -328,6 +325,18 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Residual risk / follow-up:** Re-run on a kernel where the seal attaches. Expect `ptrace_attach=false` and no file. Do not add `write` to the denylist; the broker needs it.
 - **Evidence:** `tryouts/2026-11-16/inject.json`, `tryouts/2026-11-16/suite-r4.log`
 
+### T-022 — Seal bytecode and BTF walker, without attachment
+
+- **ID and date:** T-022, 2026-11-16
+- **Threat/action tested:** If this host ever had BTF and `CONFIG_BPF_LSM`, would `src/seal.c` resolve the hook and return allow/deny from the sealed flag? This is not a test that the program loaded as an LSM.
+- **Method:** `arcum_seal_selfcheck`, called from `arcum-owner selftest`. Three checks. (1) Every conditional jump in the ptrace and task_kill programs must land on `mov r0, 0`, not on the deny `exit`. The previous offsets were +11 and +9, which land on that `exit`. (2) A synthetic BTF blob with an `ARRAY` and a 2-parameter `FUNC_PROTO` before `task_struct` and the two hook funcs. The old walker did not skip those trailers. A kflag struct member stores bit offset 64 with the high byte set; the parser must mask it. (3) The same sealed-flag decision as a `BPF_PROG_TYPE_SOCKET_FILTER`, accepted by the verifier and executed with `BPF_PROG_TEST_RUN`. Map value 0, 1, and 2. A 2-instruction LSM load is attempted and not attached.
+- **Expected result:** Jumps and the synthetic BTF parse succeed. Test-run returns 3, then 7, then 3. Value 2 returning 2 would be the old jump bug (the hook returned the raw map word). LSM load fails.
+- **Observed result:** `seal-selfcheck jumps=ok btf=ok tgid_off=4 ptrace_id=6 kill_id=7 kflag_off=8 socket=ok run=3/7/3 run_errno=0 lsm_errno=1`. `lsm_errno=1` is `EPERM`. Verifier log for that load was empty.
+- **Verdict:** PASS for the parser, the jump targets, and the socket-filter execution. BLOCKED for an LSM seal. Not loaded, not attached, not a ptrace deny.
+- **Interpretation:** The socket program does not read `task_struct`. A kernel with BTF may still reject the real hook for a bad offset or a missing `bpf_lsm_*` function. `BPF_LINK_CREATE` no longer has the extra pad word; that path was not executed here because the program never loaded. Production arming still refuses before any of this runs.
+- **Residual risk / follow-up:** On a kernel with BTF and `CONFIG_BPF_LSM=y`, load the real hook and record the verifier log, then try `PTRACE_ATTACH`. Do not treat T-022 as that result.
+- **Evidence:** `tryouts/2026-11-16/suite-r5.log` (selftest line). The same line was printed by `bin/arcum-owner selftest` before the suite.
+
 ## Engineering Rules (software-only)
 
 1. Object-centric enforcement: deny anything touching Arcum objects unless the caller is Arcum. Map every protected asset to its access paths and controls.
@@ -358,4 +367,4 @@ From a live root shell after arming, the following must be denied or produce onl
 
 Any pass-through by root is recorded as residual, not hidden.
 
-Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-020 records a DEK half in XMM during `GET` (the T-017 stack copy was not reproduced after AES-NI). T-021 records that a redirected `write` copies the 32-byte DEK out of `secretmem`; redirected `prctl` still returns `-EPERM`. T-018 records that stopping the watcher restores ptrace. Binary swap (T-007), volume ciphertext (T-007), secret-page bulk reads (T-002), and the closed secret fd (T-014) held. Landlock and the BPF LSM loader are present and did not attach (T-012, T-013). The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.
+Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-020 records a DEK half in XMM during `GET` (the T-017 stack copy was not reproduced after AES-NI). T-021 records that a redirected `write` copies the 32-byte DEK out of `secretmem`; redirected `prctl` still returns `-EPERM`. T-018 records that stopping the watcher restores ptrace. T-022 records that the seal bytecode's jumps and BTF walker were wrong and are now checked in a socket filter; the LSM program still does not load. Binary swap (T-007), volume ciphertext (T-007), secret-page bulk reads (T-002), and the closed secret fd (T-014) held. The rest of the list is BLOCKED or NOT RUN until a kernel can install the seal.

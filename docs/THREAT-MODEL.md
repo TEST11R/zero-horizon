@@ -33,7 +33,7 @@ See `docs/OBJECTS.md`. Every persistent secret is ciphertext. The only plaintext
 | `kill(pid, 0)` and `SIGTERM` | Signal is permitted. `SIGTERM` runs the wipe path. `SIGKILL` is not handled. |
 | KVM guest using secret pages as RAM | `KVM_RUN` returns `EFAULT`. Not a usable hiding place for guest RAM. |
 | Open `/dev/mem` and `/proc/kcore` as uid 0 | `EPERM` in this environment. Do not generalize. A stock VPS kernel with `CONFIG_DEVMEM` may differ. This kernel's config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`; the open was still refused, consistent with a container policy rather than a kernel guarantee. |
-| AppArmor tracee ptrace, BPF LSM, Landlock | Not enforceable here. Production profile refuses to arm. |
+| AppArmor tracee ptrace, BPF LSM, Landlock | Not enforceable here. Production profile refuses to arm. The loader's BTF walker and branch targets were wrong; T-022 checks the fixed walker and a socket-filter twin of the sealed flag (`run=3/7/3`). The LSM load still returns `EPERM`. The ptrace program itself was not verified. |
 
 ## Fail-closed rules implemented
 

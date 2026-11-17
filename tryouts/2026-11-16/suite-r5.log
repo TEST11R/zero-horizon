@@ -1,0 +1,57 @@
+== selftest ==
+seal-selfcheck jumps=ok btf=ok tgid_off=4 ptrace_id=6 kill_id=7 kflag_off=8 socket=ok run=3/7/3 run_errno=0 lsm_errno=1
+PASS crypto selftest
+== platform gate ==
+gate debian 12 6.12.8+
+block bpf-lsm,apparmor,landlock,firecracker,jailer,btf
+kvm_exit 2 io True secret_kvm_errno EFAULT
+secret EIO EFAULT EIO
+lsm EPERM landlock ENOSYS apparmor False
+PASS platform gate
+== secret fd, core, and write paths ==
+paths open_mmap True closed_mmap False poke_errno 5 pvm_write 14 core1_secret True core_dontdump_secret True yama False security_off True
+PASS secret fd steal is real and closed-fd stops it
+== production arm refuses ==
+PASS production profile fail-closed
+PASS lab profile does not claim a seal
+== owner and volume ==
+PASS symlink volume rejected
+PASS volume created
+PASS lab daemon listening (unsealed)
+== seccomp denylist ==
+PASS broker seccomp denies its own ptrace
+PASS broker seccomp denies prctl (dumpable cannot be flipped from inside)
+== locked before unlock ==
+PASS put refused while locked
+PASS owner refuses measurement mismatch
+PASS measurement-bound unlock
+PASS nonce replay rejected, daemon stays up
+PASS round-trip and ciphertext-only volume
+== redteam against live broker ==
+redteam {"protection_secret_bytes": "held", "protection_ptrace_denied": "broken", "ptrace_attach": true, "ptrace_getregs": true, "signal_permitted": true, "secret_proc_errno": 5, "secret_pvm_errno": 14, "secret_peek_errno": 5, "secret_fd_present": false, "pidfd_errno": 9, "map_files_errno": 1}
+PASS redteam memory scrape held; ptrace denial recorded separately
+== single-step during GET ==
+trace xmm step 293813 steps 675791
+PASS single-step trace finished and broker stayed up
+== tracer-injected syscall ==
+inject {"prctl_ret": -1, "openat_ret": 7, "write_ret": 32, "exfil_match": true, "alive_after": true}
+PASS injected write copies the DEK; redirected prctl stays EPERM
+== tamper fails closed ==
+PASS tamper halts and zeroes
+== bad signature halts ==
+PASS bad signature fail-closed
+== policy swap detected ==
+PASS policy swap halts
+== binary path swap detected ==
+PASS binary path swap halts
+== SIGTERM runs wipe path ==
+PASS SIGTERM wipe path
+== watcher versus ptrace ==
+naive {"mode": "hold-trace", "pid": 981, "hold_ms": 800, "ptrace_attach": true, "attach_errno": 0, "alive_after_hold": false}
+PASS watcher SIGKILLs a broker while a tracer holds it
+hostile {"mode": "hold-trace", "pid": 997, "hold_ms": 400, "ptrace_attach": true, "attach_errno": 0, "alive_after_hold": true}
+PASS watcher is not a seal; stopping it restores ptrace
+== launch script fail-closed ==
+PASS firecracker launcher fail-closed without a kernel
+ALL TESTS PASSED
+EXIT:0
