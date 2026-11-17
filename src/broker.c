@@ -631,14 +631,14 @@ static int daemon_main(void) {
             arcum_apparmor_apply("arcum-broker") != 0) {
             arcum_die("production requires an enforcing AppArmor broker profile");
         }
-        if (arcum_landlock_restrict(g_runtime, g_volume) != 0) {
+        if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
             arcum_die("landlock restriction failed");
         }
         if (arcum_seal_arm() != 0) arcum_die("bpf lsm seal arm failed");
         g_sealed = 1;
     } else {
         if (arcum_landlock_available() > 0) {
-            arcum_landlock_restrict(g_runtime, g_volume);
+            arcum_landlock_restrict(g_runtime, g_volume, g_policy);
         }
         g_sealed = 0;
     }
