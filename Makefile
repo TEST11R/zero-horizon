@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test
+
+$(BIN)/arcum-channel-frame-test: tests/channel-frame-test.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/channel-frame-test.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 $(BIN)/arcum-owner-channel-test: tests/owner-channel-test.c src/owner_channel.c src/crypto.c src/util.c src/aead.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-channel-test.c src/owner_channel.c src/crypto.c src/util.c src/aead.c $(LDFLAGS)
