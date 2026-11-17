@@ -1,0 +1,56 @@
+Arcum Zero T-045 — signed two-process owner–broker handshake over AF_UNIX
+Date: 2026-11-17
+Target: ChatGPT sandbox container, Linux 6.18.57 x86_64, uid 0,
+GCC 14.2.0, OpenSSL 3.5.5.
+No KVM device, no BPF LSM BTF; this is not a production broker test.
+
+New committed implementation:
+src/secure_handshake.c (Git blob ea16e594cff6db66d9feb9015dd48b6d219ff7ec):
+  - Client sends 8-byte protocol magic and fresh 32-byte random challenge.
+  - Broker responds with fresh 32-byte X25519 ephemeral public key
+    plus Ed25519 signature binding pre-pinned broker identity, expected
+    measurement, owner challenge, and session public key.
+  - Client verifies with locally pre-pinned broker identity, then sends
+    owner X25519 ephemeral and Ed25519 authorization signature binding
+    both parties' pinned identities, measurement, challenge and BOTH
+    ephemeral session public keys.
+  - Broker verifies against previously pinned owner Ed25519 identity.
+  - Both derive X25519 shared secret and transcript-bound directional
+    AES-256-GCM frame keys; encrypted BROKER-READY / OWNER-READY
+    key-confirmation messages must succeed before application data.
+  - On protocol, socket or signature failure channel keys are wiped;
+    the caller is required to close the fd, not continue.
+  - No plaintext volume commands or production key release are enabled.
+tests/secure-handshake-test.c:
+  - Forked owner/broker in separate processes with real AF_UNIX
+    SOCK_STREAM socketpair.
+  - Positive encrypted GET request + encrypted response.
+  - Wrong broker identity pin, wrong pinned owner identity,
+    or mismatched expected measurement rejected.
+  - Each local test socket has 3-second read/write timeout.
+Makefile and tests/run-tests.sh include arcum-secure-handshake-test.
+
+Sandbox execution against source-equivalent local auxiliary modules:
+$ gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined \
+    -fno-omit-frame-pointer -std=c11 -I. \
+    secure_handshake.c secure_handshake_test.c \
+    owner_channel.c owner_auth_local.c channel_frame.c channel_socket.c \
+    combined_channel_crypto.c crypto_shim.c crypto_ext.c random_shim.c \
+    -lcrypto -o secure_handshake_test
+$ timeout 20 ./secure_handshake_test
+PASS forked authenticated AF_UNIX handshake and negative identity/measurement tests
+exit 0; no UBSan diagnostics.
+
+Reproduction note: initial test-only failure was due to expecting 12
+bytes for the string 'GET protected' (actually 13 bytes). Corrected
+test checks sizeof(...)-1, then all four cases passed.
+Source identity: GitHub-retrieved src/secure_handshake.c blob SHA matches
+local compiled src (ea16e594cff6db66d9feb9015dd48b6d219ff7ec).
+
+Verdict: PASS for this isolated Linux AF_UNIX two-process handshake and
+listed negative cases. NOT RUN for actual src/broker.c/src/owner.c
+production RPC, protected runtime identity provisioning, full GitHub
+Makefile checkout build, host-root MITM with BPF seal loaded, or
+supported Ubuntu/Debian stock VPS tests.
+Production gate arcum_production_owner_channel_ready() remains false.
+This test does not validate confidentiality against post-arm root.
