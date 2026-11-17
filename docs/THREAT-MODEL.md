@@ -1,5 +1,13 @@
 # Threat model
 
+## Production owner response semantics and signed-reply confusion (T-060)
+
+An authenticated AEAD record does not automatically make a response a successful operation. The T-059 owner CLI accepted any `UNLOCK` reply beginning with two bytes `OK` and parsed `SESSION` via substring/sscanf. T-060 introduces exact, length-delimited grammar and requires the precise `KEY_HELD` success receipt, rejecting misleading `OKAY`, embedded NULs, surplus fields and wrong expected measurements. The exact two new source files passed an isolated GCC/UBSan regression, not the full production broker-owner flow.
+
+T-061 wipes the decrypted production request buffer and used plaintext GET response after each operation. This reduces *residual lifetime*, but cannot stop hostile-root inspection during operation if outward BPF/AppArmor protection fails.
+
+T-062 demands exact AppArmor profile identity and literal enforce mode from the counted kernel procattr readback; prefix-compatible names and hidden-NUL suffixes fail. A standalone pure-parser regression passed, but a live enforcing production profile was NOT re-tested. The guest from T-059 remains QEMU without a Firecracker jail and used an owner private key stored in that guest.
+
 ## Authenticated-fixture downgrade and semantic-response threats
 
 Even a signed handshake is unsafe if the same socket silently falls back to plaintext commands. T-052 closed that fallback in the test-only broker fixture: nonbinary legacy commands cannot reach the lab legacy handler when `--auth-test` is active; three-second receive/send timeouts bound incomplete socket handshakes. The actual broker executable regression remains **NOT RUN**.
