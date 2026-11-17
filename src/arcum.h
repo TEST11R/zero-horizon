@@ -255,6 +255,9 @@ int arcum_seal_selfcheck(void);
 /* Only present in arcum-seal-try, never in production broker. */
 int arcum_seal_test_ptrace_link_id(uint32_t *out);
 #endif
+/* Pure path-layout gate: no Landlock syscall or privileges required. */
+int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,
+                               const char *policy_path);
 int arcum_landlock_available(void);
 int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
                              const char *policy_path);
