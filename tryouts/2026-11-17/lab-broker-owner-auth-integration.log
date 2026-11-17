@@ -1,0 +1,73 @@
+Arcum Zero T-050 / T-051 — actual broker-test/owner client auth integration
+Date: 2026-11-17
+Host for local isolated test: ChatGPT container, Linux 6.18.57, x86_64,
+uid 0, GCC 14.2.0, OpenSSL 3.5.5. No /dev/kvm or BPF LSM.
+
+T-050 — Source integration into real codebase (NOT RUN)
+Actual code changes:
+- src/broker.c (ARCUM_TEST_HOOKS only) adds --auth-test, creates a fresh
+  ephemeral broker Ed25519 identity using src/broker_identity.c,
+  publishes ONLY its public key to runtime/broker-auth-pin.hex for
+  pre-hostile-root lab enrollment, routes binary 'A' preamble to
+  handle_authenticated_status_test instead of the legacy text handler.
+  The handler reads volume-header owner Ed25519 public key, computes its
+  own local measurement, performs arcum_handshake_broker and accepts
+  ONLY authenticated encrypted STATUS, returning an encrypted test-only
+  status response. It does NOT accept authenticated GET/PUT/UNLOCK or
+  release any volume DEK. Auth identity is wiped on halt/signal paths.
+- src/owner.c adds auth-status --runtime R --owner D --broker-pin HEX
+  --expect MEASUREMENT. The broker pin MUST be supplied independently,
+  not fetched during the handshake.
+- src/owner_auth_client.c reads local owner Ed25519 credentials,
+  connects to the existing AF_UNIX broker.sock, performs signed
+  arcum_handshake_owner, sends an encrypted STATUS command, accepts
+  only an authenticated OK response, and wipes temporary credentials.
+- Makefile links these modules only into arcum-broker-test and
+  arcum-owner; production broker still refuses arming because its
+  readiness gate returns false.
+- tests/run-tests.sh now starts a real lab broker-test with --auth-test
+  and attempts the new owner auth-status command. Negative tests
+  substitute broker pin and expected measurement, followed by a
+  legitimate retry to demonstrate the server survives auth failures.
+Expected: real broker-test and owner binaries complete a test-only signed
+encrypted STATUS exchange; bad pins or expected measurements fail.
+Observed: code and regression script committed. Full GitHub checkout
+not available to the current container. GitHub Actions Ubuntu runners
+still fail before starting any job step. Therefore no whole-binary test
+or actual broker daemon execution was performed.
+Verdict: IMPLEMENTED; NOT RUN for real binary integration. Production
+cannot be enabled on these grounds.
+
+T-051 — Local owner authenticated-status socket client smoke test
+Method: Isolated source-equivalent src/owner_auth_client.c routine plus
+real Linux AF_UNIX pathname socket listener, forked signing broker,
+local owner Ed25519 .pub/.priv files in a disposable mkdtemp directory
+and OpenSSL EVP crypto shims. The fixture compares a genuine out-of-band
+broker pin with a substituted pin; server and client fail on mismatch.
+Run:
+  gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined
+  -fno-omit-frame-pointer -std=c11 -D_GNU_SOURCE -I.
+  owner_auth_client.c owner_auth_client_test.c owner_client_io_shim.c
+  secure_handshake.c owner_channel.c owner_auth_local.c
+  channel_frame.c channel_socket.c combined_channel_crypto.c
+  crypto_shim.c crypto_ext.c random_shim.c -lcrypto
+  -o owner_auth_client_test
+  timeout 30 ./owner_auth_client_test
+Observed:
+  OK profile=lab authenticated=test-only
+  measurement=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  PASS owner CLI auth-status with genuine and substituted broker pin
+  exit=0; no UBSan diagnostics.
+A small local formatting warning in the shim was fixed before the
+successful build; the committed real owner_auth_client.c uses separate
+statements and does not have this warning.
+Verdict: PASS only for source-equivalent owner client + disposable fake
+server authentication, NOT RUN for actual repo binaries, long-lived
+broker, full stock distro compilation or sealed production runtime.
+tests/owner-auth-cli-test.c in repository is intended to reproduce
+this behavior with the actual linked Arcum crypto/util libraries.
+
+No real-world broker pin provisioning exists; runtime pin file in
+--auth-test mode is explicitly untrusted if read after hostile root.
+No permanent identity key is stored; restart requires re-enrollment.
+Production readiness still FALSE. Do not claim host-root protection.
