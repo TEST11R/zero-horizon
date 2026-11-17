@@ -5,16 +5,19 @@ BIN := bin
 
 .PHONY: all test clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot
 
 $(BIN)/arcum-seal-try: src/seal_try.c src/seal.c src/util.c | $(BIN)
 	$(CC) $(CFLAGS) -static -o $@ src/seal_try.c src/seal.c src/util.c
 
+$(BIN)/arcum-guest-boot: src/guest_boot.c | $(BIN)
+	$(CC) $(CFLAGS) -static -o $@ src/guest_boot.c
+
 $(BIN):
 	mkdir -p $(BIN)
 
-$(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c
+$(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c src/seal.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c src/seal.c
 
 $(BIN)/arcum-broker: src/broker.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/broker.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c $(LDFLAGS)

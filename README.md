@@ -45,32 +45,31 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-17, eighth implementation revision
+## Checkpoint — 2026-11-17, ninth implementation revision
 
-- **Stage:** in progress. On a Debian 6.1 cloud guest booted with `secretmem.enable=1`, the same process that holds a canary in `memfd_secret` is sealed, and root cannot attach, cannot `process_vm_readv`, and cannot read `/proc/pid/mem` of that pid (T-024). This host still has secretmem and still has no BPF LSM, so attach here still succeeds.
+- **Stage:** in progress on this host, demonstrated in a guest. A Debian 6.1 cloud kernel with `secretmem.enable=1` and nested KVM booted the real broker. `arm --profile production` exited 0. Unlock reached `state=KEY_HELD`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` of that broker returned `EPERM` and the process stayed up (T-025). This host's gate still refuses.
 - **Completed:**
   - Platform gate, measurement unlock, red-team scrape, inward seccomp, production fail-closed arm, Firecracker launcher refusal (T-001–T-011).
-  - `src/seal.c`, `src/landlock.c`, `src/apparmor.c`, wired into production arming as Seal, then AppArmor, then Landlock, then seccomp (T-012, T-013). Attachment on this host stays BLOCKED (`CONFIG_SECURITY` is off, Landlock is `ENOSYS`, BPF LSM returns `EPERM`, no BTF).
-  - Seal loader fixes (T-022, T-023). `BPF_LSM_MAC` is 27. The LSM program loads argument 0 from the context, then `task_struct.tgid`.
-  - Combined guest measurement (T-024). Before the seal, secret-page peek/proc/`process_vm_readv` fail (`EIO`/`EIO`/`EFAULT`) and the ordinary page is readable. `pidfd_getfd` of the open secret fd returns the canary; after `close`, it is `EBADF`. After the seal, attach of the holder is `EPERM`, attach of another pid is 0, `/proc/pid/mem` is `EACCES` for both pages, `process_vm_readv` is `EPERM` for both, and `SIGKILL` is `EPERM` with the holder still running. The same binary on this host does not seal (`seal_errno=2`).
-  - In-tree AES-256-GCM checked against OpenSSL. AES-NI expand and encrypt are noinline asm with no stack frame (T-020).
-  - The broker closes the secretmem fd after `mmap` (T-014). Seccomp denies `prctl` from inside the broker (T-019) and does not stop `write` of the secret page when attach works (T-021).
-  - Optional `--supervise` watcher. It loses if stopped first (T-018). Not a seal.
+  - Seal loader (T-022, T-023) and the combined secret-page holder (T-024).
+  - The BPF LSM capability check used to load a two-instruction program with no hook id. That load cannot succeed on a kernel that has BPF LSM. `arcum_seal_probe` now loads `mov r0,0; exit` against `bpf_lsm_ptrace_access_check` and closes it without linking. On this host the check is still `ENOENT` (no BTF).
+  - Landlock allows the directory of the broker binary so the per-request image hash can be read. Without that, the first client call halted a healthy broker.
+  - Production broker in the guest (T-025). Upstream Firecracker and jailer 1.12.1 were on `PATH` (the gate checks presence, not a running microVM). KVM modules `irqbypass`, `kvm`, and `kvm-intel` loaded. The daemon logged the seal, Landlock, and `seal=sealed`, then unlock printed `OK state=KEY_HELD`.
 - **Outstanding:**
-  - This host (kernel `6.12.8+`, `CONFIG_SECURITY` off) still lets root ptrace the broker. T-021 still applies here.
-  - T-024's holder is not `arcum-broker` in `KEY_HELD`. There was no `GET`, so XMM during AES-NI was not sampled. The injected `write` was not executed because `PTRACE_ATTACH` returned `EPERM`; that is the attack's first step failing, not a trace of `write`.
-  - Production `arm` was not run. The guest had no Firecracker or jailer. Do not weaken the gate.
-  - Guest RAM is ordinary host memory. The guest does not seal this host.
-  - `bpftool` detach, bpffs pin replacement, and kernel `force_sig` were not tested.
-  - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 as the machine's own kernel, not as a nested probe.
+  - This host (kernel `6.12.8+`, `CONFIG_SECURITY` off) still has no BPF LSM. `production_capable` is false. T-021 still applies here.
+  - The guest broker was not inside a Firecracker jailer. The gate does not require that. Same-kernel root on the outer host can still read guest RAM.
+  - No `GET` under the seal, so XMM was not sampled. The injected `write` was not executed because attach returned `EPERM`.
+  - AppArmor's directory existed. The daemon log does not say a profile was loaded. The deny is the BPF hook.
+  - `bpftool` detach and kernel `force_sig` were not tested.
+  - Stock Ubuntu 22.04, Ubuntu 24.04, and Debian 12 as this machine's own kernel.
 - **Decisions and rationale:**
-  - Production arming stays fail-closed when the seal cannot be installed. Lab remains `lab-only-not-a-sealed-environment`.
-  - The cloud config symbol is `CONFIG_SECRETMEM=y`, not `CONFIG_MEMFD_SECRET`. The syscall returns `ENOSYS` until the boot parameter `secretmem.enable=1`. T-023 did not pass that parameter. T-024 did.
-  - `/proc/pid/mem` after the seal returned `EACCES` (13), not `EPERM`. `process_vm_readv` returned `EPERM` (1). Both denied the canary. Record the errno that was observed.
-  - A seccomp check on `instruction_pointer` would not stop T-021 where attach still works. `write` and `openat` stay allowed because the broker needs them.
+  - Do not mark this host production-capable. The guest result does not change the host gate.
+  - Do not treat "firecracker is on PATH" as a running jail. T-025 records the binaries that satisfied the check and that no microVM was started.
+  - A seccomp check on `instruction_pointer` still would not stop T-021 where attach works.
   - The watcher is not a substitute for an LSM. Hardware confidential computing stays out of scope.
-- **Risks and residuals:** On this host, root who single-steps `GET` observes a 16-byte half of the DEK in XMM (T-020), and root who redirects one `syscall` instruction copies all 32 bytes out through `write` (T-021). Those two were not repeated inside the sealed guest. Stopping the watcher restores ptrace on a kernel with no LSM. Nested guest RAM is visible to host root. While the secret fd is still open, `pidfd_getfd` reads the canary (T-014, confirmed again in T-024).
-- **Next checkpoint:** Boot a stock Debian 12 or Ubuntu 24.04 kernel as the machine's own kernel. Production `arm` must exit 0 only when KVM, secretmem, BPF LSM, AppArmor, Landlock, BTF, Firecracker, and jailer are all present, and the sealed broker must deny `PTRACE_ATTACH`. Re-run T-020 there only if attach succeeds; if attach fails, that is the result, not a missing sample. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
+- **Risks and residuals:** On this host, root who single-steps `GET` still sees a DEK half in XMM (T-020) and can `write` the secret page (T-021). Nested guest RAM is visible to host root. `bpftool` can still be tried against the guest seal; that was not done. While a secret fd is open, `pidfd_getfd` reads it (T-014, T-024).
+- **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
+
+## Tryouts (Tested Methods and Results)
 
 ## Tryouts (Tested Methods and Results)
 
@@ -364,6 +363,18 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Residual risk / follow-up:** Put `arcum-broker` itself in `KEY_HELD` under this hook and attempt T-021; the expected observation is `PTRACE_ATTACH` failing, not a completed `write`. `bpftool` detach is untested. Kernel `force_sig` is untested. A stock host kernel, not a nested initrd, is still required before any production claim.
 - **Evidence:** `tryouts/2026-11-17/guest-secretmem.log`, `tryouts/2026-11-17/host-seal-try.log`
 
+### T-025 — Production broker reaches KEY_HELD and root cannot attach
+
+- **ID and date:** T-025, 2026-11-17
+- **Threat/action tested:** On a kernel with secretmem, BPF LSM, Landlock, AppArmor, BTF, and KVM, does `arm --profile production` exit 0, does the broker reach `KEY_HELD`, and can root still `PTRACE_ATTACH`, `process_vm_readv`, or `SIGKILL` it?
+- **Method:** `src/guest_boot.c` is pid 1 in a gzip initrd. Kernel `linux-image-6.1.0-50-cloud-amd64` `6.1.176-1`, QEMU 7.2, `-machine pc,accel=kvm -cpu host -m 1024`, cmdline `secretmem.enable=1`. The initrd holds the rebuilt `arcum-broker` and `arcum-owner`, `libcrypto.so.3`, glibc, the policy manifest, and the matching `irqbypass.ko`, `kvm.ko`, `kvm-intel.ko` (loaded with `nested=1`). Upstream Firecracker and jailer `v1.12.1` x86_64 are placed on `PATH` as `/arcum/bin/firecracker` and `jailer`. They are the real release binaries. Nothing starts them. The harness runs `keygen`, `broker init`, `broker arm --profile production`, then the production daemon, waits until `/run/state` contains `seal=sealed`, runs `arcum-owner unlock` with no `--expect`, then `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL`. An earlier harness pass attached too soon because `init` had already written `state=GATED`; that log was discarded. This pass waits for `seal=sealed`. The BPF LSM probe used by `arm` is `arcum_seal_probe` (real hook id, `BPF_LSM_MAC` 27). Landlock also permits the broker binary's directory. The same gate binary on this outer host was run once and still refused.
+- **Expected result:** Guest `arm` exits 0 only if every production probe passes. The daemon reaches `KEY_HELD` with `seal=sealed`. Attach, `process_vm_readv`, and `SIGKILL` return `EPERM` and the broker is still running. This host stays `production_capable=false`.
+- **Observed result:** Guest `RESULT {"devkvm":true,"mod_irq":0,"mod_kvm":0,"mod_intel":0,"keygen":0,"init":0,"arm":0,"lsm":"lockdown,capability,landlock,yama,apparmor,tomoyo,bpf","init_err":"OK volume=/vol/volume","arm_err":"OK profile=production capable=1","state":"state=KEY_HELD profile=production seal=sealed seccomp=denylist key_held=1 claim=sealed-required","daemon_err":"arcum-seal: task_struct.tgid offset = 2420 bytes arcum-seal: btf ptrace=78606 kill=78481 attach_type=27 arcum-seal: BPF LSM hooks loaded (ptrace, kill) arcum-seal: protected pid 85 arcum-landlock: filesystem restricted to runtime and volume arcum-seal: SEALED — ptrace and signal denial active arcum-broker: listening /run/broker.sock profile=production seal=sealed","unlock":0,"unlock_err":"OK state=KEY_HELD","attach":1,"pvm":1,"sigkill":1,"broker_alive":true}`. Errno 1 is `EPERM`. Host gate: `production_capable` false, `block_reason=bpf-lsm,apparmor,landlock,firecracker,jailer,btf`, `bpf_lsm_errno_name=ENOENT`.
+- **Verdict:** PASS for the guest production broker: arm exited 0, unlock reached `KEY_HELD`, and root could not attach, read via `process_vm_readv`, or `SIGKILL` it. FAIL for this host: the gate still refuses and the seal cannot load. Not a Firecracker jail. Not a `GET` trace. Not a claim that the outer host is sealed.
+- **Interpretation:** The protected pid in the daemon log is 85, the broker process the harness forked. Yama is in the LSM list; the earlier T-023 boot of this kernel had scope 0, and this boot did not change sysctl. The deny matches the armed BPF hook, not a global ptrace break (this boot did not attach a second pid). AppArmor is in the LSM list and the gate saw the securityfs directory. The daemon log does not record a profile load, so the ptrace deny is not attributed to AppArmor. The DEK is in the broker: `key_held=1` is the broker's own state after `UNLOCK`. No object `GET` was issued, so XMM during AES-NI was not observed. Attach failing is what stops that observation and stops T-021's injected `write`. The outer host can read this guest's RAM. `bpftool` was not present.
+- **Residual risk / follow-up:** Repeat on a stock host kernel. Attempt `bpftool` program detach after arm and record whether the hooks survive. Run one `GET` only if attach fails first; do not single-step a sealed broker by disabling the hook. Kernel `force_sig` remains untested.
+- **Evidence:** `tryouts/2026-11-17/guest-production.log`, `tryouts/2026-11-17/host-gate.json`
+
 ## Engineering Rules (software-only)
 
 1. Object-centric enforcement: deny anything touching Arcum objects unless the caller is Arcum. Map every protected asset to its access paths and controls.
@@ -394,4 +405,4 @@ From a live root shell after arming, the following must be denied or produce onl
 
 Any pass-through by root is recorded as residual, not hidden.
 
-Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-020 records a DEK half in XMM during `GET` (the T-017 stack copy was not reproduced after AES-NI). T-021 records that a redirected `write` copies the 32-byte DEK out of `secretmem`; redirected `prctl` still returns `-EPERM`. T-018 records that stopping the watcher restores ptrace. T-022 records that the seal bytecode's jumps and BTF walker were wrong and are now checked in a socket filter; the LSM program still does not load here. T-023 records a ptrace and `kill(2)` deny, including `SIGKILL`, inside a Debian 6.1 cloud guest against a `pause` child. T-024 records that same guest, with `secretmem.enable=1`, hiding a secret-page canary from peek, proc, and `process_vm_readv`, and after the seal also denying attach, proc (`EACCES`), and `process_vm_readv` (`EPERM`) of an ordinary page in that pid. The same probe on this host still attaches. Binary swap (T-007), volume ciphertext (T-007), secret-page bulk reads (T-002), and the closed secret fd (T-014, repeated in T-024) held. The rest of the list is BLOCKED or NOT RUN on this kernel.
+Current baseline on this kernel is not green. T-009 records ptrace attach and signalling as failures. T-020 records a DEK half in XMM during `GET`. T-021 records that a redirected `write` copies the 32-byte DEK out of `secretmem`. T-018 records that stopping the watcher restores ptrace. T-022 records that the LSM program still does not load here. T-023 and T-024 record the seal and secretmem on a Debian 6.1 cloud guest, not on this host. T-025 records that same guest running `arcum-broker` in production: `arm` exited 0, unlock reached `KEY_HELD`, and root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` returned `EPERM`. The host gate after the probe fix is still `production_capable=false` (`bpf-lsm,apparmor,landlock,firecracker,jailer,btf`). Binary swap, volume ciphertext, secret-page bulk reads, and the closed secret fd held on this host in earlier tryouts. The rest of the list is BLOCKED or NOT RUN on this kernel.

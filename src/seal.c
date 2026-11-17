@@ -535,6 +535,34 @@ int arcum_seal_available(void) {
     return access("/sys/kernel/btf/vmlinux", R_OK) == 0;
 }
 
+/* Capability check only. Load a two-instruction LSM program against a real
+ * hook and close it. Do not link it. A load with attach type 0 and no BTF
+ * id is rejected on every kernel that has BPF LSM, so it cannot be the probe. */
+int arcum_seal_probe(int *err_out) {
+    struct btf_blob btf;
+    if (btf_load(&btf) != 0) {
+        if (err_out) *err_out = errno ? errno : ENOENT;
+        return -1;
+    }
+    int id = btf_find_func(&btf, "bpf_lsm_ptrace_access_check");
+    btf_free(&btf);
+    if (id < 0) {
+        if (err_out) *err_out = ENOENT;
+        return -1;
+    }
+    struct bpf_raw_insn tiny[2];
+    tiny[0] = I_MOV64_IMM(R0, 0);
+    tiny[1] = I_EXIT();
+    int fd = bpf_prog_load_lsm(tiny, 2, id, "arcum_probe", 0);
+    if (fd < 0) {
+        if (err_out) *err_out = errno;
+        return -1;
+    }
+    close(fd);
+    if (err_out) *err_out = 0;
+    return 0;
+}
+
 int arcum_seal_init(void) {
     struct btf_blob btf;
     if (btf_load(&btf) != 0) {

@@ -157,17 +157,49 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path) {
         close(vdir_fd);
     }
 
-    /* 3. Allow shared libraries / runtime dynamic loader reads */
+    /* 3. Allow shared libraries and the broker binary's own directory.
+     * Every request re-hashes the executable. A ruleset that cannot read
+     * that file turns a healthy broker into an immediate halt. */
     const char *sys_dirs[] = {"/lib", "/usr/lib", "/lib64", "/usr/lib64", NULL};
     for (int i = 0; sys_dirs[i]; i++) {
         int sfd = open(sys_dirs[i], O_PATH | O_DIRECTORY | O_CLOEXEC);
-        if (sfd >= 0) {
+        if (sfd < 0) continue;
+        struct landlock_path_beneath_attr path_attr;
+        memset(&path_attr, 0, sizeof(path_attr));
+        path_attr.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
+        path_attr.parent_fd = sfd;
+        if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0) < 0) {
+            fprintf(stderr, "arcum-landlock: add_rule %s failed: %s\n", sys_dirs[i], strerror(errno));
+            close(sfd);
+            close(ruleset_fd);
+            return -1;
+        }
+        close(sfd);
+    }
+    char exe[512];
+    ssize_t en = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (en > 0) {
+        exe[en] = 0;
+        char *slash = strrchr(exe, '/');
+        if (slash && slash != exe) {
+            *slash = 0;
+            int efd = open(exe, O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (efd < 0) {
+                fprintf(stderr, "arcum-landlock: open exe dir %s: %s\n", exe, strerror(errno));
+                close(ruleset_fd);
+                return -1;
+            }
             struct landlock_path_beneath_attr path_attr;
             memset(&path_attr, 0, sizeof(path_attr));
             path_attr.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
-            path_attr.parent_fd = sfd;
-            syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0);
-            close(sfd);
+            path_attr.parent_fd = efd;
+            if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0) < 0) {
+                fprintf(stderr, "arcum-landlock: add_rule exe dir failed: %s\n", strerror(errno));
+                close(efd);
+                close(ruleset_fd);
+                return -1;
+            }
+            close(efd);
         }
     }
 

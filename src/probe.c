@@ -383,7 +383,9 @@ int arcum_probe_run(struct arcum_probe *p) {
 
     int berr = 0;
     if (load_bpf(BPF_PROG_TYPE_SOCKET_FILTER, &berr) == 0) p->bpf_socket_ok = 1;
-    if (load_bpf(BPF_PROG_TYPE_LSM, &berr) == 0) {
+    /* LSM load needs a real hook id and BPF_LSM_MAC. The socket-style
+     * two-instruction load above does not carry those fields. */
+    if (arcum_seal_probe(&berr) == 0) {
         p->bpf_lsm_ok = 1;
         p->bpf_lsm_errno = 0;
     } else {

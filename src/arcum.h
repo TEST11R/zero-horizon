@@ -134,6 +134,7 @@ int arcum_seccomp_deny_dangerous(void);
 
 /* Outward enforcement: BPF LSM, Landlock, AppArmor */
 int arcum_seal_available(void);
+int arcum_seal_probe(int *err_out);
 int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 int arcum_seal_arm(void);
