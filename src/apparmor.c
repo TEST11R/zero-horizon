@@ -86,8 +86,24 @@ int arcum_apparmor_apply(const char *profile_name) {
             ssize_t w = write(fd, cmd, cmd_len);
             close(fd);
             if (w == (ssize_t)cmd_len) {
-                fprintf(stderr, "arcum-apparmor: transitioned to profile %s\n", profile_name);
-                return 0;
+                /* A successful attr/current write alone is insufficient:
+                 * read back kernel confinement and require enforce mode. */
+                int rfd = open("/proc/self/attr/current", O_RDONLY | O_CLOEXEC);
+                if (rfd < 0) return -1;
+                char current[512];
+                ssize_t n = read(rfd, current, sizeof current - 1);
+                close(rfd);
+                if (n <= 0) return -1;
+                current[n] = 0;
+                size_t plen = strlen(profile_name);
+                if (strncmp(current, profile_name, plen) == 0 &&
+                    current[plen] == ' ' &&
+                    strstr(current + plen, "(enforce)") != NULL) {
+                    fprintf(stderr, "arcum-apparmor: enforcing profile verified: %s\n", current);
+                    return 0;
+                }
+                fprintf(stderr, "arcum-apparmor: confinement not enforced: %s\n", current);
+                return -1;
             }
         }
     }
