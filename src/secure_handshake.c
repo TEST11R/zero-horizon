@@ -17,6 +17,7 @@ static const uint8_t broker_magic[8] = {'A','R','Z','B','0','0','0','1'};
 static const uint8_t owner_magic[8] = {'A','R','Z','O','0','0','0','1'};
 static const uint8_t broker_ready[] = "ARCUM-BROKER-READY-v1";
 static const uint8_t owner_ready[] = "ARCUM-OWNER-READY-v1";
+static const uint8_t broker_accept[] = "ARCUM-BROKER-ACCEPT-v1";
 
 static int send_all(int fd, const uint8_t *p, size_t n) {
     while (n) {
@@ -114,7 +115,11 @@ int arcum_handshake_owner(int fd, const uint8_t owner_priv[32],
         memcmp(confirmation, broker_ready, sizeof broker_ready - 1) != 0)
         goto done;
     if (arcum_channel_socket_send(fd, out, owner_ready,
-                                  sizeof owner_ready - 1) != 0)
+                                  sizeof owner_ready - 1) != 0 ||
+        arcum_channel_socket_recv(fd, out, confirmation, sizeof confirmation,
+                                  &confirmation_len) != 0 ||
+        confirmation_len != sizeof broker_accept - 1 ||
+        memcmp(confirmation, broker_accept, sizeof broker_accept - 1) != 0)
         goto done;
     rc = 0;
 done:
@@ -178,7 +183,9 @@ int arcum_handshake_broker(int fd, const uint8_t broker_priv[32],
     if (arcum_channel_socket_recv(fd, out, confirmation, sizeof confirmation,
                                    &confirmation_len) != 0 ||
         confirmation_len != sizeof owner_ready - 1 ||
-        memcmp(confirmation, owner_ready, sizeof owner_ready - 1) != 0)
+        memcmp(confirmation, owner_ready, sizeof owner_ready - 1) != 0 ||
+        arcum_channel_socket_send(fd, out, broker_accept,
+                                  sizeof broker_accept - 1) != 0)
         goto done;
     rc = 0;
 done:
