@@ -168,11 +168,13 @@ static int encrypt_index(const uint8_t dek[32], const struct objrec *recs, uint3
 static int decrypt_index(const uint8_t dek[32], const uint8_t hdr[ARCUM_HEADER_SIZE],
                          struct objrec *recs, uint32_t *count) {
     uint32_t ct_len = get_u32(hdr + ARCUM_OFF_INDEX_CT_LEN);
-    if (ct_len == 0) {
-        *count = 0;
-        return AR_OK;
-    }
-    if (ct_len > ARCUM_INDEX_MAX || ct_len < 8) return AR_INTEGRITY;
+    /* There is no valid unencrypted or absent index. Even a new empty
+     * volume has an AES-GCM authenticated 8-byte index (count=0, flags=0).
+     * Treat ct_len=0 as corruption, never as an empty volume: otherwise
+     * an attacker able to edit the header could erase the index length
+     * and bypass authentication, causing false NOTFOUND and letting PUT
+     * overwrite metadata without first verifying the original index. */
+    if (ct_len < 8 || ct_len > ARCUM_INDEX_MAX) return AR_INTEGRITY;
     uint8_t *plain = malloc(ct_len);
     if (!plain) return AR_ERR;
     int rc = arcum_aead_decrypt(dek, hdr + ARCUM_OFF_INDEX_NONCE, (const uint8_t *)"ARCZ-INDEX-v1", 13,
