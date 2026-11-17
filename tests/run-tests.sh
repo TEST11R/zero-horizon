@@ -127,6 +127,20 @@ else
     fail "AppArmor profile parse failed rc=$aa_rc"
 fi
 
+echo "== pre-arming broker identity enrollment and signed AF_UNIX handshake =="
+set +e
+"$BIN/arcum-enrolled-handshake-test" >"$TMP/enrolled-handshake.log" 2>&1
+enrolled_rc=$?
+set -e
+cat "$TMP/enrolled-handshake.log"
+if [[ "$enrolled_rc" -eq 0 ]]; then
+    pass "owner pinned independent broker key generated inside secretmem"
+elif [[ "$enrolled_rc" -eq 77 ]]; then
+    echo "BLOCKED pre-arming identity enrollment test (memfd_secret unavailable)"
+else
+    fail "pre-arming identity enrollment handshake failed rc=$enrolled_rc"
+fi
+
 echo "== ephemeral broker Ed25519 identity in secretmem =="
 set +e
 "$BIN/arcum-broker-identity-test" >"$TMP/broker-identity.log" 2>&1
