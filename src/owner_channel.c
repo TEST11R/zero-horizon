@@ -41,3 +41,42 @@ int arcum_owner_hello_transcript(char *out, size_t cap,
     }
     return n;
 }
+
+/* The signing half requires a broker identity provisioned before hostile
+ * host-root access; no such provisioning is done by this module. */
+int arcum_owner_hello_sign(uint8_t sig[64],
+                           const uint8_t identity_priv[32],
+                           const uint8_t identity_pub[32],
+                           const char *expected_measurement,
+                           const char *owner_challenge,
+                           const char *session_pub) {
+    if (!sig || !identity_priv || !identity_pub) return -1;
+    char identity_hex[65], transcript[512];
+    if (arcum_hex_encode(identity_pub, 32, identity_hex, sizeof identity_hex) != 0)
+        return -1;
+    int n = arcum_owner_hello_transcript(transcript, sizeof transcript,
+                                        identity_hex, expected_measurement,
+                                        owner_challenge, session_pub);
+    if (n <= 0 || arcum_crypto_init() != 0) return -1;
+    return arcum_ed25519_sign(identity_priv, (const uint8_t *)transcript,
+                              (size_t)n, sig);
+}
+
+/* Verify ONLY with the out-of-band pinned identity public key.
+ * An identity supplied by the same untrusted socket is not pinned. */
+int arcum_owner_hello_verify(const uint8_t pinned_identity_pub[32],
+                             const char *expected_measurement,
+                             const char *owner_challenge,
+                             const char *session_pub,
+                             const uint8_t sig[64]) {
+    if (!pinned_identity_pub || !sig) return -1;
+    char identity_hex[65], transcript[512];
+    if (arcum_hex_encode(pinned_identity_pub, 32, identity_hex, sizeof identity_hex) != 0)
+        return -1;
+    int n = arcum_owner_hello_transcript(transcript, sizeof transcript,
+                                        identity_hex, expected_measurement,
+                                        owner_challenge, session_pub);
+    if (n <= 0 || arcum_crypto_init() != 0) return -1;
+    return arcum_ed25519_verify(pinned_identity_pub, (const uint8_t *)transcript,
+                                (size_t)n, sig);
+}
