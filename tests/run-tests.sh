@@ -57,6 +57,20 @@ echo "== selftest =="
 "$BIN/arcum-owner" selftest | grep -q "OK selftest"
 pass "crypto selftest"
 
+echo "== BPF policy map freeze (kernel regression) =="
+set +e
+"$BIN/arcum-bpf-freeze" >"$TMP/bpf-map-freeze.jsonl"
+freeze_rc=$?
+set -e
+cat "$TMP/bpf-map-freeze.jsonl"
+if [[ "$freeze_rc" -eq 0 ]]; then
+    pass "BPF policy maps reject userspace changes after freeze"
+elif [[ "$freeze_rc" -eq 77 ]]; then
+    echo "BLOCKED BPF map freeze kernel probe: map create unavailable"
+else
+    fail "BPF map freeze returned $freeze_rc"
+fi
+
 echo "== platform gate =="
 "$BIN/arcum-gate" >"$TMP/gate.json"
 python3 - "$TMP/gate.json" <<'PY'
