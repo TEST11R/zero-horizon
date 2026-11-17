@@ -3,7 +3,7 @@ CFLAGS ?= -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
 LDFLAGS ?= -ldl
 BIN := bin
 
-.PHONY: all test test-portable clean
+.PHONY: all test test-portable test-auth-lab clean
 
 all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test
 
@@ -85,6 +85,12 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-secure-handshake-test
 	$(BIN)/arcum-handshake-mitm-test
 	$(BIN)/arcum-owner-auth-cli-test
+
+# Actual arcum-broker-test and arcum-owner executables with ephemeral
+# secretmem identity, no production arm or BPF privilege required.
+# The shell runner returns 77 if the kernel does not expose secretmem.
+test-auth-lab: $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner
+	bash tests/run-auth-lab.sh
 
 test: all
 	bash tests/run-tests.sh
