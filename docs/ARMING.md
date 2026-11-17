@@ -13,6 +13,16 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Experimental authenticated-channel test targets
+
+The branch includes four standalone test binaries from `make`:
+`arcum-owner-channel-test` (signed broker identity and substituted-key tests),
+`arcum-owner-auth-test` (owner proof binding both ephemeral session keys),
+`arcum-channel-frame-test` (AEAD, sequence, byte-by-byte tamper and empty-frame checks),
+and `arcum-handshake-simulation` (combined Ed25519, X25519 and authenticated request/reply exchange).
+
+These tests exercise cryptographic primitives only. They do not create an authenticated AF_UNIX service. The socket's original legacy handlers remain available only in `lab`; **all** legacy production RPC commands are denied, including `SESSION` and `ZERO` (T-042). Production arm remains disabled until the broker identity can be pinned before hostile root, its private key remains protected after arming, and both sides run a verified authenticated channel with encrypted commands and responses.
+
 ## Current production stop condition
 
 This engineering revision intentionally **does not arm production**. The previous protocol could return plaintext to an untrusted local client and accept a session public key without authenticating the broker. `arcum-broker arm --profile production` and `daemon --profile production` now return 2 with `owner-channel-required` (unless kernel capability checks already refuse). The function `arcum_production_owner_channel_ready()` returns false; it must only be enabled after owner-pinned broker identity, authenticated key agreement and AEAD request/response framing are implemented and tested.
