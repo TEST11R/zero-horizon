@@ -30,6 +30,10 @@ int main(void) {
     failed |= require(0, "", "UNLOCK");
     failed |= require(0, NULL, "GET");
     failed |= require(0, "production", NULL);
+    if (arcum_production_owner_channel_ready()) {
+        fprintf(stderr, "FAIL: production owner channel must fail closed until implemented\n");
+        failed = 1;
+    }
     puts(failed ? "FAIL rpc policy" : "PASS rpc policy");
     return failed ? 1 : 0;
 }
