@@ -1,0 +1,18 @@
+Arcum Zero T-033 — read-only BPF link API probe
+Date: 2026-11-17
+Environment: ChatGPT sandbox container (not stock VPS)
+uname: Linux 92832ee37516 6.18.57 #1 SMP Tue Oct 20 21:56:04 UTC 2026 x86_64 GNU/Linux
+id: uid=0(root) gid=0(root)
+KVM: /dev/kvm missing
+BTF: /sys/kernel/btf/vmlinux missing
+BPF link probe source: temporary independent C using linux/bpf.h union bpf_attr
+Compile: gcc -Wall -Wextra -Werror -std=c11 -O2 /tmp/arcum-link-api-probe.c -o /tmp/arcum-link-api-probe
+Command: /tmp/arcum-link-api-probe
+Output:
+kernel link enumeration=-1 errno=1; invalid link id open=-1 errno=1
+Interpretation: BPF_LINK_GET_NEXT_ID and BPF_LINK_GET_FD_BY_ID both return EPERM on this sandbox even for uid 0.
+No existing link was acquired, modified or detached.
+This is BLOCKED for adversarial LSM link detachment. No root-LSM security guarantee follows.
+Repository implementation: src/seal_try.c has PID-1-only explicit opt-in
+arcum.link_detach_test=1 to test only the link it created, using link ID.
+Result from a capable Debian/Ubuntu guest: NOT RUN.
