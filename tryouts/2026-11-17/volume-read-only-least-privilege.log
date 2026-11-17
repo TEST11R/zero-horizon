@@ -1,0 +1,55 @@
+Arcum Zero T-058 — least-privilege volume GET vs PUT file descriptor rights
+Date: 2026-11-17
+Source branch: engineering/root-boundary-audit-20261117
+Sandbox: Linux 6.18.57 x86_64; GCC 14.2.0; UID 0 for preparation,
+then a disposable forked child drops to UID/GID 65534 for actual
+unprivileged file-mode checks.
+
+Source finding:
+src/volume.c used load_for_update() for both volume_put() and
+volume_get(). That function opened an encrypted volume with O_RDWR
+even for a GET that only reads the header and object ciphertext.
+Consequently read-only encrypted-volume storage required writable
+access despite no write operation.
+
+Implemented:
+- Central load_header_for_access(path,hdr,fd,access_mode) validates
+  only O_RDONLY or O_RDWR and retains O_NOFOLLOW|O_CLOEXEC plus the
+  volume header magic/size/version check.
+- load_for_update() uses O_RDWR, called by volume_put().
+- load_for_read() uses O_RDONLY, called only by volume_get().
+- tests/volume-index-integrity-test.c additionally changes the
+  disposable volume mode to 0400 when geteuid()!=0, requires GET to
+  decrypt the existing item, requires PUT to fail, restores 0600.
+  Under root this DAC check is explicitly printed as SKIP because
+  CAP_DAC_OVERRIDE may make O_RDWR succeed despite mode bits.
+- No production DEK key release or external socket behavior changed.
+
+Actual isolated local source-equivalent IO test:
+  Source: /mnt/data/arcum_work/volume_access_smoke.c
+  Compiler:
+    gcc -Wall -Wextra -Werror -O2 -std=c11 -fsanitize=undefined \
+      -fno-omit-frame-pointer volume_access_smoke.c \
+      -o volume_access_smoke
+  Output:
+    PASS source-equivalent encrypted volume IO: unprivileged read-only
+    allowed, write denied, symlink denied
+  exit 0, no UBSan diagnostics.
+  The child explicitly setgid/setuid to 65534 before checking a
+  mode-0444 file. O_RDONLY|O_NOFOLLOW opened it successfully; O_RDWR
+  was refused; O_RDONLY|O_NOFOLLOW on a symlink was refused.
+  An initial local compile had a test-only misleading-indentation
+  warning under -Werror; corrected the test source then ran PASS.
+
+Verdict:
+- Source-level least-privilege GET/PUT change: IMPLEMENTED.
+- Local source-equivalent DAC and symlink check: PASS.
+- Full repo-linked GET/PUT test after chmod 0400: NOT RUN.
+- Production Landlock, BPF LSM and root adversarial tests: NOT RUN.
+No claims about read-only object confidentiality against host root.
+
+Residual: File-mode least privilege constrains the broker's own
+file descriptor. It does not prevent host root from reading/writing
+the encrypted volume on disk, and does not prevent rollback of old
+authenticated ciphertext snapshots without an independently trusted
+freshness checkpoint.
