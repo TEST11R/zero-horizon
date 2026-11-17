@@ -84,6 +84,16 @@ The separate `src/owner_auth_client.c`, linked into the real `arcum-owner` CLI a
 
 This is a temporary, deliberately nonconfidential lab path. The public pin file and legacy lab measurement cannot establish trust if obtained after hostile root access. In a production design, the identity must be enrolled and pinned before hostile root, the exact same process must then arm BPF/AppArmor/other controls, session state must stay in protected memory, and *every* command/reply including key release and object data must use the authenticated channel. Production readiness remains false.
 
+## Authenticated encrypted-index integrity (T-057)
+
+A freshly initialized volume always contains an **AES-256-GCM authenticated index**, even when it has zero objects. The plaintext of that empty index is 8 bytes (count=0, reserved=0); the index length stored in the mutable header must therefore never be zero.
+
+Earlier `decrypt_index()` incorrectly returned `AR_OK` and an empty object list when the untrusted index length was zero, skipping its GCM verification. Because the length field is outside the stable volume prefix, a host filesystem actor could zero the field, make GET return NOTFOUND rather than INTEGRITY, and allow a subsequent PUT to replace the index without authenticating the existing one. T-057 replaces this fail-open branch with `AR_INTEGRITY` and also demands a decrypted index of *exactly* `8 + count*REC_SIZE` bytes; no extra authenticated bytes are silently ignored.
+
+The dedicated `make test-volume-integrity` target builds `src/volume.c` and the actual crypto implementation, creates a disposable encrypted volume, mutates length/tag/ciphertext fields and asserts GET and PUT report integrity failures. A source-equivalent authenticated-index unit test using OpenSSL EVP AES-GCM passed on Linux 6.18.57 under UBSan, including a legitimate empty index, zero/undersized/oversized lengths and an invalid tag. The complete repository-linked test, CI and live protected host tests have **not run**.
+
+**Residual:** integrity tags do not prevent a host-root adversary from replaying an older *entire valid* volume snapshot. Software-only rollback resistance requires an independent fresh record controlled by the remote owner or another pretrusted peer; it has not been implemented and is not implied by GCM.
+
 ## Object-granular Landlock rules (T-055 to T-056)
 
 Previously, an armed broker could be denied access to its own policy manifest during the per-command integrity rehash. Meanwhile the volume-parent allowance granted unnecessary rights to sibling files.
