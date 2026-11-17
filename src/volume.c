@@ -296,8 +296,14 @@ static int valid_name(const char *name) {
     return 1;
 }
 
-static int load_for_update(const char *path, uint8_t hdr[ARCUM_HEADER_SIZE], int *fd_out) {
-    int fd = open_volume(path, O_RDWR | O_NOFOLLOW, 0);
+/* GET must not acquire a writable FD; only the encrypted index and
+ * authenticated ciphertext are read. PUT explicitly opts into O_RDWR.
+ * This matters for read-only mounts, DAC policy and future capability-
+ * scoped object access; O_NOFOLLOW remains mandatory for both. */
+static int load_header_for_access(const char *path, uint8_t hdr[ARCUM_HEADER_SIZE],
+                                  int *fd_out, int access_mode) {
+    if (access_mode != O_RDONLY && access_mode != O_RDWR) return AR_ERR;
+    int fd = open_volume(path, access_mode | O_NOFOLLOW | O_CLOEXEC, 0);
     if (fd < 0) return -fd;
     if (read_full(fd, hdr, ARCUM_HEADER_SIZE) != 0 || check_magic(hdr) != 0) {
         close(fd);
@@ -305,6 +311,12 @@ static int load_for_update(const char *path, uint8_t hdr[ARCUM_HEADER_SIZE], int
     }
     *fd_out = fd;
     return AR_OK;
+}
+static int load_for_update(const char *path, uint8_t hdr[ARCUM_HEADER_SIZE], int *fd_out) {
+    return load_header_for_access(path, hdr, fd_out, O_RDWR);
+}
+static int load_for_read(const char *path, uint8_t hdr[ARCUM_HEADER_SIZE], int *fd_out) {
+    return load_header_for_access(path, hdr, fd_out, O_RDONLY);
 }
 
 int volume_put(const char *path, const uint8_t dek[32], const char *name,
@@ -421,7 +433,7 @@ int volume_get(const char *path, const uint8_t dek[32], const char *name,
     int fd = -1;
     uint8_t *ct = NULL;
     uint8_t *pt = NULL;
-    int rc = load_for_update(path, hdr, &fd);
+    int rc = load_for_read(path, hdr, &fd);
     if (rc != AR_OK) return rc;
     rc = decrypt_index(dek, hdr, recs, &count);
     if (rc != AR_OK) goto out;
