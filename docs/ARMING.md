@@ -13,6 +13,12 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Current production stop condition
+
+This engineering revision intentionally **does not arm production**. The previous protocol could return plaintext to an untrusted local client and accept a session public key without authenticating the broker. `arcum-broker arm --profile production` and `daemon --profile production` now return 2 with `owner-channel-required` (unless kernel capability checks already refuse). The function `arcum_production_owner_channel_ready()` returns false; it must only be enabled after owner-pinned broker identity, authenticated key agreement and AEAD request/response framing are implemented and tested.
+
+Use `lab` for earlier functionality and tests. A mode-`0600` socket does not exclude host root. Do not use lab for real confidential workloads.
+
 ## States
 
 `UNARMED` — production probe failed. No socket.
