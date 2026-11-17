@@ -3,7 +3,9 @@
  * The forked child has a separate address space and protects a test-only
  * application request using the established channel keys.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "arcum.h"
 #include <stdio.h>
 #include <stdlib.h>
