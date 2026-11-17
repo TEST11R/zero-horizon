@@ -1,5 +1,6 @@
 /* Software-only, mutually authenticated, pre-pinned owner/broker handshake.
- * EXPERIMENTAL: not yet wired to production broker or identity provisioning.
+ * Wired into T-059 production broker, but real-world out-of-band identity
+ * pin enrollment and post-arm host-root link self-protection remain unverified.
  * Both parties independently know the other party's Ed25519 public key.
  * The caller must allocate private signing keys and resulting session state
  * in protected memory before a post-arming host-root adversary arrives.
