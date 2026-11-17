@@ -163,6 +163,20 @@ else
     fail "broker identity secretmem test returned $identity_rc"
 fi
 
+echo "== Landlock exact policy and volume inode isolation =="
+set +e
+"$BIN/arcum-landlock-path-test" >"$TMP/landlock-path.log" 2>&1
+landlock_path_rc=$?
+set -e
+cat "$TMP/landlock-path.log"
+if [[ "$landlock_path_rc" -eq 0 ]]; then
+    pass "Landlock allows only encrypted volume and exact read-only policy"
+elif [[ "$landlock_path_rc" -eq 77 ]]; then
+    echo "BLOCKED Landlock path isolation (kernel Landlock API unavailable)"
+else
+    fail "Landlock exact path isolation regression returned $landlock_path_rc"
+fi
+
 echo "== platform gate =="
 "$BIN/arcum-gate" >"$TMP/gate.json"
 python3 - "$TMP/gate.json" <<'PY'
