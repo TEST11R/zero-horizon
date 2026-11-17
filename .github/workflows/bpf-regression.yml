@@ -1,8 +1,12 @@
 name: Arcum Zero - build and BPF regression probes
 
+# Draft PR commits previously triggered runner-less failures in this
+# private repository. Re-enable PR CI when review is requested; maintainers
+# can use workflow_dispatch manually. Push to main still triggers CI.
 on:
   pull_request:
     branches: [main]
+    types: [ready_for_review, reopened]
   push:
     branches: [main]
   workflow_dispatch:
