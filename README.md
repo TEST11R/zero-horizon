@@ -23,6 +23,7 @@ For each checkpoint record:
 - **Outstanding:** next work, dependencies, blockers
 - **Decisions and rationale:** selected architecture, rejected alternatives, and why
 - **Risks and residuals:** assumptions, known limitations, unresolved threats
+- **2026-11-17 BPF pin inventory extension (branch):** Added `scripts/inventory-bpf-seal.py` for read-only inspection of the `sealed` and `pids` pins. This is inventory, not BPF self-protection. The current sandbox has no `/sys/fs/bpf/arcum` and no `bpftool`; controlled map-update and detach tests remain BLOCKED here. Next: run against the T-025 guest or a stock distro host with a live seal; capture bpftool/map/link IDs, then test adversarial update and detach in a disposable guest. Existing production claims unchanged.
 - **Next checkpoint:** measurable acceptance criteria
 
 Do not mark a design or component complete merely because it has been proposed or documented.
@@ -68,8 +69,6 @@ Distinguish a successful test execution from a successful security result. A tes
   - The watcher is not a substitute for an LSM. Hardware confidential computing stays out of scope.
 - **Risks and residuals:** On this host, root who single-steps `GET` still sees a DEK half in XMM (T-020) and can `write` the secret page (T-021). Nested guest RAM is visible to host root. `bpftool` can still be tried against the guest seal; that was not done. While a secret fd is open, `pidfd_getfd` reads it (T-014, T-024).
 - **2026-11-17 audit tooling extension (branch):** Added `scripts/audit-root-boundary.py`, a read-only root-side JSON collector for proc maps/environ, invalid-address process_vm_readv, and signal-zero. Sandbox prototype on Linux 6.18.57 against unprotected sleep showed proc readable, signal-zero permitted, process_vm_readv ENOSYS; NOT RUN against Arcum broker. This does not validate production protection. Next: run against stock host and sealed broker, then controlled BPF detach experiments. Residual: no BPF/AppArmor teardown coverage; preserve existing gate and seal. See T-026.\n- **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
-
-## Tryouts (Tested Methods and Results)
 
 ## Tryouts (Tested Methods and Results)
 
@@ -386,6 +385,18 @@ Common target for every entry below: Debian 12 (bookworm) userspace, kernel `6.1
 - **Interpretation:** Demonstrates the audit harness concept and unprotected-process baseline only; it does not establish a vulnerability in Arcum's sealed broker.
 - **Residual risk / follow-up:** Run committed helper on stock supported host against both unprotected control and Arcum broker. Add controlled ptrace and bpftool detach testing separately.
 - **Evidence:** Local sandbox prototype output, not committed as a repository test artifact. Reproduce with `python3 scripts/audit-root-boundary.py --pid PID --output audit.json`.
+
+### T-027 — BPF pin inventory availability (2026-11-17)
+
+- **Target:** ChatGPT sandbox, Linux 6.18.57, uid 0, container; not the T-025 Debian guest.
+- **Threat/action tested:** Check whether Arcum's pinned BPF seal objects and bpftool are available for further adversarial experiments.
+- **Method:** `ls -ld /sys/fs/bpf /sys/fs/bpf/arcum`, `command -v bpftool`, `uname -r`, `id -u`. Added `scripts/inventory-bpf-seal.py` to inventory pins without changing them.
+- **Expected result:** The current sandbox may not expose an armed Arcum seal.
+- **Observed result:** `/sys/fs/bpf` exists; `/sys/fs/bpf/arcum` does not exist (`No such file or directory`); `bpftool` is not on PATH; kernel `6.18.57`, uid `0`. The newly committed inventory script was NOT RUN in this cycle.
+- **Verdict:** BLOCKED for BPF self-protection tests; PASS for collecting the listed environment facts only.
+- **Interpretation:** No seal was available to attack. This says nothing about BPF tamper resistance on the Debian guest or stock VPS.
+- **Residual risk / follow-up:** On a disposable sealed guest, run the inventory, then attempt controlled map writes, link detach, and pin removal while recording process survival and ptrace denial.
+- **Evidence:** Commands and observations recorded in this entry; reproduce with `python3 scripts/inventory-bpf-seal.py`.
 
 ## Engineering Rules (software-only)
 
