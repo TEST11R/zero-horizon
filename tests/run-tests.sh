@@ -85,6 +85,10 @@ else
     fail "BPF map mutator regression returned $mutator_rc"
 fi
 
+echo "== exact counted AppArmor enforce label verification =="
+"$BIN/arcum-apparmor-label-test" | grep -q "PASS exact AppArmor profile"
+pass "AppArmor kernel label must match exact profile and enforce mode"
+
 echo "== strict production owner SESSION/UNLOCK reply semantics =="
 "$BIN/arcum-owner-reply-test" | grep -q "PASS strict owner SESSION and UNLOCK reply parsing"
 pass "authenticated owner refuses partial OK, ambiguous SESSION, wrong measurement and NUL extensions"
