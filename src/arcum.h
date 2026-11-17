@@ -270,6 +270,8 @@ int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,
 int arcum_landlock_available(void);
 int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
                              const char *policy_path);
+/* Pure kernel-label verifier; exact profile and enforce-mode only. */
+int arcum_apparmor_label_enforcing(const char *label, const char *profile);
 int arcum_apparmor_available(void);
 int arcum_apparmor_load(const char *profile_path);
 int arcum_apparmor_apply(const char *profile_name);
