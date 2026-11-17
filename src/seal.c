@@ -766,6 +766,26 @@ int arcum_seal_arm(void) {
     return 0;
 }
 
+#ifdef ARCUM_LINK_TESTING
+/* Test-only: expose ONLY the link created by this harness.
+ * Never compiled into the production broker binary. */
+int arcum_seal_test_ptrace_link_id(uint32_t *out) {
+    if (!out || g_ptrace_link < 0) { errno = EINVAL; return -1; }
+    struct { uint32_t type, id, prog_id, tail[16]; } info;
+    struct { uint32_t bpf_fd, info_len; uint64_t info; } attr;
+    memset(&info, 0, sizeof info);
+    memset(&attr, 0, sizeof attr);
+    attr.bpf_fd = (uint32_t)g_ptrace_link;
+    attr.info_len = sizeof info;
+    attr.info = (uint64_t)(uintptr_t)&info;
+    if (sys_bpf(15 /* BPF_OBJ_GET_INFO_BY_FD */, &attr, sizeof attr) != 0)
+        return -1;
+    if (!info.id) { errno = ENOENT; return -1; }
+    *out = info.id;
+    return 0;
+}
+#endif
+
 /* Every conditional jump must land on `mov r0, 0; exit`, never on the deny exit. */
 static int jumps_land_on_allow(const struct bpf_raw_insn *ins, int n) {
     int allow = -1;
