@@ -173,6 +173,7 @@ static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
 static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
 static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) */
+static pid_t g_last_protected_pid = -1;  /* also supports test harness protecting a child */
 
 /* ---- bpf(2) wrappers ---- */
 
@@ -701,18 +702,19 @@ int arcum_seal_add_pid(pid_t pid) {
         fprintf(stderr, "arcum-seal: add pid %d: %s\n", (int)pid, strerror(errno));
         return -1;
     }
+    g_last_protected_pid = pid;
     fprintf(stderr, "arcum-seal: protected pid %d\n", (int)pid);
     return 0;
 }
 
 int arcum_seal_arm(void) {
     if (g_sealed_fd < 0 || g_pids_fd < 0 ||
-        g_ptrace_link < 0 || g_kill_link < 0) {
+        g_ptrace_link < 0 || g_kill_link < 0 || g_last_protected_pid <= 0) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
         return -1;
     }
     const uint32_t sealed_key = 0, one = 1;
-    const uint32_t pid_key = (uint32_t)getpid();
+    const uint32_t pid_key = (uint32_t)g_last_protected_pid;
     uint8_t pid_val = 0;
     uint32_t sealed_val = 0;
 
@@ -720,7 +722,7 @@ int arcum_seal_arm(void) {
      * User-space map updates must become impossible before key release. */
     if (bpf_map_lookup(g_pids_fd, &pid_key, &pid_val) != 0 ||
         pid_val != 1) {
-        fprintf(stderr, "arcum-seal: missing protected broker pid\n");
+        fprintf(stderr, "arcum-seal: missing protected target pid\n");
         return -1;
     }
     if (bpf_map_freeze(g_pids_fd) != 0) {
