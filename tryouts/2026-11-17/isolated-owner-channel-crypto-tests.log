@@ -1,0 +1,65 @@
+Arcum Zero: T-038 to T-041 isolated cryptographic channel evidence
+Date: 2026-11-17
+System: ChatGPT container, Linux 6.18.57, x86_64, uid 0
+Compiler: gcc 14.2.0, -Wall -Wextra -Werror -O2 -std=c11
+Cryptography: OpenSSL 3.5.5 (27 Jan 2026), EVP Ed25519 / X25519,
+SHA256, HKDF-equivalent HMAC calls and AES-256-GCM shims.
+Kernel context: No /dev/kvm; no BPF LSM; no production broker is running.
+Source context: The TEST CODE was built from isolated source-equivalent C
+replicas of repository modules in /mnt/data/arcum_work, with minimal
+OpenSSL EVP crypto shims. NOT the full GitHub checkout or binaries built
+from the actual Makefile. No workflow CI success is claimed.
+
+T-038. Signed pre-pinned broker hello
+$ gcc -Wall -Wextra -Werror -O2 -std=c11 owner_channel.c crypto_shim.c owner_channel_signed_test.c -lcrypto -o owner_channel_signed_test_rebuilt
+$ ./owner_channel_signed_test_rebuilt
+PASS pinned identity signature; reject forged identity, replayed challenge, substituted key, measurement and signature
+exit=0
+
+T-039. Directional AEAD and transcript-bound framing
+$ gcc -Wall -Wextra -Werror -O2 -std=c11 -I. channel_frame.c channel_frame_crypto_shim.c channel_frame_test.c -lcrypto -o channel_frame_test
+$ ./channel_frame_test
+PASS channel frames: AEAD, direction separation, tamper/replay, zeroization
+exit=0
+$ gcc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=undefined -fno-omit-frame-pointer -I. channel_frame.c channel_frame_crypto_shim.c channel_frame_test.c -lcrypto -o channel_frame_test_ubsan
+$ ./channel_frame_test_ubsan
+PASS channel frames: AEAD, direction separation, tamper/replay, zeroization
+exit=0; no UBSan diagnostics.
+$ gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined -fno-omit-frame-pointer -std=c11 -I. channel_frame.c channel_frame_crypto_shim.c channel_frame_flip_test.c -lcrypto -o channel_frame_flip_test
+$ ./channel_frame_flip_test
+PASS 54 single-byte mutations rejected, empty frame authenticated
+exit=0
+The actual repository test now includes byte-by-byte mutation coverage and
+an authenticated zero-length frame case. This checkout was NOT built here.
+
+T-040. Signed owner authorization proof with BOTH X25519 ephemeral keys
+$ gcc -Wall -Wextra -Werror -O2 -std=c11 owner_auth_local.c owner_auth_crypto_ext.c crypto_shim.c owner_auth_test_local.c -lcrypto -o owner_auth_test_local
+$ ./owner_auth_test_local
+PASS owner mutual authentication proof (isolated)
+exit=0
+Negative controls: forged owner identity, switched pinned broker identity,
+modified measurement, replayed challenge, switched owner/broker ephemeral,
+signature bit flip.
+The broker's volume-pinned owner key is required in a real deployment;
+the isolated test generated the equivalent test key in memory.
+
+T-041. Simulated end-to-end broker/owner cryptographic exchange
+$ gcc -Wall -Wextra -Werror -O2 -std=c11 -I. handshake_sim_local.c owner_channel.c owner_auth_local.c channel_frame.c combined_channel_crypto.c crypto_shim.c crypto_ext.c -lcrypto -o handshake_sim_local
+$ ./handshake_sim_local
+PASS full isolated authenticated-channel exchange
+exit=0
+Generated fresh owner+broker Ed25519 identities and X25519 ephemerals,
+validated signed broker hello and owner authorization, compared both ECDH
+secrets, derived directional AEAD keys from the same signed transcript,
+roundtripped encrypted GET and response, and rejected fake session key and
+replayed GET.
+
+Limitations and security verdict
+PASS is solely for the listed isolated cryptographic controls.
+NOT RUN: complete repo build; actual broker/owner RPC with this handshake;
+trusted broker identity provisioning and pre-arming pin transport; socket
+MITM in live production; authenticated session persistence; root BPF LSM
+link-detach; stock Ubuntu 22.04/24.04 and Debian 12 KVM runtime.
+The new modules src/owner_channel.c, src/owner_auth.c, src/channel_frame.c
+have test-only callers; production arm still refuses with
+owner-channel-required. DO NOT use as a deployed authenticated transport.
