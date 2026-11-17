@@ -36,6 +36,14 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 - `enforcement/policy.manifest` is hashed into the measurement.
 - The daemon hashes its own executable path on every command. Deleting that path and replacing it with other bytes halted the running broker in the suite (the inode of the running image can stay mapped; the path no longer matches).
 
+## `bpf_policy_maps` (runtime enforcement state)
+
+- `sealed`: BPF array map with state 0/1. `pids`: BPF hash map listing protected target PIDs. The enforcement hooks read both.
+- Access paths: kernel BPF map IDs, broker-held FDs, and optional bpffs pins (`/sys/fs/bpf/arcum/sealed` and `pids`). Root with BPF authority can retrieve map references independently of file permissions.
+- Mitigation implemented on the engineering branch: create both maps with `BPF_F_RDONLY_PROG`; allow broker initialization by syscall; then freeze both maps with `BPF_MAP_FREEZE` during successful arming. Non-writability is verified before key release.
+- Evidence: T-028 to T-031 validate the constituent primitives on disposable maps in Linux 6.18.57, *not yet against the live Arcum LSM hooks*.
+- Residual: BPF link detach, pin removal/replacement, and broader kernel privilege are not blocked by these controls. The entire seal must still fail its production claim if an adversary can remove its enforcement.
+
 ## Not objects yet
 
 Firecracker guest RAM, a guest rootfs, and a vsock channel into the guest. The launch script refuses to start without `ARCUM_KERNEL` and `ARCUM_ROOTFS`. No guest was booted in this revision, so no guest object is claimed.
