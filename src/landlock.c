@@ -62,6 +62,41 @@
 #define LANDLOCK_RULE_PATH_BENEATH 1
 #endif
 
+/* Pure layout validation, independent of Landlock kernel availability.
+ * A writable runtime subtree would override exact-file rules since Landlock
+ * combines allows. Refuse symlinks and aliases/hardlinks before sandboxing. */
+static int inside_tree(const char *root, const char *path) {
+    size_t n = strlen(root);
+    if (n == 1 && root[0] == '/') return path[0] == '/';
+    return strncmp(root, path, n) == 0 &&
+           (path[n] == '/' || path[n] == 0);
+}
+int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,
+                               const char *policy_path) {
+    if (!runtime_dir || !volume_path || !policy_path ||
+        !*runtime_dir || !*volume_path || !*policy_path) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct stat rt, vol, pol;
+    if (lstat(runtime_dir, &rt) || lstat(volume_path, &vol) ||
+        lstat(policy_path, &pol)) return -1;
+    if (!S_ISDIR(rt.st_mode) || !S_ISREG(vol.st_mode) ||
+        !S_ISREG(pol.st_mode) ||
+        (vol.st_dev == pol.st_dev && vol.st_ino == pol.st_ino)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char r[PATH_MAX], v[PATH_MAX], p[PATH_MAX];
+    if (!realpath(runtime_dir, r) || !realpath(volume_path, v) ||
+        !realpath(policy_path, p)) return -1;
+    if (inside_tree(r, v) || inside_tree(r, p)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
 int arcum_landlock_available(void) {
     long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     return abi > 0 ? (int)abi : -1;
@@ -69,6 +104,8 @@ int arcum_landlock_available(void) {
 
 int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
                              const char *policy_path) {
+    if (arcum_landlock_layout_safe(runtime_dir, volume_path, policy_path) != 0)
+        return -1;
     int abi = arcum_landlock_available();
     if (abi < 0) {
         return -1;
@@ -177,35 +214,6 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
     struct stat policy_stat;
     if (fstat(policy_fd, &policy_stat) != 0 || !S_ISREG(policy_stat.st_mode)) {
         fprintf(stderr, "arcum-landlock: policy must be a regular file\n");
-        close(policy_fd);
-        close(ruleset_fd);
-        errno = EINVAL;
-        return -1;
-    }
-    /* Landlock path grants are additive. If either protected file lives
-     * below the broadly writable runtime tree, the runtime rule would
-     * silently override its exact-inode restrictions. Refuse that
-     * layout rather than misrepresent policy or volume isolation.
-     * Canonical paths also detect traversal through symlinked parents. */
-    char runtime_real[PATH_MAX], policy_real[PATH_MAX], volume_real[PATH_MAX];
-    if (!realpath(runtime_dir, runtime_real) ||
-        !realpath(policy_path, policy_real) ||
-        !realpath(volume_path, volume_real)) {
-        fprintf(stderr, "arcum-landlock: cannot canonicalize isolation paths: %s\n",
-                strerror(errno));
-        close(policy_fd);
-        close(ruleset_fd);
-        return -1;
-    }
-    const size_t runtime_len = strlen(runtime_real);
-    const int policy_under = strncmp(policy_real, runtime_real, runtime_len) == 0 &&
-                             (policy_real[runtime_len] == '/' || policy_real[runtime_len] == 0);
-    const int volume_under = strncmp(volume_real, runtime_real, runtime_len) == 0 &&
-                             (volume_real[runtime_len] == '/' || volume_real[runtime_len] == 0);
-    const int same_inode = vol_stat.st_dev == policy_stat.st_dev &&
-                           vol_stat.st_ino == policy_stat.st_ino;
-    if (policy_under || volume_under || same_inode) {
-        fprintf(stderr, "arcum-landlock: policy/volume overlaps writable runtime or each other\n");
         close(policy_fd);
         close(ruleset_fd);
         errno = EINVAL;
