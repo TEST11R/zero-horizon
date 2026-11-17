@@ -13,6 +13,18 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Pre-arming identity tests (not a production enrollment command)
+
+Run `make` to build the following additional non-production test binaries:
+
+- `bin/arcum-broker-identity-test`: Generates an Ed25519 identity in a 4096-byte `memfd_secret` mapping, closes the FD, disables core dumps, signs/verifies and wipes the key. On kernels with secretmem unavailable it returns 77 (BLOCKED).
+- `bin/arcum-enrolled-handshake-test`: Two independently key-generating processes exchange *public pins* via simulated trusted pre-arm pipes, complete a signed owner/broker AF_UNIX handshake and exchange encrypted messages. This also requires `memfd_secret` and may return 77 (BLOCKED).
+- `bin/arcum-handshake-mitm-test`: Unprivileged active relay test: a third process changes the broker ephemeral public key, owner challenge or owner authorization signature; each must fail authentication.
+
+`make test-portable` includes the unprivileged relay test; `make test` includes the kernel-dependent identity and enrolled tests with explicit BLOCKED outcomes. Local sandbox T-046–T-048 were tested using source-equivalent C modules and OpenSSL EVP shims; the full GitHub checkout has not yet been compiled on a target distro kernel.
+
+**No persistent private broker key** is created by these prototypes. The real `arcum-broker` daemon and `arcum-owner` CLI still do not perform pre-arm pin enrollment or invoke the new auth protocol. Production arming remains disabled by the explicit `owner-channel-required` gate. A root-readable identity private key on disk would break this security objective; do not introduce one to speed up deployment.
+
 ## Tested socket handshake (not production arming)
 
 `make test-portable` now builds `arcum-secure-handshake-test`. This test forks two independent processes with a real AF_UNIX socketpair, performs challenge-signed broker identity proof, owner-signed authorization, X25519/HKDF directional key agreement and AEAD key confirmation, then sends an encrypted request and reply. It also rejects wrong broker pin, wrong owner pin and expected measurement mismatch. T-045 records the source-equivalent local test pass; a full checkout build and on-host `make test-portable` remain outstanding.
