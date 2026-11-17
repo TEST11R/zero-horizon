@@ -89,6 +89,20 @@ echo "== production RPC ownership boundary =="
 "$BIN/arcum-rpc-policy-test" | grep -q "PASS rpc policy"
 pass "production GET/PUT/UNLOCK denied until authenticated owner channel exists"
 
+echo "== AppArmor profile syntax (offline, never load) =="
+set +e
+bash "$ROOT/tests/check-apparmor-profile.sh" >"$TMP/apparmor-profile.log" 2>&1
+aa_rc=$?
+set -e
+cat "$TMP/apparmor-profile.log"
+if [[ "$aa_rc" -eq 0 ]]; then
+    pass "AppArmor profile parses on this userspace"
+elif [[ "$aa_rc" -eq 77 ]]; then
+    echo "BLOCKED AppArmor parser unavailable"
+else
+    fail "AppArmor profile parse failed rc=$aa_rc"
+fi
+
 echo "== platform gate =="
 "$BIN/arcum-gate" >"$TMP/gate.json"
 python3 - "$TMP/gate.json" <<'PY'
