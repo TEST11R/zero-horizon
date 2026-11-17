@@ -171,13 +171,14 @@ static int do_unlock(const char *runtime, const char *owner, const char *volume,
 int main(int argc, char **argv) {
     const char *cmd = NULL;
     const char *dir = NULL, *runtime = NULL, *owner = NULL, *volume = NULL;
-    const char *expect = NULL, *nonce = NULL, *dump = NULL;
+    const char *expect = NULL, *nonce = NULL, *dump = NULL, *broker_pin = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) runtime = argv[++i];
         else if (strcmp(argv[i], "--owner") == 0 && i + 1 < argc) owner = argv[++i];
         else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) volume = argv[++i];
         else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) expect = argv[++i];
+        else if (strcmp(argv[i], "--broker-pin") == 0 && i + 1 < argc) broker_pin = argv[++i];
         else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
         else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
         else if (!cmd) cmd = argv[i];
@@ -194,6 +195,14 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "keygen") == 0) {
         if (!dir) arcum_die("keygen needs --out");
         return do_keygen(dir);
+    }
+    if (strcmp(cmd, "auth-status") == 0) {
+        /* A diagnostic lab-only handshake, NOT production authorization.
+         * Broker identity is supplied explicitly, never fetched from the
+         * socket currently being authenticated. */
+        if (!runtime || !owner || !broker_pin || !expect)
+            arcum_die("auth-status needs --runtime --owner --broker-pin --expect");
+        return arcum_owner_auth_status_test(runtime, owner, broker_pin, expect);
     }
     if (strcmp(cmd, "unlock") == 0) {
         if (!runtime || !owner || !volume) arcum_die("unlock needs --runtime --owner --volume");
