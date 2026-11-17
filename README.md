@@ -45,7 +45,7 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-17, tenth implementation revision (BPF map integrity)
+## Checkpoint — 2026-11-17, eleventh implementation revision (root link lifecycle and AppArmor)
 
 - **Stage:** in progress on this host, demonstrated in a guest. A Debian 6.1 cloud kernel with `secretmem.enable=1` and nested KVM booted the real broker. `arm --profile production` exited 0. Unlock reached `state=KEY_HELD`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` of that broker returned `EPERM` and the process stayed up (T-025). This host's gate still refuses.
 - **Completed:**
@@ -74,6 +74,9 @@ Distinguish a successful test execution from a successful security result. A tes
 - **2026-11-17 BPF pin inventory extension (branch):** Added `scripts/inventory-bpf-seal.py` for read-only inspection of the `sealed` and `pids` pins. This is inventory, not BPF self-protection. The current sandbox has no `/sys/fs/bpf/arcum` and no `bpftool`; controlled map-update and detach tests remain BLOCKED here. Next: run against the T-025 guest or a stock distro host with a live seal; capture bpftool/map/link IDs, then test adversarial update and detach in a disposable guest. Existing production claims unchanged.
 - **2026-11-17 map-integrity decision:** T-029 proved that `BPF_MAP_FREEZE` alone is bypassable by privileged BPF program-side writes. T-030 demonstrated that `BPF_F_RDONLY_PROG` blocks this class of program write while freeze stops syscall writes. Both are required; neither prevents removal of the attached BPF LSM links. Branch implementation is pending a broker-level regression on a capable host.
 - **2026-11-17 CI validation attempt:** The new Ubuntu 22.04/24.04 GitHub Actions workflow started run [44153025992](https://github.com/TEST11R/arcum-zero/actions/runs/44153025992), but both jobs immediately reported failure before any runner or step appeared in the GitHub API. No compilation or regression test can be claimed from CI. GitHub job logs returned BlobNotFound. Status is BLOCKED/NOT RUN for build validation, not a C code failure; investigate Actions runner allocation/billing/settings separately.
+- **2026-11-17 link lifecycle and AppArmor implementation (branch):** `src/seal_try.c` now contains an explicitly opted-in disposable guest test for the harness's own BPF ptrace link. It derives the ID from its own link FD and asks a separate root child that has closed inherited BPF FDs to obtain the link by ID and attempt detach; it rechecks ptrace. The test is gated to PID 1 and kernel command line `arcum.link_detach_test=1`. `src/guest_boot.c` now reads and reports the actual broker AppArmor profile. The production `src/broker.c` now fails closed unless AppArmor profile load and apply succeed, while `src/apparmor.c` verifies `/proc/self/attr/current` is enforcing. Prior T-025 did not prove AppArmor enforcement.
+- **Test evidence / limits:** A standalone clone of the forked link-ID attack compiled with `gcc -Wall -Wextra -Werror -std=c11 -O2` on this container and the child reported `BPF_LINK_GET_FD_BY_ID=EPERM` for an invalid ID. BPF link enumeration returned EPERM. `/dev/kvm` and BTF are absent. The newly integrated `src/seal_try.c` and revised production broker have NOT been compiled/run as a complete checkout here; BPF-LSM-capable guest attack and AppArmor enforcement remain NOT RUN. See T-033 and T-034.
+- **Next milestone priority:** Run the modified T-024/T-025 guest with an actual AppArmor parser/profile, capture the new `apparmor_enforce` result, and run `arcum.link_detach_test=1` in a disposable guest. If post-arm root regains ptrace after link detach, record FAIL and do not assert a protected-root boundary. Independently run the full test suite on stock Ubuntu 22.04/24.04 and Debian 12 kernels.
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
@@ -463,6 +466,32 @@ Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) 
 - **Interpretation:** This is a runner-allocation/infrastructure failure or other pre-execution Actions failure. The available API evidence does not identify the root cause.
 - **Residual risk / follow-up:** Resolve GitHub Actions availability, billing/usage or workflow eligibility and rerun on real runners. Continue manual disposable-map probes in the meantime.
 - **Evidence:** [GitHub Actions run 44153025992](https://github.com/TEST11R/arcum-zero/actions/runs/44153025992); associated jobs 134286183162 and 134286183721.
+
+### T-033 — Root BPF link-by-ID capability and disposable detach harness (2026-11-17)
+
+- **Target:** ChatGPT container, Linux 6.18.57 x86_64, UID 0, no /dev/kvm, no /sys/kernel/btf/vmlinux. Not a stock Ubuntu/Debian guest.
+- **Threat/action tested:** Whether a separate UID-0 process can obtain an existing BPF link by ID, and whether the existing disposable seal harness can safely target only a link it created.
+- **Method:** Compile a standalone C probe with `linux/bpf.h`, `gcc -Wall -Wextra -Werror -std=c11 -O2`; call `BPF_LINK_GET_NEXT_ID` and `BPF_LINK_GET_FD_BY_ID` for link ID zero. Compile and run a second isolated fork/pipe test representing the root child of `src/seal_try.c`. Implement a destructive, PID-1-only opt-in `arcum.link_detach_test=1` that uses `BPF_OBJ_GET_INFO_BY_FD` on the test's own ptrace link, then a separate root child with no inherited BPF descriptors attempts `BPF_LINK_GET_FD_BY_ID` / `BPF_LINK_DETACH` against that exact owned ID; recheck ptrace.
+- **Expected result:** This container may deny link-ID APIs. A capable throwaway guest may allow a root child to retrieve and detach its own link; such an outcome is a security FAIL.
+- **Observed result:** Read-only link enumeration `-1/EPERM`, invalid link ID acquisition `-1/EPERM`. The fork/pipe attack test compiled and ran: `compile_and_fork=0 getfd_errno=1 detach_errno=0 acquired=0 detached=0`. No existing link was retrieved, detached, or modified. The changed `arcum-seal-try` has not been executed in a BPF LSM capable guest.
+- **Verdict:** PASS for standalone compilation and child IPC path only. BLOCKED for link acquisition/detachment in this sandbox. NOT RUN for actual protected-hook detachment and broker-level post-root resistance.
+- **Interpretation:** UID 0 inside this container is not equivalent to unrestricted host-root CAP_BPF. No post-arm LSM link permanence follows from this result.
+- **Cause / cure:** Missing exposed BTF and KVM; the kernel's link-ID APIs return EPERM here. Reuse T-023/T-024 capable guest and the new explicit kernel command-line opt-in, then capture the separate `LINK-DETACH` record.
+- **Residual risk / follow-up:** `BPF_LINK_DETACH`, pin removal, link replacement, and other root privilege pathways remain unresolved. A successful root ptrace after detachment is a hard security FAIL.
+- **Evidence:** `tryouts/2026-11-17/host-bpf-link-capability.log`, `src/seal_try.c`, `src/seal.c`, `docs/ARMING.md`.
+
+### T-034 — Production AppArmor enforced-state gate (2026-11-17)
+
+- **Target:** Source-code change on branch; ChatGPT Linux 6.18.57 container for capability inspection; original Debian 6.1 T-025 guest NOT rerun.
+- **Threat/action tested:** Could production proceed to key release when AppArmor exists on the kernel but the broker's actual profile never loads or applies?
+- **Method:** Inspect existing `src/broker.c` and `src/apparmor.c`. Replace unchecked loader/application results with mandatory failure, and read back `/proc/self/attr/current` after transition to require named profile in enforce mode. Add `apparmor_current` and `apparmor_enforce` to `src/guest_boot.c` results.
+- **Expected result:** Production should not advertise the protected state or proceed to key release without verified AppArmor enforcement.
+- **Observed result:** Code changes committed. The sandbox's `/proc/self/attr/current` returned `kernel` (not an enforcing `arcum-broker` profile), and `/sys/kernel/security/lsm` was absent. No live production broker/AppArmor transition was executed in this environment; no full checkout compilation occurred. Prior T-025 guest log did not show an AppArmor profile load.
+- **Verdict:** IMPLEMENTED (code); NOT RUN for production runtime enforcement and regression. No PASS for full integration.
+- **Interpretation:** Fixes an unchecked return-value security defect in source, subject to actual supported-kernel validation. The old Debian minimal initrd may now correctly refuse production until its AppArmor userspace/profile setup is provided.
+- **Cause / cure:** Presence of AppArmor securityfs was incorrectly treated as sufficient for production. Explicitly check loader, transition and enforcing state, then test on AppArmor-capable distro.
+- **Residual risk / follow-up:** Verify profile syntax and path on Ubuntu 22.04/24.04 and Debian 12; no claim that the AppArmor rule by itself restricts an unrelated unconfined host root.
+- **Evidence:** `src/broker.c`, `src/apparmor.c`, `src/guest_boot.c`, `docs/ARMING.md`. Sandbox observations recorded in this entry.
 
 ## Engineering Rules (software-only)
 
