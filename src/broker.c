@@ -42,6 +42,11 @@ static int g_seccomp;
 static int g_sealed;
 static int g_supervise;
 static volatile pid_t g_watch_target;
+#ifdef ARCUM_TEST_HOOKS
+/* Lab-only encrypted STATUS fixture, never a production DEK interface. */
+static int g_auth_test;
+static struct arcum_broker_identity g_auth_identity;
+#endif
 
 static void watcher_on_signal(int sig) {
     pid_t t = g_watch_target;
@@ -465,6 +470,43 @@ static void handle(int cfd, char *line) {
     snprintf(resp, sizeof resp, "ERR unsupported\n");
     send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
 }
+
+#ifdef ARCUM_TEST_HOOKS
+static void handle_authenticated_status_test(int cfd) {
+    /* Test-only: the DEK and object GET/PUT/UNLOCK stay inaccessible. */
+    guard_inputs(cfd);
+    uint8_t hdr[ARCUM_HEADER_SIZE];
+    if (volume_read_header(g_volume, hdr) != AR_OK) return;
+    uint8_t owner[32];
+    memcpy(owner, hdr + ARCUM_OFF_OWNER_ED, sizeof owner);
+    arcum_cleanse(hdr, sizeof hdr);
+    char measurement[65];
+    if (measurement_hex(measurement) != 0) return;
+    struct arcum_channel channel = {0};
+    int ok = arcum_handshake_broker(
+        cfd, (const uint8_t *)g_auth_identity.private_page,
+        g_auth_identity.public_key, owner, measurement, &channel) == 0;
+    uint8_t command[32] = {0};
+    size_t n = 0;
+    if (ok)
+        ok = arcum_channel_socket_recv(cfd, &channel, command,
+                                       sizeof command, &n) == 0 &&
+             n == sizeof "STATUS" - 1 && memcmp(command, "STATUS", n) == 0;
+    if (ok) {
+        char reply[192];
+        int k = snprintf(reply, sizeof reply,
+                         "OK profile=lab authenticated=test-only measurement=%s",
+                         measurement);
+        if (k > 0 && (size_t)k < sizeof reply)
+            arcum_channel_socket_send(cfd, &channel,
+                                      (const uint8_t *)reply, (size_t)k);
+        arcum_cleanse(reply, sizeof reply);
+    }
+    arcum_cleanse(command, sizeof command);
+    arcum_cleanse(owner, sizeof owner);
+    arcum_channel_clear(&channel);
+}
+#endif
 
 static int daemon_main(void) {
     if (arcum_mkdir_p(g_runtime, 0700) != 0) arcum_die("mkdir runtime");
