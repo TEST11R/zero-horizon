@@ -483,7 +483,12 @@ static void handle(int cfd, char *line, int authenticated) {
         arcum_cleanse(hex, pt_len * 2 + 1);
         free(hex);
         if (n < 0 || (size_t)n >= sizeof resp) halt_now(cfd, "oom");
-        reply_send(cfd, resp);
+        /* GET puts decoded object plaintext (hex) in this ordinary stack
+         * response. The encrypted socket transport cannot erase that
+         * residual by itself: cleanse immediately after attempting send.
+         * This is defense in depth, not a substitute for outward LSM. */
+        (void)reply_send(cfd, resp);
+        arcum_cleanse(resp, (size_t)n + 1);
         return;
     }
     if (strcmp(cmd, "ZERO") == 0) {
@@ -602,12 +607,23 @@ static void serve_production(int cfd) {
         char cmd[8192];
         size_t n = 0;
         if (!ch->initialized ||
-            arcum_channel_socket_recv(cfd, ch, (uint8_t *)cmd, sizeof cmd - 1, &n) != 0)
+            arcum_channel_socket_recv(cfd, ch, (uint8_t *)cmd, sizeof cmd - 1, &n) != 0) {
+            /* The receive routine may have written bytes to cmd even on
+             * failure. Do not leave former PUT plaintext hex on stack. */
+            arcum_cleanse(cmd, sizeof cmd);
             break;
-        if (n == 0 || n >= sizeof cmd || memchr(cmd, 0, n)) break;
+        }
+        if (n == 0 || n >= sizeof cmd || memchr(cmd, 0, n)) {
+            arcum_cleanse(cmd, sizeof cmd);
+            break;
+        }
         cmd[n] = 0;
         handle(cfd, cmd, 1);
-        if (!ch->initialized) break;
+        const int healthy = ch->initialized;
+        /* Contains plaintext hex from PUT and potentially other sensitive
+         * request parameters. Wipe regardless of the command result. */
+        arcum_cleanse(cmd, sizeof cmd);
+        if (!healthy) break;
     }
     g_reply_channel = NULL;
     arcum_channel_clear(ch);
