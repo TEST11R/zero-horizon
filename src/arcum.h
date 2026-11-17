@@ -115,6 +115,8 @@ int arcum_aead_decrypt(const uint8_t key[32], const uint8_t nonce[12],
                        const uint8_t tag[16], uint8_t *pt);
 int arcum_aead_selfcheck(void);
 int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
+/* Fail-closed local RPC policy. This is not a substitute for owner auth. */
+int arcum_rpc_command_allowed(const char *profile, const char *command);
 int arcum_unlock_message(char *out, size_t cap, const char *measurement,
                          const char *nonce, const char *eph, const char *wn,
                          const char *wrapped);
