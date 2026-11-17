@@ -251,7 +251,7 @@ static void handle(int cfd, char *line) {
      * transport. Refuse plaintext and key release in production until
      * a pinned, owner-authenticated channel is implemented. */
     if (!arcum_rpc_command_allowed(g_profile, cmd)) {
-        snprintf(resp, sizeof resp, "ERR owner-channel-required\\n");
+        snprintf(resp, sizeof resp, "ERR owner-channel-required\n");
         send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
         return;
     }
