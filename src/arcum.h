@@ -256,7 +256,8 @@ int arcum_seal_selfcheck(void);
 int arcum_seal_test_ptrace_link_id(uint32_t *out);
 #endif
 int arcum_landlock_available(void);
-int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path);
+int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
+                             const char *policy_path);
 int arcum_apparmor_available(void);
 int arcum_apparmor_load(const char *profile_path);
 int arcum_apparmor_apply(const char *profile_name);
