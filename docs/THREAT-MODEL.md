@@ -35,6 +35,12 @@ See `docs/OBJECTS.md`. Every persistent secret is ciphertext. The only plaintext
 | Open `/dev/mem` and `/proc/kcore` as uid 0 | `EPERM` in this environment. Do not generalize. A stock VPS kernel with `CONFIG_DEVMEM` may differ. This kernel's config has `CONFIG_DEVMEM=y` and `CONFIG_STRICT_DEVMEM=y`; the open was still refused, consistent with a container policy rather than a kernel guarantee. |
 | AppArmor tracee ptrace, BPF LSM, Landlock | Not enforceable on this host (`production_capable=false`, BPF LSM probe `ENOENT`). On a Debian 6.1 cloud guest, `arm --profile production` exited 0 and the broker reached `KEY_HELD` with `seal=sealed`. Root `PTRACE_ATTACH`, `process_vm_readv`, and `SIGKILL` returned `EPERM` (T-025). Landlock restricted the broker's filesystem. AppArmor's directory was present; a profile load was not recorded. The broker was not inside Firecracker. |
 
+## Root controls over BPF link attachment
+
+`BPF_LINK_GET_FD_BY_ID` allows discovery of links by kernel ID subject to permission checks. `BPF_LINK_DETACH` can remove an eligible link. These capabilities are separate from BPF map permissions, so `BPF_MAP_FREEZE` and `BPF_F_RDONLY_PROG` do not establish that attached LSM hooks remain active. T-033 prepares an owned-link test and reports that the sandbox itself denies link-ID access (`EPERM`). The controlled Debian/Ubuntu guest detachment experiment is NOT RUN.
+
+**Production requirement:** An arm that releases keys must demonstrate the entire root adversarial baseline on that kernel, including BPF policy and link control; merely passing the gate or seeing `seal=sealed` cannot prove long-lived link integrity.
+
 ## Policy-map tampering after arming (new experiments)
 
 On the ChatGPT sandbox kernel 6.18.57, T-028 confirmed `BPF_MAP_FREEZE` blocks `BPF_MAP_UPDATE_ELEM` syscall writes for array and hash maps. T-029 confirmed **the frozen map could still be altered from a newly loaded BPF program**. Therefore map freezing alone fails the host-root threat model if that root can load BPF. T-030 confirmed `BPF_F_RDONLY_PROG` rejects mutating BPF programs on both map types, and freezing then rejects userspace updates. T-031 confirmed a readonly BPF program can still read the frozen map. All results use disposable maps. The production LSM code has been changed but was NOT RUN against an armed broker in this sandbox.
