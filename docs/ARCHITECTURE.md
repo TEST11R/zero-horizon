@@ -2,6 +2,16 @@
 
 Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
 
+## T-060–T-062: strict owner receipts, prompt plaintext cleanup, exact AppArmor label
+
+Builder 2's T-059 integrated the authenticated Ed25519/X25519 owner channel into the *production* broker and demonstrated `KEY_HELD` in a Debian 6.1 QEMU guest. T-060 hardens the consuming owner: `arcum-owner auth-unlock` now accepts exactly `OK pub=<64 lowercase hex> measurement=<expected 64 lowercase hex>\\n` as a SESSION reply, then only `OK state=KEY_HELD\\n` as a successful UNLOCK receipt. It rejects arbitrary encrypted `OK` prefixes, malformed/duplicated fields, hidden NULs, mismatched measurement and trailing bytes. The pretrusted expected measurement is used in the signed authorization. New `src/owner_reply.c` and `tests/owner-reply-test.c` passed GCC/UBSan locally as exact committed source files. The full owner executable has NOT been run with this revision.
+
+T-061 reduces ordinary stack plaintext residuals: `serve_production` wipes its decrypted `cmd[8192]` on all receive/dispatch paths; after an encrypted GET reply is sent, the used hex plaintext response is immediately wiped from `handle()`'s stack buffer. This does not stop tracing plaintext during an operation or prove root cannot disable an LSM link. Actual protected broker execution remains NOT RUN after this change.
+
+T-062 changes AppArmor's enforcing-profile readback from loose prefix and substring checks to **exact byte-counted** identity and mode validation. The verifier allows one optional terminal NUL (observed in this sandbox's procattr readback) but rejects an embedded NUL with further data. Source-equivalent pure parser cases passed under GCC/UBSan. This does not demonstrate that `arcum-broker` was loaded or confined on the local host.
+
+The branch is intentionally separate from Builder 2's `df01d2e` commit; no hardware prerequisite is introduced, and no unverified T-059 guest result is promoted to a stock-host security claim.
+
 ## Trust inversion
 
 The host root is the adversary after arming. Controls that only constrain the guest (namespaces, seccomp, jailer) are inward. They stop the workload from attacking the host. They do not stop the host from reading the workload. Confidentiality therefore cannot depend on them.
