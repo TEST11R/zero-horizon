@@ -34,6 +34,14 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 - Required controls: pre-pinned broker signing identity provisioned before adversarial root, fresh challenge proof, AEAD-protected request/response, replay defense, and matching server/client key confirmation. No claim of protection until independently tested.
 
 
+## `lab_authenticated_status` (executable-level test interface)
+
+- Producer: `arcum-broker-test --profile lab --auth-test` only. Compiled only with `ARCUM_TEST_HOOKS`, not as a production broker feature.
+- Identity: ephemeral broker Ed25519 private seed in `memfd_secret` and public test enrollment pin at `RT/broker-auth-pin.hex`. The file contains a public key and is **not** a trustworthy source if read after hostile root has arrived.
+- Verifier: `arcum-owner auth-status --broker-pin PIN --expect MEASUREMENT` with the owner's signing key; broker validates owner public key from the volume header.
+- Exchange: authenticated handshake, encrypted STATUS command and encrypted `OK profile=lab authenticated=test-only ...` reply. No encrypted GET/PUT/UNLOCK exposed; old plaintext lab socket commands remain available for backwards compatibility and remain untrusted.
+- Test state: T-050 actual code and regression harness committed but NOT RUN as full binaries; T-051 isolated owner-client socket test PASS. No live post-arm root confidentiality claims.
+
 ## `ephemeral_broker_identity` (pre-arming secret object)
 
 - Private Ed25519 seed: generated before hostile root access and placed in an anonymous-to-userspace `memfd_secret` mapping; FD closed immediately to prevent `pidfd_getfd` duplication. No persistent private-key file is created by `src/broker_identity.c`.
