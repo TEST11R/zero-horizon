@@ -1,0 +1,89 @@
+Arcum Zero — T-046 to T-048 pre-arm identity and active socket relay evidence
+Date: 2026-11-17
+Host: ChatGPT Linux container, uname -r: 6.18.57; x86_64, uid 0.
+Compiler: gcc (Debian 14.2.0-19) 14.2.0
+OpenSSL: 3.5.5 (27 Jan 2026)
+Kernel capabilities here: memfd_secret(2) succeeds; no /dev/kvm,
+no /sys/kernel/btf/vmlinux; no live BPF LSM broker seal.
+All tests use standalone source-equivalent OpenSSL EVP shim support
+in /mnt/data/arcum_work; this is NOT a full GitHub checkout.
+
+T-046 — ephemeral broker identity inside secretmem
+Source: src/broker_identity.c, Git blob SHA
+  1c9c4c677b6b7ef84cbb6819d6d4c00597a67562
+Method: Generate Ed25519 key before adversarial phase; place private seed
+in a secretmem mapping, immediately close the memfd_secret FD,
+PR_SET_DUMPABLE=0, RLIMIT_CORE=0; sign a test message from the secretmem
+page; verify signature against exported public pin; mutate signature;
+refuse generating a second identity on the same live object; wipe and
+unmap on destroy. Count /proc/self/fd before and after allocation.
+Command (isolated source-equivalent shim):
+  gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined
+  -fno-omit-frame-pointer -std=c11 -D_GNU_SOURCE -I.
+  broker_identity.c broker_identity_test.c crypto_shim.c
+  crypto_ext.c combined_channel_crypto.c -lcrypto
+  -o broker_identity_test
+  ./broker_identity_test
+Observed:
+  PASS ephemeral broker identity in secretmem with FD closed,
+  non-dumpable and signing
+  exit 0; no UBSan diagnostics.
+Verdict: PASS for key custody primitives in this test process,
+NOT RUN for long-lived protected production broker or host-root attack.
+Secretmem does not protect the Ed25519 signing operation from a root
+attacker who can ptrace or detach the BPF LSM seal. Ephemeral key must
+be pinned by owner before hostile root; restart requires new enrollment.
+
+T-047 — trusted pre-arm enrollment and two-process encrypted channel
+Source: tests/enrolled-handshake-test.c, src/broker_identity.c,
+src/secure_handshake.c and existing AEAD/signature modules.
+Method: Fork BEFORE either party generates its identity; child broker
+generates a new Ed25519 private key inside secretmem, sends ONLY pubkey
+through a trusted pre-arming pipe; parent owner generates its own Ed25519
+identity AFTER fork and sends ONLY owner pubkey through a second trusted
+pre-arming pipe; then authenticate each other over a separate AF_UNIX
+socketpair and exchange encrypted HELLO / READY! messages. Thus neither
+process inherited the other's private identity key.
+Compile with -Wall -Wextra -Werror -O1 -g -fsanitize=undefined
+as standalone module replicas and OpenSSL EVP shims.
+Observed:
+  PASS enrolled secretmem broker identity and authenticated
+  AF_UNIX channel across separate key-generating processes
+  exit 0; no UBSan diagnostics.
+Verdict: PASS for isolated enrollment/handshake on this kernel.
+NOT RUN against arcum-broker's actual volume/DEK/production runtime.
+Public pins passed in trusted pipes are a simulation of a real
+pre-arming out-of-band owner enrollment; no real owner provisioning
+file format or operator verification implemented yet.
+
+T-048 — active third-party relay modifies handshake on real AF_UNIX
+Source: tests/handshake-mitm-test.c and src/secure_handshake.c.
+Method: A relay process connects forked owner and broker over two
+separate SOCK_STREAM socketpairs. Relay forwards fixed-size handshake
+records but performs each attack independently:
+  1) Flip one bit of broker X25519 ephemeral before forwarding broker-signed
+     hello, while preserving the signature.
+  2) Flip one bit of owner's initial random challenge before forwarding.
+  3) Flip one bit of owner's Ed25519 authorization signature before
+     forwarding to broker.
+Each test verifies both owner and broker reject completion.
+Compiled with same GCC/UBSan/EVP shims.
+Observed:
+  PASS active AF_UNIX relay rejects broker key, challenge and
+  owner signature substitution
+  exit 0; no UBSan diagnostics.
+Verdict: PASS for three tested active relay substitutions only.
+NOT RUN for real host-root interception of a production broker socket,
+encrypted GET data or BPF LSM seal bypass.
+
+T-045 updated test refinement:
+src/secure_handshake.c now sends a third encrypted BROKER-ACCEPT message
+after OWNER-READY. Owner cannot treat handshake as complete before
+broker acknowledges final client key confirmation.
+Both the earlier forked handshake regression and the enrolled test
+were recompiled under UBSan and PASS after this change.
+Exact Git blob for final handshake module:
+  6fb6d5b911138a97a05539fb174de84411e20eef
+No production arming is enabled. The owner-channel readiness gate
+continues to return 0 until a safe identity enrollment, actual broker
+RPC integration and adversarial kernel tests pass.
