@@ -166,7 +166,9 @@ void arcum_broker_identity_destroy(struct arcum_broker_identity *id);
  * Caller provides OUT-OF-BAND pinned peer identity and local signing key.
  * Never use before arming in an untrusted-root environment; broker signing
  * key and returned channel state belong in protected memory.
- * Not yet wired to production broker, so readiness remains false. */
+ * Wired into production SESSION/UNLOCK in T-059 (QEMU guest test), but
+ * broker key enrollment must be independently trusted and the outward
+ * root security boundary remains unverified on stock hosts. */
 /* TEST-ONLY owner command to exercise the real broker-test auth fixture.
  * Not a trusted source of broker public key, and not production key release. */
 int arcum_owner_auth_status_test(const char *runtime, const char *owner_dir,
@@ -184,7 +186,7 @@ int arcum_handshake_broker(int fd, const uint8_t broker_priv[32],
                            const char *local_measurement,
                            struct arcum_channel *out);
 
-/* Experimental binary AF_UNIX framing only; not enabled in production. */
+/* Authenticated binary AF_UNIX framing; production uses this after signed handshake. */
 int arcum_channel_socket_send(int fd, struct arcum_channel *s,
                               const uint8_t *plain, size_t n);
 int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
