@@ -89,6 +89,10 @@ echo "== owner channel canonical challenge transcript =="
 "$BIN/arcum-owner-channel-test" | grep -q "PASS channel transcript"
 pass "owner session transcript deterministic and challenge-bound (signature not yet implemented)"
 
+echo "== full isolated signed-handshake + AEAD exchange =="
+"$BIN/arcum-handshake-simulation" | grep -q "PASS full isolated authenticated-channel exchange"
+pass "pinned Ed25519 proofs, ECDH, directional AEAD; fake key and replay rejected"
+
 echo "== pinned owner Ed25519 authorization proof =="
 "$BIN/arcum-owner-auth-test" | grep -q "PASS owner mutual authentication proof"
 pass "owner authorization binds both session keys, measurement, pin and challenge"
