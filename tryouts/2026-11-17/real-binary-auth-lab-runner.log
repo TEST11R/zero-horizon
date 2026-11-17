@@ -1,0 +1,40 @@
+Arcum Zero T-054 — standalone real-binary authenticated lab integration runner
+Date: 2026-11-17
+Source: GitHub PR #1 engineering/root-boundary-audit-20261117
+Kernel available locally: Linux 6.18.57 x86_64; memfd_secret available,
+but the complete private repository checkout and actual Arcum binaries
+are not present in this execution sandbox. No KVM/BPF LSM available.
+
+Added files/targets:
+- tests/run-auth-lab.sh: fully reproducible black-box integration runner
+  for actual bin/arcum-broker, bin/arcum-broker-test and bin/arcum-owner.
+  Creates a disposable owner identity and encrypted volume, starts
+  --profile lab --auth-test, acquires the public pin and measurement
+  before the hostile root phase, asserts plaintext STATUS and SESSION
+  are both rejected, then runs owner auth-status with authentic pin,
+  substituted pin, substituted measurement, and a legitimate retry.
+  Verifies exact authenticated STATUS reply and measurement.
+  Sets explicit bounded timeouts, captures daemon error log on failures,
+  wipes temporary fixture files, and terminates test daemon on exit.
+  Reports 77 BLOCKED only on recognized kernel secretmem errors.
+- Makefile: make test-auth-lab builds only the three real executable
+  dependencies and runs this new dedicated integration script.
+- .github/workflows/bpf-regression.yml: invokes make test-auth-lab on
+  Ubuntu 22.04/24.04 when workflow is activated; preserves auth-lab.log
+  as evidence and distinguishes PASS / BLOCKED / FAIL.
+
+Exact-source shell syntax validation performed in sandbox:
+  Fetched exact tests/run-auth-lab.sh via GitHub plugin, saved locally
+  as /mnt/data/arcum_work/run-auth-lab-from-repo.sh.
+  $ git hash-object run-auth-lab-from-repo.sh
+  a4c658b0864adfcda31c6dfc542198eb0bbaed49
+  This equals the source blob SHA from GitHub for the updated script.
+  $ bash -n run-auth-lab-from-repo.sh
+  Exit 0, no output.
+  Verdict: PASS for exact-source Bash syntax only.
+
+NOT RUN: make test-auth-lab, compilation of complete repo, full executable
+test broker and owner, stock Ubuntu/Debian jobs, KVM/BPF-root adversary.
+GitHub Actions runners in prior PR runs failed before starting any job step.
+No real broker integration or production confidentiality result is claimed.
+Production readiness remains false (owner-channel-required).
