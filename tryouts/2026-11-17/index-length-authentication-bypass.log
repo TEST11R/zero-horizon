@@ -1,0 +1,80 @@
+Arcum Zero — T-057: AES-GCM index-length authentication bypass correction
+Date: 2026-11-17
+Branch: engineering/root-boundary-audit-20261117
+Repository: TEST11R/arcum-zero
+
+Source finding (actual src/volume.c before fix):
+  uint32_t ct_len = get_u32(hdr + ARCUM_OFF_INDEX_CT_LEN);
+  if (ct_len == 0) {
+      *count = 0;
+      return AR_OK;
+  }
+  if (ct_len > ARCUM_INDEX_MAX || ct_len < 8) return AR_INTEGRITY;
+
+The legitimate empty volume never stores a zero-length index:
+volume_create() calls encrypt_index(... count=0 ...), which encrypts
+8 bytes (count=0 and a reserved flags field) with AES-256-GCM.
+A malicious actor who can mutate the *mutable* header offset 192 can
+set the four-byte index length to zero. Prior code skipped AEAD
+decryption and returned AR_OK/count=0, treating existing objects as
+absent. An object PUT could then replace the authenticated index
+without first checking the original one. This is a source-observed
+authentication bypass, not a full host-root exploit test.
+
+Implemented:
+- src/volume.c no longer treats zero-length ct as an empty index;
+  rejects all ct_len < 8 or > ARCUM_INDEX_MAX as AR_INTEGRITY.
+- After successful AES-GCM tag verification, require canonical index
+  length == 8 + count * REC_SIZE (rather than accepting arbitrary
+  authenticated trailing bytes).
+- tests/volume-index-integrity-test.c creates a real throwaway owner
+  key pair, encrypted volume and authenticated index, unwraps its DEK,
+  performs clean GET/PUT, directly writes malicious length and GCM
+  tag/ciphertext bytes to the file, and requires both GET and PUT to
+  return AR_INTEGRITY. Restores original bytes and checks successful
+  decryption; also checks the zero-length edit leaves the *stable*
+  prefix digest unchanged.
+- Makefile: make test-volume-integrity builds and runs the genuine
+  repo storage/crypto code. tests/run-tests.sh includes it.
+- Ubuntu 22.04/24.04 GitHub CI has an isolated test step that captures
+  volume-index-integrity.log and distinguishes PASS/FAIL/77-BLOCKED
+  (memfd_secret unsupported). The job runner has NOT started here.
+
+Observed local isolated verification:
+  OS: Linux 6.18.57 x86_64
+  GCC: gcc (Debian 14.2.0-19) 14.2.0
+  OpenSSL: 3.5.5 (27 Jan 2026)
+  Source: /mnt/data/arcum_work/volume_index_auth_unit.c
+  SHA256: 746356e11942af277cef4ddb3a08bbb1568514bc0c8617fdda64e0e03f75d2ea
+  Command:
+    gcc -Wall -Wextra -Werror -O1 -g -std=c11 \
+      -fsanitize=undefined -fno-omit-frame-pointer \
+      volume_index_auth_unit.c combined_channel_crypto.c -lcrypto \
+      -o volume_index_auth_unit
+    ./volume_index_auth_unit
+  Output:
+    PASS source-equivalent AES-GCM index: authentic empty allowed,
+    length 0/7/3073 and bad tag rejected
+  exit 0, no undefined-behavior sanitizer diagnostic.
+
+This local test REIMPLEMENTS the exact index-length guard and the
+decrypted-index check, with an OpenSSL EVP AES-GCM test shim. It does
+NOT compile the full repo's src/volume.c, or execute its actual GET/PUT
+calls. The newly committed full GitHub test is NOT RUN; do not infer
+a full-repository or live production PASS from this smoke check.
+
+Verdict:
+- Source-level security bug identification and correction: IMPLEMENTED.
+- Standalone source-equivalent authenticated-index test: PASS.
+- Full repo-linked volume-index-integrity-test: NOT RUN.
+- Ubuntu/Debian VPS and GitHub Actions CI: NOT RUN.
+- Host-root adversarial storage mutation under live armed BPF LSM: NOT RUN.
+
+Residual:
+AES-GCM detects unkeyed bit flips and malformed index metadata.
+It cannot detect rollback of an *entire older valid authenticated*
+index, header and object ciphertext by someone with disk write control.
+Without an independently trusted monotonic record, root can replay a
+previous valid ciphertext snapshot. Future software-only design may
+use a remotely held owner-side signed freshness/digest checkpoint.
+This test does not claim rollback resistance or hardware protection.
