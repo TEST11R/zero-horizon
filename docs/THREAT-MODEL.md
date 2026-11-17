@@ -1,5 +1,11 @@
 # Threat model
 
+## Authenticated-fixture downgrade and semantic-response threats
+
+Even a signed handshake is unsafe if the same socket silently falls back to plaintext commands. T-052 closed that fallback in the test-only broker fixture: nonbinary legacy commands cannot reach the lab legacy handler when `--auth-test` is active; three-second receive/send timeouts bound incomplete socket handshakes. The actual broker executable regression remains **NOT RUN**.
+
+An encrypted, authenticated `OK` reply may still describe an unexpected operation or stale measurement. T-053 added an exact response-schema and expected-measurement check to the owner `auth-status` client, plus bounded socket I/O. The exact GitHub owner client and repository test source files were compiled with existing OpenSSL EVP shims; a correct response passed, while forged pin, wrong expected measurement, malformed authenticated response and wrong authenticated response measurement were rejected. **No live protected production broker was tested.**
+
 ## Broker identity custody and active relay
 
 T-046 validates ephemeral `memfd_secret` broker signing-key storage and closed FD in one local process; it is not an LSM security seal. T-047 validates pre-arming public-key enrollment simulated with trusted pipes between separately key-generating processes. T-048 exercises an active third-party AF_UNIX relay that modifies an ephemeral key, challenge, or owner signature; all three variations fail handshake. A root attacker arriving **before** that public-key enrollment can substitute pins, and a root attacker arriving **after** can still attack the broker's memory if the outward kernel seal can be detached. Neither condition is solved by these tests.
