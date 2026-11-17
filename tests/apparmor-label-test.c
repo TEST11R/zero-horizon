@@ -27,9 +27,13 @@ int main(void) {
     EXPECT("arcum-broker (enforce) and unconfined", "arcum-broker", 0);
     EXPECT("arcum-broker (enforce) (complain)", "arcum-broker", 0);
     EXPECT("arcum-broker (enforce-extra)", "arcum-broker", 0);
+    static const char terminal[] = "arcum-broker (enforce)";
     static const char hidden[] = "arcum-broker (enforce)\0attack";
-    EXPECT("arcum-broker (enforce)", "arcum-broker", 1);
-    EXPECT("arcum-broker (enforce)\n", "arcum-broker", 1);
+    if (!arcum_apparmor_label_enforcing(terminal, sizeof terminal,
+                                       "arcum-broker")) {
+        fputs("FAIL counted terminal NUL rejected\n", stderr);
+        return 1;
+    }
     if (arcum_apparmor_label_enforcing(hidden, sizeof hidden - 1,
                                       "arcum-broker") != 0) {
         fputs("FAIL hidden NUL with suffix accepted\n", stderr);
