@@ -48,6 +48,27 @@ Observed local test:
   $ git hash-object owner_auth_client_from_repo.c
   7bc6a5baa225ad2f1a06db29b49df030987769d8
   (matches GitHub blob SHA).
+  Fetched the EXACT committed GitHub tests/owner-auth-cli-test.c and
+  locally saved it as owner_auth_cli_test_from_repo.c.
+  $ git hash-object owner_auth_cli_test_from_repo.c
+  13f52aa5d3e47b84e29929f057c22cce30a446d4
+  (matches GitHub test blob SHA).
+  Both exact files were compiled together with the available
+  source-equivalent OpenSSL-backed support modules (not full repo).
+  $ gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined
+    -fno-omit-frame-pointer -std=c11 -D_GNU_SOURCE -I.
+    owner_auth_client_from_repo.c owner_auth_cli_test_from_repo.c
+    owner_client_io_shim.c secure_handshake.c owner_channel.c
+    owner_auth_local.c channel_frame.c channel_socket.c
+    combined_channel_crypto.c crypto_shim.c crypto_ext.c
+    random_shim.c -lcrypto -o owner_auth_client_repo_exact_test
+  $ timeout 30 ./owner_auth_client_repo_exact_test
+  OK profile=lab authenticated=test-only
+  measurement=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  PASS owner CLI auth-status correct pin, fake pin, measurement,
+  malformed signed reply and wrong signed reply measurement
+  exit 0; no UBSan diagnostics.
+
   $ gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined
     -fno-omit-frame-pointer -std=c11 -D_GNU_SOURCE -I.
     owner_auth_client_from_repo.c owner_auth_client_test.c
@@ -64,7 +85,7 @@ Observed local test:
 Negative cases actually run locally: substituted broker identity pin,
 validly encrypted but malformed response schema, and validly encrypted
 response with wrong measurement; all refused. Good path accepted.
-Tests used source-equivalent crypto/IO shims and an AF_UNIX test listener.
+Tests used exact GitHub owner client AND exact GitHub regression source, linked against source-equivalent crypto/IO shims and an AF_UNIX test listener.
 NOT RUN: full repo-linked real arcum-owner binary, changed
 tests/owner-auth-cli-test.c inside full repo, actual arcum-broker-test,
 stock Ubuntu/Debian KVM test, host root attacker or production release.
