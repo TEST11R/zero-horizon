@@ -257,9 +257,20 @@ if ! wait_sock "$TMP/run-auth"; then
 fi
 [[ -f "$TMP/run-auth/broker-auth-pin.hex" ]] || fail "missing lab enrollment pin"
 AUTH_PIN=$(cat "$TMP/run-auth/broker-auth-pin.hex")
-AUTH_MEAS=$("$BIN/arcum-broker-test" client --runtime "$TMP/run-auth" measure |
-    sed -n 's/.*measurement=\([0-9a-f]\{64\}\).*/\1/p')
+AUTH_MEAS=$(cat "$TMP/run-auth/broker-auth-measurement.hex")
 [[ ${#AUTH_MEAS} -eq 64 ]] || fail "lab fixture did not report measurement"
+echo "== authenticated fixture refuses legacy plaintext downgrade =="
+set +e
+"$BIN/arcum-broker-test" client --runtime "$TMP/run-auth" status >"$TMP/auth-legacy-status.out" 2>&1
+legacy_rc=$?
+set -e
+[[ "$legacy_rc" -ne 0 ]] || fail "authenticated fixture accepted legacy plaintext STATUS"
+set +e
+"$BIN/arcum-broker-test" client --runtime "$TMP/run-auth" session >"$TMP/auth-legacy-session.out" 2>&1
+legacy_session_rc=$?
+set -e
+[[ "$legacy_session_rc" -ne 0 ]] || fail "authenticated fixture accepted legacy plaintext SESSION"
+pass "auth-only lab socket rejects plaintext STATUS and SESSION"
 "$BIN/arcum-owner" auth-status --runtime "$TMP/run-auth" --owner "$TMP/owner" \
     --broker-pin "$AUTH_PIN" --expect "$AUTH_MEAS" >"$TMP/auth-status.out"
 grep -q "authenticated=test-only" "$TMP/auth-status.out" || fail "authenticated STATUS failed"
