@@ -76,6 +76,12 @@ The engineering branch now includes three distinct cryptographic building blocks
 
 The production readiness function stays false until end-to-end wired tests and kernel adversarial experiments pass.
 
+## Experimental encrypted AF_UNIX transport
+
+`src/channel_socket.c` now serializes the verified AEAD frames over blocking AF_UNIX `SOCK_STREAM` file descriptors. It sends exactly `13-byte header | ciphertext | 16-byte tag`, handles partial reads/writes and `EINTR`, rejects lengths above `ARCUM_CHANNEL_MAX_PLAIN`, and destroys the channel key/counter state on truncated, tampered, oversize or I/O-error frames. The caller must close the socket after failure, because any partial write makes stream resynchronization and nonce accounting unsafe.
+
+**T-044** tested this transport with a real Linux `socketpair(AF_UNIX, SOCK_STREAM)` and OpenSSL EVP shims: encrypted request and reply, empty frame, split writes, truncated header, oversize header and altered GCM tag. The isolated test passed under UBSan. No protected broker is using it yet: `src/broker.c` still contains only the older lab plaintext interface, and production's legacy handler is explicitly denied. Identity provisioning and live handshake verification must be implemented before integrating this into any key-handling daemon.
+
 ## Key hierarchy
 
 - Owner X25519 public key wraps the volume DEK at `init` (`arcum-zero-dek-wrap-v1`, AAD `ARCZ-WRAP-v1`).
