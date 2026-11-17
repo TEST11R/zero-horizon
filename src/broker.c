@@ -123,6 +123,10 @@ static void halt_now(int cfd, const char *why) {
         (void)w;
     }
     wipe_secret();
+#ifdef ARCUM_TEST_HOOKS
+    if (g_auth_identity.private_page)
+        arcum_broker_identity_destroy(&g_auth_identity);
+#endif
     g_key_held = 0;
     write_state("HALTED");
     if (g_wipe_fd >= 0) {
@@ -134,6 +138,10 @@ static void halt_now(int cfd, const char *why) {
 
 static void on_signal(int sig) {
     if (g_secret) explicit_bzero(g_secret, g_secret_len);
+#ifdef ARCUM_TEST_HOOKS
+    if (g_auth_identity.private_page && g_auth_identity.page_len)
+        explicit_bzero(g_auth_identity.private_page, g_auth_identity.page_len);
+#endif
     if (g_wipe_fd >= 0) {
         char b = 'Z';
         ssize_t w = write(g_wipe_fd, &b, 1);
