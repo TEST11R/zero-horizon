@@ -17,7 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef __NR_memfd_secret
+#define __NR_memfd_secret 447
+#endif
 
 #define CHECK(ok, what) do { if (!(ok)) { \
     fprintf(stderr, "FAIL volume-index %s line=%d errno=%d\n", what, __LINE__, errno); \
@@ -63,6 +68,19 @@ static int expect_value(const char *file, const uint8_t dek[32],
 }
 
 int main(void) {
+    /* The existing AEAD implementation requires secretmem scratch; a
+     * capable build with this syscall disabled must not claim a PASS. */
+    int secret_fd = (int)syscall(__NR_memfd_secret, 0);
+    if (secret_fd < 0) {
+        if (errno == ENOSYS || errno == EPERM || errno == EACCES ||
+            errno == EOPNOTSUPP) {
+            puts("BLOCKED volume index test: memfd_secret unavailable");
+            return 77;
+        }
+        fprintf(stderr, "FAIL volume index secretmem probe errno=%d\n", errno);
+        return 1;
+    }
+    close(secret_fd);
     CHECK(arcum_crypto_init() == 0, "crypto init");
     char root[] = "/tmp/arcum-volume-index-XXXXXX";
     CHECK(mkdtemp(root) != NULL, "temporary directory");
