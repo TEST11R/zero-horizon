@@ -118,6 +118,12 @@ int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
 /* Fail-closed local RPC policy. This is not a substitute for owner auth. */
 int arcum_rpc_command_allowed(const char *profile, const char *command);
 int arcum_production_owner_channel_ready(void);
+/* Domain-separated transcript only; does not itself authenticate any key. */
+int arcum_owner_hello_transcript(char *out, size_t cap,
+                                 const char *identity_pub,
+                                 const char *expected_measurement,
+                                 const char *owner_challenge,
+                                 const char *session_pub);
 int arcum_unlock_message(char *out, size_t cap, const char *measurement,
                          const char *nonce, const char *eph, const char *wn,
                          const char *wrapped);
