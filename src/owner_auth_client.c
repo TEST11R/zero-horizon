@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -49,6 +50,15 @@ int arcum_owner_auth_status_test(const char *runtime, const char *owner_dir,
     if (arcum_crypto_init() != 0) goto done;
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) goto done;
+    /* Never allow an attacker to hold owner CLI indefinitely during
+     * an incomplete or forged authentication. Every failure closes
+     * the socket and wipes channel state below. */
+    struct timeval io_timeout = {.tv_sec = 5, .tv_usec = 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                   &io_timeout, sizeof io_timeout) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                   &io_timeout, sizeof io_timeout) != 0)
+        goto done;
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
     int n = snprintf(addr.sun_path, sizeof addr.sun_path,
@@ -65,10 +75,17 @@ int arcum_owner_auth_status_test(const char *runtime, const char *owner_dir,
         goto done;
     uint8_t response[256] = {0};
     size_t length = 0;
+    /* An authenticated GCM tag alone is not proof that an application
+     * reply has the requested semantics. Demand an exact STATUS schema
+     * and the measurement originally verified in the signed handshake. */
+    static const char prefix[] = "OK profile=lab authenticated=test-only measurement=";
+    const size_t prefix_len = sizeof prefix - 1;
     if (arcum_channel_socket_recv(fd, &channel,
                                    response, sizeof response - 1,
-                                   &length) != 0 || length < 3 ||
-        memcmp(response, "OK ", 3) != 0) {
+                                   &length) != 0 ||
+        length != prefix_len + 64 ||
+        memcmp(response, prefix, prefix_len) != 0 ||
+        memcmp(response + prefix_len, expected_measurement, 64) != 0) {
         arcum_cleanse(response, sizeof response);
         goto done;
     }
