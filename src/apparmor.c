@@ -25,6 +25,10 @@ int arcum_apparmor_label_enforcing(const char *label, size_t label_len,
     static const char mode[] = "(enforce)";
     if (!label || !profile || !*profile || label_len == 0 ||
         label_len > 512) return 0;
+    /* Linux procattr may count its single terminating NUL as one byte
+     * (observed in the sandbox). Permit that exact terminator, not a
+     * hidden NUL followed by further text. */
+    if (label[label_len - 1] == 0) label_len--;
     size_t plen = strlen(profile);
     if (strpbrk(profile, " \t\r\n()") != NULL ||
         label_len < plen + 1 + sizeof mode - 1 ||
