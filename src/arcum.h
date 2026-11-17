@@ -167,6 +167,12 @@ void arcum_broker_identity_destroy(struct arcum_broker_identity *id);
  * Never use before arming in an untrusted-root environment; broker signing
  * key and returned channel state belong in protected memory.
  * Not yet wired to production broker, so readiness remains false. */
+/* TEST-ONLY owner command to exercise the real broker-test auth fixture.
+ * Not a trusted source of broker public key, and not production key release. */
+int arcum_owner_auth_status_test(const char *runtime, const char *owner_dir,
+                                  const char *broker_pin_hex,
+                                  const char *expected_measurement);
+
 int arcum_handshake_owner(int fd, const uint8_t owner_priv[32],
                           const uint8_t owner_pub[32],
                           const uint8_t pinned_broker_pub[32],
