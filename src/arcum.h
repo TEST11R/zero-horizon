@@ -148,6 +148,31 @@ int arcum_channel_open(struct arcum_channel *s, const uint8_t *frame,
                        size_t *written);
 void arcum_channel_clear(struct arcum_channel *s);
 
+/* Experimental owner Ed25519 authorization, with both ephemeral
+ * X25519 public keys and the pinned broker Ed25519 identity in transcript. */
+int arcum_owner_auth_transcript(char *out, size_t cap,
+                                const char *owner_ed_pub,
+                                const char *pinned_broker_ed_pub,
+                                const char *expected_measurement,
+                                const char *owner_challenge,
+                                const char *owner_session_pub,
+                                const char *broker_session_pub);
+int arcum_owner_auth_sign(uint8_t signature[64],
+                           const uint8_t owner_ed_priv[32],
+                           const uint8_t owner_ed_pub[32],
+                           const uint8_t pinned_broker_ed_pub[32],
+                           const char *measurement,
+                           const char *owner_challenge,
+                           const char *owner_session_pub,
+                           const char *broker_session_pub);
+int arcum_owner_auth_verify(const uint8_t pinned_owner_ed_pub[32],
+                             const uint8_t pinned_broker_ed_pub[32],
+                             const char *measurement,
+                             const char *owner_challenge,
+                             const char *owner_session_pub,
+                             const char *broker_session_pub,
+                             const uint8_t signature[64]);
+
 int arcum_owner_hello_sign(uint8_t sig[64],
                            const uint8_t identity_priv[32],
                            const uint8_t identity_pub[32],
