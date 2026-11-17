@@ -13,6 +13,12 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Landlock layout requirement and focused regression
+
+Keep the runtime directory separate from both the encrypted volume and the policy manifest. Files must be existing, distinct regular inodes; do not use symlinks, hardlinks to each other, or store either file below the writable runtime tree. The previous parent-directory volume write permission is removed by design.
+
+Run make test-portable for kernel-independent layout checks, or make bin/arcum-landlock-path-test followed by bin/arcum-landlock-path-test for disposable child-process kernel enforcement. Code 77 denotes a blocked kernel feature, not a pass. The current sandbox returned ENOSYS, so this kernel test remains BLOCKED. On a supported kernel, the test must show policy is readable but not writable, volume is read/write, and siblings are denied.
+
 ## Dedicated full-binary authenticated lab integration test
 
 On a supported Ubuntu/Debian host with a working `memfd_secret` kernel feature, run:
