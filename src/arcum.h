@@ -147,6 +147,21 @@ int arcum_channel_open(struct arcum_channel *s, const uint8_t *frame,
                        size_t frame_len, uint8_t *plain, size_t capacity,
                        size_t *written);
 void arcum_channel_clear(struct arcum_channel *s);
+/* Ephemeral pre-arming broker identity held in memfd_secret.
+ * Caller MUST initialize struct to zero and retain the same process
+ * until arm. Identity public key must be pinned by owner out of band
+ * before post-arm host root becomes untrusted. */
+struct arcum_broker_identity {
+    uint8_t public_key[32];
+    void *private_page;
+    size_t page_len;
+};
+int arcum_broker_identity_generate(struct arcum_broker_identity *id);
+int arcum_broker_identity_sign(const struct arcum_broker_identity *id,
+                                const uint8_t *msg, size_t n,
+                                uint8_t sig[64]);
+void arcum_broker_identity_destroy(struct arcum_broker_identity *id);
+
 /* Explicit two-party signed handshake on an existing connected socket.
  * Caller provides OUT-OF-BAND pinned peer identity and local signing key.
  * Never use before arming in an untrusted-root environment; broker signing
