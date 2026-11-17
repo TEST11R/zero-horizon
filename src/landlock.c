@@ -65,7 +65,8 @@ int arcum_landlock_available(void) {
     return abi > 0 ? (int)abi : -1;
 }
 
-int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path) {
+int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
+                             const char *policy_path) {
     int abi = arcum_landlock_available();
     if (abi < 0) {
         return -1;
@@ -155,7 +156,48 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path) {
             return -1;
         }
         close(vdir_fd);
+    } else {
+        /* It is never safe to continue with a missing volume rule. */
+        fprintf(stderr, "arcum-landlock: cannot open volume parent: %s\\n", strerror(errno));
+        close(ruleset_fd);
+        return -1;
     }
+
+    /* The broker re-hashes the policy on every command. Its path may be
+     * outside the executable, runtime and volume directories. Grant READ
+     * on the ONE policy inode, never on its directory or other policies.
+     * A subsequent inode swap fails the integrity guard closed. */
+    if (!policy_path || !*policy_path) {
+        close(ruleset_fd);
+        errno = EINVAL;
+        return -1;
+    }
+    int policy_fd = open(policy_path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    if (policy_fd < 0) {
+        fprintf(stderr, "arcum-landlock: cannot open policy: %s\\n", strerror(errno));
+        close(ruleset_fd);
+        return -1;
+    }
+    struct stat policy_stat;
+    if (fstat(policy_fd, &policy_stat) != 0 || !S_ISREG(policy_stat.st_mode)) {
+        fprintf(stderr, "arcum-landlock: policy must be a regular file\\n");
+        close(policy_fd);
+        close(ruleset_fd);
+        errno = EINVAL;
+        return -1;
+    }
+    struct landlock_path_beneath_attr policy_rule;
+    memset(&policy_rule, 0, sizeof policy_rule);
+    policy_rule.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE;
+    policy_rule.parent_fd = policy_fd;
+    if (syscall(__NR_landlock_add_rule, ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH, &policy_rule, 0) < 0) {
+        fprintf(stderr, "arcum-landlock: policy read rule failed: %s\\n", strerror(errno));
+        close(policy_fd);
+        close(ruleset_fd);
+        return -1;
+    }
+    close(policy_fd);
 
     /* 3. Allow shared libraries and the broker binary's own directory.
      * Every request re-hashes the executable. A ruleset that cannot read
