@@ -17,3 +17,11 @@ int arcum_rpc_command_allowed(const char *profile, const char *command) {
         strcmp(command, "UNLOCK") == 0) return 0;
     return 1;
 }
+
+/* No authenticated software-owned broker identity or encrypted owner
+ * channel is implemented yet. A production arm must therefore fail.
+ * Replace only after an end-to-end authenticated, anti-replay channel
+ * has its own adversarial tests. */
+int arcum_production_owner_channel_ready(void) {
+    return 0;
+}
