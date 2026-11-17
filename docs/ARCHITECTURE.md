@@ -36,6 +36,14 @@ What can still work without confidential-computing hardware:
 
 Guest RAM backed by `memfd_secret` is accepted by `KVM_SET_USER_MEMORY_REGION` and then `KVM_RUN` returns `EFAULT`. Secret pages are not GUP-able, and KVM needs to access them. Guest RAM in a Firecracker or custom VMM therefore stays in ordinary mappings, which root can read through `/proc/pid/mem`, until an LSM denies those reads. Shipping a microVM does not hide it from same-kernel root.
 
+## BPF LSM link lifecycle: root-side adversarial test
+
+After sealing, both LSM programs are represented by kernel BPF links held by the broker. Map freezing and `BPF_F_RDONLY_PROG` prevent the tested map-value writes, **not** link detachment. The `BPF_LINK_GET_FD_BY_ID` and `BPF_LINK_DETACH` APIs may let a suitably privileged post-arm root obtain and detach a link without reading the broker's memory. Such a result would invalidate the confidentiality boundary. AppArmor confinement of the broker alone does not necessarily constrain an unconfined host root.
+
+The disposable PID-1 `arcum-seal-try` harness now supports `arcum.link_detach_test=1` in the **guest kernel command line**. It uses `BPF_OBJ_GET_INFO_BY_FD` to identify only its *own ptrace link*, forks a separate uid-0 attacker with inherited BPF file descriptors closed, then attempts `BPF_LINK_GET_FD_BY_ID` and `BPF_LINK_DETACH` against that ID only. It tries ptrace again and prints a separate `LINK-DETACH` evidence line. An attack that regains ptrace is explicitly a security FAIL; a denied detachment is only PARTIAL, since other root-level teardown paths remain untested. No unrelated host links are ever targeted.
+
+The sandbox here has no `/dev/kvm` or BTF and its BPF link-ID operations return `EPERM`. Consequently the capable-guest test is **NOT RUN**. No claim of post-root link irreversibility is made.
+
 ## Hardened BPF policy maps (branch experiment, 2026-11-17)
 
 The production LSM loader now creates `sealed` (array) and `pids` (hash) with `BPF_F_RDONLY_PROG`. During `arcum_seal_arm()` it freezes the PID set, sets `sealed=1`, freezes the flag map, verifies the live values and requires that subsequent userspace `BPF_MAP_UPDATE_ELEM` calls return `EPERM`. Missing links/maps or a failed freeze refuse arming before any key release.
