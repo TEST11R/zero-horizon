@@ -13,6 +13,10 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## GET on read-only encrypted volumes
+
+The storage loader now uses O_RDONLY for `volume_get()` and O_RDWR for `volume_put()`, both with O_NOFOLLOW and O_CLOEXEC. The `make test-volume-integrity` regression includes an additional POSIX DAC case: when run without UID 0, it makes its disposable volume mode 0400, requires GET to decrypt normally and PUT to fail. Under effective UID 0 the DAC-specific assertion is correctly reported SKIP. A source-equivalent Linux child test dropped to UID 65534 and passed O_RDONLY, denied O_RDWR and symlink cases under GCC UBSan (T-058); the full repository-linked test remains NOT RUN.
+
 ## Authenticated encrypted-volume index tamper regression
 
 ```sh
