@@ -23,6 +23,12 @@ jobs:
         uses: actions/checkout@v4
       - name: Build all Arcum binaries
         run: make -j2
+      - name: Run portable crypto and authorization regression suite
+        shell: bash
+        run: |
+          mkdir -p evidence
+          set -o pipefail
+          make test-portable 2>&1 | tee evidence/portable-tests.log
       - name: Run non-destructive disposable-map regression probes
         shell: bash
         run: |
