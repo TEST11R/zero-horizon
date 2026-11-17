@@ -24,13 +24,12 @@ bin/arcum-broker-test daemon --runtime RT --volume VOL \
   --policy enforcement/policy.manifest --profile lab --auth-test
 # In a second terminal, BEFORE any hostile-root phase:
 PIN=$(cat RT/broker-auth-pin.hex)
-MEAS=$(bin/arcum-broker-test client --runtime RT measure |
-  sed -n 's/.*measurement=\\([0-9a-f]\\{64\\}\\).*/\\1/p')
+MEAS=$(cat RT/broker-auth-measurement.hex)
 bin/arcum-owner auth-status --runtime RT --owner OWNER_DIR \
   --broker-pin "$PIN" --expect "$MEAS"
 ```
 
-The daemon stores its Ed25519 private identity seed in `memfd_secret` with the FD closed, exposes only the public pin for trusted pre-arm test enrollment, reads the owner Ed25519 key from the volume header, performs an Ed25519/X25519 authenticated handshake, and returns **only encrypted test STATUS**. A wrong pin or expected measurement must fail. `tests/run-tests.sh` contains reproducible positive, negative and retry cases.
+The daemon stores its Ed25519 private identity seed in `memfd_secret` with the FD closed, exposes only the public pin for trusted pre-arm test enrollment, reads the owner Ed25519 key from the volume header, performs an Ed25519/X25519 authenticated handshake, and returns **only encrypted test STATUS**. The `--auth-test` socket is **binary-only**: legacy plaintext STATUS, SESSION and all other old commands are closed without dispatch. The test broker also writes a public measurement artifact during the trusted setup phase; neither artifact provides a trustworthy attestation after a hostile root appears. Both peers use bounded socket I/O to refuse stalled handshakes. A wrong pin or expected measurement must fail. `tests/run-tests.sh` contains reproducible positive, negative and retry cases.
 
 **Important:** Reading `RT/broker-auth-pin.hex` *after hostile root has control* is NOT trusted pinning; likewise the legacy lab `measure` command is not a production attestation. These commands demonstrate functional wiring only, not a secure deployment. No authenticated GET, PUT or UNLOCK has been enabled, and production `arcum-broker` refuses key release as before. T-050 is NOT RUN as a full checkout in the current sandbox; T-051 validates the isolated owner client with a real AF_UNIX listener.
 
