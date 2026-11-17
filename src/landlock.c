@@ -124,44 +124,38 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
         return -1;
     }
 
-    /* 2. Allow read/write access to volume file parent directory */
-    char vol_dir[512];
-    snprintf(vol_dir, sizeof(vol_dir), "%s", volume_path);
-    char *slash = strrchr(vol_dir, '/');
-    if (slash && slash != vol_dir) {
-        *slash = '\0';
-    } else if (slash == vol_dir) {
-        vol_dir[1] = '\0';
-    } else {
-        snprintf(vol_dir, sizeof(vol_dir), ".");
-    }
-
-    int vdir_fd = open(vol_dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
-    if (vdir_fd >= 0) {
-        struct landlock_path_beneath_attr path_attr;
-        memset(&path_attr, 0, sizeof(path_attr));
-        path_attr.allowed_access =
-            LANDLOCK_ACCESS_FS_READ_FILE |
-            LANDLOCK_ACCESS_FS_WRITE_FILE |
-            LANDLOCK_ACCESS_FS_READ_DIR;
-        if (abi >= 3) {
-            path_attr.allowed_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
-        }
-        path_attr.parent_fd = vdir_fd;
-
-        if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &path_attr, 0) < 0) {
-            fprintf(stderr, "arcum-landlock: add_rule volume parent failed: %s\n", strerror(errno));
-            close(vdir_fd);
-            close(ruleset_fd);
-            return -1;
-        }
-        close(vdir_fd);
-    } else {
-        /* It is never safe to continue with a missing volume rule. */
-        fprintf(stderr, "arcum-landlock: cannot open volume parent: %s\\n", strerror(errno));
+    /* Permit READ/WRITE/TRUNCATE only on the actual encrypted volume
+     * inode. All writes in volume_put() are in-place; no directory
+     * creation/rename is needed by an armed broker. Do not grant the
+     * entire parent directory (often /tmp) write privileges. */
+    int vol_fd = open(volume_path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    if (vol_fd < 0) {
+        fprintf(stderr, "arcum-landlock: cannot open encrypted volume: %s\n", strerror(errno));
         close(ruleset_fd);
         return -1;
     }
+    struct stat vol_stat;
+    if (fstat(vol_fd, &vol_stat) != 0 || !S_ISREG(vol_stat.st_mode)) {
+        fprintf(stderr, "arcum-landlock: volume must be regular file\n");
+        close(vol_fd);
+        close(ruleset_fd);
+        errno = EINVAL;
+        return -1;
+    }
+    struct landlock_path_beneath_attr vol_rule;
+    memset(&vol_rule, 0, sizeof vol_rule);
+    vol_rule.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE |
+                              LANDLOCK_ACCESS_FS_WRITE_FILE;
+    if (abi >= 3) vol_rule.allowed_access |= LANDLOCK_ACCESS_FS_TRUNCATE;
+    vol_rule.parent_fd = vol_fd;
+    if (syscall(__NR_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH,
+                &vol_rule, 0) != 0) {
+        fprintf(stderr, "arcum-landlock: volume rule failed: %s\n", strerror(errno));
+        close(vol_fd);
+        close(ruleset_fd);
+        return -1;
+    }
+    close(vol_fd);
 
     /* The broker re-hashes the policy on every command. Its path may be
      * outside the executable, runtime and volume directories. Grant READ
@@ -174,13 +168,13 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
     }
     int policy_fd = open(policy_path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
     if (policy_fd < 0) {
-        fprintf(stderr, "arcum-landlock: cannot open policy: %s\\n", strerror(errno));
+        fprintf(stderr, "arcum-landlock: cannot open policy: %s\n", strerror(errno));
         close(ruleset_fd);
         return -1;
     }
     struct stat policy_stat;
     if (fstat(policy_fd, &policy_stat) != 0 || !S_ISREG(policy_stat.st_mode)) {
-        fprintf(stderr, "arcum-landlock: policy must be a regular file\\n");
+        fprintf(stderr, "arcum-landlock: policy must be a regular file\n");
         close(policy_fd);
         close(ruleset_fd);
         errno = EINVAL;
@@ -192,7 +186,7 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
     policy_rule.parent_fd = policy_fd;
     if (syscall(__NR_landlock_add_rule, ruleset_fd,
                 LANDLOCK_RULE_PATH_BENEATH, &policy_rule, 0) < 0) {
-        fprintf(stderr, "arcum-landlock: policy read rule failed: %s\\n", strerror(errno));
+        fprintf(stderr, "arcum-landlock: policy read rule failed: %s\n", strerror(errno));
         close(policy_fd);
         close(ruleset_fd);
         return -1;
@@ -258,6 +252,6 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
     }
 
     close(ruleset_fd);
-    fprintf(stderr, "arcum-landlock: filesystem restricted to runtime and volume\n");
+    fprintf(stderr, "arcum-landlock: filesystem restricted to runtime, volume inode and read-only policy\n");
     return 0;
 }
