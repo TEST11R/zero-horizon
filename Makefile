@@ -25,11 +25,11 @@ $(BIN):
 $(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c src/seal.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c src/seal.c
 
-$(BIN)/arcum-broker: src/broker.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/broker.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c $(LDFLAGS)
+$(BIN)/arcum-broker: src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c $(LDFLAGS)
 
-$(BIN)/arcum-broker-test: src/broker.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c $(LDFLAGS)
+$(BIN)/arcum-broker-test: src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c $(LDFLAGS)
 
 $(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c $(LDFLAGS)
