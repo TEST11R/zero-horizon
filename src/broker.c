@@ -245,6 +245,16 @@ static void handle(int cfd, char *line) {
         snprintf(cmd, sizeof cmd, "%s", line);
     }
     char resp[700000];
+    /* The local socket is accessible to post-arm host root even with
+     * mode 0600. Signed UNLOCK alone is not channel authentication:
+     * the SESSION public key/measurement are unauthenticated on this
+     * transport. Refuse plaintext and key release in production until
+     * a pinned, owner-authenticated channel is implemented. */
+    if (!arcum_rpc_command_allowed(g_profile, cmd)) {
+        snprintf(resp, sizeof resp, "ERR owner-channel-required\\n");
+        send(cfd, resp, strlen(resp), MSG_NOSIGNAL);
+        return;
+    }
     if (strcmp(cmd, "STATUS") == 0 || strcmp(cmd, "MEASURE") == 0) {
         char meas[65];
         if (measurement_hex(meas) != 0) halt_now(cfd, "measure");
