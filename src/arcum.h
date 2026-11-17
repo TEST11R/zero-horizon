@@ -147,6 +147,22 @@ int arcum_channel_open(struct arcum_channel *s, const uint8_t *frame,
                        size_t frame_len, uint8_t *plain, size_t capacity,
                        size_t *written);
 void arcum_channel_clear(struct arcum_channel *s);
+/* Explicit two-party signed handshake on an existing connected socket.
+ * Caller provides OUT-OF-BAND pinned peer identity and local signing key.
+ * Never use before arming in an untrusted-root environment; broker signing
+ * key and returned channel state belong in protected memory.
+ * Not yet wired to production broker, so readiness remains false. */
+int arcum_handshake_owner(int fd, const uint8_t owner_priv[32],
+                          const uint8_t owner_pub[32],
+                          const uint8_t pinned_broker_pub[32],
+                          const char *expected_measurement,
+                          struct arcum_channel *out);
+int arcum_handshake_broker(int fd, const uint8_t broker_priv[32],
+                           const uint8_t broker_pub[32],
+                           const uint8_t pinned_owner_pub[32],
+                           const char *local_measurement,
+                           struct arcum_channel *out);
+
 /* Experimental binary AF_UNIX framing only; not enabled in production. */
 int arcum_channel_socket_send(int fd, struct arcum_channel *s,
                               const uint8_t *plain, size_t n);
