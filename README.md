@@ -73,6 +73,7 @@ Distinguish a successful test execution from a successful security result. A tes
 - **2026-11-17 audit tooling extension (branch):** Added `scripts/audit-root-boundary.py`, a read-only root-side JSON collector for proc maps/environ, invalid-address process_vm_readv, and signal-zero. Sandbox prototype on Linux 6.18.57 against unprotected sleep showed proc readable, signal-zero permitted, process_vm_readv ENOSYS; NOT RUN against Arcum broker. This does not validate production protection. Next: run against stock host and sealed broker, then controlled BPF detach experiments. Residual: no BPF/AppArmor teardown coverage; preserve existing gate and seal. See T-026.
 - **2026-11-17 BPF pin inventory extension (branch):** Added `scripts/inventory-bpf-seal.py` for read-only inspection of the `sealed` and `pids` pins. This is inventory, not BPF self-protection. The current sandbox has no `/sys/fs/bpf/arcum` and no `bpftool`; controlled map-update and detach tests remain BLOCKED here. Next: run against the T-025 guest or a stock distro host with a live seal; capture bpftool/map/link IDs, then test adversarial update and detach in a disposable guest. Existing production claims unchanged.
 - **2026-11-17 map-integrity decision:** T-029 proved that `BPF_MAP_FREEZE` alone is bypassable by privileged BPF program-side writes. T-030 demonstrated that `BPF_F_RDONLY_PROG` blocks this class of program write while freeze stops syscall writes. Both are required; neither prevents removal of the attached BPF LSM links. Branch implementation is pending a broker-level regression on a capable host.
+- **2026-11-17 CI validation attempt:** The new Ubuntu 22.04/24.04 GitHub Actions workflow started run [44153025992](https://github.com/TEST11R/arcum-zero/actions/runs/44153025992), but both jobs immediately reported failure before any runner or step appeared in the GitHub API. No compilation or regression test can be claimed from CI. GitHub job logs returned BlobNotFound. Status is BLOCKED/NOT RUN for build validation, not a C code failure; investigate Actions runner allocation/billing/settings separately.
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
@@ -450,6 +451,18 @@ Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) 
 - **Interpretation:** Read-only access remains possible for this program type on this kernel. LSM verifier and attachment require separate testing.
 - **Residual risk / follow-up:** Repeat the full LSM broker seal tests using the modified `src/seal.c`.
 - **Evidence:** `tryouts/2026-11-17/bpf-map-hardening-sandbox.log`; production selfcheck source `src/seal.c`.
+
+### T-032 — GitHub Actions Ubuntu build matrix attempt (2026-11-17)
+
+- **Target:** GitHub-hosted `ubuntu-22.04` and `ubuntu-24.04` workflow matrix for the private Arcum Zero repository, commit `46c1b40`.
+- **Threat/action tested:** Whether the new build workflow can compile the repository and execute disposable BPF regression probes on hosted runners.
+- **Method:** Added `.github/workflows/bpf-regression.yml` and observed pull-request workflow run 44153025992 using GitHub's Actions API.
+- **Expected result:** Runner starts checkout and build; BPF probes report PASS, FAIL or BLOCKED.
+- **Observed result:** Run 44153025992 completed `failure` in approximately three seconds. Both jobs have `runner_name=""`, `steps=[]`, status completed/failure. Log-download endpoint returned `BlobNotFound`. No compilation or BPF test step was executed.
+- **Verdict:** BLOCKED for automated compilation/regression; NOT RUN for actual build and BPF probes. No inference about C code correctness.
+- **Interpretation:** This is a runner-allocation/infrastructure failure or other pre-execution Actions failure. The available API evidence does not identify the root cause.
+- **Residual risk / follow-up:** Resolve GitHub Actions availability, billing/usage or workflow eligibility and rerun on real runners. Continue manual disposable-map probes in the meantime.
+- **Evidence:** [GitHub Actions run 44153025992](https://github.com/TEST11R/arcum-zero/actions/runs/44153025992); associated jobs 134286183162 and 134286183721.
 
 ## Engineering Rules (software-only)
 
