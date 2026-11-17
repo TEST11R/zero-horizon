@@ -14,7 +14,7 @@ $(BIN)/arcum-bpf-freeze: tests/bpf-map-freeze.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ tests/bpf-map-freeze.c
 
 $(BIN)/arcum-seal-try: src/seal_try.c src/seal.c src/util.c | $(BIN)
-	$(CC) $(CFLAGS) -static -o $@ src/seal_try.c src/seal.c src/util.c
+	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -o $@ src/seal_try.c src/seal.c src/util.c
 
 $(BIN)/arcum-guest-boot: src/guest_boot.c | $(BIN)
 	$(CC) $(CFLAGS) -static -o $@ src/guest_boot.c
