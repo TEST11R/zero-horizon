@@ -3,7 +3,7 @@ CFLAGS ?= -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
 LDFLAGS ?= -ldl
 BIN := bin
 
-.PHONY: all test test-portable test-auth-lab clean
+.PHONY: all test test-portable test-auth-lab test-volume-integrity clean
 
 all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test
 
@@ -95,6 +95,12 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-handshake-mitm-test
 	$(BIN)/arcum-owner-auth-cli-test
 	$(BIN)/arcum-landlock-layout-test
+
+# Isolated encrypted-volume index authentication regression. This uses
+# the actual Arcum storage and AES-GCM implementation, which requires
+# memfd_secret; exit 77 means the kernel feature is unavailable.
+test-volume-integrity: $(BIN)/arcum-volume-index-integrity-test
+	$(BIN)/arcum-volume-index-integrity-test
 
 # Actual arcum-broker-test and arcum-owner executables with ephemeral
 # secretmem identity, no production arm or BPF privilege required.
