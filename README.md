@@ -45,7 +45,7 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, twenty-sixth implementation revision (production owner channel on the sealed guest)
+## Checkpoint — 2026-11-18, twenty-seventh implementation revision (Builder 2 production channel plus exact receipt and label hardening)
 
 - **Stage:** production arm is no longer a hard `owner-channel-required` stop. The broker generates an ephemeral Ed25519 identity in a closed-fd `memfd_secret` page, publishes only the public pin and measurement, refuses every plaintext production command, and serves `SESSION`/`UNLOCK` only after `arcum_handshake_broker`. A Debian 6.1 guest reached `KEY_HELD` on that path (T-059). This host is still not a sealed environment. No Firecracker microVM was started. The owner private key used by the harness was a file on the guest disk.
 - **Completed:**
@@ -54,6 +54,10 @@ Distinguish a successful test execution from a successful security result. A tes
   - BPF map freeze runs before the AppArmor transition. Under the enforcing profile, `bpf(2)` returned `EPERM` and `seal_arm` could not freeze (first T-059 attempt). After the reorder, the daemon logged `map state frozen` and then entered the profile.
   - Landlock exact-inode policy outside `/run` (`/arcum/policy.manifest`, `/vol/volume`) restricted the guest broker.
   - Host `make test-portable` and `make test-auth-lab` passed on this sandbox, including the forked handshake, the relay substitution test, and the lab broker/owner STATUS fixture. Two handshake tests had omitted `arcum_crypto_init()` and segfaulted on the real `dlopen` crypto; that call was added. They are not a production seal.
+- **Parallel builder continuation from commit `df01d2e` (T-060):** New branch `engineering/owner-reply-validation-20261118` retains T-059's authenticated production owner handshake and the Debian 6.1 guest evidence. Found that `arcum-owner auth-unlock` accepted any reply starting with `OK` (including `OKAY`) and parsed `SESSION` with permissive `strstr/sscanf`. Added `src/owner_reply.c` to require the exact length-delimited SESSION grammar with the owner's expected 64-lowercase-hex measurement and the exact `OK state=KEY_HELD\\n` unlock receipt, and to reject hidden NUL or trailing bytes. `src/owner.c` now signs only the independently expected measurement and cleanses owner network and ephemeral-key buffers on return. `tests/owner-reply-test.c` is wired to `make test-portable` and the full runner. The **exact committed** parser and test source blobs (`10246ebbf845102b219732c7687e7ac3e59768df`, `cdc720d649708886389823c6a002965bbd302930`) were compiled locally on Linux 6.18.57 with GCC 14.2.0 `-Wall -Wextra -Werror -Wpedantic -fsanitize=undefined` and PASS, exit 0 without sanitizer diagnostics. Complete production owner CLI has NOT RUN here after these changes.
+- **Plaintext residual reduction (T-061):** Production `serve_production()` now explicitly wipes its 8192-byte decrypted request buffer after every connection-frame handling attempt (including invalid/failed receives), rather than leaving PUT's plaintext hex string on the ordinary stack. `handle()` wipes the used plaintext GET response bytes immediately after the encrypted send attempt. IMPLEMENTED in source; no live broker memory-scrape test has run. This is defense-in-depth and cannot withstand a root adversary that regains ptrace at the moment of processing.
+- **Exact AppArmor readback (T-062):** The earlier `arcum_apparmor_apply()` used prefix `strncmp` plus unrestricted `strstr("(enforce)")`, which could accept a different profile label. `arcum_apparmor_label_enforcing(current,n,"arcum-broker")` now requires the exact profile and enforce mode with read()-supplied byte length; it permits at most one final NUL (observed via `/proc/self/attr/current` returning `kernel\\x00` locally) and rejects hidden NUL suffixes, complain/unconfined labels or extra tokens. Portable `tests/apparmor-label-test.c` is integrated. Source-equivalent pure label validation passed locally with GCC UBSan; actual repo-linked test and live AppArmor profile transition NOT RUN after this change. See `tryouts/2026-11-18/owner-reply-apparmor-buffer-evidence.log`.
+- **Builder coordination:** T-059 was performed by Builder 2 on a QEMU guest with an owner private key file inside that guest; do not misrepresent it as remote-owner enrollment, a jailed Firecracker box, a stock-host sealed boundary, or evidence that T-060–T-062 have executed on the sealed guest. This continuation uses a separate draft branch to prevent concurrent builder commits from being overwritten.
 - **Outstanding:**
   - This host (`6.12.8+`, `CONFIG_SECURITY` off) still cannot seal. `production_capable` stays false here.
   - Outer-host root can read the QEMU guest's RAM. The guest is not a Firecracker jail.
@@ -133,6 +137,38 @@ Previous revision, kept as history:
 ## Tryouts (Tested Methods and Results)
 
 Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) userspace, kernel `6.12.8+` `#1 SMP` x86_64, `/dev/kvm` present, KVM API 12, nested VMX (`hypervisor` flag set). uid 0. `securityfs` mount and `bpffs` mount return `EPERM`. `apt-get update` fails with `setgroups (Operation not permitted)`. Not a stock cloud image. Do not generalize.
+
+### T-062 — Counted AppArmor enforce-profile readback, exact identity (2026-11-18)
+
+- **Environment:** Linux 6.18.57 x86_64 sandbox, GCC 14.2.0; local kernel `/proc/self/attr/current` returned `kernel\\x00` (seven bytes). No actual `arcum-broker` AppArmor profile transition or hostile-root kernel enforcement ran.
+- **Threat/expected:** Kernel readback must prove the **exact** intended profile `arcum-broker (enforce)`, not a prefix-compatible `arcum-broker-backdoor (enforce)`, complain mode, extra suffix or hidden NUL extension. If the kernel includes one terminal NUL in read bytes, that legitimate format must not fail.
+- **Implementation/method:** Replaced prefix/substring verification in `src/apparmor.c` with `arcum_apparmor_label_enforcing(label,read_byte_count,profile)` checking exact profile and literal enforce mode, bounded to 512 bytes. Permits whitespace and one terminal NUL but rejects unexpected bytes, prefix profiles, stacked hats, complain mode and hidden-NUL suffix. Added portable `tests/apparmor-label-test.c`, Makefile integration and full test-runner check. Compiled and ran a source-equivalent extracted pure helper and negative-case suite with `gcc -Wall -Wextra -Werror -Wpedantic -std=c11 -O1 -g -fsanitize=undefined -fno-omit-frame-pointer`.
+- **Observed:** `PASS exact AppArmor profile/enforce-mode readback (no prefix confusion)`, exit 0, no UBSan diagnostics. The local `kernel\\x00` readback confirms procattr may include terminal NUL; it is **not** evidence of an Arcum enforcing profile.
+- **Verdict:** PASS for source-equivalent pure label parser; IMPLEMENTED actual source; NOT RUN for full-repo linked binary, AppArmor profile load, production rearm or root attack. Full T-059 guest pass is historical and does not validate this parser revision.
+- **Residuals and cure:** Re-run `make test-portable` and the real Debian/Ubuntu guest with the updated parser; require exact enforce label. AppArmor cannot guarantee security if the host root can unload/reconfigure policy or disable other outward controls.
+- **Evidence:** `src/apparmor.c`, `tests/apparmor-label-test.c`, `docs/ARMING.md`, `tryouts/2026-11-18/owner-reply-apparmor-buffer-evidence.log`.
+
+### T-061 — Wipe post-dispatch production request and GET response stack buffers (2026-11-18)
+
+- **Target:** Actual `src/broker.c` production `serve_production()` and `handle()`, starting from Builder 2's `df01d2e` authenticated channel.
+- **Finding:** After encrypted PUT/GET operations, decrypted command hex strings and plaintext GET reply hex remained in ordinary stack buffers after scope exit. `memfd_secret` storage for the DEK does not erase these ordinary-memory residuals.
+- **Method:** Always call `arcum_cleanse(cmd,sizeof cmd)` after production receive/dispatch (and failed/malformed reads); explicitly wipe the `n+1` bytes of plaintext GET response after sending through the encrypted socket channel. Do not change the wire protocol or signed unlock semantics.
+- **Expected:** Shorter residual lifetime for command and object plaintext, with no new privilege granted and no key release when the seal is unavailable.
+- **Observed:** Source changes committed. This container does not have the entire private repository checkout or the enforcing guest used for T-059; no complete broker binary, trace scrape or byte-level runtime memory inspection was executed after this patch.
+- **Verdict:** IMPLEMENTED, NOT RUN for broker runtime or confidentiality claim. A root who can regain ptrace during processing may still read active data.
+- **Cause/cure:** An AEAD-protected socket only encrypts the transport; it does not automatically wipe C stack request and response buffers. Explicitly cleanse at end of each operation; measure actual compiler/runtime behavior on supported hosts.
+- **Evidence:** `src/broker.c`, `tryouts/2026-11-18/owner-reply-apparmor-buffer-evidence.log`.
+
+### T-060 — Exact authenticated SESSION and UNLOCK receipt grammar (2026-11-18)
+
+- **Environment:** Linux 6.18.57 x86_64, GCC 14.2.0; owner parser and standalone portable regression. Base Git commit `df01d2e92008784c8907f599f44e623b24fb2967`.
+- **Threat/expected:** A validly authenticated but misleading reply must not be accepted as successful key release. `strncmp(resp,"OK",2)==0` permitted `OKAY`, bare `OK` and truncated success. `strstr/sscanf` for SESSION was ambiguous and ignored hidden suffixes.
+- **Implementation:** New `src/owner_reply.c` verifies canonical `OK pub=<64 lowercase hex> measurement=<64 lowercase hex>\\n` length and expected pinned measurement, output cleared on error; requires exact `OK state=KEY_HELD\\n` UNLOCK receipt. The actual `arcum-owner auth-unlock` uses counted encrypted channel responses and refuses embedded NUL, unexpected output, and noncanonical replies. It signs only the pretrusted expected measurement and cleanses key/buffer temporaries. `tests/owner-reply-test.c` added to portable/full test targets.
+- **Expected:** Canonical replies accepted; malformed, duplicate, truncated, forged success prefixes, wrong measurement, bad hex, trailing data and hidden NUL bytes rejected.
+- **Observed:** Exact committed blob hash for `src/owner_reply.c`: `10246ebbf845102b219732c7687e7ac3e59768df`; exact test blob `cdc720d649708886389823c6a002965bbd302930`. Both local copies matched GitHub with `git hash-object` and compiled with `gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11 -fsanitize=undefined -fno-omit-frame-pointer`. Test output: `PASS strict owner SESSION and UNLOCK reply parsing: canonical only`, exit 0, no UBSan diagnostics.
+- **Verdict:** PASS for exact new parser and portable test source. NOT RUN for linked production `arcum-owner`, full `make test-portable`, signed unlock against a live sealed guest, or external-owner custody.
+- **Cause/cure / residual:** AEAD authenticates message origin, not semantics. Replace prefix-based success with counted canonical grammar. Remote owner enrollment and host-root BPF-link detach resistance remain outstanding.
+- **Evidence:** `src/owner_reply.c`, `src/owner.c`, `tests/owner-reply-test.c`, `tryouts/2026-11-18/owner-reply-apparmor-buffer-evidence.log`.
 
 ### T-059 — Production owner channel, AppArmor enforce, frozen seal, guest KEY_HELD
 
