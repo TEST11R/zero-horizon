@@ -9,6 +9,8 @@
 #include "arcum.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <linux/landlock.h>
 #include <linux/prctl.h>
@@ -175,6 +177,35 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
     struct stat policy_stat;
     if (fstat(policy_fd, &policy_stat) != 0 || !S_ISREG(policy_stat.st_mode)) {
         fprintf(stderr, "arcum-landlock: policy must be a regular file\n");
+        close(policy_fd);
+        close(ruleset_fd);
+        errno = EINVAL;
+        return -1;
+    }
+    /* Landlock path grants are additive. If either protected file lives
+     * below the broadly writable runtime tree, the runtime rule would
+     * silently override its exact-inode restrictions. Refuse that
+     * layout rather than misrepresent policy or volume isolation.
+     * Canonical paths also detect traversal through symlinked parents. */
+    char runtime_real[PATH_MAX], policy_real[PATH_MAX], volume_real[PATH_MAX];
+    if (!realpath(runtime_dir, runtime_real) ||
+        !realpath(policy_path, policy_real) ||
+        !realpath(volume_path, volume_real)) {
+        fprintf(stderr, "arcum-landlock: cannot canonicalize isolation paths: %s\n",
+                strerror(errno));
+        close(policy_fd);
+        close(ruleset_fd);
+        return -1;
+    }
+    const size_t runtime_len = strlen(runtime_real);
+    const int policy_under = strncmp(policy_real, runtime_real, runtime_len) == 0 &&
+                             (policy_real[runtime_len] == '/' || policy_real[runtime_len] == 0);
+    const int volume_under = strncmp(volume_real, runtime_real, runtime_len) == 0 &&
+                             (volume_real[runtime_len] == '/' || volume_real[runtime_len] == 0);
+    const int same_inode = vol_stat.st_dev == policy_stat.st_dev &&
+                           vol_stat.st_ino == policy_stat.st_ino;
+    if (policy_under || volume_under || same_inode) {
+        fprintf(stderr, "arcum-landlock: policy/volume overlaps writable runtime or each other\n");
         close(policy_fd);
         close(ruleset_fd);
         errno = EINVAL;
