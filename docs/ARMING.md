@@ -13,6 +13,18 @@
 
 `--expect` is required for a real deployment. Without it the owner signs whatever measurement the broker presents, which is exactly what a substituted broker would want.
 
+## Dedicated full-binary authenticated lab integration test
+
+On a supported Ubuntu/Debian host with a working `memfd_secret` kernel feature, run:
+
+```sh
+make test-auth-lab
+```
+
+This builds the actual `arcum-broker`, `arcum-broker-test` and `arcum-owner` binaries and executes `tests/run-auth-lab.sh` with its own disposable volume and identity. It verifies binary-only authenticated STATUS, rejects plaintext STATUS/SESSION, rejects substituted broker pins and measurements, then verifies a healthy retry. An unavailable kernel secretmem feature returns exit code 77 (BLOCKED) only for recognized kernel errors; unrelated failures are FAIL. No real production arming, key release, BPF seal, or Firecracker is involved. It should be run on both Ubuntu 22.04 and 24.04 when runner access is restored.
+
+The shell runner itself passed `bash -n` against its exact GitHub source hash (T-054), but **the full test has not run in this sandbox** because the complete private repository checkout is unavailable. Do not infer real-binary success from shell syntax alone.
+
 ## Test-only authenticated owner and broker executable path
 
 The actual `arcum-broker-test` and `arcum-owner` sources now contain an **experimental lab-only** authenticated STATUS path. It is behind `ARCUM_TEST_HOOKS`, so the normal production broker does **not** load this feature and the production readiness gate remains false.
