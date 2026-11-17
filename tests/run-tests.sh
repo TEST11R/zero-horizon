@@ -89,6 +89,10 @@ echo "== owner channel canonical challenge transcript =="
 "$BIN/arcum-owner-channel-test" | grep -q "PASS channel transcript"
 pass "owner session transcript deterministic and challenge-bound (signature not yet implemented)"
 
+echo "== encrypted binary AF_UNIX transport regression =="
+"$BIN/arcum-channel-socket-test" | grep -q "PASS authenticated AF_UNIX frame transport"
+pass "binary AF_UNIX frames reject tamper, truncation, oversize and reassemble split writes"
+
 echo "== full isolated signed-handshake + AEAD exchange =="
 "$BIN/arcum-handshake-simulation" | grep -q "PASS full isolated authenticated-channel exchange"
 pass "pinned Ed25519 proofs, ECDH, directional AEAD; fake key and replay rejected"
