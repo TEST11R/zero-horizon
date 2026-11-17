@@ -2,6 +2,7 @@
  * with a literal enforce-mode suffix. No securityfs or root needed. */
 #include "arcum.h"
 #include <stdio.h>
+#include <string.h>
 
 #define EXPECT(label, profile, want) do { \
     const char *text = (label); \
