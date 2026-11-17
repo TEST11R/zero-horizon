@@ -89,6 +89,10 @@ echo "== owner channel canonical challenge transcript =="
 "$BIN/arcum-owner-channel-test" | grep -q "PASS channel transcript"
 pass "owner session transcript deterministic and challenge-bound (signature not yet implemented)"
 
+echo "== real owner auth-status client against test socket listener =="
+"$BIN/arcum-owner-auth-cli-test" | grep -q "PASS owner CLI auth-status"
+pass "owner auth client verifies pinned broker and rejects fake identity/measurement"
+
 echo "== active hostile AF_UNIX relay transcript substitution =="
 "$BIN/arcum-handshake-mitm-test" | grep -q "PASS active AF_UNIX relay"
 pass "active relay cannot substitute broker ephemeral, challenge, owner signature"
