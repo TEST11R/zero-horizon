@@ -28,8 +28,11 @@ Object-centric rule: name the asset, every path that can reach it, and the contr
 
 ## `broker.sock`
 
-- Unix stream socket, mode `0600`, under the runtime directory mode `0700`.
-- Root ignores mode bits. The socket is an access path. Unlock payloads on it are session-wrapped, not raw DEKs. A tracer on either endpoint can still see what that process copies into ordinary memory.
+- Unix stream socket, mode `0600`, under runtime directory mode `0700`. **Host root bypasses those mode bits.**
+- Previously, any connected client could send `GET` after unlock and receive plaintext, or `PUT` to change objects. Neither was independently owner-authenticated. `SESSION` returns an unauthenticated ephemeral public key and measurement, so a fake endpoint can potentially substitute its key during owner unlock.
+- **Current branch:** Production RPC `GET`, `PUT`, `UNLOCK` are denied, and production arming itself is disabled pending an authenticated pinned-key session channel. Lab mode retains old behavior only for testing.
+- Required controls: pre-pinned broker signing identity provisioned before adversarial root, fresh challenge proof, AEAD-protected request/response, replay defense, and matching server/client key confirmation. No claim of protection until independently tested.
+
 
 ## `policy and image`
 
