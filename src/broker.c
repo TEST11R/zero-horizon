@@ -821,6 +821,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) snprintf(g_profile, sizeof g_profile, "%s", argv[++i]);
         else if (strcmp(argv[i], "--self") == 0 && i + 1 < argc) snprintf(g_self, sizeof g_self, "%s", argv[++i]);
         else if (strcmp(argv[i], "--supervise") == 0) g_supervise = 1;
+#ifdef ARCUM_TEST_HOOKS
+        else if (strcmp(argv[i], "--auth-test") == 0) g_auth_test = 1;
+#endif
         else if (strcmp(argv[i], "--ed-pub") == 0 && i + 1 < argc) ed = argv[++i];
         else if (strcmp(argv[i], "--x-pub") == 0 && i + 1 < argc) xpub = argv[++i];
         else if (argv[i][0] != '-' && !cmd) cmd = argv[i];
