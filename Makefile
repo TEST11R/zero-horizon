@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test test-portable test-auth-lab clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test
+
+$(BIN)/arcum-landlock-layout-test: tests/landlock-layout-test.c src/landlock.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/landlock-layout-test.c src/landlock.c
 
 $(BIN)/arcum-landlock-path-test: tests/landlock-path-test.c src/landlock.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/landlock-path-test.c src/landlock.c
@@ -78,7 +81,7 @@ $(BIN)/arcum-paths: src/paths.c | $(BIN)
 
 # No KVM, BPF LSM, AppArmor, bpffs, or root required.
 # Run these fast regressions before privileged/hardware-dependent tests.
-test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test
+test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test
 	$(BIN)/arcum-rpc-policy-test
 	$(BIN)/arcum-owner-channel-test
 	$(BIN)/arcum-owner-auth-test
@@ -88,6 +91,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-secure-handshake-test
 	$(BIN)/arcum-handshake-mitm-test
 	$(BIN)/arcum-owner-auth-cli-test
+	$(BIN)/arcum-landlock-layout-test
 
 # Actual arcum-broker-test and arcum-owner executables with ephemeral
 # secretmem identity, no production arm or BPF privilege required.
