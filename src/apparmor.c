@@ -23,7 +23,7 @@
 int arcum_apparmor_label_enforcing(const char *label, const char *profile) {
     if (!label || !profile || !*profile) return 0;
     size_t len = strlen(profile);
-    if (strpbrk(profile, " \\t\\r\\n()") != NULL ||
+    if (strpbrk(profile, " \t\r\n()") != NULL ||
         strncmp(label, profile, len) != 0 || label[len] != ' ')
         return 0;
     const char *mode = label + len + 1;
@@ -31,8 +31,8 @@ int arcum_apparmor_label_enforcing(const char *label, const char *profile) {
     if (strncmp(mode, expected, sizeof expected - 1) != 0)
         return 0;
     mode += sizeof expected - 1;
-    while (*mode == ' ' || *mode == '\\t' ||
-           *mode == '\\r' || *mode == '\\n')
+    while (*mode == ' ' || *mode == '\t' ||
+           *mode == '\r' || *mode == '\n')
         mode++;
     return *mode == 0;
 }
