@@ -1,5 +1,11 @@
 # Threat model
 
+## Newly confirmed protocol threat — unauthorized local broker commands
+
+Host root can connect to a mode-`0600` AF_UNIX broker socket. The v1 `GET` and `PUT` handlers did not authenticate the caller after signed unlock; the owner may authenticate its *unlock authorization* but did not authenticate the broker's SESSION identity. Substituting a fake ephemeral session key and copying an expected measurement can undermine key release. T-035 explicitly tests the production deny policy, not a complete authenticated channel.
+
+The engineering branch now rejects production `GET`, `PUT`, `UNLOCK` and refuses `arm` / `daemon` in production until an authenticated owner channel is implemented. That means there is no working production key release in this branch. Lab crypto and earlier historical production-guest tests remain useful but are not security evidence for production readiness.
+
 ## In scope
 
 A person who becomes root on this kernel after arming, who does not have the owner's private keys, and who does not have a kernel exploit. They may use ptrace, `/proc`, `process_vm_readv`, signals, ordinary file reads, and the kernel's existing device nodes.
