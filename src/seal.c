@@ -992,7 +992,8 @@ int arcum_seal_selfcheck(void) {
     int btf_ok = selfcheck_btf(&tgid_off, &ptrace_id, &kill_id, &kflag_off) == 0;
 
     int socket_ok = 0;
-    int run_unsealed = -1, run_sealed = -1, run_other = -1;
+    int run_unsealed = -1, run_sealed = -1, run_other = -1, run_frozen = -1;
+    int freeze_ok = 0;
     int run_errno = 0;
     int map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, BPF_F_RDONLY_PROG);
     char log[2048];
@@ -1023,6 +1024,18 @@ int arcum_seal_selfcheck(void) {
             if (run_errno == 0 &&
                 (bpf_map_update(map_fd, &key, &val, 0) != 0 || test_run_retval(prog, &run_other) != 0))
                 run_errno = errno;
+            /* Both controls are required: BPF_F_RDONLY_PROG constrains
+             * program writes; BPF_MAP_FREEZE constrains syscall writes. */
+            val = 1;
+            if (run_errno == 0 && bpf_map_update(map_fd, &key, &val, 0) == 0 &&
+                bpf_map_freeze(map_fd) == 0) {
+                uint32_t readback = 0;
+                int refused = bpf_map_update(map_fd, &key, &val, 0);
+                int denied = refused < 0 && errno == EPERM;
+                freeze_ok = denied &&
+                    bpf_map_lookup(map_fd, &key, &readback) == 0 && readback == 1 &&
+                    test_run_retval(prog, &run_frozen) == 0 && run_frozen == 7;
+            }
         }
     }
     int lsm_errno = 0;
@@ -1033,12 +1046,12 @@ int arcum_seal_selfcheck(void) {
     if (lsm < 0) lsm_errno = errno;
     else close(lsm);
 
-    int ran = run_errno == 0 && run_unsealed == 3 && run_sealed == 7 && run_other == 3;
+    int ran = run_errno == 0 && run_unsealed == 3 && run_sealed == 7 && run_other == 3 && freeze_ok;
     fprintf(stderr,
             "seal-selfcheck jumps=%s btf=%s tgid_off=%d ptrace_id=%d kill_id=%d kflag_off=%d "
-            "socket=%s run=%d/%d/%d run_errno=%d lsm_errno=%d\n",
+            "socket=%s run=%d/%d/%d frozen=%d freeze_ok=%d run_errno=%d lsm_errno=%d\n",
             jumps_ok ? "ok" : "BAD", btf_ok ? "ok" : "BAD", tgid_off, ptrace_id, kill_id, kflag_off,
-            socket_ok ? "ok" : "BAD", run_unsealed, run_sealed, run_other, run_errno, lsm_errno);
+            socket_ok ? "ok" : "BAD", run_unsealed, run_sealed, run_other, run_frozen, freeze_ok, run_errno, lsm_errno);
     if (prog >= 0 && !ran && log[0]) fprintf(stderr, "seal-selfcheck verifier: %s\n", log);
 
     if (prog >= 0) close(prog);
