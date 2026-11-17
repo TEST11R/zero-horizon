@@ -139,6 +139,10 @@ int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);
+#ifdef ARCUM_LINK_TESTING
+/* Only present in arcum-seal-try, never in production broker. */
+int arcum_seal_test_ptrace_link_id(uint32_t *out);
+#endif
 int arcum_landlock_available(void);
 int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path);
 int arcum_apparmor_available(void);
