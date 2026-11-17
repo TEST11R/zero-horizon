@@ -1,4 +1,4 @@
-/* Owner-to-broker authorization proof, experimental and not network-wired.
+/* Owner-to-broker authorization proof, used by signed production channel.
  *
  * The broker must verify this proof against the owner's Ed25519 public key
  * already pinned in the encrypted volume header. The owner must FIRST
