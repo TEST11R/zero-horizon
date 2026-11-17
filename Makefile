@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test
+
+$(BIN)/arcum-owner-channel-test: tests/owner-channel-test.c src/owner_channel.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-channel-test.c src/owner_channel.c
 
 $(BIN)/arcum-rpc-policy-test: tests/rpc-policy-test.c src/rpc_policy.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/rpc-policy-test.c src/rpc_policy.c
