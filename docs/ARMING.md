@@ -19,7 +19,7 @@ The branch includes four standalone test binaries from `make`:
 `arcum-owner-channel-test` (signed broker identity and substituted-key tests),
 `arcum-owner-auth-test` (owner proof binding both ephemeral session keys),
 `arcum-channel-frame-test` (AEAD, sequence, byte-by-byte tamper and empty-frame checks),
-and `arcum-handshake-simulation` (combined Ed25519, X25519 and authenticated request/reply exchange).
+and `arcum-handshake-simulation` (combined Ed25519, X25519 and authenticated request/reply exchange), plus `arcum-channel-socket-test` (real AF_UNIX SOCK_STREAM binary framing and negative transport cases).
 
 These tests exercise cryptographic primitives only. They do not create an authenticated AF_UNIX service. The socket's original legacy handlers remain available only in `lab`; **all** legacy production RPC commands are denied, including `SESSION` and `ZERO` (T-042). Production arm remains disabled until the broker identity can be pinned before hostile root, its private key remains protected after arming, and both sides run a verified authenticated channel with encrypted commands and responses.
 
