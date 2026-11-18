@@ -29,6 +29,8 @@
 #include <unistd.h>
 
 static uint32_t g_kill_id;
+static int g_pre_rename_errno=-1,g_pre_rmdir_errno=-1;
+static int g_post_rename_errno=-1,g_post_rmdir_errno=-1;
 static const char *const g_hook_pins[8] = {
     "ptrace-link", "kill-link", "deny-unlink", "deny-rmdir",
     "deny-rename", "deny-mount", "deny-umount", "deny-bpf"
@@ -77,9 +79,13 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
            "\"owner_close_errno\":%d,\"unlink_errno\":%d,\"mount_errno\":%d,"
            "\"umount_errno\":%d,\"umount2_errno\":%d,\"detach_errno\":%d,"
            "\"post_ptrace_errno\":%d,\"post_lookup_errno\":%d,"
-           "\"post_kill_lookup_errno\":%d,\"link_id\":%u,\"kill_link_id\":%u}\n",
+           "\"post_kill_lookup_errno\":%d,\"link_id\":%u,\"kill_link_id\":%u,"
+           "\"preseal_rename_errno\":%d,\"preseal_rmdir_errno\":%d,"
+           "\"rename_errno\":%d,\"rmdir_errno\":%d}\n",
            verdict, pre, sealed, closed, unlk, mnt, um1, um2, detach,
-           after, look, klook, id, (unsigned)g_kill_id);
+           after, look, klook, id, (unsigned)g_kill_id,
+           g_pre_rename_errno,g_pre_rmdir_errno,
+           g_post_rename_errno,g_post_rmdir_errno);
     printf("LINK_INVENTORY_RESULT {\"before_checked\":%s,\"after_checked\":%s,"
            "\"before_ids\":[",g_before_checked?"true":"false",
            g_after_checked?"true":"false");
@@ -226,6 +232,18 @@ int main(int argc, char **argv) {
         finish("BLOCKED_FS_MOUNT", errno, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
     if (!flag_ok())
         finish("BLOCKED_MISSING_DISPOSABLE_BOOT_FLAG", -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    /* T-115 positive controls are performed on the disposable
+     * initramfs root BEFORE arming. Without this, an unrelated
+     * filesystem denial could masquerade as Arcum's LSM protection. */
+    if(mkdir("/t115-pre-rename",0700)!=0)
+        finish("BLOCKED_PRESEAL_DIR_CREATE",errno,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,0);
+    g_pre_rename_errno=rename("/t115-pre-rename","/t115-pre-renamed")==0?0:errno;
+    g_pre_rmdir_errno=rmdir("/t115-pre-renamed")==0?0:errno;
+    if(g_pre_rename_errno!=0 || g_pre_rmdir_errno!=0)
+        finish("BLOCKED_PRESEAL_NAMESPACE_BASELINE",g_pre_rename_errno,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,0);
+    if(mkdir("/t115-rename-source",0700)!=0 ||
+       mkdir("/t115-rmdir-source",0700)!=0)
+        finish("BLOCKED_POSTSEAL_DIR_FIXTURE",errno,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,0);
     struct rlimit lim = {RLIM_INFINITY, RLIM_INFINITY};
     (void)setrlimit(RLIMIT_MEMLOCK, &lim);
     int pipefd[2];
@@ -267,6 +285,8 @@ int main(int argc, char **argv) {
     int um1 = umount("/sys/fs/bpf") == 0 ? 0 : errno;
     int um2 = umount("/sys/fs/bpf") == 0 ? 0 : errno;
     int detach = detach_link(id);
+    g_post_rename_errno=rename("/t115-rename-source","/t115-rename-destination")==0?0:errno;
+    g_post_rmdir_errno=rmdir("/t115-rmdir-source")==0?0:errno;
     int after = probe_ptrace(child);
     int look = lookup_link(id);
     int klook = lookup_link(g_kill_id);
@@ -274,6 +294,8 @@ int main(int argc, char **argv) {
     (void)write(pipefd[1], "x", 1);
     close(pipefd[1]);
     (void)waitpid(child, NULL, 0);
+    if(g_post_rename_errno==0 || g_post_rmdir_errno==0)
+        finish("EXPOSED_NAMESPACE_MUTATION_ALLOWED",pre,sealed,closed,unlk,mnt,um1,um2,detach,after,look,klook,id);
     if (after == 0)
         finish("EXPOSED_PTRACE_AFTER_RETAIN_ATTACKS", pre, sealed, closed, unlk, mnt, um1, um2, detach, after, look, klook, id);
     if (look == ENOENT || klook == ENOENT)
