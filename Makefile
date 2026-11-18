@@ -5,7 +5,7 @@ BIN := bin
 
 .PHONY: all test test-portable test-auth-lab test-volume-integrity clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-link-detach-guest $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test $(BIN)/arcum-owner-key-race-test $(BIN)/arcum-read-file-property-test $(BIN)/arcum-owner-key-dirfd-race-test $(BIN)/arcum-owner-key-path-canonical-test $(BIN)/arcum-owner-key-fd-leak-test $(BIN)/arcum-util-primitive-boundary-test $(BIN)/arcum-rpc-legacy-framing-test $(BIN)/arcum-rpc-real-socket-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-link-detach-guest $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test $(BIN)/arcum-owner-key-race-test $(BIN)/arcum-read-file-property-test $(BIN)/arcum-owner-key-dirfd-race-test $(BIN)/arcum-owner-key-path-canonical-test $(BIN)/arcum-owner-key-fd-leak-test $(BIN)/arcum-util-primitive-boundary-test $(BIN)/arcum-rpc-legacy-framing-test $(BIN)/arcum-rpc-real-socket-test $(BIN)/arcum-link-lifetime-guest
 
 $(BIN)/arcum-nonce-journal-fault-test: tests/nonce-journal-fault-test.c src/nonce_journal.c src/nonce_journal.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/nonce-journal-fault-test.c src/nonce_journal.c -Wl,--wrap=fsync
@@ -136,6 +136,12 @@ $(BIN)/arcum-bpf-mutator: tests/bpf-mutator-regression.c | $(BIN)
 $(BIN)/arcum-bpf-freeze: tests/bpf-map-freeze.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ tests/bpf-map-freeze.c
 
+# T-098 DESTRUCTIVE: test own LSM link lifetime only as PID 1 of a
+# throwaway guest booted with arcum.link_lifetime_disposable=1.
+# NEVER execute as part of make test/test-portable on a real host.
+$(BIN)/arcum-link-lifetime-guest: tests/guest-bpf-link-lifetime.c src/seal.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-lifetime.c src/seal.c src/util.c
+
 # DESTRUCTIVE: execution only as PID 1 of a disposable separate guest.
 # Do not add to make test or portable suite; building it is harmless.
 $(BIN)/arcum-link-detach-guest: tests/guest-bpf-link-detach.c src/seal.c src/util.c src/arcum.h | $(BIN)
@@ -193,6 +199,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-read-file-property-test
 	$(BIN)/arcum-owner-keygen-file-test
 	python3 tests/verify-link-t073-test.py
+	python3 tests/verify-link-lifetime-t098-test.py
 	bash tests/owner-remote-object-test.sh
 	python3 tests/verify-guest-t071-test.py
 	$(BIN)/arcum-apparmor-label-test
