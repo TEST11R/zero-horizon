@@ -2,6 +2,7 @@
  * AEAD protects a channel frame; the caller must additionally validate
  * the semantic response before touching the local output file.
  */
+#define _GNU_SOURCE
 #include "arcum.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -41,7 +42,7 @@ int arcum_owner_parse_get_reply(const uint8_t *wire, size_t wire_len,
     *plain_len_out = n;
     return 0;
 bad:
-    arcum_cleanse(pt, n ? n : 1);
+    explicit_bzero(pt, n ? n : 1);
     free(pt);
     return -1;
 }
