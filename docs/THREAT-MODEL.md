@@ -1,5 +1,15 @@
 # Threat model
 
+## Local replay journal is not an independent freshness anchor (T-065)
+
+The old nonce journal code treated unreadable files as missing, tolerated invalid suffixes and did not verify full writes/durability. A malformed file could therefore suppress local replay detection or lose recently added records after an interruption. The new strict module rejects every parse/read/open error other than ENOENT on missing initial journal, verifies private regular single-link inode, limits length, and checks file plus first-creation directory fsync. Its exact source and two regression tests passed as root and unprivileged UID 65534 under ASan/UBSan, including injected EIO from fsync.
+
+**Fundamental limitation:** host root can still remove or restore a previous valid on-disk nonce journal. Even crash-durable local records and AES-GCM do not prevent valid ciphertext snapshot rollback. Independent owner-held freshness commitments or an equally trusted off-host record remain a software-only research requirement; no anti-rollback protection is claimed from the journal.
+
+## Protocol-level malformed oversized GET error (T-066)
+
+The authenticated GET overflow reply previously contained a literal backslash and the character `n`, not a line-feed delimiter. T-066 centralizes a byte-exact LF-terminated error in `src/rpc_budget.c` and tests it under ASan/UBSan. This is parser/protocol correctness only, not host-root isolation.
+
 ## Host-root custody versus authenticated remote owner (T-063)
 
 A successful signed handshake proves that some party possesses the owner signing key. It does not prove the signing key is outside the malicious host. In Builder 2 T-059, root of the same QEMU guest could read `/owner/ed25519.priv` and `/owner/x25519.priv`; therefore that exercise was not a root-resistant ownership boundary. T-063 introduces a *separate owner-machine launcher* that supplies the existing auth-unlock client through an SSH Unix-socket forward while keeping all private keys and the 4096-byte trusted wrapped-DEK volume header local. The broker pin and expected measurement are read from owner-side files enrolled **before** hostile root. An attacker can replace/proxy the remote socket but cannot impersonate a pinned Ed25519 broker without its signing key, assuming the signing key and software enforcement are intact. SSH host keys and encrypted tunnels alone are not Arcum's broker trust root. No real remote KVM/VPS unlock has been run.
