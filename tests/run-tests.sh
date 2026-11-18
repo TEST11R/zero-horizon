@@ -63,6 +63,8 @@ pass "missing guest logs cannot be mistaken for a sealed GET security PASS"
 echo "== owner private key input/output hardening =="
 "$BIN/arcum-owner-keyfile-test" | grep -q "PASS owner keyfile strict"
 pass "owner keys reject trailing data, symlinks, hardlinks and unsafe modes"
+"$BIN/arcum-owner-key-mutation-test" | grep -q "PASS owner key mutation grammar: 2011 deterministic cases"
+pass "owner key grammar mutation sweep accepted canonical hex and rejected malformed contents"
 "$BIN/arcum-owner-keygen-file-test" | grep -q "PASS keygen new-only output"
 pass "owner keygen does not truncate old identity and checks both fsync phases"
 
