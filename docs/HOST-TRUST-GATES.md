@@ -1,9 +1,42 @@
-# Arcum Zero — hostile-host security gates (T-098–T-105)
+# Arcum Zero — hostile-host security gates (T-098–T-106)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-106 — one command for both disposable guest BPF experiments
+
+Run both **T-098 and T-099 in separate diskless, networkless QEMU
+guests**; preserve the full independent serial logs and report the
+stronger observed failure without skipping the second experiment:
+
+```sh
+make bin/arcum-link-lifetime-guest bin/arcum-link-pin-unpin-guest
+
+bash scripts/run-disposable-link-batch.sh \
+  --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+  --t098-bin bin/arcum-link-lifetime-guest \
+  --t099-bin bin/arcum-link-pin-unpin-guest \
+  --evidence-root /tmp/arcum-link-security-new \
+  --disposable-guest-ack
+```
+
+A required safety acknowledgement and a completely new evidence root
+are mandatory. Use `--accel tcg` explicitly to select software
+emulation only on a machine where QEMU is installed and KVM unavailable.
+The runner records `T-098 exit` and `T-099 exit` and never calls a
+destructive harness directly on the host. If either test detects
+exposure or malformed evidence, the batch returns 1; if both are
+blocked/inconclusive, it returns 77, **never security PASS**.
+
+The committed safe fake-QEMU regression checks both modes execute,
+even when the first reports exposure, and verifies missing evidence,
+existing output directories and missing consent fail closed.
+**4/4 local simulated checks PASS**, bringing T-098/T-099/T-100/T-104/
+T-106 to **111/111 safe local assertions** (none is a live guest
+attack). The real Debian BPF link-loss verdicts remain **NOT RUN**.
+Evidence: `tryouts/2026-11-18/guest-t106-batch-preflight.log`.
 
 ## T-104/T-105 — boot isolated guests and check both BPF hooks
 
