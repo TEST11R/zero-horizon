@@ -147,5 +147,14 @@ int main(int argc,char **argv) {
     (void)waitpid(child,NULL,0);
     if(after==0)
         finish("EXPOSED_OWNER_LINK_FDS_CLOSED",pre,sealed,closed,after,lookup,id);
-    finish("INCONCLUSIVE_AFTER_OWNER_FD_CLOSE",pre,sealed,closed,after,lookup,id);
+    /* Root can lose Arcum's link yet still be denied by another LSM.
+     * ENOENT from an authorized BPF link-by-id lookup is an Arcum control
+     * LOSS, not a success or an inconclusive ptrace-denied outcome. */
+    if(lookup==ENOENT)
+        finish("EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER",pre,sealed,closed,after,lookup,id);
+    if(after!=EPERM && after!=EACCES)
+        finish("BLOCKED_UNEXPECTED_POST_CLOSE_PTRACE",pre,sealed,closed,after,lookup,id);
+    if(lookup!=0)
+        finish("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE",pre,sealed,closed,after,lookup,id);
+    finish("INCONCLUSIVE_LINK_STILL_REFERENCED",pre,sealed,closed,after,lookup,id);
 }
