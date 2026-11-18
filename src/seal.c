@@ -771,6 +771,26 @@ int arcum_seal_arm(void) {
 }
 
 #ifdef ARCUM_LINK_TESTING
+/* T-099: test-only bpffs pins of the EXACT links this harness created.
+ * Pinning can survive FD closure; guest root can still unlink these pins.
+ * Never enabled in the production broker. */
+int arcum_seal_test_pin_owned_links(void) {
+    if (g_ptrace_link < 0 || g_kill_link < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (arcum_mkdir_p("/sys/fs/bpf/arcum", 0700) != 0) return -1;
+    if (bpf_obj_pin(g_ptrace_link, "/sys/fs/bpf/arcum/t099-ptrace-link") != 0)
+        return -1;
+    if (bpf_obj_pin(g_kill_link, "/sys/fs/bpf/arcum/t099-kill-link") != 0) {
+        int saved = errno;
+        (void)unlink("/sys/fs/bpf/arcum/t099-ptrace-link");
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
 /* DESTRUCTIVE, disposable guest only. Drop both link fds retained by this
  * exact seal instance. Do not build this helper into production binaries.
  * No BPF links are pinned by Arcum: losing all refs can remove the hooks.
