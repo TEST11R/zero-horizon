@@ -93,6 +93,12 @@ echo "== strict production owner SESSION/UNLOCK reply semantics =="
 "$BIN/arcum-owner-reply-test" | grep -q "PASS strict owner SESSION and UNLOCK reply parsing"
 pass "authenticated owner refuses partial OK, ambiguous SESSION, wrong measurement and NUL extensions"
 
+echo "== authenticated frame object budget and remote key custody tests =="
+"$BIN/arcum-rpc-budget-test" | grep -q "PASS authenticated GET/PUT"
+pass "single-frame GET and PUT bounds hold at exact boundary"
+bash "$ROOT/tests/owner-remote-unlock-test.sh" | grep -q "PASS remote owner launcher"
+pass "SSH forward launcher retains owner keys locally and refuses unsafe enrollment"
+
 echo "== owner channel canonical challenge transcript =="
 "$BIN/arcum-owner-channel-test" | grep -q "PASS channel transcript"
 pass "owner session transcript deterministic and challenge-bound (signature not yet implemented)"
