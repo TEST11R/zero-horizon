@@ -1,5 +1,13 @@
 # Threat model
 
+## T-076–T-078: owner private-key parsing and destructive key regeneration
+
+Before T-076, the owner keyfile parser could accept valid lowerhex followed by hidden trailing content and retain copies of the private ASCII key in unzeroized heap memory. A new bounded canonical parser performs read/open on regular single-link, final-no-follow files, requires private owner/mode and scrubs stack temporaries. Its test initially exposed that a failed open left the caller output unchanged; this was corrected and verified. This reduces accidental memory residue and malformed-file ambiguity, but it does not prevent privileged control of the owner machine itself.
+
+T-077 fixes a high-impact availability/data-loss risk: owner keygen previously used `O_TRUNC` and could irreversibly replace old signing or X25519 decryption keys when run in an existing key directory. The new writer and four-name preflight refuse reuse, use O_EXCL for the actual write, and fsync file+directory. Exact-source tests passed under ASan/UBSan with injected sync failures. Back up owners' private keys safely; existing volume data remains unrecoverable if its only matching X25519 private key is lost.
+
+T-078 fixes the general file-reader bound. The old 4096-byte initial allocation could read more than `max` and accept oversize input, or reject an exactly-max file. The new source uses max+1 overflow detection and source-equivalent local negative tests passed. The full linked owner/broker and sealed Debian guest tests remain outstanding. None of these hygiene changes establish an outer-host-root security guarantee or volume anti-rollback.
+
 ## T-075: simulated remote transport is not host-provider protection
 
 The owner-remote-object launcher keeps the Ed25519 signing key and plaintext local, opens a temporary SSH Unix-stream forward, and invokes the existing pinned identity owner client. It refuses unsafe host option injection, malformed pre-enrolled pin, insecure private-key permissions and existing output paths. Exact script and local Python Unix socket/SSH/owner stub simulation passed. This verifies **argument placement and local key custody only**. It does not prove the remote broker is genuine unless its application-level pinned handshake succeeds in a real live run; nor does it prevent an outer KVM provider reading guest RAM. Independent trusted enrollment and guest root BPF-link tamper controls are still open.
