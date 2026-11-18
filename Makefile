@@ -47,10 +47,10 @@ $(BIN)/arcum-owner-object-file-test: tests/owner-object-file-test.c src/owner_fi
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-object-file-test.c src/owner_file.c
 
 $(BIN)/arcum-owner-keygen-file-test: tests/owner-keygen-file-test.c src/owner_keyfile.c src/owner_keyfile.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-keygen-file-test.c src/owner_keyfile.c -Wl,--wrap=fsync
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-keygen-file-test.c src/owner_keyfile.c -Wl,--wrap=fsync -Wl,--wrap=close
 
 $(BIN)/arcum-owner-keyfile-test: tests/owner-keyfile-test.c src/owner_keyfile.c src/owner_keyfile.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-keyfile-test.c src/owner_keyfile.c
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-keyfile-test.c src/owner_keyfile.c -Wl,--wrap=close
 
 $(BIN)/arcum-owner-file-fsync-test: tests/owner-file-fsync-test.c src/owner_file.c src/owner_file.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-file-fsync-test.c src/owner_file.c -Wl,--wrap=fsync
