@@ -93,6 +93,10 @@ echo "== strict production owner SESSION/UNLOCK reply semantics =="
 "$BIN/arcum-owner-reply-test" | grep -q "PASS strict owner SESSION and UNLOCK reply parsing"
 pass "authenticated owner refuses partial OK, ambiguous SESSION, wrong measurement and NUL extensions"
 
+echo "== durable fail-closed unlock nonce journal =="
+"$BIN/arcum-nonce-journal-test" | grep -q "PASS nonce journal exact records"
+pass "nonce journal rejects malformed records, aliases and unsafe modes"
+
 echo "== authenticated frame object budget and remote key custody tests =="
 "$BIN/arcum-rpc-budget-test" | grep -q "PASS authenticated GET/PUT"
 pass "single-frame GET and PUT bounds hold at exact boundary"
