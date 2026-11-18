@@ -118,6 +118,7 @@ int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
 /* Fail-closed local RPC policy. This is not a substitute for owner auth. */
 /* Pure authenticated single-frame text request/response capacity checks. */
 int arcum_rpc_get_single_frame_fits(size_t object_len);
+const char *arcum_rpc_get_oversize_error(void);
 int arcum_rpc_put_single_frame_fits(size_t name_len, size_t object_len);
 int arcum_rpc_command_allowed(const char *profile, const char *command);
 int arcum_production_owner_channel_ready(void);
