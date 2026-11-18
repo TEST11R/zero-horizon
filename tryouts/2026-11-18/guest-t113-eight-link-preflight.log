@@ -46,18 +46,33 @@ scripts/verify-eight-links-t113.py:
   an attack syscall returning success despite sealed denial => EXPOSED 1;
   missing/incomplete/permission-denied evidence => BLOCKED or
   INCONCLUSIVE 77. NEVER a security PASS or exit 0.
-  Includes 55 adversarial tests across all 8 links, malformed/stale
+  Includes 57 adversarial tests across all 8 links, malformed/stale
   evidence, pin/object replacement and successful forbidden mutations.
   T-113 verifier exact committed Git blob:
-    7e630fbb3b72b3b5855c2a882b7019347872c707
+    9736fee36bf4ef483a4d8ab79b459f402f3afe61
   T-113 test exact committed Git blob:
-    b2586913c5df2167c8bd5e7f0c75185715fd3d53
+    7aa0a2529ae3cfb757413697ec413994f23acf14
+
+RED → GREEN VERIFIER PRIORITY REGRESSION
+  On original T-113 verifier with incomplete inventory:
+    - underlying EXPOSED_LINK_GONE + before_checked=false
+      wrongly returned BLOCKED/77.
+    - forbidden unlink_errno=0 + after_checked=false
+      wrongly returned BLOCKED/77.
+  Fixed: verified root bypass or successful forbidden syscall is
+  classified EXPOSED/1 BEFORE evaluating missing inventory stages.
+  New exact module Git blob:
+    9736fee36bf4ef483a4d8ab79b459f402f3afe61
+  New exact test Git blob:
+    7aa0a2529ae3cfb757413697ec413994f23acf14
+  Both reconstructed byte-for-byte and retested locally:
+    PASS T-113 eight-link identity verifier: 57 adversarial classifications
 
 ACTUAL LOCAL EXECUTION
   Reconstructed the above two Python files byte-for-byte in the local
   container. git hash-object verified both blobs equal committed GitHub.
   python tests/verify-eight-links-t113-test.py:
-    PASS T-113 eight-link identity verifier: 55 adversarial classifications
+    PASS T-113 eight-link identity verifier: 57 adversarial classifications
     exit 0.
   Reconstructed the updated scripts/run-disposable-link-guest.sh,
   tests/disposable-link-runner-test.sh and prior T-112 verifier
