@@ -81,6 +81,11 @@ pass "1000 repetitions of 5 owner-key operations show no descriptor leak under 6
 "$BIN/arcum-read-file-property-test" | grep -q "PASS T-084 bounded reader properties: 32835 cases"
 pass "real bounded reader preserves bytes and enforces exact inclusive limits across 8200 sizes"
 
+echo "== utility overflow and RNG fault injection =="
+"$BIN/arcum-util-primitive-boundary-test" | grep -q "PASS T-089/T-090/T-091 util boundary"
+pass "hex lengths cannot overflow, invalid decoding zeroes output, and RNG never spins on zero progress"
+
+
 "$BIN/arcum-owner-keygen-file-test" | grep -q "PASS keygen new-only output"
 pass "owner keygen does not truncate old identity and checks both fsync phases"
 
