@@ -68,6 +68,26 @@ done
     echo 'FAIL missing local owner credentials or enrolled artifacts' >&2
     exit 2
 }
+# The owner's own key files should not be exposed to other local users.
+# Reject final-component symlinks in critical inputs. This is not a
+# defense against an already-compromised owner machine.
+for key in "$owner_dir/ed25519.priv" "$owner_dir/x25519.priv"; do
+    [[ -f "$key" && ! -L "$key" ]] || {
+        echo 'FAIL unsafe owner private-key file' >&2
+        exit 2
+    }
+    mode="$(stat -c %a -- "$key")"
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 077) == 0 )) || {
+        echo 'FAIL owner private-key file is accessible to group/others' >&2
+        exit 2
+    }
+done
+for enrolled in "$header" "$pin_file" "$measurement_file"; do
+    [[ -f "$enrolled" && ! -L "$enrolled" ]] || {
+        echo 'FAIL trusted enrollment file is missing or symlinked' >&2
+        exit 2
+    }
+done
 # volume_owner_unwrap() reads only the header; do not require the entire
 # encrypted volume (or host filesystem) on the owner's machine.
 [[ "$(wc -c < "$header")" -eq 4096 ]] || {
