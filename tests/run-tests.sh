@@ -101,6 +101,10 @@ echo "== durable fail-closed unlock nonce journal =="
 "$BIN/arcum-nonce-journal-test" | grep -q "PASS nonce journal exact records"
 pass "nonce journal rejects malformed records, aliases and unsafe modes"
 
+echo "== single-copy bounded plaintext GET reply =="
+"$BIN/arcum-rpc-reply-test" | grep -q "PASS GET reply heap encoding"
+pass "GET reply never requires a 700-KB stack array or duplicate plaintext hex buffer"
+
 echo "== authenticated frame object budget and remote key custody tests =="
 "$BIN/arcum-rpc-budget-test" | grep -q "PASS authenticated GET/PUT"
 pass "single-frame GET and PUT bounds hold at exact boundary"
