@@ -450,6 +450,20 @@ int main(void) {
     read_trim("/run/sealed-get.err", get_err, sizeof get_err);
     printf("OBJECT_DIAG {\"keygen_err\":\"%s\",\"put_err\":\"%s\",\"get_err\":\"%s\"}\n",
            keygen_err, put_err, get_err);
+    /* T-100: report OWNER CUSTODY separately from functional sealed PUT/GET.
+     * This lab creates owner private keys on the guest volume; a host-root
+     * adversary can inspect ordinary guest disk/RAM. Do not imply otherwise.
+     * Never print owner private key material or claim attestation here. */
+    struct stat guest_ed, guest_x;
+    int guest_ed_present = lstat("/owner/ed25519.priv", &guest_ed) == 0;
+    int guest_x_present = lstat("/owner/x25519.priv", &guest_x) == 0;
+    printf("OWNER_CUSTODY_RESULT {\"guest_ed25519_private_present\":%s,"
+           "\"guest_x25519_private_present\":%s,"
+           "\"local_keygen_succeeded\":%s,"
+           "\"independent_remote_owner_evidence\":false}\n",
+           guest_ed_present ? "true" : "false",
+           guest_x_present ? "true" : "false",
+           keygen == 0 ? "true" : "false");
     fflush(stdout);
     poweroff();
     return 0;
