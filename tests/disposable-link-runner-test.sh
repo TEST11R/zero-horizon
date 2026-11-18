@@ -34,13 +34,15 @@ case "${MOCK_MODE:-}" in
     t099)
         [[ "$cmdline" == *'arcum.link_pin_disposable=1'* ]] || exit 54
         printf '%s\n' 'LINK_PIN_RESULT {"verdict":"INCONCLUSIVE_LINK_REMAINS_ATTACHED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":1,"post_unpin_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"pinned_signal_errno":1,"post_unpin_signal_errno":1,"link_id":9,"kill_link_id":10,"pinned_kill_link_lookup_errno":0,"post_unpin_kill_link_lookup_errno":0}' > "$serial";;
-    t112_ok|t112_lost)
+    t112_ok|t112_lost|t112_swap)
         [[ "$cmdline" == *'arcum.link_retain_disposable=1'* ]] || exit 56
         printf '%s\n' 'LINK_RETAIN_RESULT {"verdict":"RETAINED_ATTACKS_DENIED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"unlink_errno":1,"mount_errno":1,"umount_errno":1,"umount2_errno":1,"detach_errno":1,"post_ptrace_errno":1,"post_lookup_errno":0,"post_kill_lookup_errno":0,"link_id":101,"kill_link_id":102}' > "$serial"
         if [[ "${MOCK_MODE:-}" == t112_lost ]]; then
-            printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,0],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,2],"after_id_lookup_errno":[0,0,0,0,0,0,0,-1]}' >> "$serial"
+            printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,0],"before_program_ids":[201,202,203,204,205,206,207,208],"after_program_ids":[201,202,203,204,205,206,207,208],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,2],"after_id_lookup_errno":[0,0,0,0,0,0,0,-1]}' >> "$serial"
+        elif [[ "${MOCK_MODE:-}" == t112_swap ]]; then
+            printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,108],"before_program_ids":[201,202,203,204,205,206,207,208],"after_program_ids":[201,202,203,204,205,206,207,999],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,0],"after_id_lookup_errno":[0,0,0,0,0,0,0,0]}' >> "$serial"
         else
-            printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,108],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,0],"after_id_lookup_errno":[0,0,0,0,0,0,0,0]}' >> "$serial"
+            printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,108],"before_program_ids":[201,202,203,204,205,206,207,208],"after_program_ids":[201,202,203,204,205,206,207,208],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,0],"after_id_lookup_errno":[0,0,0,0,0,0,0,0]}' >> "$serial"
         fi;;
     empty) : > "$serial";;
     *) exit 55;;
@@ -70,8 +72,10 @@ grep -q 'EXPOSED T-098' "$tmp/exposed/verification.log"
 [[ -s "$tmp/exposed/serial.log" && -s "$tmp/exposed/source-sha256.txt" ]]
 try_run t099 t099 inconclusive 77
 try_run t112 t112_ok eight_intact 77
-grep -q 'INCONCLUSIVE T-113' "$tmp/eight_intact/inventory-verification.log"
+grep -q 'INCONCLUSIVE T-114' "$tmp/eight_intact/inventory-verification.log"
 try_run t112 t112_lost eight_lost 1
+try_run t112 t112_swap eight_swapped 1
+grep -q 'EXPOSED T-114: BPF enforcement program changed under retained link ID: deny-bpf' "$tmp/eight_swapped/inventory-verification.log"
 grep -q 'EXPOSED T-113: Arcum pinned BPF hooks disappeared: deny-bpf' "$tmp/eight_lost/inventory-verification.log"
 grep -q 'INCONCLUSIVE T-099' "$tmp/inconclusive/verification.log"
 try_run t098 empty missing 77
