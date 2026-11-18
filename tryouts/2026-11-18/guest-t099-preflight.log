@@ -1,0 +1,94 @@
+ARCUM ZERO — T-099 DISPOSABLE GUEST LINK PINNING VS ROOT UNPINNING
+UTC date: 2026-11-18
+Branch: engineering/t098-link-lifetime-and-host-boundary / draft PR #4
+Base: main b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+MOTIVE / CLAIM SCOPE
+T-096 is an authentic signed-object guest result. T-097 observed that
+BPF_LINK_DETACH returned ENOTSUP and BPF_LINK_UPDATE returned EINVAL
+on Debian 6.1. Those are not universal link lifetime protections.
+Arcum's production seal pins MAPS but does not pin the ptrace/kill LINKS.
+The T-098 experiment closes the holder FDs; T-099 contrasts link
+pin survival against a subsequent unpin from separate guest-root.
+
+CODE COMMITTED ON PR #4
+src/seal.c: under ARCUM_LINK_TESTING ONLY, add
+arcum_seal_test_pin_owned_links() which pins exactly this test instance's
+ptrace and kill BPF links under bpffs:
+  /sys/fs/bpf/arcum/t099-ptrace-link
+  /sys/fs/bpf/arcum/t099-kill-link
+No production broker behavior is changed by this helper.
+src/arcum.h: test-only helper declaration.
+tests/guest-bpf-link-pin-unpin.c:
+  DESTRUCTIVE. Require PID1, eUID 0, --disposable-pid1 argument,
+  and EXACT kernel cmdline token arcum.link_pin_disposable=1.
+  Mount proc + sysfs first, read /proc/cmdline, mount bpffs, verify
+  statfs.f_type == BPF_FS_MAGIC; BLOCKED if absent.
+  Use a controlled child, require root ptrace PRE-SEAL succeeds.
+  Apply Arcum real LSM seal and require EPERM/EACCES denial.
+  Pin exactly own ptrace and kill links in bpffs.
+  Drop original holder FDs and require link remains by ID and
+  child ptrace still denied.
+  Fork a NEW root process AFTER fd closure to unlink BOTH pins.
+  Retry ptrace and link lookup, emit one LINK_PIN_RESULT JSON record.
+  If ptrace becomes permitted after unpin: EXPOSED (security FAIL).
+  If ptrace remains denied: INCONCLUSIVE; other refs/policies may apply.
+  If pin never held: EXPOSED/FAIL; if missing boot prerequisites: BLOCKED.
+  Never a security PASS.
+scripts/verify-link-pin-t099.py:
+  Distinguish EXPOSED (exit 1), BLOCKED/INCONCLUSIVE (exit 77),
+  malformed/contradictory result (exit 1). NEVER security PASS.
+tests/verify-link-pin-t099-test.py:
+  27 adversarial classifier controls.
+
+EXACT COMMITTED CONTENT VALIDATION
+Locally reconstructed exact byte-identical test and Python sources and
+verified git hash-object against GitHub returned blob IDs:
+  tests/guest-bpf-link-pin-unpin.c
+    d14efbce6f0b6361b7b80f497cb1bead160474d5
+  scripts/verify-link-pin-t099.py
+    2ca9fdca8cb877a74a94b414950ebe69cc7276b5
+  tests/verify-link-pin-t099-test.py
+    7cd49b0b9e41cc61e00bb49620539cea6d1fd58c
+GCC 14.2 and Clang 17.0:
+  -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11
+  -O2 -fsyntax-only -I. (minimal API-compatible arcum.h)
+  PASS exact guest harness syntax; does NOT link the whole src/seal.c.
+Stub-linked test harness executed outside PID1:
+  BLOCKED T-099: disposable PID1 guest only
+  exit 77; no privileged BPF syscall attempted.
+Executed exact Python verifier regression:
+  PASS T-099 pin/unpin evidence evaluator: 27 adversarial classifications
+  exit 0.
+
+BUILD / SAFETY WIRING
+Makefile builds bin/arcum-link-pin-unpin-guest STATIC with
+-DARCUM_LINK_TESTING; make all builds only, never runs it.
+make test-portable and tests/run-tests.sh run only safe Python
+verifier checks, not the destructive guest test.
+Requires a throwaway guest on a disposable QEMU/KVM host. DO NOT
+invoke on an actual Arcum worker, broker VPS or production hypervisor.
+
+DECISIVE NEW GUEST EXPERIMENT (NOT RUN)
+  make bin/arcum-link-pin-unpin-guest
+  Use the same separate disposable Debian guest technique as T-097,
+  with the static T-099 binary as /init, boot it as PID 1 and pass
+  kernel cmdline arcum.link_pin_disposable=1 console=ttyS0.
+  Capture serial log, power off, then on the builder's host:
+  python3 scripts/verify-link-pin-t099.py guest-t099.log
+Expected classification:
+  EXPOSED if guest-root unpins and restores root ptrace;
+  INCONCLUSIVE/77 if ptrace stays denied after unpin;
+  BLOCKED/77 if bpffs/pin/mode not viable.
+Even if pinning protects lifetime after FD close, bpffs remains
+mutable by a sufficiently privileged guest root and neither pinning
+nor LSM protects RAM from the outer hypervisor/provider root.
+
+SECURITY LIMITATIONS
+/dev/kvm and qemu-system-x86_64 unavailable in this local container.
+NO real T-099 LINK_PIN_RESULT has been observed.
+NO fresh T-098 LINK_LIFETIME_RESULT has been observed.
+Full repo original-header Makefile build not run here.
+No confidential-VM measured attestation and no independent owner
+key release bound to a verified TEE quote exists.
+Do not merge as security proof; keep PR #4 DRAFT.
