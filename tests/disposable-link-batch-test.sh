@@ -25,9 +25,9 @@ done
 [[ "$has_nic" == 1 && -n "$serial" && "$cmdline" == *'-- --disposable-pid1'* ]] || exit 51
 if [[ "${MOCK_NO_OUTPUT:-0}" == 1 ]]; then : > "$serial"; exit 0; fi
 if [[ "$cmdline" == *'arcum.link_lifetime_disposable=1'* ]]; then
-    printf '%s\n' 'LINK_LIFETIME_RESULT {"verdict":"EXPOSED_OWNER_LINK_FDS_CLOSED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"post_close_ptrace_errno":0,"pre_close_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"post_close_signal_errno":0,"link_lookup_errno":2,"link_id":9}' > "$serial"
+    printf '%s\n' 'LINK_LIFETIME_RESULT {"verdict":"EXPOSED_OWNER_LINK_FDS_CLOSED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"post_close_ptrace_errno":0,"pre_close_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"post_close_signal_errno":0,"link_lookup_errno":2,"link_id":9,"kill_link_id":10,"pre_close_kill_link_lookup_errno":0,"post_close_kill_link_lookup_errno":2' > "$serial"
 elif [[ "$cmdline" == *'arcum.link_pin_disposable=1'* ]]; then
-    printf '%s\n' 'LINK_PIN_RESULT {"verdict":"INCONCLUSIVE_LINK_REMAINS_ATTACHED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":1,"post_unpin_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"pinned_signal_errno":1,"post_unpin_signal_errno":1,"link_id":9}' > "$serial"
+    printf '%s\n' 'LINK_PIN_RESULT {"verdict":"INCONCLUSIVE_LINK_REMAINS_ATTACHED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":1,"post_unpin_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"pinned_signal_errno":1,"post_unpin_signal_errno":1,"link_id":9,"kill_link_id":10,"pinned_kill_link_lookup_errno":0,"post_unpin_kill_link_lookup_errno":0' > "$serial"
 else exit 52; fi
 FAKE
 chmod 0700 "$tmp/fake-qemu"
