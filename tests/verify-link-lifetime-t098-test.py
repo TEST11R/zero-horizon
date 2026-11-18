@@ -17,6 +17,7 @@ def line(verdict, **values):
         "sealed_ptrace_errno": 1,
         "owner_close_errno": 0,
         "post_close_ptrace_errno": 0,
+        "pre_close_link_lookup_errno": 0,
         "link_lookup_errno": 2,
         "link_id": 9,
     }
@@ -56,4 +57,8 @@ expect(line("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE", link_lookup_errno=1, post_cl
 expect(line("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE", link_lookup_errno=2, post_close_ptrace_errno=1), 1, "inconsistent")
 expect(line("INCONCLUSIVE_AFTER_OWNER_FD_CLOSE", link_lookup_errno=0, post_close_ptrace_errno=13), 77, "INCONCLUSIVE")
 expect(line("INCONCLUSIVE_LINK_STILL_REFERENCED", link_lookup_errno=0, post_close_ptrace_errno=3), 1, "inconsistent")
-print("PASS T-098 evidence verifier: 27 exposure/blocked/inconclusive/error controls")
+expect(line("BLOCKED_PRE_CLOSE_LINK_LOOKUP", pre_close_link_lookup_errno=13), 77, "BLOCKED")
+expect(line("EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER", pre_close_link_lookup_errno=13, post_close_ptrace_errno=1), 1, "not proven")
+expect(line("EXPOSED_OWNER_LINK_FDS_CLOSED", pre_close_link_lookup_errno=-1), 1, "not proven")
+expect(line("INCONCLUSIVE_LINK_STILL_REFERENCED", link_lookup_errno=0, post_close_ptrace_errno=1, pre_close_link_lookup_errno=-1), 1, "not proven")
+print("PASS T-098 evidence verifier: 31 exposure/blocked/inconclusive/error controls")
