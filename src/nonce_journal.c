@@ -83,7 +83,17 @@ done:
 int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {
     char path[512];
     if (journal_path(path, runtime) || !valid_hex(digest_hex)) return -1;
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    /* O_EXCL lets us distinguish a new directory entry. fsync(fd) is
+     * insufficient to make its name crash-durable; also fsync the
+     * parent runtime directory after a successful new-file write. */
+    int created = 0;
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_APPEND |
+                  O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        created = 1;
+    } else if (errno == EEXIST) {
+        fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
+    }
     if (fd < 0) return -1;
     struct stat st;
     int result = -1;
@@ -99,6 +109,13 @@ int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {
      * read rejects the malformed length. This is not a silent success. */
     if (n != (ssize_t)sizeof record) goto done;
     if (fsync(fd) != 0) goto done;
+    if (created) {
+        int dir = open(runtime, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir < 0) goto done;
+        int synced = fsync(dir);
+        int closed = close(dir);
+        if (synced != 0 || closed != 0) goto done;
+    }
     result = 0;
 done:
     if (close(fd) != 0) return -1;
