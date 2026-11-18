@@ -41,7 +41,7 @@ Compiled linked real production module with exact committed reader test:
       -o key-reader-linked tests/owner-keyfile-test.c src/owner_keyfile.c
 Executed ASAN_OPTIONS=detect_leaks=1 ./key-reader-linked:
   PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error
-  exit 0 as local user (UID from container session)
+  exit 0 as root (UID 0)
 Executed via setpriv --reuid=65534 --regid=65534 --clear-groups:
   PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error
   exit 0 as UID 65534
