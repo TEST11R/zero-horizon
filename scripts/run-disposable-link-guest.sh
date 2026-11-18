@@ -130,7 +130,7 @@ fi
 printf 'result_marker=%s\n' "$result_tag" >> "$evidence/recipe.txt"
 cat "$log"
 if [[ "$mode" == t112 ]]; then cat "$evidence/inventory-verification.log"; fi
-if (( verify_rc == 1 || ( mode == "t112" && inventory_rc == 1 ) )); then
+if (( verify_rc == 1 )) || [[ "$mode" == t112 && "$inventory_rc" -eq 1 ]]; then
     echo "EXPOSED/FAIL T-104: $mode guest evidence indicates loss of Arcum protection or invalid evidence; see $evidence" >&2
     exit 1
 fi
