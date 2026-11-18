@@ -438,7 +438,7 @@ int main(void) {
            plain_rc, plain_resp, badpin_rc, unlock_rc, unlock_err, apparmor_current,
            apparmor_enforce ? "true" : "false",
            attach, pvm, sigkill, alive ? "true" : "false");
-    printf("OBJECT_RESULT {\\\"sealed_put\\\":%d,\\\"sealed_get\\\":%d,\\\"object_equal\\\":%s,\\\"badpin_get\\\":%d}\\n",
+    printf("OBJECT_RESULT {\"sealed_put\":%d,\"sealed_get\":%d,\"object_equal\":%s,\"badpin_get\":%d}\n",
            sealed_put,sealed_get,object_equal?"true":"false",badpin_get);
     fflush(stdout);
     poweroff();
