@@ -105,6 +105,11 @@ pass "SSH forwarded object GET/PUT uses local owner keys and rejects malformed i
 
 echo "== BPF link adversarial result classifier negative controls =="
 python3 "$ROOT/tests/verify-link-t073-test.py" | grep -q "PASS T-073 link evaluator"
+python3 "$ROOT/tests/verify-link-lifetime-t098-test.py" | grep -q "PASS T-098 evidence verifier"
+pass "T-098 BPF owner-link closure evidence never treats inconclusive as PASS"
+python3 "$ROOT/tests/verify-link-pin-t099-test.py" | grep -q "PASS T-099 pin/unpin evidence evaluator: 27"
+pass "T-099 guest-root pin/unpin evidence never treats a failed link defense as PASS"
+
 pass "root detached LSM links cannot be classified as a security PASS"
 
 echo "== owner object output no-clobber and local file permissions =="
