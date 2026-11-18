@@ -833,6 +833,25 @@ int arcum_seal_test_ptrace_link_id(uint32_t *out) {
     return 0;
 }
 
+/* T-109: query the kill-hook BPF link separately so another LSM
+ * cannot conceal loss of Arcum's signal-protection attachment. */
+int arcum_seal_test_kill_link_id(uint32_t *out) {
+    if (!out || g_kill_link < 0) { errno = EINVAL; return -1; }
+    struct { uint32_t type, id, prog_id, tail[16]; } info;
+    struct { uint32_t bpf_fd, info_len; uint64_t info; } attr;
+    memset(&info, 0, sizeof info);
+    memset(&attr, 0, sizeof attr);
+    attr.bpf_fd = (uint32_t)g_kill_link;
+    attr.info_len = sizeof info;
+    attr.info = (uint64_t)(uintptr_t)&info;
+    if (sys_bpf(15 /* BPF_OBJ_GET_INFO_BY_FD */, &attr, sizeof attr) != 0)
+        return -1;
+    if (!info.id) { errno = ENOENT; return -1; }
+    *out = info.id;
+    return 0;
+}
+
+
 #ifndef BPF_LINK_UPDATE
 #define BPF_LINK_UPDATE 29
 #endif
