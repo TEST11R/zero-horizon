@@ -48,13 +48,14 @@ static void setup_vfs(void) {
     (void)mount("sysfs","/sys","sysfs",0,NULL);
     (void)mount("securityfs","/sys/kernel/security","securityfs",0,NULL);
 }
+static int g_pre_close_link_lookup_errno = -1;
 static void finish(const char *verdict,int pre,int sealed,int closed,
                    int after,int lookup,uint32_t id) {
     printf("LINK_LIFETIME_RESULT {\"verdict\":\"%s\","
            "\"preseal_ptrace_errno\":%d,\"sealed_ptrace_errno\":%d,"
            "\"owner_close_errno\":%d,\"post_close_ptrace_errno\":%d,"
-           "\"link_lookup_errno\":%d,\"link_id\":%u}\n",
-           verdict,pre,sealed,closed,after,lookup,id);
+           "\"pre_close_link_lookup_errno\":%d,\"link_lookup_errno\":%d,\"link_id\":%u}\n",
+           verdict,pre,sealed,closed,after,g_pre_close_link_lookup_errno,lookup,id);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -94,7 +95,7 @@ static int link_lookup(uint32_t id) {
     attr.link_id=id;
     int fd=(int)syscall(__NR_bpf,BPF_LINK_GET_FD_BY_ID,&attr,sizeof attr);
     if(fd<0)return errno;
-    (void)close(fd);
+    if(close(fd)!=0)return errno ? errno : EIO;
     return 0;
 }
 int main(int argc,char **argv) {
@@ -134,6 +135,13 @@ int main(int argc,char **argv) {
         finish("EXPOSED_SEALED_PTRACE_ALLOWED",pre,sealed,-1,-1,-1,id);
     if(sealed!=EPERM && sealed!=EACCES)
         finish("BLOCKED_UNEXPECTED_SEALED_ERRNO",pre,sealed,-1,-1,-1,id);
+    /* Positive control: prove BPF_LINK_GET_FD_BY_ID worked BEFORE link
+     * closure. Close the test reference immediately so it cannot preserve
+     * the attachment after the owner FDs are released. */
+    g_pre_close_link_lookup_errno = link_lookup(id);
+    if (g_pre_close_link_lookup_errno != 0)
+        finish("BLOCKED_PRE_CLOSE_LINK_LOOKUP",pre,sealed,-1,-1,
+               g_pre_close_link_lookup_errno,id);
     /* No external BPF_LINK_GET_FD_BY_ID reference is held at this point:
      * the test deliberately releases the owner-held ptrace + kill link fds. */
     int release=arcum_seal_test_close_owned_links();
