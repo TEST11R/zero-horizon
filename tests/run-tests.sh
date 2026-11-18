@@ -86,6 +86,9 @@ echo "== utility overflow and RNG fault injection =="
 pass "hex lengths cannot overflow, invalid decoding zeroes output, and RNG never spins on zero progress"
 "$BIN/arcum-rpc-legacy-framing-test" | grep -q "PASS T-092/T-093 legacy RPC"
 pass "legacy Unix RPC rejects zero-progress send, malformed line/suffix and oversize response"
+"$BIN/arcum-rpc-real-socket-test" | grep -q "PASS T-095 real Unix socket RPC"
+pass "real local Unix socket RPC accepts complete/fragmented replies and rejects malformed responses"
+
 
 
 
