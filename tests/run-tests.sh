@@ -115,6 +115,8 @@ python3 "$ROOT/tests/verify-link-pin-t099-test.py" | grep -q "PASS T-099 pin/unp
 pass "T-099 guest-root pin/unpin evidence never treats a failed link defense as PASS"
 bash "$ROOT/tests/disposable-link-runner-test.sh" | grep -q "PASS T-104 diskless disposable runner: 5"
 pass "T-104 QEMU runner safely denies missing opt-ins and never promotes blocked guest evidence"
+bash "$ROOT/tests/disposable-link-batch-test.sh" | grep -q "PASS T-106 dual-guest batch: 4"
+pass "T-106 executes both separate disposable-guest modes without mixing security verdicts"
 
 python3 "$ROOT/tests/verify-owner-custody-t100-test.py" | grep -q "PASS T-100 guest owner custody verifier: 16"
 pass "T-100 guest-held owner private keys are an exposure, independent of signed object success"
