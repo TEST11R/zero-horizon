@@ -1,0 +1,105 @@
+Arcum Zero — T-067 / T-068
+Date: 2026-11-18
+Branch: engineering/owner-reply-validation-20261118
+Base: Builder 2 main df01d2e (T-059)
+Local test host: Linux 6.18.57 x86_64, GCC 14.2.0, UID 0.
+No complete private repo checkout or real KVM/BPF/AppArmor/Firecracker
+guest was available for the tests recorded below.
+
+T-067: GET plaintext response memory minimization
+Source finding: src/broker.c's handle() allocated char resp[700000]
+on the ordinary C stack for every small STATUS, MEASURE, ERROR or other
+command. An object GET allocated a separate plaintext-hex buffer, then
+copied it into the 700-KB stack response to send, temporarily retaining
+two hex encodings and increasing sensitive ordinary memory footprint.
+
+Implementation:
+ - src/broker.c ordinary response buffer reduced to char resp[512];
+   small STATUS/MEASURE/error messages are bounded by known values.
+ - New src/rpc_reply.c exports arcum_rpc_encode_get_reply().
+   Validates pointer/output/capacity, allows up to ARCUM_MAX_PLAIN
+   object bytes, allocates a single 8+2*object_len byte output buffer,
+   and constructs exact "OK pt=<hex>\n\0". No extra plaintext hex copy.
+ - After encoding, broker wipes/releases decrypted plaintext immediately,
+   sends the encoded response, wipes wire_len+1 bytes of its response and
+   frees it EVEN ON TRANSPORT SEND FAILURE.
+ - src/arcum.h declares the function with explicit caller-wipe contract.
+ - Makefile compiles new module into actual production and lab brokers,
+   and tests/rpc-reply-test.c into portable/full regression targets.
+
+Actually executed:
+  GitHub blob SHA src/rpc_reply.c:
+    c2850a99487faa71989c739de88a090f86dffeea
+  GitHub blob SHA tests/rpc-reply-test.c:
+    8e2c40c9957a650bbf71cd4737184b4163ce9fa1
+  Local file hashes match both GitHub blobs exactly.
+  Using a minimal matching header containing ARCUM_MAX_PLAIN=262144:
+  gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11 \
+      -fsanitize=address,undefined -fno-omit-frame-pointer -I. \
+      rpc_reply.c rpc-reply-test.c -o rpc-reply-test
+  ASAN_OPTIONS=detect_leaks=1 ./rpc-reply-test
+  PASS GET reply heap encoding: empty, bytes, max lab,
+       single-frame and fail-closed bounds
+  Exit 0; no ASan/UBSan diagnostic.
+  Cases: empty object, binary bytes with 0x00/0xff, one-frame 131068,
+  full 262144-byte lab object, object > maximum, NULL plaintext,
+  invalid output pointers, exact LF+NUL and no truncation.
+Verdict: PASS exact standalone reply module and test; IMPLEMENTED
+broker integration, NOT RUN full broker or host-root plaintext scan.
+Residual: plaintext still exists during legitimate decrypt/encode;
+software-only confidentiality against root requires reliable
+enforcement of kernel attack boundaries. No claim this patch solves it.
+
+T-068: Encrypted volume append forward progress and fsync ordering
+Source finding:
+ - src/volume.c's static write_full() treated write(fd,...)==0 as
+   forward progress; it would spin indefinitely on repeated zero write.
+ - volume_put() appended object ciphertext and updated its authenticated
+   index header without first separately forcing object ciphertext to
+   storage. Depending on filesystem crash/reorder behavior, an index
+   could appear durable before the ciphertext it references.
+
+Implementation:
+ - Reject zero-progress nonempty writes immediately with -1.
+   Preserve EINTR retry and legitimate short-write progress.
+ - Require fsync(fd) of appended ciphertext BEFORE the updated index
+   is written; keep final fsync after the header update.
+   This establishes a stronger ordering of the two disk write phases.
+ - tests/volume-write-progress-test.c includes ACTUAL src/volume.c
+   and calls its static write_full() using a mock write implementation.
+   Makefile uses -ffunction-sections -fdata-sections
+   -Wl,--gc-sections to discard unrelated crypto entrypoints.
+   The test is in make test-portable and the full run-tests.sh suite.
+
+Actually executed locally:
+  Exact GitHub test file hash = local git hash-object:
+    4271ded36064693b3d3440f60132f25095b227b0
+  The local sandbox compiled the exact test with a SOURCE-EQUIVALENT
+  extracted copy of the corrected static write_full(), not the
+  full 16-KB GitHub src/volume.c.
+  gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11 \
+      -fsanitize=address,undefined -fno-omit-frame-pointer \
+      -ffunction-sections -fdata-sections \
+      -o volume-write-test tests/volume-write-progress-test.c \
+      -Wl,--gc-sections
+  ASAN_OPTIONS=detect_leaks=1 ./volume-write-test
+  PASS volume write_full: zero progress denied, EIO denied,
+       EINTR and short writes handled
+  Exit 0; no ASan/UBSan diagnostic.
+  Assertions: zero write exits after one call; EIO exits; EINTR
+  followed by write succeeds; 1-byte partial writes complete all
+  9 bytes; zero-length request succeeds.
+Verdict: PASS source-equivalent write loop and exact test source;
+IMPLEMENTED changed src/volume.c and repo-linked regression target;
+NOT RUN full src/volume.c object linker, real volume_put() with
+injected fsync failures, crash/powercut or supported KVM guest.
+
+CRITICAL LIMIT: the 4096-byte authenticated volume header is still
+overwritten IN PLACE. The pre-header fsync reduces reordered-data risk
+but a crash during the index/header rewrite can still leave a damaged
+volume. Full crash-atomic generation commits / journaling and a
+trusted owner-held monotonic checkpoint for rollback are future work.
+This is NOT an authenticated crash-consistency or freshness proof.
+
+Tracked in README Checkpoint and Tryouts sections, without treating
+standalone unit tests as a production root-resistance result.
