@@ -334,9 +334,9 @@ static int do_auth_object(const char *runtime,const char *owner,
     char *request=NULL,*response=NULL;
     size_t request_cap=0,response_len=0;
     if (snprintf(path,sizeof path,"%s/ed25519.pub",owner)>=(int)sizeof path ||
-        read_hex_key(path,ed_pub,32)!=0) goto done;
+        arcum_owner_read_key32(path,ed_pub,0)!=0) goto done;
     if (snprintf(path,sizeof path,"%s/ed25519.priv",owner)>=(int)sizeof path ||
-        read_hex_key(path,ed_priv,32)!=0) goto done;
+        arcum_owner_read_key32(path,ed_priv,1)!=0) goto done;
     if (arcum_hex_decode_exact(broker_pin,pin,32)!=0) goto done;
     if (put) {
         if (arcum_read_file(input,&input_data,&input_len,ARCUM_MAX_PLAIN)!=0)
