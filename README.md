@@ -45,7 +45,12 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, forty-second implementation revision (adversarial owner path swaps and descriptor lifecycle)
+## Checkpoint — 2026-11-18, forty-third implementation revision (hex/RNG fail-closed and real local RPC integration)
+- **T-089–T-091 — Crypto helper length and progress faults:** On original exact `src/util.c` Git blob `0a828401efe9061234d42cf40ba2f897993e8758`, ASan caught stack-buffer-overflow from `arcum_hex_encode(SIZE_MAX/2+1)` and global-buffer-overflow from overflowing `arcum_hex_decode_exact` expected length. A zero-byte `getrandom` mock also hung until timeout (exit 124). Updated the real helper functions to check multiplication bounds, stop zero-progress RNG, and zero normally sized output buffers on failed hex decoding. The exact final production source Git blob is `b5fb7973b10ccabefbba29162cf5d616af49b9b5`. Regression `tests/util-primitive-boundary-test.c` (`5a460d9e76151cafa80075893ea1ce03af15837b`) checks 513 hex roundtrip lengths, failed decoding, and RNG EINTR/short/EIO/zero progress.
+- **T-092–T-094 — Legacy local RPC parsing:** Original `arcum_rpc` could hang on zero-byte `send()` (actual injected RED timed out, exit 124) and returned success on unterminated, binary-NUL or oversized reply data. Rewrote its I/O cleanup and bounded line parser to fail on zero progress, require a nonempty LF-terminated reply, reject NUL and same-chunk LF suffixes, and clear `resp_out`/failed buffers. Added `tests/rpc-legacy-framing-test.c` (`cea4fd6940140f6d7a6177d7867aa6f904d498d`) with injected short/EINTR/EIO sends and receives, fragmented responses, same-chunk bad suffix, NUL, oversized no-LF response, plus valid exact 2MiB LF frame. **PASS** GCC 14.2/Clang 17 × ASan+UBSan/-O2 × root/UID65534: 8/8 utility and 8/8 RPC mock test executions.
+- **T-095 — Real Unix stream integration:** Added `tests/rpc-real-socket-test.c` (`ec9d13f810333015445d01d8f654f83f7111159f`) that uses actual AF_UNIX socket, bind/listen/accept, forked server and production `arcum_rpc` client for two successful valid/fragmented responses and four rejected empty, unterminated, NUL and same-chunk trailing-data replies. **PASS 8/8** GCC/Clang × sanitized/-O2 × root/nonroot. All three new tests are in `make all`, `make test-portable` and `tests/run-tests.sh`; 24 newly compiled local passes plus 12 old owner-key binaries rerun = **36 local program executions**. GCC/Clang analysis of final util.c emitted no warnings. Evidence: `tryouts/2026-11-18/util-crypto-rpc-t089-t094.log` and `tryouts/2026-11-18/real-unix-rpc-t095.log`.
+- **Security scope:** The locally linked real `src/util.c` used a minimal API-compatible header, not full repository header or full `make` build. The authenticated owner/broker transport, sealed Debian signed object GET, disposable live-root BPF link detach and Firecracker/jailer remain **NOT RUN/BLOCKED**. Legacy RPC is line-framed and cannot prove absence of bytes arriving only after it has returned. Keep PR #3 DRAFT and unmerged.
+
 - **T-086 — Directory rename/symlink replacement attack:** New `tests/owner-key-dirfd-race-test.c` (`6ffd23221f5f272b4a7028cd1cd2ccbca15f1dab`) deterministically renames an owner-controlled private parent directory and substitutes a symlink to a forged decoy immediately after the owner path walk opens the real directory. Production `arcum_owner_write_new_key32` writes to the original inode; production `arcum_owner_read_key32` returns the authentic 32-byte key rather than decoy; later symlink traversals are denied and output cleared. **PASS 8/8** GCC 14.2/Clang 17 × ASan+UBSan/-O2 × UID0/65534; no code change required for this property. This is a controlled fixture, not an outer-host-root attack.
 - **T-087 — Reject upward `..` components without breaking `./`:** New `tests/owner-key-path-canonical-test.c` (`4b6cd3f2c4ac7f69cc7ba7570ed81f2aa715b2db`). Against exact old `src/owner_keyfile.c` Git blob `d13fd436dff59f9b8c60bd25b39a78a7111325c3`, GCC ASan+UBSan produced expected **RED** (`FAIL T-087 dotdot path read denied`, exit 1). Production now rejects `..` intermediate components while still accepting `.` for normal relative key paths; both reads and create-only writes check the same traversal. Fixed source Git blob `18971f1bf26fea2e64614c6a3e45f67a49afc212`. **GREEN 8/8** across GCC/Clang × ASan+UBSan/-O2 × root/nonroot. Existing final symlink and repeated separator denials remain.
 - **T-088 — Bounded descriptor exhaustion stress:** New `tests/owner-key-fd-leak-test.c` (`59c44d7485f4bc262981551a4d51861041b34685`) sets `RLIMIT_NOFILE=64` and repeats 5 read/write success/failure operations 1,000 times per execution, asserting the open-fd count never changes and rejected keys zero outputs. **PASS 8/8** for 40,000 exercised operations; plus 5 optimized root repeats (25,000 more). All three programs yielded **24/24** regular matrix passes and **15/15** extra repeats. GCC `-fanalyzer` and Clang `--analyze` on the source reported no diagnostics.
@@ -169,6 +174,44 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-095 — Real AF_UNIX RPC roundtrip and malformed replies (2026-11-18)
+
+- **Method:** Run real `socket`/`bind`/`listen`/`accept`/`connect`/`send`/`recv` in a private temp directory, with a forked test server expecting exact `STATUS` plus LF. Test two accepted (complete/fragmented valid OK+LF) and four rejected (empty EOF, no LF, embedded NUL, same-chunk suffix) responses. Do not mock socket syscalls.
+- **Observed:** Exact committed `src/util.c` and `tests/rpc-real-socket-test.c` blobs match locally. GCC 14.2/Clang 17 × ASan+UBSan/-O2 × UID0/65534: **8/8 PASS**. No sanitizer findings.
+- **Verdict:** PASS local Unix socket transport behavior; no broker, remote owner, authenticated channel, hardware protection or sealed guest. Evidence `tryouts/2026-11-18/real-unix-rpc-t095.log`.
+
+### T-094 — Fragmented RPC responses and exact 2MiB LF boundary (2026-11-18)
+
+- **Method:** Extend T-092/T-093 legacy RPC mock test with split valid OK+LF, split NUL rejection, injected recv EIO and a successful newline at exactly 2MiB response size. Also reject unterminated oversized replies.
+- **Observed:** Final exact test blob `cea4fd6940140f6d7a6177d7867aa6f904d498d8` against final exact `src/util.c`: 8/8 PASS GCC/Clang × ASan+UBSan/-O2 × root/nonroot. Regression is wired into both normal runners.
+- **Verdict:** Local module test PASS. Does not authenticate remote replies or guarantee absence of bytes arriving after an already-consumed newline.
+
+### T-093 — Fail-closed legacy line reply parsing (2026-11-18)
+
+- **Finding/fix:** Old `arcum_rpc` could accept empty, unterminated or binary-NUL replies as successful strings, ignore same-recv trailing data, and return a truncated reply after size budget. Require nonempty LF-terminated text; reject hidden NUL and suffix in any received chunk, enforce 2MiB cap, cleanse failure buffers and set reply pointer NULL on failure.
+- **Observed:** Exact production source linked with mock framing regression passed all eight compiler/sanitizer/UID combinations; real local socket test also passed eight variants. Full owner/broker binary remains NOT RUN.
+
+### T-092 — No infinite loop on zero-byte Unix socket send (2026-11-18)
+
+- **Red/fix:** The original `arcum_rpc` send loop advanced only by returned byte count. A mocked zero send caused an infinite loop (timeout 1s, exit 124). Updated send loop rejects zero progress and retries only EINTR; newline send also checks progress.
+- **Observed:** Corrected source-linked regression PASS 8/8 GCC/Clang, sanitized/optimized, UID0/65534.
+
+### T-091 — Clear partially decoded hexadecimal on invalid bytes (2026-11-18)
+
+- **Method/fix:** With normal sized output, invalid nibble or wrong encoded length now zeroes the caller's output instead of retaining any partially decoded bytes. Overflow length is rejected before touching caller buffers.
+- **Observed:** Exact production-module test checks invalid nibble near end and wrong length with sentinel destination; zero-on-error PASS 8/8 local variants.
+
+### T-090 — Zero progress from getrandom returns failure (2026-11-18)
+
+- **Red/fix:** Injected `SYS_getrandom` returning 0; original utility loop made no progress and timed out at 1s (exit 124). Corrected code returns failure after zero progress, retains EINTR and positive partial-read logic.
+- **Observed:** Fault-injected module regression PASS 8/8 local variants.
+
+### T-089 — Arithmetic overflow in hex capacity and expected length (2026-11-18)
+
+- **Red:** On original exact Git blob, `arcum_hex_encode` with n = `SIZE_MAX/2+1` triggered ASan stack-buffer-overflow; `arcum_hex_decode_exact` with outlen = `SIZE_MAX/2+1` triggered ASan global-buffer-overflow (both exit 1).
+- **Fix:** Guard `n > (SIZE_MAX-1)/2` before encoded `2*n+1`; guard decoder `outlen > SIZE_MAX/2` before expected length multiplication; validate pointers. Run valid 0..512-byte roundtrips and capacity failures.
+- **Observed:** GCC/Clang × ASan+UBSan/-O2 × root/nonroot: 8/8 PASS. No sanitizer findings after fix. Evidence `tryouts/2026-11-18/util-crypto-rpc-t089-t094.log`.
 
 ### T-088 — Owner key descriptor lifecycle under a hard FD limit (2026-11-18)
 
