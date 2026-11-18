@@ -2,6 +2,10 @@
 
 Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
 
+## T-075: remote owner object transport keeps keys local
+
+An owner-controlled machine can now invoke `scripts/owner-remote-object.sh` for `auth-put`/`auth-get` through an SSH local Unix-socket forward. The launcher validates a local pre-enrolled broker pin, expected measurement, private owner Ed25519 key mode, mode-specific local input/output paths and SSH destination, and refuses invalid inputs before creating the forward. The existing owner CLI then performs its independently pinned signed/AEAD handshake and object request. SSH argv carries only the broker host/socket, not the keys or plaintext object paths. Source/test Git blobs were verified and Bash/AF_UNIX stub simulation passed. Real external-VPS signed GET/PUT and owner-key custody remain untested on a production guest.
+
 ## T-073–T-074: reliable verification and a directly tested output module
 
 T-073 adds a *pre-seal* PTRACE_ATTACH/PTRACE_DETACH control to the disposable root BPF link-detachment experiment, avoiding false attribution to Arcum when Yama or another LSM already denies tracing. The new `verify-link-t073.py` evaluator never reports a root-resistant PASS simply because detachment returned an error. Link removal is an Arcum failure even if another policy still blocks ptrace; missing capability/no evidence is BLOCKED. Its exact Python source/test passed, and the exact test C compiled with strict warnings. No actual guest link detachment ran. `verify-guest-t071.py` was also hardened to reject exit 127, signal exits and Boolean stand-ins as successful wrong-pin refusals.
