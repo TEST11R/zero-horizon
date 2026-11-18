@@ -471,7 +471,7 @@ static void handle(int cfd, char *line, int authenticated) {
         if (g_reply_channel && !arcum_rpc_get_single_frame_fits(pt_len)) {
             arcum_cleanse(pt, pt_len ? pt_len : 1);
             free(pt);
-            reply_send(cfd, "ERR response-too-large\n");
+            reply_send(cfd, arcum_rpc_get_oversize_error());
             return;
         }
         char *hex = malloc(pt_len * 2 + 1);
