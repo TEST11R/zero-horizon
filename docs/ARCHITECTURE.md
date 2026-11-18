@@ -2,6 +2,14 @@
 
 Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
 
+## T-071–T-072: owner object operations and disposable root link adversary
+
+An owner can now issue `auth-put` and `auth-get` over the same pinned Ed25519/X25519 authenticated channel family used by T-070. These operations occur after a previously successful signed UNLOCK and don't export the broker's DEK. A strict owner-side object parser validates the counted `OK pt=<lowercase hex>\\n` response; PUT succeeds only with exactly `OK\\n`. The client refuses to overwrite an existing file or follow a symlink, and immediately wipes temporary plaintext buffers. Portable parser and source-equivalent output file helper regressions passed on exact test sources; complete CLI and sealed guest execution remain untested here.
+
+The Debian PID-1 guest harness has been extended to verify sealed KEY_HELD before attempting a binary PUT and GET, byte equality, mode 0600, and wrong-pin GET rejection. It prints a new `OBJECT_RESULT` record alongside T-070's original `RESULT`; `scripts/verify-guest-t071.py` fails closed if either record is missing or any required security flag/operation fails. Only the verifier's synthetic fixtures passed locally. There is no new real guest result.
+
+For the highest-risk outward boundary, T-072 adds a *separate destructive test binary* that creates and freezes its own BPF LSM links, then attempts to obtain the test ptrace link fd by ID and detach it using the kernel interface. It may run ONLY as PID 1 of a deliberately boot-tagged disposable QEMU guest. It never enumerates or alters a production link. Local strict syntax and non-PID-1 refusal passed; the kernel detachment experiment is NOT RUN. Kernel documentation explicitly supports get-link-fd-by-id and forceful detach; map freeze is a separate control and cannot by itself prove link immutability.
+
 ## T-069 — Complete lab Unix stream replies
 
 Signed production responses already use `arcum_channel_socket_send()`, which retries short writes and EINTR. The legacy lab response path formerly called `send()` once, incorrectly treating any nonnegative short write as a complete reply. Large plaintext lab GET responses could therefore truncate. `src/stream_io.c` now sends all bytes with `MSG_NOSIGNAL`, retrying EINTR and positive short writes, and failing on zero progress or errors. Only the lab/plaintext branch uses this new helper; production signed framing remains unchanged. The exact committed helper and `tests/stream-send-test.c` passed GCC ASan/UBSan with injected send failures; the full broker has NOT RUN. This is a lab transport fix, not permission to use unauthenticated production RPC.
