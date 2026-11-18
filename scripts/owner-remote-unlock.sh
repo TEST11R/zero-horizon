@@ -23,7 +23,7 @@ usage: scripts/owner-remote-unlock.sh
   --header LOCAL_TRUSTED_4096_BYTE_VOLUME_HEADER
   --broker-pin-file LOCAL_TRUSTED_ED25519_PUB_HEX
   --measurement-file LOCAL_TRUSTED_MEASUREMENT_HEX
-  [--owner-bin LOCAL_ARCUM_OWNER_BINARY] [--ssh-bin SSH_BINARY]
+  [--owner-bin LOCAL_ARCUM_OWNER_BINARY] [--require-host-confidential] [--ssh-bin SSH_BINARY]
 
 All paths except --remote-sock are on the owner's machine.
 The private owner key is NEVER copied to the broker VPS.
@@ -33,8 +33,10 @@ EOF
 
 host='' remote_sock='' owner_dir='' header=''
 pin_file='' measurement_file='' owner_bin='' ssh_bin=ssh
+require_host_confidential=0
 while (( $# )); do
     case "$1" in
+        --require-host-confidential) require_host_confidential=1; shift;;
         --host|--remote-sock|--owner-dir|--header|--broker-pin-file|--measurement-file|--owner-bin|--ssh-bin)
             (( $# >= 2 )) || usage
             case "$1" in
@@ -51,6 +53,10 @@ while (( $# )); do
         *) usage ;;
     esac
 done
+if (( require_host_confidential )); then
+    echo 'BLOCKED host-confidential remote owner release: independent hardware attestation and session-bound key release are not implemented' >&2
+    exit 77
+fi
 
 [[ -n "$host" && -n "$remote_sock" && -n "$owner_dir" &&
    -n "$header" && -n "$pin_file" && -n "$measurement_file" ]] || usage
