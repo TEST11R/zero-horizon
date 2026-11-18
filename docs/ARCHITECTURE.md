@@ -2,6 +2,14 @@
 
 Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
 
+## T-076–T-078: canonical key parser, non-destructive keygen, exact read limits
+
+The owner process no longer reads its Ed25519/X25519 private keys through the generic heap-backed `arcum_read_file()` followed by a second unwiped heap copy. `src/owner_keyfile.c` parses exactly 64 lowercase hex chars with optional LF from a bounded, zeroized stack buffer. It refuses hidden suffix, NUL, malformed hex, symlink/hardlink and permissive private-key mode; every error path zeroes caller output. The first source test detected an uncleared output on symlink-open denial; this was fixed and exact-source GCC ASan/UBSan tests passed as root and UID 65534.
+
+Key generation now uses a create-only writer in the same module. All four identity paths are preflight checked, and actual `O_CREAT|O_EXCL` ensures old keys are never replaced. New files use private mode, complete write, fsync file and parent directory. Exact-source no-clobber, symlink and injected fsync failure tests passed with strict GCC ASan/UBSan as root and unprivileged user. A partial failure may leave newly created identity files; it must not truncate a previously existing key.
+
+The generic `arcum_read_file()` was found to accept files larger than caller max if max was under 4096, and reject some exactly-max files. It now uses a bounded max+1 probe and a clean fail-closed API. The exact committed C regression passed locally against source-equivalent extracted revised reader with GCC ASan/UBSan, but the complete `util.c` linked target and real authenticated upload remain NOT RUN.
+
 ## T-075: remote owner object transport keeps keys local
 
 An owner-controlled machine can now invoke `scripts/owner-remote-object.sh` for `auth-put`/`auth-get` through an SSH local Unix-socket forward. The launcher validates a local pre-enrolled broker pin, expected measurement, private owner Ed25519 key mode, mode-specific local input/output paths and SSH destination, and refuses invalid inputs before creating the forward. The existing owner CLI then performs its independently pinned signed/AEAD handshake and object request. SSH argv carries only the broker host/socket, not the keys or plaintext object paths. Source/test Git blobs were verified and Bash/AF_UNIX stub simulation passed. Real external-VPS signed GET/PUT and owner-key custody remain untested on a production guest.
