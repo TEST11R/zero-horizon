@@ -172,8 +172,14 @@ int main(int argc,char **argv) {
     if(close_rc!=0)finish("BLOCKED_OWNER_CLOSE",pre,sealed,pin,closed,-1,-1,-1,-1,-1,id);
     int pinned=probe_ptrace(child);
     int present=lookup_link(id);
-    if(pinned==0||present!=0)
+    if(pinned==0)
         finish("EXPOSED_PIN_NOT_RETAINED",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
+    if(pinned!=EPERM && pinned!=EACCES)
+        finish("BLOCKED_UNEXPECTED_PINNED_PTRACE",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
+    if(present==ENOENT)
+        finish("EXPOSED_PIN_LINK_MISSING_OTHER_POLICY",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
+    if(present!=0)
+        finish("BLOCKED_PIN_LINK_LOOKUP_UNAVAILABLE",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
     int unpin=unpin_as_guest_root();
     if(unpin!=0)
         finish("BLOCKED_GUEST_ROOT_UNPIN",pre,sealed,pin,closed,pinned,present,unpin,-1,-1,id);
@@ -184,5 +190,14 @@ int main(int argc,char **argv) {
     (void)waitpid(child,NULL,0);
     if(after==0)
         finish("EXPOSED_ROOT_UNPINNED_LINKS",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
-    finish("INCONCLUSIVE_AFTER_GUEST_ROOT_UNPIN",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    /* A removed LSM link is a security failure even if another guest
+     * policy still denies ptrace. Only ENOENT proves absence; EACCES/EPERM
+     * on link lookup alone cannot establish link destruction. */
+    if(post==ENOENT)
+        finish("EXPOSED_LINK_REMOVED_OTHER_PTRACE_BARRIER",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    if(after!=EPERM && after!=EACCES)
+        finish("BLOCKED_UNEXPECTED_POST_UNPIN_PTRACE",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    if(post!=0)
+        finish("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    finish("INCONCLUSIVE_LINK_REMAINS_ATTACHED",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
 }
