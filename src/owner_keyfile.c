@@ -105,8 +105,12 @@ static int open_private_key_parent(const char *path, const char **leaf_out) {
         int next = openat(dir, component,
                           O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         free(component);
-        (void)close(dir);
+        int closed = close(dir);
         if (next < 0) return -1;
+        if (closed != 0) {
+            (void)close(next);
+            return -1;
+        }
         dir = next;
         cursor = end + 1;
     }
