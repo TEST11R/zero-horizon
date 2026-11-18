@@ -1,8 +1,38 @@
-# Arcum Zero — hostile-host security gates (T-098–T-100)
+# Arcum Zero — hostile-host security gates (T-098–T-102)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
+
+
+## T-101/T-102 — link-loss verdict correctness and positive lookup control
+
+**Local classifier/syntax verification complete; destructive guest tests
+remain NOT RUN.** A ptrace denial alone is not proof that Arcum's BPF
+LSM link still exists. When `BPF_LINK_GET_FD_BY_ID` returns `ENOENT`
+for the exact protected link after its owner FDs close, loss of the
+Arcum enforcement hook is classified **EXPOSED**, even if another
+LSM still blocks ptrace. A lookup returning `EPERM` or `EACCES`
+does **not** prove link loss. A permitted ptrace after closure is
+also **EXPOSED**, even if link lookup is unavailable.
+
+T-098 requires a successful **pre-close BPF_LINK_GET_FD_BY_ID**
+positive control and closes that temporary reference before the
+destructive action. The outcome record now includes
+`pre_close_link_lookup_errno`; without a verified zero, post-close
+evidence cannot be counted. T-099 requires that its pinned link
+remain accessible by ID before attempting the separate guest-root unpin.
+Unexpected ptrace errors, including `ESRCH`, are not counted as
+`EPERM/EACCES` security enforcement.
+
+Both link verifiers never return a security PASS. 31/31 T-098, 37/37
+T-099 and 16/16 T-100 **safe local evidence-classifier checks** passed,
+as did GCC/Clang syntax checks on the guest test modules. Real
+disposable guest serial results have not been captured in this branch.
+See `tryouts/2026-11-18/guest-t101-t102-preflight.log`.
+
+Reference on link lifetime, bpffs pins and unpinning:
+https://docs.kernel.org/userspace-api/ebpf/syscall.html
 
 ## Three boundaries that must never be conflated
 
