@@ -48,7 +48,7 @@ int main(void) {
     CHECK(arcum_owner_parse_get_reply(good,sizeof good-1,NULL,&len)==-1);
     CHECK(arcum_owner_parse_get_reply(good,sizeof good-1,&out,NULL)==-1);
     size_t maxpt=(ARCUM_CHANNEL_MAX_PLAIN-7u)/2u;
-    uint8_t *big=malloc(7+2*maxpt);
+    uint8_t *big=malloc(8+2*maxpt);
     CHECK(big);
     memcpy(big,"OK pt=",6);
     memset(big+6,'a',2*maxpt);
@@ -56,7 +56,8 @@ int main(void) {
     CHECK(arcum_owner_parse_get_reply(big,7+2*maxpt,&out,&len)==0);
     CHECK(len==maxpt && out[0]==0xaa && out[len-1]==0xaa);
     memset(out,0,len);free(out);
-    CHECK(reject(big,7+2*maxpt+1));  /* > one frame */
+    big[7+2*maxpt] = 'x';
+    CHECK(reject(big,8+2*maxpt));  /* > one frame */
     free(big);
     puts("PASS strict owner object GET/PUT replies: canonical, binary, max frame and negative controls");
     return 0;
