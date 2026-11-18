@@ -1,5 +1,15 @@
 # Threat model
 
+## GET ordinary-memory residual and stack-pressure threats (T-067)
+
+A former 700-KB response stack array existed on every broker request. On GET, data was hex-encoded into heap memory and copied again to that stack buffer, unnecessarily creating two plaintext-hex copies. The broker now uses one bounded heap reply and wipes it after its send attempt, with only a small stack buffer for ordinary replies. The exact portable GET encoder test passed under ASan/UBSan; the complete broker and adversarial memory inspection have not run with this revision. Plaintext remains observable during authorized processing if host root escapes the outward isolation boundary.
+
+## Encrypted volume durability ordering and incomplete transaction risk (T-068)
+
+The old `write_full` could spin indefinitely on a zero-progress write, and `volume_put` lacked a separate durability barrier between appending object ciphertext and publishing its encrypted index. Zero writes now fail, and a pre-index `fsync(fd)` is required before header/index update; the final fsync is retained.
+
+**Residual:** the index/header is still overwritten in place. A crash during the 4096-byte header update can corrupt the authenticated index. Neither ordered fsync nor AES-GCM makes the transaction atomic or blocks replay of previously valid ciphertext. Crash-safe copy-on-write generations plus independent owner-held freshness are still needed. Standalone source-equivalent write-loop tests passed, not a full crash or root-host test.
+
 ## Local replay journal is not an independent freshness anchor (T-065)
 
 The old nonce journal code treated unreadable files as missing, tolerated invalid suffixes and did not verify full writes/durability. A malformed file could therefore suppress local replay detection or lose recently added records after an interruption. The new strict module rejects every parse/read/open error other than ENOENT on missing initial journal, verifies private regular single-link inode, limits length, and checks file plus first-creation directory fsync. Its exact source and two regression tests passed as root and unprivileged UID 65534 under ASan/UBSan, including injected EIO from fsync.
