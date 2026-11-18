@@ -1,10 +1,9 @@
-/* Portable owner output-file regression using ACTUAL static function
- * from src/owner.c; unrelated crypto/CLI sections are discarded by
- * -ffunction-sections/-Wl,--gc-sections. No keys or KVM required.
+/* Exact production owner_file.c is linked directly, no crypto stubs.
+ * Test no-clobber, exact bytes and the private output file mode.
  */
-#define main arcum_owner_original_main
-#include "../src/owner.c"
-#undef main
+#include "owner_file.h"
+#include <fcntl.h>
+#include <stdint.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -26,7 +25,7 @@ int main(void) {
     CHECK(snprintf(linkname,sizeof linkname,"%s/symlink",dir)<(int)sizeof linkname,"link");
     CHECK(snprintf(empty,sizeof empty,"%s/empty",dir)<(int)sizeof empty,"empty");
     static const unsigned char payload[]={0,255,1,2,65,0,84};
-    CHECK(owner_write_new_object(dest,payload,sizeof payload)==0,"fresh output");
+    CHECK(arcum_owner_write_new_object(dest,payload,sizeof payload)==0,"fresh output");
     struct stat st;
     CHECK(stat(dest,&st)==0 && st.st_size==(off_t)sizeof payload &&
           (st.st_mode&077)==0,"private exact output mode and size");
@@ -35,7 +34,7 @@ int main(void) {
     CHECK(fd>=0 && read(fd,got,sizeof got)==(ssize_t)sizeof payload &&
           close(fd)==0 && memcmp(got,payload,sizeof payload)==0,"content");
     static const unsigned char altered[]={0x42};
-    CHECK(owner_write_new_object(dest,altered,sizeof altered)!=0,"cannot clobber");
+    CHECK(arcum_owner_write_new_object(dest,altered,sizeof altered)!=0,"cannot clobber");
     fd=open(dest,O_RDONLY|O_NOFOLLOW);
     CHECK(fd>=0 && read(fd,got,sizeof got)==(ssize_t)sizeof payload &&
           close(fd)==0 && memcmp(got,payload,sizeof payload)==0,
@@ -43,12 +42,14 @@ int main(void) {
     fd=open(target,O_WRONLY|O_CREAT|O_EXCL,0600);
     CHECK(fd>=0 && write(fd,"SAFE",4)==4 && close(fd)==0,"make target");
     CHECK(symlink(target,linkname)==0,"create symlink");
-    CHECK(owner_write_new_object(linkname,altered,sizeof altered)!=0,"symlink refused");
+    CHECK(arcum_owner_write_new_object(linkname,altered,sizeof altered)!=0,"symlink refused");
     char safe[4]={0};
     fd=open(target,O_RDONLY|O_NOFOLLOW);
     CHECK(fd>=0 && read(fd,safe,sizeof safe)==4 && close(fd)==0 &&
           memcmp(safe,"SAFE",4)==0,"symlink target not overwritten");
-    CHECK(owner_write_new_object(empty,payload,0)==0,"zero-byte object");
+    CHECK(arcum_owner_write_new_object(empty,payload,0)==0,"zero-byte object");
+    CHECK(arcum_owner_write_new_object(empty,NULL,1)!=0,
+          "reject invalid nonzero pointer before open");
     CHECK(stat(empty,&st)==0 && st.st_size==0 && (st.st_mode&077)==0,
           "zero-byte private output");
     CHECK(unlink(dest)==0 && unlink(target)==0 && unlink(linkname)==0 &&
