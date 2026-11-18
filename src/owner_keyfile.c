@@ -98,6 +98,12 @@ static int open_private_key_parent(const char *path, const char **leaf_out) {
         if (!end) end = slash;
         if (end == cursor) { (void)close(dir); return -1; }
         size_t len = (size_t)(end - cursor);
+        /* Reject parent-directory escapes. Preserve ./ relative path
+         * compatibility while refusing components that traverse upward. */
+        if (len == 2 && cursor[0] == '.' && cursor[1] == '.') {
+            (void)close(dir);
+            return -1;
+        }
         char *component = malloc(len + 1);
         if (!component) { (void)close(dir); return -1; }
         memcpy(component, cursor, len);
