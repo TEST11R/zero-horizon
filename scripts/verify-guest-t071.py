@@ -27,31 +27,33 @@ def check(text):
         except (ValueError, TypeError):
             return 1, f"FAIL: malformed {kind} JSON"
     g, o = records["guest"], records["object"]
+    if not isinstance(g, dict) or not isinstance(o, dict):
+        return 1, "FAIL: guest result must contain JSON objects"
     requirements = {
         "guest KVM": g.get("devkvm") is True,
-        "production arming": g.get("arm") == 0,
+        "production arming": type(g.get("arm")) is int and g["arm"] == 0,
         "sealed and KEY_HELD": isinstance(g.get("state"), str)
             and "state=KEY_HELD" in g["state"]
             and "seal=sealed" in g["state"],
         "AppArmor enforcing": g.get("apparmor_enforce") is True
             and g.get("apparmor_current") == "arcum-broker (enforce)",
-        "plaintext production denied": g.get("plain") == 0
+        "plaintext production denied": type(g.get("plain")) is int and g["plain"] == 0
             and isinstance(g.get("plain_resp"), str)
             and "owner-channel-required" in g["plain_resp"],
-        "wrong pin denied at unlock": isinstance(g.get("badpin"), int)
+        "wrong pin denied at unlock": type(g.get("badpin")) is int
             and g["badpin"] != 0,
-        "exact signed UNLOCK": g.get("unlock") == 0,
-        "ptrace denied": isinstance(g.get("attach"), int)
+        "exact signed UNLOCK": type(g.get("unlock")) is int and g["unlock"] == 0,
+        "ptrace denied": type(g.get("attach")) is int
             and g["attach"] != 0,
-        "process_vm_readv denied": isinstance(g.get("pvm"), int)
+        "process_vm_readv denied": type(g.get("pvm")) is int
             and g["pvm"] != 0,
-        "SIGKILL denied": isinstance(g.get("sigkill"), int)
+        "SIGKILL denied": type(g.get("sigkill")) is int
             and g["sigkill"] != 0,
         "broker survives": g.get("broker_alive") is True,
-        "authenticated sealed PUT": o.get("sealed_put") == 0,
-        "authenticated sealed GET": o.get("sealed_get") == 0,
+        "authenticated sealed PUT": type(o.get("sealed_put")) is int and o["sealed_put"] == 0,
+        "authenticated sealed GET": type(o.get("sealed_get")) is int and o["sealed_get"] == 0,
         "binary and permissions verified": o.get("object_equal") is True,
-        "wrong pin GET denied": isinstance(o.get("badpin_get"), int)
+        "wrong pin GET denied": type(o.get("badpin_get")) is int
             and o["badpin_get"] != 0,
     }
     failures = [name for name, ok in requirements.items() if not ok]
