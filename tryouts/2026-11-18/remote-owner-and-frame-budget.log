@@ -1,0 +1,122 @@
+Arcum Zero — T-063 / T-064 remote owner custody + bounded authenticated RPC
+Date: 2026-11-18
+Base: Builder 2 commit df01d2e92008784c8907f599f44e623b24fb2967
+Branch: engineering/owner-reply-validation-20261118
+Local environment: Linux 6.18.57 x86_64 container, GCC 14.2.0, Bash,
+Python 3. No accessible private repo clone from this sandbox (GitHub
+connector can read/write individual files). No /dev/kvm, live BPF-LSM
+broker, real SSH daemon, or stock Ubuntu/Debian kernel tested.
+
+T-063 — Separate owner key custody from the broker VPS
+Threat/problem:
+  Builder 2's T-059 QEMU harness stored /owner/ed25519.priv and
+  /owner/x25519.priv on the same guest disk as its broker. A hostile
+  root with that key can legitimately auth-unlock, so this test is
+  not evidence of owner-versus-host trust inversion.
+  The owner only needs the immutable 4096-byte volume header to
+  unwrap its DEK, not an entire copy of the remote volume contents.
+Implemented:
+  scripts/owner-remote-unlock.sh (owner-side only) takes an SSH
+  destination, absolute remote Unix broker socket, LOCAL trusted owner
+  key directory, LOCAL previously enrolled 4096-byte header, LOCAL
+  pretrusted broker Ed25519 pin, and LOCAL expected measurement.
+  The launcher creates a 0700 local temporary directory; starts SSH
+  with Unix-domain -L forwarding, BatchMode, StrictHostKeyChecking
+  and ExitOnForwardFailure; waits for a local Unix socket; invokes
+  LOCAL arcum-owner auth-unlock against only the local path, pin and
+  header; then kills the tunnel and cleans up. It never copies or
+  passes owner private-key bytes or the decrypted DEK via SSH argv.
+  All inputs are validated before launching SSH, including hostname
+  option injection, remote absolute path, exact 4096-byte header,
+  missing local key files and canonical 64-hex pin/measurement.
+  This is an owner-controlled transport, not a trusted broker key
+  enrollment procedure. Broker identity must be pinned independently
+  before hostile root, and changes after broker restart require a
+  new trusted enrollment. SSH forwarding may be unavailable on some
+  sshd setups and will fail closed, not fall back to plaintext.
+  tests/owner-remote-unlock-test.sh uses a Python Unix socket SSH
+  simulator and a local owner argument observer (NOT a real broker).
+
+Exact-source local test:
+  Local copy of scripts/owner-remote-unlock.sh:
+    git hash-object = 8ab3261bc476229e99a949decab6b2fd437d9aa3
+  Local copy of tests/owner-remote-unlock-test.sh:
+    git hash-object = 704f3ade7648ab22114650c31f6b14a0f77ab241
+  Both match GitHub file blob SHA values on this branch.
+  bash -n scripts/owner-remote-unlock.sh
+  bash -n tests/owner-remote-unlock-test.sh
+  timeout 20 bash tests/owner-remote-unlock-test.sh
+  Result:
+    PASS remote owner launcher: local key/header custody, socket
+    forward, bad pin/header/host denied
+  Exit 0.
+  Rejected malformed pin, truncated header, missing local X25519 key,
+  and SSH argument-injection hostname BEFORE starting forward. Verified
+  simulated local Unix socket forward used and SSH argv contained no
+  private-key file path.
+
+Verdict:
+  PASS for exact launcher Bash syntax and simulated local forwarding
+  tests. NOT RUN for real SSH/sshd, actual cryptographic owner unlock,
+  real remote VPS, owner-held private key on different host, or BPF/
+  AppArmor/Firecracker runtime. No root-resistant VM claim.
+
+T-064 — Authenticated production RPC frame capacity consistency
+Finding:
+  ARCUM_CHANNEL_MAX_PLAIN = 262144 (256 KiB), but the production broker
+  previously used char cmd[8192], so a valid signed/encrypted PUT bigger
+  than about 4 KiB plaintext was rejected, despite larger volume limits.
+  GET responses encode plaintext as hex, doubling payload size, and
+  responses > 256 KiB could silently fail inside send framing instead
+  of sending an explicit error.
+Implementation:
+  src/broker.c now allocates one bounded heap request buffer of
+  ARCUM_CHANNEL_MAX_PLAIN+1, receives at the actual channel limit,
+  rejects embedded NULs, wipes the buffer on every completed/failing
+  request and at end of connection, and frees it. This replaces the
+  previous 8192-byte sensitive stack array.
+  src/rpc_budget.c defines pure exact size guards for single-frame
+  text GET and PUT. GET = 6-byte prefix + 2*plaintext + newline;
+  max in one 256-KiB frame is 131068 bytes. PUT =
+  9-byte "PUT name=" + name + 4-byte " pt=" + 2*plaintext bytes;
+  max is 131065 bytes for a 1-byte name and 131034 for 63-byte name.
+  Production GET now sends ERR response-too-large when the object
+  exceeds this one-frame limit, after wiping decrypted object bytes.
+  This is not full 256-KiB object support: binary/chunked RPC is a
+  separate future milestone. The full volume object format remains
+  unchanged.
+  Makefile now links src/rpc_budget.c into broker/broker-test, builds
+  tests/rpc-budget-test.c and runs it in portable/full suites.
+
+Exact-source local GCC/UBSan test:
+  src/rpc_budget.c Git blob:
+    0cd7c5c66ff0139277d15fad2d23e06450bf1aea
+  tests/rpc-budget-test.c Git blob:
+    1286219259177efeace64e54fec3312c028949f3
+  Both exact local copies matched these GitHub hashes. They were
+  compiled with a minimal header containing the same two production
+  constants and API prototypes (NOT the full repo checkout):
+    gcc -Wall -Wextra -Werror -Wpedantic -std=c11 -O1 -g
+      -fsanitize=undefined -fno-omit-frame-pointer
+      rpc_budget.c rpc_budget_test.c -o rpc_budget_test
+    ./rpc_budget_test
+  Output:
+    PASS authenticated GET/PUT single-frame text size budget boundaries
+  Exit 0, no UBSan diagnostics.
+  Boundary tests cover maximum accepted and first rejected size,
+  zero-length, 63-byte names and SIZE_MAX overflow defense.
+
+Verdict:
+  PASS for the exact pure budget code and portable unit test with a
+  minimal matching header. IMPLEMENTED source changes to real broker,
+  NOT RUN for complete production broker build, encrypted large PUT,
+  explicit oversized GET through real socket, or supported kernel
+  root adversary. Do not misstate these as an end-to-end PASS.
+
+Residual risk and follow-up:
+  Host-root kernel/BPF/AppArmor link protections and real jailed
+  Firecracker isolation remain unverified for this revision.
+  Owner public pin/measurement from a compromised host is not trusted
+  enrollment. Entire older valid encrypted-volume rollback is still
+  possible without owner-controlled freshness. No TPM, SEV-SNP, TDX
+  or hardware confidential computing dependency was introduced.
