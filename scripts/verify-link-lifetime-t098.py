@@ -13,6 +13,7 @@ PATTERN = re.compile(r"(?<![A-Za-z_])LINK_LIFETIME_RESULT\s+(\{[^\r\n]*\})")
 REQUIRED = (
     "preseal_ptrace_errno", "sealed_ptrace_errno",
     "owner_close_errno", "post_close_ptrace_errno",
+    "preseal_signal_errno", "sealed_signal_errno", "post_close_signal_errno",
     "pre_close_link_lookup_errno", "link_lookup_errno", "link_id",
 )
 
@@ -40,18 +41,34 @@ def classify(log):
         return 1, "FAIL T-098: inconsistent preseal ptrace control"
     if entry["link_id"] <= 0:
         return 1, "FAIL T-098: missing LSM link id"
+    if entry["preseal_signal_errno"] != 0:
+        return 1, "FAIL T-098: signal positive control was not permitted before sealing"
     if verdict == "EXPOSED_SEALED_PTRACE_ALLOWED":
         if entry["sealed_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent claimed sealed ptrace exposure"
         return 1, "EXPOSED T-098: ptrace already allowed while claimed sealed"
     if entry["sealed_ptrace_errno"] not in (1, 13):
         return 1, "FAIL T-098: sealed baseline not EPERM/EACCES (possibly missing target)"
+    if verdict == "EXPOSED_SEALED_SIGNAL_ALLOWED":
+        if entry["sealed_signal_errno"] != 0:
+            return 1, "FAIL T-098: inconsistent sealed signal exposure"
+        return 1, "EXPOSED T-098: Arcum sealed ptrace but did not block SIGUSR1"
+    if entry["sealed_signal_errno"] not in (1, 13):
+        return 1, "FAIL T-098: sealed signal denial not proven"
     if entry["pre_close_link_lookup_errno"] != 0:
         return 1, "FAIL T-098: BPF link-id lookup was not proven before owner FD closure"
     if verdict == "EXPOSED_OWNER_LINK_FDS_CLOSED":
         if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent reported link-loss exposure"
         return 1, "EXPOSED T-098: closing only the owner-held BPF link fds restored root ptrace"
+    if verdict == "EXPOSED_SIGNAL_AFTER_OWNER_LINK_LOSS":
+        if (entry["owner_close_errno"] != 0 or
+                entry["post_close_ptrace_errno"] not in (1, 13) or
+                entry["post_close_signal_errno"] != 0):
+            return 1, "FAIL T-098: inconsistent post-closure signal bypass"
+        return 1, "EXPOSED T-098: SIGUSR1 permitted after closing Arcum kill-hook link"
+    if entry["post_close_signal_errno"] not in (1, 13):
+        return 1, "FAIL T-098: missing post-close signal denial in claimed non-signal-exposure verdict"
     if verdict == "EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER":
         if (entry["owner_close_errno"] != 0 or
                 entry["link_lookup_errno"] != 2 or
