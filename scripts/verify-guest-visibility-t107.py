@@ -45,15 +45,17 @@ def classify(log):
     if not isinstance(state.get("state"), str):
         return 1, "FAIL T-107: missing broker state"
     if not (record["sealed_broker_checked"] and state["broker_alive"] and
-            "seal=sealed" in state["state"]):
+            re.search(r"(?:^|\s)seal=sealed(?:\s|$)", state["state"])):
         return 77, "BLOCKED T-107: no independently corroborated live sealed broker"
-    if any(record[k] < 0 for k in PROBES):
-        return 77, "BLOCKED T-107: some visibility probes were not executed"
+    # One confirmed visibility exposure remains real even if other probes
+    # could not run; missing probes must not conceal a demonstrated failure.
     exposed = [k for k in PROBES if record[k] == 0]
     if exposed:
         return 1, ("VISIBLE T-107: guest root still discovers sealed-broker metadata via " +
                    ", ".join(exposed) +
                    "; non-enumeration claim fails, no secret contents were logged")
+    if any(record[k] < 0 for k in PROBES):
+        return 77, "BLOCKED T-107: some visibility probes were not executed"
     return 77, ("INCONCLUSIVE T-107: no tested metadata paths readable; "
                 "not proof of complete invisibility or host-root secrecy")
 
