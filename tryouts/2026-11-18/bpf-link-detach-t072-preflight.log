@@ -1,0 +1,74 @@
+ARCUM ZERO — T-072 root BPF LSM link-detachment negative control (2026-11-18)
+Base: Builder 2 main 0db017ae35a472c157258579f111f53d20f3114d
+Branch: engineering/t071-sealed-object-and-link-adversary
+Question: Can a privileged guest root open a frozen Arcum BPF LSM
+ptrace link by global kernel link ID, invoke BPF_LINK_DETACH and
+then successfully PTRACE_ATTACH a previously protected process?
+
+Background authoritative Linux API:
+ https://docs.kernel.org/userspace-api/ebpf/syscall.html
+ BPF_LINK_GET_FD_BY_ID obtains an fd for an existing link by its
+ kernel ID, and BPF_LINK_DETACH forcefully detaches the link from its
+ attachment point. BPF_F_RDONLY_PROG and BPF_MAP_FREEZE cannot by
+ themselves authorize or prevent these distinct link operations.
+
+Implemented:
+ tests/guest-bpf-link-detach.c; built as arcum-link-detach-guest with
+ -DARCUM_LINK_TESTING and statically linked src/seal.c/src/util.c.
+ The test ONLY runs as UID 0, PID 1 of a SEPARATE DISPOSABLE VM with
+ --disposable-pid1 and kernel cmdline marker:
+   arcum.link_detach_disposable=1
+ It creates its OWN test-only Arcum LSM ptrace/kill links and maps.
+ It forks a child, protects it with arcum_seal_add_pid(), freezes
+ maps via arcum_seal_arm(), tests PTRACE_ATTACH denial, fetches the
+ EXACT self-created ptrace link ID via existing
+ arcum_seal_test_ptrace_link_id(), opens this link fd by ID, attempts
+ BPF_LINK_DETACH, and reattempts ptrace against the SAME child.
+ It does NOT enumerate, detach or modify any production broker link.
+ After the test, the child exits via pipe, not SIGKILL.
+ Prints LINK_RESULT JSON with clear outcomes:
+ - EXPOSED_ROOT_DETACHED_PTRACE_LSM: root detached link and ptrace
+   succeeded; this is a SECURITY FAILURE, never PASS.
+ - DETACHED_BUT_OTHER_PTRACE_BARRIER: root detached link but other
+   ptrace policy still denies, must be investigated.
+ - DETACH_DENIED_OR_UNSUPPORTED: cannot conclude secure from errno
+   without checking kernel/caps.
+ - BLOCKED_*: unsupported / no capabilities / missing disposable
+   safety gate; NOT PASS.
+ - FAIL_PROTECTION_ALREADY_BYPASSED: ptrace succeeded before detach.
+ A guest-only test cannot establish outer VPS host/provider security,
+ even if in-guest attacks are denied.
+
+Executed local controls:
+ - Local Linux 6.18.57, GCC 14.2.0, /dev/kvm absent.
+ - Exact committed test blob:
+   2da5c454eb7286c1d6b7ed9ca283ba9704a4b4dc
+   git hash-object matched this exact local C source.
+ - gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic
+       -std=c11 -fsyntax-only guest-bpf-link-detach.c
+   PASS (strict C parser syntax).
+ - gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -O2
+       -std=c11 -static guest-bpf-link-detach.c seal_stub.c
+       -o guest-link-preflight-static
+   PASS compile/link with STUBS in lieu of actual seal.c.
+ - ./guest-link-preflight-static --disposable-pid1
+   BLOCKED: run only as PID 1 in an isolated disposable guest
+   exit 77. NO bpf syscall was performed.
+ - First -D_GNU_SOURCE strict build exposed macro redefinition,
+   corrected by guarding the macro before final tests.
+ - Actual sealed link detachment was NOT RUN; no BPF hook was
+   loaded by this local safety test.
+
+Verdict:
+ PASS exact-source strict compile and ordinary-host fail-closed guard.
+ NOT RUN destructive link detachment (requires dedicated guest).
+ NOT RUN real broker/Firecracker/outer-host attack.
+ No root-resistance claim. Root access to kernel BPF management is a
+ documented possible bypass, and this test is engineered to capture
+ either a reproduced exposure or a clearly classified blocker.
+
+Next procedure: image must contain arcum-link-detach-guest + seal/util
+ as /arcum/bin/arcum-link-detach-guest. Boot a dedicated disposable
+ QEMU/KVM kernel using init=/arcum/bin/arcum-link-detach-guest,
+ arcum.link_detach_disposable=1 and --disposable-pid1 as init argv.
+ Capture complete console LINK_RESULT. NEVER run on production host.
