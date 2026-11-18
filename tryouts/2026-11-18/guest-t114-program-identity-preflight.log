@@ -1,0 +1,86 @@
+ARCUM ZERO — T-114 BPF PROGRAM IDENTITY SWAP AUDIT
+Date: 2026-11-18
+Base main at b8092d0c3b72339f0a73bd67fb1a634020994a30
+Draft PR #5 branch engineering/t113-eight-link-identity-audit
+
+DIRECT SECURITY MOTIVE
+A BPF link ID alone is not immutable proof that its original attached
+eBPF program continues enforcing Arcum's LSM policy. BPF_LINK_UPDATE,
+if accepted, can replace the attached program while retaining the same
+link. The new eight-pin T-113 inventory formerly checked only link IDs,
+so it could report "INCONCLUSIVE" rather than exposure when any attached
+program changed yet all pinned link IDs remained the same.
+
+RED CONTROL, OBSERVED LOCALLY
+Added a new test which supplies eight unchanged BPF link IDs and a
+modified attached program ID for the ptrace hook (same link ID).
+The original exact T-113 Python verifier reported:
+  actual exit 77
+  "INCONCLUSIVE T-113: eight pinned BPF link IDs ... remained identical"
+where the expected result was a program replacement exposure, exit 1.
+This is a proved classifier blind spot, not proof of a live kernel swap.
+
+IMPLEMENTED
+tests/guest-bpf-link-retain.c:
+  BPF_OBJ_GET_INFO_BY_FD now copies BOTH link ID and attached
+  program_id from the same pinned tracing/LSM link. 8-element
+  before_program_ids and after_program_ids arrays are reported in
+  LINK_INVENTORY_RESULT, alongside previously recorded link IDs,
+  identity/bpffs lookup errno and existing T-112 attack evidence.
+  An observed difference in attached program ID, even if BPF link ID
+  stays the same, sets g_inventory_changed -> EXPOSED_EIGHT_LINK_REPLACED.
+  A positive preseal program ID is required by the existing C pin
+  inspector; the Python verifier independently rejects a zero baseline.
+
+scripts/verify-eight-links-t113.py:
+  Requires typed eight-element before_program_ids and after_program_ids.
+  After verifying a genuinely positive baseline, detects any changed
+  attached program ID under a retained link. This is EXPOSED T-114,
+  even if ptrace and kill are still being denied by another security
+  policy. A postattack BPF lookup error without a proven program
+  replacement remains inconclusive, never a security PASS.
+tests/verify-eight-links-t113-test.py:
+  Added 8 checks, one for every BPF LSM hook, plus 7 negative controls
+  for missing/mistyped/zero program IDs and lookup ambiguity.
+  Observed actual Python test run:
+    PASS T-113 eight-link identity verifier: 72 adversarial classifications
+    EXIT 0
+  Exact Git blobs matched locally via git hash-object:
+    scripts/verify-eight-links-t113.py
+      31abf7db2a64af19339382b0e6a5217e1d2e8a2e
+    tests/verify-eight-links-t113-test.py
+      3ed9edfcf9e77244c82cddf25fbe1cae269cb259
+
+MOCK QEMU END-TO-END CHECK
+tests/disposable-link-runner-test.sh uses a safe fake QEMU, static
+dummy /init, NO guest BPF operations. New T-114 synthetic serial emits
+eight unchanged BPF link IDs but altered program ID for "deny-bpf".
+The original T-112 verifier remains inconclusive, while the T-114
+verifier returns EXPOSED and the combined T-112 runner exit=1.
+Bash -n and actual safe test execution:
+  PASS T-104 diskless disposable runner:
+  8 stub safety/evidence classifications, no real QEMU/BPF
+Exact committed mock Git blob matches local:
+  tests/disposable-link-runner-test.sh
+    957176790b203947026d35aa3605e10862cb8082
+The full tests/run-tests.sh expected output markers were changed to
+72 and 8. No production code was changed.
+
+UNVERIFIED SECURITY GATES
+  Actual modified tests/guest-bpf-link-retain.c full source compile
+  and real disposable Debian 6.1 boot NOT RUN in this environment.
+  No hardware KVM/QEMU available in this container.
+  A new real LINK_INVENTORY_RESULT with program IDs is mandatory.
+  Root process non-enumeration T-107/T-108 still not real-guest tested.
+  Reboot, outer VPS hypervisor and kernel exploit remain beyond the
+  demonstrated software-only boundary. Keep PR #5 DRAFT.
+
+REPRO ON TRUSTED DISPOSABLE DEBIAN TEST HOST
+  make bin/arcum-link-retain-guest
+  bash scripts/run-disposable-link-guest.sh --mode t112 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-retain-guest \
+    --evidence-dir /tmp/arcum-t114-new \
+    --accel tcg --disposable-guest-ack
+  The runner invokes both the T-112 and T-113/T-114 verifiers
+  and refuses to call an inconclusive result a security PASS.
