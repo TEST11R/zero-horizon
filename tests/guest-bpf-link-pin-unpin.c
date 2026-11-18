@@ -109,7 +109,7 @@ static int lookup_link(uint32_t id) {
     attr.link_id=id;
     int fd=(int)syscall(__NR_bpf,BPF_LINK_GET_FD_BY_ID,&attr,sizeof attr);
     if(fd<0)return errno;
-    (void)close(fd);
+    if(close(fd)!=0)return errno ? errno : EIO;
     return 0;
 }
 /* This child is a separate guest-root process with NO link-holder FDs
