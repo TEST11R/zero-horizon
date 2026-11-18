@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# T-104 safe runner test: QEMU is a stub, no guest/BPF execution occurs.
+set -Eeuo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/.." && pwd)
+runner="$root/scripts/run-disposable-link-guest.sh"
+tmp=$(mktemp -d /tmp/arcum-t104-runner-test.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+printf 'not a bootable kernel: stub only\n' > "$tmp/kernel"
+printf 'int main(void) { return 0; }\n' > "$tmp/guest.c"
+"${CC:-gcc}" -static -O2 "$tmp/guest.c" -o "$tmp/guest" || {
+    echo 'BLOCKED T-104: cannot build static test fixture' >&2; exit 77;
+}
+cat > "$tmp/fake-qemu" <<'FAKE'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+serial='' cmdline='' has_nic=0 has_defaults=0
+while (( $# )); do
+    case "$1" in
+        -serial) serial=${2#file:}; shift 2;;
+        -append) cmdline=$2; shift 2;;
+        -nic) [[ "$2" == none ]] && has_nic=1; shift 2;;
+        -nodefaults) has_defaults=1; shift;;
+        -drive|-net|-netdev) exit 51;;
+        *) shift;;
+    esac
+done
+[[ -n "$serial" && "$has_nic" == 1 && "$has_defaults" == 1 &&
+   "$cmdline" == *'-- --disposable-pid1'* ]] || exit 52
+case "${MOCK_MODE:-}" in
+    t098)
+        [[ "$cmdline" == *'arcum.link_lifetime_disposable=1'* ]] || exit 53
+        printf '%s\n' 'LINK_LIFETIME_RESULT {"verdict":"EXPOSED_OWNER_LINK_FDS_CLOSED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"post_close_ptrace_errno":0,"pre_close_link_lookup_errno":0,"link_lookup_errno":2,"link_id":9}' > "$serial";;
+    t099)
+        [[ "$cmdline" == *'arcum.link_pin_disposable=1'* ]] || exit 54
+        printf '%s\n' 'LINK_PIN_RESULT {"verdict":"INCONCLUSIVE_LINK_REMAINS_ATTACHED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":1,"post_unpin_link_lookup_errno":0,"link_id":9}' > "$serial";;
+    empty) : > "$serial";;
+    *) exit 55;;
+esac
+FAKE
+chmod 0700 "$tmp/fake-qemu"
+count=0
+try_run() {
+    local mode=$1 tag=$2 dir=$3 expected=$4
+    set +e
+    MOCK_MODE="$tag" bash "$runner" --mode "$mode" \
+        --kernel "$tmp/kernel" --binary "$tmp/guest" \
+        --evidence-dir "$tmp/$dir" --qemu "$tmp/fake-qemu" \
+        --accel tcg --timeout-sec 10 --disposable-guest-ack \
+        > "$tmp/$dir.out" 2>&1
+    local rc=$?
+    set -e
+    [[ "$rc" == "$expected" ]] || {
+        cat "$tmp/$dir.out" >&2
+        echo "FAIL T-104 $tag expected $expected, got $rc" >&2
+        exit 1
+    }
+    count=$((count+1))
+}
+try_run t098 t098 exposed 1
+grep -q 'EXPOSED T-098' "$tmp/exposed/verification.log"
+[[ -s "$tmp/exposed/serial.log" && -s "$tmp/exposed/source-sha256.txt" ]]
+try_run t099 t099 inconclusive 77
+grep -q 'INCONCLUSIVE T-099' "$tmp/inconclusive/verification.log"
+try_run t098 empty missing 77
+grep -q 'BLOCKED T-098' "$tmp/missing/verification.log"
+# Reusing evidence directory must not overwrite the earlier run.
+try_run t098 t098 exposed 77
+# This call also requires two independent opt-ins: the command-line flag
+# and the guest kernel cmdline token built into the private VM invocation.
+set +e
+bash "$runner" --mode t098 --kernel "$tmp/kernel" --binary "$tmp/guest" \
+    --evidence-dir "$tmp/no-ack" --qemu "$tmp/fake-qemu" \
+    --accel tcg --timeout-sec 10 >/dev/null 2>&1
+rc=$?
+set -e
+[[ "$rc" == 2 && ! -e "$tmp/no-ack" ]] || { echo 'FAIL T-104 accepted missing safety acknowledgment' >&2; exit 1; }
+count=$((count+1))
+echo "PASS T-104 diskless disposable runner: $count stub safety/evidence classifications, no real QEMU/BPF"
