@@ -17,8 +17,8 @@ PINS = ("ptrace-link", "kill-link", "deny-unlink", "deny-rmdir",
 ARRAYS = ("before_ids", "after_ids", "before_program_ids", "after_program_ids",
           "before_errno", "after_errno",
           "after_id_lookup_errno")
-ATTACKS = ("unlink_errno", "mount_errno", "umount_errno", "umount2_errno",
-           "detach_errno")
+ATTACKS = ("unlink_errno", "rename_errno", "rmdir_errno",
+           "mount_errno", "umount_errno", "umount2_errno", "detach_errno")
 
 
 def classify(log):
@@ -49,7 +49,8 @@ def classify(log):
     # T-113 inventory cannot hide independently observed root attacks:
     # an explicit bypass or successful forbidden syscall is exposure
     # even if the eight-link snapshot is missing or incomplete.
-    if any(type(retain.get(k)) is not int for k in ATTACKS + ("post_ptrace_errno",)):
+    if any(type(retain.get(k)) is not int for k in ATTACKS +
+           ("post_ptrace_errno", "preseal_rename_errno", "preseal_rmdir_errno")):
         return 1, "FAIL T-113: missing typed attack syscall evidence"
     if retain["verdict"].startswith("EXPOSED_"):
         return 1, "EXPOSED T-113: underlying T-112 experiment reported a bypass"
@@ -59,6 +60,8 @@ def classify(log):
     # Blocked/malfunctioned executions never count as link retention proof.
     if retain["verdict"].startswith(("BLOCKED_", "ERROR_")):
         return 77, f"BLOCKED T-113: underlying attack never completed: {retain['verdict']}"
+    if retain["preseal_rename_errno"] != 0 or retain["preseal_rmdir_errno"] != 0:
+        return 1, "FAIL T-115: preseal rename/rmdir positive controls were not established"
     if not data["before_checked"]:
         return 77, "BLOCKED T-113: preattack link identity snapshot was not taken"
     before, after = data["before_ids"], data["after_ids"]
