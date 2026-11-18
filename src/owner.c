@@ -1,4 +1,5 @@
 #include "arcum.h"
+#include "owner_file.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -336,24 +337,6 @@ static int valid_object_name(const char *name) {
     }
     return 1;
 }
-static int owner_write_new_object(const char *path, const uint8_t *data, size_t len) {
-    if (!path || !*path) return -1;
-    int fd=open(path,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
-    if (fd<0) return -1;
-    int rc=-1;
-    size_t off=0;
-    while (off<len) {
-        ssize_t w=write(fd,data+off,len-off);
-        if (w<0 && errno==EINTR) continue;
-        if (w<=0) goto done;
-        off+=(size_t)w;
-    }
-    if (fsync(fd)==0) rc=0;
-done:
-    if (close(fd)!=0) rc=-1;
-    if (rc!=0) unlink(path); /* only unlink our freshly O_EXCL-created file */
-    return rc;
-}
 static int do_auth_object(const char *runtime,const char *owner,
                           const char *broker_pin,const char *expect,
                           const char *name,const char *input,
@@ -412,7 +395,7 @@ static int do_auth_object(const char *runtime,const char *owner,
     } else {
         if (arcum_owner_parse_get_reply((uint8_t *)response,response_len,
                                         &output_data,&output_len)!=0 ||
-            owner_write_new_object(out_path,output_data,output_len)!=0)
+            arcum_owner_write_new_object(out_path,output_data,output_len)!=0)
             goto done;
         printf("OK retrieved bytes=%zu\n",output_len);
     }
