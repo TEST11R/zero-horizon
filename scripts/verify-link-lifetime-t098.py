@@ -44,8 +44,8 @@ def classify(log):
         if entry["sealed_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent claimed sealed ptrace exposure"
         return 1, "EXPOSED T-098: ptrace already allowed while claimed sealed"
-    if entry["sealed_ptrace_errno"] <= 0:
-        return 1, "FAIL T-098: missing sealed denial baseline"
+    if entry["sealed_ptrace_errno"] not in (1, 13):
+        return 1, "FAIL T-098: sealed baseline not EPERM/EACCES (possibly missing target)"
     if verdict == "EXPOSED_OWNER_LINK_FDS_CLOSED":
         if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent reported link-loss exposure"
