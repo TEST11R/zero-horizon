@@ -84,6 +84,9 @@ pass "real bounded reader preserves bytes and enforces exact inclusive limits ac
 echo "== utility overflow and RNG fault injection =="
 "$BIN/arcum-util-primitive-boundary-test" | grep -q "PASS T-089/T-090/T-091 util boundary"
 pass "hex lengths cannot overflow, invalid decoding zeroes output, and RNG never spins on zero progress"
+"$BIN/arcum-rpc-legacy-framing-test" | grep -q "PASS T-092/T-093 legacy RPC"
+pass "legacy Unix RPC rejects zero-progress send, malformed line/suffix and oversize response"
+
 
 
 "$BIN/arcum-owner-keygen-file-test" | grep -q "PASS keygen new-only output"
