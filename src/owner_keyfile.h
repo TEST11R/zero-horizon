@@ -5,8 +5,10 @@
 /* Read one canonical 32-byte key, encoded as 64 lowercase hex characters
  * optionally followed by a single LF (legacy keygen output).
  * secret=1 also requires private single-link regular file, mode 0600
- * or narrower, and owner == current effective UID. Never follow
- * a final-component symlink. Return 0 on success, -1 on error.
+ * or narrower, and owner == current effective UID. All key reads
+ * require a private, eUID-owned parent directory (0700 or tighter)
+ * with symlink-free path components; the file is opened relative to
+ * the verified parent dirfd. Return 0 on success, -1 on error.
  */
 int arcum_owner_read_key32(const char *path, uint8_t out[32], int secret);
 /* Create a NEW 0600 keyfile, never overwrite an existing owner key.
