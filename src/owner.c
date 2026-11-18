@@ -13,15 +13,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static int write_hex_key(const char *path, const uint8_t *key, size_t n) {
-    char hex[128];
-    if (n * 2 + 2 > sizeof hex) return -1;
-    arcum_hex_encode(key, n, hex, sizeof hex);
-    size_t L = strlen(hex);
-    hex[L] = '\n';
-    return arcum_write_file_mode(path, hex, L + 1, 0600);
-}
-
 static int selftest(void) {
     if (arcum_crypto_init() != 0) return 1;
     if (arcum_seal_selfcheck() != 0) return 1;
@@ -64,13 +55,13 @@ static int do_keygen(const char *dir) {
         arcum_die("keygen");
     char path[512];
     snprintf(path, sizeof path, "%s/ed25519.pub", dir);
-    if (write_hex_key(path, ed_pub, 32) != 0) arcum_die("write ed pub");
+    if (arcum_owner_write_new_key32(path, ed_pub) != 0) arcum_die("write ed pub");
     snprintf(path, sizeof path, "%s/ed25519.priv", dir);
-    if (write_hex_key(path, ed_priv, 32) != 0) arcum_die("write ed priv");
+    if (arcum_owner_write_new_key32(path, ed_priv) != 0) arcum_die("write ed priv");
     snprintf(path, sizeof path, "%s/x25519.pub", dir);
-    if (write_hex_key(path, x_pub, 32) != 0) arcum_die("write x pub");
+    if (arcum_owner_write_new_key32(path, x_pub) != 0) arcum_die("write x pub");
     snprintf(path, sizeof path, "%s/x25519.priv", dir);
-    if (write_hex_key(path, x_priv, 32) != 0) arcum_die("write x priv");
+    if (arcum_owner_write_new_key32(path, x_priv) != 0) arcum_die("write x priv");
     arcum_cleanse(ed_priv, sizeof ed_priv);
     arcum_cleanse(x_priv, sizeof x_priv);
     printf("OK owner=%s\n", dir);
