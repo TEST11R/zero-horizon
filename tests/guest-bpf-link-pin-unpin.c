@@ -32,6 +32,9 @@
 #ifndef BPF_FS_MAGIC
 #define BPF_FS_MAGIC 0xcafe4a11
 #endif
+static uint32_t g_kill_link_id=0;
+static int g_pinned_kill_link_lookup_errno=-1;
+static int g_post_unpin_kill_link_lookup_errno=-1;
 static int g_pre_signal_errno=-1, g_sealed_signal_errno=-1;
 static int g_pinned_signal_errno=-1, g_post_unpin_signal_errno=-1;
 static void safe_signal(int signo) { (void)signo; }
@@ -76,10 +79,13 @@ static void finish(const char *verdict,int pre,int sealed,int pin,int closed,
            "\"attacker_unpin_errno\":%d,\"post_unpin_ptrace_errno\":%d,"
            "\"preseal_signal_errno\":%d,\"sealed_signal_errno\":%d,"
            "\"pinned_signal_errno\":%d,\"post_unpin_signal_errno\":%d,"
-           "\"post_unpin_link_lookup_errno\":%d,\"link_id\":%u}\n",
+           "\"post_unpin_link_lookup_errno\":%d,\"link_id\":%u,"
+           "\"kill_link_id\":%u,\"pinned_kill_link_lookup_errno\":%d,"
+           "\"post_unpin_kill_link_lookup_errno\":%d}\n",
            verdict,pre,sealed,pin,closed,pinned,pin_lookup,unpin,after,
            g_pre_signal_errno,g_sealed_signal_errno,g_pinned_signal_errno,
-           g_post_unpin_signal_errno,post_lookup,id);
+           g_post_unpin_signal_errno,post_lookup,id,g_kill_link_id,
+           g_pinned_kill_link_lookup_errno,g_post_unpin_kill_link_lookup_errno);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -182,6 +188,9 @@ int main(int argc,char **argv) {
     uint32_t id=0;
     if(arcum_seal_test_ptrace_link_id(&id)!=0||id==0)
         finish("BLOCKED_NO_LINK_ID",pre,errno,-1,-1,-1,-1,-1,-1,-1,id);
+    if(arcum_seal_test_kill_link_id(&g_kill_link_id)!=0 ||
+       g_kill_link_id==0 || g_kill_link_id==id)
+        finish("BLOCKED_NO_DISTINCT_KILL_LINK_ID",pre,errno,-1,-1,-1,-1,-1,-1,-1,id);
     int sealed=probe_ptrace(child);
     if(sealed==0)finish("EXPOSED_SEALED_PTRACE_ALLOWED",pre,sealed,-1,-1,-1,-1,-1,-1,-1,id);
     if(sealed!=EPERM&&sealed!=EACCES)
@@ -200,6 +209,7 @@ int main(int argc,char **argv) {
     int pinned=probe_ptrace(child);
     g_pinned_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int present=lookup_link(id);
+    g_pinned_kill_link_lookup_errno=lookup_link(g_kill_link_id);
     if(pinned==0)
         finish("EXPOSED_PIN_NOT_RETAINED",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
     if(g_pinned_signal_errno==0)
@@ -210,7 +220,9 @@ int main(int argc,char **argv) {
         finish("BLOCKED_UNEXPECTED_PINNED_PTRACE",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
     if(present==ENOENT)
         finish("EXPOSED_PIN_LINK_MISSING_OTHER_POLICY",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
-    if(present!=0)
+    if(g_pinned_kill_link_lookup_errno==ENOENT)
+        finish("EXPOSED_PIN_KILL_LINK_MISSING_OTHER_POLICY",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
+    if(present!=0 || g_pinned_kill_link_lookup_errno!=0)
         finish("BLOCKED_PIN_LINK_LOOKUP_UNAVAILABLE",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
     int unpin=unpin_as_guest_root();
     if(unpin!=0)
@@ -218,6 +230,7 @@ int main(int argc,char **argv) {
     int after=probe_ptrace(child);
     g_post_unpin_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int post=lookup_link(id);
+    g_post_unpin_kill_link_lookup_errno=lookup_link(g_kill_link_id);
     (void)write(pipes[1],"x",1);
     (void)close(pipes[1]);
     (void)waitpid(child,NULL,0);
@@ -234,7 +247,9 @@ int main(int argc,char **argv) {
         finish("BLOCKED_UNEXPECTED_POST_UNPIN_PTRACE",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
     if(post==ENOENT)
         finish("EXPOSED_LINK_REMOVED_OTHER_PTRACE_BARRIER",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
-    if(post!=0)
+    if(g_post_unpin_kill_link_lookup_errno==ENOENT)
+        finish("EXPOSED_KILL_LINK_REMOVED_OTHER_SIGNAL_BARRIER",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    if(post!=0 || g_post_unpin_kill_link_lookup_errno!=0)
         finish("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
     finish("INCONCLUSIVE_LINK_REMAINS_ATTACHED",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
 }
