@@ -45,6 +45,16 @@ def classify(log):
     if type(retain.get("verdict")) is not str:
         return 1, "FAIL T-113: missing attack verdict"
 
+    # T-113 inventory cannot hide independently observed root attacks:
+    # an explicit bypass or successful forbidden syscall is exposure
+    # even if the eight-link snapshot is missing or incomplete.
+    if any(type(retain.get(k)) is not int for k in ATTACKS + ("post_ptrace_errno",)):
+        return 1, "FAIL T-113: missing typed attack syscall evidence"
+    if retain["verdict"].startswith("EXPOSED_"):
+        return 1, "EXPOSED T-113: underlying T-112 experiment reported a bypass"
+    successful = [k for k in ATTACKS if retain[k] == 0]
+    if successful:
+        return 1, "EXPOSED T-113: privileged mutation succeeded despite armed denial: " + ", ".join(successful)
     # Blocked/malfunctioned executions never count as link retention proof.
     if retain["verdict"].startswith(("BLOCKED_", "ERROR_")):
         return 77, f"BLOCKED T-113: underlying attack never completed: {retain['verdict']}"
@@ -82,13 +92,6 @@ def classify(log):
     if any(e != 0 for e in data["after_errno"] + data["after_id_lookup_errno"]):
         return 77, "INCONCLUSIVE T-113: not all eight postattack link queries succeeded"
 
-    if any(type(retain.get(k)) is not int for k in ATTACKS + ("post_ptrace_errno",)):
-        return 1, "FAIL T-113: missing typed attack syscall evidence"
-    successful = [k for k in ATTACKS if retain[k] == 0]
-    if successful:
-        return 1, "EXPOSED T-113: privileged mutation succeeded despite armed denial: " + ", ".join(successful)
-    if retain["verdict"].startswith("EXPOSED_"):
-        return 1, "EXPOSED T-113: underlying T-112 experiment reported a bypass"
     if retain["verdict"] != "RETAINED_ATTACKS_DENIED":
         return 1, "FAIL T-113: unexpected underlying attack verdict"
     if any(retain[k] not in (1, 13) for k in ATTACKS):
