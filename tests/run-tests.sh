@@ -113,7 +113,7 @@ python3 "$ROOT/tests/verify-link-lifetime-t098-test.py" | grep -q "PASS T-098 ev
 pass "T-098 BPF owner-link closure evidence never treats inconclusive as PASS"
 python3 "$ROOT/tests/verify-link-pin-t099-test.py" | grep -q "PASS T-099 pin/unpin evidence evaluator: 59"
 pass "T-099 guest-root pin/unpin evidence never treats a failed link defense as PASS"
-bash "$ROOT/tests/disposable-link-runner-test.sh" | grep -q "PASS T-104 diskless disposable runner: 5"
+bash "$ROOT/tests/disposable-link-runner-test.sh" | grep -q "PASS T-104 diskless disposable runner: 7"
 pass "T-104 QEMU runner safely denies missing opt-ins and never promotes blocked guest evidence"
 bash "$ROOT/tests/disposable-link-batch-test.sh" | grep -q "PASS T-106 dual-guest batch: 4"
 pass "T-106 executes both separate disposable-guest modes without mixing security verdicts"
