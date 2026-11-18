@@ -1,0 +1,100 @@
+ARCUM ZERO — T-113 INDEPENDENT EIGHT-HOOK BPF LINK IDENTITY
+Date: 2026-11-18
+Base main: b8092d0c3b72339f0a73bd67fb1a634020994a30
+Branch: engineering/t113-eight-link-identity-audit (not main)
+
+MOTIVE AND VERIFIED PREDECESSOR
+T-098/T-099 in real Debian 6.1 before eight-link enforcement:
+  EXPOSED_OWNER_LINK_FDS_CLOSED
+  EXPOSED_ROOT_UNPINNED_LINKS
+T-110/T-111/T-112 in real Debian 6.1 after pinning eight LSM hooks
+and gating removals/replacement:
+  T-110 ptrace errno=EPERM, ptrace+kill links lookups=0 after closing FDs
+  T-111 guest-root pin unlink errno=EPERM
+  T-112 unlink/mount/umount/umount2/detach all errno=EPERM;
+        ptrace errno=EPERM, both tracked link lookups=0.
+T-112's old verifier correctly says RETAINED_ATTACKS_DENIED is NOT
+a security PASS, and its evidence tracked ONLY ptrace and kill link IDs,
+not the six LSM hooks which keep the pins protected.
+
+T-113 CHANGES ON ISOLATED BRANCH
+tests/guest-bpf-link-retain.c (disposable Debian PID1-only):
+  Read-only BPF_OBJ_GET + BPF_OBJ_GET_INFO_BY_FD for each exact bpffs
+  path BEFORE and AFTER closing all eight owner link FDs and launching
+  T-112 root attacks. Pin paths in correct src/seal.c order:
+    ptrace-link; kill-link; deny-unlink; deny-rmdir; deny-rename;
+    deny-mount; deny-umount; deny-bpf
+  Require each pin is a BPF_LINK_TYPE_TRACING link with nonzero ID and
+  prog ID, not a substituted map/program. Require all 8 PRE IDs
+  distinct, with no failure. Close each lookup FD immediately.
+  AFTER attacks, independently open each pin, read its exact link ID,
+  and re-open by BPF_LINK_GET_FD_BY_ID to verify original identity.
+  A removed pin or vanished BPF link ID yields EXPOSED (even if ptrace
+  and kill hooks remain); a changed link ID or wrong object type
+  yields EXPOSED; failed lookup without provable removal is BLOCKED.
+  Existing T-112 LINK_RETAIN_RESULT preserved. New typed
+  LINK_INVENTORY_RESULT includes before/after 8-identity arrays,
+  corresponding open and ID lookup errnos, and observation flags.
+  Test runs only as PID1 with explicit disposable boot flag.
+
+scripts/verify-eight-links-t113.py:
+  Require both LINK_RETAIN_RESULT and LINK_INVENTORY_RESULT from the
+  SAME disposable guest serial. Verify 8 distinct positive BEFORE IDs;
+  verified preattack pin opens, exact ptrace/kill ID correspondence,
+  all eight AFTER IDs unchanged, lookup outcomes, typed arrays and
+  attack syscall errnos. Missing/replaced/non-LSM object => EXPOSED 1;
+  an attack syscall returning success despite sealed denial => EXPOSED 1;
+  missing/incomplete/permission-denied evidence => BLOCKED or
+  INCONCLUSIVE 77. NEVER a security PASS or exit 0.
+  Includes 55 adversarial tests across all 8 links, malformed/stale
+  evidence, pin/object replacement and successful forbidden mutations.
+  T-113 verifier exact committed Git blob:
+    7e630fbb3b72b3b5855c2a882b7019347872c707
+  T-113 test exact committed Git blob:
+    b2586913c5df2167c8bd5e7f0c75185715fd3d53
+
+ACTUAL LOCAL EXECUTION
+  Reconstructed the above two Python files byte-for-byte in the local
+  container. git hash-object verified both blobs equal committed GitHub.
+  python tests/verify-eight-links-t113-test.py:
+    PASS T-113 eight-link identity verifier: 55 adversarial classifications
+    exit 0.
+  Reconstructed the updated scripts/run-disposable-link-guest.sh,
+  tests/disposable-link-runner-test.sh and prior T-112 verifier
+  byte-for-byte from committed originals, verified Git hashes:
+    runner b0a351f57bb897774d03b36620dc54ab287ed415
+    mock   a252a7b6dd35e2d62b3f711046fc475893fe326f
+    T-112  18db67e1dabf8b9714c116fc6cca9174cf3b27e4
+  Both Bash scripts passed 'bash -n'.
+  Ran the exact mock-QEMU runner, including seven scenarios:
+    PASS T-104 diskless disposable runner: 7 stub safety/evidence
+    classifications, no real QEMU/BPF.
+  Critically: old T-112 result RETAINED_ATTACKS_DENIED plus a missing
+  deny-bpf eighth link is now EXPOSED by T-113, rather than hidden
+  behind ptrace/kill's surviving IDs.
+
+NOT YET VERIFIED
+  No Debian 6.1 guest boot of the MODIFIED T-113 C harness.
+  The T-113 C file was committed but entire source not rebuilt/linked
+  or syntactically compiled in this local container. Do not call C
+  compilation or real BPF 8-link survival PASS.
+  A new 'LINK_INVENTORY_RESULT' from the real disposable guest is still
+  required. Existing T-112 logs predate T-113.
+  An eight-link identity check does not show that the hook programs
+  enforce every desired operation, survive reboot, prevent visibility
+  through /proc/BPF APIs, or protect ordinary KVM RAM against outer root.
+
+DISPOSABLE DEBIAN REPRODUCTION ON A TRUSTED BUILDER
+  make bin/arcum-link-retain-guest
+  bash scripts/run-disposable-link-guest.sh \
+    --mode t112 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-retain-guest \
+    --evidence-dir /tmp/arcum-t113-EIGHT-LINKS-NEW \
+    --disposable-guest-ack --accel tcg
+  QEMU runner now creates inventory-verification.log and
+  eight_link_inventory_verifier_exit in recipe.txt.
+  If either old T-112 or new T-113 indicates exposure/invalid
+  evidence, combined runner exits 1; inconclusive/missing is 77.
+  No disks or network are passed to the disposable guest.
+  Do not execute this destructive kernel test on a production VPS.
