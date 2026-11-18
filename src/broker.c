@@ -59,9 +59,9 @@ static int reply_send(int cfd, const char *resp) {
         return arcum_channel_socket_send(cfd, g_reply_channel,
                                          (const uint8_t *)resp, n);
     }
-    if (cfd < 0) return -1;
-    ssize_t w = send(cfd, resp, n, MSG_NOSIGNAL);
-    return w < 0 ? -1 : 0;
+    /* Legacy lab RPC is a stream too. A short positive send is NOT a
+     * complete response; the authenticated path above remains framed. */
+    return arcum_stream_send_all(cfd, resp, n);
 }
 #ifdef ARCUM_TEST_HOOKS
 /* Lab-only encrypted STATUS fixture, never a production DEK interface. */
