@@ -32,6 +32,9 @@
 #ifndef BPF_FS_MAGIC
 #define BPF_FS_MAGIC 0xcafe4a11
 #endif
+static int g_pre_signal_errno=-1, g_sealed_signal_errno=-1;
+static int g_pinned_signal_errno=-1, g_post_unpin_signal_errno=-1;
+static void safe_signal(int signo) { (void)signo; }
 static void setup_console(void) {
     (void)mkdir("/dev",0755);
     if(mount("devtmpfs","/dev","devtmpfs",0,NULL)!=0) {
@@ -71,9 +74,12 @@ static void finish(const char *verdict,int pre,int sealed,int pin,int closed,
            "\"pin_errno\":%d,\"owner_close_errno\":%d,"
            "\"pinned_ptrace_errno\":%d,\"pinned_link_lookup_errno\":%d,"
            "\"attacker_unpin_errno\":%d,\"post_unpin_ptrace_errno\":%d,"
+           "\"preseal_signal_errno\":%d,\"sealed_signal_errno\":%d,"
+           "\"pinned_signal_errno\":%d,\"post_unpin_signal_errno\":%d,"
            "\"post_unpin_link_lookup_errno\":%d,\"link_id\":%u}\n",
            verdict,pre,sealed,pin,closed,pinned,pin_lookup,unpin,after,
-           post_lookup,id);
+           g_pre_signal_errno,g_sealed_signal_errno,g_pinned_signal_errno,
+           g_post_unpin_signal_errno,post_lookup,id);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -142,19 +148,35 @@ int main(int argc,char **argv) {
         finish("BLOCKED_BPFFS_MOUNT",-1,-1,errno,-1,-1,-1,-1,-1,-1,0);
     struct rlimit lim={RLIM_INFINITY,RLIM_INFINITY};
     (void)setrlimit(RLIMIT_MEMLOCK,&lim);
-    int pipes[2];
-    if(pipe(pipes)!=0)finish("ERROR_PIPE",errno,-1,-1,-1,-1,-1,-1,-1,-1,0);
+    int pipes[2], readyfd[2];
+    if(pipe(pipes)!=0 || pipe(readyfd)!=0)
+        finish("ERROR_PIPE",errno,-1,-1,-1,-1,-1,-1,-1,-1,0);
     pid_t child=fork();
     if(child<0)finish("ERROR_FORK",errno,-1,-1,-1,-1,-1,-1,-1,-1,0);
     if(child==0) {
         (void)close(pipes[1]);
+        (void)close(readyfd[0]);
+        struct sigaction action={0};
+        action.sa_handler=safe_signal;
+        sigemptyset(&action.sa_mask);
+        if(sigaction(SIGUSR1,&action,NULL)!=0)_exit(103);
+        if(write(readyfd[1],"r",1)!=1)_exit(104);
+        (void)close(readyfd[1]);
         char ch;
         while(read(pipes[0],&ch,1)<0&&errno==EINTR) {}
         _exit(0);
     }
     (void)close(pipes[0]);
+    (void)close(readyfd[1]);
+    char token=0;
+    if(read(readyfd[0],&token,1)!=1 || token!='r')
+        finish("ERROR_SIGNAL_FIXTURE",errno,-1,-1,-1,-1,-1,-1,-1,-1,0);
+    (void)close(readyfd[0]);
     int pre=probe_ptrace(child);
     if(pre!=0)finish("BLOCKED_PRESEAL_PTRACE_DENIED",pre,-1,-1,-1,-1,-1,-1,-1,-1,0);
+    g_pre_signal_errno=kill(child,SIGUSR1)==0?0:errno;
+    if(g_pre_signal_errno!=0)
+        finish("BLOCKED_PRESEAL_SIGNAL_DENIED",pre,-1,-1,-1,-1,-1,-1,-1,-1,0);
     if(arcum_seal_init()!=0||arcum_seal_add_pid(child)!=0||arcum_seal_arm()!=0)
         finish("BLOCKED_SEAL_ARM",pre,errno,-1,-1,-1,-1,-1,-1,-1,0);
     uint32_t id=0;
@@ -164,6 +186,11 @@ int main(int argc,char **argv) {
     if(sealed==0)finish("EXPOSED_SEALED_PTRACE_ALLOWED",pre,sealed,-1,-1,-1,-1,-1,-1,-1,id);
     if(sealed!=EPERM&&sealed!=EACCES)
         finish("BLOCKED_UNEXPECTED_SEALED_ERRNO",pre,sealed,-1,-1,-1,-1,-1,-1,-1,id);
+    g_sealed_signal_errno=kill(child,SIGUSR1)==0?0:errno;
+    if(g_sealed_signal_errno==0)
+        finish("EXPOSED_SEALED_SIGNAL_ALLOWED",pre,sealed,-1,-1,-1,-1,-1,-1,-1,id);
+    if(g_sealed_signal_errno!=EPERM && g_sealed_signal_errno!=EACCES)
+        finish("BLOCKED_UNEXPECTED_SEALED_SIGNAL_ERRNO",pre,sealed,-1,-1,-1,-1,-1,-1,-1,id);
     int pin_rc=arcum_seal_test_pin_owned_links();
     int pin=pin_rc==0?0:errno;
     if(pin_rc!=0)finish("BLOCKED_LINK_PIN",pre,sealed,pin,-1,-1,-1,-1,-1,-1,id);
@@ -171,9 +198,14 @@ int main(int argc,char **argv) {
     int closed=close_rc==0?0:errno;
     if(close_rc!=0)finish("BLOCKED_OWNER_CLOSE",pre,sealed,pin,closed,-1,-1,-1,-1,-1,id);
     int pinned=probe_ptrace(child);
+    g_pinned_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int present=lookup_link(id);
     if(pinned==0)
         finish("EXPOSED_PIN_NOT_RETAINED",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
+    if(g_pinned_signal_errno==0)
+        finish("EXPOSED_PIN_SIGNAL_NOT_RETAINED",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
+    if(g_pinned_signal_errno!=EPERM && g_pinned_signal_errno!=EACCES)
+        finish("BLOCKED_UNEXPECTED_PINNED_SIGNAL",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
     if(pinned!=EPERM && pinned!=EACCES)
         finish("BLOCKED_UNEXPECTED_PINNED_PTRACE",pre,sealed,pin,closed,pinned,present,-1,-1,-1,id);
     if(present==ENOENT)
@@ -184,12 +216,17 @@ int main(int argc,char **argv) {
     if(unpin!=0)
         finish("BLOCKED_GUEST_ROOT_UNPIN",pre,sealed,pin,closed,pinned,present,unpin,-1,-1,id);
     int after=probe_ptrace(child);
+    g_post_unpin_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int post=lookup_link(id);
     (void)write(pipes[1],"x",1);
     (void)close(pipes[1]);
     (void)waitpid(child,NULL,0);
     if(after==0)
         finish("EXPOSED_ROOT_UNPINNED_LINKS",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    if(g_post_unpin_signal_errno==0)
+        finish("EXPOSED_SIGNAL_AFTER_GUEST_ROOT_UNPIN",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    if(g_post_unpin_signal_errno!=EPERM && g_post_unpin_signal_errno!=EACCES)
+        finish("BLOCKED_UNEXPECTED_POST_UNPIN_SIGNAL",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
     /* A removed LSM link is a security failure even if another guest
      * policy still denies ptrace. Only ENOENT proves absence; EACCES/EPERM
      * on link lookup alone cannot establish link destruction. */
