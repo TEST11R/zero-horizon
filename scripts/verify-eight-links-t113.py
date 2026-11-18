@@ -64,6 +64,9 @@ def classify(log):
 
     # Missing pins and IDs are real losses even if a different LSM denies
     # ptrace/kill. An unexpected open error cannot prove disappearance.
+    substituted = [PINS[i] for i, e in enumerate(data["after_errno"]) if e == 91]
+    if substituted:
+        return 1, "EXPOSED T-113: pinned LSM links substituted with wrong BPF object types: " + ", ".join(substituted)
     lost = [PINS[i] for i, e in enumerate(data["after_errno"]) if e == 2]
     lost += [PINS[i] for i, e in enumerate(data["after_id_lookup_errno"]) if e == 2]
     if lost:
