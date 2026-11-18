@@ -2,6 +2,10 @@
 
 Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
 
+## T-069 — Complete lab Unix stream replies
+
+Signed production responses already use `arcum_channel_socket_send()`, which retries short writes and EINTR. The legacy lab response path formerly called `send()` once, incorrectly treating any nonnegative short write as a complete reply. Large plaintext lab GET responses could therefore truncate. `src/stream_io.c` now sends all bytes with `MSG_NOSIGNAL`, retrying EINTR and positive short writes, and failing on zero progress or errors. Only the lab/plaintext branch uses this new helper; production signed framing remains unchanged. The exact committed helper and `tests/stream-send-test.c` passed GCC ASan/UBSan with injected send failures; the full broker has NOT RUN. This is a lab transport fix, not permission to use unauthenticated production RPC.
+
 ## T-067–T-068: bounded GET reply and ordered encrypted-volume writes
 
 T-067 removes the broker's unconditional `char resp[700000]` stack allocation. Ordinary status/error replies fit a small 512-byte stack buffer; object GET now calls the pure `arcum_rpc_encode_get_reply()` from `src/rpc_reply.c`, which creates exactly one bounded `"OK pt=<hex>\\n"` heap response. The decrypted object buffer is wiped before sending; the encoded response is wiped after the send attempt, even if the transport fails. Lab still supports the existing full 256-KiB object format, while authenticated one-frame GET retains T-064's smaller explicit bound. Exact committed encoder and test sources passed standalone GCC ASan/UBSan, T-067. The complete broker with this change has NOT RUN.
