@@ -69,6 +69,15 @@ pass "owner key grammar mutation sweep accepted canonical hex and rejected malfo
 echo "== parallel owner key creation and bounded input property matrices =="
 "$BIN/arcum-owner-key-race-test" | grep -q "PASS T-083 create-only parallel keygen: 288 contenders over 24 rounds"
 pass "parallel owner key create-only writer has exactly one durable winner"
+
+echo "== owner key source path replacement and descriptor lifecycle =="
+"$BIN/arcum-owner-key-dirfd-race-test" | grep -q "PASS T-086 anchored key dirfd"
+pass "owner key write/read remain anchored during parent rename and symlink substitution"
+"$BIN/arcum-owner-key-path-canonical-test" | grep -q "PASS T-087 key paths reject parent-directory escapes"
+pass "owner key parent-directory escapes denied; ./ paths remain accepted"
+"$BIN/arcum-owner-key-fd-leak-test" | grep -q "PASS T-088 owner key descriptor cleanup"
+pass "1000 repetitions of 5 owner-key operations show no descriptor leak under 64-fd cap"
+
 "$BIN/arcum-read-file-property-test" | grep -q "PASS T-084 bounded reader properties: 32835 cases"
 pass "real bounded reader preserves bytes and enforces exact inclusive limits across 8200 sizes"
 
