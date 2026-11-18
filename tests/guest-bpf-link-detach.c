@@ -90,6 +90,24 @@ int main(int argc,char **argv) {
         _exit(0);
     }
     close(pipefd[0]);
+    /* Negative control: before Arcum installs any links, root MUST be
+     * able to trace its own child. Otherwise later PTRACE_ATTACH denial
+     * may be due to Yama, seccomp, AppArmor or capability restrictions,
+     * and cannot be credited to the Arcum BPF LSM seal. */
+    int pre_attach=-1;
+    if (ptrace(PTRACE_ATTACH,child,NULL,NULL)<0) {
+        pre_attach=errno;
+    } else {
+        int st=0;
+        if (waitpid(child,&st,0)==child &&
+            ptrace(PTRACE_DETACH,child,NULL,NULL)==0)
+            pre_attach=0;
+        else
+            pre_attach=errno?errno:EIO;
+    }
+    if (pre_attach!=0)
+        finish("BLOCKED_PREEXISTING_PTRACE_DENIAL",pre_attach,
+               pre_attach,-1,0);
     if (arcum_seal_init()!=0 || arcum_seal_add_pid(child)!=0 ||
         arcum_seal_arm()!=0) finish("BLOCKED_SEAL_ARM",errno,-1,-1,0);
     uint32_t id=0;
