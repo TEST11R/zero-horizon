@@ -153,7 +153,7 @@ static int pin_link_id(const char *pin, uint32_t *id) {
     int err=0;
     if(rc!=0)err=errno?errno:EIO;
     else if(info.type!=BPF_LINK_TYPE_TRACING || info.id==0 || info.prog_id==0)
-        err=EINVAL;
+        err=EPROTOTYPE; /* BPF_OBJ_GET returned a nonmatching link/object. */
     if(close(fd)!=0 && err==0)err=errno?errno:EIO;
     if(err==0)*id=info.id;
     return err;
@@ -176,6 +176,10 @@ static void inventory_after(void) {
         g_after_id_errors[i]=-1;
         if(g_after_errors[i]==ENOENT) {
             g_inventory_missing++;
+            continue;
+        }
+        if(g_after_errors[i]==EPROTOTYPE) {
+            g_inventory_changed++;
             continue;
         }
         if(g_after_errors[i]!=0) {
