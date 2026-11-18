@@ -48,8 +48,10 @@ Any exposure in either test exits 1; blocked/inconclusive exits 77;
 **neither path ever returns a security PASS**.
 
 **Executed local preflight:** the T-113 Python verifier and its test
-file matched their committed Git blobs and **55/55 adversarial cases
-passed**. The exact runner, mock test, and original T-112 verifier
+file matched their committed Git blobs and **57/57 adversarial cases
+passed**, including two red-to-green checks that ensure missing
+inventory cannot hide a proven link bypass or successful forbidden
+unlink. The exact runner, mock test, and original T-112 verifier
 also matched committed hashes; `bash -n` passed and the safe
 fake-QEMU test returned **7/7 PASS**. A mock missing `deny-bpf`
 link correctly takes precedence over T-112's older inconclusive
