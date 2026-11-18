@@ -1,0 +1,50 @@
+ARCUM ZERO T-083 — CONCURRENT CREATE-ONLY OWNER KEY STRESS
+Date UTC: 2026-11-18
+PR: #3 DRAFT, engineering/t071-sealed-object-and-link-adversary
+
+Test added: tests/owner-key-race-test.c
+Git SHA blob: 239fa75f3c5973866714eadbaab4cf0e0b00c448
+Production module: src/owner_keyfile.c
+Git SHA blob: d13fd436dff59f9b8c60bd25b39a78a7111325c3
+
+METHOD
+24 rounds per executable, 12 concurrent forked writers per round.
+Each competing child waits on pipe release barrier and attempts O_EXCL
+owner key creation with a different 32-byte key. Parent waits on all
+children and requires exactly ONE success per round, then reads the
+surviving key through production arcum_owner_read_key32(), verifies it
+equals the selected winner, ensures regular nlink=1, mode=0600 and
+canonical 65 bytes; removes it and repeats.
+A race with two successes, zero successes, unexpected child exit,
+wrong key bytes or a wrong mode is test failure.
+Local source text matched connected GitHub Git blob SHA using git hash-object.
+
+ENVIRONMENT
+Linux 6.18.57 x86_64, root UID 0 and nobody UID 65534.
+GCC 14.2.0 and Clang 17.0.0 with -Wall -Wextra -Werror -Wpedantic -std=c11.
+Both -O1 -g ASan+UBSan and optimized -O2 builds, local source linked
+with actual src/owner_keyfile.c and its production header.
+ASAN_OPTIONS=detect_leaks=1; UBSAN_OPTIONS=halt_on_error=1.
+
+OBSERVED (all exit=0)
+gcc sanitizer root: PASS 288 contenders 24 rounds
+gcc sanitizer nobody: PASS 288 contenders 24 rounds
+gcc optimized root: PASS 288 contenders 24 rounds
+gcc optimized nobody: PASS 288 contenders 24 rounds
+clang sanitizer root: PASS 288 contenders 24 rounds
+clang sanitizer nobody: PASS 288 contenders 24 rounds
+clang optimized root: PASS 288 contenders 24 rounds
+clang optimized nobody: PASS 288 contenders 24 rounds
+TOTAL: 8 executable runs, 192 rounds, 2304 contending write attempts,
+exactly one winner in each round. No sanitizer findings.
+
+INTEGRATION
+New target arcum-owner-key-race-test in Makefile all/test-portable;
+also wired into full tests/run-tests.sh; exact source blob verified.
+Full repo Makefile command remains NOT RUN in this environment.
+
+LIMITS
+Tests Linux O_EXCL semantics with competing processes on this host filesystem;
+does not prove NFS semantics, hostile same-eUID rename immunity, provider-host
+root confidentiality, ciphertext freshness, or secure VM isolation.
+Keep PR DRAFT.
