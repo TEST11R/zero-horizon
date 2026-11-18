@@ -239,7 +239,6 @@ int arcum_rpc(const char *sockpath, const char *req, char **resp_out) {
     }
     if (!complete) goto failed;
     if (close(fd) != 0) { fd = -1; goto failed; }
-    fd = -1;
     buf[n - 1u] = '\0';
     *resp_out = buf;
     return 0;
