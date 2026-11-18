@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -63,4 +64,62 @@ done:
     explicit_bzero(decoded, sizeof decoded);
     explicit_bzero(buf, sizeof buf);
     return status;
+}
+
+/* Parent directory must be controlled by the owner. Existing keyfiles
+ * are never opened for write, even when keygen runs repeatedly. */
+static int sync_key_parent(const char *path) {
+    const char *slash = strrchr(path, '/');
+    char *owned = NULL;
+    const char *parent = ".";
+    if (slash) {
+        if (slash == path) parent = "/";
+        else {
+            size_t n = (size_t)(slash - path);
+            owned = malloc(n + 1);
+            if (!owned) return -1;
+            memcpy(owned, path, n);
+            owned[n] = 0;
+            parent = owned;
+        }
+    }
+    int dir = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    free(owned);
+    if (dir < 0) return -1;
+    int synced = fsync(dir);
+    int closed = close(dir);
+    return synced == 0 && closed == 0 ? 0 : -1;
+}
+
+int arcum_owner_write_new_key32(const char *path, const uint8_t key[32]) {
+    if (!path || !*path || !key) return -1;
+    char hex[65];
+    static const char alphabet[] = "0123456789abcdef";
+    for (size_t i = 0; i < 32; i++) {
+        hex[2*i] = alphabet[key[i] >> 4];
+        hex[2*i+1] = alphabet[key[i] & 15];
+    }
+    hex[64] = '\n';
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        explicit_bzero(hex, sizeof hex);
+        return -1;
+    }
+    int ok = 0;
+    if (fchmod(fd, 0600) != 0) goto done;
+    size_t n = 0;
+    while (n < sizeof hex) {
+        ssize_t w = write(fd, hex + n, sizeof hex - n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) goto done;
+        n += (size_t)w;
+    }
+    if (fsync(fd) != 0) goto done;
+    ok = 1;
+done:
+    if (close(fd) != 0) ok = 0;
+    if (ok && sync_key_parent(path) != 0) ok = 0;
+    if (!ok) (void)unlink(path); /* only our newly O_EXCL-created file */
+    explicit_bzero(hex, sizeof hex);
+    return ok ? 0 : -1;
 }
