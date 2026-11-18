@@ -2,6 +2,18 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `root_link_adversary_verifier` (T-073)
+
+- The disposable test establishes an **unsealed root ptrace success baseline** before installing its own BPF LSM link. If pre-arm tracing fails, the result is BLOCKED rather than crediting Arcum with unrelated Yama/LSM denial.
+- `scripts/verify-link-t073.py` parses `LINK_RESULT`, recognizes real link removal and ptrace bypass as EXPOSED/FAIL, never PASS; missing results/unsupported rights are BLOCKED.
+- `tests/verify-link-t073-test.py` passed exact-source portable checks for duplicate/malformed outputs, exposed, denied, no log and signal/Boolean controls. The actual guest BPF detach remains NOT RUN.
+
+## `owner_output_file` (T-074)
+
+- `src/owner_file.c` exports `arcum_owner_write_new_object()`, used by production owner `auth-get`. Only NEW `0600` files, O_CREAT|O_EXCL|O_NOFOLLOW, complete checked write, file fsync and containing-directory fsync return success.
+- Direct exact-source `tests/owner-object-file-test.c` covers bytes, permissions, existing-path and symlink refusal; `tests/owner-file-fsync-test.c` injects file and directory EIO with GNU `--wrap=fsync`.
+- Both passed GCC `-Werror -Wpedantic` with ASan/UBSan and as unprivileged UID 65534. A real signed sealed guest GET remains NOT RUN, and owner local-root compromise remains out of scope for these file hygiene tests.
+
 ## `authenticated_object_client` (T-071)
 
 - The owner-side `auth-put` command signs a fresh broker channel handshake to the pinned Ed25519 identity, validates the expected measurement, enforces the 256-KiB single-frame text request budget, and sends a binary object encoded as lowercase hex.
