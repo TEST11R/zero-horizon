@@ -1,9 +1,43 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-113)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-114)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-114 — attachment program identity, not just BPF link identity
+
+**Implemented and safe local tests executed; no new Debian guest boot.**
+The previous T-113 identity record proved all eight bpffs pin paths
+still resolved to the same eight BPF link IDs. That is not enough if
+an attacker can change the program attached to a surviving BPF link
+using `BPF_LINK_UPDATE`. T-114 extends the existing read-only
+`BPF_OBJ_GET_INFO_BY_FD` snapshots to capture each of the eight
+link's **attached program ID** before and after the guest-root
+attack. The serial record now includes `before_program_ids` and
+`after_program_ids`.
+
+A nonzero original program ID is required. If any retained link ID
+now points at a different attached program ID, this is **EXPOSED**,
+even if another LSM continues rejecting ptrace or signals. No
+inaccessible/failed postattack lookup can be mistaken for evidence
+of unchanged program identity.
+
+**Real local red/green:** an unchanged eight-link-ID fixture with a
+replaced ptrace program ID returned `INCONCLUSIVE` under old T-113;
+the corrected program-aware verifier reports `EXPOSED T-114`.
+The updated exact committed Python files passed **72/72 negative
+controls** including a swap at each of the eight hooks. Exact
+mock-QEMU launcher passed **8/8 safe simulations**, including
+changed `deny-bpf` program under the original link ID. Neither the
+full C harness nor a new Debian guest boot ran here. Evidence:
+`tryouts/2026-11-18/guest-t114-program-identity-preflight.log`.
+
+Run the same T-113 disposable `--mode t112` guest recipe after a
+fresh native build. The old T-112 logs cannot satisfy the new
+program-ID evidence format. A retained link ID and program ID after
+these specific attacks is a limited observation, not protection
+against reboot, kernel compromise or a hostile hypervisor.
 
 ## T-110–T-113 — from two protected links to all eight pinned LSM hooks
 
