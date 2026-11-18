@@ -122,6 +122,16 @@ Local test:
   Checked max/actual: 0/0,0/1,1/1,31/32,32/32,32/33,
   4094/4095,4095/4095,4095/4096,4096/4096,4096/4097,
   4097/4097,65535/65536,65536/65536, final symlink.
+Negative control demonstrating the prior limit defect:
+  Compiled a source-equivalent extracted copy of the ORIGINAL
+  arcum_read_file() code with exactly the same current regression.
+  ./old_read_test printed:
+    FAIL bounded read one byte exceeds zero max at 58 errno=0
+  Exit 1 (EXPECTED FAIL), because the old fixed 4096 allocation
+  reads and accepts a one-byte file despite max=0. The new
+  source-equivalent corrected reader passed the same test as above.
+  This negative control did not use a full checkout of old util.c.
+
 Verdict: PASS extracted source-equivalent reader and exact committed
 C test; IMPLEMENTED real util.c source and Makefile/full runner wiring;
 NOT RUN full source-linked target, real owner object upload or guest.
