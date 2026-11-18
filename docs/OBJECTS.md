@@ -2,6 +2,20 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `remote_owner_custody` and `trusted_owner_header` (T-063)
+
+- **Owner-local private secrets:** Ed25519 and X25519 private keys stay in owner-controlled storage, never copied to the broker VPS. The separate machine holds a trusted 4096-byte header with the wrapped DEK, an independently enrolled broker Ed25519 pin and an expected measurement.
+- **Broker-side:** The actual Arcum signing secret remains in its closed-FD `memfd_secret` mapping. SSH provides a forward from the owner's private Unix socket path to the broker's remote Unix socket, but neither SSH nor the remote root is trusted to determine the broker pin.
+- **Authorization:** Local `arcum-owner auth-unlock` verifies the broker's signed handshake and sends a DEK wrapped to the authenticated session. Its key files never appear in the SSH argv or remote copy operation.
+- **Verification:** `tests/owner-remote-unlock-test.sh` passed with a simulated SSH/owner listener and malformed input tests (T-063). No actual cryptographic remote unlock or root challenge has yet run.
+
+## `authenticated_text_rpc_budget` (T-064)
+
+- 256-KiB maximum AEAD plaintext frame, now matched by a bounded, wiped heap request buffer in the production broker.
+- Text GET: `6 + 2*object_bytes + 1` frame bytes; upper bound 131,068 object bytes. Too-large reply returns `ERR response-too-large`.
+- Text PUT: `9 + name_length + 4 + 2*object_bytes` frame bytes; maximum 131,065 object bytes for 1-byte name, 131,034 for 63-byte name.
+- `src/rpc_budget.c` and `tests/rpc-budget-test.c` passed exact-blob GCC/UBSan unit testing. Full broker request/response integration remains untested. Binary streaming/chunking is not implemented.
+
 ## `authenticated_owner_receipts` (owner-side security boundary)
 
 - `SESSION` reply must be exactly `OK pub=<64 lowerhex> measurement=<64 lowerhex>\\n`. The expected measurement must match the independently pinned owner expectation; failure clears the public-key output.
