@@ -1,0 +1,40 @@
+Arcum Zero T-079 — private owner key directory and anchored key writer
+UTC date: 2026-11-18
+Branch: engineering/t071-sealed-object-and-link-adversary (PR #3 DRAFT)
+
+FINDING
+- arcum_mkdir_p(path,0700) accepts EEXIST without validating an already-existing directory's owner or mode.
+- Before T-079, keygen's exclusive writer used open(keypath) and later reopened parent(path) separately for fsync. A shared parent directory can permit name deletion/substitution. A symlinked parent can redirect creation. Source: src/util.c arcum_mkdir_p and src/owner_keyfile.c.
+
+CHANGE
+- T-079 writer validates that final containing directory is real, owned by geteuid(), and mode 0700 or tighter (mode & 077 == 0).
+- All path components are walked with O_DIRECTORY|O_NOFOLLOW relative to the prior open dirfd, rejecting intermediate symlinks; repeated separators and malformed leaf names are rejected.
+- openat(O_CREAT|O_EXCL|O_NOFOLLOW,0600), file fsync, directory fsync and failure unlinkat use the SAME verified directory fd. Existing keys are not truncated. Secret stack hex encoding is cleansed.
+- tests/owner-keygen-file-test.c extends existing portable/full linked regression with world-writable-directory refusal, direct-parent symlink refusal, intermediate-parent symlink refusal, and ambiguous separator refusal, without removing existing O_EXCL/EIO tests.
+
+LOCAL TESTED (source-equivalent isolated module; not full repository)
+Host Linux 6.18.57 x86_64; GCC 14.2.0; tests as root UID 0 and nonroot UID 65534.
+Compiled isolated locally reproduced src/owner_keyfile.c logic + local test harness:
+  gcc -Wall -Wextra -Werror -Wpedantic -std=c11 -D_GNU_SOURCE -O1 -g \
+    -fsanitize=address,undefined -fno-omit-frame-pointer \
+    -o check check.c owner_keyfile.c -Wl,--wrap=fsync
+  ASAN_OPTIONS=detect_leaks=1 ./check
+  setpriv --reuid=65534 --regid=65534 --clear-groups \
+    env ASAN_OPTIONS=detect_leaks=1 ./check
+Observed for BOTH runs:
+  PASS T-079 anchor parent openat; private directory; no symlink; no clobber; fsync failures
+  Exit 0, no sanitizer diagnostics.
+Both initial parent check and expanded nested-component symlink fixture passed.
+Local isolated source and test checksum:
+  sha256 owner_keyfile.c d8082858299944ef81122049422f0db88108797624860f4a770c05c7b318276b
+  sha256 check.c         726616437c89cc7dda4dc1279431945c883d27aff80b5e5358cacf4a361fb82a
+
+BLOCKED / NOT RUN
+- The complete GitHub-branch production source-linked Makefile test and updated exact repository test source are not compiled here; no private clone or network available.
+- GitHub Actions main runs produced runner-less failure and missing usable job logs. Draft PR #3 has no completed branch workflow at current HEAD.
+- No sealed Debian guest authenticated GET, no disposable-root BPF_LINK_DETACH live challenge, and no remote owner to VPS transport proof.
+- Parent fd path anchoring cannot stop hostile root/kernel or attacks by another process with the SAME eUID, and does not provide hardware attestation or durable rollback resistance.
+
+VERDICT
+IMPLEMENTED in PR #3; PASS only local source-equivalent sanitizer harness root/nonroot.
+Exact source-linked and guest/system tests remain NOT RUN/BLOCKED. Keep PR DRAFT.
