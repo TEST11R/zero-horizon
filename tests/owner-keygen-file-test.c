@@ -90,9 +90,32 @@ int main(void) {
     CHECK(symlink(dir,parent_link)==0,"create symlinked parent");
     CHECK(arcum_owner_write_new_key32(link_key,key)!=0,
           "symlinked key parent refused");
-    CHECK(access(link_key,F_OK)!=0 &&
-          unlink(parent_link)==0 && rmdir(dir)==0,
+    CHECK(access(link_key,F_OK)!=0 && unlink(parent_link)==0,
           "no key written through parent symlink");
-    puts("PASS keygen new-only output: no-clobber, mode 0600, private parent, fsync failures");
+
+    char inside[512], real_dir[512], mid_link[512], through_mid[512], double_sep[512];
+    CHECK(snprintf(inside,sizeof inside,"%s/inside",dir)<
+          (int)sizeof inside,"inside");
+    CHECK(snprintf(real_dir,sizeof real_dir,"%s/inside/real",dir)<
+          (int)sizeof real_dir,"real directory");
+    CHECK(snprintf(mid_link,sizeof mid_link,"%s/intermediate",dir)<
+          (int)sizeof mid_link,"intermediate alias");
+    CHECK(snprintf(through_mid,sizeof through_mid,
+                   "%s/intermediate/real/key",dir)<
+          (int)sizeof through_mid,"through symlink");
+    CHECK(snprintf(double_sep,sizeof double_sep,
+                   "%s/inside//real/key",dir)<
+          (int)sizeof double_sep,"double separator");
+    CHECK(mkdir(inside,0700)==0 && mkdir(real_dir,0700)==0,
+          "private nested directories");
+    CHECK(symlink(inside,mid_link)==0,"intermediate symlink");
+    CHECK(arcum_owner_write_new_key32(through_mid,key)!=0,
+          "intermediate symlink cannot redirect key creation");
+    CHECK(arcum_owner_write_new_key32(double_sep,key)!=0,
+          "ambiguous parent directory separators rejected");
+    CHECK(unlink(mid_link)==0 && rmdir(real_dir)==0 &&
+          rmdir(inside)==0 && rmdir(dir)==0,
+          "nested fixture cleanup");
+    puts("PASS keygen new-only output: no-clobber, mode 0600, private symlink-free parent, fsync failures");
     return 0;
 }
