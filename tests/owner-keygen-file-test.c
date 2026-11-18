@@ -1,0 +1,71 @@
+/* Direct production keyfile writer test, including crash-durability
+ * fault injection and refusal to replace existing owner private keys.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "owner_keyfile.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern int __real_fsync(int fd);
+static int calls, fail_at;
+int __wrap_fsync(int fd) {
+    calls++;
+    if (calls == fail_at) { errno = EIO; return -1; }
+    return __real_fsync(fd);
+}
+#define CHECK(e, msg) do { if (!(e)) { \
+    fprintf(stderr, "FAIL keygen writer: %s line %d errno=%d\n", msg,__LINE__,errno); \
+    return 1; } } while (0)
+
+int main(void) {
+    char dir[] = "/tmp/arcum-keygen-safe-XXXXXX";
+    CHECK(mkdtemp(dir)!=NULL,"private fixture dir");
+    char path[512], alternative[512];
+    CHECK(snprintf(path,sizeof path,"%s/ed25519.priv",dir)<(int)sizeof path,"path");
+    CHECK(snprintf(alternative,sizeof alternative,"%s/alias",dir)<
+          (int)sizeof alternative,"alternative");
+    uint8_t key[32], different[32], decoded[32];
+    for (int i=0;i<32;i++) key[i]=(uint8_t)i;
+    memset(different,0xff,sizeof different);
+
+    calls=0;fail_at=0;
+    CHECK(arcum_owner_write_new_key32(path,key)==0,"new key created");
+    CHECK(calls==2,"new key fsyncs file and directory");
+    struct stat st;
+    CHECK(stat(path,&st)==0 && st.st_size==65 &&
+          (st.st_mode&077)==0,"canonical private mode and 65 bytes");
+    CHECK(arcum_owner_read_key32(path,decoded,1)==0 &&
+          memcmp(decoded,key,32)==0,"canonical key readable");
+    calls=0;
+    CHECK(arcum_owner_write_new_key32(path,different)!=0,"existing key cannot be overwritten");
+    CHECK(calls==0,"existing key not fsynced or opened for writing");
+    CHECK(arcum_owner_read_key32(path,decoded,1)==0 &&
+          memcmp(decoded,key,32)==0,"existing key remained unchanged");
+    CHECK(unlink(path)==0,"remove first fixture");
+
+    calls=0;fail_at=1;
+    CHECK(arcum_owner_write_new_key32(path,key)!=0,"file fsync EIO refused");
+    CHECK(calls==1 && access(path,F_OK)!=0,"failed file write removed");
+    calls=0;fail_at=2;
+    CHECK(arcum_owner_write_new_key32(path,key)!=0,"directory fsync EIO refused");
+    CHECK(calls==2 && access(path,F_OK)!=0,"failed name persistence removed");
+
+    calls=0;fail_at=0;
+    CHECK(arcum_owner_write_new_key32(path,key)==0,"recovery after EIO");
+    CHECK(symlink(path,alternative)==0,"create symlink");
+    CHECK(arcum_owner_write_new_key32(alternative,different)!=0,
+          "symlink destination not replaced");
+    CHECK(arcum_owner_read_key32(path,decoded,1)==0 &&
+          memcmp(decoded,key,32)==0,"symlink target unchanged");
+    CHECK(unlink(alternative)==0 && unlink(path)==0 &&
+          rmdir(dir)==0,"cleanup");
+    puts("PASS keygen new-only output: no-clobber, mode 0600, full fsync and injected failures");
+    return 0;
+}
