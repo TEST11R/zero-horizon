@@ -1,0 +1,67 @@
+ARCUM ZERO — T-100 OWNER CUSTODY GATE ON REAL SEALED GUEST HARNESS
+UTC date: 2026-11-18; draft PR #4 based on main b49d84c.
+
+PROBLEM / SECURITY GOAL
+The T-096 Debian 6.1 guest log demonstrated genuine authenticated PUT/GET,
+wrong broker pin denial, guest-root ptrace/PVM/SIGKILL denial, and a live
+broker under AppArmor enforcement. BUT it also ran:
+  /arcum/bin/arcum-owner keygen --out /owner
+and reported keygen=0. src/guest_boot.c created /owner mode 0700
+INSIDE THE UNTRUSTED GUEST, wrote ed25519.priv and x25519.priv, and
+used them for client operations. File mode 0600 / directory mode 0700
+cannot withhold these owner keys from a sufficiently privileged
+OUTER VM host or someone who controls an unencrypted guest disk.
+No evidence establishes external owner-key custody or protected host RAM.
+
+T-100 DELIVERED
+src/guest_boot.c emits, without printing keys:
+  OWNER_CUSTODY_RESULT {
+    "guest_ed25519_private_present": BOOLEAN,
+    "guest_x25519_private_present": BOOLEAN,
+    "local_keygen_succeeded": BOOLEAN,
+    "independent_remote_owner_evidence": false
+  }
+The private path booleans are derived from lstat() at end of the actual
+guest functional test. Independent remote owner verification is FALSE
+because the guest cannot self-attest its own owner separation.
+
+scripts/verify-owner-custody-t100.py parses exactly one typed record:
+  if either private key path exists OR local keygen succeeded:
+    EXPOSED (exit 1) — private owner credentials are still on guest.
+  if all private keys absent but no external evidence:
+    INCONCLUSIVE (exit 77).
+  if a guest simply claims independent_remote_owner_evidence=true:
+    FAIL (exit 1); self-assertion is not external attestation.
+  missing record: BLOCKED (exit 77); malformed record: FAIL (exit 1).
+No route labels a successful object PUT/GET alone as host-root secrecy.
+
+tests/verify-owner-custody-t100-test.py includes 16 negative controls:
+  16/16 PASS local Python3 tests (exit 0).
+  Checked exact Git blob SHA against local byte copies:
+  scripts/verify-owner-custody-t100.py
+    89fb7243cc7c60fee9f56d4216c354e97abf89f9
+  tests/verify-owner-custody-t100-test.py
+    f89ca6b13dba037b1bb5ab93d1f62333c0949aa0
+
+LIMITATIONS
+The existing T-096 guest log predates OWNER_CUSTODY_RESULT. It remains a
+PASS for its stated functional and GUEST-ROOT controls; the T-100
+verifier treats that old log as missing evidence, exit 77.
+The updated T-100 version of src/guest_boot.c was NOT booted in Debian.
+It is expected to expose local key residency in this fixture unless
+the builder changes the architecture; that expectation is not a new
+observed guest result.
+Full original repo Makefile build and sealed guest binary run NOT RUN.
+T-100 does not assess if outer host exfiltrated keys or ran a memory
+dump; it classifies demonstrable guest credential placement.
+
+NEXT REQUIRED ARCHITECTURAL CHANGE
+Run the owner CLI, Ed25519/X25519 private keys, and enrollment policy on
+a physically/logically separate owner-controlled machine. The untrusted
+VPS guest may have owner public keys and ciphertext, not owner private
+key files. Broker key release to ordinary KVM remains vulnerable to
+host RAM inspection even after keys move off VPS. To satisfy a
+HOST-CONFIDENTIAL claim, add independent verified AMD SEV-SNP /
+Intel TDX hardware attestation bound to the owner session and approved
+guest measurement/TCB BEFORE releasing secrets.
+There is currently no such verifier and no HOST-CONFIDENTIAL PASS.
