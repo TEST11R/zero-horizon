@@ -216,6 +216,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	python3 tests/verify-owner-custody-t100-test.py
 	$(BIN)/arcum-guest-visibility-test
 	python3 tests/verify-guest-visibility-t107-test.py
+	python3 tests/verify-bpf-visibility-t108-test.py
 	bash tests/owner-remote-object-test.sh
 	python3 tests/verify-guest-t071-test.py
 	$(BIN)/arcum-apparmor-label-test
