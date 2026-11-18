@@ -15,6 +15,8 @@ REQUIRED = (
     "owner_close_errno", "post_close_ptrace_errno",
     "preseal_signal_errno", "sealed_signal_errno", "post_close_signal_errno",
     "pre_close_link_lookup_errno", "link_lookup_errno", "link_id",
+    "kill_link_id", "pre_close_kill_link_lookup_errno",
+    "post_close_kill_link_lookup_errno",
 )
 
 
@@ -55,8 +57,12 @@ def classify(log):
         return 1, "EXPOSED T-098: Arcum sealed ptrace but did not block SIGUSR1"
     if entry["sealed_signal_errno"] not in (1, 13):
         return 1, "FAIL T-098: sealed signal denial not proven"
-    if entry["pre_close_link_lookup_errno"] != 0:
-        return 1, "FAIL T-098: BPF link-id lookup was not proven before owner FD closure"
+    if (entry["kill_link_id"] <= 0 or
+            entry["kill_link_id"] == entry["link_id"]):
+        return 1, "FAIL T-098: separate kill-hook link identity not established"
+    if (entry["pre_close_link_lookup_errno"] != 0 or
+            entry["pre_close_kill_link_lookup_errno"] != 0):
+        return 1, "FAIL T-098: BOTH BPF links must be independently openable before holder FD closure"
     if verdict == "EXPOSED_OWNER_LINK_FDS_CLOSED":
         if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent reported link-loss exposure"
@@ -69,6 +75,13 @@ def classify(log):
         return 1, "EXPOSED T-098: SIGUSR1 permitted after closing Arcum kill-hook link"
     if entry["post_close_signal_errno"] not in (1, 13):
         return 1, "FAIL T-098: missing post-close signal denial in claimed non-signal-exposure verdict"
+    if verdict == "EXPOSED_KILL_LINK_GONE_OTHER_SIGNAL_BARRIER":
+        if (entry["owner_close_errno"] != 0 or
+                entry["post_close_kill_link_lookup_errno"] != 2 or
+                entry["post_close_ptrace_errno"] not in (1, 13) or
+                entry["post_close_signal_errno"] not in (1, 13)):
+            return 1, "FAIL T-098: inconsistent missing kill-hook link evidence"
+        return 1, "EXPOSED T-098: Arcum kill-hook BPF link vanished despite continued signal denial"
     if verdict == "EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER":
         if (entry["owner_close_errno"] != 0 or
                 entry["link_lookup_errno"] != 2 or
@@ -78,18 +91,20 @@ def classify(log):
     if verdict == "INCONCLUSIVE_LINK_STILL_REFERENCED":
         if (entry["owner_close_errno"] != 0 or
                 entry["link_lookup_errno"] != 0 or
+                entry["post_close_kill_link_lookup_errno"] != 0 or
                 entry["post_close_ptrace_errno"] not in (1, 13)):
             return 1, "FAIL T-098: inconsistent still-referenced link verdict"
         return 77, "INCONCLUSIVE T-098: BPF link remains referenced despite owner FD close"
     if verdict == "INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE":
+        lookups = (entry["link_lookup_errno"], entry["post_close_kill_link_lookup_errno"])
         if (entry["owner_close_errno"] != 0 or
-                entry["link_lookup_errno"] in (0, 2) or
+                2 in lookups or all(code == 0 for code in lookups) or
                 entry["post_close_ptrace_errno"] not in (1, 13)):
             return 1, "FAIL T-098: inconsistent unavailable-link-lookup verdict"
         return 77, "INCONCLUSIVE T-098: link lookup denied/failed; ptrace denial alone proves nothing"
     if verdict == "INCONCLUSIVE_AFTER_OWNER_FD_CLOSE":
         if (entry["owner_close_errno"] != 0 or
-                entry["link_lookup_errno"] == 2 or
+                2 in (entry["link_lookup_errno"], entry["post_close_kill_link_lookup_errno"]) or
                 entry["post_close_ptrace_errno"] not in (1, 13)):
             return 1, "FAIL T-098: legacy inconclusive verdict masks link loss or bad denial"
         return 77, "INCONCLUSIVE T-098: legacy result; BPF link lifetime not established"
