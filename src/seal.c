@@ -6,8 +6,10 @@
  * Requires: CONFIG_BPF_LSM=y, /sys/kernel/btf/vmlinux.
  *
  * Not loaded on kernels without these. Production arming fail-closes.
- * This module is an outward control: it stops host root from inspecting
- * the broker. It does not survive a kernel exploit.
+ * This module restricts other processes in the SAME guest kernel.
+ * It cannot restrict the outer hypervisor/provider root from reading
+ * guest RAM, and cannot survive loss of its attached BPF links or a
+ * compromised guest kernel. BPF map freeze is not link immutability.
  */
 #include "arcum.h"
 
@@ -769,6 +771,30 @@ int arcum_seal_arm(void) {
 }
 
 #ifdef ARCUM_LINK_TESTING
+/* DESTRUCTIVE, disposable guest only. Drop both link fds retained by this
+ * exact seal instance. Do not build this helper into production binaries.
+ * No BPF links are pinned by Arcum: losing all refs can remove the hooks.
+ * The caller MUST demonstrate the pre-seal and sealed ptrace baselines. */
+int arcum_seal_test_close_owned_links(void) {
+    if (g_ptrace_link < 0 || g_kill_link < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    int p = g_ptrace_link;
+    int k = g_kill_link;
+    g_ptrace_link = -1;
+    g_kill_link = -1;
+    int rc1 = close(p);
+    int e1 = errno;
+    int rc2 = close(k);
+    int e2 = errno;
+    if (rc1 != 0 || rc2 != 0) {
+        errno = rc1 != 0 ? e1 : e2;
+        return -1;
+    }
+    return 0;
+}
+
 /* Test-only: expose ONLY the link created by this harness.
  * Never compiled into the production broker binary. */
 int arcum_seal_test_ptrace_link_id(uint32_t *out) {
