@@ -17,6 +17,9 @@ def line(verdict, **values):
         "sealed_ptrace_errno": 1,
         "owner_close_errno": 0,
         "post_close_ptrace_errno": 0,
+        "preseal_signal_errno": 0,
+        "sealed_signal_errno": 1,
+        "post_close_signal_errno": 1,
         "pre_close_link_lookup_errno": 0,
         "link_lookup_errno": 2,
         "link_id": 9,
@@ -61,4 +64,12 @@ expect(line("BLOCKED_PRE_CLOSE_LINK_LOOKUP", pre_close_link_lookup_errno=13), 77
 expect(line("EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER", pre_close_link_lookup_errno=13, post_close_ptrace_errno=1), 1, "not proven")
 expect(line("EXPOSED_OWNER_LINK_FDS_CLOSED", pre_close_link_lookup_errno=-1), 1, "not proven")
 expect(line("INCONCLUSIVE_LINK_STILL_REFERENCED", link_lookup_errno=0, post_close_ptrace_errno=1, pre_close_link_lookup_errno=-1), 1, "not proven")
-print("PASS T-098 evidence verifier: 31 exposure/blocked/inconclusive/error controls")
+expect(line("EXPOSED_SEALED_SIGNAL_ALLOWED", sealed_signal_errno=0), 1, "EXPOSED")
+expect(line("EXPOSED_SEALED_SIGNAL_ALLOWED", sealed_signal_errno=1), 1, "inconsistent")
+expect(line("EXPOSED_SIGNAL_AFTER_OWNER_LINK_LOSS", post_close_signal_errno=0, post_close_ptrace_errno=1), 1, "EXPOSED")
+expect(line("EXPOSED_SIGNAL_AFTER_OWNER_LINK_LOSS", post_close_signal_errno=13), 1, "inconsistent")
+expect(line("EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER", post_close_signal_errno=0, post_close_ptrace_errno=1), 1, "missing post-close signal")
+expect(line("INCONCLUSIVE_LINK_STILL_REFERENCED", preseal_signal_errno=13), 1, "positive control")
+expect(line("INCONCLUSIVE_LINK_STILL_REFERENCED", sealed_signal_errno=0), 1, "sealed signal")
+expect(line("INCONCLUSIVE_LINK_STILL_REFERENCED", post_close_signal_errno=3), 1, "post-close signal")
+print("PASS T-098 evidence verifier: 39 exposure/blocked/inconclusive/error controls")
