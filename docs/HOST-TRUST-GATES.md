@@ -1,9 +1,47 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-114)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-115)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-115 — direct rename and rmdir enforcement, with positive controls
+
+**Local safe tests passed; updated real Debian guest NOT RUN.**
+T-112 previously tested unlink, mount, umount and BPF detach, but
+**did not directly test the separate `inode_rename` or `inode_rmdir`
+LSM hooks**. Having their link IDs present (T-113) and program IDs
+unchanged (T-114) does not itself prove their deny logic.
+
+The disposable PID-1 guest now first creates, renames and removes
+temporary directories on its initramfs root **before sealing**,
+requiring both operations to succeed. It prepares two fresh
+directories, arms the eight-hook seal, closes the owner-held link
+FDs, then attempts a new `rename` and `rmdir`. The serial evidence
+includes `preseal_rename_errno`, `preseal_rmdir_errno`,
+`rename_errno`, and `rmdir_errno`. Any post-arm success is
+**EXPOSED**. If either preseal positive control fails, the test
+is **BLOCKED**, not a pass. Unexpected post-arm errors such as
+`ENOTSUP` remain **INCONCLUSIVE**; actual `EPERM/EACCES` denial
+is required before even a narrow retained result is reported.
+
+Both T-112 and the eight-link evidence verifier consume these new
+fields. The actual executed safe controls include **79/79 Python
+classification checks** and **10/10 mock-QEMU scenarios**, including
+a successful forbidden rename and a successful forbidden rmdir
+overriding a retained-link verdict. No new Debian kernel result
+or whole-repository C compile is claimed.
+
+**Safe CI build attempt:** [run 44410399490](https://github.com/TEST11R/arcum-zero/actions/runs/44410399490)
+started on the draft branch and both Ubuntu 22.04/24.04 jobs
+failed with **zero registered steps**. Thus no compile/test
+result can be inferred. The current local environment cannot
+retrieve the complete private C file directly for a native build.
+
+See `tryouts/2026-11-18/guest-t115-namespace-hooks-preflight.log`.
+Run the same `--mode t112` disposable Debian 6.1 recipe after
+compiling the updated `bin/arcum-link-retain-guest`; do not
+run destructive tests on a production broker or host.
 
 ## T-114 — attachment program identity, not just BPF link identity
 
