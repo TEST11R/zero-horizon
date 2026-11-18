@@ -470,9 +470,21 @@ static void handle(int cfd, char *line, int authenticated) {
             reply_send(cfd, resp);
             return;
         }
+        /* The authenticated channel carries at most one 256-KiB frame.
+         * Text-encoded GET responses double object size; refuse an
+         * oversized single-frame response explicitly instead of sending
+         * nothing and leaving the owner waiting for a timeout. Lab text
+         * RPC retains the preexisting object-size behavior. */
+        if (g_reply_channel &&
+            pt_len > (ARCUM_CHANNEL_MAX_PLAIN - (sizeof "OK pt=\\n" - 1)) / 2) {
+            arcum_cleanse(pt, pt_len ? pt_len : 1);
+            free(pt);
+            reply_send(cfd, "ERR response-too-large\\n");
+            return;
+        }
         char *hex = malloc(pt_len * 2 + 1);
         if (!hex) {
-            arcum_cleanse(pt, pt_len);
+            arcum_cleanse(pt, pt_len ? pt_len : 1);
             free(pt);
             halt_now(cfd, "oom");
         }
@@ -603,28 +615,30 @@ static void serve_production(int cfd) {
     }
     arcum_cleanse(owner, sizeof owner);
     g_reply_channel = ch;
+    /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
+     * stack array silently capped production PUTs to about 4 KiB of
+     * hex-decoded data. Allocate the defined maximum once and wipe it
+     * even on malformed/failed receive, rather than retaining secret
+     * object hex in an ordinary stack frame. +1 is for the local NUL. */
+    const size_t cmd_cap = ARCUM_CHANNEL_MAX_PLAIN + 1u;
+    char *cmd = malloc(cmd_cap);
+    if (!cmd) halt_now(cfd, "oom");
     for (;;) {
-        char cmd[8192];
         size_t n = 0;
         if (!ch->initialized ||
-            arcum_channel_socket_recv(cfd, ch, (uint8_t *)cmd, sizeof cmd - 1, &n) != 0) {
-            /* The receive routine may have written bytes to cmd even on
-             * failure. Do not leave former PUT plaintext hex on stack. */
-            arcum_cleanse(cmd, sizeof cmd);
+            arcum_channel_socket_recv(cfd, ch, (uint8_t *)cmd,
+                                      ARCUM_CHANNEL_MAX_PLAIN, &n) != 0)
             break;
-        }
-        if (n == 0 || n >= sizeof cmd || memchr(cmd, 0, n)) {
-            arcum_cleanse(cmd, sizeof cmd);
+        if (n == 0 || n > ARCUM_CHANNEL_MAX_PLAIN || memchr(cmd, 0, n))
             break;
-        }
         cmd[n] = 0;
         handle(cfd, cmd, 1);
         const int healthy = ch->initialized;
-        /* Contains plaintext hex from PUT and potentially other sensitive
-         * request parameters. Wipe regardless of the command result. */
-        arcum_cleanse(cmd, sizeof cmd);
+        arcum_cleanse(cmd, n + 1);
         if (!healthy) break;
     }
+    arcum_cleanse(cmd, cmd_cap);
+    free(cmd);
     g_reply_channel = NULL;
     arcum_channel_clear(ch);
 }
