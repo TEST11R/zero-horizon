@@ -120,6 +120,10 @@ pass "T-106 executes both separate disposable-guest modes without mixing securit
 
 python3 "$ROOT/tests/verify-owner-custody-t100-test.py" | grep -q "PASS T-100 guest owner custody verifier: 16"
 pass "T-100 guest-held owner private keys are an exposure, independent of signed object success"
+"$BIN/arcum-guest-visibility-test" | grep -q "PASS T-107 read-only live process visibility probes: 10"
+pass "T-107 source-linked /proc visibility probes correctly test real process metadata"
+python3 "$ROOT/tests/verify-guest-visibility-t107-test.py" | grep -q "PASS T-107 guest-root non-enumeration verifier: 28"
+pass "T-107 sealed guest process visibility invalidates non-enumeration even if other probes are blocked"
 
 pass "root detached LSM links cannot be classified as a security PASS"
 
