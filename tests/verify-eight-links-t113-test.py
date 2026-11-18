@@ -12,6 +12,7 @@ checks = 0
 
 
 def evidence(before=None, after=None, before_errno=None, after_errno=None,
+             before_program_ids=None, after_program_ids=None,
              after_id_lookup_errno=None, before_checked=True, after_checked=True,
              verdict="RETAINED_ATTACKS_DENIED", attacks=None):
     b = before if before is not None else list(range(101, 109))
@@ -21,6 +22,8 @@ def evidence(before=None, after=None, before_errno=None, after_errno=None,
         "after_checked": after_checked,
         "before_ids": b,
         "after_ids": a,
+        "before_program_ids": before_program_ids if before_program_ids is not None else list(range(201, 209)),
+        "after_program_ids": after_program_ids if after_program_ids is not None else list(range(201, 209)),
         "before_errno": before_errno if before_errno is not None else [0]*8,
         "after_errno": after_errno if after_errno is not None else [0]*8,
         "after_id_lookup_errno": after_id_lookup_errno if after_id_lookup_errno is not None else [0]*8,
@@ -62,6 +65,20 @@ expect(evidence(attacks={"unlink_errno": 95}), 77, "INCONCLUSIVE")
 expect(evidence(after_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 77, "INCONCLUSIVE")
 expect(evidence(after_errno=[0, 0, 91, 0, 0, 0, 0, 0]), 1, "substituted")
 expect(evidence(after_id_lookup_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 77, "INCONCLUSIVE")
+# T-114: BPF_LINK_UPDATE can change program ID without changing link ID.
+for i, name in enumerate(module.PINS):
+    changed = list(range(201, 209))
+    changed[i] += 1000
+    expect(evidence(after_program_ids=changed), 1, name)
+expect(evidence(before_program_ids=[201, 202, 203, 204, 205, 206, 207, 0]), 1, "preattack BPF program")
+expect(evidence(before_program_ids=[201, 202, 203]), 1, "exactly eight")
+expect(evidence(after_program_ids=[201, 202, 203]), 1, "exactly eight")
+expect(evidence(after_program_ids=[201, 202, 203, True, 205, 206, 207, 208]), 1, "eight integers")
+expect(evidence(after_program_ids=[201, 202, 0, 204, 205, 206, 207, 208]), 1, "deny-unlink")
+expect(evidence(after_program_ids=[201, 202, 0, 204, 205, 206, 207, 208],
+                after_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 77, "INCONCLUSIVE")
+expect(evidence(after_program_ids=[201, 202, 0, 204, 205, 206, 207, 208],
+                after_id_lookup_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 1, "deny-unlink")
 expect(evidence(before_checked=False), 77, "BLOCKED")
 expect(evidence(before_checked=False, verdict="EXPOSED_LINK_GONE"), 1, "underlying")
 expect(evidence(after_checked=False, attacks={"unlink_errno": 0}), 1, "privileged mutation succeeded")
