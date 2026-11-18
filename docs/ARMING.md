@@ -1,5 +1,21 @@
 # Arming
 
+## UNLOCK nonce journal durability and corruption tests (T-065)
+
+```sh
+make test-portable
+bin/arcum-nonce-journal-test
+bin/arcum-nonce-journal-fault-test
+```
+
+The first test validates record formatting, duplicate detection, malformed trailing entries, incomplete writes, symlink/hardlink rejection and restrictive file permissions. The second links `src/nonce_journal.c` with `-Wl,--wrap=fsync`, injects file/data and directory metadata sync failures, and requires the commit to fail. Both tests passed using their **exact committed GitHub source** locally with GCC AddressSanitizer and UBSan, including runs as UID 65534. `make test-portable` and the complete production broker remain NOT RUN here.
+
+The runtime `nonces` journal must remain an existing private single-link regular file after first use. Its 64-lowercase-hex plus LF records are compatible with previous valid journal files. Corrupted or unsafe existing files now refuse unlock rather than silently reset replay history. A privileged root capable of replacing or truncating the journal outside the broker's sandbox can still attack freshness, so do not interpret the journal as a remote trust anchor.
+
+## Oversized authenticated GET response newline (T-066)
+
+The broker's `ERR response-too-large` response now comes from `arcum_rpc_get_oversize_error()`, which returns the exact newline-delimited protocol bytes. The pure GET/PUT frame-budget test includes an exact length/string/LF check, and passed on exact source files under ASan/UBSan. Real encrypted socket delivery remains untested in this cycle.
+
 ## Remote owner custody using a Unix-socket SSH forward (T-063)
 
 Builder 2's T-059 QEMU test put owner Ed25519/X25519 private key files in the **same guest** as the broker. That proves a functional authenticated unlock, but **does not** resist root on that guest stealing the signing key. A production owner should instead run `arcum-owner` on an independently trusted machine and keep its key directory, **pre-enrolled** broker Ed25519 pin and expected executable measurement there.
