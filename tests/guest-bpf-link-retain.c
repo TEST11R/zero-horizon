@@ -34,6 +34,7 @@ static const char *const g_hook_pins[8] = {
     "deny-rename", "deny-mount", "deny-umount", "deny-bpf"
 };
 static uint32_t g_before_ids[8], g_after_ids[8];
+static uint32_t g_before_program_ids[8], g_after_program_ids[8];
 static int g_before_errors[8], g_after_errors[8], g_after_id_errors[8];
 static int g_before_checked, g_after_checked;
 static int g_inventory_missing, g_inventory_changed, g_inventory_unknown;
@@ -85,6 +86,10 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
     for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_before_ids[i]);
     printf("],\"after_ids\":[");
     for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_after_ids[i]);
+    printf("],\"before_program_ids\":[");
+    for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_before_program_ids[i]);
+    printf("],\"after_program_ids\":[");
+    for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_after_program_ids[i]);
     printf("],\"before_errno\":[");
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_before_errors[i]);
     printf("],\"after_errno\":[");
@@ -134,7 +139,7 @@ static int lookup_link(uint32_t id) {
 /* T-113: read-only BPF_OBJ_GET on each exact bpffs pin, then
  * BPF_OBJ_GET_INFO_BY_FD. This does not leave a link reference open:
  * every returned FD is closed before destructive attacks begin. */
-static int pin_link_id(const char *pin, uint32_t *id) {
+static int pin_link_id(const char *pin, uint32_t *id, uint32_t *program_id) {
     char path[128];
     int n=snprintf(path,sizeof path,"/sys/fs/bpf/arcum/%s",pin);
     if(n<0||(size_t)n>=sizeof path)return ENAMETOOLONG;
@@ -155,14 +160,17 @@ static int pin_link_id(const char *pin, uint32_t *id) {
     else if(info.type!=BPF_LINK_TYPE_TRACING || info.id==0 || info.prog_id==0)
         err=EPROTOTYPE; /* BPF_OBJ_GET returned a nonmatching link/object. */
     if(close(fd)!=0 && err==0)err=errno?errno:EIO;
-    if(err==0)*id=info.id;
+    if(err==0) {
+        *id=info.id;
+        *program_id=info.prog_id;
+    }
     return err;
 }
 static int inventory_before(void) {
     int ok=1;
     g_before_checked=1;
     for(int i=0;i<8;i++) {
-        g_before_errors[i]=pin_link_id(g_hook_pins[i],&g_before_ids[i]);
+        g_before_errors[i]=pin_link_id(g_hook_pins[i],&g_before_ids[i],&g_before_program_ids[i]);
         if(g_before_errors[i]!=0)ok=0;
         for(int j=0;j<i;j++)
             if(g_before_ids[i]!=0 && g_before_ids[i]==g_before_ids[j])ok=0;
@@ -172,7 +180,7 @@ static int inventory_before(void) {
 static void inventory_after(void) {
     g_after_checked=1;
     for(int i=0;i<8;i++) {
-        g_after_errors[i]=pin_link_id(g_hook_pins[i],&g_after_ids[i]);
+        g_after_errors[i]=pin_link_id(g_hook_pins[i],&g_after_ids[i],&g_after_program_ids[i]);
         g_after_id_errors[i]=-1;
         if(g_after_errors[i]==ENOENT) {
             g_inventory_missing++;
@@ -186,7 +194,8 @@ static void inventory_after(void) {
             g_inventory_unknown++;
             continue;
         }
-        if(g_after_ids[i]!=g_before_ids[i])g_inventory_changed++;
+        if(g_after_ids[i]!=g_before_ids[i] ||
+           g_after_program_ids[i]!=g_before_program_ids[i])g_inventory_changed++;
         g_after_id_errors[i]=lookup_link(g_before_ids[i]);
         if(g_after_id_errors[i]==ENOENT)g_inventory_missing++;
         else if(g_after_id_errors[i]!=0)g_inventory_unknown++;
