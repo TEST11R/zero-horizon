@@ -2,6 +2,19 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `nonce_journal` (durable local UNLOCK replay record, T-065)
+
+- Format: private regular file `<runtime>/nonces`, one lowercase 64-hex SHA-256 digest plus LF per record; existing compatible journal records are retained.
+- `seen`: only ENOENT means no journal yet; any other open error, malformed/truncated record, nonregular/symlink/hardlink, wrong owner/mode or size beyond 8 MiB fails closed. It scans **every** record, even after seeing a duplicate.
+- `commit`: appends exactly one full record, requires `fsync` of file data, and on first creation `fsync` of runtime parent directory. Short writes/sync failures refuse a successful UNLOCK. Single broker process provides serialized writer semantics.
+- `tests/nonce-journal-test.c` and `nonce-journal-fault-test.c` passed using exact GitHub source under ASan/UBSan, including UID 65534, T-065.
+- This is a host-writable local file, **not** a cryptographic freshness anchor against external root. A previously valid journal can be replaced by root if kernel outward enforcement does not prevent it.
+
+## `oversize_get_error` (exact authenticated RPC bytes, T-066)
+
+- The canonical string is `ERR response-too-large\n` with one actual LF terminator, exported by `arcum_rpc_get_oversize_error()`.
+- The broker uses the function rather than embedding double-escaped text. Pure byte-level tests passed under ASan/UBSan, T-066; the actual production socket response remains unverified.
+
 ## `remote_owner_custody` and `trusted_owner_header` (T-063)
 
 - **Owner-local private secrets:** Ed25519 and X25519 private keys stay in owner-controlled storage, never copied to the broker VPS. The separate machine holds a trusted 4096-byte header with the wrapped DEK, an independently enrolled broker Ed25519 pin and an expected measurement.
