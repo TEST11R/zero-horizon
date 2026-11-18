@@ -1,5 +1,26 @@
 # Arming
 
+## T-075: use signed object GET/PUT remotely without moving owner keys
+
+On the **owner-controlled machine**, the new `scripts/owner-remote-object.sh` creates a private temporary Unix-socket forward to the broker VPS using OpenSSH with strict host-key checking. It then invokes the local `arcum-owner auth-put` or `auth-get` binary, which signs and verifies an independently pinned broker identity and expected measurement. The SSH remote command never receives the private Ed25519 key, plaintext object path, or at-rest DEK.
+
+Example, with enrolled trust files held ONLY on the owner:
+
+```sh
+bash scripts/owner-remote-object.sh --host operator@broker-vps \
+  --remote-sock /run/broker.sock --owner-dir /home/owner/arcum-keys \
+  --broker-pin-file /home/owner/enrolled-broker.pin \
+  --measurement-file /home/owner/enrolled-measurement.hex \
+  --mode put --name proof-object --input /home/owner/plaintext.bin
+bash scripts/owner-remote-object.sh --host operator@broker-vps \
+  --remote-sock /run/broker.sock --owner-dir /home/owner/arcum-keys \
+  --broker-pin-file /home/owner/enrolled-broker.pin \
+  --measurement-file /home/owner/enrolled-measurement.hex \
+  --mode get --name proof-object --out /home/owner/new-object.bin
+```
+
+`bash tests/owner-remote-object-test.sh` tested the exact committed script under a **simulated** Unix socket/SSH/owner pair: it passed local file/path/key custody, command selection and malformed pin/insecure key/host-injection negative controls, exit 0. A genuine remote OpenSSH, a real owner handshake and a live sealed guest PUT/GET have **NOT RUN**. Trustworthy enrollment of the broker pin and measurement remains essential; SSH does not replace application-level authentication. The existing remote UNLOCK script is unchanged.
+
 ## T-073: BPF link test must establish pre-seal ptrace control
 
 The disposable BPF root test has an added **negative-control baseline**: as guest root, parent must successfully `PTRACE_ATTACH` and `PTRACE_DETACH` its own isolated child *before* loading Arcum's BPF LSM. Otherwise a Yama/AppArmor/seccomp/capability policy could independently block ptrace and falsely appear to prove that Arcum sealed the child. Such a result is `BLOCKED_PREEXISTING_PTRACE_DENIAL` and must never be counted as PASS.
