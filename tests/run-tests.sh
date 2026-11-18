@@ -56,6 +56,10 @@ stop_daemon() {
 # The destructive BPF LINK_DETACH negative control is intentionally NOT
 # executed by the normal suite. It must be PID 1 in a separate disposable
 # guest and is blocked with exit 77 on an ordinary host.
+echo "== fail-closed T-071 sealed guest evidence verification =="
+python3 "$ROOT/tests/verify-guest-t071-test.py" | grep -q "PASS guest T-071 verifier"
+pass "missing guest logs cannot be mistaken for a sealed GET security PASS"
+
 echo "== owner object output no-clobber and local file permissions =="
 "$BIN/arcum-owner-object-file-test" | grep -q "PASS owner object output"
 pass "authenticated GET output writer does not overwrite existing or symlinked files"
