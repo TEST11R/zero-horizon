@@ -1,5 +1,15 @@
 # Threat model
 
+## Host-root custody versus authenticated remote owner (T-063)
+
+A successful signed handshake proves that some party possesses the owner signing key. It does not prove the signing key is outside the malicious host. In Builder 2 T-059, root of the same QEMU guest could read `/owner/ed25519.priv` and `/owner/x25519.priv`; therefore that exercise was not a root-resistant ownership boundary. T-063 introduces a *separate owner-machine launcher* that supplies the existing auth-unlock client through an SSH Unix-socket forward while keeping all private keys and the 4096-byte trusted wrapped-DEK volume header local. The broker pin and expected measurement are read from owner-side files enrolled **before** hostile root. An attacker can replace/proxy the remote socket but cannot impersonate a pinned Ed25519 broker without its signing key, assuming the signing key and software enforcement are intact. SSH host keys and encrypted tunnels alone are not Arcum's broker trust root. No real remote KVM/VPS unlock has been run.
+
+A hostile host can still replay a formerly valid ciphertext volume, replace an in-scope kernel policy, detach BPF links if permitted, inspect guest RAM of a nonconfidential nested VM, or deny service. The owner-side pin must be renewed after a broker identity restart through an independently trusted setup. This code does not claim those properties are solved.
+
+## Authenticated frame and GET/PUT size ambiguity (T-064)
+
+The server previously combined a 256-KiB AEAD frame transport with an 8-KiB command stack buffer, rejecting larger otherwise authenticated requests. GET replies hex-encode data, so an object of 256 KiB cannot fit in a single encrypted text reply. T-064 allocates/wipes a frame-sized command buffer and makes oversized GET replies explicit errors. Exact single-frame GET limit: 131,068 object bytes; for text PUT: 131,065 bytes with one-byte name or 131,034 with a 63-byte name. Pure bound checks passed local GCC/UBSan; the actual broker binary and adversarial large-object exchange are NOT RUN. Binary/chunked object RPC remains an open security and functional boundary.
+
 ## Production owner response semantics and signed-reply confusion (T-060)
 
 An authenticated AEAD record does not automatically make a response a successful operation. The T-059 owner CLI accepted any `UNLOCK` reply beginning with two bytes `OK` and parsed `SESSION` via substring/sscanf. T-060 introduces exact, length-delimited grammar and requires the precise `KEY_HELD` success receipt, rejecting misleading `OKAY`, embedded NULs, surplus fields and wrong expected measurements. The exact two new source files passed an isolated GCC/UBSan regression, not the full production broker-owner flow.
