@@ -79,19 +79,19 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
            "\"post_kill_lookup_errno\":%d,\"link_id\":%u,\"kill_link_id\":%u}\n",
            verdict, pre, sealed, closed, unlk, mnt, um1, um2, detach,
            after, look, klook, id, (unsigned)g_kill_id);
-    printf("LINK_INVENTORY_RESULT {\\"before_checked\\":%s,\\"after_checked\\":%s,"
-           "\\"before_ids\\":[",g_before_checked?"true":"false",
+    printf("LINK_INVENTORY_RESULT {\"before_checked\":%s,\"after_checked\":%s,"
+           "\"before_ids\":[",g_before_checked?"true":"false",
            g_after_checked?"true":"false");
     for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_before_ids[i]);
-    printf("],\\"after_ids\\":[");
+    printf("],\"after_ids\":[");
     for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_after_ids[i]);
-    printf("],\\"before_errno\\":[");
+    printf("],\"before_errno\":[");
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_before_errors[i]);
-    printf("],\\"after_errno\\":[");
+    printf("],\"after_errno\":[");
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_errors[i]);
-    printf("],\\"after_id_lookup_errno\\":[");
+    printf("],\"after_id_lookup_errno\":[");
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_id_errors[i]);
-    printf("]}\\n");
+    printf("]}\n");
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
