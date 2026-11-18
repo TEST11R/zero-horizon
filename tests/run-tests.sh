@@ -93,6 +93,10 @@ echo "== strict production owner SESSION/UNLOCK reply semantics =="
 "$BIN/arcum-owner-reply-test" | grep -q "PASS strict owner SESSION and UNLOCK reply parsing"
 pass "authenticated owner refuses partial OK, ambiguous SESSION, wrong measurement and NUL extensions"
 
+echo "== nonce journal fsync failure injection =="
+"$BIN/arcum-nonce-journal-fault-test" | grep -q "PASS nonce journal fsync failures"
+pass "nonce journal refuses file and directory fsync failures"
+
 echo "== durable fail-closed unlock nonce journal =="
 "$BIN/arcum-nonce-journal-test" | grep -q "PASS nonce journal exact records"
 pass "nonce journal rejects malformed records, aliases and unsafe modes"
