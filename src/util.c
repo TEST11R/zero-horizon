@@ -30,6 +30,8 @@ int arcum_random(void *buf, size_t n) {
             if (errno == EINTR) continue;
             return -1;
         }
+        /* A zero-byte random syscall must not spin forever. */
+        if (r == 0) return -1;
         off += (size_t)r;
     }
     return 0;
@@ -37,7 +39,9 @@ int arcum_random(void *buf, size_t n) {
 
 int arcum_hex_encode(const uint8_t *in, size_t n, char *out, size_t cap) {
     static const char *H = "0123456789abcdef";
-    if (cap < n * 2 + 1) return -1;
+    /* Reject overflow before computing the required encoded capacity. */
+    if (!out || (n && !in) || n > (SIZE_MAX - 1u) / 2u ||
+        cap < n * 2u + 1u) return -1;
     for (size_t i = 0; i < n; i++) {
         out[i * 2] = H[in[i] >> 4];
         out[i * 2 + 1] = H[in[i] & 0xf];
@@ -54,13 +58,21 @@ static int hex_nibble(char c) {
 }
 
 int arcum_hex_decode_exact(const char *in, uint8_t *out, size_t outlen) {
-    if (!in) return -1;
+    /* Never let an overflowing byte count make an invalid input look exact.
+     * On a well-sized destination, clear partially decoded key material. */
+    if (!in || (outlen && !out) || outlen > SIZE_MAX / 2u) return -1;
     size_t n = strlen(in);
-    if (n != outlen * 2) return -1;
+    if (n != outlen * 2u) {
+        if (outlen) explicit_bzero(out, outlen);
+        return -1;
+    }
     for (size_t i = 0; i < outlen; i++) {
         int hi = hex_nibble(in[i * 2]);
         int lo = hex_nibble(in[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return -1;
+        if (hi < 0 || lo < 0) {
+            if (outlen) explicit_bzero(out, outlen);
+            return -1;
+        }
         out[i] = (uint8_t)((hi << 4) | lo);
     }
     return 0;
