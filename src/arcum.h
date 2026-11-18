@@ -212,6 +212,11 @@ int arcum_owner_parse_session_reply(const uint8_t *wire, size_t length,
                                     const char *expected_measurement,
                                     char out_session_pub_hex[65]);
 int arcum_owner_unlock_reply_success(const uint8_t *wire, size_t length);
+/* Length-delimited object responses. Caller wipes+frees returned plaintext. */
+int arcum_owner_put_reply_success(const uint8_t *wire, size_t wire_len);
+int arcum_owner_parse_get_reply(const uint8_t *wire, size_t wire_len,
+                                uint8_t **plain_out, size_t *plain_len_out);
+
 
 int arcum_owner_auth_transcript(char *out, size_t cap,
                                 const char *owner_ed_pub,
