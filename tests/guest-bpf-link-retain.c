@@ -148,7 +148,12 @@ static int pin_link_id(const char *pin, uint32_t *id) {
     query.info.info_len=sizeof info;
     query.info.info=(uint64_t)(uintptr_t)&info;
     int rc=(int)syscall(__NR_bpf,BPF_OBJ_GET_INFO_BY_FD,&query,sizeof query);
-    int err=rc==0&&info.id!=0?0:(errno?errno:EINVAL);
+    /* A bpffs path must resolve to an attached TRACING/LSM BPF link,
+     * never merely a substituted map, program or unrelated object. */
+    int err=0;
+    if(rc!=0)err=errno?errno:EIO;
+    else if(info.type!=BPF_LINK_TYPE_TRACING || info.id==0 || info.prog_id==0)
+        err=EINVAL;
     if(close(fd)!=0 && err==0)err=errno?errno:EIO;
     if(err==0)*id=info.id;
     return err;
