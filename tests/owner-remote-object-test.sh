@@ -120,4 +120,22 @@ if bash "$root/scripts/owner-remote-object.sh" \
     echo 'FAIL SSH option injection accepted' >&2; exit 1;
 fi
 [[ ! -e "$tmp/ssh-argv" ]] || exit 1
+# T-103: host-confidential request must fail BEFORE SSH or owner CLI starts.
+rm -f -- "$tmp/ssh-argv" "$tmp/owner-argv"
+for mode in put get; do
+    set +e
+    if [[ "$mode" == put ]]; then
+        call --mode put --input "$tmp/input" --require-host-confidential >"$tmp/gate.out" 2>"$tmp/gate.err"
+        rc=$?
+    else
+        call --mode get --out "$tmp/must-not-exist" --require-host-confidential >"$tmp/gate.out" 2>"$tmp/gate.err"
+        rc=$?
+    fi
+    set -e
+    [[ "$rc" -eq 77 ]] || { echo "FAIL T-103 $mode confidential release was not blocked" >&2; exit 1; }
+    grep -q 'BLOCKED host-confidential remote owner release' "$tmp/gate.err" || exit 1
+    [[ ! -e "$tmp/ssh-argv" && ! -e "$tmp/owner-argv" &&
+       ! -e "$tmp/must-not-exist" ]] || { echo "FAIL T-103 $mode launched SSH or owner" >&2; exit 1; }
+done
+echo 'PASS T-103 remote owner object launcher: confidential-host requests blocked before SSH'
 echo 'PASS owner remote object launcher: local key custody, signed command selection and input failure guards'
