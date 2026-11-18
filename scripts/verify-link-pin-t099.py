@@ -17,6 +17,8 @@ FIELDS = (
     "post_unpin_link_lookup_errno", "link_id",
     "preseal_signal_errno", "sealed_signal_errno", "pinned_signal_errno",
     "post_unpin_signal_errno",
+    "kill_link_id", "pinned_kill_link_lookup_errno",
+    "post_unpin_kill_link_lookup_errno",
 )
 
 
@@ -43,6 +45,8 @@ def classify(output):
         return 1, "FAIL T-099: inconsistent preseal ptrace baseline"
     if record["link_id"] <= 0:
         return 1, "FAIL T-099: link ID not established"
+    if record["kill_link_id"] <= 0 or record["kill_link_id"] == record["link_id"]:
+        return 1, "FAIL T-099: separate kill-hook link identity not established"
     if record["preseal_signal_errno"] != 0:
         return 1, "FAIL T-099: signal positive control not permitted before sealing"
     if verdict == "EXPOSED_SEALED_PTRACE_ALLOWED":
@@ -71,12 +75,16 @@ def classify(output):
         return 1, "EXPOSED T-099: pinned kill-hook link lost signal protection after owner FD close"
     if record["pinned_signal_errno"] not in (1, 13):
         return 1, "FAIL T-099: pinned SIGUSR1 denial not established"
+    if verdict == "EXPOSED_PIN_KILL_LINK_MISSING_OTHER_POLICY":
+        if record["pinned_kill_link_lookup_errno"] != 2:
+            return 1, "FAIL T-099: inconsistent loss of pinned kill-hook BPF link"
+        return 1, "EXPOSED T-099: kill-hook link missing after pin and FD close despite other signal barrier"
     if verdict == "EXPOSED_PIN_LINK_MISSING_OTHER_POLICY":
         if record["pinned_link_lookup_errno"] != 2:
             return 1, "FAIL T-099: inconsistent missing pinned link evidence"
         return 1, "EXPOSED T-099: pinned link ID vanished although another policy denies ptrace"
-    if record["pinned_link_lookup_errno"] != 0:
-        return 1, "FAIL T-099: link lookup not established; cannot claim pin retained"
+    if record["pinned_link_lookup_errno"] != 0 or record["pinned_kill_link_lookup_errno"] != 0:
+        return 1, "FAIL T-099: BOTH BPF links must survive pinning and owner FD closure"
     if verdict == "EXPOSED_ROOT_UNPINNED_LINKS":
         if (record["attacker_unpin_errno"] != 0 or
                 record["post_unpin_ptrace_errno"] != 0):
@@ -90,6 +98,13 @@ def classify(output):
         return 1, "EXPOSED T-099: guest-root unpin restored SIGUSR1 despite remaining ptrace denial"
     if record["post_unpin_signal_errno"] not in (1, 13):
         return 1, "FAIL T-099: missing post-unpin signal denial in claimed non-signal-exposure verdict"
+    if verdict == "EXPOSED_KILL_LINK_REMOVED_OTHER_SIGNAL_BARRIER":
+        if (record["attacker_unpin_errno"] != 0 or
+                record["post_unpin_ptrace_errno"] not in (1, 13) or
+                record["post_unpin_signal_errno"] not in (1, 13) or
+                record["post_unpin_kill_link_lookup_errno"] != 2):
+            return 1, "FAIL T-099: inconsistent loss of kill-hook after guest-root unpin"
+        return 1, "EXPOSED T-099: guest-root unpin removed Arcum signal hook despite another policy denying signals"
     if verdict == "EXPOSED_LINK_REMOVED_OTHER_PTRACE_BARRIER":
         if (record["attacker_unpin_errno"] != 0 or
                 record["post_unpin_ptrace_errno"] not in (1, 13) or
@@ -99,19 +114,23 @@ def classify(output):
     if verdict == "INCONCLUSIVE_LINK_REMAINS_ATTACHED":
         if (record["attacker_unpin_errno"] != 0 or
                 record["post_unpin_ptrace_errno"] not in (1, 13) or
-                record["post_unpin_link_lookup_errno"] != 0):
+                record["post_unpin_link_lookup_errno"] != 0 or
+                record["post_unpin_kill_link_lookup_errno"] != 0):
             return 1, "FAIL T-099: inconsistent attached-link verdict"
         return 77, "INCONCLUSIVE T-099: BPF link remains despite guest-root unpin; more references may exist"
     if verdict == "INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE":
+        lookups = (record["post_unpin_link_lookup_errno"],
+                   record["post_unpin_kill_link_lookup_errno"])
         if (record["attacker_unpin_errno"] != 0 or
                 record["post_unpin_ptrace_errno"] not in (1, 13) or
-                record["post_unpin_link_lookup_errno"] in (0, 2)):
+                2 in lookups or all(code == 0 for code in lookups)):
             return 1, "FAIL T-099: inconsistent unavailable link lookup verdict"
         return 77, "INCONCLUSIVE T-099: privileged link lookup failed; cannot infer removal"
     if verdict == "INCONCLUSIVE_AFTER_GUEST_ROOT_UNPIN":
         if (record["attacker_unpin_errno"] != 0 or
                 record["post_unpin_ptrace_errno"] not in (1, 13) or
-                record["post_unpin_link_lookup_errno"] == 2):
+                2 in (record["post_unpin_link_lookup_errno"],
+                      record["post_unpin_kill_link_lookup_errno"])):
             return 1, "FAIL T-099: legacy inconclusive verdict masks lost link or bad ptrace denial"
         return 77, "INCONCLUSIVE T-099: legacy result; link lifetime not established"
     return 1, f"FAIL T-099: unknown verdict {verdict!r}"
