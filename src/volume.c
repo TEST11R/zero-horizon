@@ -70,6 +70,9 @@ static int write_full(int fd, const void *buf, size_t n) {
             if (errno == EINTR) continue;
             return -1;
         }
+        /* A zero-progress write is not success. Never spin forever if
+         * the filesystem/device reports zero for a nonempty write. */
+        if (w == 0) return -1;
         off += (size_t)w;
     }
     return 0;
@@ -380,7 +383,11 @@ int volume_put(const char *path, const uint8_t dek[32], const char *name,
         rc = AR_ERR;
         goto out;
     }
-    if (lseek(fd, end, SEEK_SET) < 0 || write_full(fd, ct, pt_len) != 0) {
+    if (lseek(fd, end, SEEK_SET) < 0 || write_full(fd, ct, pt_len) != 0 ||
+        fsync(fd) != 0) {
+        /* Do not publish an authenticated index pointing to ciphertext
+         * that has not yet been acknowledged durable by the filesystem.
+         * The final header rewrite is still in-place, NOT atomic. */
         rc = AR_ERR;
         goto out;
     }
