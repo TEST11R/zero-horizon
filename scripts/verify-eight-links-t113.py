@@ -14,7 +14,8 @@ INV = re.compile(r"(?<![A-Za-z_])LINK_INVENTORY_RESULT\s+(\{[^\r\n]*\})")
 RET = re.compile(r"(?<![A-Za-z_])LINK_RETAIN_RESULT\s+(\{[^\r\n]*\})")
 PINS = ("ptrace-link", "kill-link", "deny-unlink", "deny-rmdir",
         "deny-rename", "deny-mount", "deny-umount", "deny-bpf")
-ARRAYS = ("before_ids", "after_ids", "before_errno", "after_errno",
+ARRAYS = ("before_ids", "after_ids", "before_program_ids", "after_program_ids",
+          "before_errno", "after_errno",
           "after_id_lookup_errno")
 ATTACKS = ("unlink_errno", "mount_errno", "umount_errno", "umount2_errno",
            "detach_errno")
@@ -61,8 +62,12 @@ def classify(log):
     if not data["before_checked"]:
         return 77, "BLOCKED T-113: preattack link identity snapshot was not taken"
     before, after = data["before_ids"], data["after_ids"]
+    before_programs = data["before_program_ids"]
+    after_programs = data["after_program_ids"]
     if any(v <= 0 for v in before) or len(set(before)) != 8:
         return 1, "FAIL T-113: nonpositive or duplicate BPF link identities"
+    if any(v <= 0 for v in before_programs):
+        return 1, "FAIL T-114: unverified preattack BPF program identity"
     if any(e != 0 for e in data["before_errno"]):
         return 1, "FAIL T-113: incomplete eight-link preattack positive control"
     if (type(retain.get("link_id")) is not int or
@@ -84,6 +89,12 @@ def classify(log):
     replaced = [PINS[i] for i in range(8) if after[i] > 0 and after[i] != before[i]]
     if replaced:
         return 1, "EXPOSED T-113: Arcum BPF link pin identity changed: " + ", ".join(replaced)
+    replaced_programs = [PINS[i] for i in range(8) if
+                         data["after_errno"][i] == 0 and
+                         after[i] == before[i] and
+                         after_programs[i] != before_programs[i]]
+    if replaced_programs:
+        return 1, "EXPOSED T-114: BPF enforcement program changed under retained link ID: " + ", ".join(replaced_programs)
     if any(e not in (0, 2) for e in data["after_errno"]) or any(
             e not in (0, 2) for e in data["after_id_lookup_errno"]):
         return 77, "INCONCLUSIVE T-113: some postattack pin or ID lookups failed without proving link loss"
@@ -98,8 +109,8 @@ def classify(log):
         return 77, "INCONCLUSIVE T-113: not every attack was denied by EPERM/EACCES"
     if retain["post_ptrace_errno"] not in (1, 13):
         return 1, "FAIL T-113: ptrace denial after attacks not established"
-    return 77, ("INCONCLUSIVE T-113: eight pinned BPF link IDs and hook paths remained "
-                "identical after the tested attacks; reboot, newer mount APIs, kernel compromise "
+    return 77, ("INCONCLUSIVE T-114: eight pinned BPF link IDs AND attached program IDs "
+                "remained unchanged after tested attacks; reboot, newer mount APIs, kernel compromise "
                 "and non-enumeration are NOT proven")
 
 
