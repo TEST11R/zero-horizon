@@ -1,9 +1,46 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-108)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-109)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-109 — prove BOTH BPF hook identities, not merely denied syscalls
+
+**Only local preflight passed; actual Debian BPF attack NOT RUN.** The
+T-105 signal tests were useful but insufficient: another Linux policy
+can continue denying `kill(SIGUSR1)` after Arcum's own signal-hook
+BPF link disappears. The ptrace link can likewise disappear behind
+another ptrace barrier.
+
+T-109 adds a separate `ARCUM_LINK_TESTING`-only kill-hook identity
+inspector in `src/seal.c` and `src/arcum.h`. The T-098 harness now
+obtains **distinct ptrace and kill link IDs**, proves both can be
+opened with `BPF_LINK_GET_FD_BY_ID` **before** closing the holder FDs,
+releases each temporary lookup FD, then checks both link IDs again
+**after** closure. A missing Arcum kill-hook ID is **EXPOSED**
+even when another LSM still returns `EPERM` on signal delivery.
+
+The T-099 harness checks both link IDs after the holder's links are
+pinned and after the separate guest-root process removes both pins.
+A disappearing kill hook cannot be hidden by surviving ptrace or
+signal denials. `ENOENT` proves link absence only after a verified
+identity and positive lookup; `EPERM` from the lookup is not
+evidence that the link was removed.
+
+On an independent disposable guest host, recompile both static test
+binaries and run the existing T-106 dual-VM batch. Serial JSON now
+contains `kill_link_id` and additional independent lookup results.
+The fail-closed verifiers require these fields and distinct valid IDs.
+
+**Safe local results:** T-098 verifier 49/49, T-099 verifier 59/59;
+T-100/T-104/T-106/T-107/T-108 remain 16+5+4+28+24, for **185/185
+safe checks**. Both updated C guest harnesses passed GCC and Clang
+strict syntax checks and non-PID1 refusal tests. A malformed JSON
+fixture introduced by the new kill fields was found and corrected
+before recording the final safe runner passes. None of this is an
+actual Debian BPF-link exposure or retention result. See
+`tryouts/2026-11-18/guest-t109-dual-link-preflight.log`.
 
 ## T-107/T-108 — the original same-kernel NON-ENUMERATION ambition
 
