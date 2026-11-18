@@ -2,6 +2,11 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `remote_owner_object_transport` (T-075)
+
+- `scripts/owner-remote-object.sh` creates a private local SSH Unix socket forward using strict OpenSSH host-key controls, reads owner-side enrolled pin/measurement, checks key permissions, and runs the local signed `arcum-owner auth-put/auth-get`.
+- The owner private key and plaintext object stay on the local machine; neither file is passed to SSH as a remote argument. New GET outputs are local and must not exist.
+- `tests/owner-remote-object-test.sh` passed exact source code tests with simulated Python AF_UNIX SSH and local owner CLI, and malformed enrollment/SSH-option/key-mode controls. Genuine separate-VPS cryptographic exchange is NOT RUN.
 ## `root_link_adversary_verifier` (T-073)
 
 - The disposable test establishes an **unsealed root ptrace success baseline** before installing its own BPF LSM link. If pre-arm tracing fails, the result is BLOCKED rather than crediting Arcum with unrelated Yama/LSM denial.
