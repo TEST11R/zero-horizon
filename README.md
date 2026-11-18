@@ -45,9 +45,10 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, thirty-first implementation revision (safe large-response Unix streams)
+## Checkpoint — 2026-11-18, thirty-second implementation revision (guest retest of T-060–T-069)
 
-- **Stage:** production arm is no longer a hard `owner-channel-required` stop. The broker generates an ephemeral Ed25519 identity in a closed-fd `memfd_secret` page, publishes only the public pin and measurement, refuses every plaintext production command, and serves `SESSION`/`UNLOCK` only after `arcum_handshake_broker`. A Debian 6.1 guest reached `KEY_HELD` on that path (T-059). This host is still not a sealed environment. No Firecracker microVM was started. The owner private key used by the harness was a file on the guest disk.
+- **Stage:** the other builder's post-T-059 owner-reply, AppArmor label, nonce journal, frame budget and stream-send changes are now on the production broker and were re-run in the Debian 6.1 guest (T-070). First boot halted at `UNLOCK` because the new nonce journal `fsync`s the runtime directory and the AppArmor profile allowed `/run/**` but not opening `/run` itself. After adding `/run/ rw`, the same guest reached `KEY_HELD` with plaintext refusal, bad-pin refusal, strict `OK state=KEY_HELD` receipt, AppArmor `(enforce)`, frozen BPF maps, and root attach/`process_vm_readv` denied. This host is still not sealed. No Firecracker microVM was started. The owner private key was still a file on the guest disk.
+- **Stage (previous):** production arm is no longer a hard `owner-channel-required` stop. The broker generates an ephemeral Ed25519 identity in a closed-fd `memfd_secret` page, publishes only the public pin and measurement, refuses every plaintext production command, and serves `SESSION`/`UNLOCK` only after `arcum_handshake_broker`. A Debian 6.1 guest reached `KEY_HELD` on that path (T-059). This host is still not a sealed environment. No Firecracker microVM was started. The owner private key used by the harness was a file on the guest disk.
 - **Completed:**
   - Integrated the branch handshake (`src/secure_handshake.c`, channel frames, broker identity) into `arcum-broker` and `arcum-owner auth-unlock`. `arcum_rpc_command_allowed` still denies plaintext production verbs. `arcum_production_owner_channel_ready` is true because that path is what the daemon runs, not because this kernel is sealed.
   - AppArmor load no longer treats a raw securityfs write as success. The guest parser loaded `enforcement/apparmor/arcum-broker` and the broker read back `arcum-broker (enforce)`.
@@ -145,6 +146,19 @@ Previous revision, kept as history:
 ## Tryouts (Tested Methods and Results)
 
 Original T-001–T-022 baseline (unless otherwise stated): Debian 12 (bookworm) userspace, kernel `6.12.8+` `#1 SMP` x86_64, `/dev/kvm` present, KVM API 12, nested VMX (`hypervisor` flag set). uid 0. `securityfs` mount and `bpffs` mount return `EPERM`. `apt-get update` fails with `setgroups (Operation not permitted)`. Not a stock cloud image. Do not generalize.
+
+### T-070 — Production broker after T-060–T-069, Debian 6.1 guest (2026-11-18)
+
+- **ID and date:** T-070, 2026-11-18
+- **Target:** QEMU `-machine pc,accel=kvm -cpu host` on this sandbox, Debian `linux-image-6.1.0-50-cloud-amd64`, `secretmem.enable=1`, nested `kvm-intel`. Not this machine's own kernel (`6.12.8+`, no BPF LSM).
+- **Threat/action tested:** Does the post-T-059 production broker (strict owner receipts, exact AppArmor label, durable nonce journal, full-frame command buffer) still reach `KEY_HELD` and still deny guest-root ptrace, while refusing plaintext `SESSION` and a zero broker pin?
+- **Method:** Same pid-1 harness as T-059 (`src/guest_boot.c`) against the branch tip. Host first ran `make test-portable` and `make test-auth-lab` on the repo-linked binaries (all PASS, including owner-reply, AppArmor label, nonce journal, stream send, volume write, and the lab STATUS fixture).
+- **Expected result:** `KEY_HELD`, plaintext `ERR owner-channel-required`, bad pin rejected, attach and `process_vm_readv` denied, broker still alive after `SIGKILL`.
+- **Observed result:** First boot: profile loaded, label `arcum-broker (enforce)`, maps frozen, Landlock applied, plaintext refused, bad pin returned 1, then state `HALTED` `key_held=0` and `unlock=1`. Cause: `arcum_nonce_journal_commit` opens the runtime directory to `fsync` it; AppArmor `/run/**` did not allow opening `/run`. Fix: profile rule `/run/ rw`. Second boot RESULT: `state=KEY_HELD profile=production seal=sealed seccomp=denylist key_held=1`, `plain_resp=ERR owner-channel-required`, `badpin=1`, `unlock=0`, `unlock_err=OK state=KEY_HELD`, `apparmor_enforce=true`, `attach=1`, `pvm=1`, `sigkill=13`, `broker_alive=true`. Daemon log included `map state frozen` and `enforcing profile verified`.
+- **Verdict:** PASS for this guest after the profile fix. FAIL for the first profile (directory fsync denied, unlock halted). Not a seal of this host.
+- **Interpretation:** T-060–T-069 are no longer only source-equivalent. The strict receipt is what the guest owner accepted (`OK state=KEY_HELD` with no extra bytes). `SIGKILL` errno 13 is denial, not delivery. Outer root can still read guest RAM. The owner private key file was on the guest disk. No Firecracker microVM was started. Link detach and a sealed `GET` trace were not run.
+- **Residual risk / follow-up:** Stock host kernel; BPF link detach; owner keys not stored on the broker machine; `GET` under the seal.
+- **Evidence:** `tryouts/2026-11-18/guest-t070-halt.log`, `tryouts/2026-11-18/guest-t070.log`.
 
 ### T-069 — Short Unix-stream lab sends must not truncate large GET responses (2026-11-18)
 

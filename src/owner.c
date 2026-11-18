@@ -256,6 +256,8 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     int session_rc = arcum_owner_parse_session_reply((const uint8_t *)sess,
                          sess_len, expect, session_pub);
     if (session_rc != 0) {
+        fprintf(stderr, "auth-unlock: session reply rejected rc=%d len=%zu\n",
+                session_rc, sess_len);
         if (session_rc == -2) rc = 4;
         goto done;
     }
@@ -284,8 +286,13 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     /* A verified AEAD record is not a successful unlock receipt merely
      * because it begins with OK. Do not accept OKAY, bare OK, partial
      * success, NUL-suffix, or unrelated authenticated command replies. */
-    if (!arcum_owner_unlock_reply_success((const uint8_t *)resp, reply_len))
+    if (!arcum_owner_unlock_reply_success((const uint8_t *)resp, reply_len)) {
+        fprintf(stderr, "auth-unlock: receipt rejected len=%zu\n", reply_len);
+        if (reply_len > 0 && reply_len < sizeof resp &&
+            memcmp(resp, "ERR", 3) == 0)
+            fprintf(stderr, "auth-unlock: %.*s\n", (int)reply_len, resp);
         goto done;
+    }
     puts("OK state=KEY_HELD");
     rc = 0;
 done:

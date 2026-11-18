@@ -137,6 +137,7 @@ static void wipe_secret(void) {
 
 static void halt_now(int cfd, const char *why) __attribute__((noreturn));
 static void halt_now(int cfd, const char *why) {
+    fprintf(stderr, "arcum-broker: halt %s\n", why ? why : "unknown");
     char line[256];
     snprintf(line, sizeof line, "ERR halt %s\n", why);
     if (cfd >= 0) {
