@@ -53,6 +53,19 @@ static void finish(const char *outcome,int errno_value,int initial,int after,
     (void)reboot(RB_POWER_OFF);
     for(;;) pause();
 }
+static int disposable_guest_boot(void) {
+    /* A marker in the KERNEL command line cannot be created by this
+     * test binary. It requires booting a deliberately configured guest.
+     * No testing is permitted merely because the caller is root. */
+    int fd=open("/proc/cmdline",O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if (fd<0) return 0;
+    char buf[4096];
+    ssize_t n=read(fd,buf,sizeof buf-1);
+    close(fd);
+    if (n<=0) return 0;
+    buf[n]=0;
+    return strstr(buf,"arcum.link_detach_disposable=1")!=NULL;
+}
 int main(int argc,char **argv) {
     if (argc!=2 || strcmp(argv[1],"--disposable-pid1")!=0 ||
         getpid()!=1 || geteuid()!=0) {
@@ -60,6 +73,8 @@ int main(int argc,char **argv) {
         return 77;
     }
     vfs();
+    if (!disposable_guest_boot())
+        finish("BLOCKED_MISSING_DISPOSABLE_KERNEL_BOOT_FLAG",EPERM,-1,-1,0);
     struct rlimit lim={.rlim_cur=RLIM_INFINITY,.rlim_max=RLIM_INFINITY};
     (void)setrlimit(RLIMIT_MEMLOCK,&lim);
     int pipefd[2];
