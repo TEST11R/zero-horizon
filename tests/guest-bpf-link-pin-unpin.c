@@ -193,10 +193,10 @@ int main(int argc,char **argv) {
     /* A removed LSM link is a security failure even if another guest
      * policy still denies ptrace. Only ENOENT proves absence; EACCES/EPERM
      * on link lookup alone cannot establish link destruction. */
-    if(post==ENOENT)
-        finish("EXPOSED_LINK_REMOVED_OTHER_PTRACE_BARRIER",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
     if(after!=EPERM && after!=EACCES)
         finish("BLOCKED_UNEXPECTED_POST_UNPIN_PTRACE",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
+    if(post==ENOENT)
+        finish("EXPOSED_LINK_REMOVED_OTHER_PTRACE_BARRIER",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
     if(post!=0)
         finish("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
     finish("INCONCLUSIVE_LINK_REMAINS_ATTACHED",pre,sealed,pin,closed,pinned,present,unpin,after,post,id);
