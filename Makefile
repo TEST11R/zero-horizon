@@ -136,6 +136,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-owner-reply-test
 	$(BIN)/arcum-owner-object-reply-test
 	$(BIN)/arcum-owner-object-file-test
+	python3 tests/verify-guest-t071-test.py
 	$(BIN)/arcum-apparmor-label-test
 	$(BIN)/arcum-rpc-budget-test
 	$(BIN)/arcum-rpc-reply-test
