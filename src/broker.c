@@ -294,7 +294,9 @@ static void handle(int cfd, char *line, int authenticated) {
     } else {
         snprintf(cmd, sizeof cmd, "%s", line);
     }
-    char resp[700000];
+    /* Only small STATUS/error replies use this stack buffer.
+     * Large hex GET data uses one bounded heap response, wiped on send. */
+    char resp[512];
     /* Plaintext production commands stay denied, including after a
      * signed UNLOCK design that never pinned the broker. Authenticated
      * dispatch (authenticated=1) is reached only after arcum_handshake_broker. */
@@ -474,25 +476,21 @@ static void handle(int cfd, char *line, int authenticated) {
             reply_send(cfd, arcum_rpc_get_oversize_error());
             return;
         }
-        char *hex = malloc(pt_len * 2 + 1);
-        if (!hex) {
+        char *get_reply = NULL;
+        size_t wire_len = 0;
+        if (arcum_rpc_encode_get_reply(pt, pt_len,
+                                       &get_reply, &wire_len) != 0) {
             arcum_cleanse(pt, pt_len ? pt_len : 1);
             free(pt);
             halt_now(cfd, "oom");
         }
-        arcum_hex_encode(pt, pt_len, hex, pt_len * 2 + 1);
         arcum_cleanse(pt, pt_len ? pt_len : 1);
         free(pt);
-        int n = snprintf(resp, sizeof resp, "OK pt=%s\n", hex);
-        arcum_cleanse(hex, pt_len * 2 + 1);
-        free(hex);
-        if (n < 0 || (size_t)n >= sizeof resp) halt_now(cfd, "oom");
-        /* GET puts decoded object plaintext (hex) in this ordinary stack
-         * response. The encrypted socket transport cannot erase that
-         * residual by itself: cleanse immediately after attempting send.
-         * This is defense in depth, not a substitute for outward LSM. */
-        (void)reply_send(cfd, resp);
-        arcum_cleanse(resp, (size_t)n + 1);
+        /* The only ordinary-memory plaintext-hex response copy exists
+         * for the duration of the send. Clear even when send fails. */
+        (void)reply_send(cfd, get_reply);
+        arcum_cleanse(get_reply, wire_len + 1u);
+        free(get_reply);
         return;
     }
     if (strcmp(cmd, "ZERO") == 0) {
