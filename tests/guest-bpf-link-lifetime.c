@@ -132,6 +132,8 @@ int main(int argc,char **argv) {
     int sealed=probe_ptrace(child);
     if(sealed==0)
         finish("EXPOSED_SEALED_PTRACE_ALLOWED",pre,sealed,-1,-1,-1,id);
+    if(sealed!=EPERM && sealed!=EACCES)
+        finish("BLOCKED_UNEXPECTED_SEALED_ERRNO",pre,sealed,-1,-1,-1,id);
     /* No external BPF_LINK_GET_FD_BY_ID reference is held at this point:
      * the test deliberately releases the owner-held ptrace + kill link fds. */
     int release=arcum_seal_test_close_owned_links();
