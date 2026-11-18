@@ -1,5 +1,9 @@
 # Threat model
 
+## Short positive send is not a complete lab response (T-069)
+
+A single Unix SOCK_STREAM `send()` can return fewer bytes than requested. The old unauthenticated lab broker path accepted any nonnegative count as success, potentially truncating large plaintext-hex GET results. T-069 sends until complete or fails on zero/error, while preserving the already-correct authenticated production framing. Exact unit tests passed ASan/UBSan; no live large-payload broker test ran. No confidentiality improvement is claimed for plaintext lab traffic or post-arm host root.
+
 ## GET ordinary-memory residual and stack-pressure threats (T-067)
 
 A former 700-KB response stack array existed on every broker request. On GET, data was hex-encoded into heap memory and copied again to that stack buffer, unnecessarily creating two plaintext-hex copies. The broker now uses one bounded heap reply and wipes it after its send attempt, with only a small stack buffer for ordinary replies. The exact portable GET encoder test passed under ASan/UBSan; the complete broker and adversarial memory inspection have not run with this revision. Plaintext remains observable during authorized processing if host root escapes the outward isolation boundary.
