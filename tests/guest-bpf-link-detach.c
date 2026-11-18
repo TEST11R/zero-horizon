@@ -10,7 +10,9 @@
  * The outside host/provider can inspect ordinary KVM guest RAM anyway;
  * this tests only the in-guest same-kernel root boundary.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "arcum.h"
 #include <errno.h>
 #include <fcntl.h>
