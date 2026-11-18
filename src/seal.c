@@ -7,9 +7,10 @@
  *
  * Not loaded on kernels without these. Production arming fail-closes.
  * This module restricts other processes in the SAME guest kernel.
- * It cannot restrict the outer hypervisor/provider root from reading
- * guest RAM, and cannot survive loss of its attached BPF links or a
- * compromised guest kernel. BPF map freeze is not link immutability.
+ * Links are pinned and, once armed, unlink/rename/rmdir/mount/umount and
+ * link detach/update are denied by further LSM hooks. That does not
+ * restrict the outer hypervisor, a guest reboot, or a kernel exploit.
+ * BPF map freeze is not link immutability.
  */
 #include "arcum.h"
 
@@ -19,8 +20,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/magic.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -177,6 +180,13 @@ static int g_sealed_fd = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: sealed flag */
 static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
 static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
+/* Every LSM link this process created. Closing the fd drops the hook
+ * unless that same link is pinned; T-098 showed that. Pins are removable
+ * unless a sealed hook denies unlink; T-099 showed that. Both are held. */
+#define SEAL_LINK_MAX 8
+static int g_owned_links[SEAL_LINK_MAX];
+static const char *g_owned_pin[SEAL_LINK_MAX];
+static int g_nowned = 0;
 static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) */
 static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
 static pid_t g_last_protected_pid = -1;  /* also supports test harness protecting a child */
@@ -567,6 +577,61 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     return n;
 }
 
+/* Return -EPERM once the sealed flag is 1, else 0.
+ * Insn 7 jumps to 12, insn 9 jumps to 12. Do not insert between them. */
+static int build_sealed_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
+    int n = 0;
+    if (max < 14) return -1;
+    out[n++] = I_MOV32_IMM(R0, 0);
+    out[n++] = I_STX_W(R10, R0, -4);
+    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);
+    out[n++] = I_LD_MAP_FD_HI();
+    out[n++] = I_MOV64_REG(R2, R10);
+    out[n++] = I_ADD64_IMM(R2, -4);
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
+    out[n++] = I_JEQ_IMM(R0, 0, 4);  /* NULL map value → allow at 12 */
+    out[n++] = I_LDX_W(R0, R0, 0);
+    out[n++] = I_JNE_IMM(R0, 1, 2);  /* not sealed → allow at 12 */
+    out[n++] = I_MOV64_IMM(R0, -1);
+    out[n++] = I_EXIT();
+    out[n++] = I_MOV64_IMM(R0, 0);
+    out[n++] = I_EXIT();
+    return n;
+}
+
+/* Deny link/program replacement and map mutation once sealed.
+ * Lookups stay allowed so a later observer can see whether the link
+ * is still there. Cmd is a 32-bit LSM argument at ctx+0.
+ * Allow path is insn 19. Deny path is insn 21. */
+static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
+    int n = 0;
+    if (max < 24) return -1;
+    out[n++] = I_LDX_W(R6, R1, 0);
+    out[n++] = I_MOV32_IMM(R0, 0);
+    out[n++] = I_STX_W(R10, R0, -4);
+    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);
+    out[n++] = I_LD_MAP_FD_HI();
+    out[n++] = I_MOV64_REG(R2, R10);
+    out[n++] = I_ADD64_IMM(R2, -4);
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
+    out[n++] = I_JEQ_IMM(R0, 0, 10); /* → 19 */
+    out[n++] = I_LDX_W(R0, R0, 0);
+    out[n++] = I_JNE_IMM(R0, 1, 8);  /* → 19 */
+    out[n++] = I_JEQ_IMM(R6, 34, 9); /* BPF_LINK_DETACH → 21 */
+    out[n++] = I_JEQ_IMM(R6, 29, 8); /* BPF_LINK_UPDATE */
+    out[n++] = I_JEQ_IMM(R6, 28, 7); /* BPF_LINK_CREATE */
+    out[n++] = I_JEQ_IMM(R6, 9, 6);  /* BPF_PROG_DETACH */
+    out[n++] = I_JEQ_IMM(R6, 5, 5);  /* BPF_PROG_LOAD */
+    out[n++] = I_JEQ_IMM(R6, 2, 4);  /* BPF_MAP_UPDATE_ELEM */
+    out[n++] = I_JEQ_IMM(R6, 3, 3);  /* BPF_MAP_DELETE_ELEM */
+    out[n++] = I_JEQ_IMM(R6, 8, 2);  /* BPF_PROG_ATTACH */
+    out[n++] = I_MOV64_IMM(R0, 0);
+    out[n++] = I_EXIT();
+    out[n++] = I_MOV64_IMM(R0, -1);
+    out[n++] = I_EXIT();
+    return n;
+}
+
 /* ---- Public API ---- */
 
 int arcum_seal_available(void) {
@@ -576,6 +641,58 @@ int arcum_seal_available(void) {
 /* Capability check only. Load a two-instruction LSM program against a real
  * hook and close it. Do not link it. A load with attach type 0 and no BTF
  * id is rejected on every kernel that has BPF LSM, so it cannot be the probe. */
+static int remember_link(int fd, const char *pin_name) {
+    if (fd < 0 || g_nowned >= SEAL_LINK_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    g_owned_links[g_nowned] = fd;
+    g_owned_pin[g_nowned] = pin_name;
+    g_nowned++;
+    return 0;
+}
+
+static int attach_sealed_hook(int btf_id, const char *name, const char *pin, int bpf_cmd) {
+    struct bpf_raw_insn ins[24];
+    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 24, g_sealed_fd)
+                    : build_sealed_deny(ins, 24, g_sealed_fd);
+    if (n < 0) return -1;
+    int prog = bpf_prog_load_lsm(ins, n, btf_id, name, 1);
+    if (prog < 0) return -1;
+    int link = bpf_link_create(prog, 0, BPF_LSM_MAC);
+    int err = errno;
+    close(prog);
+    if (link < 0) {
+        errno = err;
+        fprintf(stderr, "arcum-seal: link %s: %s\n", name, strerror(errno));
+        return -1;
+    }
+    if (remember_link(link, pin) != 0) {
+        close(link);
+        return -1;
+    }
+    return 0;
+}
+
+static int ensure_bpffs(void) {
+    struct statfs fs;
+    if (statfs("/sys/fs/bpf", &fs) == 0 && fs.f_type == (long)BPF_FS_MAGIC)
+        return 0;
+    if (mkdir("/sys", 0755) != 0 && errno != EEXIST) return -1;
+    if (mkdir("/sys/fs", 0755) != 0 && errno != EEXIST) return -1;
+    if (mkdir("/sys/fs/bpf", 0755) != 0 && errno != EEXIST) return -1;
+    if (mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL) != 0 && errno != EBUSY) {
+        fprintf(stderr, "arcum-seal: mount bpffs: %s\n", strerror(errno));
+        return -1;
+    }
+    if (statfs("/sys/fs/bpf", &fs) != 0 || fs.f_type != (long)BPF_FS_MAGIC) {
+        fprintf(stderr, "arcum-seal: bpffs not mounted\n");
+        errno = ENODEV;
+        return -1;
+    }
+    return 0;
+}
+
 int arcum_seal_probe(int *err_out) {
     struct btf_blob btf;
     if (btf_load(&btf) != 0) {
@@ -635,6 +752,29 @@ int arcum_seal_init(void) {
     fprintf(stderr, "arcum-seal: btf ptrace=%d kill=%d attach_type=%d\n",
             ptrace_btf, kill_btf, BPF_LSM_MAC);
 
+    struct {
+        const char *hook;
+        const char *name;
+        const char *pin;
+        int bpf_cmd;
+    } denies[] = {
+        {"bpf_lsm_inode_unlink", "arcum_unlink", "deny-unlink", 0},
+        {"bpf_lsm_inode_rmdir", "arcum_rmdir", "deny-rmdir", 0},
+        {"bpf_lsm_inode_rename", "arcum_rename", "deny-rename", 0},
+        {"bpf_lsm_sb_mount", "arcum_mount", "deny-mount", 0},
+        {"bpf_lsm_sb_umount", "arcum_umount", "deny-umount", 0},
+        {"bpf_lsm_bpf", "arcum_bpf", "deny-bpf", 1},
+    };
+    int deny_btf[6];
+    for (int i = 0; i < 6; i++) {
+        deny_btf[i] = btf_find_func(&btf, denies[i].hook);
+        if (deny_btf[i] < 0) {
+            fprintf(stderr, "arcum-seal: cannot find %s in BTF\n", denies[i].hook);
+            btf_free(&btf);
+            errno = ENOENT;
+            return -1;
+        }
+    }
     btf_free(&btf);
 
     /* BPF_F_RDONLY_PROG prevents any eBPF program (including a malicious
@@ -670,6 +810,7 @@ int arcum_seal_init(void) {
         fprintf(stderr, "arcum-seal: ptrace link create: %s\n", strerror(errno));
         return -1;
     }
+    if (remember_link(g_ptrace_link, "ptrace-link") != 0) return -1;
 
     /* Build and load task_kill hook. */
     struct bpf_raw_insn kill_insns[32];
@@ -687,22 +828,43 @@ int arcum_seal_init(void) {
         fprintf(stderr, "arcum-seal: kill link create: %s\n", strerror(errno));
         return -1;
     }
+    if (remember_link(g_kill_link, "kill-link") != 0) return -1;
 
-    /* Pin maps for persistence and self-protection inspection.
-       Ensure bpffs is mounted. */
-    struct stat st;
-    if (stat("/sys/fs/bpf", &st) != 0 || !S_ISDIR(st.st_mode)) {
-        if (mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL) != 0 &&
-            errno != EBUSY) {
-            fprintf(stderr, "arcum-seal: mount bpffs: %s\n", strerror(errno));
-            /* Non-fatal: pinning is for inspection, not function. */
+    for (int i = 0; i < 6; i++) {
+        if (attach_sealed_hook(deny_btf[i], denies[i].name, denies[i].pin,
+                               denies[i].bpf_cmd) != 0)
+            return -1;
+    }
+    if (g_nowned != 8) {
+        fprintf(stderr, "arcum-seal: expected 8 links, have %d\n", g_nowned);
+        return -1;
+    }
+
+    /* Pins are part of the seal. T-098: an unpinned link dies when its fd
+     * closes. T-099: a pin guest-root can unlink dies too. Fail closed if
+     * either the bpffs pin or the later unlink/mount denial cannot be
+     * installed. The denial programs are inert until arcum_seal_arm. */
+    if (ensure_bpffs() != 0) return -1;
+    if (arcum_mkdir_p("/sys/fs/bpf/arcum", 0700) != 0) {
+        fprintf(stderr, "arcum-seal: mkdir pin dir: %s\n", strerror(errno));
+        return -1;
+    }
+    for (int i = 0; i < g_nowned; i++) {
+        char path[80];
+        snprintf(path, sizeof path, "/sys/fs/bpf/arcum/%s", g_owned_pin[i]);
+        if (bpf_obj_pin(g_owned_links[i], path) != 0) {
+            fprintf(stderr, "arcum-seal: pin %s: %s\n", path, strerror(errno));
+            return -1;
         }
     }
-    arcum_mkdir_p("/sys/fs/bpf/arcum", 0700);
-    bpf_obj_pin(g_sealed_fd, "/sys/fs/bpf/arcum/sealed");
-    bpf_obj_pin(g_pids_fd,   "/sys/fs/bpf/arcum/pids");
+    if (bpf_obj_pin(g_sealed_fd, "/sys/fs/bpf/arcum/sealed") != 0 ||
+        bpf_obj_pin(g_pids_fd, "/sys/fs/bpf/arcum/pids") != 0) {
+        fprintf(stderr, "arcum-seal: pin maps: %s\n", strerror(errno));
+        return -1;
+    }
 
-    fprintf(stderr, "arcum-seal: BPF LSM hooks loaded (ptrace, kill)\n");
+    fprintf(stderr, "arcum-seal: BPF LSM hooks loaded and pinned (%d links)\n",
+            g_nowned);
     return 0;
 }
 
@@ -720,7 +882,7 @@ int arcum_seal_add_pid(pid_t pid) {
 }
 
 int arcum_seal_arm(void) {
-    if (g_sealed_fd < 0 || g_pids_fd < 0 ||
+    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_nowned != 8 ||
         g_ptrace_link < 0 || g_kill_link < 0 || g_last_protected_pid <= 0) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
         return -1;
@@ -796,20 +958,28 @@ int arcum_seal_test_pin_owned_links(void) {
  * No BPF links are pinned by Arcum: losing all refs can remove the hooks.
  * The caller MUST demonstrate the pre-seal and sealed ptrace baselines. */
 int arcum_seal_test_close_owned_links(void) {
-    if (g_ptrace_link < 0 || g_kill_link < 0) {
+    if (g_nowned != 8 || g_ptrace_link < 0 || g_kill_link < 0) {
         errno = EINVAL;
         return -1;
     }
-    int p = g_ptrace_link;
-    int k = g_kill_link;
+    int failed = 0, err = 0;
+    for (int i = 0; i < g_nowned; i++) {
+        int fd = g_owned_links[i];
+        g_owned_links[i] = -1;
+        if (fd < 0) {
+            failed = 1;
+            err = EINVAL;
+            continue;
+        }
+        if (close(fd) != 0) {
+            failed = 1;
+            err = errno ? errno : EIO;
+        }
+    }
     g_ptrace_link = -1;
     g_kill_link = -1;
-    int rc1 = close(p);
-    int e1 = errno;
-    int rc2 = close(k);
-    int e2 = errno;
-    if (rc1 != 0 || rc2 != 0) {
-        errno = rc1 != 0 ? e1 : e2;
+    if (failed) {
+        errno = err;
         return -1;
     }
     return 0;

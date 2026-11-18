@@ -1,0 +1,13 @@
+mode=t099
+kernel=/tmp/extract/linux/boot/vmlinuz-6.1.0-50-cloud-amd64
+binary=/workspace/arcum-zero/bin/arcum-link-pin-unpin-guest
+accel=tcg
+boot_tag=arcum.link_pin_disposable=1
+init=/init
+argument=--disposable-pid1
+network=none
+disks=none
+console=ttyS0
+qemu_exit=0
+verifier_exit=1
+result_marker=LINK_PIN_RESULT

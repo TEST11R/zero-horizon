@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 umask 077
 usage() {
-    echo 'usage: run-disposable-link-guest.sh --mode t098|t099 --kernel KERNEL --binary STATIC_GUEST_BIN --evidence-dir NEW_DIRECTORY --disposable-guest-ack [--qemu PATH] [--accel kvm|tcg] [--timeout-sec 120]' >&2
+    echo 'usage: run-disposable-link-guest.sh --mode t098|t099|t112 --kernel KERNEL --binary STATIC_GUEST_BIN --evidence-dir NEW_DIRECTORY --disposable-guest-ack [--qemu PATH] [--accel kvm|tcg] [--timeout-sec 120]' >&2
     exit 2
 }
 mode='' kernel='' binary='' evidence='' qemu='qemu-system-x86_64'
@@ -27,7 +27,7 @@ while (( $# )); do
         *) usage;;
     esac
 done
-[[ "$ack" == 1 && ( "$mode" == t098 || "$mode" == t099 ) &&
+[[ "$ack" == 1 && ( "$mode" == t098 || "$mode" == t099 || "$mode" == t112 ) &&
    ( "$accel" == kvm || "$accel" == tcg ) &&
    "$limit" =~ ^[1-9][0-9]*$ && "$limit" -le 1800 &&
    -n "$kernel" && -n "$binary" && -n "$evidence" ]] || usage
@@ -52,10 +52,14 @@ if [[ "$mode" == t098 ]]; then
     tag='arcum.link_lifetime_disposable=1'
     result_tag='LINK_LIFETIME_RESULT'
     verifier='verify-link-lifetime-t098.py'
-else
+elif [[ "$mode" == t099 ]]; then
     tag='arcum.link_pin_disposable=1'
     result_tag='LINK_PIN_RESULT'
     verifier='verify-link-pin-t099.py'
+else
+    tag='arcum.link_retain_disposable=1'
+    result_tag='LINK_RETAIN_RESULT'
+    verifier='verify-link-retain-t112.py'
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 [[ -f "$root/scripts/$verifier" ]] || { echo 'BLOCKED T-104: evidence verifier missing' >&2; exit 77; }
