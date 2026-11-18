@@ -1,0 +1,131 @@
+Arcum Zero — T-076, T-077 and T-078 owner secret/keygen and input-size hardening
+Date: 2026-11-18
+Branch: engineering/t071-sealed-object-and-link-adversary
+Base main: Builder 2 merge 0db017ae35a472c157258579f111f53d20f3114d
+Local: Linux 6.18.57 x86_64, GCC 14.2.0, UID 0 / nobody UID 65534.
+The local environment cannot access the complete private repo through
+network DNS, does not have /dev/kvm, and did NOT run the full linked
+arcum-owner, broker or Debian 6.1 QEMU production guest.
+
+T-076 — strict, short-lived owner keyfile input
+Source finding:
+  src/owner.c read_hex_key() used arcum_read_file into heap, copied
+  raw private key ASCII into a second heap allocation, used first
+  whitespace/newline as NUL, and called arcum_hex_decode_exact().
+  A valid 64-character key followed by a newline and hidden suffix
+  could be accepted as canonical; free(buf) was called without
+  erasing the first heap copy of the private secret.
+Changes:
+  src/owner_keyfile.c/.h defines arcum_owner_read_key32():
+  only one regular single-link, final-no-follow file; exactly 64
+  lowercase hex or 64 lowercase hex + a single LF; reject uppercase,
+  CRLF, extra suffix, NUL suffix, garbage, oversize, symlinks, hardlinks,
+  nonregular file. For private files require owner==effective UID and
+  no group/other permission bits. Uses 67-byte stack buffer and
+  wipes encoded and decoded temporaries with explicit_bzero().
+  Every caller of src/owner.c (auth-unlock, auth-put/get and lab unlock)
+  now uses strict read; output buffer is erased on failures.
+
+ACTUAL TEST FAILURE DISCOVERED AND FIXED:
+  First exact source test compiled with GCC ASan/UBSan and failed at
+  'symlink rejected' line 74. An O_NOFOLLOW open error returned early
+  without erasing the caller's output buffer. The function was then
+  patched to explicit_bzero(out,32) BEFORE any open or path error.
+  This was a genuine regression catch, not a passing test disguised.
+After fix:
+  Exact current production src/owner_keyfile.c Git blob SHA:
+     db1147b8f08665275e15ed3076095ba22885a54e
+  Exact owner_keyfile.h at T-076 before T-077 was:
+     f73337520c716e9c2dc1ed0a3fb56661aaf19f46
+  Exact regression tests/owner-keyfile-test.c SHA:
+     02b003b477d54f8c3b0f45631545b2ff4140a632
+  gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11
+      -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+      -Isrc src/owner_keyfile.c tests/owner-keyfile-test.c
+      -o keytest
+  ASAN_OPTIONS=detect_leaks=1 ./keytest
+  PASS owner keyfile strict 64-hex, no trailing bytes,
+       permissions, symlink and zero-on-error
+  Exit 0, no ASan/UBSan warnings.
+  Repeated unprivileged: runuser -u nobody ... ./keytest => PASS.
+  Both exact source and test blob hashes were verified against GitHub
+  before the T-077 extension to the same source.
+Verdict: PASS exact production strict reader and test, with a real
+failed first attempt followed by patched source and successful retest.
+Full owner CLI and live signed guest exchange NOT RUN.
+
+T-077 — refuse accidental keygen overwrite of an owner's private keys
+Finding:
+  owner keygen used arcum_write_file_mode() with O_TRUNC on each key.
+  Re-running keygen in an existing owner directory could silently
+  replace ed25519/x25519 keys and make volumes unrecoverable.
+Fix:
+  arcum_owner_write_new_key32() writes exactly lowerhex64+LF to a
+  newly O_EXCL-created 0600 keyfile, with all writes checked and
+  file + parent-directory fsync, encoded temporary zeroized.
+  Existing files/symlinks are never opened or truncated. src/owner.c
+  now preflights all four identity paths with lstat (and still relies
+  on O_EXCL for the actual race-resistant no-clobber), then uses
+  this new writer for all four keys. A partial fresh generation may
+  leave newly-created files after a failure, but will not replace a
+  previously existing private key.
+Test:
+  Exact current src/owner_keyfile.c Git SHA:
+     d0a3e746dc1780c67374e120eece15217b9e0876
+  Exact current src/owner_keyfile.h Git SHA:
+     d80a99bd19f2d4d92c041812f66d22e7e5eafb58
+  Exact tests/owner-keygen-file-test.c Git SHA:
+     f7f2815ecffc181951425d613d24481f8ab71d4a
+  All local git hash-object values MATCH GitHub blobs.
+  GCC -D_GNU_SOURCE -Werror -Wpedantic -fsanitize=address,undefined
+  -O1 -g -std=c11 -Isrc src/owner_keyfile.c
+  tests/owner-keygen-file-test.c -Wl,--wrap=fsync
+  PASS keygen new-only output: no-clobber, mode 0600,
+       full fsync and injected failures
+  Exit 0 as root and as unprivileged UID 65534, no sanitizer output.
+  Covered existing key preserving original bytes, symlink refusal,
+  exact private mode and format, file fsync EIO and directory fsync
+  EIO with checked failed return/cleanup, recovery after EIO.
+Verdict: PASS exact keyfile source, direct no-clobber test and GNU
+fsync-fault injection; full linked keygen CLI and guest NOT RUN.
+
+T-078 — file read maximum must be inclusive and never exceeded
+Finding:
+  Previous src/util.c arcum_read_file(max) unconditionally allocated
+  4096 bytes initially, so max<4096 could read and accept bytes
+  ABOVE the caller's declared maximum. When the file length equaled
+  max after filling the buffer, it returned error without probing
+  EOF; exact-max inputs were refused.
+Fix:
+  src/util.c now opens final-no-follow, nonblocking, CLOEXEC regular
+  files; initializes output pointer/length to NULL/0. It reads at
+  most max+1 bytes (unless max==SIZE_MAX) using bounded allocations
+  and rejects overflow. The exact max is accepted only after reading
+  EOF. It wipes the allocated buffer on any failed read/size check.
+  In particular max=0 permits empty file but refuses a one-byte file.
+  tests/read-file-limit-test.c is compiled with the real util.c in
+  Makefile using function/data sections + --gc-sections.
+Local test:
+  Exact GitHub tests/read-file-limit-test.c SHA:
+     355096c4a15486b62c9f59ba152d119281d6f626
+  Local test git hash-object matched the GitHub blob. A
+  source-equivalent extracted copy of the NEW arcum_read_file()
+  function was compiled with a minimal matching header.
+  Exact full src/util.c was NOT locally compiled or linked.
+  gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11 -O1 -g
+     -fsanitize=address,undefined -fno-omit-frame-pointer
+     -Ilimited/src limited/src/util.c
+     limited/tests/read-file-limit-test.c -o read-limit-test
+  PASS bounded file reader: zero, max inclusive, max+1 rejects,
+       4096 boundary and symlink
+  Exit 0 as root and UID 65534, no ASan/UBSan diagnostics.
+  Checked max/actual: 0/0,0/1,1/1,31/32,32/32,32/33,
+  4094/4095,4095/4095,4095/4096,4096/4096,4096/4097,
+  4097/4097,65535/65536,65536/65536, final symlink.
+Verdict: PASS extracted source-equivalent reader and exact committed
+C test; IMPLEMENTED real util.c source and Makefile/full runner wiring;
+NOT RUN full source-linked target, real owner object upload or guest.
+
+All three revisions remain SOFTWARE ONLY; none establish root-versus-
+outer-VPS-host memory confidentiality, protect BPF LSM link attachment,
+run Firecracker, or create trusted volume freshness.
