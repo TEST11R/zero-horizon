@@ -76,6 +76,22 @@ int main(void) {
     CHECK(replace(path,hex,0)==0 && denied(path,1),"empty file rejected");
     CHECK(replace(path,hex,65)==0,"restore key");
     CHECK(arcum_owner_read_key32(path,key,1)==0,"key recovered after bad files");
+    /* T-080: a secure key file is not secure when its containing path
+     * can be redirected, even if its final component has O_NOFOLLOW. */
+    char parent_link[512], parent_key[512];
+    CHECK(snprintf(parent_link,sizeof parent_link,"%s/parent-alias",dir)<
+          (int)sizeof parent_link,"parent alias path");
+    CHECK(snprintf(parent_key,sizeof parent_key,
+                   "%s/parent-alias/ed25519.priv",dir)<
+          (int)sizeof parent_key,"key through alias path");
+    CHECK(symlink(dir,parent_link)==0,"link parent directory");
+    CHECK(denied(parent_key,1),"symlinked parent must reject and clear output");
+    CHECK(unlink(parent_link)==0,"remove parent alias");
+    CHECK(chmod(dir,0777)==0,"make owner key directory unsafe");
+    CHECK(denied(path,1),"unsafe owner parent must reject and clear output");
+    CHECK(chmod(dir,0700)==0,"restore directory privacy");
+    CHECK(arcum_owner_read_key32(path,key,1)==0,
+          "private canonical parent recovered after denial");
     CHECK(denied("/does/not/exist/arcum-owner.key",1),"missing file rejected");
     CHECK(unlink(path)==0 && rmdir(dir)==0,"cleanup");
     puts("PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error");
