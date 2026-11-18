@@ -1,9 +1,33 @@
-# Arcum Zero — hostile-host security gates (T-098–T-102)
+# Arcum Zero — hostile-host security gates (T-098–T-103)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-103 — owner-side fail-closed confidential-host release policy
+
+**Implemented guard, not an attestation verifier.** The owner CLI now
+recognizes `--require-host-confidential` and rejects `auth-unlock`,
+`auth-put`, `auth-get` and legacy `unlock` with exit 77 **before**
+opening owner secrets or contacting a broker. A valid broker signature,
+measurement string, `/dev/kvm`, AppArmor or BPF LSM cannot satisfy this
+flag. It will remain unavailable until independent AMD SEV-SNP / Intel
+TDX attestation and session-bound secret delivery are implemented.
+
+Both owner-side SSH launchers accept the same flag but deliberately
+reject it **before launching SSH or reading owner private files**.
+This ensures an operator selecting a HOST-CONFIDENTIAL policy gets a
+clear refusal rather than a misleading successful ordinary-VPS
+operation. Existing workflows without this opt-in flag continue to
+operate and are **NOT** host-confidential.
+
+The actual binary test `make test-host-confidential-gate` exercises
+8 flag/command combinations; the existing remote launcher stub
+tests now cover early fail-closed requests and absence of SSH
+invocation. These tests are committed but were **NOT RUN on the full
+private repository in this environment**; no runtime success is
+claimed. See `tryouts/2026-11-18/owner-host-confidential-t103-preflight.log`.
 
 ## T-101/T-102 — link-loss verdict correctness and positive lookup control
 
