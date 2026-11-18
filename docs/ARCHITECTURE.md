@@ -2,6 +2,12 @@
 
 Arcum Zero is a same-kernel execution boundary. After arming, a live root user on this kernel — without a kernel exploit and without the owner's key — should be unable to read protected objects. The boundary is software only. It does not survive a compromised kernel, the VPS hypervisor, snapshots, or console access.
 
+## T-073–T-074: reliable verification and a directly tested output module
+
+T-073 adds a *pre-seal* PTRACE_ATTACH/PTRACE_DETACH control to the disposable root BPF link-detachment experiment, avoiding false attribution to Arcum when Yama or another LSM already denies tracing. The new `verify-link-t073.py` evaluator never reports a root-resistant PASS simply because detachment returned an error. Link removal is an Arcum failure even if another policy still blocks ptrace; missing capability/no evidence is BLOCKED. Its exact Python source/test passed, and the exact test C compiled with strict warnings. No actual guest link detachment ran. `verify-guest-t071.py` was also hardened to reject exit 127, signal exits and Boolean stand-ins as successful wrong-pin refusals.
+
+T-074 extracts owner-local GET output creation into `src/owner_file.c`, linked into `arcum-owner` and directly into two portable tests (not a source-equivalent helper). Files are private `0600`, new-only, refuse symlinks and existing paths, and return success only after both file and containing-directory fsync complete. Exact-module GCC ASan/UBSan tests passed as root and unprivileged UID 65534; the second test injects errors into each fsync and checks fail-closed cleanup. Complete signed CLI/guest still NOT RUN. More details: `tryouts/2026-11-18/link-t073-and-owner-output-t074-evidence.log`.
+
 ## T-071–T-072: owner object operations and disposable root link adversary
 
 An owner can now issue `auth-put` and `auth-get` over the same pinned Ed25519/X25519 authenticated channel family used by T-070. These operations occur after a previously successful signed UNLOCK and don't export the broker's DEK. A strict owner-side object parser validates the counted `OK pt=<lowercase hex>\\n` response; PUT succeeds only with exactly `OK\\n`. The client refuses to overwrite an existing file or follow a symlink, and immediately wipes temporary plaintext buffers. Portable parser and source-equivalent output file helper regressions passed on exact test sources; complete CLI and sealed guest execution remain untested here.
