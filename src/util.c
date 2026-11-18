@@ -180,74 +180,71 @@ int arcum_unlock_message(char *out, size_t cap, const char *measurement,
 }
 
 int arcum_rpc(const char *sockpath, const char *req, char **resp_out) {
+    if (!resp_out) return -1;
+    *resp_out = NULL;
+    if (!sockpath || !req) return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
+    char *buf = NULL;
+    size_t cap = 0;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     size_t sl = strlen(sockpath);
-    if (sl == 0 || sl >= sizeof addr.sun_path) {
-        close(fd);
-        return -1;
-    }
+    if (sl == 0 || sl >= sizeof addr.sun_path) goto failed;
     memcpy(addr.sun_path, sockpath, sl + 1);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
-        close(fd);
-        return -1;
-    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) goto failed;
     size_t len = strlen(req);
     size_t off = 0;
     while (off < len) {
         ssize_t w = send(fd, req + off, len - off, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            return -1;
-        }
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) goto failed;
         off += (size_t)w;
     }
     if (len == 0 || req[len - 1] != '\n') {
-        ssize_t w = send(fd, "\n", 1, MSG_NOSIGNAL);
-        if (w < 0) {
-            close(fd);
-            return -1;
-        }
+        ssize_t w;
+        do { w = send(fd, "\n", 1, MSG_NOSIGNAL); }
+        while (w < 0 && errno == EINTR);
+        if (w != 1) goto failed;
     }
-    size_t cap = 4096;
+    cap = 4096;
+    buf = malloc(cap);
+    if (!buf) goto failed;
+    const size_t limit = 2u * 1024u * 1024u;
     size_t n = 0;
-    char *buf = malloc(cap);
-    if (!buf) {
-        close(fd);
-        return -1;
-    }
-    while (n < 2 * 1024 * 1024) {
+    int complete = 0;
+    while (n < limit) {
         if (n + 1 >= cap) {
-            size_t ncap = cap * 2;
-            char *nb = realloc(buf, ncap);
-            if (!nb) {
-                free(buf);
-                close(fd);
-                return -1;
-            }
-            buf = nb;
-            cap = ncap;
+            size_t next = cap < limit ? cap * 2u : cap + 1u;
+            char *grown = realloc(buf, next);
+            if (!grown) goto failed;
+            buf = grown;
+            cap = next;
         }
-        ssize_t r = recv(fd, buf + n, cap - n - 1, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return -1;
+        size_t want = cap - n - 1u;
+        if (want > limit - n) want = limit - n;
+        ssize_t r = recv(fd, buf + n, want, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        size_t count = (size_t)r;
+        if (memchr(buf + n, '\0', count) != NULL) goto failed;
+        char *newline = memchr(buf + n, '\n', count);
+        n += count;
+        if (newline) {
+            if (newline != buf + n - 1u || n <= 1u) goto failed;
+            complete = 1;
+            break;
         }
-        if (r == 0) break;
-        n += (size_t)r;
-        buf[n] = 0;
-        if (memchr(buf, '\n', n)) break;
     }
-    close(fd);
-    buf[n] = 0;
-    char *nl = strchr(buf, '\n');
-    if (nl) *nl = 0;
+    if (!complete) goto failed;
+    if (close(fd) != 0) { fd = -1; goto failed; }
+    fd = -1;
+    buf[n - 1u] = '\0';
     *resp_out = buf;
     return 0;
+failed:
+    if (fd >= 0) (void)close(fd);
+    if (buf) { explicit_bzero(buf, cap); free(buf); }
+    return -1;
 }
