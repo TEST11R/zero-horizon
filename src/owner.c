@@ -1,5 +1,6 @@
 #include "arcum.h"
 #include "owner_file.h"
+#include "owner_keyfile.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -11,27 +12,6 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-static int read_hex_key(const char *path, uint8_t *out, size_t n) {
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    if (arcum_read_file(path, &buf, &len, 4096) != 0) return -1;
-    char *s = malloc(len + 1);
-    if (!s) {
-        free(buf);
-        return -1;
-    }
-    memcpy(s, buf, len);
-    s[len] = 0;
-    free(buf);
-    for (char *p = s; *p; p++) {
-        if (*p == '\n' || *p == '\r' || *p == ' ') *p = 0;
-    }
-    int rc = arcum_hex_decode_exact(s, out, n);
-    explicit_bzero(s, len + 1);
-    free(s);
-    return rc;
-}
 
 static int write_hex_key(const char *path, const uint8_t *key, size_t n) {
     char hex[128];
@@ -103,9 +83,9 @@ static int do_unlock(const char *runtime, const char *owner, const char *volume,
     uint8_t ed_priv[32], x_priv[32], dek[32];
     char path[512];
     snprintf(path, sizeof path, "%s/ed25519.priv", owner);
-    if (read_hex_key(path, ed_priv, 32) != 0) arcum_die("read ed priv");
+    if (arcum_owner_read_key32(path, ed_priv, 1) != 0) arcum_die("read ed priv");
     snprintf(path, sizeof path, "%s/x25519.priv", owner);
-    if (read_hex_key(path, x_priv, 32) != 0) arcum_die("read x priv");
+    if (arcum_owner_read_key32(path, x_priv, 1) != 0) arcum_die("read x priv");
     int urc = volume_owner_unwrap(volume, x_priv, dek);
     if (urc != AR_OK) arcum_die("unwrap at-rest dek failed (%d)", urc);
     char sock[512];
@@ -243,11 +223,11 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     explicit_bzero(key, sizeof key);
     explicit_bzero(wrapped, sizeof wrapped);
     snprintf(path, sizeof path, "%s/ed25519.pub", owner);
-    if (read_hex_key(path, ed_pub, 32) != 0) goto done;
+    if (arcum_owner_read_key32(path, ed_pub, 0) != 0) goto done;
     snprintf(path, sizeof path, "%s/ed25519.priv", owner);
-    if (read_hex_key(path, ed_priv, 32) != 0) goto done;
+    if (arcum_owner_read_key32(path, ed_priv, 1) != 0) goto done;
     snprintf(path, sizeof path, "%s/x25519.priv", owner);
-    if (read_hex_key(path, x_priv, 32) != 0) goto done;
+    if (arcum_owner_read_key32(path, x_priv, 1) != 0) goto done;
     if (arcum_hex_decode_exact(broker_pin_hex, pin, 32) != 0) goto done;
     if (volume_owner_unwrap(volume, x_priv, dek) != AR_OK) goto done;
     fd = owner_connect(runtime);
