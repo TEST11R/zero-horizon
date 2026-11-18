@@ -1,5 +1,13 @@
 # Threat model
 
+## T-073: pre-existing ptrace denial is not Arcum proof
+
+Yama/AppArmor/capability or another LSM can block root PTRACE_ATTACH even without the Arcum seal. The T-072 disposable BPF detachment test now demands an actual successful pre-seal root attach/detach of its own test child; failure produces `BLOCKED_PREEXISTING_PTRACE_DENIAL`. The linked evaluator classifies `EXPOSED_ROOT_DETACHED_PTRACE_LSM` and removal under a different surviving ptrace barrier as security failures, while missing capabilities or ambiguous BPF syscalls remain BLOCKED. Local strict C compile and Python classifier regressions passed; no real guest detachment has run.
+
+## T-074: owner-side GET filename durability and output authenticity limits
+
+A file `fsync()` alone does not guarantee a newly created directory entry survives a crash. The owner GET output writer now fsyncs the containing directory after the newly created private `0600` file has been fully written, fsynced, and closed. It will not overwrite existing files or follow symlinks, and injected file/directory `fsync` errors refuse success. Both exact production-module regressions passed under ASan/UBSan as root and UID 65534. This local owner file handling does not hide plaintext from a compromised owner machine or prove durability on all filesystems. The signed guest roundtrip remains NOT RUN.
+
 ## T-071: signed object GET does not prove host-root confidentiality
 
 T-070 showed a signed UNLOCK to KEY_HELD with AppArmor enforce and denied guest-root ptrace. It did not show that the in-memory DEK was safe *during* an authenticated GET or that a different external host could not trace the outer QEMU process. T-071 adds bounded owner `auth-put`/`auth-get` commands, a binary GET roundtrip and wrong-pin negative control in the disposable guest. A passing future T-071 run would establish functional signed object RPC and the same in-guest root controls, **not** in-flight outer-host secrecy. Portable C and verifier tests passed locally; the full guest has NOT RUN after these changes.
