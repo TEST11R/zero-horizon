@@ -72,6 +72,14 @@ Negative inputs actually tested:
     existing file calls it once.
   - Injected EIO into each fsync position => journal commit returns -1.
 
+Additional privilege-boundary check:
+  runuser -u nobody -- env ASAN_OPTIONS=detect_leaks=1 ./nonce-journal-test
+  PASS nonce journal exact records, durable append, corruption, symlink,
+       alias and mode rejection
+  runuser -u nobody -- env ASAN_OPTIONS=detect_leaks=1 ./nonce-journal-fault-test
+  PASS nonce journal fsync failures fail closed; new file syncs parent directory
+  Both exit 0 as unprivileged UID 65534, no ASan/UBSan diagnostics.
+
 Verdict: PASS for exact module and exact portable tests under ASan/UBSan.
 NOT RUN: full Arcum broker link, signed real UNLOCK path, actual
 AppArmor/Landlock confinement, BPF root-detach, supported VPS distro,
