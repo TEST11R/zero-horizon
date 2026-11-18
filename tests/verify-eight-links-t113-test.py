@@ -60,6 +60,7 @@ for name in module.ATTACKS:
     expect(evidence(attacks={name: 0}), 1, "privileged mutation succeeded")
 expect(evidence(attacks={"unlink_errno": 95}), 77, "INCONCLUSIVE")
 expect(evidence(after_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 77, "INCONCLUSIVE")
+expect(evidence(after_errno=[0, 0, 91, 0, 0, 0, 0, 0]), 1, "substituted")
 expect(evidence(after_id_lookup_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 77, "INCONCLUSIVE")
 expect(evidence(before_checked=False), 77, "BLOCKED")
 expect(evidence(after_checked=False), 77, "BLOCKED")
