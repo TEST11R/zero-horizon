@@ -1,9 +1,59 @@
-# Arcum Zero — hostile-host security gates (T-098–T-103)
+# Arcum Zero — hostile-host security gates (T-098–T-105)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-104/T-105 — boot isolated guests and check both BPF hooks
+
+**T-104 implemented; live guest execution NOT RUN.** The previously
+manual T-098 and T-099 disposable Debian guest recipes are now packaged
+in `scripts/run-disposable-link-guest.sh`. The runner requires
+`--disposable-guest-ack`, a static test binary and explicit kernel path.
+It constructs a fresh initramfs with only that binary as `/init` and
+boots QEMU with no disks or NIC. It sets the exact guest boot token for
+the selected mode, captures a raw serial log and source SHA256s, and runs
+the matching T-098/T-099 fail-closed evidence verifier. Existing evidence
+directories cannot be overwritten.
+
+For an independent disposable QEMU/KVM host with Debian 6.1 and BPF LSM:
+
+```sh
+make bin/arcum-link-lifetime-guest bin/arcum-link-pin-unpin-guest
+
+bash scripts/run-disposable-link-guest.sh \
+  --mode t098 --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+  --binary bin/arcum-link-lifetime-guest \
+  --evidence-dir /tmp/arcum-t098-new --disposable-guest-ack
+
+bash scripts/run-disposable-link-guest.sh \
+  --mode t099 --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+  --binary bin/arcum-link-pin-unpin-guest \
+  --evidence-dir /tmp/arcum-t099-new --disposable-guest-ack
+```
+
+The runner returns **1 for observed exposure/invalid evidence** and
+**77 for blocked/inconclusive**, never zero for a security PASS.
+Use `--accel tcg` only on a host with QEMU software emulation when
+`/dev/kvm` is unavailable. It has not been run with a real kernel here.
+
+**T-105 implemented; live guest execution NOT RUN.** T-098 and T-099
+now verify **both** Arcum's ptrace hook and its `task_kill` hook
+independently. The protected child installs a harmless caught
+`SIGUSR1` handler and reports readiness. Before seal, guest root
+must be able to send `SIGUSR1`. After seal, sending it must return
+`EPERM` or `EACCES`. The probe checks signal delivery again after
+owner-held link FD closure and, for T-099, both after pinning and after
+separate guest-root unpin. A permitted signal after closure is
+**EXPOSED** even if ptrace remains denied by another policy.
+
+The verifiers require typed signal evidence and refuse false
+inconclusive classifications when a signal hook is bypassed. Exact
+committed source passed GCC and Clang syntax checks and out-of-PID1
+guard runs. The safe local suites passed 39 T-098, 47 T-099, 16 T-100
+and 5 mocked T-104 runner checks: **107/107**, not 107 real guest
+security tests. See `tryouts/2026-11-18/guest-t104-t105-preflight.log`.
 
 ## T-103 — owner-side fail-closed confidential-host release policy
 
