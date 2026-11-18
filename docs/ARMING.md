@@ -1,5 +1,40 @@
 # Arming
 
+## T-071: real signed object GET/PUT in the Debian production guest
+
+The T-070 guest passed authenticated UNLOCK and in-guest ptrace denial but did not perform an object GET or PUT. The new `arcum-owner auth-put` and `auth-get` commands first establish a new authenticated Ed25519/X25519 channel to the **independently pinned** broker. They do not copy the owner's private keys to the broker and do not issue another DEK release. The broker must already be in KEY_HELD state.
+
+On an owner-controlled machine with an established Unix socket forward:
+
+```sh
+bin/arcum-owner auth-put --runtime /secure/local-socket \
+  --owner /secure/owner-keys --broker-pin "$PIN" --expect "$MEASUREMENT" \
+  --name proof-object --input /secure/plaintext.bin
+bin/arcum-owner auth-get --runtime /secure/local-socket \
+  --owner /secure/owner-keys --broker-pin "$PIN" --expect "$MEASUREMENT" \
+  --name proof-object --out /secure/proof-object-result.bin
+```
+
+The owner client refuses objects that exceed the single authenticated text-frame budget, malformed GET hex, an inexact PUT receipt, and an output path that already exists or is symlinked. The GET output is created `0600` with O_EXCL/O_NOFOLLOW and fsynced before reporting success. Source-portable parser and output-file negative tests passed locally; **the full signed owner executable has NOT RUN in this environment**.
+
+`src/guest_boot.c` now attempts a real signed binary fixture PUT and GET **after** verifying sealed KEY_HELD, compares all bytes and output permissions, and attempts GET with a zero broker pin. It prints its previous `RESULT` plus a separate `OBJECT_RESULT`. Run a fresh T-071 Debian guest image and capture its raw console log; then verify:
+
+```sh
+python3 scripts/verify-guest-t071.py guest-t071.log
+```
+
+This returns 0 only if the existing T-070 guest-root checks and new object tests pass; 1 on observed failure and 77 when evidence is absent. Its negative/positive parser fixtures passed locally. A passing **guest** result must not be described as protection against the outer VPS host, Firecracker jailing, or externally held owner keys. T-070's same-guest owner key remains in the guest harness for test convenience.
+
+## T-072: run privileged BPF link detachment only in a disposable guest
+
+The **separate** `bin/arcum-link-detach-guest` executable is intentionally NOT part of `make test-portable` or `make test`. It contains raw BPF_LINK_GET_FD_BY_ID/BPF_LINK_DETACH calls and must NEVER run on a production VPS. Boot a fresh, isolated, throwaway QEMU/KVM guest with it as PID 1, plus BOTH explicit opt-ins:
+
+```text
+init=/arcum/bin/arcum-link-detach-guest arcum.link_detach_disposable=1 -- --disposable-pid1
+```
+
+Supply the guest with the usual mounted proc/sys/BTF and Arcum seal test files. The harness uses only its OWN ptrace LSM link ID (the accessor exists solely under `-DARCUM_LINK_TESTING`), attempts to detach that test link as privileged guest root, then retries ptrace against its own protected child. It emits `LINK_RESULT` and powers off. **EXPOSED_ROOT_DETACHED_PTRACE_LSM means a security failure**, not a successful protection result; missing privileges or unsupported syscalls are BLOCKED or ambiguous. The exact test source compiled locally under `-Werror`, and a static stub run on an ordinary host refused with exit 77 before BPF actions. Actual guest detachment is NOT RUN. Reference Linux syscall documentation: https://docs.kernel.org/userspace-api/ebpf/syscall.html
+
 ## Lab socket reply completeness regression (T-069)
 
 ```sh
