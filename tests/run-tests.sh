@@ -65,6 +65,13 @@ echo "== owner private key input/output hardening =="
 pass "owner keys reject trailing data, symlinks, hardlinks and unsafe modes"
 "$BIN/arcum-owner-key-mutation-test" | grep -q "PASS owner key mutation grammar: 2011 deterministic cases"
 pass "owner key grammar mutation sweep accepted canonical hex and rejected malformed contents"
+
+echo "== parallel owner key creation and bounded input property matrices =="
+"$BIN/arcum-owner-key-race-test" | grep -q "PASS T-083 create-only parallel keygen: 288 contenders over 24 rounds"
+pass "parallel owner key create-only writer has exactly one durable winner"
+"$BIN/arcum-read-file-property-test" | grep -q "PASS T-084 bounded reader properties: 32835 cases"
+pass "real bounded reader preserves bytes and enforces exact inclusive limits across 8200 sizes"
+
 "$BIN/arcum-owner-keygen-file-test" | grep -q "PASS keygen new-only output"
 pass "owner keygen does not truncate old identity and checks both fsync phases"
 
