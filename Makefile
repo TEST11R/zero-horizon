@@ -5,7 +5,7 @@ BIN := bin
 
 .PHONY: all test test-portable test-auth-lab test-volume-integrity clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test
 
 $(BIN)/arcum-nonce-journal-fault-test: tests/nonce-journal-fault-test.c src/nonce_journal.c src/nonce_journal.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/nonce-journal-fault-test.c src/nonce_journal.c -Wl,--wrap=fsync
@@ -18,6 +18,11 @@ $(BIN)/arcum-rpc-reply-test: tests/rpc-reply-test.c src/rpc_reply.c src/arcum.h 
 
 $(BIN)/arcum-rpc-budget-test: tests/rpc-budget-test.c src/rpc_budget.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/rpc-budget-test.c src/rpc_budget.c
+
+# Build only the actual static write_full() and its mock tests; discard
+# unrelated volume crypto entrypoints with ELF section GC.
+$(BIN)/arcum-volume-write-progress-test: tests/volume-write-progress-test.c src/volume.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -ffunction-sections -fdata-sections -o $@ tests/volume-write-progress-test.c -Wl,--gc-sections
 
 $(BIN)/arcum-volume-index-integrity-test: tests/volume-index-integrity-test.c src/volume.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/volume-index-integrity-test.c src/volume.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
@@ -102,7 +107,7 @@ $(BIN)/arcum-paths: src/paths.c | $(BIN)
 
 # No KVM, BPF LSM, AppArmor, bpffs, or root required.
 # Run these fast regressions before privileged/hardware-dependent tests.
-test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test
+test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test
 	$(BIN)/arcum-rpc-policy-test
 	$(BIN)/arcum-owner-channel-test
 	$(BIN)/arcum-owner-auth-test
@@ -116,6 +121,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-apparmor-label-test
 	$(BIN)/arcum-rpc-budget-test
 	$(BIN)/arcum-rpc-reply-test
+	$(BIN)/arcum-volume-write-progress-test
 	$(BIN)/arcum-nonce-journal-test
 	$(BIN)/arcum-nonce-journal-fault-test
 	bash tests/owner-remote-unlock-test.sh
