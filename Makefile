@@ -236,6 +236,11 @@ test-volume-integrity: $(BIN)/arcum-volume-index-integrity-test
 test-auth-lab: $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner
 	bash tests/run-auth-lab.sh
 
+# T-103: host-confidential owner-key release must be blocked absent hardware attestation.
+# This tests the actual owner CLI after its normal complete link, not a stub.
+test-host-confidential-gate: $(BIN)/arcum-owner
+	bash tests/owner-host-confidential-gate-test.sh
+
 test: all
 	bash tests/run-tests.sh
 
