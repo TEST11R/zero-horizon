@@ -28,7 +28,7 @@ Implemented:
   passes owner private-key bytes or the decrypted DEK via SSH argv.
   All inputs are validated before launching SSH, including hostname
   option injection, remote absolute path, exact 4096-byte header,
-  missing local key files and canonical 64-hex pin/measurement.
+  missing local key files, group/world-readable private-key mode,\n  symlinked header/key/enrollment files and canonical 64-hex\n  pin/measurement.
   This is an owner-controlled transport, not a trusted broker key
   enrollment procedure. Broker identity must be pinned independently
   before hostile root, and changes after broker restart require a
@@ -39,10 +39,10 @@ Implemented:
 
 Exact-source local test:
   Local copy of scripts/owner-remote-unlock.sh:
-    git hash-object = 8ab3261bc476229e99a949decab6b2fd437d9aa3
+    git hash-object = a9e0ca63e6b35f1fec2ef3ad635cb9770fad0f19
   Local copy of tests/owner-remote-unlock-test.sh:
-    git hash-object = 704f3ade7648ab22114650c31f6b14a0f77ab241
-  Both match GitHub file blob SHA values on this branch.
+    git hash-object = 7e2d1763b64b3525e8968426ab779fddee2c9e47
+  Both match GitHub file blob SHA values on this branch after\n  permission/alias hardening was added.
   bash -n scripts/owner-remote-unlock.sh
   bash -n tests/owner-remote-unlock-test.sh
   timeout 20 bash tests/owner-remote-unlock-test.sh
@@ -51,7 +51,7 @@ Exact-source local test:
     forward, bad pin/header/host denied
   Exit 0.
   Rejected malformed pin, truncated header, missing local X25519 key,
-  and SSH argument-injection hostname BEFORE starting forward. Verified
+  SSH argument-injection hostname and group/world-readable local\n  X25519 private key BEFORE starting the forward. Verified
   simulated local Unix socket forward used and SSH argv contained no
   private-key file path.
 
