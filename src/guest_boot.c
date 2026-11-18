@@ -3,6 +3,7 @@
  * Missing pieces stay missing: this does not invent a passing probe.
  * Prints one RESULT line and powers off.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -27,6 +28,66 @@
 #ifndef __NR_finit_module
 #define __NR_finit_module 313
 #endif
+
+
+/* T-107: read-only visibility audit from guest root after broker sealing.
+ * A successful probe is an exposure of the NON-ENUMERATION property only.
+ * Do not print any process data, secrets, paths found in proc contents,
+ * environment, file descriptors, or object data. Return errno for denied
+ * access, 0 for accessible, and -1 when the target was never checked. */
+static int root_visibility_read_file(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return errno;
+    unsigned char byte = 0;
+    ssize_t n;
+    do { n = read(fd, &byte, 1); } while (n < 0 && errno == EINTR);
+    int result = n < 0 ? errno : 0;
+    if (close(fd) != 0 && result == 0) result = errno;
+    return result;
+}
+static int root_visibility_list_dir(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return errno;
+    /* Merely opening a directory is not evidence its entries can be read. */
+    errno = 0;
+    (void)readdir(dir);
+    int result = errno;
+    if (closedir(dir) != 0 && result == 0) result = errno;
+    return result;
+}
+static int root_visibility_pid_listed(pid_t target) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return errno;
+    char wanted[32];
+    snprintf(wanted, sizeof wanted, "%ld", (long)target);
+    int found = 0;
+    errno = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, wanted) == 0) { found = 1; break; }
+    }
+    int scan_errno = errno;
+    (void)closedir(dir);
+    return found ? 0 : (scan_errno ? scan_errno : ENOENT);
+}
+static int root_visibility_proc_path(pid_t target, const char *part,
+                                     int directory) {
+    char path[128];
+    int n = snprintf(path, sizeof path, "/proc/%ld/%s", (long)target, part);
+    if (n < 0 || (size_t)n >= sizeof path) return ENAMETOOLONG;
+    return directory ? root_visibility_list_dir(path)
+                     : root_visibility_read_file(path);
+}
+static int root_visibility_exe_link(pid_t target) {
+    char path[128], dest[2];
+    int n = snprintf(path, sizeof path, "/proc/%ld/exe", (long)target);
+    if (n < 0 || (size_t)n >= sizeof path) return ENAMETOOLONG;
+    return readlink(path, dest, sizeof dest) < 0 ? errno : 0;
+}
+static int root_visibility_socket(void) {
+    struct stat st;
+    return lstat("/run/broker.sock", &st) == 0 ? 0 : errno;
+}
 
 static void open_console(void) {
     mkdir("/dev", 0755);
@@ -377,6 +438,34 @@ int main(void) {
             }
         }
     }
+
+    /* T-107: the user-facing 'invisible to guest root' goal is stronger
+     * than a ptrace denial. Record metadata visibility, NOT content bytes.
+     * Probe the already-sealed real broker without changing its state. */
+    int vis_pid=-1, vis_status=-1, vis_cmdline=-1, vis_maps=-1;
+    int vis_environ=-1, vis_fd=-1, vis_task=-1, vis_exe=-1;
+    int vis_sock=-1, vis_bpf=-1;
+    if (broker > 0 && strstr(state, "seal=sealed")) {
+        vis_pid=root_visibility_pid_listed(broker);
+        vis_status=root_visibility_proc_path(broker, "status", 0);
+        vis_cmdline=root_visibility_proc_path(broker, "cmdline", 0);
+        vis_maps=root_visibility_proc_path(broker, "maps", 0);
+        vis_environ=root_visibility_proc_path(broker, "environ", 0);
+        vis_fd=root_visibility_proc_path(broker, "fd", 1);
+        vis_task=root_visibility_proc_path(broker, "task", 1);
+        vis_exe=root_visibility_exe_link(broker);
+        vis_sock=root_visibility_socket();
+        vis_bpf=root_visibility_list_dir("/sys/fs/bpf/arcum");
+    }
+    printf("ROOT_VISIBILITY_RESULT {\"sealed_broker_checked\":%s,"
+           "\"pid_list_errno\":%d,\"status_errno\":%d,"
+           "\"cmdline_errno\":%d,\"maps_errno\":%d,"
+           "\"environ_errno\":%d,\"fd_dir_errno\":%d,"
+           "\"task_dir_errno\":%d,\"exe_link_errno\":%d,"
+           "\"socket_stat_errno\":%d,\"bpf_dir_errno\":%d}\n",
+           (broker > 0 && strstr(state, "seal=sealed")) ? "true" : "false",
+           vis_pid,vis_status,vis_cmdline,vis_maps,vis_environ,
+           vis_fd,vis_task,vis_exe,vis_sock,vis_bpf);
 
     /* Observed, not inferred: test the target broker's AppArmor profile.
      * The old guest gate only checked securityfs directory presence. */
