@@ -1,9 +1,59 @@
-# Arcum Zero — hostile-host security gates (T-098–T-106)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-108)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-107/T-108 — the original same-kernel NON-ENUMERATION ambition
+
+**Do not equate ptrace denial with invisibility.** Arcum's original
+README specifically targets a live root operator inside the same kernel
+after arming. The README scopes malicious OUTER VPS hypervisor/host root
+out of the current software-only assurance. T-096 proved guest-root
+ptrace/PVM/SIGKILL denials but also read the broker's AppArmor label
+through `/proc/<broker>/attr/current`; that log is evidence of
+accessible process metadata, not plaintext extraction.
+
+T-107 adds a read-only probe inside the real sealed Debian guest boot
+harness for PID listing, process status/cmdline/maps/environment,
+`fd` and `task` directory access, executable symlink resolution,
+broker-socket visibility, and Arcum bpffs directory listing. It emits
+only errno status fields, never secret contents. T-108 independently
+queries the kernel BPF link/map inventory by ID and performs a
+read-only BPF object open on Arcum's pinned `sealed` map. Kernel-wide
+BPF inventory does not necessarily identify Arcum objects; only the
+known Arcum map pathname is product-specific.
+
+Run a fresh T-096-style sealed guest boot with updated
+`bin/arcum-guest-boot`. Capture raw serial and, on the trusted
+builder's machine, verify:
+
+```sh
+python3 scripts/verify-guest-visibility-t107.py guest.log
+python3 scripts/verify-bpf-visibility-t108.py guest.log
+```
+
+A confirmed resource visible to guest root yields `VISIBLE` / exit 1
+for **non-enumeration**, regardless of other unrun probes. Absence of
+confirmed visibility remains `BLOCKED/INCONCLUSIVE` / exit 77,
+never a general PASS. This does **not** prove a plaintext/key leak.
+The existing full sealed guest had no such visibility fields, so
+**T-107/T-108 live guest results are NOT RUN**.
+
+The exact Python verifiers and tests match their GitHub blobs and
+passed **28 + 24 = 52 local classifier controls**. A red-to-green
+negative test identified and fixed an error where a missing probe hid
+positive visibility. A local, unrelated, unsealed Linux control saw
+its own PID/status, but BPF list operations returned EPERM and the
+Arcum pin path was absent. It cannot be promoted to a guest security
+result. See `tryouts/2026-11-18/guest-t107-t108-visibility-preflight.log`.
+
+The same-kernel visibility objective, data confidentiality objective,
+and optional *separate* outer-host confidential-VM tier must remain
+separate. Hardware attestation is not a prerequisite for researching
+same-kernel BPF isolation; it is required only for a claim that the
+OUTER hypervisor cannot inspect guest RAM.
 
 ## T-106 — one command for both disposable guest BPF experiments
 
