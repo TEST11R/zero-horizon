@@ -26,7 +26,7 @@ int arcum_rpc_put_single_frame_fits(size_t name_len, size_t object_len) {
 }
 
 /* Canonical, LF-delimited authenticated protocol error. Do not type the
- * string independently at call sites: a literal \\n used to appear on
+ * string independently at call sites: a literal \n used to appear on
  * the wire instead of the required newline byte. */
 const char *arcum_rpc_get_oversize_error(void) {
     return "ERR response-too-large\n";
