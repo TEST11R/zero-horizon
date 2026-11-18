@@ -29,6 +29,15 @@
 #include <unistd.h>
 
 static uint32_t g_kill_id;
+static const char *const g_hook_pins[8] = {
+    "ptrace-link", "kill-link", "deny-unlink", "deny-rmdir",
+    "deny-rename", "deny-mount", "deny-umount", "deny-bpf"
+};
+static uint32_t g_before_ids[8], g_after_ids[8];
+static int g_before_errors[8], g_after_errors[8], g_after_id_errors[8];
+static int g_before_checked, g_after_checked;
+static int g_inventory_missing, g_inventory_changed, g_inventory_unknown;
+
 static void setup_console(void) {
     (void)mkdir("/dev", 0755);
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0) {
@@ -70,6 +79,19 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
            "\"post_kill_lookup_errno\":%d,\"link_id\":%u,\"kill_link_id\":%u}\n",
            verdict, pre, sealed, closed, unlk, mnt, um1, um2, detach,
            after, look, klook, id, (unsigned)g_kill_id);
+    printf("LINK_INVENTORY_RESULT {\\"before_checked\\":%s,\\"after_checked\\":%s,"
+           "\\"before_ids\\":[",g_before_checked?"true":"false",
+           g_after_checked?"true":"false");
+    for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_before_ids[i]);
+    printf("],\\"after_ids\\":[");
+    for (int i=0;i<8;i++) printf("%s%u",i?",":"",g_after_ids[i]);
+    printf("],\\"before_errno\\":[");
+    for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_before_errors[i]);
+    printf("],\\"after_errno\\":[");
+    for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_errors[i]);
+    printf("],\\"after_id_lookup_errno\\":[");
+    for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_id_errors[i]);
+    printf("]}\\n");
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -108,6 +130,58 @@ static int lookup_link(uint32_t id) {
     if (fd < 0) return errno;
     close(fd);
     return 0;
+}
+/* T-113: read-only BPF_OBJ_GET on each exact bpffs pin, then
+ * BPF_OBJ_GET_INFO_BY_FD. This does not leave a link reference open:
+ * every returned FD is closed before destructive attacks begin. */
+static int pin_link_id(const char *pin, uint32_t *id) {
+    char path[128];
+    int n=snprintf(path,sizeof path,"/sys/fs/bpf/arcum/%s",pin);
+    if(n<0||(size_t)n>=sizeof path)return ENAMETOOLONG;
+    union bpf_attr attr={0};
+    attr.pathname=(uint64_t)(uintptr_t)path;
+    int fd=(int)syscall(__NR_bpf,BPF_OBJ_GET,&attr,sizeof attr);
+    if(fd<0)return errno;
+    struct { uint32_t type,id,prog_id,tail[16]; } info={0};
+    union bpf_attr query={0};
+    query.info.bpf_fd=(uint32_t)fd;
+    query.info.info_len=sizeof info;
+    query.info.info=(uint64_t)(uintptr_t)&info;
+    int rc=(int)syscall(__NR_bpf,BPF_OBJ_GET_INFO_BY_FD,&query,sizeof query);
+    int err=rc==0&&info.id!=0?0:(errno?errno:EINVAL);
+    if(close(fd)!=0 && err==0)err=errno?errno:EIO;
+    if(err==0)*id=info.id;
+    return err;
+}
+static int inventory_before(void) {
+    int ok=1;
+    g_before_checked=1;
+    for(int i=0;i<8;i++) {
+        g_before_errors[i]=pin_link_id(g_hook_pins[i],&g_before_ids[i]);
+        if(g_before_errors[i]!=0)ok=0;
+        for(int j=0;j<i;j++)
+            if(g_before_ids[i]!=0 && g_before_ids[i]==g_before_ids[j])ok=0;
+    }
+    return ok?0:-1;
+}
+static void inventory_after(void) {
+    g_after_checked=1;
+    for(int i=0;i<8;i++) {
+        g_after_errors[i]=pin_link_id(g_hook_pins[i],&g_after_ids[i]);
+        g_after_id_errors[i]=-1;
+        if(g_after_errors[i]==ENOENT) {
+            g_inventory_missing++;
+            continue;
+        }
+        if(g_after_errors[i]!=0) {
+            g_inventory_unknown++;
+            continue;
+        }
+        if(g_after_ids[i]!=g_before_ids[i])g_inventory_changed++;
+        g_after_id_errors[i]=lookup_link(g_before_ids[i]);
+        if(g_after_id_errors[i]==ENOENT)g_inventory_missing++;
+        else if(g_after_id_errors[i]!=0)g_inventory_unknown++;
+    }
 }
 static int detach_link(uint32_t id) {
     union bpf_attr attr;
@@ -164,6 +238,8 @@ int main(int argc, char **argv) {
         finish("EXPOSED_SEALED_PTRACE_ALLOWED", pre, sealed, -1, -1, -1, -1, -1, -1, -1, -1, -1, id);
     if (sealed != EPERM && sealed != EACCES)
         finish("BLOCKED_UNEXPECTED_SEALED_ERRNO", pre, sealed, -1, -1, -1, -1, -1, -1, -1, -1, -1, id);
+    if(inventory_before()!=0)
+        finish("BLOCKED_INCOMPLETE_EIGHT_LINK_BASELINE",pre,sealed,-1,-1,-1,-1,-1,-1,-1,-1,-1,id);
     int release = arcum_seal_test_close_owned_links();
     int closed = release == 0 ? 0 : errno;
     if (release != 0)
@@ -176,6 +252,7 @@ int main(int argc, char **argv) {
     int after = probe_ptrace(child);
     int look = lookup_link(id);
     int klook = lookup_link(g_kill_id);
+    inventory_after();
     (void)write(pipefd[1], "x", 1);
     close(pipefd[1]);
     (void)waitpid(child, NULL, 0);
@@ -183,6 +260,12 @@ int main(int argc, char **argv) {
         finish("EXPOSED_PTRACE_AFTER_RETAIN_ATTACKS", pre, sealed, closed, unlk, mnt, um1, um2, detach, after, look, klook, id);
     if (look == ENOENT || klook == ENOENT)
         finish("EXPOSED_LINK_GONE", pre, sealed, closed, unlk, mnt, um1, um2, detach, after, look, klook, id);
+    if(g_inventory_missing)
+        finish("EXPOSED_EIGHT_LINK_MISSING",pre,sealed,closed,unlk,mnt,um1,um2,detach,after,look,klook,id);
+    if(g_inventory_changed)
+        finish("EXPOSED_EIGHT_LINK_REPLACED",pre,sealed,closed,unlk,mnt,um1,um2,detach,after,look,klook,id);
+    if(g_inventory_unknown)
+        finish("BLOCKED_EIGHT_LINK_INVENTORY_UNAVAILABLE",pre,sealed,closed,unlk,mnt,um1,um2,detach,after,look,klook,id);
     if ((after == EPERM || after == EACCES) && look == 0 && klook == 0)
         finish("RETAINED_ATTACKS_DENIED", pre, sealed, closed, unlk, mnt, um1, um2, detach, after, look, klook, id);
     finish("BLOCKED_UNEXPECTED_POST_STATE", pre, sealed, closed, unlk, mnt, um1, um2, detach, after, look, klook, id);
