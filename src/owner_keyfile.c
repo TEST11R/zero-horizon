@@ -75,22 +75,35 @@ static int open_private_key_parent(const char *path, const char **leaf_out) {
     const char *leaf = slash ? slash + 1 : path;
     if (!*leaf || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0)
         return -1;
-    char *owned = NULL;
-    const char *parent = ".";
-    if (slash) {
-        if (slash == path) parent = "/";
-        else {
-            size_t n = (size_t)(slash - path);
-            owned = malloc(n + 1);
-            if (!owned) return -1;
-            memcpy(owned, path, n);
-            owned[n] = 0;
-            parent = owned;
-        }
-    }
-    int dir = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    free(owned);
+
+    /* Resolve each directory component with O_NOFOLLOW, so intermediate
+     * symlinks cannot redirect key creation. Retain each verified dirfd
+     * until the next one is opened. Reject ambiguous repeated separators. */
+    int dir = open(path[0] == '/' ? "/" : ".",
+                   O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return -1;
+    const char *cursor = path + (path[0] == '/' ? 1 : 0);
+    while (slash && cursor < slash) {
+        const char *end = memchr(cursor, '/', (size_t)(slash - cursor));
+        if (!end) end = slash;
+        if (end == cursor) { (void)close(dir); return -1; }
+        size_t len = (size_t)(end - cursor);
+        char *component = malloc(len + 1);
+        if (!component) { (void)close(dir); return -1; }
+        memcpy(component, cursor, len);
+        component[len] = 0;
+        int next = openat(dir, component,
+                          O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        free(component);
+        (void)close(dir);
+        if (next < 0) return -1;
+        dir = next;
+        cursor = end + 1;
+    }
+    if (slash && slash > path && slash[-1] == '/') {
+        (void)close(dir);
+        return -1;
+    }
     struct stat st;
     if (fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
         st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
