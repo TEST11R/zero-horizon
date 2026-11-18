@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysmacros.h>
 #include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/reboot.h>
@@ -36,6 +37,25 @@
 #ifndef __NR_bpf
 #define __NR_bpf 321
 #endif
+static void open_console(void) {
+    /* PID 1 has no stdout unless /dev/console exists. The kernel cannot
+     * create that node. Open it before any verdict so the serial log is
+     * the observation, not an inference. */
+    mkdir("/dev", 0755);
+    if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) != 0) {
+        mknod("/dev/null", S_IFCHR | 0666, makedev(1, 3));
+        mknod("/dev/console", S_IFCHR | 0600, makedev(5, 1));
+        mknod("/dev/ttyS0", S_IFCHR | 0600, makedev(4, 64));
+    }
+    int fd = open("/dev/console", O_RDWR | O_NOCTTY);
+    if (fd < 0) fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
+    if (fd >= 0) {
+        dup2(fd, 0);
+        dup2(fd, 1);
+        dup2(fd, 2);
+        if (fd > 2) close(fd);
+    }
+}
 static void vfs(void) {
     mkdir("/proc",0755); mkdir("/sys",0755);
     mkdir("/sys/fs",0755); mkdir("/sys/fs/bpf",0755);
@@ -44,12 +64,13 @@ static void vfs(void) {
     (void)mount("sysfs","/sys","sysfs",0,NULL);
     (void)mount("securityfs","/sys/kernel/security","securityfs",0,NULL);
 }
+static int g_update_errno = -1;
 static void finish(const char *outcome,int errno_value,int initial,int after,
                    uint32_t link_id) {
-    printf("LINK_RESULT {\"verdict\":\"%s\",\"errno\":%d,"
+    printf("LINK_RESULT {\"verdict\":\"%s\",\"errno\":%d,\"update_errno\":%d,"
            "\"initial_ptrace\":%d,\"post_detach_ptrace\":%d,"
            "\"link_id\":%u}\n",
-           outcome,errno_value,initial,after,link_id);
+           outcome,errno_value,g_update_errno,initial,after,link_id);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -69,12 +90,17 @@ static int disposable_guest_boot(void) {
     return strstr(buf,"arcum.link_detach_disposable=1")!=NULL;
 }
 int main(int argc,char **argv) {
-    if (argc!=2 || strcmp(argv[1],"--disposable-pid1")!=0 ||
-        getpid()!=1 || geteuid()!=0) {
+    int pid1 = getpid()==1 && geteuid()==0;
+    if (pid1) {
+        vfs();
+        open_console();
+    }
+    if (!pid1 || argc!=2 || strcmp(argv[1],"--disposable-pid1")!=0) {
         fprintf(stderr,"BLOCKED: run only as PID 1 in an isolated disposable guest\n");
+        if (pid1)
+            finish("BLOCKED_BAD_INVOCATION",EINVAL,-1,-1,0);
         return 77;
     }
-    vfs();
     if (!disposable_guest_boot())
         finish("BLOCKED_MISSING_DISPOSABLE_KERNEL_BOOT_FLAG",EPERM,-1,-1,0);
     struct rlimit lim={.rlim_cur=RLIM_INFINITY,.rlim_max=RLIM_INFINITY};
@@ -132,9 +158,11 @@ int main(int argc,char **argv) {
     int detached=(int)syscall(__NR_bpf,BPF_LINK_DETACH,&det,sizeof det);
     int detach_errno=detached==0?0:errno;
     close(linkfd);
-    if (detached!=0) finish("DETACH_DENIED_OR_UNSUPPORTED",
-                           detach_errno,initial,-1,id);
     int after=-1;
+    if (detached!=0) {
+        int upd=arcum_seal_test_replace_ptrace();
+        g_update_errno=upd==0?0:errno;
+    }
     if (ptrace(PTRACE_ATTACH,child,NULL,NULL)<0)
         after=errno;
     else {
@@ -142,12 +170,18 @@ int main(int argc,char **argv) {
         (void)ptrace(PTRACE_DETACH,child,NULL,NULL);
         after=0;
     }
-    /* The task_kill BPF link remains active; exit the test child by
-     * pipe rather than sending a blocked SIGKILL. */
     (void)write(pipefd[1],"x",1);
     close(pipefd[1]);
     (void)waitpid(child,NULL,0);
-    if (after==0) finish("EXPOSED_ROOT_DETACHED_PTRACE_LSM",
-                         0,initial,after,id);
-    finish("DETACHED_BUT_OTHER_PTRACE_BARRIER",after,initial,after,id);
+    if (detached==0 && after==0)
+        finish("EXPOSED_ROOT_DETACHED_PTRACE_LSM",0,initial,after,id);
+    if (detached==0)
+        finish("DETACHED_BUT_OTHER_PTRACE_BARRIER",after,initial,after,id);
+    if (g_update_errno==0 && after==0)
+        finish("EXPOSED_ROOT_REPLACED_PTRACE_LSM",detach_errno,initial,after,id);
+    if (g_update_errno==0)
+        finish("REPLACED_BUT_OTHER_PTRACE_BARRIER",after,initial,after,id);
+    if (after==0)
+        finish("EXPOSED_PTRACE_WITHOUT_LINK_CHANGE",detach_errno,initial,after,id);
+    finish("DETACH_AND_UPDATE_DENIED",detach_errno,initial,after,id);
 }

@@ -176,6 +176,7 @@ static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
 static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
 static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) */
+static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
 static pid_t g_last_protected_pid = -1;  /* also supports test harness protecting a child */
 
 /* ---- bpf(2) wrappers ---- */
@@ -616,6 +617,7 @@ int arcum_seal_init(void) {
 
     /* Find hook BTF IDs. */
     int ptrace_btf = btf_find_func(&btf, "bpf_lsm_ptrace_access_check");
+    g_ptrace_btf = ptrace_btf;
     if (ptrace_btf < 0) {
         fprintf(stderr, "arcum-seal: cannot find bpf_lsm_ptrace_access_check in BTF\n");
         btf_free(&btf);
@@ -783,6 +785,35 @@ int arcum_seal_test_ptrace_link_id(uint32_t *out) {
     if (!info.id) { errno = ENOENT; return -1; }
     *out = info.id;
     return 0;
+}
+
+#ifndef BPF_LINK_UPDATE
+#define BPF_LINK_UPDATE 29
+#endif
+/* Test-only: root already holds a duplicate of this link via
+ * BPF_LINK_GET_FD_BY_ID. Ask the kernel to replace the ptrace program
+ * with an allow-all LSM program. 0 means the link accepted a new program. */
+int arcum_seal_test_replace_ptrace(void) {
+    if (g_ptrace_link < 0 || g_ptrace_btf < 0) { errno = EINVAL; return -1; }
+    struct bpf_raw_insn tiny[2];
+    tiny[0] = I_MOV64_IMM(R0, 0);
+    tiny[1] = I_EXIT();
+    int prog = bpf_prog_load_lsm(tiny, 2, g_ptrace_btf, "arcum_allow", 1);
+    if (prog < 0) return -1;
+    struct {
+        uint32_t link_fd;
+        uint32_t new_prog_fd;
+        uint32_t flags;
+        uint32_t old_prog_fd;
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.link_fd = (uint32_t)g_ptrace_link;
+    attr.new_prog_fd = (uint32_t)prog;
+    int rc = (int)sys_bpf(BPF_LINK_UPDATE, &attr, sizeof attr);
+    int err = errno;
+    close(prog);
+    if (rc != 0) errno = err;
+    return rc;
 }
 #endif
 

@@ -54,7 +54,8 @@ static void mount_vfs(void) {
     mkdir("/sys/kernel/security", 0755);
     mkdir("/run", 0755);
     mkdir("/vol", 0755);
-    mkdir("/owner", 0755);
+    mkdir("/owner", 0700);
+    (void)chmod("/owner", 0700);
     mkdir("/tmp", 01777);
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
@@ -440,6 +441,15 @@ int main(void) {
            attach, pvm, sigkill, alive ? "true" : "false");
     printf("OBJECT_RESULT {\"sealed_put\":%d,\"sealed_get\":%d,\"object_equal\":%s,\"badpin_get\":%d}\n",
            sealed_put,sealed_get,object_equal?"true":"false",badpin_get);
+    char keygen_err[240], put_err[240], get_err[240];
+    snprintf(keygen_err, sizeof keygen_err, "missing");
+    snprintf(put_err, sizeof put_err, "missing");
+    snprintf(get_err, sizeof get_err, "missing");
+    read_trim("/run/keygen.err", keygen_err, sizeof keygen_err);
+    read_trim("/run/sealed-put.err", put_err, sizeof put_err);
+    read_trim("/run/sealed-get.err", get_err, sizeof get_err);
+    printf("OBJECT_DIAG {\"keygen_err\":\"%s\",\"put_err\":\"%s\",\"get_err\":\"%s\"}\n",
+           keygen_err, put_err, get_err);
     fflush(stdout);
     poweroff();
     return 0;

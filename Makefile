@@ -139,7 +139,7 @@ $(BIN)/arcum-bpf-freeze: tests/bpf-map-freeze.c | $(BIN)
 # DESTRUCTIVE: execution only as PID 1 of a disposable separate guest.
 # Do not add to make test or portable suite; building it is harmless.
 $(BIN)/arcum-link-detach-guest: tests/guest-bpf-link-detach.c src/seal.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-detach.c src/seal.c src/util.c
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-detach.c src/seal.c src/util.c
 
 $(BIN)/arcum-seal-try: src/seal_try.c src/seal.c src/util.c | $(BIN)
 	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -o $@ src/seal_try.c src/seal.c src/util.c

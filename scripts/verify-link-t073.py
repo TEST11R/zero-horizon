@@ -41,7 +41,15 @@ def classify(output):
     if verdict.startswith("BLOCKED_"):
         return (77, f"BLOCKED T-073: {verdict} (not a security PASS)")
     if verdict == "DETACH_DENIED_OR_UNSUPPORTED":
-        return (77, "INCONCLUSIVE T-073: cannot distinguish kernel policy from missing BPF rights")
+        return (77, "INCONCLUSIVE T-073: detach denied or unsupported; ptrace was not retested")
+    if verdict == "DETACH_AND_UPDATE_DENIED":
+        if result["link_id"] <= 0 or result["initial_ptrace"] == 0 or result["post_detach_ptrace"] == 0:
+            return (1, "FAIL T-073: detach/update denial is inconsistent with the ptrace results")
+        return (77, "OBSERVED T-073: root obtained the LSM link by id; BPF_LINK_DETACH and BPF_LINK_UPDATE failed; ptrace stayed denied. Not a PASS against every removal path")
+    if verdict in ("EXPOSED_ROOT_REPLACED_PTRACE_LSM", "EXPOSED_PTRACE_WITHOUT_LINK_CHANGE"):
+        return (1, f"EXPOSED T-073: {verdict}")
+    if verdict == "REPLACED_BUT_OTHER_PTRACE_BARRIER":
+        return (1, "EXPOSED T-073: root replaced the ptrace program; another policy still blocks ptrace")
     if verdict.startswith("ERROR_"):
         return (1, f"FAIL T-073: test malfunction {verdict}")
     return (1, f"FAIL T-073: unknown verdict {verdict}")
