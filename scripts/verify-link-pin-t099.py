@@ -50,24 +50,46 @@ def classify(output):
     if record["pin_errno"] != 0 or record["owner_close_errno"] != 0:
         return 1, "FAIL T-099: missing successful pin/owner close baseline"
     if verdict == "EXPOSED_PIN_NOT_RETAINED":
-        if (record["pinned_ptrace_errno"] != 0 and
-                record["pinned_link_lookup_errno"] == 0):
-            return 1, "FAIL T-099: inconsistent loss of pinned link"
-        return 1, "EXPOSED T-099: pinned link absent or root ptrace permitted after FD close"
+        if record["pinned_ptrace_errno"] != 0:
+            return 1, "FAIL T-099: inconsistent pinned-state ptrace exposure"
+        return 1, "EXPOSED T-099: ptrace permitted despite pinned LSM links"
     if record["pinned_ptrace_errno"] not in (1, 13):
         return 1, "FAIL T-099: pinned-state ptrace denial not established"
+    if verdict == "EXPOSED_PIN_LINK_MISSING_OTHER_POLICY":
+        if record["pinned_link_lookup_errno"] != 2:
+            return 1, "FAIL T-099: inconsistent missing pinned link evidence"
+        return 1, "EXPOSED T-099: pinned link ID vanished although another policy denies ptrace"
     if record["pinned_link_lookup_errno"] != 0:
-        return 1, "FAIL T-099: link missing while claimed pinned"
+        return 1, "FAIL T-099: link lookup not established; cannot claim pin retained"
     if verdict == "EXPOSED_ROOT_UNPINNED_LINKS":
         if (record["attacker_unpin_errno"] != 0 or
                 record["post_unpin_ptrace_errno"] != 0):
             return 1, "FAIL T-099: inconsistent root unpin exposure"
         return 1, "EXPOSED T-099: separate guest-root process unpinned LSM links and restored ptrace"
+    if verdict == "EXPOSED_LINK_REMOVED_OTHER_PTRACE_BARRIER":
+        if (record["attacker_unpin_errno"] != 0 or
+                record["post_unpin_ptrace_errno"] not in (1, 13) or
+                record["post_unpin_link_lookup_errno"] != 2):
+            return 1, "FAIL T-099: inconsistent link loss despite other ptrace barrier"
+        return 1, "EXPOSED T-099: guest root unpinned and Arcum BPF link disappeared; other ptrace barrier remains"
+    if verdict == "INCONCLUSIVE_LINK_REMAINS_ATTACHED":
+        if (record["attacker_unpin_errno"] != 0 or
+                record["post_unpin_ptrace_errno"] not in (1, 13) or
+                record["post_unpin_link_lookup_errno"] != 0):
+            return 1, "FAIL T-099: inconsistent attached-link verdict"
+        return 77, "INCONCLUSIVE T-099: BPF link remains despite guest-root unpin; more references may exist"
+    if verdict == "INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE":
+        if (record["attacker_unpin_errno"] != 0 or
+                record["post_unpin_ptrace_errno"] not in (1, 13) or
+                record["post_unpin_link_lookup_errno"] in (0, 2)):
+            return 1, "FAIL T-099: inconsistent unavailable link lookup verdict"
+        return 77, "INCONCLUSIVE T-099: privileged link lookup failed; cannot infer removal"
     if verdict == "INCONCLUSIVE_AFTER_GUEST_ROOT_UNPIN":
         if (record["attacker_unpin_errno"] != 0 or
-                record["post_unpin_ptrace_errno"] == 0):
-            return 1, "FAIL T-099: inconsistent inconclusive result"
-        return 77, "INCONCLUSIVE T-099: root unpinned links but ptrace remains denied; identify other refs/policies"
+                record["post_unpin_ptrace_errno"] not in (1, 13) or
+                record["post_unpin_link_lookup_errno"] == 2):
+            return 1, "FAIL T-099: legacy inconclusive verdict masks lost link or bad ptrace denial"
+        return 77, "INCONCLUSIVE T-099: legacy result; link lifetime not established"
     return 1, f"FAIL T-099: unknown verdict {verdict!r}"
 
 
