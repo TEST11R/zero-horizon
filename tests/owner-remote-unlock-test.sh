@@ -124,4 +124,18 @@ if bash "$ROOT/scripts/owner-remote-unlock.sh" --host '-oProxyCommand=sh' \
   echo "FAIL accepted SSH argument injection"; exit 1
 fi
 [[ ! -e "$BASE/ssh-args" ]] || { echo "FAIL launched SSH on unsafe hostname"; exit 1; }
+# T-103: never start SSH or load owner keys if the operator explicitly
+# requires host confidentiality without a verified hardware quote.
+rm -f -- "$BASE/ssh-args" "$BASE/owner-args"
+set +e
+call --require-host-confidential >"$BASE/gate.out" 2>"$BASE/gate.err"
+rc=$?
+set -e
+[[ "$rc" -eq 77 ]] || { echo "FAIL T-103 remote unlock was not blocked ($rc)" >&2; exit 1; }
+grep -q "BLOCKED host-confidential remote owner release" "$BASE/gate.err" || exit 1
+[[ ! -e "$BASE/ssh-args" && ! -e "$BASE/owner-args" ]] || {
+  echo "FAIL T-103 remote unlock started SSH/owner despite missing attestation" >&2
+  exit 1
+}
+echo 'PASS T-103 remote unlock launcher: host-confidential release blocked before SSH'
 echo "PASS remote owner launcher: local key/header custody, socket forward, bad pin/header/host denied"
