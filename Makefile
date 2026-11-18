@@ -5,7 +5,10 @@ BIN := bin
 
 .PHONY: all test test-portable test-auth-lab test-volume-integrity clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test
+
+$(BIN)/arcum-rpc-budget-test: tests/rpc-budget-test.c src/rpc_budget.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/rpc-budget-test.c src/rpc_budget.c
 
 $(BIN)/arcum-volume-index-integrity-test: tests/volume-index-integrity-test.c src/volume.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/volume-index-integrity-test.c src/volume.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
@@ -73,11 +76,11 @@ $(BIN):
 $(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c src/seal.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c src/seal.c
 
-$(BIN)/arcum-broker: src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker: src/broker.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/broker.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-broker-test: src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker-test: src/broker.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
 $(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
@@ -90,7 +93,7 @@ $(BIN)/arcum-paths: src/paths.c | $(BIN)
 
 # No KVM, BPF LSM, AppArmor, bpffs, or root required.
 # Run these fast regressions before privileged/hardware-dependent tests.
-test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test
+test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test
 	$(BIN)/arcum-rpc-policy-test
 	$(BIN)/arcum-owner-channel-test
 	$(BIN)/arcum-owner-auth-test
@@ -102,6 +105,8 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-owner-auth-cli-test
 	$(BIN)/arcum-owner-reply-test
 	$(BIN)/arcum-apparmor-label-test
+	$(BIN)/arcum-rpc-budget-test
+	bash tests/owner-remote-unlock-test.sh
 	$(BIN)/arcum-landlock-layout-test
 
 # Isolated encrypted-volume index authentication regression. This uses
