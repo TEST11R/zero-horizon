@@ -402,6 +402,7 @@ int main(int argc, char **argv) {
     const char *dir = NULL, *runtime = NULL, *owner = NULL, *volume = NULL;
     const char *expect = NULL, *nonce = NULL, *dump = NULL, *broker_pin = NULL;
     const char *name = NULL, *input = NULL;
+    int require_host_confidential = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) runtime = argv[++i];
@@ -413,6 +414,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input = argv[++i];
         else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
         else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
+        else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
         else if (!cmd) cmd = argv[i];
         else {
             fprintf(stderr, "unknown arg %s\n", argv[i]);
@@ -422,6 +424,24 @@ int main(int argc, char **argv) {
     if (!cmd) {
         fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
         return 1;
+    }
+    /* T-103: a valid broker signature and a sealed guest LSM are not proof
+     * against the outer VPS/hypervisor root. There is no hardware quote
+     * verifier or owner-bound attested session in this release. If a caller
+     * explicitly requests host confidentiality, refuse BEFORE reading any
+     * owner private key, opening an object, or contacting the broker.
+     * Do not accept /dev/kvm, a measurement string, or self-reported TEE
+     * flags as a substitute for independently verified attestation. */
+    if (require_host_confidential) {
+        if (strcmp(cmd, "auth-unlock") == 0 ||
+            strcmp(cmd, "auth-put") == 0 ||
+            strcmp(cmd, "auth-get") == 0 ||
+            strcmp(cmd, "unlock") == 0) {
+            fprintf(stderr, "BLOCKED host-confidential release: independent SEV-SNP/TDX attestation and session-bound key release are not implemented\n");
+            return 77;
+        }
+        fprintf(stderr, "invalid --require-host-confidential for non-release command\n");
+        return 2;
     }
     if (strcmp(cmd, "auth-get") == 0 || strcmp(cmd, "auth-put") == 0) {
         if (!runtime || !owner || !broker_pin || !expect || !name ||
