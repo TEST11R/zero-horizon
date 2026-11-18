@@ -2,6 +2,20 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `bounded_get_reply` (T-067)
+
+- Ordinary broker STATUS/error replies use a small 512-byte stack buffer, not the former 700-KB response stack array.
+- GET uses one allocated `8+2*object_len` byte response, containing `OK pt=`, lowercase hex, LF and NUL. Broker wipes plaintext before sending and the encoded response after the send attempt.
+- `src/rpc_reply.c` and `tests/rpc-reply-test.c` passed exact-blob GCC ASan/UBSan tests with empty, binary, authenticated-limit, full lab-size and invalid-input cases.
+- The encoded payload is still plaintext inside the process until transmitted. This is memory-lifetime minimization, not protection from root with successful ptrace or kernel-control access.
+
+## `ordered_volume_put` (T-068)
+
+- `write_full()` now rejects a nonempty zero-progress write to avoid a permanent busy loop; interrupted and short writes remain retryable.
+- `volume_put()` fsyncs newly appended encrypted ciphertext before writing the new authenticated index to the original volume header, then fsyncs the updated header.
+- Exact test source with a locally extracted source-equivalent write loop passed GCC ASan/UBSan for zero write, EIO, EINTR, short writes and zero-length.
+- The header rewrite is not atomic and cannot prevent crash-time damage or hostile-root rollback of valid ciphertext snapshots. No live system power-cut test is claimed.
+
 ## `nonce_journal` (durable local UNLOCK replay record, T-065)
 
 - Format: private regular file `<runtime>/nonces`, one lowercase 64-hex SHA-256 digest plus LF per record; existing compatible journal records are retained.
