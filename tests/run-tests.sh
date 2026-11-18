@@ -113,6 +113,9 @@ python3 "$ROOT/tests/verify-link-lifetime-t098-test.py" | grep -q "PASS T-098 ev
 pass "T-098 BPF owner-link closure evidence never treats inconclusive as PASS"
 python3 "$ROOT/tests/verify-link-pin-t099-test.py" | grep -q "PASS T-099 pin/unpin evidence evaluator: 37"
 pass "T-099 guest-root pin/unpin evidence never treats a failed link defense as PASS"
+bash "$ROOT/tests/disposable-link-runner-test.sh" | grep -q "PASS T-104 diskless disposable runner: 5"
+pass "T-104 QEMU runner safely denies missing opt-ins and never promotes blocked guest evidence"
+
 python3 "$ROOT/tests/verify-owner-custody-t100-test.py" | grep -q "PASS T-100 guest owner custody verifier: 16"
 pass "T-100 guest-held owner private keys are an exposure, independent of signed object success"
 
