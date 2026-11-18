@@ -60,6 +60,14 @@ echo "== fail-closed T-071 sealed guest evidence verification =="
 python3 "$ROOT/tests/verify-guest-t071-test.py" | grep -q "PASS guest T-071 verifier"
 pass "missing guest logs cannot be mistaken for a sealed GET security PASS"
 
+echo "== durable owner output file and directory fsync checks =="
+"$BIN/arcum-owner-file-fsync-test" | grep -q "PASS owner output durability"
+pass "owner object file creation checks file and parent-directory fsync failures"
+
+echo "== BPF link adversarial result classifier negative controls =="
+python3 "$ROOT/tests/verify-link-t073-test.py" | grep -q "PASS T-073 link evaluator"
+pass "root detached LSM links cannot be classified as a security PASS"
+
 echo "== owner object output no-clobber and local file permissions =="
 "$BIN/arcum-owner-object-file-test" | grep -q "PASS owner object output"
 pass "authenticated GET output writer does not overwrite existing or symlinked files"
