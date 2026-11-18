@@ -1,0 +1,48 @@
+Arcum Zero T-078 verification extension — exact committed util.c module linked
+UTC date: 2026-11-18
+Branch: engineering/t071-sealed-object-and-link-adversary (PR #3 DRAFT)
+
+RATIONALE
+Prior T-078 evidence showed an extracted/source-equivalent arcum_read_file()
+plus exact regression fixture, not the whole src/util.c module linked to
+the committed regression test. This run closes that module-level gap.
+It does NOT replace a complete repository Makefile build.
+
+SOURCE AUTHENTICITY
+Fetched latest code content from the connected private GitHub branch, copied
+the exact text to a local test directory, and confirmed git hash-object
+equals GitHub API Git blob sha for BOTH files:
+  src/util.c:
+    0a828401efe9061234d42cf40ba2f897993e8758
+  tests/read-file-limit-test.c:
+    355096c4a15486b62c9f59ba152d119281d6f626
+
+COMPILATION
+Host Linux 6.18.57 x86_64, GCC 14.2.0.
+Compiled the actual full src/util.c together with the exact committed
+tests/read-file-limit-test.c and section-GC flags matching Makefile target:
+  gcc -Wall -Wextra -Werror -Wpedantic -std=c11 -D_GNU_SOURCE -O1 -g \
+      -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
+      -ffunction-sections -fdata-sections -o read-file-limit-test \
+      tests/read-file-limit-test.c src/util.c -Wl,--gc-sections
+Limitation: used a minimal API-compatible local arcum.h providing the relevant
+prototypes/types rather than reconstructing the 13k+ complete repo header.
+No changes were made to actual committed util.c/test source bytes.
+
+EXECUTION
+Root UID 0:
+  ASAN_OPTIONS=detect_leaks=1 ./read-file-limit-test
+  PASS bounded file reader: zero, max inclusive, max+1 rejects, 4096 boundary and symlink
+  exit 0, no sanitizer diagnostics
+UID 65534:
+  setpriv --reuid=65534 --regid=65534 --clear-groups \
+    env ASAN_OPTIONS=detect_leaks=1 ./read-file-limit-test
+  PASS bounded file reader: zero, max inclusive, max+1 rejects, 4096 boundary and symlink
+  exit 0, no sanitizer diagnostics
+
+VERDICT
+PASS exact committed src/util.c linked to exact committed T-078 regression,
+with minimal API-compatible header on local Linux/GCC sanitizer build.
+NOT RUN full original Makefile test-portable, entire repo, guest, Firecracker,
+BPF_LINK_DETACH or authenticated sealed GET. This verifies max-inclusive
+input behavior, NOT host-root confidentiality or complete Arcum integration.
