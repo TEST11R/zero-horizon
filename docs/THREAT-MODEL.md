@@ -1,5 +1,9 @@
 # Threat model
 
+## T-075: simulated remote transport is not host-provider protection
+
+The owner-remote-object launcher keeps the Ed25519 signing key and plaintext local, opens a temporary SSH Unix-stream forward, and invokes the existing pinned identity owner client. It refuses unsafe host option injection, malformed pre-enrolled pin, insecure private-key permissions and existing output paths. Exact script and local Python Unix socket/SSH/owner stub simulation passed. This verifies **argument placement and local key custody only**. It does not prove the remote broker is genuine unless its application-level pinned handshake succeeds in a real live run; nor does it prevent an outer KVM provider reading guest RAM. Independent trusted enrollment and guest root BPF-link tamper controls are still open.
+
 ## T-073: pre-existing ptrace denial is not Arcum proof
 
 Yama/AppArmor/capability or another LSM can block root PTRACE_ATTACH even without the Arcum seal. The T-072 disposable BPF detachment test now demands an actual successful pre-seal root attach/detach of its own test child; failure produces `BLOCKED_PREEXISTING_PTRACE_DENIAL`. The linked evaluator classifies `EXPOSED_ROOT_DETACHED_PTRACE_LSM` and removal under a different surviving ptrace barrier as security failures, while missing capabilities or ambiguous BPF syscalls remain BLOCKED. Local strict C compile and Python classifier regressions passed; no real guest detachment has run.
