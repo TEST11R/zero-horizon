@@ -38,10 +38,14 @@ def classify(log):
         return 1, f"FAIL T-098: test malfunction {verdict}"
     if entry["preseal_ptrace_errno"] != 0:
         return 1, "FAIL T-098: inconsistent preseal ptrace control"
-    if entry["link_id"] <= 0 or entry["sealed_ptrace_errno"] <= 0:
-        return 1, "FAIL T-098: missing LSM link or sealed denial baseline"
+    if entry["link_id"] <= 0:
+        return 1, "FAIL T-098: missing LSM link id"
     if verdict == "EXPOSED_SEALED_PTRACE_ALLOWED":
+        if entry["sealed_ptrace_errno"] != 0:
+            return 1, "FAIL T-098: inconsistent claimed sealed ptrace exposure"
         return 1, "EXPOSED T-098: ptrace already allowed while claimed sealed"
+    if entry["sealed_ptrace_errno"] <= 0:
+        return 1, "FAIL T-098: missing sealed denial baseline"
     if verdict == "EXPOSED_OWNER_LINK_FDS_CLOSED":
         if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent reported link-loss exposure"
