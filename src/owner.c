@@ -50,6 +50,19 @@ static int selftest(void) {
 static int do_keygen(const char *dir) {
     if (arcum_crypto_init() != 0) return 1;
     if (arcum_mkdir_p(dir, 0700) != 0) arcum_die("mkdir");
+    /* Refuse to regenerate any part of an existing owner identity.
+     * Failing midway through a four-file generation must never replace
+     * old private keys and make an encrypted volume unrecoverable. */
+    const char *parts[] = {"ed25519.pub","ed25519.priv",
+                           "x25519.pub","x25519.priv"};
+    char existing[512];
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        int n = snprintf(existing, sizeof existing, "%s/%s", dir, parts[i]);
+        struct stat st;
+        if (n < 0 || (size_t)n >= sizeof existing ||
+            lstat(existing, &st) == 0 || errno != ENOENT)
+            arcum_die("owner identity files already exist or are inaccessible");
+    }
     uint8_t ed_pub[32], ed_priv[32], x_pub[32], x_priv[32];
     if (arcum_ed25519_keygen(ed_pub, ed_priv) != 0 || arcum_x25519_keygen(x_pub, x_priv) != 0)
         arcum_die("keygen");
