@@ -1,0 +1,82 @@
+ARCUM ZERO — T-115 RENAME/RMDIR LSM ENFORCEMENT EXPERIMENT
+Date: 2026-11-18
+Branch: engineering/t113-eight-link-identity-audit
+Base main: b8092d0c3b72339f0a73bd67fb1a634020994a30
+
+WHY T-115
+The pinned eight-link seal contains inode_rename and inode_rmdir
+enforcement hooks, but T-112 executed unlink/mount/umount/detach,
+not actual rename and rmdir attacks. T-113/T-114 confirmed that
+eight hook link/program identities can be checked, but identity alone
+does not prove the hook is executing the expected policy.
+
+DISPOSABLE-GUEST C HARNESS CHANGE
+tests/guest-bpf-link-retain.c, PID1 + explicit disposable kernel
+flag only. In the clean initramfs root:
+  BEFORE sealing, mkdir /t115-pre-rename, rename to
+  /t115-pre-renamed, rmdir /t115-pre-renamed.
+  Both positive controls MUST succeed (errno=0), proving that this
+  filesystem and guest kernel permit the exact operations.
+  BEFORE arming, create /t115-rename-source and
+  /t115-rmdir-source for later post-arm tests.
+  AFTER sealing and closing all eight holder link FDs, attempt:
+    rename("/t115-rename-source","/t115-rename-destination")
+    rmdir("/t115-rmdir-source")
+  A successful forbidden operation is EXPOSED, even if ptrace is
+  still denied and all eight BPF identities remain attached.
+  The guest serial LINK_RETAIN_RESULT now carries
+  preseal_rename_errno, preseal_rmdir_errno, rename_errno, rmdir_errno.
+  Unproven preseal controls yield BLOCKED, not a security PASS.
+
+T-112 + T-113/T-114 EVIDENCE VERIFIERS
+  scripts/verify-link-retain-t112.py requires typed new fields,
+  preseal rename/rmdir success and postseal EPERM/EACCES for the
+  retained outcome. Any successful postseal rename/rmdir is EXPOSED.
+  An unexpected kernel error, e.g. ENOTSUP, is INCONCLUSIVE, not PASS.
+  scripts/verify-eight-links-t113.py includes both postseal attacks
+  in ATTACKS and requires the preseal positive controls. Confirmed
+  successful forbidden operations take priority over missing
+  link/program inventory evidence.
+  These are verifier semantics, not proof of a live Debian result.
+
+EXECUTED LOCAL SAFE REGRESSIONS
+  Exact source copies of updated Python verifier and regression
+  fixture were executed locally:
+    PASS T-113 eight-link identity verifier:
+    79 adversarial classifications, exit 0.
+  Exact Git blobs matched local copies:
+    scripts/verify-eight-links-t113.py
+      834fd2de817cc8abb4d625650587ffdbe40bc0ee
+    tests/verify-eight-links-t113-test.py
+      3bf38e74477d37c54770274957c65df16145a829
+    scripts/verify-link-retain-t112.py
+      9a0be00e1be12eb02009f09122fd4762ee74159c
+  Safe mock-QEMU runner: PASS 10/10 simulated guest cases.
+    Includes separate T115 successful rename and rmdir attacks,
+    both correctly classified as EXPOSED.
+  Exact mock source Git blob matched:
+    tests/disposable-link-runner-test.sh
+      c266b78c457980395f639ce567a15c55ae5e5d3c
+  Full runner expected safe counts updated to 79 and 10.
+  The mock QEMU uses a dummy static /init, NO privileged BPF
+  attack, no real QEMU kernel execution.
+
+NOT RUN / NOT CLAIMED
+  No new real Debian 6.1 boot with the T-115 namespace probes.
+  No source-complete C test binary compile in this local runtime.
+  The prior real T-112 result confirms only the specific operations
+  present in its earlier source, not new rename/rmdir denial.
+  The older serial logs lack the new fields and cannot verify T115.
+  No production broker T107/T108 non-enumeration evidence.
+  No provider-root RAM secrecy or guest-reboot protection.
+  Keep PR #5 DRAFT and unmerged.
+
+REPRO ON TRUSTED DISPOSABLE DEBIAN HOST
+  make bin/arcum-link-retain-guest
+  bash scripts/run-disposable-link-guest.sh --mode t112 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-retain-guest \
+    --evidence-dir /tmp/arcum-t115-namespace-NEW \
+    --accel tcg --disposable-guest-ack
+  Runner stores old T-112 and expanded T-113/T-114/T-115
+  verification logs and exits 1 on an observed exposure.
