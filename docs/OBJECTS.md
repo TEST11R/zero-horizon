@@ -2,6 +2,16 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `owner_keyfile` (T-076/T-077)
+
+- Owner Ed25519 and X25519 keys are parsed from exactly 64 lowercase hex bytes, optional final LF, via `arcum_owner_read_key32()` with bounded zeroized local buffers. Private files must be owner-controlled, mode 0600 or narrower, regular, single-link and final-no-follow; errors zero the caller's key buffer. Exact module/test passed GCC -Werror ASan/UBSan as root and UID 65534.
+- `arcum_owner_write_new_key32()` writes exactly 64 lowerhex+LF to a *new* O_EXCL file, checks complete write, mode 0600, file fsync and parent-directory fsync. Keygen also preflights all four existing identity paths. Existing signing/decryption keys are never truncated. Exact module and fsync fault-injection tests passed as root and nobody.
+- A failed fresh keygen can leave newly created partial identity files, but should not destroy an existing key. Full keygen application integration has not run on a sealed guest.
+
+## `bounded_input_file` (T-078)
+
+- `arcum_read_file(max)` accepts exactly max bytes after EOF, rejects max+1 even if max is less than 4096, clears returned pointer/length on errors and scrubs its allocation. Rejects final symlinks and nonregular files.
+- `tests/read-file-limit-test.c` checks zero, one, 32, 4095/4096/4097, 65536 boundary, off-by-one and symlinks. Exact test plus source-equivalent extracted reader passed GCC ASan/UBSan as root/UID 65534, not yet the full linked util.c target.
 ## `remote_owner_object_transport` (T-075)
 
 - `scripts/owner-remote-object.sh` creates a private local SSH Unix socket forward using strict OpenSSH host-key controls, reads owner-side enrolled pin/measurement, checks key permissions, and runs the local signed `arcum-owner auth-put/auth-get`.
