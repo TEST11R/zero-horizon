@@ -124,6 +124,9 @@ pass "T-100 guest-held owner private keys are an exposure, independent of signed
 pass "T-107 source-linked /proc visibility probes correctly test real process metadata"
 python3 "$ROOT/tests/verify-guest-visibility-t107-test.py" | grep -q "PASS T-107 guest-root non-enumeration verifier: 28"
 pass "T-107 sealed guest process visibility invalidates non-enumeration even if other probes are blocked"
+python3 "$ROOT/tests/verify-bpf-visibility-t108-test.py" | grep -q "PASS T-108 BPF inventory and pinned-map visibility verifier: 24"
+pass "T-108 BPF map/link discovery and Arcum pin visibility are distinct from secret access"
+
 
 pass "root detached LSM links cannot be classified as a security PASS"
 
