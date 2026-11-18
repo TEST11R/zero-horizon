@@ -3,6 +3,7 @@
 # a local arcum-owner argument observer. It tests placement, pin passing
 # and fail-closed inputs, NOT a real encrypted owner unlock or real SSH.
 set -Eeuo pipefail
+umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE="$(mktemp -d)"
 cleanup() { rm -rf -- "$BASE"; }
@@ -111,6 +112,10 @@ rm -f -- "$BASE/keys/x25519.priv"
 if call >/dev/null 2>&1; then echo "FAIL accepted missing owner key"; exit 1; fi
 [[ ! -e "$BASE/ssh-args" ]] || { echo "FAIL launched SSH with missing key"; exit 1; }
 printf 'test-only-owner-x-private' > "$BASE/keys/x25519.priv"
+chmod 0644 "$BASE/keys/x25519.priv"
+if call >/dev/null 2>&1; then echo "FAIL accepted group/world-readable private key"; exit 1; fi
+[[ ! -e "$BASE/ssh-args" ]] || { echo "FAIL SSH launched with unsafe owner key permissions"; exit 1; }
+chmod 0600 "$BASE/keys/x25519.priv"
 if bash "$ROOT/scripts/owner-remote-unlock.sh" --host '-oProxyCommand=sh' \
   --remote-sock '/run/arcum/broker.sock' --owner-dir "$BASE/keys" \
   --header "$BASE/header" --broker-pin-file "$BASE/pin" \
