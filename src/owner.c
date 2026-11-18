@@ -1,4 +1,7 @@
 #include "arcum.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -319,10 +322,119 @@ done:
     return rc;
 }
 
+/* Authenticated object commands require a fresh signed broker handshake,
+ * but do not release a DEK or consult any untrusted broker-side pin file.
+ * Only the pinned owner Ed25519 key is needed after prior KEY_HELD UNLOCK. */
+static int valid_object_name(const char *name) {
+    size_t len = name ? strlen(name) : 0;
+    if (len == 0 || len > 63) return 0;
+    for (size_t i=0; i<len; i++) {
+        unsigned char ch=(unsigned char)name[i];
+        if (!((ch>='a' && ch<='z') || (ch>='A' && ch<='Z') ||
+              (ch>='0' && ch<='9') || ch=='.' || ch=='_' || ch=='-'))
+            return 0;
+    }
+    return 1;
+}
+static int owner_write_new_object(const char *path, const uint8_t *data, size_t len) {
+    if (!path || !*path) return -1;
+    int fd=open(path,O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    if (fd<0) return -1;
+    int rc=-1;
+    size_t off=0;
+    while (off<len) {
+        ssize_t w=write(fd,data+off,len-off);
+        if (w<0 && errno==EINTR) continue;
+        if (w<=0) goto done;
+        off+=(size_t)w;
+    }
+    if (fsync(fd)==0) rc=0;
+done:
+    if (close(fd)!=0) rc=-1;
+    if (rc!=0) unlink(path); /* only unlink our freshly O_EXCL-created file */
+    return rc;
+}
+static int do_auth_object(const char *runtime,const char *owner,
+                          const char *broker_pin,const char *expect,
+                          const char *name,const char *input,
+                          const char *out_path,int put) {
+    if (!runtime||!owner||!broker_pin||!expect||!valid_object_name(name) ||
+        (put && !input) || (!put && !out_path) || arcum_crypto_init()!=0)
+        return 1;
+    uint8_t ed_priv[32]={0},ed_pub[32]={0},pin[32]={0};
+    uint8_t *input_data=NULL,*output_data=NULL;
+    size_t input_len=0,output_len=0;
+    struct arcum_channel ch;
+    memset(&ch,0,sizeof ch);
+    int fd=-1,rc=1;
+    char path[512];
+    char *request=NULL,*response=NULL;
+    size_t request_cap=0,response_len=0;
+    if (snprintf(path,sizeof path,"%s/ed25519.pub",owner)>=(int)sizeof path ||
+        read_hex_key(path,ed_pub,32)!=0) goto done;
+    if (snprintf(path,sizeof path,"%s/ed25519.priv",owner)>=(int)sizeof path ||
+        read_hex_key(path,ed_priv,32)!=0) goto done;
+    if (arcum_hex_decode_exact(broker_pin,pin,32)!=0) goto done;
+    if (put) {
+        if (arcum_read_file(input,&input_data,&input_len,ARCUM_MAX_PLAIN)!=0)
+            goto done;
+        if (!arcum_rpc_put_single_frame_fits(strlen(name),input_len))
+            goto done; /* no silent oversized / truncated PUT */
+        request_cap=9u+strlen(name)+4u+2u*input_len+1u;
+    } else {
+        request_cap=sizeof "GET name=" + strlen(name);
+    }
+    request=malloc(request_cap);
+    response=malloc(ARCUM_CHANNEL_MAX_PLAIN+1u);
+    if (!request||!response) goto done;
+    int n;
+    if (put) {
+        n=snprintf(request,request_cap,"PUT name=%s pt=",name);
+        if (n<0 || (size_t)n+2u*input_len+1u>request_cap ||
+            arcum_hex_encode(input_data,input_len,request+n,
+                             request_cap-(size_t)n)!=0) goto done;
+    } else {
+        n=snprintf(request,request_cap,"GET name=%s",name);
+        if (n<0 || (size_t)n>=request_cap) goto done;
+    }
+    fd=owner_connect(runtime);
+    if (fd<0 ||
+        arcum_handshake_owner(fd,ed_priv,ed_pub,pin,expect,&ch)!=0 ||
+        arcum_channel_socket_send(fd,&ch,(uint8_t *)request,strlen(request))!=0 ||
+        arcum_channel_socket_recv(fd,&ch,(uint8_t *)response,
+                                  ARCUM_CHANNEL_MAX_PLAIN,&response_len)!=0 ||
+        response_len==0 || memchr(response,0,response_len)!=NULL)
+        goto done;
+    if (put) {
+        if (!arcum_owner_put_reply_success((uint8_t *)response,response_len))
+            goto done;
+        puts("OK stored");
+    } else {
+        if (arcum_owner_parse_get_reply((uint8_t *)response,response_len,
+                                        &output_data,&output_len)!=0 ||
+            owner_write_new_object(out_path,output_data,output_len)!=0)
+            goto done;
+        printf("OK retrieved bytes=%zu\\n",output_len);
+    }
+    rc=0;
+done:
+    if (fd>=0) close(fd);
+    arcum_channel_clear(&ch);
+    arcum_cleanse(ed_priv,sizeof ed_priv);
+    arcum_cleanse(ed_pub,sizeof ed_pub);
+    arcum_cleanse(pin,sizeof pin);
+    if (input_data) { arcum_cleanse(input_data,input_len?input_len:1); free(input_data); }
+    if (output_data) { arcum_cleanse(output_data,output_len?output_len:1); free(output_data); }
+    if (request) { arcum_cleanse(request,request_cap); free(request); }
+    if (response) { arcum_cleanse(response,ARCUM_CHANNEL_MAX_PLAIN+1u); free(response); }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *cmd = NULL;
     const char *dir = NULL, *runtime = NULL, *owner = NULL, *volume = NULL;
     const char *expect = NULL, *nonce = NULL, *dump = NULL, *broker_pin = NULL;
+    const char *name = NULL, *input = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) runtime = argv[++i];
@@ -330,6 +442,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) volume = argv[++i];
         else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) expect = argv[++i];
         else if (strcmp(argv[i], "--broker-pin") == 0 && i + 1 < argc) broker_pin = argv[++i];
+        else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) name = argv[++i];
+        else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input = argv[++i];
         else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
         else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
         else if (!cmd) cmd = argv[i];
@@ -341,6 +455,16 @@ int main(int argc, char **argv) {
     if (!cmd) {
         fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-status ...\n");
         return 1;
+    }
+    if (strcmp(cmd, "auth-get") == 0 || strcmp(cmd, "auth-put") == 0) {
+        if (!runtime || !owner || !broker_pin || !expect || !name ||
+            (strcmp(cmd,"auth-put")==0 && !input) ||
+            (strcmp(cmd,"auth-get")==0 && !dir)) {
+            fprintf(stderr,"auth-get/auth-put require --runtime --owner --broker-pin --expect --name and --out/--input\\n");
+            return 1;
+        }
+        return do_auth_object(runtime,owner,broker_pin,expect,name,input,dir,
+                              strcmp(cmd,"auth-put")==0);
     }
     if (strcmp(cmd, "selftest") == 0) return selftest();
     if (strcmp(cmd, "keygen") == 0) {
