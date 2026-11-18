@@ -1,5 +1,19 @@
 # Arming
 
+## Portable GET encoding and volume-write progress regressions (T-067–T-068)
+
+```sh
+make test-portable
+bin/arcum-rpc-reply-test
+bin/arcum-volume-write-progress-test
+```
+
+The GET encoder regression checks empty and binary object data, exact LF-delimited responses, the authenticated one-frame bound, the existing larger lab object limit and invalid pointer/size inputs. The exact GitHub `src/rpc_reply.c` plus test source passed locally with GCC `-Werror` under AddressSanitizer and UBSan, T-067.
+
+The volume-write test includes `src/volume.c` directly to exercise its static `write_full()` under a deterministic write mock. Makefile compiles that target with ELF function/data-section garbage collection so unrelated crypto calls can be discarded; it tests zero-progress refusal, EIO, interrupted and short writes. The exact new test source and a source-equivalent extracted write loop passed locally under ASan/UBSan, T-068. The complete repo-linked test and actual filesystem durability phases have not been executed in this sandbox.
+
+The new `volume_put()` order is: append encrypted ciphertext, fsync the file, update authenticated header/index, fsync the file again. This is **not** an atomic volume update or a defense against malicious root replacing an entire valid snapshot. Back up volumes and do not claim crash-safe transactions until a robust generation-commit design and power-loss recovery tests exist.
+
 ## UNLOCK nonce journal durability and corruption tests (T-065)
 
 ```sh
