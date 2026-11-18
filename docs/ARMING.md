@@ -1,5 +1,13 @@
 # Arming
 
+## T-076–T-078: owner key custody, safe keygen and strict input lengths
+
+`arcum-owner` now reads all Ed25519/X25519 keyfiles using the directly tested `src/owner_keyfile.c` module. Keys must contain exactly 64 lowercase hex characters with an optional final LF. Private keyfiles must be single-link regular files owned by the current effective UID, inaccessible to group/other, and never final-component symlinks. A malformed/truncated or suffixed file rejects; temporary key encodings are scrubbed. The first local test caught a symlink-open early return which failed to clear the output buffer; it was fixed and the test rerun successfully under GCC ASan/UBSan as root and UID 65534. This is *owner-side hygiene*, not protection from a compromised owner machine.
+
+**Important behavioral change:** `arcum-owner keygen --out DIRECTORY` now refuses to overwrite existing identity keys. Re-running it on an owner directory containing any of `ed25519.pub`, `ed25519.priv`, `x25519.pub` or `x25519.priv` will fail instead of using O_TRUNC. New keyfiles use O_EXCL/O_NOFOLLOW, private mode 0600, checked full write, file fsync and parent-directory fsync. Do not manually delete an old private key unless you have independently validated backup and volume recovery. Direct exact-module no-clobber and injected file/directory sync fault regressions passed under ASan/UBSan as root and nobody; full keygen CLI/guest remains NOT RUN.
+
+`arcum_read_file(path,max)` now treats max as an **inclusive ceiling**, not an approximate allocation size. It detects max+1 as a violation even for small caps, accepts exactly-max files after confirming EOF, wipes bytes on errors, and refuses symlinks and nonregular files. An exact regression test with a source-equivalent extracted function passed local ASan/UBSan; full real `src/util.c` test target is included in `make test-portable` but NOT RUN here. See `tryouts/2026-11-18/owner-keyfile-and-file-reader-t076-t078.log`.
+
 ## T-075: use signed object GET/PUT remotely without moving owner keys
 
 On the **owner-controlled machine**, the new `scripts/owner-remote-object.sh` creates a private temporary Unix-socket forward to the broker VPS using OpenSSH with strict host-key checking. It then invokes the local `arcum-owner auth-put` or `auth-get` binary, which signs and verifies an independently pinned broker identity and expected measurement. The SSH remote command never receives the private Ed25519 key, plaintext object path, or at-rest DEK.
