@@ -1,5 +1,15 @@
 # Arming
 
+## T-073: BPF link test must establish pre-seal ptrace control
+
+The disposable BPF root test has an added **negative-control baseline**: as guest root, parent must successfully `PTRACE_ATTACH` and `PTRACE_DETACH` its own isolated child *before* loading Arcum's BPF LSM. Otherwise a Yama/AppArmor/seccomp/capability policy could independently block ptrace and falsely appear to prove that Arcum sealed the child. Such a result is `BLOCKED_PREEXISTING_PTRACE_DENIAL` and must never be counted as PASS.
+
+`scripts/verify-link-t073.py disposable-guest-console.log` returns **1 EXPOSED/FAIL** if Arcum BPF links are detached or the protected child can be traced, and **77 BLOCKED/INCONCLUSIVE** for an absent result, lack of preconditions, or ambiguous denied commands; no safe security PASS is inferred from errno alone. The actual destructive test requires the separate boot-tagged PID-1 throwaway guest. The exact BPF C harness compiled with `-Werror` and its ordinary-host safety gate returned 77 before BPF operations. The exact Python classifier and negative tests passed locally; the **real detached-link experiment is NOT RUN**.
+
+## T-074: authenticated GET owner-side private output persistence
+
+The owner-side GET output writer is now `src/owner_file.c`, linked into the real `arcum-owner` and both direct portable tests. A successful `auth-get` only reports local output success after creating a **new** `0600` file using `O_EXCL|O_NOFOLLOW`, writing all bytes, `fsync(file)`, closing successfully, and `fsync(parent directory)` to persist the new filename. An existing/symlinked destination fails without overwrite. The owner-machine parent directory is assumed owner-controlled. The exact production module and both tests passed GCC `-Werror -fsanitize=address,undefined` as root and UID 65534, including fault-injected file and directory fsync failures. The complete signed owner CLI and sealed guest GET remain NOT RUN.
+
 ## T-071: real signed object GET/PUT in the Debian production guest
 
 The T-070 guest passed authenticated UNLOCK and in-guest ptrace denial but did not perform an object GET or PUT. The new `arcum-owner auth-put` and `auth-get` commands first establish a new authenticated Ed25519/X25519 channel to the **independently pinned** broker. They do not copy the owner's private keys to the broker and do not issue another DEK release. The broker must already be in KEY_HELD state.
