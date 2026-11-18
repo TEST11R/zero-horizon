@@ -60,6 +60,12 @@ echo "== fail-closed T-071 sealed guest evidence verification =="
 python3 "$ROOT/tests/verify-guest-t071-test.py" | grep -q "PASS guest T-071 verifier"
 pass "missing guest logs cannot be mistaken for a sealed GET security PASS"
 
+echo "== owner private key input/output hardening =="
+"$BIN/arcum-owner-keyfile-test" | grep -q "PASS owner keyfile strict"
+pass "owner keys reject trailing data, symlinks, hardlinks and unsafe modes"
+"$BIN/arcum-owner-keygen-file-test" | grep -q "PASS keygen new-only output"
+pass "owner keygen does not truncate old identity and checks both fsync phases"
+
 echo "== durable owner output file and directory fsync checks =="
 "$BIN/arcum-owner-file-fsync-test" | grep -q "PASS owner output durability"
 pass "owner object file creation checks file and parent-directory fsync failures"
