@@ -5,7 +5,7 @@ BIN := bin
 
 .PHONY: all test test-portable test-auth-lab test-volume-integrity clean
 
-all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-link-detach-guest $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test
+all: $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-link-detach-guest $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test $(BIN)/arcum-owner-key-race-test $(BIN)/arcum-read-file-property-test
 
 $(BIN)/arcum-nonce-journal-fault-test: tests/nonce-journal-fault-test.c src/nonce_journal.c src/nonce_journal.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/nonce-journal-fault-test.c src/nonce_journal.c -Wl,--wrap=fsync
@@ -50,6 +50,14 @@ $(BIN)/arcum-owner-keygen-file-test: tests/owner-keygen-file-test.c src/owner_ke
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-keygen-file-test.c src/owner_keyfile.c -Wl,--wrap=fsync -Wl,--wrap=close
 
 # Deterministic 2011-case canonical encoding mutation regression.
+# T-083: concurrent O_EXCL identity creation (one winner across 12 child writers).
+$(BIN)/arcum-owner-key-race-test: tests/owner-key-race-test.c src/owner_keyfile.c src/owner_keyfile.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-key-race-test.c src/owner_keyfile.c
+
+# T-084: real util.c, bounded input inclusive max across 32835 cases.
+$(BIN)/arcum-read-file-property-test: tests/read-file-property-test.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -ffunction-sections -fdata-sections -o $@ tests/read-file-property-test.c src/util.c -Wl,--gc-sections
+
 $(BIN)/arcum-owner-key-mutation-test: tests/owner-key-mutation-test.c src/owner_keyfile.c src/owner_keyfile.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-key-mutation-test.c src/owner_keyfile.c
 
@@ -138,7 +146,7 @@ $(BIN)/arcum-paths: src/paths.c | $(BIN)
 
 # No KVM, BPF LSM, AppArmor, bpffs, or root required.
 # Run these fast regressions before privileged/hardware-dependent tests.
-test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test
+test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test $(BIN)/arcum-owner-key-race-test $(BIN)/arcum-read-file-property-test
 	$(BIN)/arcum-rpc-policy-test
 	$(BIN)/arcum-owner-channel-test
 	$(BIN)/arcum-owner-auth-test
@@ -154,6 +162,8 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-owner-file-fsync-test
 	$(BIN)/arcum-owner-keyfile-test
 	$(BIN)/arcum-owner-key-mutation-test
+	$(BIN)/arcum-owner-key-race-test
+	$(BIN)/arcum-read-file-property-test
 	$(BIN)/arcum-owner-keygen-file-test
 	python3 tests/verify-link-t073-test.py
 	bash tests/owner-remote-object-test.sh
