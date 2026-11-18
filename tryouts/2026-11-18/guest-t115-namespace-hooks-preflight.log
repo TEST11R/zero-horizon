@@ -61,6 +61,16 @@ EXECUTED LOCAL SAFE REGRESSIONS
   The mock QEMU uses a dummy static /init, NO privileged BPF
   attack, no real QEMU kernel execution.
 
+GITHUB ACTIONS STATUS — NO COMPILER STEPS
+  Workflow was enabled for this isolated draft branch, and push
+  dispatched Actions run 44410399490:
+  https://github.com/TEST11R/arcum-zero/actions/runs/44410399490
+  Ubuntu 22.04 and Ubuntu 24.04 both marked completed/failure with
+  steps=[] (zero registered steps). No compiler, shell syntax,
+  make output or test log was generated in the returned job metadata.
+  Therefore this is BLOCKED/UNKNOWN for full source compilation,
+  not a source-code compile failure, and certainly not a PASS.
+
 NOT RUN / NOT CLAIMED
   No new real Debian 6.1 boot with the T-115 namespace probes.
   No source-complete C test binary compile in this local runtime.
