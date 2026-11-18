@@ -1,5 +1,14 @@
 # Arming
 
+## Lab socket reply completeness regression (T-069)
+
+```sh
+make test-portable
+bin/arcum-stream-send-test
+```
+
+The source-level transport uses `arcum_stream_send_all()` to send complete lab replies even on short positive `send()` returns. A wrapped syscall regression verifies zero progress, EINTR, EIO, one-byte partial writes, binary payload integrity and `MSG_NOSIGNAL`. Exact GitHub files compiled and passed locally under GCC AddressSanitizer and UBSan. The real broker's large GET over a live Unix socket remains NOT RUN. Signed production traffic stays on the existing authenticated frame transport and is unaffected.
+
 ## Portable GET encoding and volume-write progress regressions (T-067–T-068)
 
 ```sh
