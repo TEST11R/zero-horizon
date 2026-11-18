@@ -104,44 +104,54 @@ int arcum_write_file_mode(const char *path, const void *data, size_t n, mode_t m
 }
 
 int arcum_read_file(const char *path, uint8_t **out, size_t *out_len, size_t max) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (!out || !out_len) return -1;
+    *out = NULL;
+    *out_len = 0;
+    if (!path || !*path) return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
-    size_t cap = 4096;
-    size_t n = 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    /* Read at most max+1 bytes, the final byte serving as a strict
+     * overflow probe. SIZE_MAX cannot be exceeded by representable
+     * file lengths, so avoid overflow of the upper bound itself. */
+    size_t limit = max == SIZE_MAX ? SIZE_MAX : max + 1u;
+    size_t cap = limit < 4096u ? limit : 4096u;
     uint8_t *buf = malloc(cap);
     if (!buf) {
         close(fd);
         return -1;
     }
+    size_t n = 0;
+    int ok = 0;
     for (;;) {
         if (n == cap) {
-            if (cap >= max) {
-                free(buf);
-                close(fd);
-                return -1;
-            }
-            size_t ncap = cap * 2;
-            if (ncap > max) ncap = max;
-            uint8_t *nb = realloc(buf, ncap);
-            if (!nb) {
-                free(buf);
-                close(fd);
-                return -1;
-            }
-            buf = nb;
-            cap = ncap;
+            if (n >= limit) break;
+            size_t next = cap > limit / 2u ? limit : cap * 2u;
+            if (next <= cap) break;
+            uint8_t *grown = realloc(buf, next);
+            if (!grown) break;
+            buf = grown;
+            cap = next;
         }
-        ssize_t r = read(fd, buf + n, cap - n);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return -1;
+        ssize_t got = read(fd, buf + n, cap - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) break;
+        if (got == 0) {
+            if (n <= max) ok = 1;
+            break;
         }
-        if (r == 0) break;
-        n += (size_t)r;
+        n += (size_t)got;
     }
-    close(fd);
+    if (close(fd) != 0) ok = 0;
+    if (!ok) {
+        explicit_bzero(buf, cap);
+        free(buf);
+        return -1;
+    }
     *out = buf;
     *out_len = n;
     return 0;
