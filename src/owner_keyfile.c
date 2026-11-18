@@ -66,10 +66,15 @@ done:
     return status;
 }
 
-/* Parent directory must be controlled by the owner. Existing keyfiles
- * are never opened for write, even when keygen runs repeatedly. */
-static int sync_key_parent(const char *path) {
+/* Anchor creation, synchronization and failure cleanup to the SAME open
+ * directory. O_NOFOLLOW on the parent rejects an alias symlink, while the
+ * uid and mode check prevents generating keys in a shared/writable directory.
+ */
+static int open_private_key_parent(const char *path, const char **leaf_out) {
     const char *slash = strrchr(path, '/');
+    const char *leaf = slash ? slash + 1 : path;
+    if (!*leaf || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0)
+        return -1;
     char *owned = NULL;
     const char *parent = ".";
     if (slash) {
@@ -86,13 +91,21 @@ static int sync_key_parent(const char *path) {
     int dir = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     free(owned);
     if (dir < 0) return -1;
-    int synced = fsync(dir);
-    int closed = close(dir);
-    return synced == 0 && closed == 0 ? 0 : -1;
+    struct stat st;
+    if (fstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 077) != 0) {
+        (void)close(dir);
+        return -1;
+    }
+    *leaf_out = leaf;
+    return dir;
 }
 
 int arcum_owner_write_new_key32(const char *path, const uint8_t key[32]) {
     if (!path || !*path || !key) return -1;
+    const char *leaf = NULL;
+    int dir = open_private_key_parent(path, &leaf);
+    if (dir < 0) return -1;
     char hex[65];
     static const char alphabet[] = "0123456789abcdef";
     for (size_t i = 0; i < 32; i++) {
@@ -100,9 +113,11 @@ int arcum_owner_write_new_key32(const char *path, const uint8_t key[32]) {
         hex[2*i+1] = alphabet[key[i] & 15];
     }
     hex[64] = '\n';
-    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = openat(dir, leaf,
+                    O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         explicit_bzero(hex, sizeof hex);
+        (void)close(dir);
         return -1;
     }
     int ok = 0;
@@ -118,8 +133,9 @@ int arcum_owner_write_new_key32(const char *path, const uint8_t key[32]) {
     ok = 1;
 done:
     if (close(fd) != 0) ok = 0;
-    if (ok && sync_key_parent(path) != 0) ok = 0;
-    if (!ok) (void)unlink(path); /* only our newly O_EXCL-created file */
+    if (ok && fsync(dir) != 0) ok = 0;
+    if (!ok) (void)unlinkat(dir, leaf, 0);
+    if (close(dir) != 0) ok = 0;
     explicit_bzero(hex, sizeof hex);
     return ok ? 0 : -1;
 }
