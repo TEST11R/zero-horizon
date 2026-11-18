@@ -280,6 +280,8 @@ int arcum_seal_selfcheck(void);
 /* Only present in arcum-seal-try, never in production broker. */
 int arcum_seal_test_ptrace_link_id(uint32_t *out);
 int arcum_seal_test_replace_ptrace(void);
+/* Destructive: ONLY a PID-1 disposable guest harness may invoke this. */
+int arcum_seal_test_close_owned_links(void);
 #endif
 /* Pure path-layout gate: no Landlock syscall or privileges required. */
 int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,
