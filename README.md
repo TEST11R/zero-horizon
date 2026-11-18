@@ -45,7 +45,7 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, thirty-seventh implementation revision (private owner key directories and bounded input reads)
+## Checkpoint — 2026-11-18, thirty-eighth implementation revision (strict owner key reads and private directories)\n- **T-080 — Reader parent custody closes a T-079 asymmetry:** Found that the old private-key reader's `O_NOFOLLOW` only protected its leaf and **accepted a canonical private key through a symlinked ancestor**. A new local red regression failed as expected (exit 5). Updated the reader to use the same private eUID-owned, symlink-free parent resolution as keygen plus `openat` and fail-closed zero-on-error. Linked the **exact GitHub production blob** `src/owner_keyfile.c` and exact updated `tests/owner-keyfile-test.c` (Git blob IDs checked locally), compiled ASan+UBSan `-Werror -Wpedantic`, and ran reader and T-079 writer suites as root and UID 65534: **PASS all four runs**, exit 0. This is a local linked module test, **NOT** a full repo build, full owner CLI or sealed guest. Evidence `tryouts/2026-11-18/owner-key-reader-path-t080-evidence.log`.\n
 - **T-079 — Private, symlink-free owner key directory:** `keygen` now refuses group/world-accessible or wrong-owner destination directories, including existing directories accepted by `arcum_mkdir_p`. The create-only key writer walks all directory components with `O_NOFOLLOW`, then uses anchored `openat`, `unlinkat` and checked directory `fsync` on the SAME private dirfd. The existing portable/full linked writer test adds unsafe-directory, direct/intermediate symlink and repeated-separator failures. **Local PASS:** isolated source-equivalent C module built with GCC 14.2.0 `-Werror -Wpedantic` and ASan+UBSan, exit 0 as root and UID 65534, testing no-clobber and both fsync faults. **NOT RUN:** exact full GitHub-source-linked test, repository-wide build, sealed guest or privileged root BPF detachment. See `tryouts/2026-11-18/owner-private-directory-t079-evidence.log`.
 
 
@@ -156,6 +156,14 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-080 — Read owner keys only through a private symlink-free parent (2026-11-18)
+
+- **Issue:** The T-076 strict reader used `O_NOFOLLOW` only on the final keyfile. T-079 hardened key creation against parent-symlink and world-writable-parent paths, but reader remained weaker. A standalone T-080 red test confirmed the reader **accepted** a valid owner key through a symlinked parent (`FAIL T-080 symlinked ancestor accepted`, exit 5).
+- **Method:** Share `open_private_key_parent` in `src/owner_keyfile.c` between create and read. The reader verifies eUID ownership and private final directory, rejects parent symlinks at every component and opens the file using `openat` on the verified dirfd. The existing exact production reader regression now tests parent symlink and mode 0777, including output zero-on-failure.
+- **Observed:** Local Linux 6.18.57, GCC 14.2.0. Git blob hashes of the committed owner source and exact updated reader/writer tests matched downloaded GitHub file content. Source-linked C binaries compiled `-D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -fsanitize=address,undefined` and ran as UID 0 and UID 65534: **PASS** reader and writer suites, exit 0 in all four runs; no sanitizer findings. Local standalone red-to-green harness changed from expected exit 5 to PASS exit 0.
+- **Verdict:** IMPLEMENTED + PASS exact production-module-linked regressions for both UIDs. **NOT RUN:** complete private repository Makefile test, signed authenticated guest GET, Firecracker or destructive disposable-root BPF test. No host-root confidentiality claim.
+- **Evidence:** `tryouts/2026-11-18/owner-key-reader-path-t080-evidence.log`, `src/owner_keyfile.c/.h`, `tests/owner-keyfile-test.c`.
 
 ### T-079 — Fail-closed keygen in private, symlink-free owner directories (2026-11-18)
 
