@@ -5,13 +5,15 @@
 set -Eeuo pipefail
 umask 077
 usage() {
-    echo 'usage: owner-remote-object.sh --host HOST --remote-sock ABSOLUTE_SOCK --owner-dir LOCAL_KEYS --broker-pin-file LOCAL_PIN --measurement-file LOCAL_MEAS --mode put|get --name OBJECT [--input LOCAL_FILE | --out LOCAL_NEW_FILE] [--owner-bin PATH] [--ssh-bin PATH]' >&2
+    echo 'usage: owner-remote-object.sh --host HOST --remote-sock ABSOLUTE_SOCK --owner-dir LOCAL_KEYS --broker-pin-file LOCAL_PIN --measurement-file LOCAL_MEAS --mode put|get --name OBJECT [--input LOCAL_FILE | --out LOCAL_NEW_FILE] [--owner-bin PATH] [--require-host-confidential] [--ssh-bin PATH]' >&2
     exit 2
 }
 host='' remote_sock='' owner_dir='' pin_file='' measurement_file=''
 mode='' name='' input='' output='' owner_bin='' ssh_bin=ssh
+require_host_confidential=0
 while (( $# )); do
     case "$1" in
+        --require-host-confidential) require_host_confidential=1; shift;;
         --host|--remote-sock|--owner-dir|--broker-pin-file|--measurement-file|--mode|--name|--input|--out|--owner-bin|--ssh-bin)
             (( $# >= 2 )) || usage
             case "$1" in
@@ -31,6 +33,10 @@ while (( $# )); do
         *) usage;;
     esac
 done
+if (( require_host_confidential )); then
+    echo 'BLOCKED host-confidential remote owner release: independent hardware attestation and session-bound key release are not implemented' >&2
+    exit 77
+fi
 [[ -n "$host" && -n "$remote_sock" && -n "$owner_dir" &&
    -n "$pin_file" && -n "$measurement_file" && -n "$name" ]] || usage
 [[ "$mode" == put || "$mode" == get ]] || usage
