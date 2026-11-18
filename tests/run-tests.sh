@@ -101,6 +101,10 @@ echo "== durable fail-closed unlock nonce journal =="
 "$BIN/arcum-nonce-journal-test" | grep -q "PASS nonce journal exact records"
 pass "nonce journal rejects malformed records, aliases and unsafe modes"
 
+echo "== fail-closed actual volume write loop =="
+"$BIN/arcum-volume-write-progress-test" | grep -q "PASS volume write_full"
+pass "zero-progress writes fail and interrupted/short writes retry safely"
+
 echo "== single-copy bounded plaintext GET reply =="
 "$BIN/arcum-rpc-reply-test" | grep -q "PASS GET reply heap encoding"
 pass "GET reply never requires a 700-KB stack array or duplicate plaintext hex buffer"
