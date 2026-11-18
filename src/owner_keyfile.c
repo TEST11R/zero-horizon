@@ -49,10 +49,13 @@ int arcum_owner_read_key32(const char *path, uint8_t out[32], int secret) {
         if (hi < 0 || lo < 0) goto done;
         decoded[i] = (uint8_t)((hi << 4) | lo);
     }
-    memcpy(out, decoded, 32);
     status = 0;
 done:
     if (close(fd) != 0) status = -1;
+    /* Do not publish even a correctly parsed secret if close failed.
+     * On error, the caller's key destination is always all zero. */
+    if (status == 0) memcpy(out, decoded, 32);
+    else explicit_bzero(out, 32);
     explicit_bzero(decoded, sizeof decoded);
     explicit_bzero(buf, sizeof buf);
     return status;
