@@ -140,6 +140,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	$(BIN)/arcum-owner-object-file-test
 	$(BIN)/arcum-owner-file-fsync-test
 	python3 tests/verify-link-t073-test.py
+	bash tests/owner-remote-object-test.sh
 	python3 tests/verify-guest-t071-test.py
 	$(BIN)/arcum-apparmor-label-test
 	$(BIN)/arcum-rpc-budget-test
