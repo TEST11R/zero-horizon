@@ -26,6 +26,6 @@ int main(void) {
           "nonexistent proc metadata denied");
     CHECK(root_visibility_read_file("/t107-nonexistent-path") == ENOENT,
           "nonexistent absolute path denied");
-    puts("PASS T-107 read-only live process visibility probes: 9 production-helper checks");
+    puts("PASS T-107 read-only live process visibility probes: 10 production-helper checks");
     return 0;
 }
