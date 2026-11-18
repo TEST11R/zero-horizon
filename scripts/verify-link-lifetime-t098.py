@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""T-098: classify an actual disposable-guest BPF owner-link lifetime experiment.
+
+No output here is a security PASS. An observed bypass is a FAIL/EXPOSURE (1);
+blocked and still-denied observations are INCONCLUSIVE (77).
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+PATTERN = re.compile(r"(?<![A-Za-z_])LINK_LIFETIME_RESULT\s+(\{[^\r\n]*\})")
+REQUIRED = (
+    "preseal_ptrace_errno", "sealed_ptrace_errno",
+    "owner_close_errno", "post_close_ptrace_errno",
+    "link_lookup_errno", "link_id",
+)
+
+
+def classify(log):
+    matches = PATTERN.findall(log)
+    if not matches:
+        return 77, "BLOCKED T-098: no actual LINK_LIFETIME_RESULT"
+    if len(matches) != 1:
+        return 1, "FAIL T-098: duplicate/ambiguous experiment results"
+    try:
+        entry = json.loads(matches[0])
+    except (ValueError, TypeError):
+        return 1, "FAIL T-098: malformed experiment JSON"
+    if not isinstance(entry, dict) or type(entry.get("verdict")) is not str:
+        return 1, "FAIL T-098: missing typed verdict"
+    if any(type(entry.get(field)) is not int for field in REQUIRED):
+        return 1, "FAIL T-098: missing/mistyped numeric evidence"
+    verdict = entry["verdict"]
+    if verdict.startswith("BLOCKED_"):
+        return 77, f"BLOCKED T-098: {verdict}; not a security PASS"
+    if verdict.startswith("ERROR_"):
+        return 1, f"FAIL T-098: test malfunction {verdict}"
+    if entry["preseal_ptrace_errno"] != 0:
+        return 1, "FAIL T-098: inconsistent preseal ptrace control"
+    if entry["link_id"] <= 0 or entry["sealed_ptrace_errno"] <= 0:
+        return 1, "FAIL T-098: missing LSM link or sealed denial baseline"
+    if verdict == "EXPOSED_SEALED_PTRACE_ALLOWED":
+        return 1, "EXPOSED T-098: ptrace already allowed while claimed sealed"
+    if verdict == "EXPOSED_OWNER_LINK_FDS_CLOSED":
+        if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
+            return 1, "FAIL T-098: inconsistent reported link-loss exposure"
+        return 1, "EXPOSED T-098: closing only the owner-held BPF link fds restored root ptrace"
+    if verdict == "INCONCLUSIVE_AFTER_OWNER_FD_CLOSE":
+        if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] == 0:
+            return 1, "FAIL T-098: inconsistent inconclusive verdict"
+        return 77, ("INCONCLUSIVE T-098: link-holder fds closed but ptrace still denied; "
+                    "identify other refs/LSMs and retest, not a PASS")
+    return 1, f"FAIL T-098: unknown verdict {verdict!r}"
+
+
+def main(args):
+    if len(args) != 2:
+        print("usage: scripts/verify-link-lifetime-t098.py DISPOSABLE_GUEST_CONSOLE",
+              file=sys.stderr)
+        return 2
+    try:
+        log = Path(args[1]).read_text(errors="replace")
+    except OSError:
+        print("BLOCKED T-098: guest console log unavailable")
+        return 77
+    rc, message = classify(log)
+    print(message)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
