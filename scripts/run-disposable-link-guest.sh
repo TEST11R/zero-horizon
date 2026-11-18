@@ -63,6 +63,10 @@ else
 fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 [[ -f "$root/scripts/$verifier" ]] || { echo 'BLOCKED T-104: evidence verifier missing' >&2; exit 77; }
+if [[ "$mode" == t112 && ! -f "$root/scripts/verify-eight-links-t113.py" ]]; then
+    echo 'BLOCKED T-113: eight-link inventory verifier missing' >&2
+    exit 77
+fi
 # Require an entirely new evidence directory; do not overwrite old logs.
 if ! mkdir -m 0700 -- "$evidence" 2>/dev/null; then
     echo 'BLOCKED T-104: evidence dir must be new and nonexisting' >&2
@@ -109,9 +113,24 @@ set +e
 python3 "$root/scripts/$verifier" "$serial" > "$log" 2>&1
 verify_rc=$?
 set -e
-printf 'qemu_exit=%s\nverifier_exit=%s\nresult_marker=%s\n' "$qemu_rc" "$verify_rc" "$result_tag" >> "$evidence/recipe.txt"
+inventory_rc=77
+if [[ "$mode" == t112 ]]; then
+    # T-113 must corroborate ALL eight pinned LSM hooks, not only the
+    # ptrace/kill pair checked in the original T-112 evidence.
+    set +e
+    python3 "$root/scripts/verify-eight-links-t113.py" "$serial" \
+        > "$evidence/inventory-verification.log" 2>&1
+    inventory_rc=$?
+    set -e
+fi
+printf 'qemu_exit=%s\nverifier_exit=%s\n' "$qemu_rc" "$verify_rc" >> "$evidence/recipe.txt"
+if [[ "$mode" == t112 ]]; then
+    printf 'eight_link_inventory_verifier_exit=%s\n' "$inventory_rc" >> "$evidence/recipe.txt"
+fi
+printf 'result_marker=%s\n' "$result_tag" >> "$evidence/recipe.txt"
 cat "$log"
-if (( verify_rc == 1 )); then
+if [[ "$mode" == t112 ]]; then cat "$evidence/inventory-verification.log"; fi
+if (( verify_rc == 1 || ( mode == "t112" && inventory_rc == 1 ) )); then
     echo "EXPOSED/FAIL T-104: $mode guest evidence indicates loss of Arcum protection or invalid evidence; see $evidence" >&2
     exit 1
 fi
