@@ -1,0 +1,92 @@
+ARCUM ZERO — T-086 TO T-088 MULTI-TEST BATCH
+Date: 2026-11-18 (UTC)
+Repo: TEST11R/arcum-zero
+Branch: engineering/t071-sealed-object-and-link-adversary, PR #3 DRAFT
+Base: main 0db017ae35a472c157258579f111f53d20f3114d
+
+ENVIRONMENT
+Local Linux 6.18.57 x86_64.
+GCC 14.2.0 and Clang 17.0.0.
+UID 0 (root) and UID 65534 (nobody, via setpriv).
+Compiler options: -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11.
+Sanitizer variants: -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer.
+Optimized variants: -O2.
+Sanitizer output: no reports; binaries exit 0.
+Exact production source and tests were compiled directly, not extracted-function replicas.
+
+SOURCE AUTHENTICITY (Git blob SHA locally = GitHub SHA)
+src/owner_keyfile.c 18971f1bf26fea2e64614c6a3e45f67a49afc212
+src/owner_keyfile.h 3fe1fd6f14283f691b30d72dce8200759149b5fd
+tests/owner-key-dirfd-race-test.c 6ffd23221f5f272b4a7028cd1cd2ccbca15f1dab
+tests/owner-key-path-canonical-test.c 4b6cd3f2c4ac7f69cc7ba7570ed81f2aa715b2db
+tests/owner-key-fd-leak-test.c 59c44d7485f4bc262981551a4d51861041b34685
+
+T-086 — ANCESTOR RENAME + SYMLINK SWAP (POSITIVE INTEGRITY CONTROL)
+Attack injected deterministically via -Wl,--wrap=openat after the final
+parent directory is opened. The attacker renames the original private
+'vault' directory then replaces its old pathname with a symlink to a
+different private decoy directory containing a forged 32-byte key.
+Producer must write to the original inode via its anchored dirfd.
+Reader must return the authentic key from the original fd after another
+swap, reject a later traversal through the symlink and clear output.
+Result: PASS GCC and Clang, sanitized and optimized, UID0 and UID65534:
+8/8 local executions; two deterministic swaps per execution.
+Note: the swap runs inside a controlled owner-owned fixture, not a
+separate malicious VPS root. This is no provider-host isolation proof.
+
+T-087 — PARENT DIRECTORY ESCAPE (REAL RED/GREEN)
+Actual pre-fix production reader accepted a canonical key through
+a path containing the '..' parent component; local regression:
+  FAIL T-087 dot path read denied [earliest exploratory red on '.' alias]
+Further analysis preserved legitimate './keys' usability and narrowed
+the security check to 'parent .. component' only.
+Production fix: in open_private_key_parent(), reject intermediate
+component exactly '..' before openat(); preserve '.' compatibility.
+Red final property against original source: parent '../' is accepted;
+against fixed source: denied and 32-byte output zeroed; creation via
+'../' refused. Repeated separators stay denied.
+Result: PASS 8/8 local executions across compiler, optimization/sanitizers,
+and root/nonroot.
+
+T-088 — FILE DESCRIPTOR LIFECYCLE STRESS
+New test sets RLIMIT_NOFILE=64; 1000 iterations repeat:
+  1. valid private-key read + correct bytes,
+  2. missing key denial + zeroed output,
+  3. symlinked parent denial + zeroed output,
+  4. '..' parent escape denial + zeroed output,
+  5. O_EXCL refusal to overwrite existing key.
+After each iteration, fcntl(F_GETFD) scans 0..63 and asserts that
+the number of open descriptors matches the starting baseline.
+Result: PASS 8/8 local executions (40,000 tested operations) with
+no leaked fds. Five additional GCC -O2 root-only T-088 repetitions
+add 25,000 operations, also passing.
+
+COMBINED MATRIX
+3 new test programs x 2 compilers x 2 modes (sanitized/optimized)
+x 2 user identities = 24 passing local program executions.
+Plus 5 GCC -O2 root repetitions of each of 3 tests = 15 additional
+passing executions. Total 39 successful executions. Do not confuse
+execution count with distinct security assertions.
+GCC -fanalyzer and Clang --analyze on production owner_keyfile.c:
+no reported diagnostics.
+
+REPO INTEGRATION
+- Tests committed to draft PR #3, exact SHA checked.
+- Makefile adds all 3 to 'all' and 'test-portable' and links T-086 with
+  -Wl,--wrap=openat; tests/run-tests.sh invokes and verifies PASS markers.
+- README single Checkpoint and single Tryouts sections updated separately.
+
+KNOWN BLOCKERS / LIMITATIONS
+- No complete private repository checkout or full Makefile build was run
+  in this local environment; no original full repo test-portable run.
+- No updated authenticated sealed Debian OBJECT_RESULT.
+- No live disposable privileged-root BPF_LINK_DETACH test.
+- No Firecracker/jailer or host kernel adversarial confidentiality proof.
+- Local regression is the exact owner-key production module and three
+  tests, not a claim that hostile outer-host root is contained.
+- Do not merge PR #3 based only on these results.
+
+VERDICT
+T-086 PASS; T-087 red-to-green code fix PASS; T-088 PASS.
+39/39 scoped local test executions PASS after fix. Full system remains
+BLOCKED/NOT RUN; PR #3 remains DRAFT.
