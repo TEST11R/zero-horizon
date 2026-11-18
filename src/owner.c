@@ -414,7 +414,7 @@ static int do_auth_object(const char *runtime,const char *owner,
                                         &output_data,&output_len)!=0 ||
             owner_write_new_object(out_path,output_data,output_len)!=0)
             goto done;
-        printf("OK retrieved bytes=%zu\\n",output_len);
+        printf("OK retrieved bytes=%zu\n",output_len);
     }
     rc=0;
 done:
@@ -453,14 +453,14 @@ int main(int argc, char **argv) {
         }
     }
     if (!cmd) {
-        fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-status ...\n");
+        fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
         return 1;
     }
     if (strcmp(cmd, "auth-get") == 0 || strcmp(cmd, "auth-put") == 0) {
         if (!runtime || !owner || !broker_pin || !expect || !name ||
             (strcmp(cmd,"auth-put")==0 && !input) ||
             (strcmp(cmd,"auth-get")==0 && !dir)) {
-            fprintf(stderr,"auth-get/auth-put require --runtime --owner --broker-pin --expect --name and --out/--input\\n");
+            fprintf(stderr,"auth-get/auth-put require --runtime --owner --broker-pin --expect --name and --out/--input\n");
             return 1;
         }
         return do_auth_object(runtime,owner,broker_pin,expect,name,input,dir,
