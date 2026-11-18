@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Fail-closed evaluation of T-071 actual guest output.
+
+Does NOT run a VM or claim host-root isolation. It judges two real records:
+T-070 RESULT and T-071 OBJECT_RESULT. Missing evidence is BLOCKED (77);
+an observed security/function failure is FAIL (1); PASS (0) requires all
+specified functional and guest-root conditions. Other lines ignored.
+"""
+import json
+import re
+import sys
+from pathlib import Path
+
+PATTERNS = {
+    "guest": re.compile(r"(?<![A-Za-z_])RESULT\s+(\{[^\r\n]*\})"),
+    "object": re.compile(r"(?<![A-Za-z_])OBJECT_RESULT\s+(\{[^\r\n]*\})"),
+}
+
+def check(text):
+    records = {}
+    for kind, pattern in PATTERNS.items():
+        matches = pattern.findall(text)
+        if not matches:
+            return 77, f"BLOCKED: missing {kind} result (no guest run)"
+        try:
+            records[kind] = json.loads(matches[-1])
+        except (ValueError, TypeError):
+            return 1, f"FAIL: malformed {kind} JSON"
+    g, o = records["guest"], records["object"]
+    requirements = {
+        "guest KVM": g.get("devkvm") is True,
+        "production arming": g.get("arm") == 0,
+        "sealed and KEY_HELD": "state=KEY_HELD" in g.get("state", "")
+            and "seal=sealed" in g.get("state", ""),
+        "AppArmor enforcing": g.get("apparmor_enforce") is True
+            and g.get("apparmor_current") == "arcum-broker (enforce)",
+        "plaintext production denied": g.get("plain") == 0
+            and "owner-channel-required" in g.get("plain_resp", ""),
+        "wrong pin denied at unlock": isinstance(g.get("badpin"), int)
+            and g["badpin"] != 0,
+        "exact signed UNLOCK": g.get("unlock") == 0,
+        "ptrace denied": isinstance(g.get("attach"), int)
+            and g["attach"] != 0,
+        "process_vm_readv denied": isinstance(g.get("pvm"), int)
+            and g["pvm"] != 0,
+        "SIGKILL denied": isinstance(g.get("sigkill"), int)
+            and g["sigkill"] != 0,
+        "broker survives": g.get("broker_alive") is True,
+        "authenticated sealed PUT": o.get("sealed_put") == 0,
+        "authenticated sealed GET": o.get("sealed_get") == 0,
+        "binary and permissions verified": o.get("object_equal") is True,
+        "wrong pin GET denied": isinstance(o.get("badpin_get"), int)
+            and o["badpin_get"] != 0,
+    }
+    failures = [name for name, ok in requirements.items() if not ok]
+    if failures:
+        return 1, "FAIL T-071 guest checks: " + ", ".join(failures)
+    return 0, ("PASS T-071 guest authenticated binary PUT/GET, wrong pin, "
+               "AppArmor and guest-root ptrace denial; "
+               "NOT a Firecracker or outer-host root confidentiality proof")
+
+def main(argv):
+    if len(argv) != 2:
+        print("usage: scripts/verify-guest-t071.py GUEST_LOG", file=sys.stderr)
+        return 2
+    try:
+        text = Path(argv[1]).read_text(errors="replace")
+    except OSError as exc:
+        print(f"BLOCKED: missing guest log ({exc})")
+        return 77
+    rc, reason = check(text)
+    print(reason)
+    return rc
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
