@@ -13,6 +13,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern int __real_close(int fd);
+static int fail_close_at, close_calls;
+int __wrap_close(int fd) {
+    if (fail_close_at && ++close_calls == fail_close_at) {
+        (void)__real_close(fd);
+        errno = EIO;
+        return -1;
+    }
+    return __real_close(fd);
+}
 extern int __real_fsync(int fd);
 static int calls, fail_at;
 int __wrap_fsync(int fd) {
@@ -57,6 +67,18 @@ int main(void) {
     CHECK(arcum_owner_write_new_key32(path,key)!=0,"directory fsync EIO refused");
     CHECK(calls==2 && access(path,F_OK)!=0,"failed name persistence removed");
 
+    /* T-081: no key may be created if closing an intermediate parent
+     * descriptor fails. The original helper ignored these failures. */
+    for (int step = 1; step <= 2; step++) {
+        fail_close_at = step;
+        close_calls = 0;
+        calls = 0; fail_at = 0;
+        CHECK(arcum_owner_write_new_key32(path,key)!=0,
+              "injected intermediate directory close failure rejected");
+        fail_close_at = 0;
+        CHECK(access(path,F_OK)!=0,
+              "intermediate close failure creates no identity file");
+    }
     calls=0;fail_at=0;
     CHECK(arcum_owner_write_new_key32(path,key)==0,"recovery after EIO");
     CHECK(symlink(path,alternative)==0,"create symlink");
