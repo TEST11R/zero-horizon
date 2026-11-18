@@ -120,6 +120,8 @@ int arcum_rpc(const char *sockpath, const char *req, char **resp_out);
 /* Caller must arcum_cleanse(reply, wire_len+1) and free on success. */
 int arcum_rpc_encode_get_reply(const uint8_t *pt, size_t pt_len,
                                char **reply_out, size_t *wire_len_out);
+/* Complete plaintext lab Unix-stream send, never a framed production AEAD. */
+int arcum_stream_send_all(int fd, const void *data, size_t len);
 int arcum_rpc_get_single_frame_fits(size_t object_len);
 const char *arcum_rpc_get_oversize_error(void);
 int arcum_rpc_put_single_frame_fits(size_t name_len, size_t object_len);
