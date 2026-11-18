@@ -1,0 +1,44 @@
+ARCUM ZERO — T-103 CI FULL BUILD TRIGGER AND OUTCOME
+UTC: 2026-11-18
+Branch: engineering/t098-link-lifetime-and-host-boundary (PR #4 DRAFT)
+Main base: b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+METHOD
+Added the isolated PR branch to .github/workflows/bpf-regression.yml
+push trigger; CI still builds, but NEVER EXECUTES, the destructive
+disposable guest BPF link removal test binaries. Added a safe step:
+  bash -n scripts/owner-remote-object.sh scripts/owner-remote-unlock.sh
+    tests/owner-host-confidential-gate-test.sh
+    tests/owner-remote-object-test.sh tests/owner-remote-unlock-test.sh
+  make test-host-confidential-gate
+The full workflow also compiles all binaries and runs test-portable,
+volume-index-integrity, auth-lab and non-destructive BPF probes.
+
+OBSERVED GITHUB API OUTCOME
+GitHub Actions accepted branch push commit:
+  0b1104b27683787c4ec12572cffa6f6ba72b5f5a
+Workflow:
+  https://github.com/TEST11R/arcum-zero/actions/runs/44378650447
+  status=completed conclusion=failure
+  ubuntu-22.04 job ID 135064515996: completed/failure; steps=[]
+  ubuntu-24.04 job ID 135064517155: completed/failure; steps=[]
+Job log retrieval for both returned GitHub API 404 BlobNotFound.
+No artifact or compiler diagnostic was supplied. No named workflow
+step, make command, bash syntax check or owner CLI test can be claimed
+executed from this run.
+
+VERDICT
+CI trigger/push dispatch: verified.
+Full source compile and full tests: BLOCKED/UNKNOWN, not PASS/FAIL.
+This repeats the runner-less failure shape observed on PR #3.
+It may arise from runner orchestration, provisioning or service status;
+the exact root cause is not established from unavailable logs.
+
+UNVERIFIED / NEXT GATES
+  - Full native Makefile build and actual T-103 owner CLI and launcher
+    integration suites on a working runner.
+  - Separate disposable Debian guest T-098/T-099 link-lifetime serial
+    evidence and real T-100 owner-custody result.
+  - Independent hardware SEV-SNP/TDX quote validation and owner-bound
+    key release to address provider-host root guest RAM access.
+Do not merge PR #4 as a host-confidential security proof.
