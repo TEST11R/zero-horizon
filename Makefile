@@ -208,6 +208,7 @@ test-portable: $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BI
 	python3 tests/verify-link-lifetime-t098-test.py
 	python3 tests/verify-link-pin-t099-test.py
 	bash tests/disposable-link-runner-test.sh
+	bash tests/disposable-link-batch-test.sh
 	python3 tests/verify-owner-custody-t100-test.py
 	bash tests/owner-remote-object-test.sh
 	python3 tests/verify-guest-t071-test.py
