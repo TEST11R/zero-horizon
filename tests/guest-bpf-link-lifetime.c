@@ -49,13 +49,21 @@ static void setup_vfs(void) {
     (void)mount("securityfs","/sys/kernel/security","securityfs",0,NULL);
 }
 static int g_pre_close_link_lookup_errno = -1;
+static int g_pre_signal_errno = -1;
+static int g_sealed_signal_errno = -1;
+static int g_after_signal_errno = -1;
+/* SIGUSR1 is caught and cannot terminate the only protected fixture. */
+static void safe_signal(int signo) { (void)signo; }
 static void finish(const char *verdict,int pre,int sealed,int closed,
                    int after,int lookup,uint32_t id) {
     printf("LINK_LIFETIME_RESULT {\"verdict\":\"%s\","
            "\"preseal_ptrace_errno\":%d,\"sealed_ptrace_errno\":%d,"
            "\"owner_close_errno\":%d,\"post_close_ptrace_errno\":%d,"
+           "\"preseal_signal_errno\":%d,\"sealed_signal_errno\":%d,"
+           "\"post_close_signal_errno\":%d,"
            "\"pre_close_link_lookup_errno\":%d,\"link_lookup_errno\":%d,\"link_id\":%u}\n",
-           verdict,pre,sealed,closed,after,g_pre_close_link_lookup_errno,lookup,id);
+           verdict,pre,sealed,closed,after,g_pre_signal_errno,g_sealed_signal_errno,
+           g_after_signal_errno,g_pre_close_link_lookup_errno,lookup,id);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -110,20 +118,36 @@ int main(int argc,char **argv) {
         finish("BLOCKED_MISSING_DISPOSABLE_BOOT_FLAG",-1,-1,-1,-1,-1,0);
     struct rlimit lim={RLIM_INFINITY,RLIM_INFINITY};
     (void)setrlimit(RLIMIT_MEMLOCK,&lim);
-    int pipefd[2];
-    if(pipe(pipefd)!=0)finish("ERROR_PIPE",errno,-1,-1,-1,-1,0);
+    int pipefd[2], readyfd[2];
+    if(pipe(pipefd)!=0 || pipe(readyfd)!=0)
+        finish("ERROR_PIPE",errno,-1,-1,-1,-1,0);
     pid_t child=fork();
     if(child<0)finish("ERROR_FORK",errno,-1,-1,-1,-1,0);
     if(child==0) {
         (void)close(pipefd[1]);
+        (void)close(readyfd[0]);
+        struct sigaction action={0};
+        action.sa_handler=safe_signal;
+        sigemptyset(&action.sa_mask);
+        if(sigaction(SIGUSR1,&action,NULL)!=0)_exit(103);
+        if(write(readyfd[1],"r",1)!=1)_exit(104);
+        (void)close(readyfd[1]);
         char c;
         while(read(pipefd[0],&c,1)<0&&errno==EINTR) {}
         _exit(0);
     }
     (void)close(pipefd[0]);
+    (void)close(readyfd[1]);
+    char token=0;
+    if(read(readyfd[0],&token,1)!=1 || token!='r')
+        finish("ERROR_SIGNAL_FIXTURE",errno,-1,-1,-1,-1,0);
+    (void)close(readyfd[0]);
     int pre=probe_ptrace(child);
     if(pre!=0)
         finish("BLOCKED_PRESEAL_PTRACE_DENIED",pre,-1,-1,-1,-1,0);
+    g_pre_signal_errno=kill(child,SIGUSR1)==0?0:errno;
+    if(g_pre_signal_errno!=0)
+        finish("BLOCKED_PRESEAL_SIGNAL_DENIED",pre,-1,-1,-1,-1,0);
     if(arcum_seal_init()!=0 || arcum_seal_add_pid(child)!=0 ||
        arcum_seal_arm()!=0)
         finish("BLOCKED_SEAL_ARM",pre,errno,-1,-1,-1,0);
@@ -135,6 +159,11 @@ int main(int argc,char **argv) {
         finish("EXPOSED_SEALED_PTRACE_ALLOWED",pre,sealed,-1,-1,-1,id);
     if(sealed!=EPERM && sealed!=EACCES)
         finish("BLOCKED_UNEXPECTED_SEALED_ERRNO",pre,sealed,-1,-1,-1,id);
+    g_sealed_signal_errno=kill(child,SIGUSR1)==0?0:errno;
+    if(g_sealed_signal_errno==0)
+        finish("EXPOSED_SEALED_SIGNAL_ALLOWED",pre,sealed,-1,-1,-1,id);
+    if(g_sealed_signal_errno!=EPERM && g_sealed_signal_errno!=EACCES)
+        finish("BLOCKED_UNEXPECTED_SEALED_SIGNAL_ERRNO",pre,sealed,-1,-1,-1,id);
     /* Positive control: prove BPF_LINK_GET_FD_BY_ID worked BEFORE link
      * closure. Close the test reference immediately so it cannot preserve
      * the attachment after the owner FDs are released. */
@@ -149,12 +178,17 @@ int main(int argc,char **argv) {
     if(release!=0)
         finish("BLOCKED_OWNER_FD_RELEASE",pre,sealed,closed,-1,-1,id);
     int after=probe_ptrace(child);
+    g_after_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int lookup=link_lookup(id);
     (void)write(pipefd[1],"x",1);
     (void)close(pipefd[1]);
     (void)waitpid(child,NULL,0);
     if(after==0)
         finish("EXPOSED_OWNER_LINK_FDS_CLOSED",pre,sealed,closed,after,lookup,id);
+    if(g_after_signal_errno==0)
+        finish("EXPOSED_SIGNAL_AFTER_OWNER_LINK_LOSS",pre,sealed,closed,after,lookup,id);
+    if(g_after_signal_errno!=EPERM && g_after_signal_errno!=EACCES)
+        finish("BLOCKED_UNEXPECTED_POST_CLOSE_SIGNAL",pre,sealed,closed,after,lookup,id);
     /* Root can lose Arcum's link yet still be denied by another LSM.
      * ENOENT from an authorized BPF link-by-id lookup is an Arcum control
      * LOSS, not a success or an inconclusive ptrace-denied outcome. */
