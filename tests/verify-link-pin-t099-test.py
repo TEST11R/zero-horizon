@@ -16,6 +16,8 @@ def record(verdict, **changes):
                   sealed_ptrace_errno=1, pin_errno=0, owner_close_errno=0,
                   pinned_ptrace_errno=1, pinned_link_lookup_errno=0,
                   attacker_unpin_errno=0, post_unpin_ptrace_errno=0,
+                  preseal_signal_errno=0, sealed_signal_errno=1,
+                  pinned_signal_errno=1, post_unpin_signal_errno=1,
                   post_unpin_link_lookup_errno=2, link_id=91)
     values.update(changes)
     return "LINK_PIN_RESULT " + json.dumps(values) + "\n"
@@ -65,4 +67,14 @@ check(record("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE", post_unpin_link_lookup_errn
 check(record("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE", post_unpin_link_lookup_errno=2), 1, "inconsistent")
 check(record("INCONCLUSIVE_LINK_REMAINS_ATTACHED", post_unpin_link_lookup_errno=2), 1, "inconsistent")
 check(record("INCONCLUSIVE_AFTER_GUEST_ROOT_UNPIN", post_unpin_link_lookup_errno=0, post_unpin_ptrace_errno=1), 77, "INCONCLUSIVE")
+check(record("EXPOSED_SEALED_SIGNAL_ALLOWED", sealed_signal_errno=0), 1, "EXPOSED")
+check(record("EXPOSED_SEALED_SIGNAL_ALLOWED", sealed_signal_errno=1), 1, "inconsistent")
+check(record("EXPOSED_PIN_SIGNAL_NOT_RETAINED", pinned_signal_errno=0), 1, "EXPOSED")
+check(record("EXPOSED_PIN_SIGNAL_NOT_RETAINED", pinned_signal_errno=1), 1, "inconsistent")
+check(record("EXPOSED_SIGNAL_AFTER_GUEST_ROOT_UNPIN", post_unpin_signal_errno=0, post_unpin_ptrace_errno=1), 1, "EXPOSED")
+check(record("EXPOSED_SIGNAL_AFTER_GUEST_ROOT_UNPIN", post_unpin_signal_errno=1), 1, "inconsistent")
+check(record("INCONCLUSIVE_LINK_REMAINS_ATTACHED", preseal_signal_errno=1), 1, "positive control")
+check(record("INCONCLUSIVE_LINK_REMAINS_ATTACHED", sealed_signal_errno=0), 1, "sealed SIGUSR1")
+check(record("INCONCLUSIVE_LINK_REMAINS_ATTACHED", pinned_signal_errno=3), 1, "pinned SIGUSR1")
+check(record("INCONCLUSIVE_LINK_REMAINS_ATTACHED", post_unpin_signal_errno=0), 1, "post-unpin signal")
 print(f"PASS T-099 pin/unpin evidence evaluator: {checks} adversarial classifications")
