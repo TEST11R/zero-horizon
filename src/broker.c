@@ -1,4 +1,5 @@
 #include "arcum.h"
+#include "nonce_journal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -252,41 +253,33 @@ static int field_copy(const char *line, const char *key, char *out, size_t cap) 
 }
 
 static int nonce_seen(const uint8_t nonce[32]) {
-    uint8_t dig[32];
-    char hex[65];
-    char path[420];
-    if (arcum_sha256(nonce, 32, dig) != 0) return -1;
-    arcum_hex_encode(dig, 32, hex, sizeof hex);
-    snprintf(path, sizeof path, "%s/nonces", g_runtime);
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    char line[80];
-    int seen = 0;
-    while (fgets(line, sizeof line, f)) {
-        char *nl = strchr(line, '\n');
-        if (nl) *nl = 0;
-        if (strcmp(line, hex) == 0) seen = 1;
+    uint8_t dig[32] = {0};
+    char hex[65] = {0};
+    if (arcum_sha256(nonce, 32, dig) != 0 ||
+        arcum_hex_encode(dig, 32, hex, sizeof hex) != 0) {
+        arcum_cleanse(dig, sizeof dig);
+        arcum_cleanse(hex, sizeof hex);
+        return -1;
     }
-    fclose(f);
-    return seen;
+    int result = arcum_nonce_journal_seen(g_runtime, hex);
+    arcum_cleanse(dig, sizeof dig);
+    arcum_cleanse(hex, sizeof hex);
+    return result;
 }
 
 static int nonce_commit(const uint8_t nonce[32]) {
-    uint8_t dig[32];
-    char hex[80];
-    char path[420];
-    if (arcum_sha256(nonce, 32, dig) != 0) return -1;
-    arcum_hex_encode(dig, 32, hex, sizeof hex);
-    strcat(hex, "\n");
-    snprintf(path, sizeof path, "%s/nonces", g_runtime);
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW, 0600);
-    if (fd < 0) return -1;
-    if (write(fd, hex, strlen(hex)) < 0) {
-        close(fd);
+    uint8_t dig[32] = {0};
+    char hex[65] = {0};
+    if (arcum_sha256(nonce, 32, dig) != 0 ||
+        arcum_hex_encode(dig, 32, hex, sizeof hex) != 0) {
+        arcum_cleanse(dig, sizeof dig);
+        arcum_cleanse(hex, sizeof hex);
         return -1;
     }
-    close(fd);
-    return 0;
+    int result = arcum_nonce_journal_commit(g_runtime, hex);
+    arcum_cleanse(dig, sizeof dig);
+    arcum_cleanse(hex, sizeof hex);
+    return result;
 }
 
 static void handle(int cfd, char *line, int authenticated) {
