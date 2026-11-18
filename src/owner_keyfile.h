@@ -9,4 +9,10 @@
  * a final-component symlink. Return 0 on success, -1 on error.
  */
 int arcum_owner_read_key32(const char *path, uint8_t out[32], int secret);
+/* Create a NEW 0600 keyfile, never overwrite an existing owner key.
+ * Writes exactly 64 lowercase hex + LF and requires file+directory
+ * fsync before reporting success. Returns -1 on any failure.
+ */
+int arcum_owner_write_new_key32(const char *path, const uint8_t key[32]);
+
 #endif
