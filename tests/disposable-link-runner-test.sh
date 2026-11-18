@@ -30,10 +30,10 @@ done
 case "${MOCK_MODE:-}" in
     t098)
         [[ "$cmdline" == *'arcum.link_lifetime_disposable=1'* ]] || exit 53
-        printf '%s\n' 'LINK_LIFETIME_RESULT {"verdict":"EXPOSED_OWNER_LINK_FDS_CLOSED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"post_close_ptrace_errno":0,"pre_close_link_lookup_errno":0,"link_lookup_errno":2,"link_id":9}' > "$serial";;
+        printf '%s\n' 'LINK_LIFETIME_RESULT {"verdict":"EXPOSED_OWNER_LINK_FDS_CLOSED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"post_close_ptrace_errno":0,"pre_close_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"post_close_signal_errno":0,"link_lookup_errno":2,"link_id":9}' > "$serial";;
     t099)
         [[ "$cmdline" == *'arcum.link_pin_disposable=1'* ]] || exit 54
-        printf '%s\n' 'LINK_PIN_RESULT {"verdict":"INCONCLUSIVE_LINK_REMAINS_ATTACHED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":1,"post_unpin_link_lookup_errno":0,"link_id":9}' > "$serial";;
+        printf '%s\n' 'LINK_PIN_RESULT {"verdict":"INCONCLUSIVE_LINK_REMAINS_ATTACHED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":1,"post_unpin_link_lookup_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"pinned_signal_errno":1,"post_unpin_signal_errno":1,"link_id":9}' > "$serial";;
     empty) : > "$serial";;
     *) exit 55;;
 esac
