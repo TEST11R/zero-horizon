@@ -1,0 +1,83 @@
+/* Test the exact production owner_keyfile.c without sockets or crypto.
+ * Reject hidden suffix/uppercase/unsafe private files and erase output
+ * on all parse/read/permission failures.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "owner_keyfile.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(c,m) do { if (!(c)) { \
+    fprintf(stderr,"FAIL keyfile %s line %d errno=%d\n",m,__LINE__,errno); \
+    return 1; } } while(0)
+static void fillhex(char hex[67]) {
+    const char *alphabet="0123456789abcdef";
+    for(int i=0;i<64;i++) hex[i]=alphabet[i%16];
+    hex[64]='\n';hex[65]=0;hex[66]=0;
+}
+static int replace(const char *p,const void *bytes,size_t n) {
+    int fd=open(p,O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC,0600);
+    if(fd<0) return -1;
+    ssize_t wr=write(fd,bytes,n);
+    int closer=close(fd);
+    return wr==(ssize_t)n && closer==0 ? 0:-1;
+}
+static int denied(const char *p,int secret) {
+    uint8_t out[32];memset(out,0xa5,sizeof out);
+    if(arcum_owner_read_key32(p,out,secret)==0) return 0;
+    for(size_t i=0;i<sizeof out;i++) if(out[i]!=0) return 0;
+    return 1;
+}
+int main(void) {
+    char dir[]="/tmp/arcum-keyfile-XXXXXX";
+    CHECK(mkdtemp(dir)!=NULL,"mkdtemp");
+    char path[512], alias[512], linkpath[512];
+    CHECK(snprintf(path,sizeof path,"%s/ed25519.priv",dir)<(int)sizeof path,"path");
+    CHECK(snprintf(alias,sizeof alias,"%s/alias",dir)<(int)sizeof alias,"alias");
+    CHECK(snprintf(linkpath,sizeof linkpath,"%s/symlink",dir)<(int)sizeof linkpath,"symlink");
+    char hex[67];fillhex(hex);
+    CHECK(replace(path,hex,65)==0,"write canonical key");
+    uint8_t key[32]={0};
+    CHECK(arcum_owner_read_key32(path,key,1)==0,"canonical LF accepted");
+    CHECK(key[0]==0x01 && key[1]==0x23 && key[31]==0xef,
+          "decoded bytes exact");
+    CHECK(replace(path,hex,64)==0,"write bare 64 hex");
+    CHECK(arcum_owner_read_key32(path,key,1)==0,"bare canonical accepted");
+    CHECK(replace(path,hex,65)==0,"restore LF");
+    hex[64]='\r';hex[65]='\n';
+    CHECK(replace(path,hex,66)==0 && denied(path,1),"CRLF rejected");
+    hex[64]='\n';hex[65]='x';
+    CHECK(replace(path,hex,66)==0 && denied(path,1),"trailing data rejected");
+    hex[64]='\n';hex[65]='\0';
+    CHECK(replace(path,hex,66)==0 && denied(path,1),"hidden NUL suffix rejected");
+    CHECK(replace(path,hex,67)==0 && denied(path,1),"overlong rejected");
+    fillhex(hex);
+    hex[0]='A';
+    CHECK(replace(path,hex,65)==0 && denied(path,1),"uppercase rejected");
+    fillhex(hex);
+    hex[6]='!';
+    CHECK(replace(path,hex,65)==0 && denied(path,1),"bad character rejected");
+    fillhex(hex);
+    CHECK(replace(path,hex,65)==0,"restore valid key");
+    CHECK(chmod(path,0644)==0 && denied(path,1),"world-readable secret rejected");
+    CHECK(arcum_owner_read_key32(path,key,0)==0,"public may be world readable");
+    CHECK(chmod(path,0600)==0,"restore private");
+    CHECK(link(path,alias)==0 && denied(path,1),"hardlinked private rejected");
+    CHECK(unlink(alias)==0,"remove hardlink");
+    CHECK(symlink(path,linkpath)==0 && denied(linkpath,1),"symlink rejected");
+    CHECK(unlink(linkpath)==0,"remove symlink");
+    CHECK(replace(path,hex,0)==0 && denied(path,1),"empty file rejected");
+    CHECK(replace(path,hex,65)==0,"restore key");
+    CHECK(arcum_owner_read_key32(path,key,1)==0,"key recovered after bad files");
+    CHECK(denied("/does/not/exist/arcum-owner.key",1),"missing file rejected");
+    CHECK(unlink(path)==0 && rmdir(dir)==0,"cleanup");
+    puts("PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error");
+    return 0;
+}
