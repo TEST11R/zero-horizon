@@ -46,11 +46,14 @@ static void setup_console(void) {
         if(fd>2)(void)close(fd);
     }
 }
-static int setup_vfs(void) {
+static int setup_proc_sys(void) {
     (void)mkdir("/proc",0755);
     (void)mkdir("/sys",0755);
     if(mount("proc","/proc","proc",0,NULL)!=0&&errno!=EBUSY)return -1;
     if(mount("sysfs","/sys","sysfs",0,NULL)!=0&&errno!=EBUSY)return -1;
+    return 0;
+}
+static int setup_bpffs(void) {
     (void)mkdir("/sys/fs/bpf",0755);
     if(mount("bpf","/sys/fs/bpf","bpf",0,NULL)!=0&&errno!=EBUSY)return -1;
     struct statfs fs={0};
@@ -131,9 +134,11 @@ int main(int argc,char **argv) {
         return 77;
     }
     setup_console();
+    if(setup_proc_sys()!=0)
+        finish("BLOCKED_PROC_SYS_MOUNT",-1,-1,errno,-1,-1,-1,-1,-1,-1,0);
     if(!kernel_flag_present())
         finish("BLOCKED_MISSING_DISPOSABLE_BOOT_FLAG",-1,-1,-1,-1,-1,-1,-1,-1,-1,0);
-    if(setup_vfs()!=0)
+    if(setup_bpffs()!=0)
         finish("BLOCKED_BPFFS_MOUNT",-1,-1,errno,-1,-1,-1,-1,-1,-1,0);
     struct rlimit lim={RLIM_INFINITY,RLIM_INFINITY};
     (void)setrlimit(RLIMIT_MEMLOCK,&lim);
