@@ -2,7 +2,9 @@
  * AEAD protects a channel frame; the caller must additionally validate
  * the semantic response before touching the local output file.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "arcum.h"
 #include <stdint.h>
 #include <stdlib.h>
