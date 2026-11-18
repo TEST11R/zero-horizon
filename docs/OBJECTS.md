@@ -2,6 +2,18 @@
 
 Object-centric rule: name the asset, every path that can reach it, and the control on that path. A control that was not tested is not listed as enforced.
 
+## `authenticated_object_client` (T-071)
+
+- The owner-side `auth-put` command signs a fresh broker channel handshake to the pinned Ed25519 identity, validates the expected measurement, enforces the 256-KiB single-frame text request budget, and sends a binary object encoded as lowercase hex.
+- `auth-get` establishes another authenticated channel after KEY_HELD, requires exact counted `OK pt=<lowercasehex>\\n`, and creates a new owner-local `0600` output via `O_EXCL|O_NOFOLLOW` plus fsync. Existing/symlinked output paths are rejected, never overwritten.
+- `tests/owner-object-reply-test.c` passed against the exact standalone parser under ASan/UBSan. `tests/owner-object-file-test.c` passed with the extracted source-equivalent output helper. Full `src/owner.c` and guest object exchange are NOT RUN here.
+- `src/guest_boot.c` emits `OBJECT_RESULT` after sealed PUT/GET, binary byte comparison and wrong-pin GET attempt. `scripts/verify-guest-t071.py` has strict synthetic positive/negative tests and refuses a missing guest log as BLOCKED.
+
+## `disposable_bpf_link_adversary` (T-072)
+
+- A separate root-only, PID-1, kernel-boot-tagged disposable guest test creates its OWN protected child, its OWN frozen maps and ptrace/kill links, and uses the test-only ptrace link ID getter.
+- Root then attempts BPF_LINK_GET_FD_BY_ID and BPF_LINK_DETACH on the test link and retries ptrace. `LINK_RESULT=EXPOSED_ROOT_DETACHED_PTRACE_LSM` is a security failure; BLOCKED outcomes do not mean protection passed.
+- The exact test file passed local strict syntax; static stub run as ordinary host returned 77 before any BPF action. Actual privileged kernel detach result is NOT RUN.
 ## `bounded_get_reply` (T-067)
 
 - Ordinary broker STATUS/error replies use a small 512-byte stack buffer, not the former 700-KB response stack array.
