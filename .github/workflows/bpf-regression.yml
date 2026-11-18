@@ -8,7 +8,9 @@ on:
     branches: [main]
     types: [ready_for_review, reopened]
   push:
-    branches: [main]
+    # T-085: run full build+portable checks on the isolated draft engineering
+    # branch without marking the PR ready or changing protected main.
+    branches: [main, engineering/t071-sealed-object-and-link-adversary]
   workflow_dispatch:
 
 permissions:
