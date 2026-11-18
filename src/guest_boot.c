@@ -305,6 +305,7 @@ int main(void) {
     }
 
     int plain_rc = -1, badpin_rc = -1, unlock_rc = -1;
+    int sealed_put=-1, sealed_get=-1, object_equal=0, badpin_get=-1;
     char plain_resp[160];
     snprintf(plain_resp, sizeof plain_resp, "not-run");
     if (broker > 0 && strstr(state, "seal=sealed")) {
@@ -326,6 +327,53 @@ int main(void) {
                           "--broker-pin", pin, "--expect", meas, NULL};
             unlock_rc = run_cmd(un, "/run/unlock.err");
             read_trim("/run/state", state, sizeof state);
+            if (unlock_rc == 0 && strstr(state,"state=KEY_HELD") &&
+                strstr(state,"seal=sealed")) {
+                /* Disposable known binary fixture, not a real user secret. */
+                static const unsigned char expected[] =
+                    {0x41,0x52,0x43,0x55,0x4d,0x00,0xff,0x80,0x42,0x10,0x0a};
+                int file=open("/tmp/arcum-object-in",
+                              O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0600);
+                if (file>=0) {
+                    int written=write(file,expected,sizeof expected)==(ssize_t)sizeof expected;
+                    if (close(file)!=0) written=0;
+                    if (written) {
+                        char *put[]={"/arcum/bin/arcum-owner","auth-put",
+                            "--runtime","/run","--owner","/owner",
+                            "--broker-pin",pin,"--expect",meas,
+                            "--name","sealed-probe","--input","/tmp/arcum-object-in",NULL};
+                        sealed_put=run_cmd(put,"/run/sealed-put.err");
+                        if (sealed_put==0) {
+                            char *get[]={"/arcum/bin/arcum-owner","auth-get",
+                                "--runtime","/run","--owner","/owner",
+                                "--broker-pin",pin,"--expect",meas,
+                                "--name","sealed-probe","--out","/tmp/arcum-object-out",NULL};
+                            sealed_get=run_cmd(get,"/run/sealed-get.err");
+                            if (sealed_get==0) {
+                                unsigned char got[sizeof expected+1]={0};
+                                int reader=open("/tmp/arcum-object-out",O_RDONLY|O_NOFOLLOW);
+                                struct stat info;
+                                if (reader>=0 && fstat(reader,&info)==0 &&
+                                    info.st_size==(off_t)sizeof expected &&
+                                    (info.st_mode&077)==0 &&
+                                    read(reader,got,sizeof got)==(ssize_t)sizeof expected &&
+                                    memcmp(got,expected,sizeof expected)==0)
+                                    object_equal=1;
+                                if (reader>=0) close(reader);
+                            }
+                        }
+                        char *wrong[]={"/arcum/bin/arcum-owner","auth-get",
+                            "--runtime","/run","--owner","/owner",
+                            "--broker-pin",
+                            "0000000000000000000000000000000000000000000000000000000000000000",
+                            "--expect",meas,"--name","sealed-probe",
+                            "--out","/tmp/arcum-bad-get",NULL};
+                        badpin_get=run_cmd(wrong,"/run/sealed-bad-get.err");
+                        if (access("/tmp/arcum-bad-get",F_OK)==0)
+                            badpin_get=0; /* unexpected output is failure */
+                    }
+                }
+            }
         }
     }
 
@@ -390,6 +438,8 @@ int main(void) {
            plain_rc, plain_resp, badpin_rc, unlock_rc, unlock_err, apparmor_current,
            apparmor_enforce ? "true" : "false",
            attach, pvm, sigkill, alive ? "true" : "false");
+    printf("OBJECT_RESULT {\\\"sealed_put\\\":%d,\\\"sealed_get\\\":%d,\\\"object_equal\\\":%s,\\\"badpin_get\\\":%d}\\n",
+           sealed_put,sealed_get,object_equal?"true":"false",badpin_get);
     fflush(stdout);
     poweroff();
     return 0;
