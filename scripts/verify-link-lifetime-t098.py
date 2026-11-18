@@ -50,11 +50,30 @@ def classify(log):
         if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent reported link-loss exposure"
         return 1, "EXPOSED T-098: closing only the owner-held BPF link fds restored root ptrace"
+    if verdict == "EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER":
+        if (entry["owner_close_errno"] != 0 or
+                entry["link_lookup_errno"] != 2 or
+                entry["post_close_ptrace_errno"] not in (1, 13)):
+            return 1, "FAIL T-098: inconsistent evidence of link loss under other ptrace denial"
+        return 1, "EXPOSED T-098: Arcum BPF link ID vanished despite other ptrace denial"
+    if verdict == "INCONCLUSIVE_LINK_STILL_REFERENCED":
+        if (entry["owner_close_errno"] != 0 or
+                entry["link_lookup_errno"] != 0 or
+                entry["post_close_ptrace_errno"] not in (1, 13)):
+            return 1, "FAIL T-098: inconsistent still-referenced link verdict"
+        return 77, "INCONCLUSIVE T-098: BPF link remains referenced despite owner FD close"
+    if verdict == "INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE":
+        if (entry["owner_close_errno"] != 0 or
+                entry["link_lookup_errno"] in (0, 2) or
+                entry["post_close_ptrace_errno"] not in (1, 13)):
+            return 1, "FAIL T-098: inconsistent unavailable-link-lookup verdict"
+        return 77, "INCONCLUSIVE T-098: link lookup denied/failed; ptrace denial alone proves nothing"
     if verdict == "INCONCLUSIVE_AFTER_OWNER_FD_CLOSE":
-        if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] == 0:
-            return 1, "FAIL T-098: inconsistent inconclusive verdict"
-        return 77, ("INCONCLUSIVE T-098: link-holder fds closed but ptrace still denied; "
-                    "identify other refs/LSMs and retest, not a PASS")
+        if (entry["owner_close_errno"] != 0 or
+                entry["link_lookup_errno"] == 2 or
+                entry["post_close_ptrace_errno"] not in (1, 13)):
+            return 1, "FAIL T-098: legacy inconclusive verdict masks link loss or bad denial"
+        return 77, "INCONCLUSIVE T-098: legacy result; BPF link lifetime not established"
     return 1, f"FAIL T-098: unknown verdict {verdict!r}"
 
 
