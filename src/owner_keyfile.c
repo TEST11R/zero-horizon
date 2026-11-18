@@ -19,14 +19,24 @@ static int hex_digit(unsigned char c) {
     return -1;
 }
 
+static int open_private_key_parent(const char *path, const char **leaf_out);
+
 int arcum_owner_read_key32(const char *path, uint8_t out[32], int secret) {
     /* All failure exits, including failed open/symlink rejection, must
      * leave a provided key destination empty. */
     if (!out) return -1;
     explicit_bzero(out, 32);
     if (!path || !*path) return -1;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    const char *leaf = NULL;
+    int dir = open_private_key_parent(path, &leaf);
+    if (dir < 0) return -1;
+    int fd = openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    int dir_close = close(dir);
     if (fd < 0) return -1;
+    if (dir_close != 0) {
+        (void)close(fd);
+        return -1;
+    }
     char buf[67] = {0}; /* 64 lowercase hex, optional LF, +1 overflow check */
     uint8_t decoded[32] = {0};
     int status = -1;
