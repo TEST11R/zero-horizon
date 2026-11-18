@@ -13,7 +13,7 @@ PATTERN = re.compile(r"(?<![A-Za-z_])LINK_LIFETIME_RESULT\s+(\{[^\r\n]*\})")
 REQUIRED = (
     "preseal_ptrace_errno", "sealed_ptrace_errno",
     "owner_close_errno", "post_close_ptrace_errno",
-    "link_lookup_errno", "link_id",
+    "pre_close_link_lookup_errno", "link_lookup_errno", "link_id",
 )
 
 
@@ -46,6 +46,8 @@ def classify(log):
         return 1, "EXPOSED T-098: ptrace already allowed while claimed sealed"
     if entry["sealed_ptrace_errno"] not in (1, 13):
         return 1, "FAIL T-098: sealed baseline not EPERM/EACCES (possibly missing target)"
+    if entry["pre_close_link_lookup_errno"] != 0:
+        return 1, "FAIL T-098: BPF link-id lookup was not proven before owner FD closure"
     if verdict == "EXPOSED_OWNER_LINK_FDS_CLOSED":
         if entry["owner_close_errno"] != 0 or entry["post_close_ptrace_errno"] != 0:
             return 1, "FAIL T-098: inconsistent reported link-loss exposure"
