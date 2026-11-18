@@ -105,6 +105,10 @@ echo "== fail-closed actual volume write loop =="
 "$BIN/arcum-volume-write-progress-test" | grep -q "PASS volume write_full"
 pass "zero-progress writes fail and interrupted/short writes retry safely"
 
+echo "== complete plaintext lab response sends =="
+"$BIN/arcum-stream-send-test" | grep -q "PASS lab socket send-all"
+pass "short socket sends, EINTR, EIO and zero progress handled"
+
 echo "== single-copy bounded plaintext GET reply =="
 "$BIN/arcum-rpc-reply-test" | grep -q "PASS GET reply heap encoding"
 pass "GET reply never requires a 700-KB stack array or duplicate plaintext hex buffer"
