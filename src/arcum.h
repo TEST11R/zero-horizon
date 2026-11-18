@@ -279,6 +279,7 @@ int arcum_seal_selfcheck(void);
 #ifdef ARCUM_LINK_TESTING
 /* Only present in arcum-seal-try, never in production broker. */
 int arcum_seal_test_ptrace_link_id(uint32_t *out);
+int arcum_seal_test_kill_link_id(uint32_t *out);
 int arcum_seal_test_replace_ptrace(void);
 /* Destructive: ONLY a PID-1 disposable guest harness may invoke this. */
 int arcum_seal_test_close_owned_links(void);
