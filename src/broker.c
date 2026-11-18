@@ -475,8 +475,7 @@ static void handle(int cfd, char *line, int authenticated) {
          * oversized single-frame response explicitly instead of sending
          * nothing and leaving the owner waiting for a timeout. Lab text
          * RPC retains the preexisting object-size behavior. */
-        if (g_reply_channel &&
-            pt_len > (ARCUM_CHANNEL_MAX_PLAIN - (sizeof "OK pt=\\n" - 1)) / 2) {
+        if (g_reply_channel && !arcum_rpc_get_single_frame_fits(pt_len)) {
             arcum_cleanse(pt, pt_len ? pt_len : 1);
             free(pt);
             reply_send(cfd, "ERR response-too-large\\n");
