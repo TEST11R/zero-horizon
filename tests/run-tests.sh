@@ -113,7 +113,7 @@ python3 "$ROOT/tests/verify-link-lifetime-t098-test.py" | grep -q "PASS T-098 ev
 pass "T-098 BPF owner-link closure evidence never treats inconclusive as PASS"
 python3 "$ROOT/tests/verify-link-pin-t099-test.py" | grep -q "PASS T-099 pin/unpin evidence evaluator: 59"
 pass "T-099 guest-root pin/unpin evidence never treats a failed link defense as PASS"
-bash "$ROOT/tests/disposable-link-runner-test.sh" | grep -q "PASS T-104 diskless disposable runner: 8"
+bash "$ROOT/tests/disposable-link-runner-test.sh" | grep -q "PASS T-104 diskless disposable runner: 10"
 pass "T-104 QEMU runner safely denies missing opt-ins and never promotes blocked guest evidence"
 bash "$ROOT/tests/disposable-link-batch-test.sh" | grep -q "PASS T-106 dual-guest batch: 4"
 pass "T-106 executes both separate disposable-guest modes without mixing security verdicts"
@@ -126,7 +126,7 @@ python3 "$ROOT/tests/verify-guest-visibility-t107-test.py" | grep -q "PASS T-107
 pass "T-107 sealed guest process visibility invalidates non-enumeration even if other probes are blocked"
 python3 "$ROOT/tests/verify-bpf-visibility-t108-test.py" | grep -q "PASS T-108 BPF inventory and pinned-map visibility verifier: 24"
 pass "T-108 BPF map/link discovery and Arcum pin visibility are distinct from secret access"
-python3 "$ROOT/tests/verify-eight-links-t113-test.py" | grep -q "PASS T-113 eight-link identity verifier: 72"
+python3 "$ROOT/tests/verify-eight-links-t113-test.py" | grep -q "PASS T-113 eight-link identity verifier: 79"
 pass "T-113 all eight pinned LSM hooks retain exact identities after root attacks or report exposure"
 
 
