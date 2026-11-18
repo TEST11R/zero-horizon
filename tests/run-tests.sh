@@ -53,6 +53,13 @@ stop_daemon() {
     fi
 }
 
+# The destructive BPF LINK_DETACH negative control is intentionally NOT
+# executed by the normal suite. It must be PID 1 in a separate disposable
+# guest and is blocked with exit 77 on an ordinary host.
+echo "== strict authenticated owner object replies =="
+"$BIN/arcum-owner-object-reply-test" | grep -q "PASS strict owner object"
+pass "GET and PUT replies reject malformed and oversized authenticated frames"
+
 echo "== selftest =="
 "$BIN/arcum-owner" selftest | grep -q "OK selftest"
 pass "crypto selftest"
