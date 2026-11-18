@@ -1,9 +1,68 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-109)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-113)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-110–T-113 — from two protected links to all eight pinned LSM hooks
+
+**Real Debian evidence from main `b8092d0`:** Before the retention
+change, T-098 owner-FD closure and T-099 guest-root pin unlink both
+restored ptrace. After the change, the T-110/T-111/T-112 Debian 6.1
+boots showed ptrace denied after closing all eight holder FDs; unlink,
+mount, umount and BPF_LINK_DETACH were rejected with `EPERM`.
+These are observed results for those attack paths, **not** proof
+against reboot, kernel compromise or the outer hypervisor.
+
+**T-113: broader evidence is now required.** The T-112 guest harness
+used to check only two link identities (ptrace and task_kill). T-113
+reads the pinned BPF link identity, type and program ID for the complete
+eight-hook list, before and after the same destructive root attacks:
+`ptrace-link`, `kill-link`, `deny-unlink`, `deny-rmdir`,
+`deny-rename`, `deny-mount`, `deny-umount`, `deny-bpf`.
+
+All eight preattack IDs must be distinct and nonzero, and each bpffs
+pin must be a **BPF_LINK_TYPE_TRACING** object, not a map/program
+substituted for a tracing LSM link. The harness closes each temporary
+lookup descriptor immediately. After root attacks, a missing pin,
+vanished original link ID or changed object identity is **EXPOSED**,
+even if ptrace/kill remain denied by other policies. Inaccessible
+lookup with no proof of disappearance remains **INCONCLUSIVE**.
+
+For a new **disposable Debian 6.1 guest boot**, not a live Arcum VPS:
+
+```sh
+make bin/arcum-link-retain-guest
+bash scripts/run-disposable-link-guest.sh \
+  --mode t112 \
+  --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+  --binary bin/arcum-link-retain-guest \
+  --evidence-dir /tmp/arcum-t113-EIGHT-LINKS-NEW \
+  --accel tcg --disposable-guest-ack
+```
+
+The runner checks both `LINK_RETAIN_RESULT` (T-112) and the new
+`LINK_INVENTORY_RESULT` (T-113), storing separate verifier logs.
+Any exposure in either test exits 1; blocked/inconclusive exits 77;
+**neither path ever returns a security PASS**.
+
+**Executed local preflight:** the T-113 Python verifier and its test
+file matched their committed Git blobs and **55/55 adversarial cases
+passed**. The exact runner, mock test, and original T-112 verifier
+also matched committed hashes; `bash -n` passed and the safe
+fake-QEMU test returned **7/7 PASS**. A mock missing `deny-bpf`
+link correctly takes precedence over T-112's older inconclusive
+two-link result. **T-113 C compilation/full build and the updated
+Debian boot have NOT RUN here.** Evidence:
+`tryouts/2026-11-18/guest-t113-eight-link-preflight.log`.
+
+**Non-enumeration limitation:** pinning eight hooks in a known bpffs
+directory is about hook lifetime, not hiding Arcum resources.
+The visibility of these pins to guest root is separately covered by
+T-107/T-108 and is still untested against the production-sealed
+broker after the latest change. Do not conflate retained hooks with
+an invisible process or inaccessible outer-host RAM.
 
 ## T-109 — prove BOTH BPF hook identities, not merely denied syscalls
 
