@@ -49,6 +49,9 @@ static void setup_vfs(void) {
     (void)mount("securityfs","/sys/kernel/security","securityfs",0,NULL);
 }
 static int g_pre_close_link_lookup_errno = -1;
+static uint32_t g_kill_link_id = 0;
+static int g_pre_close_kill_link_lookup_errno = -1;
+static int g_post_close_kill_link_lookup_errno = -1;
 static int g_pre_signal_errno = -1;
 static int g_sealed_signal_errno = -1;
 static int g_after_signal_errno = -1;
@@ -61,9 +64,13 @@ static void finish(const char *verdict,int pre,int sealed,int closed,
            "\"owner_close_errno\":%d,\"post_close_ptrace_errno\":%d,"
            "\"preseal_signal_errno\":%d,\"sealed_signal_errno\":%d,"
            "\"post_close_signal_errno\":%d,"
-           "\"pre_close_link_lookup_errno\":%d,\"link_lookup_errno\":%d,\"link_id\":%u}\n",
+           "\"pre_close_link_lookup_errno\":%d,\"link_lookup_errno\":%d,\"link_id\":%u,"
+           "\"kill_link_id\":%u,\"pre_close_kill_link_lookup_errno\":%d,"
+           "\"post_close_kill_link_lookup_errno\":%d}\n",
            verdict,pre,sealed,closed,after,g_pre_signal_errno,g_sealed_signal_errno,
-           g_after_signal_errno,g_pre_close_link_lookup_errno,lookup,id);
+           g_after_signal_errno,g_pre_close_link_lookup_errno,lookup,id,
+           g_kill_link_id,g_pre_close_kill_link_lookup_errno,
+           g_post_close_kill_link_lookup_errno);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -154,6 +161,9 @@ int main(int argc,char **argv) {
     uint32_t id=0;
     if(arcum_seal_test_ptrace_link_id(&id)!=0||id==0)
         finish("BLOCKED_NO_LINK_ID",pre,errno,-1,-1,-1,id);
+    if(arcum_seal_test_kill_link_id(&g_kill_link_id)!=0 ||
+       g_kill_link_id==0 || g_kill_link_id==id)
+        finish("BLOCKED_NO_DISTINCT_KILL_LINK_ID",pre,errno,-1,-1,-1,id);
     int sealed=probe_ptrace(child);
     if(sealed==0)
         finish("EXPOSED_SEALED_PTRACE_ALLOWED",pre,sealed,-1,-1,-1,id);
@@ -168,7 +178,9 @@ int main(int argc,char **argv) {
      * closure. Close the test reference immediately so it cannot preserve
      * the attachment after the owner FDs are released. */
     g_pre_close_link_lookup_errno = link_lookup(id);
-    if (g_pre_close_link_lookup_errno != 0)
+    g_pre_close_kill_link_lookup_errno = link_lookup(g_kill_link_id);
+    if (g_pre_close_link_lookup_errno != 0 ||
+        g_pre_close_kill_link_lookup_errno != 0)
         finish("BLOCKED_PRE_CLOSE_LINK_LOOKUP",pre,sealed,-1,-1,
                g_pre_close_link_lookup_errno,id);
     /* No external BPF_LINK_GET_FD_BY_ID reference is held at this point:
@@ -180,6 +192,7 @@ int main(int argc,char **argv) {
     int after=probe_ptrace(child);
     g_after_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int lookup=link_lookup(id);
+    g_post_close_kill_link_lookup_errno=link_lookup(g_kill_link_id);
     (void)write(pipefd[1],"x",1);
     (void)close(pipefd[1]);
     (void)waitpid(child,NULL,0);
@@ -196,7 +209,9 @@ int main(int argc,char **argv) {
         finish("BLOCKED_UNEXPECTED_POST_CLOSE_PTRACE",pre,sealed,closed,after,lookup,id);
     if(lookup==ENOENT)
         finish("EXPOSED_LINK_GONE_OTHER_PTRACE_BARRIER",pre,sealed,closed,after,lookup,id);
-    if(lookup!=0)
+    if(g_post_close_kill_link_lookup_errno==ENOENT)
+        finish("EXPOSED_KILL_LINK_GONE_OTHER_SIGNAL_BARRIER",pre,sealed,closed,after,lookup,id);
+    if(lookup!=0 || g_post_close_kill_link_lookup_errno!=0)
         finish("INCONCLUSIVE_LINK_LOOKUP_UNAVAILABLE",pre,sealed,closed,after,lookup,id);
     finish("INCONCLUSIVE_LINK_STILL_REFERENCED",pre,sealed,closed,after,lookup,id);
 }
