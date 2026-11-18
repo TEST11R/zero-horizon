@@ -6,6 +6,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
+#include <linux/bpf.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +89,40 @@ static int root_visibility_exe_link(pid_t target) {
 static int root_visibility_socket(void) {
     struct stat st;
     return lstat("/run/broker.sock", &st) == 0 ? 0 : errno;
+}
+
+/* T-108: strictly read-only BPF object discovery by guest root.
+ * No BPF detach, update, map write or program load is attempted.
+ * Opening a link/map FD just to inspect its availability is NOT
+ * authorization to alter it and does NOT establish host confidentiality. */
+#ifndef __NR_bpf
+#define __NR_bpf 321
+#endif
+static int root_bpf_next_id(enum bpf_cmd command, uint32_t *id) {
+    union bpf_attr attr;
+    memset(&attr,0,sizeof attr);
+    attr.start_id=0;
+    int rc=(int)syscall(__NR_bpf,command,&attr,sizeof attr);
+    if(rc!=0) return errno;
+    if(!attr.next_id) return ENOENT;
+    *id=attr.next_id;
+    return 0;
+}
+static int root_bpf_open_id(enum bpf_cmd command,uint32_t id) {
+    union bpf_attr attr;
+    memset(&attr,0,sizeof attr);
+    attr.link_id=id; /* GET_FD_BY_ID commands share this union slot. */
+    int fd=(int)syscall(__NR_bpf,command,&attr,sizeof attr);
+    if(fd<0) return errno;
+    return close(fd)==0?0:errno;
+}
+static int root_bpf_open_pin(const char *path) {
+    union bpf_attr attr;
+    memset(&attr,0,sizeof attr);
+    attr.pathname=(uint64_t)(uintptr_t)path;
+    int fd=(int)syscall(__NR_bpf,BPF_OBJ_GET,&attr,sizeof attr);
+    if(fd<0) return errno;
+    return close(fd)==0?0:errno;
 }
 
 static void open_console(void) {
@@ -466,6 +502,29 @@ int main(void) {
            (broker > 0 && strstr(state, "seal=sealed")) ? "true" : "false",
            vis_pid,vis_status,vis_cmdline,vis_maps,vis_environ,
            vis_fd,vis_task,vis_exe,vis_sock,vis_bpf);
+
+    /* T-108: enumerate kernel BPF IDs and open Arcum's known map pin
+     * WITHOUT modifying kernel BPF objects. Kernel-wide enumeration
+     * shows visibility of BPF inventory, not necessarily this broker's
+     * links. The pinned map pathname is Arcum-specific. */
+    int bpf_link_list=-1,bpf_link_open=-1,bpf_map_list=-1;
+    int bpf_map_open=-1,bpf_arcum_pin=-1;
+    if (broker > 0 && strstr(state, "seal=sealed")) {
+        uint32_t link_id=0,map_id=0;
+        bpf_link_list=root_bpf_next_id(BPF_LINK_GET_NEXT_ID,&link_id);
+        if (bpf_link_list==0)
+            bpf_link_open=root_bpf_open_id(BPF_LINK_GET_FD_BY_ID,link_id);
+        bpf_map_list=root_bpf_next_id(BPF_MAP_GET_NEXT_ID,&map_id);
+        if (bpf_map_list==0)
+            bpf_map_open=root_bpf_open_id(BPF_MAP_GET_FD_BY_ID,map_id);
+        bpf_arcum_pin=root_bpf_open_pin("/sys/fs/bpf/arcum/sealed");
+    }
+    printf("BPF_VISIBILITY_RESULT {\"sealed_broker_checked\":%s,"
+           "\"link_list_errno\":%d,\"link_open_errno\":%d,"
+           "\"map_list_errno\":%d,\"map_open_errno\":%d,"
+           "\"arcum_pin_open_errno\":%d}\n",
+           (broker > 0 && strstr(state, "seal=sealed")) ? "true" : "false",
+           bpf_link_list,bpf_link_open,bpf_map_list,bpf_map_open,bpf_arcum_pin);
 
     /* Observed, not inferred: test the target broker's AppArmor profile.
      * The old guest gate only checked securityfs directory presence. */
