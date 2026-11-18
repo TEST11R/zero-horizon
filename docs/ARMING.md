@@ -1,5 +1,36 @@
 # Arming
 
+## Remote owner custody using a Unix-socket SSH forward (T-063)
+
+Builder 2's T-059 QEMU test put owner Ed25519/X25519 private key files in the **same guest** as the broker. That proves a functional authenticated unlock, but **does not** resist root on that guest stealing the signing key. A production owner should instead run `arcum-owner` on an independently trusted machine and keep its key directory, **pre-enrolled** broker Ed25519 pin and expected executable measurement there.
+
+The existing `volume_owner_unwrap()` requires only the first **4096 bytes** of a trusted Arcum volume, not the whole object store. During a trusted setup phase, stage a canonical 4096-byte header (e.g. `head -c 4096 /vol/volume > owner-header.bin`) and separately enroll the broker's public signing key/measurement with the owner **before** host root becomes hostile. Securely transfer the header and pretrusted public enrollment data to the owner-controlled machine; do not copy the owner's private keys onto the VPS or trust new pin values fetched after compromise. Broker identities are ephemeral: a broker restart requires new **trusted** pin enrollment.
+
+On the **owner machine**, after that enrollment:
+
+```sh
+bash scripts/owner-remote-unlock.sh \
+  --host operator@broker-vps \
+  --remote-sock /run/broker.sock \
+  --owner-dir /secure/arcum-owner \
+  --header /secure/enrollment/owner-header.bin \
+  --broker-pin-file /secure/enrollment/broker-identity.pub \
+  --measurement-file /secure/enrollment/broker-measurement.hex \
+  --owner-bin ./bin/arcum-owner
+```
+
+The launcher sets up a mode-0700 local socket directory, an OpenSSH `-L local.sock:remote.sock` Unix-domain forward with host-key verification, and runs local `arcum-owner auth-unlock` against its **local header and private keys**. It kills the forward and cleans the local socket on exit. The remote SSH account must be permitted to reach the broker socket, and SSHD must permit Unix-stream local forwarding. The owner still authenticates the broker against its independently pinned key and expected measurement: SSH is a transport, not an attestation or enrollment authority. A hostile remote root can refuse service or proxy connections; this design does not guarantee availability or prevent root from altering the guest kernel.
+
+`bash tests/owner-remote-unlock-test.sh` tests exact launcher argument placement, local Unix socket forwarding with a **stub SSH/owner** pair, cleanup and invalid pin/header/host/key rejection. The exact committed script and test passed this local stub test on Linux 6.18.57 (T-063). **A genuine OpenSSH remote unlock and real cryptographic broker exchange have NOT RUN** in this development cycle.
+
+## Authenticated text RPC frame limits and explicit error (T-064)
+
+The channel's maximum plaintext frame is 256 KiB, but the production broker previously received into an 8-KiB stack array. The new `serve_production()` allocates one bounded, wiped `ARCUM_CHANNEL_MAX_PLAIN+1` buffer per connection, allowing valid larger encrypted requests. It securely erases and frees that buffer on all normal failure/exit paths.
+
+Because GET encodes plaintext as hex, its single-frame maximum is **131,068 plaintext bytes** (`OK pt=` + two hex chars per byte + LF). A larger legitimate object now returns encrypted `ERR response-too-large` rather than a silently failed oversized write. Single-frame PUT limits depend on the name length (131,065 bytes for a one-character name; 131,034 for a 63-character name). The full 256-KiB object volume capacity is **not** yet transferable over the text command format; binary object streaming/chunking remains outstanding.
+
+`bin/arcum-rpc-budget-test` checks exact size boundaries, and `make test-portable` runs it with the remote-owner stub test. The exact budget source and exact C regression passed GCC 14.2.0 with `-Wall -Wextra -Werror -Wpedantic -fsanitize=undefined` on Linux 6.18.57. The full production broker linked to the revised heap transport has **NOT RUN** here.
+
 ## T-060–T-062 client and AppArmor regression commands
 
 ```sh
