@@ -42,8 +42,12 @@ Further analysis preserved legitimate './keys' usability and narrowed
 the security check to 'parent .. component' only.
 Production fix: in open_private_key_parent(), reject intermediate
 component exactly '..' before openat(); preserve '.' compatibility.
-Red final property against original source: parent '../' is accepted;
-against fixed source: denied and 32-byte output zeroed; creation via
+Final exact original Git blob SHA d13fd436dff59f9b8c60bd25b39a78a7111325c3
+reconstructed locally, verified by git hash-object and compiled with
+exact committed T-087 test under GCC ASan+UBSan:
+  FAIL T-087 dotdot path read denied line=40
+  EXPECTED_RED_EXIT=1
+Against fixed source: denied and 32-byte output zeroed; creation via
 '../' refused. Repeated separators stay denied.
 Result: PASS 8/8 local executions across compiler, optimization/sanitizers,
 and root/nonroot.
