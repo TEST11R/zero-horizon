@@ -1,0 +1,68 @@
+ARCUM ZERO — T-103 FAIL-CLOSED OWNER CONFIDENTIAL-HOST MODE
+UTC date: 2026-11-18
+PR #4 draft; base main b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+MOTIVATION
+T-096 showed encrypted object function inside a Debian 6.1 VM. It did NOT
+show the OUTER VPS host is unable to read guest RAM. Authentic broker
+identity pins, software measurements, BPF LSM seals, AppArmor, Landlock,
+memfd_secret and Firecracker jailer are not a hardware privacy boundary
+against a malicious hypervisor/provider root.
+
+IMPLEMENTED — T-103 OWNER CLI
+src/owner.c accepts --require-host-confidential as an explicit option,
+independent of option ordering. Before releasing a key, reading a private
+credential, opening an object, or connecting to a broker:
+  auth-unlock, auth-put, auth-get, unlock
+  -> return exit 77 with explicit message:
+     BLOCKED host-confidential release: independent SEV-SNP/TDX
+     attestation and session-bound key release are not implemented
+The flag on keygen/selftest/auth-status is rejected as invalid (exit 2),
+to avoid an operator inferring that an unrelated successful command was
+host-confidential. Without flag, existing lab/non-host-confidential
+behavior remains unchanged.
+This is a *protection against false capability claims*, not a TEE
+implementation nor protection for operations without the opt-in flag.
+
+IMPLEMENTED — REMOTE OWNER LAUNCHERS
+scripts/owner-remote-object.sh and scripts/owner-remote-unlock.sh accept
+--require-host-confidential, but fail with exit 77 immediately after
+parsing and BEFORE checking owner credentials or launching SSH.
+They do not copy owner keys to VPS and do not claim an SSH forward is
+equivalent to memory confidentiality. This behavior allows an operator
+to fail closed when a deployment policy demands hardware attestation.
+
+TESTS ADDED / WIRED
+tests/owner-host-confidential-gate-test.sh:
+  Actual full linked bin/arcum-owner binary must reject four release
+  commands and a leading flag (5 cases), plus 3 non-release commands
+  reject that flag (total 8 fail-closed cases). Requires full build.
+  Make target 'test-host-confidential-gate' depends on bin/arcum-owner.
+  Full tests/run-tests.sh executes it after 'make all'.
+tests/owner-remote-object-test.sh:
+  Adds signed PUT and GET --require-host-confidential cases; checks
+  exit 77 and no SSH-stub invocation, owner-stub invocation, or output.
+tests/owner-remote-unlock-test.sh:
+  Adds --require-host-confidential case, checks exit 77 and that neither
+  SSH stub nor owner stub was invoked.
+Existing normal positive remote owner tests remain in place.
+The two remote stub suites are wired to portable and full runners.
+
+STATUS / HONEST LIMITATION
+The exact GitHub files were updated and their syntax/argument location
+reviewed through the connected repository. The COMPLETE built arcum-owner
+test, shell launcher integration tests and full repository test suite
+WERE NOT RUN IN THIS ENVIRONMENT, because the private repo could not be
+cloned locally over DNS and its full linked owner binary is unavailable.
+Do not promote these new test scripts to runtime PASS.
+Earlier T-101/102 safe classifiers ran locally and passed 84/84; those
+tests are separate from T-103 and do not test hardware attestation.
+No Debian T-098/T-099 guest run occurred here.
+
+NEXT RELEASE REQUIREMENT
+Implement owner-controlled AMD SEV-SNP / Intel TDX attestation against
+a genuine quote and trusted endorsement chain, challenge/nonce and
+ephemeral key binding, approved guest measurement, TCB/revocation
+policy, then enforce that gate before releasing secrets.
+Until that exists, an explicit HOST-CONFIDENTIAL request MUST FAIL.
+PRODUCTION VPS HOST-CONFIDENTIAL STATUS: NOT VERIFIED / NOT SUPPORTED.
