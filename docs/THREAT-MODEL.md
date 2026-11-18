@@ -1,5 +1,13 @@
 # Threat model
 
+## T-071: signed object GET does not prove host-root confidentiality
+
+T-070 showed a signed UNLOCK to KEY_HELD with AppArmor enforce and denied guest-root ptrace. It did not show that the in-memory DEK was safe *during* an authenticated GET or that a different external host could not trace the outer QEMU process. T-071 adds bounded owner `auth-put`/`auth-get` commands, a binary GET roundtrip and wrong-pin negative control in the disposable guest. A passing future T-071 run would establish functional signed object RPC and the same in-guest root controls, **not** in-flight outer-host secrecy. Portable C and verifier tests passed locally; the full guest has NOT RUN after these changes.
+
+## T-072: root can target BPF attachment independent of frozen map state
+
+The production seal depends on live BPF LSM ptrace/task_kill links. `BPF_F_RDONLY_PROG` and `BPF_MAP_FREEZE` defend map mutation, NOT the independent kernel commands `BPF_LINK_GET_FD_BY_ID` and `BPF_LINK_DETACH` (documented at https://docs.kernel.org/userspace-api/ebpf/syscall.html). Privileged root may try to open a link by its kernel-assigned ID, detach it, and regain ptrace access. T-072's deliberately isolated PID-1 experiment tests only its OWN test link; it never targets a live broker. The presence of this API does not by itself prove the attack will succeed on the tested kernel, so do not label exposure until a real guest result is captured. The code compiled and its non-guest guard passed; the actual destructive attack remains NOT RUN. Ordinary nested QEMU guests also do not hide memory from the outer provider-host kernel.
+
 ## Short positive send is not a complete lab response (T-069)
 
 A single Unix SOCK_STREAM `send()` can return fewer bytes than requested. The old unauthenticated lab broker path accepted any nonnegative count as success, potentially truncating large plaintext-hex GET results. T-069 sends until complete or fails on zero/error, while preserving the already-correct authenticated production framing. Exact unit tests passed ASan/UBSan; no live large-payload broker test ran. No confidentiality improvement is claimed for plaintext lab traffic or post-arm host root.
