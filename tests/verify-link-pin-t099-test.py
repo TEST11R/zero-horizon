@@ -54,7 +54,7 @@ check(record("EXPOSED_ROOT_UNPINNED_LINKS", sealed_ptrace_errno=22), 1, "baselin
 check(record("EXPOSED_ROOT_UNPINNED_LINKS", pin_errno=1), 1, "baseline")
 check(record("EXPOSED_ROOT_UNPINNED_LINKS", owner_close_errno=1), 1, "baseline")
 check(record("EXPOSED_ROOT_UNPINNED_LINKS", pinned_ptrace_errno=0), 1, "pinned-state")
-check(record("EXPOSED_ROOT_UNPINNED_LINKS", pinned_link_lookup_errno=2), 1, "lookup not established")
+check(record("EXPOSED_ROOT_UNPINNED_LINKS", pinned_link_lookup_errno=2), 1, "BOTH")
 check(record("EXPOSED_ROOT_UNPINNED_LINKS", link_id=True), 1, "numeric")
 check(record("UNKNOWN"), 1, "unknown")
 check(record("EXPOSED_ROOT_UNPINNED_LINKS") * 2, 1, "multiple")
