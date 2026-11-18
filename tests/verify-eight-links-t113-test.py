@@ -30,7 +30,8 @@ def evidence(before=None, after=None, before_errno=None, after_errno=None,
     }
     result = {
         "verdict": verdict, "link_id": 101, "kill_link_id": 102,
-        "post_ptrace_errno": 1, "unlink_errno": 1, "mount_errno": 1,
+        "post_ptrace_errno": 1, "unlink_errno": 1, "rename_errno": 1, "rmdir_errno": 1,
+        "preseal_rename_errno": 0, "preseal_rmdir_errno": 0, "mount_errno": 1,
         "umount_errno": 1, "umount2_errno": 1, "detach_errno": 1,
     }
     result.update(attacks or {})
@@ -79,6 +80,11 @@ expect(evidence(after_program_ids=[201, 202, 0, 204, 205, 206, 207, 208],
                 after_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 77, "INCONCLUSIVE")
 expect(evidence(after_program_ids=[201, 202, 0, 204, 205, 206, 207, 208],
                 after_id_lookup_errno=[0, 0, 13, 0, 0, 0, 0, 0]), 1, "deny-unlink")
+expect(evidence(attacks={"preseal_rename_errno": 13}), 1, "preseal rename/rmdir")
+expect(evidence(attacks={"preseal_rmdir_errno": 13}), 1, "preseal rename/rmdir")
+expect(evidence(attacks={"rename_errno": 95}), 77, "INCONCLUSIVE")
+expect(evidence(attacks={"rmdir_errno": 95}), 77, "INCONCLUSIVE")
+expect(evidence(after_checked=False, attacks={"rename_errno": 0}), 1, "privileged mutation succeeded")
 expect(evidence(before_checked=False), 77, "BLOCKED")
 expect(evidence(before_checked=False, verdict="EXPOSED_LINK_GONE"), 1, "underlying")
 expect(evidence(after_checked=False, attacks={"unlink_errno": 0}), 1, "privileged mutation succeeded")
