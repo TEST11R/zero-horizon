@@ -56,6 +56,10 @@ stop_daemon() {
 # The destructive BPF LINK_DETACH negative control is intentionally NOT
 # executed by the normal suite. It must be PID 1 in a separate disposable
 # guest and is blocked with exit 77 on an ordinary host.
+echo "== T-103 no release to unverified host-confidential broker =="
+bash "$ROOT/tests/owner-host-confidential-gate-test.sh" | grep -q "PASS T-103 owner confidential-host gate: 8"
+pass "T-103 owner host-confidential mode denies all unsupported release paths before side effects"
+
 echo "== fail-closed T-071 sealed guest evidence verification =="
 python3 "$ROOT/tests/verify-guest-t071-test.py" | grep -q "PASS guest T-071 verifier"
 pass "missing guest logs cannot be mistaken for a sealed GET security PASS"
