@@ -64,8 +64,35 @@ int main(void) {
           "symlink destination not replaced");
     CHECK(arcum_owner_read_key32(path,decoded,1)==0 &&
           memcmp(decoded,key,32)==0,"symlink target unchanged");
-    CHECK(unlink(alternative)==0 && unlink(path)==0 &&
-          rmdir(dir)==0,"cleanup");
-    puts("PASS keygen new-only output: no-clobber, mode 0600, full fsync and injected failures");
+    CHECK(unlink(alternative)==0 && unlink(path)==0,
+          "cleanup original key fixtures");
+
+    /* An existing directory may be group/world writable. mkdir_p(...,0700)
+     * does NOT fix its permissions: refuse to create identity in it. */
+    char shared[512], shared_key[512], parent_link[512], link_key[512];
+    CHECK(snprintf(shared,sizeof shared,"%s/shared",dir)<
+          (int)sizeof shared,"shared path");
+    CHECK(snprintf(shared_key,sizeof shared_key,"%s/shared/key",dir)<
+          (int)sizeof shared_key,"shared key path");
+    CHECK(snprintf(parent_link,sizeof parent_link,"%s/link-parent",dir)<
+          (int)sizeof parent_link,"linked directory");
+    CHECK(snprintf(link_key,sizeof link_key,"%s/link-parent/key",dir)<
+          (int)sizeof link_key,"linked key path");
+    CHECK(mkdir(shared,0700)==0 && chmod(shared,0777)==0,
+          "make existing unsafe owner directory");
+    calls=0;fail_at=0;
+    CHECK(arcum_owner_write_new_key32(shared_key,key)!=0,
+          "world-writable owner directory refused");
+    CHECK(calls==0 && access(shared_key,F_OK)!=0,
+          "unsafe parent does not create or sync keyfile");
+    CHECK(chmod(shared,0700)==0 && rmdir(shared)==0,
+          "restore and remove unsafe directory");
+    CHECK(symlink(dir,parent_link)==0,"create symlinked parent");
+    CHECK(arcum_owner_write_new_key32(link_key,key)!=0,
+          "symlinked key parent refused");
+    CHECK(access(link_key,F_OK)!=0 &&
+          unlink(parent_link)==0 && rmdir(dir)==0,
+          "no key written through parent symlink");
+    puts("PASS keygen new-only output: no-clobber, mode 0600, private parent, fsync failures");
     return 0;
 }
