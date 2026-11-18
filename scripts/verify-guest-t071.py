@@ -30,12 +30,14 @@ def check(text):
     requirements = {
         "guest KVM": g.get("devkvm") is True,
         "production arming": g.get("arm") == 0,
-        "sealed and KEY_HELD": "state=KEY_HELD" in g.get("state", "")
-            and "seal=sealed" in g.get("state", ""),
+        "sealed and KEY_HELD": isinstance(g.get("state"), str)
+            and "state=KEY_HELD" in g["state"]
+            and "seal=sealed" in g["state"],
         "AppArmor enforcing": g.get("apparmor_enforce") is True
             and g.get("apparmor_current") == "arcum-broker (enforce)",
         "plaintext production denied": g.get("plain") == 0
-            and "owner-channel-required" in g.get("plain_resp", ""),
+            and isinstance(g.get("plain_resp"), str)
+            and "owner-channel-required" in g["plain_resp"],
         "wrong pin denied at unlock": isinstance(g.get("badpin"), int)
             and g["badpin"] != 0,
         "exact signed UNLOCK": g.get("unlock") == 0,
