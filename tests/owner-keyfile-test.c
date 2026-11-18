@@ -14,6 +14,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+extern int __real_close(int fd);
+static int fail_close_at, close_calls;
+int __wrap_close(int fd) {
+    if (fail_close_at && ++close_calls == fail_close_at) {
+        (void)__real_close(fd);
+        errno = EIO;
+        return -1;
+    }
+    return __real_close(fd);
+}
+
 #define CHECK(c,m) do { if (!(c)) { \
     fprintf(stderr,"FAIL keyfile %s line %d errno=%d\n",m,__LINE__,errno); \
     return 1; } } while(0)
@@ -92,6 +103,14 @@ int main(void) {
     CHECK(chmod(dir,0700)==0,"restore directory privacy");
     CHECK(arcum_owner_read_key32(path,key,1)==0,
           "private canonical parent recovered after denial");
+    /* T-081: failures while closing each traversed parent/file descriptor
+     * must reject the key and clear the caller output (red before fix). */
+    for (int step = 1; step <= 4; step++) {
+        fail_close_at = step;
+        close_calls = 0;
+        CHECK(denied(path,1),"injected directory/file close failure rejected");
+        fail_close_at = 0;
+    }
     CHECK(denied("/does/not/exist/arcum-owner.key",1),"missing file rejected");
     CHECK(unlink(path)==0 && rmdir(dir)==0,"cleanup");
     puts("PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error");
