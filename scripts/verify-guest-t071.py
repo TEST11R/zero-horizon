@@ -41,7 +41,7 @@ def check(text):
             and isinstance(g.get("plain_resp"), str)
             and "owner-channel-required" in g["plain_resp"],
         "wrong pin denied at unlock": type(g.get("badpin")) is int
-            and g["badpin"] != 0,
+            and 1 <= g["badpin"] <= 125,
         "exact signed UNLOCK": type(g.get("unlock")) is int and g["unlock"] == 0,
         "ptrace denied": type(g.get("attach")) is int
             and g["attach"] != 0,
@@ -54,7 +54,7 @@ def check(text):
         "authenticated sealed GET": type(o.get("sealed_get")) is int and o["sealed_get"] == 0,
         "binary and permissions verified": o.get("object_equal") is True,
         "wrong pin GET denied": type(o.get("badpin_get")) is int
-            and o["badpin_get"] != 0,
+            and 1 <= o["badpin_get"] <= 125,
     }
     failures = [name for name, ok in requirements.items() if not ok]
     if failures:
