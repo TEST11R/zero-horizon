@@ -235,7 +235,8 @@ static int root_read_proc(pid_t target,const char *suffix) {
     unsigned char b=0;
     ssize_t got;
     do { got=read(fd,&b,1); } while(got<0 && errno==EINTR);
-    int err=got<0?errno:0;
+    /* An empty read is not proof root inspected process bytes. */
+    int err=got<0?errno:(got==0?ENODATA:0);
     if(close(fd)!=0 && err==0)err=errno;
     return err;
 }
