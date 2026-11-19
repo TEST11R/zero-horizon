@@ -1,9 +1,63 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-117)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-118)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-118 — prove what a CLEAN later guest-root process can discover
+
+**Implemented; real Debian guest NOT YET BOOTED.** T-117 had used
+a fork of PID1, so the observer inherited the seal owner's memory
+and open descriptors. T-118 now forks AFTER arming the eight LSM
+hooks, **closes every inherited descriptor above fd 3 with
+`close_range(4, UINT_MAX, 0)` (fail closed if unavailable)**,
+and uses `execve("/init", ..., fixed minimal environment)`.
+Only the errno-only reporting pipe on fd 3 survives. The
+observer checks parent PID1, UID 0 and the disposable boot marker;
+all destructive operations remain in the separately guarded
+PID1-only path.
+
+The clean-exec, unenrolled root process tries **three distinct
+visibility surfaces** without retaining BPF descriptors or logging
+process data:
+
+- `/proc` protected PID listing, one discarded status byte,
+  `task`/`fd` directories and executable link;
+- `readdir("/sys/fs/bpf/arcum")` to count eight known pin names,
+  plus read-only `BPF_OBJ_GET` for the exact Arcum ptrace pin;
+- `BPF_LINK_GET_NEXT_ID` and `BPF_LINK_GET_FD_BY_ID` to discover
+  and briefly open a kernel-wide link **without a supplied ID**.
+  The enumerated link may not necessarily belong to Arcum.
+
+A successful `BPF_LINK_GET_NEXT_ID` coupled with a never-attempted
+FD open is contradictory, not visibility evidence. The new verifier
+requires `fresh_exec_process:true`, a live protected child, and
+independent proof of retained Arcum link/program identities. It
+reports any confirmed access as `VISIBLE/1`, not a plaintext
+or owner-key leak. No confirmed access is `BLOCKED/INCONCLUSIVE/77`,
+**never a non-enumeration security PASS**.
+
+**Actually executed locally:** The exact GitHub Python verifier
+and adversarial test files were reconstructed and matched by
+`git hash-object`. A synthetic inconsistent BPF enumeration/open
+fixture initially failed; corrected pairing and reran **40/40
+T-118 typed classifier controls PASS**. Independently, **27/27
+T-116 controls PASS**, including the original two-line real Debian
+T-115 witness, which returns `VISIBLE T-116` exit 1 for all eight
+*known* pins. Combined **67/67 source-backed Python checks PASS**.
+Only a focused local GCC header smoke confirmed the
+`__NR_close_range` constant; the full C guest was **NOT compiled**.
+Fourteen mock-QEMU modes are wired but **NOT executed here**.
+
+**Decisive missing evidence:** reboot the rebuilt T-118 harness
+inside a fresh disposable Debian 6.1 QEMU VM; retain raw
+`ROOT_DISCOVERY_RESULT` and all three independent verification
+logs. This is still not the production KVM-backed broker T-107/T-108
+experiment or outer-host RAM confidentiality.
+
+Evidence:
+`tryouts/2026-11-18/guest-t118-exec-root-preflight.log`.
 
 ## T-116/T-117 — retaining BPF hooks does NOT make workers invisible
 
@@ -44,9 +98,11 @@ or retained. The trusted PID1 parent checks the protected child
 is alive, collects fixed-size errno-only IPC and validates the
 observer's successful exit.
 
-The observer is separate from PID1, which is stronger than the
-older self-inspection, but `fork` inherits a copy of PID1 memory;
-this is **not a fresh login or independent credential boundary**.
+**Historical T-117 limitation (superseded by T-118):** A bare fork
+would inherit PID1 memory. T-118 now closes inherited FDs and execs
+a clean process image with a fixed environment before probing.
+This is a later root process in the same guest, not a remote login
+or a hostile external hypervisor.
 `ROOT_DISCOVERY_RESULT` requires
 `separate_root_process=true`; the new verifier returns VISIBLE/1
 on confirmed metadata access after corroborating a retained seal,
@@ -58,9 +114,10 @@ now preserves three independent verdicts: T-112 mutation attempts,
 T-113/114 eight pinned-link identities, and T-117 proc/bpffs
 visibility. Any confirmed failure of the claimed non-enumeration
 property is surfaced separately; a successful ptrace denial cannot
-hide it. The safe Python fixtures and fake-QEMU cases are committed,
-but were **NOT executed in this environment**. The real T-117
-Debian guest is **NOT RUN**.
+hide it. The T-116 and T-118 exact-source Python controls have
+now executed and passed (27 + 40). The 14 fake-QEMU runner modes
+are committed but NOT EXECUTED locally. The clean-exec real guest
+boot is still NOT RUN.
 
 **Builder reproduction, disposable guest only:**
 
