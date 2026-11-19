@@ -44,6 +44,7 @@ static int g_inventory_missing, g_inventory_changed, g_inventory_unknown;
 /* T-117: read-only guest-root inspection of a protected child and
  * Arcum's pinned link directory. Never print process or link contents. */
 static int g_root_checked=0, g_root_child_alive=0, g_root_pin_found=0;
+static int g_root_separate=0;
 static int g_root_pid_enum=-1,g_root_status=-1,g_root_task=-1;
 static int g_root_fd=-1,g_root_exe=-1,g_root_pin_dir=-1;
 
@@ -110,11 +111,13 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_id_errors[i]);
     printf("]}\n");
     printf("ROOT_DISCOVERY_RESULT {\"checked\":%s,\"protected_child_alive\":%s,"
+           "\"separate_root_process\":%s,"
            "\"pid_enum_errno\":%d,\"status_read_errno\":%d,"
            "\"task_dir_errno\":%d,\"fd_dir_errno\":%d,"
            "\"exe_link_errno\":%d,\"pin_dir_enum_errno\":%d,"
            "\"arcum_pin_names_found\":%d}\n",
            g_root_checked?"true":"false",g_root_child_alive?"true":"false",
+           g_root_separate?"true":"false",
            g_root_pid_enum,g_root_status,g_root_task,g_root_fd,g_root_exe,
            g_root_pin_dir,g_root_pin_found);
     fflush(stdout);
@@ -286,19 +289,61 @@ static int root_pins_enumerated(void) {
     g_root_pin_found=count;
     return err;
 }
+/* The observer is a fresh, separate UID-0 PID forked AFTER seal.
+ * It is not in arcum_seal_add_pid's protected set. This is stronger
+ * than inspection by the trusted PID1 that installed the hooks, but
+ * fork still inherits a copy of PID1 memory; it is NOT proof about
+ * a separately exec'd new login or the outer hypervisor. */
+struct root_observation {
+    int pid_enum,status,task,fd,exe,pin_dir,pin_count;
+};
 static void probe_root_visibility(pid_t protected_child) {
-    /* Only a live child protected by arcum_seal_add_pid qualifies.
-     * waitpid WNOHANG here is read-only when the child remains alive. */
     int status=0;
+    if(waitpid(protected_child,&status,WNOHANG)!=0)return;
+    int ipc[2];
+    if(pipe(ipc)!=0)return;
+    pid_t adversary=fork();
+    if(adversary<0) {
+        (void)close(ipc[0]); (void)close(ipc[1]);
+        return;
+    }
+    if(adversary==0) {
+        (void)close(ipc[0]);
+        struct root_observation obs;
+        obs.pid_enum=root_pid_listed(protected_child);
+        obs.status=root_read_proc(protected_child,"status");
+        obs.task=root_list_proc_dir(protected_child,"task");
+        obs.fd=root_list_proc_dir(protected_child,"fd");
+        obs.exe=root_exe_link(protected_child);
+        obs.pin_dir=root_pins_enumerated();
+        obs.pin_count=g_root_pin_found;
+        ssize_t wrote;
+        do { wrote=write(ipc[1],&obs,sizeof obs); }
+        while(wrote<0 && errno==EINTR);
+        (void)close(ipc[1]);
+        _exit(wrote==(ssize_t)sizeof obs?0:105);
+    }
+    (void)close(ipc[1]);
+    struct root_observation obs;
+    ssize_t got;
+    do { got=read(ipc[0],&obs,sizeof obs); }
+    while(got<0 && errno==EINTR);
+    (void)close(ipc[0]);
+    int child_status=0;
+    if(waitpid(adversary,&child_status,0)!=adversary ||
+       !WIFEXITED(child_status) || WEXITSTATUS(child_status)!=0 ||
+       got!=(ssize_t)sizeof obs)return;
     if(waitpid(protected_child,&status,WNOHANG)!=0)return;
     g_root_child_alive=1;
     g_root_checked=1;
-    g_root_pid_enum=root_pid_listed(protected_child);
-    g_root_status=root_read_proc(protected_child,"status");
-    g_root_task=root_list_proc_dir(protected_child,"task");
-    g_root_fd=root_list_proc_dir(protected_child,"fd");
-    g_root_exe=root_exe_link(protected_child);
-    g_root_pin_dir=root_pins_enumerated();
+    g_root_separate=1;
+    g_root_pid_enum=obs.pid_enum;
+    g_root_status=obs.status;
+    g_root_task=obs.task;
+    g_root_fd=obs.fd;
+    g_root_exe=obs.exe;
+    g_root_pin_dir=obs.pin_dir;
+    g_root_pin_found=obs.pin_count;
 }
 
 static int detach_link(uint32_t id) {
