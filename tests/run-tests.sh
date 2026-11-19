@@ -128,7 +128,7 @@ python3 "$ROOT/tests/verify-bpf-visibility-t108-test.py" | grep -q "PASS T-108 B
 pass "T-108 BPF map/link discovery and Arcum pin visibility are distinct from secret access"
 python3 "$ROOT/tests/verify-known-pins-t116-test.py" | grep -q "PASS T-116 real-evidence known-pin visibility classifier: 27"
 pass "T-116 Debian guest-root access to all eight known BPF link pin paths is non-enumeration exposure"
-python3 "$ROOT/tests/verify-root-discovery-t117-test.py" | grep -q "PASS T-117 root process and bpffs enumeration evidence: 37"
+python3 "$ROOT/tests/verify-root-discovery-t117-test.py" | grep -q "PASS T-117 root process and bpffs enumeration evidence: 40"
 pass "T-117 protected child proc and pin-name exposure cannot be masked by ptrace denials"
 python3 "$ROOT/tests/verify-eight-links-t113-test.py" | grep -q "PASS T-113 eight-link identity verifier: 79"
 pass "T-113 all eight pinned LSM hooks retain exact identities after root attacks or report exposure"
