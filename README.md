@@ -45,7 +45,11 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, forty-eighth implementation revision (eight-link identity and rename/rmdir on Debian 6.1)
+## Checkpoint — 2026-11-18, forty-ninth implementation revision (Debian root BPF pin visibility and protected-child enumeration test)
+
+- **T-116 — observed after-seal known BPF pin visibility in real Debian:** T-115's actual 6.1 disposable guest serial shows PID1 root successfully reopened all eight pinned LSM BPF links by known bpffs path after arming and closing owner-held FDs (`after_errno=[0,0,0,0,0,0,0,0]`). All link and program IDs remained unchanged, and ptrace was still denied. **This establishes metadata visibility of those known paths, not protected process discovery or plaintext leakage.** The observing PID1 was the original seal owner. Exact raw witness records are in `tests/fixtures/guest-t115-known-pins.txt` and the source log `tryouts/2026-11-18/guest-t115-debian/serial.log`.
+- **T-117 — separate post-seal root observer experiment implemented, NOT RUN:** In the same disposable guest retain harness, a new UID-0 process is forked **after seal** and attempts read-only enumeration of the enrolled protected child through `/proc` and all eight Arcum pin names through bpffs `readdir`. The parent collects errno-only IPC, confirms the child remains alive and emits `ROOT_DISCOVERY_RESULT` without logging any process contents. A forked root process inherits some PID1 state, so it is not equivalent to a fresh independent login. The new verifier and safe mocks are committed and wired into `make test-portable`; **the full C build and real T-117 Debian boot are not yet verified**. The production KVM-backed broker's T-107/T-108 visibility also remains NOT RUN.
+
 
 - **Other builder:** `engineering/t113-eight-link-identity-audit` through `9a4419a` extended the disposable retain guest. It snapshots all eight pinned LSM links (link id and attached program id) before and after the attacks, and it requires preseal `rename`/`rmdir` to succeed before treating a post-arm denial as evidence. Safe Python checks were already run by that builder. The Debian boot was **NOT RUN** on their side.
 - **T-115 — same Debian `6.1.0-50-cloud-amd64` guest, QEMU TCG, no `/dev/kvm`.** Compiled `bin/arcum-link-retain-guest` from that branch and booted it as PID 1 with `arcum.link_retain_disposable=1`. Eight links pinned. Preseal ptrace, rename, and rmdir all errno 0. After arm and closing every owner link fd: unlink, mount, umount, umount2, detach, rename, and rmdir all errno 1 (`EPERM`). Post-attack ptrace errno 1. **Observed** `LINK_RETAIN_RESULT {"verdict":"RETAINED_ATTACKS_DENIED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"unlink_errno":1,"mount_errno":1,"umount_errno":1,"umount2_errno":1,"detach_errno":1,"post_ptrace_errno":1,"post_lookup_errno":0,"post_kill_lookup_errno":0,"link_id":1,"kill_link_id":2,"preseal_rename_errno":0,"preseal_rmdir_errno":0,"rename_errno":1,"rmdir_errno":1}`. `scripts/verify-link-retain-t112.py` exit 77.
@@ -204,6 +208,18 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-116 — Known pinned Arcum BPF objects were visible to the seal-owning guest root (2026-11-18)
+
+- **Target and source:** Real T-115 Debian `6.1.0-50-cloud-amd64`, QEMU TCG, disposable guest PID1; `tryouts/2026-11-18/guest-t115-debian/serial.log`.
+- **Observed:** After arming and denying ptrace/namespace mutations, `BPF_OBJ_GET` still opened all eight exact Arcum bpffs link pins; `after_errno=[0,0,0,0,0,0,0,0]`, eight link IDs and attached program IDs unchanged. The read-only opens were made by the original seal-owning PID1, not a fresh adversary.
+- **Verdict:** **VISIBLE for known pins in this limited guest context**; NOT evidence that root can enumerate unknown names, inspect the actual production broker, read its memory, or compromise the outer host. New T-116 classifier and exact two-line fixture committed; Python regression NOT RUN here.
+
+### T-117 — Separate after-seal root process tests protected-child and pin-name discoverability (2026-11-18)
+
+- **Method:** On the disposable kernel only, fork a separate root observer after arming, verify the enrolled child remains alive and probe `/proc` and `readdir` of bpffs without logging any target contents. Return independently typed `ROOT_DISCOVERY_RESULT` and a separate fail-closed visibility verdict.
+- **Observed:** **NOT RUN** on real Debian; C probe, verifier and safe mock cases are committed. No actual `ROOT_DISCOVERY_RESULT` from a new guest exists yet.
+- **Verdict:** Protected-process non-enumeration is **UNVERIFIED**. Retaining all eight BPF links is not the same property as hiding the process from guest root.
 
 ### T-115 — Rename, rmdir, and all eight link/program identities (2026-11-18)
 
