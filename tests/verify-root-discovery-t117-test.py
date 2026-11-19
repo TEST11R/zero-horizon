@@ -13,8 +13,10 @@ checks = 0
 
 def log(probes=None, flags=None, inventory=None, attack=None):
     p = dict(checked=True, protected_child_alive=True, separate_root_process=True,
+             fresh_exec_process=True,
              pid_enum_errno=13, status_read_errno=13, task_dir_errno=13,
              fd_dir_errno=13, exe_link_errno=13, pin_dir_enum_errno=13,
+             known_pin_open_errno=13, link_list_errno=13, link_open_errno=-1,
              arcum_pin_names_found=0)
     p.update(probes or {})
     p.update(flags or {})
@@ -47,6 +49,14 @@ test(log(probes={"pin_dir_enum_errno":0,"arcum_pin_names_found":8}),1,"arcum_pin
 test(log(probes={"status_read_errno":0, "task_dir_errno":-1}),1,"status_read_errno")
 test(log(flags={"checked":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
 test(log(flags={"separate_root_process":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
+test(log(flags={"fresh_exec_process":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
+test(log(probes={"known_pin_open_errno":0}),1,"known_pin_open_errno")
+test(log(probes={"link_list_errno":0,"link_open_errno":0}),1,"link_list_errno")
+test(log(probes={"link_list_errno":0,"link_open_errno":13}),1,"link_list_errno")
+test(log(probes={"link_list_errno":0,"link_open_errno":-1}),1,"contradictory")
+test(log(probes={"link_list_errno":13,"link_open_errno":0}),1,"contradictory")
+test(log(probes={"known_pin_open_errno":-2}),1,"negative errno")
+test(log(probes={"known_pin_open_errno":True}),1,"typed")
 test(log(flags={"protected_child_alive":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
 test(log(attack={"owner_close_errno":13},probes={"pid_enum_errno":0}),77,"BLOCKED")
 test(log(attack={"sealed_ptrace_errno":0},probes={"pid_enum_errno":0}),77,"BLOCKED")
