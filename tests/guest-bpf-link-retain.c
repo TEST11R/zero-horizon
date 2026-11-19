@@ -386,10 +386,14 @@ static void probe_root_visibility(pid_t protected_child) {
         _exit(107);
 #endif
         snprintf(outfd,sizeof outfd,"%d",3);
-        /* /init is the static guest binary; successful exec replaces
-         * the inherited address space and keeps ONLY the report pipe. */
-        execl("/init","arcum-t118-root-observer","--t118-observer",
-              target,outfd,(char *)NULL);
+        /* /init is static. Reset BOTH inherited address space and
+         * the parent's environment; only a minimal fixed env and
+         * the reporting pipe survive. No owner key/LSM link fd is
+         * handed to the adversarial process. */
+        char *const av[]={"arcum-t118-root-observer","--t118-observer",
+                          target,outfd,NULL};
+        char *const envp[]={"PATH=/bin","LANG=C",NULL};
+        execve("/init",av,envp);
         _exit(106);
     }
     (void)close(ipc[1]);
