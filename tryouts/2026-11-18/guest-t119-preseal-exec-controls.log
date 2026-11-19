@@ -75,16 +75,26 @@ Four cases:
   skip close_range -> child detects inherited owner sentinel fd
   skip stdio close -> child detects inherited fd 0/1/2
   inherit parent environment -> child detects owner sentinel env
-Ran GCC AND Clang with:
-  -std=c11 -Wall -Wextra -Werror -Wpedantic -O2
+Ran GCC AND Clang with the exact Makefile feature flag:
+  -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Wpedantic -O2
   Both binaries PASS each of 4 cases => 8 actual executions.
   Exact GitHub C blob equals local compiled source:
-    a1c7f1eeeca17c9c10443bba2a676a11fe07f6ac
+    327e968f77e2acbf2bf7762380c5caef0a4974f3
   Local source SHA256:
-    8a7daa4a05c829df41474f0290f4f9c0825b38c26a0d8b4d42b9b746a76f7a8e
+    79ac3137fd3b945fb2f234d012fe4f42a3bfb163fd24e841ea6a599f2eeb9da2
   The new safe C target compiles under Makefile 'all' and
   'test-portable', and tests/run-tests.sh executes it.
   Native full Makefile with private repo NOT EXECUTED here.
+
+SAFE CI ATTEMPT (NO JOB STEPS)
+  GitHub Actions run 44467088771 on draft branch:
+  https://github.com/TEST11R/arcum-zero/actions/runs/44467088771
+  Ubuntu 22.04 and 24.04 jobs both finished failure with
+  steps=[], no checkout/make/compiler or test output.
+  This is UNKNOWN for the complete repository, NOT a source-level
+  compile error and NOT a security PASS.
+  Corrected the native test's _GNU_SOURCE feature guard after
+  the CI trigger; exact local GCC/Clang recompiles PASS.
 
 SAFE MOCK QEMU HARNESS (NOT RUN)
   tests/disposable-link-runner-test.sh now configures 16 modes,
