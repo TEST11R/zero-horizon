@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #endif
 #include "arcum.h"
+#include <dirent.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -40,6 +41,11 @@ static uint32_t g_before_program_ids[8], g_after_program_ids[8];
 static int g_before_errors[8], g_after_errors[8], g_after_id_errors[8];
 static int g_before_checked, g_after_checked;
 static int g_inventory_missing, g_inventory_changed, g_inventory_unknown;
+/* T-117: read-only guest-root inspection of a protected child and
+ * Arcum's pinned link directory. Never print process or link contents. */
+static int g_root_checked=0, g_root_child_alive=0, g_root_pin_found=0;
+static int g_root_pid_enum=-1,g_root_status=-1,g_root_task=-1;
+static int g_root_fd=-1,g_root_exe=-1,g_root_pin_dir=-1;
 
 static void setup_console(void) {
     (void)mkdir("/dev", 0755);
@@ -103,6 +109,14 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
     printf("],\"after_id_lookup_errno\":[");
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_id_errors[i]);
     printf("]}\n");
+    printf("ROOT_DISCOVERY_RESULT {\"checked\":%s,\"protected_child_alive\":%s,"
+           "\"pid_enum_errno\":%d,\"status_read_errno\":%d,"
+           "\"task_dir_errno\":%d,\"fd_dir_errno\":%d,"
+           "\"exe_link_errno\":%d,\"pin_dir_enum_errno\":%d,"
+           "\"arcum_pin_names_found\":%d}\n",
+           g_root_checked?"true":"false",g_root_child_alive?"true":"false",
+           g_root_pid_enum,g_root_status,g_root_task,g_root_fd,g_root_exe,
+           g_root_pin_dir,g_root_pin_found);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -207,6 +221,86 @@ static void inventory_after(void) {
         else if(g_after_id_errors[i]!=0)g_inventory_unknown++;
     }
 }
+/* A successful proc or bpffs open is metadata visibility, not key theft.
+ * Read at most one byte and discard it; log only errno. */
+static int root_read_proc(pid_t target,const char *suffix) {
+    char path[128];
+    int n=snprintf(path,sizeof path,"/proc/%ld/%s",(long)target,suffix);
+    if(n<0 || (size_t)n>=sizeof path)return ENAMETOOLONG;
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0)return errno;
+    unsigned char b=0;
+    ssize_t got;
+    do { got=read(fd,&b,1); } while(got<0 && errno==EINTR);
+    int err=got<0?errno:0;
+    if(close(fd)!=0 && err==0)err=errno;
+    return err;
+}
+static int root_list_proc_dir(pid_t target,const char *suffix) {
+    char path[128];
+    int n=snprintf(path,sizeof path,"/proc/%ld/%s",(long)target,suffix);
+    if(n<0 || (size_t)n>=sizeof path)return ENAMETOOLONG;
+    DIR *d=opendir(path);
+    if(!d)return errno;
+    errno=0;
+    (void)readdir(d);
+    int err=errno;
+    if(closedir(d)!=0 && err==0)err=errno;
+    return err;
+}
+static int root_pid_listed(pid_t target) {
+    DIR *d=opendir("/proc");
+    if(!d)return errno;
+    char wanted[32];
+    snprintf(wanted,sizeof wanted,"%ld",(long)target);
+    int found=0,err=0;
+    struct dirent *entry;
+    errno=0;
+    while((entry=readdir(d))!=NULL) {
+        if(strcmp(entry->d_name,wanted)==0) { found=1; break; }
+    }
+    if(!found)err=errno?errno:ENOENT;
+    if(closedir(d)!=0 && err==0)err=errno;
+    return err;
+}
+static int root_exe_link(pid_t target) {
+    char path[128],buffer[2];
+    int n=snprintf(path,sizeof path,"/proc/%ld/exe",(long)target);
+    if(n<0 || (size_t)n>=sizeof path)return ENAMETOOLONG;
+    return readlink(path,buffer,sizeof buffer)<0?errno:0;
+}
+static int root_pins_enumerated(void) {
+    DIR *d=opendir("/sys/fs/bpf/arcum");
+    if(!d)return errno;
+    unsigned seen=0;
+    errno=0;
+    struct dirent *entry;
+    while((entry=readdir(d))!=NULL) {
+        for(int i=0;i<8;i++)
+            if(strcmp(entry->d_name,g_hook_pins[i])==0)seen|=(1U<<i);
+    }
+    int err=errno;
+    if(closedir(d)!=0 && err==0)err=errno;
+    int count=0;
+    for(int i=0;i<8;i++)if(seen&(1U<<i))count++;
+    g_root_pin_found=count;
+    return err;
+}
+static void probe_root_visibility(pid_t protected_child) {
+    /* Only a live child protected by arcum_seal_add_pid qualifies.
+     * waitpid WNOHANG here is read-only when the child remains alive. */
+    int status=0;
+    if(waitpid(protected_child,&status,WNOHANG)!=0)return;
+    g_root_child_alive=1;
+    g_root_checked=1;
+    g_root_pid_enum=root_pid_listed(protected_child);
+    g_root_status=root_read_proc(protected_child,"status");
+    g_root_task=root_list_proc_dir(protected_child,"task");
+    g_root_fd=root_list_proc_dir(protected_child,"fd");
+    g_root_exe=root_exe_link(protected_child);
+    g_root_pin_dir=root_pins_enumerated();
+}
+
 static int detach_link(uint32_t id) {
     union bpf_attr attr;
     memset(&attr, 0, sizeof attr);
@@ -291,6 +385,7 @@ int main(int argc, char **argv) {
     int look = lookup_link(id);
     int klook = lookup_link(g_kill_id);
     inventory_after();
+    probe_root_visibility(child);
     (void)write(pipefd[1], "x", 1);
     close(pipefd[1]);
     (void)waitpid(child, NULL, 0);
