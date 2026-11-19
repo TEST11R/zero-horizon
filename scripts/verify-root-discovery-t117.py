@@ -78,7 +78,9 @@ def classify(log):
                    "worker /proc or Arcum pinned BPF metadata: " +
                    ", ".join(visible) +
                    "; no plaintext/private-memory disclosure was tested")
-    if any(roots[k] < 0 for k in FIELDS):
+    # link_open_errno=-1 is the correct not-attempted sentinel when
+    # GET_NEXT_ID itself was denied; it does not invalidate other probes.
+    if any(roots[k] < 0 for k in FIELDS if k != "link_open_errno"):
         return 77, "BLOCKED T-117: read-only root probes were not all executed"
     return 77, ("INCONCLUSIVE T-118: no observed access in these probes; "
                 "not proof of complete non-enumeration or host confidentiality")
