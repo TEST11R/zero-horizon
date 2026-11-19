@@ -13,7 +13,11 @@ checks = 0
 
 def log(probes=None, flags=None, inventory=None, attack=None):
     p = dict(checked=True, protected_child_alive=True, separate_root_process=True,
-             fresh_exec_process=True,
+             fresh_exec_process=True, observer_fd_clean=True,
+             preseal_root_checked=True,
+             preseal_pid_enum_errno=0, preseal_status_read_errno=0,
+             preseal_task_dir_errno=0, preseal_fd_dir_errno=0,
+             preseal_exe_link_errno=0,
              pid_enum_errno=13, status_read_errno=13, task_dir_errno=13,
              fd_dir_errno=13, exe_link_errno=13, pin_dir_enum_errno=13,
              known_pin_open_errno=13, link_list_errno=13, link_open_errno=-1,
@@ -53,6 +57,13 @@ test(log(probes={"status_read_errno":0, "task_dir_errno":-1}),1,"status_read_err
 test(log(flags={"checked":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
 test(log(flags={"separate_root_process":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
 test(log(flags={"fresh_exec_process":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
+test(log(flags={"observer_fd_clean":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
+test(log(flags={"preseal_root_checked":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
+for name in mod.PRE_FIELDS:
+    test(log(probes={name:13, "status_read_errno":0}),77,"BLOCKED")
+test(log(probes={"preseal_status_read_errno":True}),1,"typed")
+test(log(probes={"observer_fd_clean":"true"}),1,"typed")
+test(log(probes={"preseal_root_checked":1}),1,"typed")
 test(log(probes={"known_pin_open_errno":0}),1,"known_pin_open_errno")
 test(log(probes={"link_list_errno":0,"link_open_errno":0}),1,"link_list_errno")
 test(log(probes={"link_list_errno":0,"link_open_errno":13}),1,"link_list_errno")
