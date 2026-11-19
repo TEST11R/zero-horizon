@@ -371,9 +371,23 @@ static void probe_root_visibility(pid_t protected_child) {
         (void)close(ipc[0]);
         char target[32],outfd[32];
         snprintf(target,sizeof target,"%ld",(long)protected_child);
-        snprintf(outfd,sizeof outfd,"%d",ipc[1]);
-        /* /init is the static guest binary and does not inherit the
-         * parent's process memory across successful exec. */
+        /* Do not inherit ANY open BPF/map/owner descriptor from PID1.
+         * Move the report pipe to fd 3, then require close_range()
+         * to close the entire remaining descriptor table before exec.
+         * On kernels without close_range we BLOCK rather than mislabel
+         * the observer independent. No BPF operation occurs here. */
+        if(ipc[1]!=3) {
+            if(dup2(ipc[1],3)!=3)_exit(107);
+            (void)close(ipc[1]);
+        }
+#ifdef __NR_close_range
+        if(syscall(__NR_close_range,4u,UINT_MAX,0u)!=0)_exit(107);
+#else
+        _exit(107);
+#endif
+        snprintf(outfd,sizeof outfd,"%d",3);
+        /* /init is the static guest binary; successful exec replaces
+         * the inherited address space and keeps ONLY the report pipe. */
         execl("/init","arcum-t118-root-observer","--t118-observer",
               target,outfd,(char *)NULL);
         _exit(106);
