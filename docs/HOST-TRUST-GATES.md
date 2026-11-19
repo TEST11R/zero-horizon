@@ -1,10 +1,35 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-123)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-124)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+## T-124 — pidfd, signal 0, and a pre-held BPF link fd (2026-11-19)
+
+**Real Debian guests. Not a security PASS.** `pidfd_open` has no LSM hook
+on 6.1, and a BPF link inode is `S_PRIVATE`, so `fstat` never calls the
+LSM. At arm the seal installs a seccomp filter on every userspace task
+it can stop, plus itself. The filter returns `ESRCH` for `pidfd_open`,
+`pidfd_getfd`, and signal-0 probes. Children forked afterward inherit it.
+`getpgid` and `sched_getscheduler` return `ESRCH` from the LSM. The kill
+hook stays `EPERM`: an `ESRCH` return there livelocks `kill_pid_info`
+(observed, `tryouts/2026-11-19/guest-t124-oracle-stall/`).
+
+After the change, a fresh-exec root got errno 3 for `pidfd_open`,
+`getpgid`, `sched_getscheduler`, and `kill(pid, 0)` on both the protected
+pid and an absent pid. Preseal those four were 0. The oracle verifier
+exits 77 and does not call that invisibility. A BPF link fd opened before
+arm `fstat`s with errno 9 because that fd was closed during arm. One such
+fd was closed; two tasks were blindfolded in that guest. Owner `/proc/1`
+opens stayed non-zero. `deny-inode` stayed link 9 / program 9. All
+verifiers exit 77. Evidence `tryouts/2026-11-19/guest-t124-*`. A non-zero
+signal still returns `EPERM` for a live protected pid. A fork that races
+the scan can miss the filter. Guest RAM is still visible to the outer host.
+
 ## T-121–T-123 — measured, then narrowed (2026-11-19)
+
+Superseded for `pidfd_open` and the pre-held BPF `fstat` by T-124 above.
+The record below is what those guests did before that change.
 
 **Real Debian guests. Not a security PASS.** Four draft harnesses were
 booted before and after the seal change. After it, fresh root no longer

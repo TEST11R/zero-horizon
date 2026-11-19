@@ -45,7 +45,14 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-19, fifty-third implementation revision (owner process hidden, pre-opened reads revoked)
+## Checkpoint — 2026-11-19, fifty-fourth implementation revision (pidfd and signal-0 no longer answer, pre-held link fd closed)
+
+- **What was still visible after the fifty-third revision.** On Debian `6.1.0-50-cloud-amd64`, QEMU TCG, no `/dev/kvm`: `pidfd_open` of the protected pid returned 0, and `fstat` of a BPF link fd opened before arm returned 0. `getpgid`, `sched_getscheduler`, and `kill(pid, 0)` returned `EPERM`, which is not `ESRCH`. Verifiers exit 1. Not a content read.
+- **Change:** At arm, before `sealed=1`, every other userspace task is stopped and given a seccomp filter, and the sealing task installs the same filter. It returns `ESRCH` for `pidfd_open`, `pidfd_getfd`, and signal 0 on `kill`, `tkill`, `tgkill`, and `pidfd_send_signal`. Later children inherit it. `getpgid` and `sched_getscheduler` of the owner or a protected pid return `ESRCH` from the LSM. `task_kill` stays `-EPERM`. Returning `-ESRCH` from that hook makes `kill_pid_info` retry forever while the pid exists; that livelock was observed (`tryouts/2026-11-19/guest-t124-oracle-stall/`, RCU stall in `kill_pid_info`, qemu timeout). BPF link fds held by other tasks are closed at arm. Their inodes are `S_PRIVATE`, so `inode_getattr` never runs.
+- **Same guests, relinked.** Fresh-exec root, after arm: `pidfd_open`, `getpgid`, `sched_getscheduler`, and `kill(pid, 0)` were errno 3 for the protected pid and errno 3 for an absent pid. Preseal those four were errno 0. Verifier exit 77, text says this does not prove general invisibility. Not a PASS. Evidence `tryouts/2026-11-19/guest-t124-oracle/`. The pre-opened status read and bpffs listing stayed errno 1. The pre-opened BPF link `fstat` became errno 9 (`EBADF`). One foreign bpf-link fd was closed. Two existing tasks were blindfolded. Verifier exit 77. Evidence `tryouts/2026-11-19/guest-t124-preopen/`. Owner `/proc/1` status, fd, exe, maps, and mem-open were errno 1. `kill(1, 0)` was errno 3. `process_vm_readv` was errno 1. Verifier exit 77. Evidence `tryouts/2026-11-19/guest-t124-owner/`. `deny-inode` stayed link 9, program 9. Verifier exit 77. Evidence `tryouts/2026-11-19/guest-t124-ninth/`. Retain stayed `RETAINED_ATTACKS_DENIED` on all four. Ptrace stayed errno 1.
+- **What this does not prove:** Not a PASS. A non-zero `kill` of a live pid still returns `EPERM`, which is not `ESRCH`. A task that forks during the arm scan can miss the filter. Closing the fd does not cover a descriptor whose `/proc/pid/fd` link does not contain `bpf-link`, or one created after the scan. The outer host can still read guest RAM. No production broker was armed. No nested KVM.
+
+### Historical checkpoint — 2026-11-19, fifty-third implementation revision (owner process hidden, pre-opened reads revoked)
 
 - **Four unbooted branches, measured first.** Each was a disposable Debian `6.1.0-50-cloud-amd64` PID 1 under QEMU TCG, no `/dev/kvm`. Their own code, before this change:
   - Pre-opened handles (`engineering/t121-preseal-fd-revocation`): a root process opened `/proc/<worker>/status`, the bpffs directory, and the ptrace link **before** arm. After arm the same handles still read, listed all 8 pins, and `fstat` succeeded. **Observed** `VISIBLE`. Verifier exit 1. Evidence `tryouts/2026-11-19/guest-t121-preopen/`.
@@ -231,6 +238,13 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-124 — pidfd, signal-0, and a pre-held BPF link fd (2026-11-19)
+
+- **Before:** `pidfd_open` returned 0 and `fstat` of a BPF link fd opened before arm returned 0. `getpgid` and `sched_getscheduler` returned `EPERM` (1), distinct from `ESRCH` (3).
+- **After:** those four pid queries return 3 for both the protected pid and an absent pid. The pre-held link fd `fstat` returns 9 because the fd was closed, not because `fstat` is hooked. `deny-inode` stayed 9/9. Owner metadata stayed unreadable.
+- **Not done:** the kill LSM cannot return `ESRCH` on this kernel without a livelock. A real signal still returns `EPERM`. Not a security PASS. Evidence `tryouts/2026-11-19/guest-t124-oracle/`, `guest-t124-preopen/`, `guest-t124-owner/`, `guest-t124-ninth/`, and the stall log `guest-t124-oracle-stall/`.
+- **Verdict:** PARTIAL. All four verifiers exit 77. The measured oracle no longer distinguishes a live pid from a missing one for those four calls. That is not general invisibility.
 
 ### T-123 / T-122 / T-121 — owner pid, ninth link, pre-opened fds, pid oracles (2026-11-19)
 
