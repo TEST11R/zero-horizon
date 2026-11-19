@@ -15,7 +15,8 @@ ROOT = re.compile(r"^ROOT_DISCOVERY_RESULT\s+(\{[^\r\n]*\})\s*$", re.M)
 INV = re.compile(r"^LINK_INVENTORY_RESULT\s+(\{[^\r\n]*\})\s*$", re.M)
 RET = re.compile(r"^LINK_RETAIN_RESULT\s+(\{[^\r\n]*\})\s*$", re.M)
 FIELDS = ("pid_enum_errno", "status_read_errno", "task_dir_errno",
-          "fd_dir_errno", "exe_link_errno", "pin_dir_enum_errno")
+          "fd_dir_errno", "exe_link_errno", "pin_dir_enum_errno",
+          "known_pin_open_errno", "link_list_errno", "link_open_errno")
 
 
 def classify(log):
@@ -31,7 +32,8 @@ def classify(log):
     if not all(isinstance(a, dict) for a in (roots, inv, attack)):
         return 1, "FAIL T-117: expected JSON objects"
     if any(type(roots.get(k)) is not bool for k in
-           ("checked", "protected_child_alive", "separate_root_process")):
+           ("checked", "protected_child_alive", "separate_root_process",
+            "fresh_exec_process")):
         return 1, "FAIL T-117: missing typed live protected-child flags"
     if any(type(roots.get(k)) is not int for k in
            FIELDS + ("arcum_pin_names_found",)):
@@ -49,8 +51,13 @@ def classify(log):
         a = inv.get(key)
         if not isinstance(a, list) or len(a) != 8 or any(type(v) is not int for v in a):
             return 1, "FAIL T-117: incomplete eight-link corroboration"
+    if (roots["link_list_errno"] == 0 and roots["link_open_errno"] == -1) or (
+            roots["link_list_errno"] != 0 and roots["link_open_errno"] != -1):
+        return 1, "FAIL T-118: contradictory BPF link discovery/open sequence"
+    if any(roots[k] < -1 for k in FIELDS):
+        return 1, "FAIL T-118: invalid negative errno"
     if not (roots["checked"] and roots["protected_child_alive"] and
-            roots["separate_root_process"] and
+            roots["separate_root_process"] and roots["fresh_exec_process"] and
             inv["before_checked"] and inv["after_checked"] and
             attack["preseal_ptrace_errno"] == 0 and
             attack["sealed_ptrace_errno"] in (1, 13) and
@@ -67,13 +74,13 @@ def classify(log):
     if roots["pin_dir_enum_errno"] == 0 and roots["arcum_pin_names_found"] > 0:
         visible.append("arcum_pin_names_found=" + str(roots["arcum_pin_names_found"]))
     if visible:
-        return 1, ("VISIBLE T-117: same-kernel guest root discovered protected "
+        return 1, ("VISIBLE T-118: independently exec'd guest root discovered protected "
                    "worker /proc or Arcum pinned BPF metadata: " +
                    ", ".join(visible) +
                    "; no plaintext/private-memory disclosure was tested")
     if any(roots[k] < 0 for k in FIELDS):
         return 77, "BLOCKED T-117: read-only root probes were not all executed"
-    return 77, ("INCONCLUSIVE T-117: no observed access in these probes; "
+    return 77, ("INCONCLUSIVE T-118: no observed access in these probes; "
                 "not proof of complete non-enumeration or host confidentiality")
 
 
