@@ -49,20 +49,23 @@ case "${MOCK_MODE:-}" in
         else
             printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,108],"before_program_ids":[201,202,203,204,205,206,207,208],"after_program_ids":[201,202,203,204,205,206,207,208],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,0],"after_id_lookup_errno":[0,0,0,0,0,0,0,0]}' >> "$serial"
         fi
-        if [[ "${MOCK_MODE:-}" == t112_dirty_fd ]]; then
-            sed -i 's/"observer_fd_clean":true/"observer_fd_clean":false/' "$serial"
-        elif [[ "${MOCK_MODE:-}" == t112_preseal_denied ]]; then
-            sed -i 's/"preseal_status_read_errno":0/"preseal_status_read_errno":13/' "$serial"
-        fi
         if [[ "${MOCK_MODE:-}" == t112_visible ]]; then
             printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"fresh_exec_process":true,"observer_fd_clean":true,"preseal_root_checked":true,"preseal_pid_enum_errno":0,"preseal_status_read_errno":0,"preseal_task_dir_errno":0,"preseal_fd_dir_errno":0,"preseal_exe_link_errno":0,"pid_enum_errno":0,"status_read_errno":0,"task_dir_errno":0,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":0,"arcum_pin_names_found":8,"known_pin_open_errno":0,"link_list_errno":0,"link_open_errno":0}' >> "$serial"
         elif [[ "${MOCK_MODE:-}" == t112_bpf_visible ]]; then
             printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"fresh_exec_process":true,"observer_fd_clean":true,"preseal_root_checked":true,"preseal_pid_enum_errno":0,"preseal_status_read_errno":0,"preseal_task_dir_errno":0,"preseal_fd_dir_errno":0,"preseal_exe_link_errno":0,"pid_enum_errno":13,"status_read_errno":13,"task_dir_errno":13,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":13,"arcum_pin_names_found":0,"known_pin_open_errno":0,"link_list_errno":0,"link_open_errno":0}' >> "$serial"
         elif [[ "${MOCK_MODE:-}" == t112_forked ]]; then
             printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"fresh_exec_process":false,"observer_fd_clean":true,"preseal_root_checked":true,"preseal_pid_enum_errno":0,"preseal_status_read_errno":0,"preseal_task_dir_errno":0,"preseal_fd_dir_errno":0,"preseal_exe_link_errno":0,"pid_enum_errno":0,"status_read_errno":0,"task_dir_errno":0,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":0,"arcum_pin_names_found":8,"known_pin_open_errno":0,"link_list_errno":0,"link_open_errno":0}' >> "$serial"
-        elif [[ "${MOCK_MODE:-}" == t112_hidden ]]; then
+        elif [[ "${MOCK_MODE:-}" == t112_hidden ||
+                  "${MOCK_MODE:-}" == t112_dirty_fd ||
+                  "${MOCK_MODE:-}" == t112_preseal_denied ]]; then
             printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"fresh_exec_process":true,"observer_fd_clean":true,"preseal_root_checked":true,"preseal_pid_enum_errno":0,"preseal_status_read_errno":0,"preseal_task_dir_errno":0,"preseal_fd_dir_errno":0,"preseal_exe_link_errno":0,"pid_enum_errno":13,"status_read_errno":13,"task_dir_errno":13,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":13,"arcum_pin_names_found":0,"known_pin_open_errno":13,"link_list_errno":13,"link_open_errno":-1}' >> "$serial"
-        fi;;
+        fi
+        if [[ "${MOCK_MODE:-}" == t112_dirty_fd ]]; then
+            sed -i 's/"observer_fd_clean":true/"observer_fd_clean":false/' "$serial"
+        elif [[ "${MOCK_MODE:-}" == t112_preseal_denied ]]; then
+            sed -i 's/"preseal_status_read_errno":0/"preseal_status_read_errno":13/' "$serial"
+        fi
+        ;;
     empty) : > "$serial";;
     *) exit 55;;
 esac
