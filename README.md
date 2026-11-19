@@ -45,7 +45,18 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-19, fifty-second implementation revision (fresh root no longer sees the worker or the pins)
+## Checkpoint — 2026-11-19, fifty-third implementation revision (owner process hidden, pre-opened reads revoked)
+
+- **Four unbooted branches, measured first.** Each was a disposable Debian `6.1.0-50-cloud-amd64` PID 1 under QEMU TCG, no `/dev/kvm`. Their own code, before this change:
+  - Pre-opened handles (`engineering/t121-preseal-fd-revocation`): a root process opened `/proc/<worker>/status`, the bpffs directory, and the ptrace link **before** arm. After arm the same handles still read, listed all 8 pins, and `fstat` succeeded. **Observed** `VISIBLE`. Verifier exit 1. Evidence `tryouts/2026-11-19/guest-t121-preopen/`.
+  - PID oracles (`engineering/t121-pid-sidechannel-probes`): after arm, `pidfd_open`, `getpgid`, and `sched_getscheduler` returned 0. `kill(pid, 0)` returned 1. An absent pid returned 3 (`ESRCH`) for all four. **Observed** `VISIBLE`. Verifier exit 1. Evidence `tryouts/2026-11-19/guest-t121-oracle/`.
+  - Ninth link (`engineering/t122-ninth-link-inventory`): `deny-inode` stayed link id 9 and program id 9. Verifier exit 77. Evidence `tryouts/2026-11-19/guest-t122-ninth/`.
+  - Owner PID 1 (`engineering/t123-owner-pid-visibility`): after arm, `/proc/1/status`, `fd`, `exe`, `maps`, and `/proc/1/mem` all opened with errno 0. `process_vm_readv` of address 0 returned 14 (`EFAULT`), not `ESRCH`. **Observed** `OWNER_MEMORY_HANDLE`. Verifier exit 1. No bytes were read. Evidence `tryouts/2026-11-19/guest-t123-owner/`.
+- **Change:** The ptrace, kill, `getpgid`, and `getscheduler` hooks now deny other tasks from touching the seal owner as well as the protected worker. A task may still act on itself. `file_permission` revokes read and getdents of already-open proc and bpffs files for every tgid but the owner. `/proc/cmdline` stays readable so the disposable observer can still see its boot flag. `inode_getattr` denies `fstat` for ordinary files. It does **not** run for the BPF link fd, because that inode is `S_PRIVATE` and the 6.1 `security_inode_getattr` path skips it.
+- **Same guests, relinked against this seal.** Owner `/proc/1` status, fd, exe, maps, and mem-open all became errno 2. `kill(1, 0)` and `process_vm_readv` became errno 1. Verifier exit 77, not a PASS. Evidence `tryouts/2026-11-19/guest-t123-owner-fix/`. The pre-opened status read and the bpffs directory listing became errno 1. The pre-opened BPF fd `fstat` stayed 0. Verifier exit 1 for that `fstat` only. Evidence `tryouts/2026-11-19/guest-t121-preopen-fix4/`. `getpgid`, `sched_getscheduler`, and `kill(pid, 0)` became errno 1. `pidfd_open` stayed 0. Absent pids stayed `ESRCH`. Verifier exit 1. Evidence `tryouts/2026-11-19/guest-t121-oracle-fix/`. The ninth link stayed id 9 / program 9. Verifier exit 77. Evidence `tryouts/2026-11-19/guest-t122-ninth-fix/`.
+- **What this does not prove:** Not a PASS. `pidfd_open` has no LSM hook on this 6.1 kernel, so a known pid still cannot be made to look absent. An `EPERM` answer is still distinguishable from `ESRCH`. `fstat` of an already-held BPF link fd is outside the LSM getattr hook. The outer host can still read guest RAM. No production broker was armed.
+
+### Historical checkpoint — 2026-11-19, fifty-second implementation revision (fresh root no longer sees the worker or the pins)
 
 - **T-119 baseline, before this change.** The other builder's harness at `d6fe47b` was booted as PID 1 on Debian `6.1.0-50-cloud-amd64`, QEMU TCG, no `/dev/kvm`. Preseal fresh-exec root saw the worker (`/proc` errnos all 0). After arm, that same kind of process still saw it: pid, status, task, and fd errnos 0, exe errno 13, all 8 pin names, known pin open 0, BPF link walk and open 0. **Observed** `VISIBLE`. `scripts/verify-root-discovery-t117.py` exit 1. Retain and eight-link verifiers stayed exit 77. Evidence `tryouts/2026-11-18/guest-t119-debian/`.
 - **Change:** After the preseal control, `/proc` is remounted `hidepid=ptraceable`, so a task that cannot ptrace the worker cannot see its `/proc/<pid>`. A ninth LSM hook, `inode_permission`, returns `-EPERM` for bpffs walks by any tgid other than the process that called `arcum_seal_init`. The bpf-command hook now also denies id walks, `BPF_OBJ_GET`, and info lookups to every other tgid. The owner tgid is frozen in its own map before `sealed=1`. Mutation commands stay denied for the owner too. The original eight pins are unchanged.
@@ -220,6 +231,13 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-123 / T-122 / T-121 — owner pid, ninth link, pre-opened fds, pid oracles (2026-11-19)
+
+- **Before:** fresh root opened `/proc/1/mem` (errno 0) and kept using pre-opened proc and bpffs handles after arm. `pidfd_open`, `getpgid`, and `sched_getscheduler` returned 0 for the protected pid. `deny-inode` was not yet in a before/after snapshot.
+- **After the seal change:** `/proc/1` metadata and the mem open are errno 2. Pre-opened status reads and bpffs directory listings are errno 1. `getpgid` and `sched_getscheduler` are errno 1. `deny-inode` stayed link 9, program 9.
+- **Still visible:** `pidfd_open` returns 0, and `fstat` of a BPF link fd opened before arm returns 0. Neither is a content read. Both verifiers exit 1. The owner-metadata and ninth-link verifiers exit 77.
+- **Verdict:** PARTIAL. Not a security PASS. Evidence under `tryouts/2026-11-19/`.
 
 ### T-120 — Hide the worker and the pins from a fresh guest root (2026-11-19)
 

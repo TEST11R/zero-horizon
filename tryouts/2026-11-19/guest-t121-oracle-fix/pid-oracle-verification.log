@@ -1,0 +1,1 @@
+VISIBLE T-121: a later clean-exec root distinguished the protected PID from a nonexistent PID; metadata-open calls: pidfd_open; distinct permission-denial oracles: getpgid, sched_getscheduler, kill_signal_zero; no process contents, keys or plaintext were accessed

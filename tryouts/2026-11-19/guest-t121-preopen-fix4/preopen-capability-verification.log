@@ -1,0 +1,1 @@
+VISIBLE T-121: preseal acquired root handles remained usable AFTER Arcum arm: previously opened BPF link FD (fstat only); not a memory/plaintext leak or an LSM policy bypass by itself

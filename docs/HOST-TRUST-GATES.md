@@ -1,8 +1,25 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-120)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-123)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
+
+## T-121–T-123 — measured, then narrowed (2026-11-19)
+
+**Real Debian guests. Not a security PASS.** Four draft harnesses were
+booted before and after the seal change. After it, fresh root no longer
+opens `/proc/1` or `/proc/1/mem` (errno 2; was 0), and a handle opened
+before arm can no longer read the worker status or list bpffs (errno 1).
+`getpgid` and `sched_getscheduler` of the protected pid now return
+errno 1 instead of 0. `deny-inode` stayed link id 9 and program id 9.
+
+Two results stayed visible and are not called fixed. `pidfd_open` of a
+live pid returns 0 on this 6.1 kernel; that syscall has no LSM hook, so
+the seal cannot turn it into `ESRCH`. `fstat` of a BPF link fd opened
+before arm still returns 0, because that inode is `S_PRIVATE` and
+`security_inode_getattr` does not call the LSM. An `EPERM` from the
+other pid queries is still distinct from `ESRCH`. Evidence is under
+`tryouts/2026-11-19/`. This does not hide guest RAM from the outer host.
 
 ## T-120 — fresh guest root, after hidepid and owner-only bpffs
 
