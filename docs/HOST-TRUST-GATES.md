@@ -1,9 +1,84 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-115)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-117)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-116/T-117 — retaining BPF hooks does NOT make workers invisible
+
+**T-116: real Debian evidence already establishes known pinned-object
+visibility.** The actual T-115 disposable Debian 6.1 guest PID1
+recorded `before_errno` and `after_errno` as eight zeros for the
+eight exact `/sys/fs/bpf/arcum/{ptrace-link,kill-link,deny-*}` pins.
+Every `BPF_OBJ_GET` and `BPF_OBJ_GET_INFO_BY_FD` on those
+already-known paths succeeded even AFTER the LSM seal was armed and
+the original BPF holder FDs were closed. The eight link and program
+IDs remained `[1,2,3,4,5,6,7,8]`; ptrace and all tested
+mutation operations remained denied with `EPERM`.
+
+This directly **fails the known-pinned-object secrecy ambition** for
+that disposable guest. It does **not** prove a new root login can
+enumerate unknown path names, that protected process metadata is
+visible, or that plaintext or encryption keys were compromised.
+The observer in T-115 was the same PID1 process that armed the
+hooks, which limits the adversarial claim.
+
+The exact non-secret T-115 serial records are preserved in
+`tests/fixtures/guest-t115-known-pins.txt`, matching the original
+`tryouts/2026-11-18/guest-t115-debian/serial.log` (blob
+`2bb74ecebead0c429e131ec2837afe43512eb6a8`).
+`scripts/verify-known-pins-t116.py` reports `VISIBLE/1` for
+successful postseal opens, `BLOCKED/77` without a corroborated
+seal. Its 27-case regression is wired into safe portable/full tests.
+
+**T-117: new disposable Debian guest-root enumeration experiment
+NOT RUN.** The T-112/T-115 harness now forks a separate UID-0
+observer AFTER sealing; only the original protected fixture child
+is enrolled with `arcum_seal_add_pid`. This unprotected root
+observer probes the protected child's PID within `/proc`, status
+byte accessibility, `task` and `fd` listing, `exe` link and the
+number of exact Arcum pinned-link names discoverable by
+`readdir("/sys/fs/bpf/arcum")`. No target contents are printed
+or retained. The trusted PID1 parent checks the protected child
+is alive, collects fixed-size errno-only IPC and validates the
+observer's successful exit.
+
+The observer is separate from PID1, which is stronger than the
+older self-inspection, but `fork` inherits a copy of PID1 memory;
+this is **not a fresh login or independent credential boundary**.
+`ROOT_DISCOVERY_RESULT` requires
+`separate_root_process=true`; the new verifier returns VISIBLE/1
+on confirmed metadata access after corroborating a retained seal,
+and BLOCKED/INCONCLUSIVE 77 without proof. It is not a
+private-memory disclosure claim.
+
+The existing `scripts/run-disposable-link-guest.sh --mode t112`
+now preserves three independent verdicts: T-112 mutation attempts,
+T-113/114 eight pinned-link identities, and T-117 proc/bpffs
+visibility. Any confirmed failure of the claimed non-enumeration
+property is surfaced separately; a successful ptrace denial cannot
+hide it. The safe Python fixtures and fake-QEMU cases are committed,
+but were **NOT executed in this environment**. The real T-117
+Debian guest is **NOT RUN**.
+
+**Builder reproduction, disposable guest only:**
+
+```sh
+make bin/arcum-link-retain-guest
+bash scripts/run-disposable-link-guest.sh \
+  --mode t112 \
+  --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+  --binary bin/arcum-link-retain-guest \
+  --evidence-dir /tmp/arcum-t117-root-discovery-NEW \
+  --accel tcg --disposable-guest-ack
+```
+
+See `tryouts/2026-11-18/guest-t116-t117-discoverability.log`.
+If Arcum must hide even known bpffs objects, a separately designed
+postseal `BPF_OBJ_GET` access-control policy and bpffs enumeration
+policy need adversarial testing. Do not weaken the currently working
+eight-link retention logic without a migration and recovery plan.
 
 ## T-115 — direct rename and rmdir enforcement, with positive controls
 
