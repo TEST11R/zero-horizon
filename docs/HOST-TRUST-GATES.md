@@ -1,9 +1,52 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-118)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-119)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+
+## T-119 — prove before/after root observation and no inherited standard FDs
+
+**Local safety/evidence tests PASS; disposable Debian guest NOT RUN.**
+T-118's `close_range(4, UINT_MAX, 0)` left standard fds 0/1/2
+inherited from PID1. T-119 explicitly closes all three before
+`execve("/init")` and makes the fresh-exec root process itself
+verify `fcntl(F_GETFD)` returns `EBADF` for fds 0/1/2 while
+fd 3 remains the sole reporting pipe. The fixed minimal environment
+and close-range guard continue to exclude owner credentials and
+BPF link/map descriptor inheritance. Failure is BLOCKED, not
+a successful non-enumeration outcome.
+
+Even a clean root observer could have been unable to read
+`/proc/<pid>` for an **unrelated reason before Arcum sealed**.
+T-119 now launches the *same* clean-exec UID0 observer against
+the live target **before AND after** the seal. All five preseal
+positive controls (PID enumeration, status byte, `task`, `fd`,
+and `exe` access) must actually succeed. A failed preseal
+control yields `BLOCKED_PRESEAL_FRESH_ROOT_CONTROL`, and a
+failed postseal observer gives a blocked/unrun visibility result.
+The postseal probes still separately test known Arcum bpffs pin
+opens and kernel-wide link inventory; a surviving hook does not
+imply invisibility.
+
+**Executed safe tests:** the exact committed T-119 evidence verifier
+and its regression suite were reconstructed and matched their
+Git blobs, then **50/50 Python controls passed**. New
+`tests/observer-exec-fd-t119.c` was built with **GCC and Clang**
+under `-Wall -Wextra -Werror -Wpedantic` and each binary ran four
+actual local fork+exec controls: clean FD/env handoff, intentionally
+skipped `close_range`, intentionally inherited standard streams,
+and intentionally inherited owner environment. All **8 process
+executions** behaved as expected. This is an actual local
+descriptor-hygiene test, **not** a sealed Debian security result.
+
+The portable and full test suites now build/run the real-process
+guard, require 50 typed evidence cases and configure 16
+fake-QEMU scenarios. The full QEMU mock suite was **NOT RUN** in
+this environment. The complete guest C harness was **NOT
+COMPILED** or booted on Debian after these changes.
+
+**Evidence:** `tryouts/2026-11-18/guest-t119-preseal-exec-controls.log`.
 
 ## T-118 — prove what a CLEAN later guest-root process can discover
 
@@ -48,7 +91,8 @@ T-115 witness, which returns `VISIBLE T-116` exit 1 for all eight
 *known* pins. Combined **67/67 source-backed Python checks PASS**.
 Only a focused local GCC header smoke confirmed the
 `__NR_close_range` constant; the full C guest was **NOT compiled**.
-Fourteen mock-QEMU modes are wired but **NOT executed here**.
+Originally 14 mock-QEMU modes were wired at T-118; T-119
+adds two more (16 total), still **NOT executed here**.
 
 **Decisive missing evidence:** reboot the rebuilt T-118 harness
 inside a fresh disposable Debian 6.1 QEMU VM; retain raw
