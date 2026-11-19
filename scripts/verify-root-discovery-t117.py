@@ -17,6 +17,9 @@ RET = re.compile(r"^LINK_RETAIN_RESULT\s+(\{[^\r\n]*\})\s*$", re.M)
 FIELDS = ("pid_enum_errno", "status_read_errno", "task_dir_errno",
           "fd_dir_errno", "exe_link_errno", "pin_dir_enum_errno",
           "known_pin_open_errno", "link_list_errno", "link_open_errno")
+PRE_FIELDS = ("preseal_pid_enum_errno", "preseal_status_read_errno",
+              "preseal_task_dir_errno", "preseal_fd_dir_errno",
+              "preseal_exe_link_errno")
 
 
 def classify(log):
@@ -33,10 +36,10 @@ def classify(log):
         return 1, "FAIL T-117: expected JSON objects"
     if any(type(roots.get(k)) is not bool for k in
            ("checked", "protected_child_alive", "separate_root_process",
-            "fresh_exec_process")):
+            "fresh_exec_process", "observer_fd_clean", "preseal_root_checked")):
         return 1, "FAIL T-117: missing typed live protected-child flags"
     if any(type(roots.get(k)) is not int for k in
-           FIELDS + ("arcum_pin_names_found",)):
+           FIELDS + PRE_FIELDS + ("arcum_pin_names_found",)):
         return 1, "FAIL T-117: missing typed access evidence"
     if not (0 <= roots["arcum_pin_names_found"] <= 8):
         return 1, "FAIL T-117: impossible pin-name count"
@@ -58,6 +61,9 @@ def classify(log):
         return 1, "FAIL T-118: invalid negative errno"
     if not (roots["checked"] and roots["protected_child_alive"] and
             roots["separate_root_process"] and roots["fresh_exec_process"] and
+            roots["observer_fd_clean"] and
+            roots["preseal_root_checked"] and
+            all(roots[key] == 0 for key in PRE_FIELDS) and
             inv["before_checked"] and inv["after_checked"] and
             attack["preseal_ptrace_errno"] == 0 and
             attack["sealed_ptrace_errno"] in (1, 13) and
@@ -68,7 +74,7 @@ def classify(log):
             inv["before_ids"] == inv["after_ids"] and
             all(x > 0 for x in inv["after_program_ids"]) and
             all(x == 0 for x in inv["after_errno"])):
-        return 77, "BLOCKED T-117: Arcum-sealed live-child baseline not independently established"
+        return 77, "BLOCKED T-119: clean-exec preseal root controls, FD isolation, or retained seal not established"
 
     visible = [key for key in FIELDS if roots[key] == 0]
     if roots["pin_dir_enum_errno"] == 0 and roots["arcum_pin_names_found"] > 0:
