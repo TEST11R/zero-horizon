@@ -101,7 +101,7 @@ grep -q 'INCONCLUSIVE T-118' "$tmp/root_hidden/root-visibility-verification.log"
 try_run t112 t112_bpf_visible bpf_visible 1
 grep -q 'VISIBLE T-118' "$tmp/bpf_visible/root-visibility-verification.log"
 try_run t112 t112_forked fork_only 77
-grep -q 'BLOCKED T-117' "$tmp/fork_only/root-visibility-verification.log"
+grep -q 'BLOCKED T-119' "$tmp/fork_only/root-visibility-verification.log"
 try_run t112 t112_dirty_fd dirty_fd 77
 grep -q 'BLOCKED T-119' "$tmp/dirty_fd/root-visibility-verification.log"
 try_run t112 t112_preseal_denied false_baseline 77
