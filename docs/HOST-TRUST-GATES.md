@@ -7,11 +7,15 @@ owner secrets or active plaintext on an untrusted ordinary VPS.
 
 ## T-115 — direct rename and rmdir enforcement, with positive controls
 
-**Local safe tests passed; updated real Debian guest NOT RUN.**
+**Real Debian guest booted after the safe tests. Not a security PASS.**
+Disposable `6.1.0-50-cloud-amd64`, QEMU TCG, PID 1, `arcum.link_retain_disposable=1`. Preseal rename and rmdir errno 0. After arm and closing all eight owner link fds, rename and rmdir errno 1, together with unlink, mount, both umounts, and `BPF_LINK_DETACH`. All eight link ids stayed `[1,2,3,4,5,6,7,8]` and all eight attached program ids stayed `[1,2,3,4,5,6,7,8]`. Retain verifier exit 77. Eight-link verifier exit 77. Evidence `tryouts/2026-11-18/guest-t115-debian/`. This does not arm the production broker and does not hide guest RAM from the outer host.
+
 T-112 previously tested unlink, mount, umount and BPF detach, but
 **did not directly test the separate `inode_rename` or `inode_rmdir`
 LSM hooks**. Having their link IDs present (T-113) and program IDs
-unchanged (T-114) does not itself prove their deny logic.
+unchanged (T-114) does not itself prove their deny logic. The boot
+above is that missing direct test. The paragraphs below are the
+design as written before the boot.
 
 The disposable PID-1 guest now first creates, renames and removes
 temporary directories on its initramfs root **before sealing**,
@@ -29,8 +33,8 @@ Both T-112 and the eight-link evidence verifier consume these new
 fields. The actual executed safe controls include **79/79 Python
 classification checks** and **10/10 mock-QEMU scenarios**, including
 a successful forbidden rename and a successful forbidden rmdir
-overriding a retained-link verdict. No new Debian kernel result
-or whole-repository C compile is claimed.
+overriding a retained-link verdict. Those sentences described the
+preflight. The Debian boot is recorded at the top of this section.
 
 **Safe CI build attempt:** [run 44410399490](https://github.com/TEST11R/arcum-zero/actions/runs/44410399490)
 started on the draft branch and both Ubuntu 22.04/24.04 jobs
@@ -45,7 +49,11 @@ run destructive tests on a production broker or host.
 
 ## T-114 — attachment program identity, not just BPF link identity
 
-**Implemented and safe local tests executed; no new Debian guest boot.**
+**The program-id half of this check ran in the same Debian boot as T-115.**
+`after_program_ids` matched `before_program_ids` for all eight hooks.
+That is not a PASS. The design below is what was written before that boot.
+
+**Implemented and safe local tests executed; the preflight itself did not boot a guest.**
 The previous T-113 identity record proved all eight bpffs pin paths
 still resolved to the same eight BPF link IDs. That is not enough if
 an attacker can change the program attached to a surviving BPF link

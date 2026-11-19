@@ -45,7 +45,14 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, forty-seventh implementation revision (pinned LSM links survive fd close, unlink, mount, and detach)
+## Checkpoint — 2026-11-18, forty-eighth implementation revision (eight-link identity and rename/rmdir on Debian 6.1)
+
+- **Other builder:** `engineering/t113-eight-link-identity-audit` through `9a4419a` extended the disposable retain guest. It snapshots all eight pinned LSM links (link id and attached program id) before and after the attacks, and it requires preseal `rename`/`rmdir` to succeed before treating a post-arm denial as evidence. Safe Python checks were already run by that builder. The Debian boot was **NOT RUN** on their side.
+- **T-115 — same Debian `6.1.0-50-cloud-amd64` guest, QEMU TCG, no `/dev/kvm`.** Compiled `bin/arcum-link-retain-guest` from that branch and booted it as PID 1 with `arcum.link_retain_disposable=1`. Eight links pinned. Preseal ptrace, rename, and rmdir all errno 0. After arm and closing every owner link fd: unlink, mount, umount, umount2, detach, rename, and rmdir all errno 1 (`EPERM`). Post-attack ptrace errno 1. **Observed** `LINK_RETAIN_RESULT {"verdict":"RETAINED_ATTACKS_DENIED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"unlink_errno":1,"mount_errno":1,"umount_errno":1,"umount2_errno":1,"detach_errno":1,"post_ptrace_errno":1,"post_lookup_errno":0,"post_kill_lookup_errno":0,"link_id":1,"kill_link_id":2,"preseal_rename_errno":0,"preseal_rmdir_errno":0,"rename_errno":1,"rmdir_errno":1}`. `scripts/verify-link-retain-t112.py` exit 77.
+- **T-113/T-114 — eight identities, same boot.** `LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[1,2,3,4,5,6,7,8],"after_ids":[1,2,3,4,5,6,7,8],"before_program_ids":[1,2,3,4,5,6,7,8],"after_program_ids":[1,2,3,4,5,6,7,8],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,0],"after_id_lookup_errno":[0,0,0,0,0,0,0,0]}`. Order is ptrace, kill, deny-unlink, deny-rmdir, deny-rename, deny-mount, deny-umount, deny-bpf. No link id changed and no attached program id changed. `scripts/verify-eight-links-t113.py` exit 77. Evidence `tryouts/2026-11-18/guest-t115-debian/`.
+- **What this does not prove:** Not a PASS and not a sealed production broker. No nested KVM, so T-107/T-108 visibility of a production-armed broker is still **NOT RUN**. The outer host can still read guest RAM and power the VM off. A guest reboot drops the links. These denials are on this 6.1 kernel's BPF LSM, not on the outer 6.12 host.
+
+### Historical checkpoint — 2026-11-18, forty-seventh implementation revision (pinned LSM links survive fd close, unlink, mount, and detach)
 
 - **T-098 baseline, before the pin change.** Disposable Debian `6.1.0-50-cloud-amd64` guest, QEMU TCG (this sandbox has no `/dev/kvm`; the outer `6.12` host is not the sealed kernel). After `seal_arm`, closing only the owner-held ptrace and kill BPF link fds restored guest-root `PTRACE_ATTACH` and `SIGUSR1`. Both link lookups then returned `ENOENT`. **Observed** `LINK_LIFETIME_RESULT {"verdict":"EXPOSED_OWNER_LINK_FDS_CLOSED","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"owner_close_errno":0,"post_close_ptrace_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"post_close_signal_errno":0,"pre_close_link_lookup_errno":0,"link_lookup_errno":2,"link_id":1,"kill_link_id":2,"pre_close_kill_link_lookup_errno":0,"post_close_kill_link_lookup_errno":2}`. `scripts/verify-link-lifetime-t098.py` exit 1. Evidence `tryouts/2026-11-18/guest-t098-debian/`.
 - **T-099 baseline, before the pin change.** Same kernel. Pins held the links across fd close (`pinned_ptrace_errno` 1, both lookups 0). A different guest-root process then `unlink`ed both pins and ptrace and `SIGUSR1` both succeeded. Lookups returned `ENOENT`. **Observed** `LINK_PIN_RESULT {"verdict":"EXPOSED_ROOT_UNPINNED_LINKS","preseal_ptrace_errno":0,"sealed_ptrace_errno":1,"pin_errno":0,"owner_close_errno":0,"pinned_ptrace_errno":1,"pinned_link_lookup_errno":0,"attacker_unpin_errno":0,"post_unpin_ptrace_errno":0,"preseal_signal_errno":0,"sealed_signal_errno":1,"pinned_signal_errno":1,"post_unpin_signal_errno":0,"post_unpin_link_lookup_errno":2,"link_id":1,"kill_link_id":2,"pinned_kill_link_lookup_errno":0,"post_unpin_kill_link_lookup_errno":2}`. Verifier exit 1. Evidence `tryouts/2026-11-18/guest-t099-debian/`.
@@ -197,6 +204,14 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-115 — Rename, rmdir, and all eight link/program identities (2026-11-18)
+
+- **Target:** Debian `6.1.0-50-cloud-amd64` disposable PID 1 under QEMU TCG. The other builder's harness at `9a4419a`. Not this machine's `6.12` kernel.
+- **Preseal controls:** ptrace errno 0, `rename` errno 0, `rmdir` errno 0.
+- **After arm and closing all eight owner link fds:** unlink, rename, rmdir, mount, both umounts, and `BPF_LINK_DETACH` each returned errno 1. Post-attack ptrace errno 1.
+- **Eight pins:** before and after link ids `[1,2,3,4,5,6,7,8]`, attached program ids `[1,2,3,4,5,6,7,8]`, every open and id-lookup errno 0.
+- **Verdict:** PARTIAL. `verify-link-retain-t112.py` exit 77 and `verify-eight-links-t113.py` exit 77. The rename and rmdir hooks denied the operations they were built to deny, and none of the eight attached programs was swapped. Not a security PASS. Evidence `tryouts/2026-11-18/guest-t115-debian/`.
 
 ### T-112 — Pinned link retention under unlink, mount, umount, and detach (2026-11-18)
 
