@@ -10,6 +10,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/bpf.h>
 #include <linux/magic.h>
 #include <linux/reboot.h>
@@ -44,9 +45,10 @@ static int g_inventory_missing, g_inventory_changed, g_inventory_unknown;
 /* T-117: read-only guest-root inspection of a protected child and
  * Arcum's pinned link directory. Never print process or link contents. */
 static int g_root_checked=0, g_root_child_alive=0, g_root_pin_found=0;
-static int g_root_separate=0;
+static int g_root_separate=0,g_root_exec=0;
 static int g_root_pid_enum=-1,g_root_status=-1,g_root_task=-1;
 static int g_root_fd=-1,g_root_exe=-1,g_root_pin_dir=-1;
+static int g_root_pin_open=-1,g_root_link_list=-1,g_root_link_open=-1;
 
 static void setup_console(void) {
     (void)mkdir("/dev", 0755);
@@ -111,15 +113,17 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
     for (int i=0;i<8;i++) printf("%s%d",i?",":"",g_after_id_errors[i]);
     printf("]}\n");
     printf("ROOT_DISCOVERY_RESULT {\"checked\":%s,\"protected_child_alive\":%s,"
-           "\"separate_root_process\":%s,"
+           "\"separate_root_process\":%s,\"fresh_exec_process\":%s,"
            "\"pid_enum_errno\":%d,\"status_read_errno\":%d,"
            "\"task_dir_errno\":%d,\"fd_dir_errno\":%d,"
            "\"exe_link_errno\":%d,\"pin_dir_enum_errno\":%d,"
-           "\"arcum_pin_names_found\":%d}\n",
+           "\"arcum_pin_names_found\":%d,\"known_pin_open_errno\":%d,"
+           "\"link_list_errno\":%d,\"link_open_errno\":%d}\n",
            g_root_checked?"true":"false",g_root_child_alive?"true":"false",
-           g_root_separate?"true":"false",
+           g_root_separate?"true":"false",g_root_exec?"true":"false",
            g_root_pid_enum,g_root_status,g_root_task,g_root_fd,g_root_exe,
-           g_root_pin_dir,g_root_pin_found);
+           g_root_pin_dir,g_root_pin_found,g_root_pin_open,
+           g_root_link_list,g_root_link_open);
     fflush(stdout);
     sync();
     (void)reboot(RB_POWER_OFF);
@@ -290,17 +294,71 @@ static int root_pins_enumerated(void) {
     g_root_pin_found=count;
     return err;
 }
-/* The observer is a fresh, separate UID-0 PID forked AFTER seal.
- * It is not in arcum_seal_add_pid's protected set. This is stronger
- * than inspection by the trusted PID1 that installed the hooks, but
- * fork still inherits a copy of PID1 memory; it is NOT proof about
- * a separately exec'd new login or the outer hypervisor. */
+/* T-118: independent BPF discovery. All opened FDs close immediately.
+ * No BPF mutation and no process content copied to output. */
+static int root_known_pin_open(void) {
+    union bpf_attr attr={0};
+    attr.pathname=(uint64_t)(uintptr_t)"/sys/fs/bpf/arcum/ptrace-link";
+    int fd=(int)syscall(__NR_bpf,BPF_OBJ_GET,&attr,sizeof attr);
+    if(fd<0)return errno;
+    return close(fd)==0?0:errno;
+}
+static int root_bpf_link_enumerate(int *open_errno) {
+    union bpf_attr attr={0};
+    *open_errno=-1;
+    attr.start_id=0;
+    if(syscall(__NR_bpf,BPF_LINK_GET_NEXT_ID,&attr,sizeof attr)!=0)return errno;
+    if(attr.next_id==0)return ENOENT;
+    uint32_t discovered=attr.next_id;
+    memset(&attr,0,sizeof attr);
+    attr.link_id=discovered;
+    int fd=(int)syscall(__NR_bpf,BPF_LINK_GET_FD_BY_ID,&attr,sizeof attr);
+    if(fd<0) { *open_errno=errno; return 0; }
+    *open_errno=close(fd)==0?0:errno;
+    return 0;
+}
+/* Errno-only IPC from the new observer image. */
 struct root_observation {
     int pid_enum,status,task,fd,exe,pin_dir,pin_count;
+    int known_pin_open,link_list,link_open;
 };
+static int run_exec_root_observer(int argc,char **argv) {
+    /* Never invoke destructive PID1 boot code in the observer.
+     * Parent is PID1; this is a separate process exec'd AFTER seal. */
+    if(argc!=4 || strcmp(argv[1],"--t118-observer")!=0 ||
+       getpid()==1 || getppid()!=1 || geteuid()!=0 || !flag_ok())
+        return 77;
+    errno=0;
+    char *end=NULL;
+    long target=strtol(argv[2],&end,10);
+    if(errno || !end || *end || target<=1 || target>INT_MAX)return 77;
+    errno=0;
+    long outfd=strtol(argv[3],&end,10);
+    if(errno || !end || *end || outfd<3 || outfd>INT_MAX)return 77;
+    struct root_observation obs={0};
+    obs.pid_enum=root_pid_listed((pid_t)target);
+    obs.status=root_read_proc((pid_t)target,"status");
+    obs.task=root_list_proc_dir((pid_t)target,"task");
+    obs.fd=root_list_proc_dir((pid_t)target,"fd");
+    obs.exe=root_exe_link((pid_t)target);
+    obs.pin_dir=root_pins_enumerated();
+    obs.pin_count=g_root_pin_found;
+    obs.known_pin_open=root_known_pin_open();
+    obs.link_list=root_bpf_link_enumerate(&obs.link_open);
+    const unsigned char *ptr=(const unsigned char *)&obs;
+    size_t remain=sizeof obs;
+    while(remain>0) {
+        ssize_t n=write((int)outfd,ptr,remain);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)return 105;
+        ptr+=(size_t)n;
+        remain-=(size_t)n;
+    }
+    return 0;
+}
 static void probe_root_visibility(pid_t protected_child) {
-    int status=0;
-    if(waitpid(protected_child,&status,WNOHANG)!=0)return;
+    int st=0;
+    if(waitpid(protected_child,&st,WNOHANG)!=0)return;
     int ipc[2];
     if(pipe(ipc)!=0)return;
     pid_t adversary=fork();
@@ -310,34 +368,36 @@ static void probe_root_visibility(pid_t protected_child) {
     }
     if(adversary==0) {
         (void)close(ipc[0]);
-        struct root_observation obs;
-        obs.pid_enum=root_pid_listed(protected_child);
-        obs.status=root_read_proc(protected_child,"status");
-        obs.task=root_list_proc_dir(protected_child,"task");
-        obs.fd=root_list_proc_dir(protected_child,"fd");
-        obs.exe=root_exe_link(protected_child);
-        obs.pin_dir=root_pins_enumerated();
-        obs.pin_count=g_root_pin_found;
-        ssize_t wrote;
-        do { wrote=write(ipc[1],&obs,sizeof obs); }
-        while(wrote<0 && errno==EINTR);
-        (void)close(ipc[1]);
-        _exit(wrote==(ssize_t)sizeof obs?0:105);
+        char target[32],outfd[32];
+        snprintf(target,sizeof target,"%ld",(long)protected_child);
+        snprintf(outfd,sizeof outfd,"%d",ipc[1]);
+        /* /init is the static guest binary and does not inherit the
+         * parent's process memory across successful exec. */
+        execl("/init","arcum-t118-root-observer","--t118-observer",
+              target,outfd,(char *)NULL);
+        _exit(106);
     }
     (void)close(ipc[1]);
     struct root_observation obs;
-    ssize_t got;
-    do { got=read(ipc[0],&obs,sizeof obs); }
-    while(got<0 && errno==EINTR);
+    unsigned char *ptr=(unsigned char *)&obs;
+    size_t remain=sizeof obs;
+    while(remain>0) {
+        ssize_t n=read(ipc[0],ptr,remain);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)break;
+        ptr+=(size_t)n;
+        remain-=(size_t)n;
+    }
     (void)close(ipc[0]);
     int child_status=0;
     if(waitpid(adversary,&child_status,0)!=adversary ||
        !WIFEXITED(child_status) || WEXITSTATUS(child_status)!=0 ||
-       got!=(ssize_t)sizeof obs)return;
-    if(waitpid(protected_child,&status,WNOHANG)!=0)return;
+       remain!=0)return;
+    if(waitpid(protected_child,&st,WNOHANG)!=0)return;
     g_root_child_alive=1;
     g_root_checked=1;
     g_root_separate=1;
+    g_root_exec=1;
     g_root_pid_enum=obs.pid_enum;
     g_root_status=obs.status;
     g_root_task=obs.task;
@@ -345,6 +405,9 @@ static void probe_root_visibility(pid_t protected_child) {
     g_root_exe=obs.exe;
     g_root_pin_dir=obs.pin_dir;
     g_root_pin_found=obs.pin_count;
+    g_root_pin_open=obs.known_pin_open;
+    g_root_link_list=obs.link_list;
+    g_root_link_open=obs.link_open;
 }
 
 static int detach_link(uint32_t id) {
@@ -362,6 +425,9 @@ static int detach_link(uint32_t id) {
     return rc == 0 ? 0 : err;
 }
 int main(int argc, char **argv) {
+    /* Observer may only run the harmless inspection path. */
+    if(argc>=2 && strcmp(argv[1],"--t118-observer")==0)
+        return run_exec_root_observer(argc,argv);
     if (getpid() != 1 || geteuid() != 0 || argc != 2 ||
         strcmp(argv[1], "--disposable-pid1") != 0) {
         fprintf(stderr, "BLOCKED T-112: disposable PID1 guest only\n");
