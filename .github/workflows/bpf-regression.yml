@@ -10,7 +10,7 @@ on:
   push:
     # T-085: run full build+portable checks on the isolated draft engineering
     # branch without marking the PR ready or changing protected main.
-    branches: [main, engineering/t071-sealed-object-and-link-adversary, engineering/t098-link-lifetime-and-host-boundary, engineering/t113-eight-link-identity-audit]
+    branches: [main, engineering/t071-sealed-object-and-link-adversary, engineering/t098-link-lifetime-and-host-boundary, engineering/t113-eight-link-identity-audit, engineering/t116-bpf-root-discoverability]
   workflow_dispatch:
 
 permissions:
