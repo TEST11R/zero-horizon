@@ -48,9 +48,17 @@ T-116 ARTIFACTS
     NOT RUN in this environment: private checkout not locally available.
 
 T-117 — NEW REAL GUEST EXPERIMENT, NOT YET RUN
-  tests/guest-bpf-link-retain.c now performs read-only guest-root
-  probes *before releasing the live, arcum_seal_add_pid-protected
-  fixture child*, after all T-115 link retention attacks:
+  tests/guest-bpf-link-retain.c now forks a separate UID-0
+  observer process AFTER seal. This observer is NOT in the sealed
+  protected-child set. The trusted PID1 parent verifies the target
+  child remains alive, waits for the observer to send a fixed-size
+  errno-only record over a pipe, then checks it remains alive again.
+  New root observer does NOT print or copy target process bytes.
+  Fork inherits a snapshot of PID1's address space: this is stronger
+  than probing from trusted PID1, but not identical to an independent
+  exec'd login or outer-host adversary.
+  Probes execute *before releasing the live arcum_seal_add_pid-
+  protected fixture child*, after all T-115 link retention attacks:
     - enumerates /proc and searches for exact protected child PID
     - reads only one byte of /proc/<pid>/status and discards it
     - attempts /proc/<pid>/task and /proc/<pid>/fd directory listing
@@ -58,15 +66,15 @@ T-117 — NEW REAL GUEST EXPERIMENT, NOT YET RUN
     - enumerates /sys/fs/bpf/arcum entries, counting exact 8 hook
       filenames without printing their names, process data or keys
   Output ROOT_DISCOVERY_RESULT has typed errno-only fields and
-  arcum_pin_names_found count; protected_child_alive and checked
-  are required. No mutation, ptrace, memread or credential exposure
+  arcum_pin_names_found count; protected_child_alive, checked, and
+  separate_root_process=true are required. No mutation, ptrace, memread or credential exposure
   occurs in this new probe.
   scripts/verify-root-discovery-t117.py independently correlates
   ROOT_DISCOVERY_RESULT to current LINK_RETAIN_RESULT and eight-link
   LINK_INVENTORY_RESULT, requiring a live protected child, denied
   ptrace and retained eight-link identities. Any observed metadata
   access is VISIBLE/1, not automatically plaintext disclosure.
-  tests/verify-root-discovery-t117-test.py contains 28 synthetic
+  tests/verify-root-discovery-t117-test.py contains 29 synthetic
   adversarial evidence assertions.
   scripts/run-disposable-link-guest.sh now invokes the T-117
   verifier on mode t112, preserving root-visibility-verification.log
