@@ -46,7 +46,10 @@ static int g_inventory_missing, g_inventory_changed, g_inventory_unknown;
 /* T-117: read-only guest-root inspection of a protected child and
  * Arcum's pinned link directory. Never print process or link contents. */
 static int g_root_checked=0, g_root_child_alive=0, g_root_pin_found=0;
-static int g_root_separate=0,g_root_exec=0;
+static int g_root_separate=0,g_root_exec=0,g_root_fd_clean=0;
+static int g_pre_root_checked=0;
+static int g_pre_root_pid=-1,g_pre_root_status=-1,g_pre_root_task=-1;
+static int g_pre_root_fd=-1,g_pre_root_exe=-1;
 static int g_root_pid_enum=-1,g_root_status=-1,g_root_task=-1;
 static int g_root_fd=-1,g_root_exe=-1,g_root_pin_dir=-1;
 static int g_root_pin_open=-1,g_root_link_list=-1,g_root_link_open=-1;
@@ -115,6 +118,10 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
     printf("]}\n");
     printf("ROOT_DISCOVERY_RESULT {\"checked\":%s,\"protected_child_alive\":%s,"
            "\"separate_root_process\":%s,\"fresh_exec_process\":%s,"
+           "\"observer_fd_clean\":%s,\"preseal_root_checked\":%s,"
+           "\"preseal_pid_enum_errno\":%d,\"preseal_status_read_errno\":%d,"
+           "\"preseal_task_dir_errno\":%d,\"preseal_fd_dir_errno\":%d,"
+           "\"preseal_exe_link_errno\":%d,"
            "\"pid_enum_errno\":%d,\"status_read_errno\":%d,"
            "\"task_dir_errno\":%d,\"fd_dir_errno\":%d,"
            "\"exe_link_errno\":%d,\"pin_dir_enum_errno\":%d,"
@@ -122,6 +129,9 @@ static void finish(const char *verdict, int pre, int sealed, int closed,
            "\"link_list_errno\":%d,\"link_open_errno\":%d}\n",
            g_root_checked?"true":"false",g_root_child_alive?"true":"false",
            g_root_separate?"true":"false",g_root_exec?"true":"false",
+           g_root_fd_clean?"true":"false",g_pre_root_checked?"true":"false",
+           g_pre_root_pid,g_pre_root_status,g_pre_root_task,
+           g_pre_root_fd,g_pre_root_exe,
            g_root_pid_enum,g_root_status,g_root_task,g_root_fd,g_root_exe,
            g_root_pin_dir,g_root_pin_found,g_root_pin_open,
            g_root_link_list,g_root_link_open);
@@ -335,7 +345,14 @@ static int run_exec_root_observer(int argc,char **argv) {
     if(errno || !end || *end || target<=1 || target>INT_MAX)return 77;
     errno=0;
     long outfd=strtol(argv[3],&end,10);
-    if(errno || !end || *end || outfd<3 || outfd>INT_MAX)return 77;
+    if(errno || !end || *end || outfd!=3)return 77;
+    /* T-119 independent observer must retain ONLY fd3. Guard here
+     * after exec, not merely in the inherited PID1 address space. */
+    for(int fd=0;fd<3;fd++) {
+        errno=0;
+        if(fcntl(fd,F_GETFD)!=-1 || errno!=EBADF)return 77;
+    }
+    if(fcntl(3,F_GETFD)<0)return 77;
     struct root_observation obs={0};
     obs.pid_enum=root_pid_listed((pid_t)target);
     obs.status=root_read_proc((pid_t)target,"status");
@@ -357,7 +374,7 @@ static int run_exec_root_observer(int argc,char **argv) {
     }
     return 0;
 }
-static void probe_root_visibility(pid_t protected_child) {
+static void probe_root_visibility(pid_t protected_child,int postseal) {
     int st=0;
     if(waitpid(protected_child,&st,WNOHANG)!=0)return;
     int ipc[2];
@@ -382,6 +399,7 @@ static void probe_root_visibility(pid_t protected_child) {
         }
 #ifdef __NR_close_range
         if(syscall(__NR_close_range,4u,UINT_MAX,0u)!=0)_exit(107);
+        for(int stdfd=0;stdfd<3;stdfd++)(void)close(stdfd);
 #else
         _exit(107);
 #endif
@@ -413,10 +431,20 @@ static void probe_root_visibility(pid_t protected_child) {
        !WIFEXITED(child_status) || WEXITSTATUS(child_status)!=0 ||
        remain!=0)return;
     if(waitpid(protected_child,&st,WNOHANG)!=0)return;
+    if(!postseal) {
+        g_pre_root_checked=1;
+        g_pre_root_pid=obs.pid_enum;
+        g_pre_root_status=obs.status;
+        g_pre_root_task=obs.task;
+        g_pre_root_fd=obs.fd;
+        g_pre_root_exe=obs.exe;
+        return;
+    }
     g_root_child_alive=1;
     g_root_checked=1;
     g_root_separate=1;
     g_root_exec=1;
+    g_root_fd_clean=1;
     g_root_pid_enum=obs.pid_enum;
     g_root_status=obs.status;
     g_root_task=obs.task;
@@ -486,6 +514,14 @@ int main(int argc, char **argv) {
     int pre = probe_ptrace(child);
     if (pre != 0)
         finish("BLOCKED_PRESEAL_PTRACE_DENIED", pre, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
+    /* Run EXACTLY the same fresh-exec UID-0 observer before and
+     * after sealing. A pre-existing /proc restriction must never be
+     * misreported as a newly established Arcum security boundary. */
+    probe_root_visibility(child,0);
+    if(!g_pre_root_checked || g_pre_root_pid!=0 ||
+       g_pre_root_status!=0 || g_pre_root_task!=0 ||
+       g_pre_root_fd!=0 || g_pre_root_exe!=0)
+        finish("BLOCKED_PRESEAL_FRESH_ROOT_CONTROL",pre,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,0);
     if (arcum_seal_init() != 0 || arcum_seal_add_pid(child) != 0 || arcum_seal_arm() != 0)
         finish("BLOCKED_SEAL_ARM", pre, errno, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
     uint32_t id = 0;
@@ -516,7 +552,7 @@ int main(int argc, char **argv) {
     int look = lookup_link(id);
     int klook = lookup_link(g_kill_id);
     inventory_after();
-    probe_root_visibility(child);
+    probe_root_visibility(child,1);
     (void)write(pipefd[1], "x", 1);
     close(pipefd[1]);
     (void)waitpid(child, NULL, 0);
