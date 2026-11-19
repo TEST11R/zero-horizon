@@ -45,7 +45,14 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, fifty-first implementation revision (preseal fresh-root positive controls and FD hygiene)
+## Checkpoint — 2026-11-19, fifty-second implementation revision (fresh root no longer sees the worker or the pins)
+
+- **T-119 baseline, before this change.** The other builder's harness at `d6fe47b` was booted as PID 1 on Debian `6.1.0-50-cloud-amd64`, QEMU TCG, no `/dev/kvm`. Preseal fresh-exec root saw the worker (`/proc` errnos all 0). After arm, that same kind of process still saw it: pid, status, task, and fd errnos 0, exe errno 13, all 8 pin names, known pin open 0, BPF link walk and open 0. **Observed** `VISIBLE`. `scripts/verify-root-discovery-t117.py` exit 1. Retain and eight-link verifiers stayed exit 77. Evidence `tryouts/2026-11-18/guest-t119-debian/`.
+- **Change:** After the preseal control, `/proc` is remounted `hidepid=ptraceable`, so a task that cannot ptrace the worker cannot see its `/proc/<pid>`. A ninth LSM hook, `inode_permission`, returns `-EPERM` for bpffs walks by any tgid other than the process that called `arcum_seal_init`. The bpf-command hook now also denies id walks, `BPF_OBJ_GET`, and info lookups to every other tgid. The owner tgid is frozen in its own map before `sealed=1`. Mutation commands stay denied for the owner too. The original eight pins are unchanged.
+- **T-120 — same guest, after the change.** Preseal proc errnos still all 0. After arm and closing the owner link fds, the fresh-exec root got pid/status/task/fd/exe errno 2 (`ENOENT`), pin-directory errno 1, zero pin names, known-pin open errno 1, link-list errno 1, link-open not attempted (`-1`). The owner still reopened all eight pins: ids and program ids stayed `[1,2,3,4,5,6,7,8]`. Unlink, rename, rmdir, mount, both umounts, and detach stayed errno 1. **Observed** `ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"fresh_exec_process":true,"observer_fd_clean":true,"preseal_root_checked":true,"preseal_pid_enum_errno":0,"preseal_status_read_errno":0,"preseal_task_dir_errno":0,"preseal_fd_dir_errno":0,"preseal_exe_link_errno":0,"pid_enum_errno":2,"status_read_errno":2,"task_dir_errno":2,"fd_dir_errno":2,"exe_link_errno":2,"pin_dir_enum_errno":1,"arcum_pin_names_found":0,"known_pin_open_errno":1,"link_list_errno":1,"link_open_errno":-1}`. All three verifiers exit 77. Evidence `tryouts/2026-11-18/guest-t120-debian/`.
+- **What this does not prove:** Not a PASS. These probes no longer succeed. That is not complete non-enumeration, not a production broker, and not confidentiality from the outer host. The ninth link id is not in the eight-id snapshot. No nested KVM, so T-107/T-108 on a production-armed broker is still **NOT RUN**. A guest reboot drops the links.
+
+### Historical checkpoint — 2026-11-18, fifty-first implementation revision (preseal fresh-root positive controls and FD hygiene)
 
 - **T-119 — preseal and postseal CLEAN guest-root comparison added, real guest NOT RUN:** The independent UID0 observer now closes inherited fds 0/1/2 as well as all fds greater than 3, and verifies after `execve` that only its fd3 reporting pipe survives. The exact same fresh-exec observer must demonstrate successful access to the protected target's PID, status, task/fd directories and exe symlink BEFORE arming; otherwise the test is BLOCKED rather than attributing a pre-existing denial to Arcum. Separate postseal BPF pin/listing probes remain. Exact committed T-119 Python verifier and its regression ran **50/50 PASS**. The new safe native `tests/observer-exec-fd-t119.c` compiled with strict **GCC and Clang** and completed **4/4 real local process cases on each compiler (8/8 total)**, detecting intentionally inherited owner FD, stdio and environment. The safe portable/full runners now include these controls and configure 16 mock guest scenarios (**mock suite NOT RUN here**). The complete modified Debian guest C harness and new T-119 boot remain **NOT RUN**; do not claim production broker invisibility, plaintext loss or outer-host confidentiality.
 
@@ -213,6 +220,13 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-120 — Hide the worker and the pins from a fresh guest root (2026-11-19)
+
+- **Target:** Debian `6.1.0-50-cloud-amd64` disposable PID 1, QEMU TCG. Same observer as T-119.
+- **Before the change:** that observer enumerated the protected pid and all eight bpffs pins. Verdict `VISIBLE`, root-discovery verifier exit 1. Evidence `tryouts/2026-11-18/guest-t119-debian/`.
+- **After:** `/proc` `hidepid=ptraceable` plus an owner-only bpffs `inode_permission` hook and owner-only BPF discovery commands. Preseal proc access still errno 0. Postseal proc access errno 2, pin listing and pin open errno 1, BPF id walk errno 1. The eight sealed links stayed attached and the old removal attacks stayed errno 1.
+- **Verdict:** PARTIAL. `verify-link-retain-t112.py`, `verify-eight-links-t113.py`, and `verify-root-discovery-t117.py` all exit 77. The measured discovery paths failed. Not a security PASS. Evidence `tryouts/2026-11-18/guest-t120-debian/`.
 
 ### T-119 — independent root metadata before/after seal with zero owner-FD inheritance (2026-11-18)
 

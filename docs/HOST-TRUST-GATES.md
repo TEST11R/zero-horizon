@@ -1,9 +1,22 @@
-# Arcum Zero — hostile-host and guest-root security gates (T-098–T-119)
+# Arcum Zero — hostile-host and guest-root security gates (T-098–T-120)
 
 **Status: NOT HOST-CONFIDENTIAL.** This document separates what was
 observed from what has not been verified. It is not a permission to deploy
 owner secrets or active plaintext on an untrusted ordinary VPS.
 
+## T-120 — fresh guest root, after hidepid and owner-only bpffs
+
+**Real Debian guest booted. Not a security PASS.** Same disposable
+`6.1.0-50-cloud-amd64` PID 1 as T-119. Before the change the fresh-exec
+root saw the worker and all eight pins (`VISIBLE`, verifier exit 1,
+`tryouts/2026-11-18/guest-t119-debian/`). After `/proc` was remounted
+`hidepid=ptraceable` and bpffs walks plus BPF id/object lookups were
+limited to the owner tgid, the same observer got proc errno 2, pin
+listing and pin open errno 1, and BPF link walk errno 1. Preseal proc
+access stayed errno 0. The original eight link and program ids did not
+change. All three verifiers exit 77. Evidence
+`tryouts/2026-11-18/guest-t120-debian/`. This does not hide guest RAM
+from the outer host and does not arm the production broker.
 
 ## T-119 — prove before/after root observation and no inherited standard FDs
 

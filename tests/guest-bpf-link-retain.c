@@ -522,6 +522,11 @@ int main(int argc, char **argv) {
        g_pre_root_status!=0 || g_pre_root_task!=0 ||
        g_pre_root_fd!=0 || g_pre_root_exe!=0)
         finish("BLOCKED_PRESEAL_FRESH_ROOT_CONTROL",pre,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,0);
+    /* After the positive control, hide processes this caller cannot
+     * ptrace. The sealed ptrace hook makes that the protected worker.
+     * A later remount is denied by the mount hook. */
+    if (mount("proc", "/proc", "proc", MS_REMOUNT, "hidepid=ptraceable") != 0)
+        finish("BLOCKED_PROC_HIDEPID", errno, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
     if (arcum_seal_init() != 0 || arcum_seal_add_pid(child) != 0 || arcum_seal_arm() != 0)
         finish("BLOCKED_SEAL_ARM", pre, errno, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0);
     uint32_t id = 0;

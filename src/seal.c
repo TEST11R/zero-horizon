@@ -8,8 +8,10 @@
  * Not loaded on kernels without these. Production arming fail-closes.
  * This module restricts other processes in the SAME guest kernel.
  * Links are pinned and, once armed, unlink/rename/rmdir/mount/umount and
- * link detach/update are denied by further LSM hooks. That does not
- * restrict the outer hypervisor, a guest reboot, or a kernel exploit.
+ * link detach/update are denied by further LSM hooks. bpffs metadata
+ * lookups are denied to every task except the process that called
+ * arcum_seal_init. That does not restrict the outer hypervisor, a
+ * guest reboot, or a kernel exploit.
  * BPF map freeze is not link immutability.
  */
 #include "arcum.h"
@@ -74,6 +76,9 @@
 #endif
 #ifndef BPF_FUNC_map_lookup_elem
 #define BPF_FUNC_map_lookup_elem 1
+#endif
+#ifndef BPF_FUNC_get_current_pid_tgid
+#define BPF_FUNC_get_current_pid_tgid 14
 #endif
 
 /* BTF constants. */
@@ -167,6 +172,12 @@ struct bpf_raw_insn {
 #define I_JEQ_IMM(r, i, o) INSN(0x15, (r), 0, (o), (i))
 /* JNE reg, imm, +off */
 #define I_JNE_IMM(r, i, o) INSN(0x55, (r), 0, (o), (i))
+/* JMP32 keeps the immediate as 32 bits. BPF_FS_MAGIC has the high bit
+ * set, so a 64-bit compare would sign-extend it and never match. */
+#define I_JEQ32_IMM(r, i, o) INSN(0x16, (r), 0, (o), (i))
+#define I_JNE32_IMM(r, i, o) INSN(0x56, (r), 0, (o), (i))
+#define I_JEQ_REG(d, s, o) INSN(0x1d, (d), (s), (o), 0)
+#define I_RSH64_IMM(d, i)  INSN(0x77, (d), 0, 0, (i))
 /* CALL helper */
 #define I_CALL(h)           INSN(0x85, 0, 0, 0, (h))
 /* EXIT */
@@ -178,12 +189,13 @@ struct bpf_raw_insn {
 /* Seal state. */
 static int g_sealed_fd = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: sealed flag */
 static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
+static int g_owner_fd  = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: owner tgid */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
 static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
 /* Every LSM link this process created. Closing the fd drops the hook
  * unless that same link is pinned; T-098 showed that. Pins are removable
  * unless a sealed hook denies unlink; T-099 showed that. Both are held. */
-#define SEAL_LINK_MAX 8
+#define SEAL_LINK_MAX 9
 static int g_owned_links[SEAL_LINK_MAX];
 static const char *g_owned_pin[SEAL_LINK_MAX];
 static int g_nowned = 0;
@@ -599,13 +611,15 @@ static int build_sealed_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
     return n;
 }
 
-/* Deny link/program replacement and map mutation once sealed.
- * Lookups stay allowed so a later observer can see whether the link
- * is still there. Cmd is a 32-bit LSM argument at ctx+0.
- * Allow path is insn 19. Deny path is insn 21. */
-static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
+/* Mutation commands are denied for every task once sealed.
+ * Discovery commands (object get, id walks, info) are denied for every
+ * task except the tgid stored in the owner map. Other commands stay
+ * allowed. Allow is insn 31. Owner check starts at insn 33. Deny is
+ * insn 46. Do not insert instructions without recomputing the jumps. */
+static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
+                              int sealed_fd, int owner_fd) {
     int n = 0;
-    if (max < 24) return -1;
+    if (max < 48) return -1;
     out[n++] = I_LDX_W(R6, R1, 0);
     out[n++] = I_MOV32_IMM(R0, 0);
     out[n++] = I_STX_W(R10, R0, -4);
@@ -614,20 +628,88 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max, int sealed_fd) 
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 10); /* → 19 */
+    out[n++] = I_JEQ_IMM(R0, 0, 22);             /* 8 → 31 */
     out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 8);  /* → 19 */
-    out[n++] = I_JEQ_IMM(R6, 34, 9); /* BPF_LINK_DETACH → 21 */
-    out[n++] = I_JEQ_IMM(R6, 29, 8); /* BPF_LINK_UPDATE */
-    out[n++] = I_JEQ_IMM(R6, 28, 7); /* BPF_LINK_CREATE */
-    out[n++] = I_JEQ_IMM(R6, 9, 6);  /* BPF_PROG_DETACH */
-    out[n++] = I_JEQ_IMM(R6, 5, 5);  /* BPF_PROG_LOAD */
-    out[n++] = I_JEQ_IMM(R6, 2, 4);  /* BPF_MAP_UPDATE_ELEM */
-    out[n++] = I_JEQ_IMM(R6, 3, 3);  /* BPF_MAP_DELETE_ELEM */
-    out[n++] = I_JEQ_IMM(R6, 8, 2);  /* BPF_PROG_ATTACH */
-    out[n++] = I_MOV64_IMM(R0, 0);
+    out[n++] = I_JNE_IMM(R0, 1, 20);             /* 10 → 31 */
+    out[n++] = I_JEQ_IMM(R6, 34, 34);            /* BPF_LINK_DETACH → 46 */
+    out[n++] = I_JEQ_IMM(R6, 29, 33);            /* BPF_LINK_UPDATE */
+    out[n++] = I_JEQ_IMM(R6, 28, 32);            /* BPF_LINK_CREATE */
+    out[n++] = I_JEQ_IMM(R6, 9, 31);             /* BPF_PROG_DETACH */
+    out[n++] = I_JEQ_IMM(R6, 5, 30);             /* BPF_PROG_LOAD */
+    out[n++] = I_JEQ_IMM(R6, 2, 29);             /* BPF_MAP_UPDATE_ELEM */
+    out[n++] = I_JEQ_IMM(R6, 3, 28);             /* BPF_MAP_DELETE_ELEM */
+    out[n++] = I_JEQ_IMM(R6, 8, 27);             /* BPF_PROG_ATTACH → 46 */
+    out[n++] = I_JEQ_IMM(R6, 1, 13);             /* BPF_MAP_LOOKUP_ELEM → 33 */
+    out[n++] = I_JEQ_IMM(R6, 4, 12);             /* BPF_MAP_GET_NEXT_KEY */
+    out[n++] = I_JEQ_IMM(R6, 7, 11);             /* BPF_OBJ_GET */
+    out[n++] = I_JEQ_IMM(R6, 11, 10);            /* BPF_PROG_GET_NEXT_ID */
+    out[n++] = I_JEQ_IMM(R6, 12, 9);             /* BPF_MAP_GET_NEXT_ID */
+    out[n++] = I_JEQ_IMM(R6, 13, 8);             /* BPF_PROG_GET_FD_BY_ID */
+    out[n++] = I_JEQ_IMM(R6, 14, 7);             /* BPF_MAP_GET_FD_BY_ID */
+    out[n++] = I_JEQ_IMM(R6, 15, 6);             /* BPF_OBJ_GET_INFO_BY_FD */
+    out[n++] = I_JEQ_IMM(R6, 19, 5);             /* BPF_BTF_GET_FD_BY_ID */
+    out[n++] = I_JEQ_IMM(R6, 23, 4);             /* BPF_BTF_GET_NEXT_ID */
+    out[n++] = I_JEQ_IMM(R6, 30, 3);             /* BPF_LINK_GET_FD_BY_ID */
+    out[n++] = I_JEQ_IMM(R6, 31, 2);             /* BPF_LINK_GET_NEXT_ID → 33 */
+    out[n++] = I_MOV64_IMM(R0, 0);               /* 31 allow */
     out[n++] = I_EXIT();
-    out[n++] = I_MOV64_IMM(R0, -1);
+    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 33 */
+    out[n++] = I_RSH64_IMM(R0, 32);
+    out[n++] = I_MOV64_REG(R7, R0);
+    out[n++] = I_MOV32_IMM(R0, 0);
+    out[n++] = I_STX_W(R10, R0, -4);
+    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);
+    out[n++] = I_LD_MAP_FD_HI();
+    out[n++] = I_MOV64_REG(R2, R10);
+    out[n++] = I_ADD64_IMM(R2, -4);
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
+    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 43 → 46 */
+    out[n++] = I_LDX_W(R0, R0, 0);
+    out[n++] = I_JEQ_REG(R0, R7, -15);           /* 45 → 31 */
+    out[n++] = I_MOV64_IMM(R0, -1);              /* 46 */
+    out[n++] = I_EXIT();
+    return n;
+}
+
+/* Once sealed, only the owner tgid may walk bpffs. Other filesystems
+ * are untouched, so a fresh root process can still exec and can still
+ * be measured. Allow is insn 29. Deny is insn 27. */
+static int build_bpffs_hide(struct bpf_raw_insn *out, int max,
+                            int sealed_fd, int owner_fd,
+                            int sb_off, int magic_off) {
+    int n = 0;
+    if (max < 31 || sb_off < 0 || sb_off > 32767 || magic_off < 0 || magic_off > 32767)
+        return -1;
+    out[n++] = I_LDX_DW(R6, R1, 0);
+    out[n++] = I_MOV32_IMM(R0, 0);
+    out[n++] = I_STX_W(R10, R0, -4);
+    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);
+    out[n++] = I_LD_MAP_FD_HI();
+    out[n++] = I_MOV64_REG(R2, R10);
+    out[n++] = I_ADD64_IMM(R2, -4);
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
+    out[n++] = I_JEQ_IMM(R0, 0, 20);             /* 8 → 29 */
+    out[n++] = I_LDX_W(R0, R0, 0);
+    out[n++] = I_JNE_IMM(R0, 1, 18);             /* 10 → 29 */
+    out[n++] = I_LDX_DW(R7, R6, (int16_t)sb_off);
+    out[n++] = I_LDX_W(R7, R7, (int16_t)magic_off);
+    out[n++] = I_JNE32_IMM(R7, BPF_FS_MAGIC, 15); /* 13 → 29 */
+    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid);
+    out[n++] = I_RSH64_IMM(R0, 32);
+    out[n++] = I_MOV64_REG(R6, R0);
+    out[n++] = I_MOV32_IMM(R0, 0);
+    out[n++] = I_STX_W(R10, R0, -4);
+    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);
+    out[n++] = I_LD_MAP_FD_HI();
+    out[n++] = I_MOV64_REG(R2, R10);
+    out[n++] = I_ADD64_IMM(R2, -4);
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
+    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 24 → 27 */
+    out[n++] = I_LDX_W(R0, R0, 0);
+    out[n++] = I_JEQ_REG(R0, R6, 2);             /* 26 → 29 */
+    out[n++] = I_MOV64_IMM(R0, -1);              /* 27 */
+    out[n++] = I_EXIT();
+    out[n++] = I_MOV64_IMM(R0, 0);               /* 29 */
     out[n++] = I_EXIT();
     return n;
 }
@@ -653,9 +735,9 @@ static int remember_link(int fd, const char *pin_name) {
 }
 
 static int attach_sealed_hook(int btf_id, const char *name, const char *pin, int bpf_cmd) {
-    struct bpf_raw_insn ins[24];
-    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 24, g_sealed_fd)
-                    : build_sealed_deny(ins, 24, g_sealed_fd);
+    struct bpf_raw_insn ins[64];
+    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_fd)
+                    : build_sealed_deny(ins, 64, g_sealed_fd);
     if (n < 0) return -1;
     int prog = bpf_prog_load_lsm(ins, n, btf_id, name, 1);
     if (prog < 0) return -1;
@@ -775,6 +857,15 @@ int arcum_seal_init(void) {
             return -1;
         }
     }
+    int inode_btf = btf_find_func(&btf, "bpf_lsm_inode_permission");
+    int sb_off = btf_struct_member_offset(&btf, "inode", "i_sb");
+    int magic_off = btf_struct_member_offset(&btf, "super_block", "s_magic");
+    if (inode_btf < 0 || sb_off < 0 || magic_off < 0) {
+        fprintf(stderr, "arcum-seal: cannot find inode permission BTF\n");
+        btf_free(&btf);
+        errno = ENOENT;
+        return -1;
+    }
     btf_free(&btf);
 
     /* BPF_F_RDONLY_PROG prevents any eBPF program (including a malicious
@@ -792,6 +883,19 @@ int arcum_seal_init(void) {
     if (g_pids_fd < 0) {
         fprintf(stderr, "arcum-seal: pids map create: %s\n", strerror(errno));
         return -1;
+    }
+    g_owner_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, BPF_F_RDONLY_PROG);
+    if (g_owner_fd < 0) {
+        fprintf(stderr, "arcum-seal: owner map create: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        const uint32_t key = 0;
+        uint32_t owner = (uint32_t)getpid();
+        if (owner == 0 || bpf_map_update(g_owner_fd, &key, &owner, 0) != 0) {
+            fprintf(stderr, "arcum-seal: owner tgid: %s\n", strerror(errno));
+            return -1;
+        }
     }
 
     /* Build and load ptrace hook. */
@@ -835,8 +939,27 @@ int arcum_seal_init(void) {
                                denies[i].bpf_cmd) != 0)
             return -1;
     }
-    if (g_nowned != 8) {
-        fprintf(stderr, "arcum-seal: expected 8 links, have %d\n", g_nowned);
+    {
+        struct bpf_raw_insn ins[40];
+        int n = build_bpffs_hide(ins, 40, g_sealed_fd, g_owner_fd, sb_off, magic_off);
+        if (n < 0) return -1;
+        int prog = bpf_prog_load_lsm(ins, n, inode_btf, "arcum_inode", 1);
+        if (prog < 0) return -1;
+        int link = bpf_link_create(prog, 0, BPF_LSM_MAC);
+        int err = errno;
+        close(prog);
+        if (link < 0) {
+            errno = err;
+            fprintf(stderr, "arcum-seal: link inode: %s\n", strerror(errno));
+            return -1;
+        }
+        if (remember_link(link, "deny-inode") != 0) {
+            close(link);
+            return -1;
+        }
+    }
+    if (g_nowned != 9) {
+        fprintf(stderr, "arcum-seal: expected 9 links, have %d\n", g_nowned);
         return -1;
     }
 
@@ -882,7 +1005,7 @@ int arcum_seal_add_pid(pid_t pid) {
 }
 
 int arcum_seal_arm(void) {
-    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_nowned != 8 ||
+    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_nowned != 9 ||
         g_ptrace_link < 0 || g_kill_link < 0 || g_last_protected_pid <= 0) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
         return -1;
@@ -907,6 +1030,19 @@ int arcum_seal_arm(void) {
         errno != EPERM) {
         fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
         return -1;
+    }
+
+    if (bpf_map_freeze(g_owner_fd) != 0) {
+        fprintf(stderr, "arcum-seal: freeze owner map: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        const uint32_t key = 0;
+        uint32_t owner = (uint32_t)getpid();
+        if (bpf_map_update(g_owner_fd, &key, &owner, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "arcum-seal: owner map was not sealed against updates\n");
+            return -1;
+        }
     }
 
     if (bpf_map_update(g_sealed_fd, &sealed_key, &one, 0) != 0) {
@@ -958,7 +1094,7 @@ int arcum_seal_test_pin_owned_links(void) {
  * No BPF links are pinned by Arcum: losing all refs can remove the hooks.
  * The caller MUST demonstrate the pre-seal and sealed ptrace baselines. */
 int arcum_seal_test_close_owned_links(void) {
-    if (g_nowned != 8 || g_ptrace_link < 0 || g_kill_link < 0) {
+    if (g_nowned != 9 || g_ptrace_link < 0 || g_kill_link < 0) {
         errno = EINVAL;
         return -1;
     }
