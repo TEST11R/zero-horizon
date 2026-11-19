@@ -45,7 +45,10 @@ For every tryout record:
 
 Distinguish a successful test execution from a successful security result. A test that could not run is BLOCKED or NOT RUN, never PASS. Never fabricate results or generalize a single VPS result to all providers or kernels.
 
-## Checkpoint — 2026-11-18, fiftieth implementation revision (clean-exec later root observer and BPF enumeration)
+## Checkpoint — 2026-11-18, fifty-first implementation revision (preseal fresh-root positive controls and FD hygiene)
+
+- **T-119 — preseal and postseal CLEAN guest-root comparison added, real guest NOT RUN:** The independent UID0 observer now closes inherited fds 0/1/2 as well as all fds greater than 3, and verifies after `execve` that only its fd3 reporting pipe survives. The exact same fresh-exec observer must demonstrate successful access to the protected target's PID, status, task/fd directories and exe symlink BEFORE arming; otherwise the test is BLOCKED rather than attributing a pre-existing denial to Arcum. Separate postseal BPF pin/listing probes remain. Exact committed T-119 Python verifier and its regression ran **50/50 PASS**. The new safe native `tests/observer-exec-fd-t119.c` compiled with strict **GCC and Clang** and completed **4/4 real local process cases on each compiler (8/8 total)**, detecting intentionally inherited owner FD, stdio and environment. The safe portable/full runners now include these controls and configure 16 mock guest scenarios (**mock suite NOT RUN here**). The complete modified Debian guest C harness and new T-119 boot remain **NOT RUN**; do not claim production broker invisibility, plaintext loss or outer-host confidentiality.
+
 - **T-118 — clean later-root visibility trial implemented, NOT RUN in Debian:** The T-117 observer initially used bare `fork`, inheriting PID1 address space and descriptors. New T-118 requires post-seal `close_range` of all inherited FDs except the reporting pipe, then `execve("/init", ..., minimal environment)` in a separate, unprotected UID-0 process. It probes enrolled worker `/proc` metadata, exact Arcum bpffs pin names, a known BPF pin open, and independent kernel-wide BPF link ID enumeration/open. It records only typed errno and a name count, not process contents or secrets. **40/40 exact-source Python verifier checks PASS** after fixing a contradictory test fixture; **27/27 T-116 controls PASS** against the authentic older Debian witness, which reports `VISIBLE/1` for known Arcum pin opens. **67/67 local classifier controls PASS**, but **the full updated C harness, 14 mock-QEMU launch scenarios, and fresh Debian T-118 boot are NOT RUN here**. The production KVM broker and outer host are not covered.
 
 
@@ -210,6 +213,13 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### T-119 — independent root metadata before/after seal with zero owner-FD inheritance (2026-11-18)
+
+- **Target:** disposable Debian 6.1 guest's already enrolled protected child, tested by the same new `execve`d UID0 observer both before and after arming. **Real Debian guest NOT RUN** on T-119.
+- **Implemented:** close standard fds 0/1/2 and require `close_range` for all fds above the IPC pipe at fd3. The fresh program verifies fd0–2 are closed and fd3 is valid. Its preseal probes MUST find the protected child and open status/task/fd/exe before a postseal denial is meaningful. Existing read-only kernel BPF and bpffs probes remain unchanged in purpose. On missing positive controls the serial explicitly marks `BLOCKED_PRESEAL_FRESH_ROOT_CONTROL`.
+- **Actual local observations:** T-119 exact committed evidence verifier and its 50-case test matched their Git hashes and **50/50 PASS**. The separate safe native FD isolation regression compiled with strict GCC and Clang, each passing four real fork+exec positive/negative cases (**8 total executions**). The real whole-guest C binary and 16 mock-QEMU scenarios were **NOT RUN** locally.
+- **Verdict:** local process/fixture security-test preparation PASS; real postseal guest-root process/BPF discoverability still **UNKNOWN**, not a security PASS. See `tryouts/2026-11-18/guest-t119-preseal-exec-controls.log`.
 
 ### T-118 — Fresh-exec guest-root process/BPF discoverability (2026-11-18)
 
