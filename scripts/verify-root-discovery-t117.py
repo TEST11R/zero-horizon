@@ -31,7 +31,7 @@ def classify(log):
     if not all(isinstance(a, dict) for a in (roots, inv, attack)):
         return 1, "FAIL T-117: expected JSON objects"
     if any(type(roots.get(k)) is not bool for k in
-           ("checked", "protected_child_alive")):
+           ("checked", "protected_child_alive", "separate_root_process")):
         return 1, "FAIL T-117: missing typed live protected-child flags"
     if any(type(roots.get(k)) is not int for k in
            FIELDS + ("arcum_pin_names_found",)):
@@ -50,6 +50,7 @@ def classify(log):
         if not isinstance(a, list) or len(a) != 8 or any(type(v) is not int for v in a):
             return 1, "FAIL T-117: incomplete eight-link corroboration"
     if not (roots["checked"] and roots["protected_child_alive"] and
+            roots["separate_root_process"] and
             inv["before_checked"] and inv["after_checked"] and
             attack["preseal_ptrace_errno"] == 0 and
             attack["sealed_ptrace_errno"] in (1, 13) and
