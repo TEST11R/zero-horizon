@@ -44,7 +44,10 @@ def test(serial, expected, phrase):
 test("", 77, "BLOCKED")
 test(log(), 77, "INCONCLUSIVE")
 for name in mod.FIELDS:
-    test(log(probes={name:0}), 1, name)
+    probes={name:0}
+    if name=="link_list_errno": probes["link_open_errno"]=0
+    if name=="link_open_errno": probes["link_list_errno"]=0
+    test(log(probes=probes), 1, name)
 test(log(probes={"pin_dir_enum_errno":0,"arcum_pin_names_found":8}),1,"arcum_pin_names_found=8")
 test(log(probes={"status_read_errno":0, "task_dir_errno":-1}),1,"status_read_errno")
 test(log(flags={"checked":False},probes={"pid_enum_errno":0}),77,"BLOCKED")
