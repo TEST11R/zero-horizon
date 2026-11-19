@@ -50,9 +50,9 @@ case "${MOCK_MODE:-}" in
             printf '%s\n' 'LINK_INVENTORY_RESULT {"before_checked":true,"after_checked":true,"before_ids":[101,102,103,104,105,106,107,108],"after_ids":[101,102,103,104,105,106,107,108],"before_program_ids":[201,202,203,204,205,206,207,208],"after_program_ids":[201,202,203,204,205,206,207,208],"before_errno":[0,0,0,0,0,0,0,0],"after_errno":[0,0,0,0,0,0,0,0],"after_id_lookup_errno":[0,0,0,0,0,0,0,0]}' >> "$serial"
         fi
         if [[ "${MOCK_MODE:-}" == t112_visible ]]; then
-            printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"pid_enum_errno":0,"status_read_errno":0,"task_dir_errno":0,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":0,"arcum_pin_names_found":8}' >> "$serial"
+            printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"pid_enum_errno":0,"status_read_errno":0,"task_dir_errno":0,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":0,"arcum_pin_names_found":8}' >> "$serial"
         elif [[ "${MOCK_MODE:-}" == t112_hidden ]]; then
-            printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"pid_enum_errno":13,"status_read_errno":13,"task_dir_errno":13,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":13,"arcum_pin_names_found":0}' >> "$serial"
+            printf '%s\n' 'ROOT_DISCOVERY_RESULT {"checked":true,"protected_child_alive":true,"separate_root_process":true,"pid_enum_errno":13,"status_read_errno":13,"task_dir_errno":13,"fd_dir_errno":13,"exe_link_errno":13,"pin_dir_enum_errno":13,"arcum_pin_names_found":0}' >> "$serial"
         fi;;
     empty) : > "$serial";;
     *) exit 55;;
