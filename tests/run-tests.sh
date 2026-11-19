@@ -126,6 +126,8 @@ python3 "$ROOT/tests/verify-guest-visibility-t107-test.py" | grep -q "PASS T-107
 pass "T-107 sealed guest process visibility invalidates non-enumeration even if other probes are blocked"
 python3 "$ROOT/tests/verify-bpf-visibility-t108-test.py" | grep -q "PASS T-108 BPF inventory and pinned-map visibility verifier: 24"
 pass "T-108 BPF map/link discovery and Arcum pin visibility are distinct from secret access"
+python3 "$ROOT/tests/verify-known-pins-t116-test.py" | grep -q "PASS T-116 real-evidence known-pin visibility classifier: 27"
+pass "T-116 real guest-root Arcum pinned BPF link visibility is independently reported, never hidden by retained enforcement"
 python3 "$ROOT/tests/verify-eight-links-t113-test.py" | grep -q "PASS T-113 eight-link identity verifier: 79"
 pass "T-113 all eight pinned LSM hooks retain exact identities after root attacks or report exposure"
 
