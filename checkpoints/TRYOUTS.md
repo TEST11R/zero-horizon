@@ -311,3 +311,20 @@ A test execution and a security result are different claims. A missing prerequis
 - **Static checks:** strict static AArch64 build, GCC -fanalyzer -fsyntax-only, x86-64 -Werror compile-only, inspect-only BTF mode and git diff --check passed.
 - **Verdict:** PASS for numeric PID reuse identity isolation through retained PIDFD lookup and pidfd_send_signal(0) on this exact kernel and test path. This is not a proof of exact task-storage backing-memory reclamation or all task_free/exit races. ZH-015 remains PARTIAL.
 - **Safety boundary:** all BPF map creation, verifier execution, LSM attachment, PID range manipulation and process tests occurred inside disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.
+
+
+## ZH-T030 — concurrent TASK_STORAGE lookup during child exit and reaping (2026-12-19)
+
+- **Type:** disposable-kernel concurrency/lifetime stress; not production integration.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, Canonical package 7.0.0-1017.21~24.04.1; QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Harness:** a separate untracked worker process is forked before BPF LSM attachment and inherits the task-storage map FD. The parent passes each protected child's PIDFD to it over a Unix SOCK_SEQPACKET socket using SCM_RIGHTS. The worker begins lookup while the child is held, acknowledges the first marker result, then continues 50,000 map lookups while the parent releases, exits and reaps the child.
+- **Rounds:** four rounds per fresh guest, 50,000 lookups per round. Each round required at least one live 0x5a17 marker and at least one absent result (ENOENT/ESRCH), with zero wrong values and zero unexpected errors.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed all four rounds (12 rounds, 600,000 lookups total). Aggregate outcomes: 3,338 expected marker hits, 596,662 expected absent results, zero wrong values, zero unexpected errors. The numeric PID 300 reuse test and full ZH-T027/ZH-T028 matrix also passed in each boot. No workqueue worker-creation warning was observed.
+- **Probe binary SHA256:** 3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** 72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 ec01072469abae9e2f50d17db42caf0b4921d36df1c980906a9a8ebdbc5fa25f; run 2 588f7bd244796c39cc75e09f9149cf11dc2c1de757bc15ff8dab0a537f6774a6; run 3 1b632455acbfa2f5ed536737166c24f0c3d8ab073497494f47c11052c0838c8f. Compressed with gzip -n -9: run 1 c80d672f4214ffe9c599a33a3083f4a3700c7cc0e84109e43317aa61c19042a6; run 2 2ecb980a8c02afe917dbfce85a6dc8cf60f14af2c50d62f43b13049d863d0be7; run 3 a38ab691f9068fe3b403252e101cd4ce581254c856fae49ade19e52207697db7.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-exit-race-run-{1,2,3}.serial.log.gz.
+- **Static checks:** strict static AArch64 build, GCC -fanalyzer, x86-64 -Werror compile-only, ASan/UBSan BTF inspect-only, inspect-only BTF mode and git diff --check passed.
+- **Verdict:** PASS for the bounded concurrent PIDFD/TASK_STORAGE lookup pattern during child exit/reaping on this exact kernel and guest setup. This does not establish exact task-storage memory reclamation timing or all task_free/exit interleavings. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier execution, LSM attachment and process tests occurred in disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.

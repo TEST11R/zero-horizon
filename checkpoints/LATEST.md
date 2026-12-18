@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-007
+# Zero-Horizon Checkpoint — ZH-CP-008
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** extend the disposable Oracle 1017 task-storage admission proof with deterministic numeric PID reuse and retained PIDFD identity evidence.
-**Stage:** **PARTIAL — task_alloc one-shot permit, post-reap lookup and numeric PID 300 reuse/PIDFD identity proofs passed in three fresh exact Oracle 1017 QEMU boots; production group admission, measured exec and recovery remain open.**
+**Scope:** extend the disposable Oracle 1017 task-storage admission proof with concurrent PIDFD/TASK_STORAGE lookup during child exit and reaping.
+**Stage:** **PARTIAL — task_alloc one-shot permit, post-reap lookup, numeric PID 300 reuse and bounded concurrent lookup/exit stress passed in three fresh exact Oracle 1017 QEMU boots; production group admission, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -131,9 +131,10 @@ production Zero Core.
 1. Extend kernel-path coverage: remaining relevant clone flags, clone
    failure paths and any task creation path not yet shown to invoke the
    tested LSM hook before user code.
-2. Verify task-storage cleanup on task exit/free, broader PID namespace reuse,
-   fork allocation failure and the task_free/exit race. ZH-T029 now proves the
-   tested numeric PID 300 reuse case remains isolated by retained PIDFD identity.
+2. Continue task-storage cleanup qualification beyond the bounded ZH-T030
+   concurrent lookup/exit stress: exact task_free/exit interleavings, broader
+   PID namespace variants and fork allocation failure remain open. ZH-T029
+   proves the tested numeric PID 300 reuse case remains isolated by PIDFD identity.
 3. Add concurrency tests and decide whether the supervisor must be enforced
    single-threaded. The first pilot remains single-threaded until concurrent
    permit semantics are proven.
@@ -321,3 +322,45 @@ The BPF probe remains separate from zero-core/src/seal.c.
 
 ZH-015 remains PARTIAL. No production Zero integration, protected Mini
 Horizon launch, host BPF attachment, production arming or deployment occurred.
+
+
+## 13. ZH-CP-008 — concurrent task-storage lookup/exit stress
+
+A pre-existing untracked worker process now performs task-storage map lookups
+against a protected child's PIDFD while the parent releases, exits and reaps
+that child. The worker is created before BPF LSM attachment, inherits the map
+FD, and receives each child PIDFD through SCM_RIGHTS. This keeps the lookup
+observer outside the protected task's spawn restriction without giving it a
+Zero storage record.
+
+### Runtime result
+
+- Four rounds per fresh guest, 50,000 lookups per round.
+- Three consecutive fresh QEMU TCG boots passed: 12 rounds and 600,000
+  lookups total.
+- Every round observed both the live 0x5a17 marker and an absent result
+  (ENOENT/ESRCH) as the child transitioned through exit and reaping.
+- Aggregate: 3,338 marker hits, 596,662 absent results, zero wrong values,
+  zero unexpected errors.
+- Numeric PID 300 reuse and the full prior admission/clone matrix also passed
+  in all three boots.
+- Probe binary SHA256:
+  3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+- Initramfs SHA256:
+  72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
+- Kernel Image SHA256 remains
+  1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- Serial captures and all hashes are recorded in checkpoints/TRYOUTS.md
+  under ZH-T030.
+
+### Qualification limits
+
+This is a bounded concurrent lookup/exit stress test, not a proof of all
+task_free/exit interleavings, exact task-storage backing-memory reclamation,
+failed-fork cleanup or all PID namespace variants. It does not qualify
+production supervisor authority, map-FD custody, whole-group admission,
+measured exec or reboot recovery.
+
+ZH-015 remains PARTIAL. The BPF probe remains isolated from
+zero-core/src/seal.c; no production Zero arming, host BPF attachment or
+protected Mini Horizon launch occurred.

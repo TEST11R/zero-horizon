@@ -39,6 +39,10 @@ The userspace harness checks:
   task-storage marker and passes its liveness check;
 - the consumed supervisor cannot fork, use legacy clone with or without
   CLONE_PARENT, use clone3, call vfork, or create a CLONE_THREAD thread;
+- a pre-existing untracked worker receives child PIDFDs over SCM_RIGHTS and
+  performs 50,000 TASK_STORAGE lookups while each protected child exits and
+  is reaped; every round must observe both the live marker and post-reap
+  absence, with no wrong values or unexpected errors;
 - re-arming the supervisor permits exactly one more child.
 
 ## Recorded disposable guest result
@@ -50,14 +54,19 @@ AArch64 TCG (virt, GICv3, 2 CPUs, 1 GiB RAM). It reports BPF LSM active and
 A follow-on build adding the post-reap PIDFD lookup check passed in three
 consecutive fresh boots (ZH-T028). The next build also forced numeric PID 300
 reuse and passed the old-versus-new PIDFD identity checks in three consecutive
-fresh boots (ZH-T029). Raw serial captures are preserved byte-exact as gzip
-files under results/. Their hashes are listed in checkpoints/TRYOUTS.md; gzip
-uses -n -9 without timestamp metadata.
+fresh boots (ZH-T029). A subsequent build also ran four concurrent lookup/exit
+rounds per guest, 50,000 lookups per round, across three more fresh boots
+(ZH-T030): 600,000 total lookups, with both marker and absent outcomes in
+every round and zero wrong values or unexpected errors. Raw serial captures
+are preserved byte-exact as gzip files under results/. Their hashes are
+listed in checkpoints/TRYOUTS.md; gzip uses -n -9 without timestamp metadata.
 
 The ZH-T029 probe binary SHA256 is
 2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
-The corresponding initramfs SHA256 is
-815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
+The ZH-T030 race-stress probe binary SHA256 is
+3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+The corresponding ZH-T030 initramfs SHA256 is
+72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
 
 Build on an AArch64 host with a static libc toolchain:
 
@@ -78,7 +87,9 @@ group-wide atomic seal/commit, immutable measured exec, ptrace/task-kill
 policy integration, crash/reboot recovery, hostile-root resistance or
 production integration. The PID-reuse result is limited to the tested PIDFD
 lookup and signal-0 behavior on this exact kernel; it is not a proof of every
-PID allocator namespace or task-free interleaving.
+PID allocator namespace. The concurrent lookup/exit stress covers a bounded
+lookup pattern only and does not prove every task_free/exit interleaving or
+exact backing-memory reclamation timing.
 
 The prototype uses only a 32-bit demonstration value, not a production group
 identifier, generation, member role, app scope or policy epoch. Untracked

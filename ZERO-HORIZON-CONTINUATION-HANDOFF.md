@@ -416,3 +416,21 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Safety: only the disposable QEMU guest created BPF maps/programs or attached the BPF LSM hook. No production Zero arming, broker startup, host policy change, service install, Mini Horizon launch or deployment.
 - Git: implementation and evidence are local only until the focused commit is made; no push has been attempted. The shared /data/zero-horizon checkout remains untouched.
 - Next gate: inspect the complete diff, run the full local lifecycle test suite and final strict/static checks, commit the focused CP-007 change, then continue with task_free/exit races and typed authenticated group records. Do not close ZH-015 or begin protected Mini Horizon composition.
+
+
+---
+
+## 14. ZH-CP-008 — concurrent task-storage lookup/exit stress (2026-12-19)
+
+- Worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
+- Branch: work/zero-lifecycle-b5a2fe6
+- Base checkpoint commit: 1280130ef0c9781280be008498c05aaf4b70a4df (ZH-CP-007, local).
+- New test: kernel-probe worker created before hook attachment; receives protected child PIDFDs via SCM_RIGHTS and runs 50,000 TASK_STORAGE lookups while each child exits/reaps.
+- Result: three fresh exact Oracle 1017 QEMU TCG boots, four rounds per boot, 600,000 lookups total; 3,338 marker hits, 596,662 absent results, zero wrong values, zero unexpected errors. Numeric PID 300 reuse and the prior matrix also passed in every boot.
+- Probe binary SHA256: 3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+- Initramfs SHA256: 72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
+- Evidence: checkpoints/TRYOUTS.md (ZH-T030), checkpoints/LATEST.md (ZH-CP-008), docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md section 14, kernel-probe/README.md.
+- Limit: bounded stress only; exact task_free/exit interleavings, memory reclamation timing, failed-fork cleanup, authenticated authority and production integration remain open. ZH-015 remains PARTIAL.
+- Safety: all BPF runtime work remained inside disposable QEMU guests. No production Zero arming, host policy changes, service install, Mini Horizon launch or deployment.
+- Git: CP-008 is uncommitted; CP-007 commit remains 1280130ef0c9781280be008498c05aaf4b70a4df. No push attempted. Shared checkout remains untouched.
+- Next gate: review the complete CP-008 diff, rerun strict/static checks and three fresh guest boots if any source changes, then commit. Afterward proceed to a versioned BTF task record with group ID, generation, role, lifecycle state and permit field; keep supervisor authentication and map-FD custody as separate unclosed requirements.

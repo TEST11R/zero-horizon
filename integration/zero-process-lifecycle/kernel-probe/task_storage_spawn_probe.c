@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -599,6 +600,184 @@ static void zh_untracked_worker_cleanup(struct zh_untracked_worker *worker)
     worker->result_fd = -1;
 }
 
+
+struct zh_lookup_race_request { uint32_t iterations; };
+struct zh_lookup_race_stats {
+    uint32_t marker_hits, absent_hits, wrong_value_hits, unexpected_errors;
+};
+struct zh_lookup_race_worker { pid_t pid; int socket_fd; };
+
+static void zh_lookup_race_worker_child(int sock, int map_fd)
+{
+    for (;;) {
+        struct zh_lookup_race_request req = {};
+        char control[CMSG_SPACE(sizeof(int))] = {};
+        struct iovec iov = { .iov_base = &req, .iov_len = sizeof(req) };
+        struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+                              .msg_control = control,
+                              .msg_controllen = sizeof(control) };
+        ssize_t n;
+        do { n = recvmsg(sock, &msg, 0); } while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof(req)) _exit(91);
+        if (!req.iterations) _exit(0);
+        int pidfd = -1;
+        for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+             c = CMSG_NXTHDR(&msg, c)) {
+            if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+                c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                memcpy(&pidfd, CMSG_DATA(c), sizeof(pidfd));
+                break;
+            }
+        }
+        if (pidfd < 0) _exit(92);
+        struct zh_lookup_race_stats stats = {};
+        for (uint32_t i = 0; i < req.iterations; i++) {
+            int value = -1;
+            if (zh_lookup_pidfd(map_fd, pidfd, &value) == 0) {
+                if (value == ZH_MAGIC_CHILD) stats.marker_hits++;
+                else stats.wrong_value_hits++;
+            } else if (errno == ENOENT || errno == ESRCH) {
+                stats.absent_hits++;
+            } else {
+                stats.unexpected_errors++;
+            }
+            if (i == 0) {
+                char ready = 'R';
+                if (write(sock, &ready, 1) != 1) _exit(93);
+            }
+        }
+        close(pidfd);
+        if (write(sock, &stats, sizeof(stats)) != (ssize_t)sizeof(stats))
+            _exit(94);
+    }
+}
+
+static int zh_lookup_race_worker_prepare(struct zh_lookup_race_worker *w,
+                                         int map_fd)
+{
+    int sv[2];
+    w->pid = -1; w->socket_fd = -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0)
+        return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(sv[0]); close(sv[1]); return -1; }
+    if (pid == 0) {
+        close(sv[0]);
+        zh_lookup_race_worker_child(sv[1], map_fd);
+        _exit(95);
+    }
+    close(sv[1]);
+    w->pid = pid; w->socket_fd = sv[0];
+    return 0;
+}
+
+static int zh_lookup_race_start(struct zh_lookup_race_worker *w, int pidfd,
+                                uint32_t iterations)
+{
+    struct zh_lookup_race_request req = { .iterations = iterations };
+    char control[CMSG_SPACE(sizeof(int))] = {};
+    struct iovec iov = { .iov_base = &req, .iov_len = sizeof(req) };
+    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
+                          .msg_control = control,
+                          .msg_controllen = sizeof(control) };
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (!c) { errno = EINVAL; return -1; }
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &pidfd, sizeof(pidfd));
+    ssize_t n;
+    do { n = sendmsg(w->socket_fd, &msg, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(req)) return -1;
+    char ready = 0;
+    do { n = read(w->socket_fd, &ready, 1); } while (n < 0 && errno == EINTR);
+    return n == 1 && ready == 'R' ? 0 : -1;
+}
+
+static int zh_lookup_race_collect(struct zh_lookup_race_worker *w,
+                                  struct zh_lookup_race_stats *stats)
+{
+    ssize_t n;
+    do { n = read(w->socket_fd, stats, sizeof(*stats)); }
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof(*stats) ? 0 : -1;
+}
+
+static void zh_lookup_race_worker_cleanup(struct zh_lookup_race_worker *w)
+{
+    if (w->socket_fd >= 0) {
+        struct zh_lookup_race_request stop = {};
+        (void)send(w->socket_fd, &stop, sizeof(stop), MSG_NOSIGNAL);
+        close(w->socket_fd);
+    }
+    if (w->pid > 0) {
+        int status = 0;
+        while (waitpid(w->pid, &status, 0) < 0 && errno == EINTR) {}
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            kill(w->pid, SIGKILL);
+    }
+    w->pid = -1; w->socket_fd = -1;
+}
+
+static int zh_test_task_storage_exit_race(int map_fd, int self_pidfd,
+                                          struct zh_lookup_race_worker *w)
+{
+    const uint32_t iterations = 50000;
+    const int rounds = 4;
+    uint64_t markers = 0, absent = 0;
+    for (int round = 0; round < rounds; round++) {
+        if (zh_update_pidfd(map_fd, self_pidfd, ZH_PERMIT_AVAILABLE) != 0)
+            return -1;
+        int gate[2];
+        if (pipe(gate) != 0) return -1;
+        pid_t child = fork();
+        if (child < 0) { close(gate[0]); close(gate[1]); return -1; }
+        if (child == 0) {
+            close(gate[1]); char token;
+            while (read(gate[0], &token, 1) < 0 && errno == EINTR) {}
+            close(gate[0]); _exit(0);
+        }
+        close(gate[0]);
+        int pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+        if (pidfd < 0) {
+            close(gate[1]); kill(child, SIGKILL); waitpid(child, NULL, 0);
+            return -1;
+        }
+        if (zh_lookup_race_start(w, pidfd, iterations) != 0) {
+            close(pidfd); close(gate[1]); kill(child, SIGKILL);
+            waitpid(child, NULL, 0); return -1;
+        }
+        char token = 'G';
+        ssize_t wrote;
+        do { wrote = write(gate[1], &token, 1); }
+        while (wrote < 0 && errno == EINTR);
+        close(gate[1]);
+        int status = 0; pid_t waited;
+        do { waited = waitpid(child, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        close(pidfd);
+        struct zh_lookup_race_stats stats = {};
+        if (wrote != 1 || waited != child || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 0 ||
+            zh_lookup_race_collect(w, &stats) != 0 ||
+            !stats.marker_hits || !stats.absent_hits ||
+            stats.wrong_value_hits || stats.unexpected_errors) {
+            fprintf(stderr, "exit-race round %d failed: marker=%u absent=%u wrong=%u errors=%u\n",
+                    round + 1, stats.marker_hits, stats.absent_hits,
+                    stats.wrong_value_hits, stats.unexpected_errors);
+            return -1;
+        }
+        markers += stats.marker_hits; absent += stats.absent_hits;
+        printf("PASS: task-storage lookup/exit race round %d marker=%u absent=%u wrong=%u errors=%u\n",
+               round + 1, stats.marker_hits, stats.absent_hits,
+               stats.wrong_value_hits, stats.unexpected_errors);
+    }
+    printf("PASS: concurrent task-storage lookup/exit stress total marker=%llu absent=%llu rounds=%d iterations_per_round=%u\n",
+           (unsigned long long)markers, (unsigned long long)absent,
+           rounds, iterations);
+    return 0;
+}
+
 static int zh_spawn_and_check(int map_fd, int *retained_pidfd_out,
                               pid_t *retired_pid_out)
 {
@@ -1160,6 +1339,9 @@ int main(int argc, char **argv)
     struct zh_untracked_worker untracked = {
         .pid = -1, .command_fd = -1, .result_fd = -1
     };
+    struct zh_lookup_race_worker lookup_race = {
+        .pid = -1, .socket_fd = -1
+    };
 
     if (argc == 2 && strcmp(argv[1], "--inspect-btf") == 0) {
         if (zh_btf_open(&btf, "/sys/kernel/btf/vmlinux") != 0) {
@@ -1237,6 +1419,8 @@ int main(int argc, char **argv)
 
     if (zh_untracked_worker_prepare(&untracked) != 0)
         goto out;
+    if (zh_lookup_race_worker_prepare(&lookup_race, map_fd) != 0)
+        goto out;
 
     program_fd = zh_load_task_alloc_program(map_fd, btf.task_alloc_type_id);
     if (program_fd < 0)
@@ -1291,6 +1475,8 @@ int main(int argc, char **argv)
 
     if (zh_test_pid_reuse(map_fd, self_pidfd) != 0)
         goto out;
+    if (zh_test_task_storage_exit_race(map_fd, self_pidfd, &lookup_race) != 0)
+        goto out;
     if (retired_child_pidfd >= 0) {
         close(retired_child_pidfd);
         retired_child_pidfd = -1;
@@ -1318,6 +1504,7 @@ int main(int argc, char **argv)
     rc = 0;
 
 out:
+    zh_lookup_race_worker_cleanup(&lookup_race);
     zh_untracked_worker_cleanup(&untracked);
     if (link_fd >= 0)
         close(link_fd);

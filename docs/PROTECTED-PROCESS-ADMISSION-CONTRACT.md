@@ -644,3 +644,34 @@ does not prove exact backing-memory reclamation timing, all task_free/exit
 interleavings, PID namespace variants, failed-fork cleanup or production
 supervisor lifecycle behavior. The probe remains separate from
 zero-core/src/seal.c; ZH-015 remains PARTIAL.
+
+
+## 14. Concurrent task-storage lookup during exit/reaping — ZH-T030
+
+A pre-existing untracked observer process is now created before the BPF LSM
+hook is attached. It inherits the TASK_STORAGE map FD. For each protected
+child, the parent passes the child's PIDFD to the observer over a Unix
+SOCK_SEQPACKET socket using SCM_RIGHTS. The observer performs 50,000 map
+lookups: its first lookup must see the child's 0x5a17 marker while the child
+is held; after acknowledging that observation, it continues querying while
+the parent releases the child, waits for exit and reaps it.
+
+Each round must observe both the live marker and a no-entry result
+(ENOENT/ESRCH), with no unexpected syscall errors and no unexpected value.
+Four rounds per guest passed in three consecutive fresh QEMU TCG boots:
+600,000 lookups total, 3,338 marker hits, 596,662 absent results, zero wrong
+values and zero unexpected errors. Numeric PID 300 reuse and the previous
+admission/clone tests also passed in each boot.
+
+Probe binary SHA256:
+3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+Initramfs SHA256:
+72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
+Exact serial capture hashes and paths are recorded under ZH-T030 in
+checkpoints/TRYOUTS.md.
+
+This is a bounded concurrent lookup/exit stress result. It does not prove all
+task_free/exit interleavings, exact backing-memory reclamation timing,
+failed-fork cleanup, every PID namespace variant or production lifecycle
+safety. The observer is a test process and does not establish authenticated
+production supervisor authority. ZH-015 remains PARTIAL.
