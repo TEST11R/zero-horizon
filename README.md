@@ -11,7 +11,8 @@ This repository is the consolidated engineering home for Arcum Zero.
 
 ## Migration status
 
-The Mini Horizon V2 source is being imported under `components/mini-horizon/`.
-The import preserves the source files and records the upstream commit used. It does not, by itself, claim that Mini Horizon is already integrated with Zero Core or that any qualification gate has passed.
+Mini Horizon V2 has been imported under `components/mini-horizon/` from `implementation/continuous-build` at commit `8df788899e5a81c894a35b4418312a3dabb5cf78`. The import is a Git subtree merge, so the complete source branch ancestry is retained in this repository.
+
+The source import is complete; runtime integration with Zero Core, authenticated authority wiring, provider isolation qualification, and end-to-end qualification remain separate engineering work. The original Mini Horizon V2 repository remains untouched as the upstream reference during migration.
 
 Upstream source: https://github.com/TEST11R/mini-horizon-v2
