@@ -1,77 +1,65 @@
-# Zero-Horizon Checkpoint — ZH-CP-000
+# Zero-Horizon Checkpoint — ZH-CP-001
 
-**Date:** 2026-12-18  
-**Revision:** `ac00faa485d6d1ef54125911aa6a13c53e60bd5f` at the start of this checkpoint  
-**Current branch:** `integration/mini-horizon-v2-import`  
-**Stage:** **VALIDATED — unified workspace and Mini Horizon source baseline only**  
-**Workspace:** `/data/zero-horizon`
+**Date:** 2026-12-18
+**Workspace:** /data/zero-horizon
+**Branch:** integration/mini-horizon-v2-import
+**Stage:** **PARTIAL — upstream Arcum Zero source inventory and trust-boundary assessment complete; local checkout/build still blocked.**
 
-## Completed
+## Completed in this checkpoint
 
-- Established `TEST11R/zero-horizon` as the unified engineering workspace for Arcum Zero plus its embedded Mini Horizon V2 component.
-- Imported Mini Horizon V2 under `components/mini-horizon/` from source branch `implementation/continuous-build`, source commit `8df788899e5a81c894a35b4418312a3dabb5cf78`.
-- Preserved the source branch ancestry through a subtree-style merge. The imported component contains 291 tracked files.
-- Published the import to `integration/mini-horizon-v2-import`. The original `mini-horizon-v2` repository was not modified.
-- Added a continuation handoff documenting product boundaries, source state, known limitations, milestones and first next assignment.
-- Verified the current local workspace branch was clean and matched its remote before creating this checkpoint/tracking update.
-- Recorded the distinction between the three projects: Arcum Zero is the security/execution parent; Mini Horizon V2 is the embedded local runtime; Arcum Horizon is a separate standalone project and is not imported here.
+- Re-verified the shared Zero-Horizon branch at the beginning of work: local and remote HEAD were both a908c4ffb79366e4188cfcd5c6f1b58df6b84454; worktree was clean.
+- Inspected the private Arcum Zero repository TEST11R/arcum-zero at exact main commit 8a64fd0e32a9c4b662737024da987b9be4aecc66.
+- Verified its complete Git tree metadata: 383 tracked files, 2,080,105 bytes; 36 C source files, 64 test files, 19 scripts, 5 docs, 3 enforcement files and 252 tryout/evidence files.
+- Read the pinned Arcum Zero README, architecture, arming, threat model, host-trust gates, Makefile, C header, broker/owner/seal/probe code and test runner sections.
+- Confirmed the Arcum Zero project is a C11 broker/owner/guest-security project. Its broker holds the encrypted-volume DEK in secret memory and exposes a production owner/broker authenticated AF_UNIX protocol.
+- Confirmed production startup currently calls arcum_seal_add_pid(getpid()) for the broker before arcum_seal_arm(); no Mini Horizon runtime process lifecycle is present in the inspected daemon.
+- Confirmed Mini Horizon V2 currently offers an in-process Rust LocalRuntime / LocalClient boundary and no generic HTTP/WebSocket/MCP/browser transport. It is not currently wired to Zero Core.
+- Drafted a proposed Zero ↔ Mini Horizon trust-boundary ADR. The key recommendation is to keep Mini Horizon out of the cryptographic broker address space and require a Zero-owned protected runtime boundary and separately reviewed typed app transport.
+- Generated a dedicated SSH deploy key on era for read-only access to TEST11R/arcum-zero. Its public key is in the continuation handoff; the private key remains on the host.
 
-## Local verification evidence
+## Evidence and non-claims
 
-On the `era` host, from the new workspace:
+- Source inventory was read from the exact pinned GitHub tree and selected file contents. This is not a local Arcum Zero checkout.
+- No Arcum Zero source files have been copied into zero-core/ yet.
+- No make, make test-portable, C build, broker execution, arming, or production service change was performed for Arcum Zero.
+- The upstream latest inspected security record is T-124 / 8a64fd0e32a9c4b662737024da987b9be4aecc66: **PARTIAL, not a security PASS**. It records host-RAM visibility and other residual risks; cited guest verifiers exit 77.
+- The import is blocked on adding the generated read-only public key to the private upstream repo's Deploy Keys. Do not enable write access for this key.
 
-- `python3 components/mini-horizon/ci/check-component-integration.py` — PASS; 47 relative links and 18 named Rust test references verified.
-- `cd components/mini-horizon && sh ci/check.sh` — exit code 0; duration 78.16 seconds.
-- Rust test functions reported: 106 passed, 0 failed.
-- Client template/generator Python tests: 8 passed.
-- Formatting check: passed.
-- Strict Clippy with warnings denied: passed.
-- Optimized locked/offline release build: passed.
+## Decisions recorded
 
-Full command/output summary is recorded in [TRYOUTS.md](TRYOUTS.md).
+1. Arcum Zero remains security authority and parent product.
+2. Mini Horizon V2 is the embedded local application/capability runtime, subordinate to Zero.
+3. Do not load Mini Horizon or third-party provider code into the cryptographic broker process.
+4. Do not call an unsealed sidecar protected. Zero must qualify protected-process admission and lifecycle first.
+5. Do not reuse the broker owner socket or legacy RPC as the Mini Horizon app API.
+6. Arcum Horizon remains a separate standalone project. Its future adapter is optional and out of scope for the current Zero core import.
 
-## Outstanding
+See:
+- [Arcum Zero source inventory](../docs/ARCUM-ZERO-SOURCE-INVENTORY.md)
+- [Proposed ADR-0001](../docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md)
 
-- Arcum Zero Core source is not present in this new repository yet. The current root contains the README, handoff/tracking files and Mini Horizon component only.
-- Runtime integration between Zero Core and Mini Horizon has not begun in this workspace.
-- Zero ↔ Mini Horizon authority/embedding contract remains to be mapped and reviewed.
-- The existing template is a starter/generator slice; it is not a complete hosted app runtime or qualified Python transport.
-- Provider isolation/activation is not qualified.
-- Canonical production Auth/AMF adapters are not activated.
-- SSDB GRID service durability/recovery is not generally qualified.
-- Terminal V4 is not a verified live end-to-end pilot.
-- Arcum Horizon remote-workforce integration is deliberately deferred and remains a separate project.
+## Outstanding / blockers
 
-## Decisions and rationale
+- Read-only deploy key must be added to TEST11R/arcum-zero.
+- Clone exact source commit locally; verify origin, branch, ancestry, clean worktree and file hashes.
+- Run the upstream non-destructive make test-portable baseline.
+- Import source history-preservingly under zero-core/.
+- Review multi-process sealing and process-admission behavior in exact source and disposable tests.
+- Design and implement the Zero-owned Mini Horizon supervisor/typed adapter only after the protected-process boundary is proven.
+- App Template's supported transport and Python capability invocation remain open.
+- Provider isolation, production Auth/AMF, SSDB recovery and Terminal V4 pilot remain open/gated.
 
-1. **Keep product boundaries explicit.** Mini Horizon runs within the Zero platform boundary but does not replace Zero's security authority.
-2. **Keep Arcum Horizon separate.** Its source tree, milestones and release cycle stay in its own repository. Zero-Horizon may record a future integration dependency, but it does not absorb Horizon.
-3. **Use two levels of milestone tracking.** This top-level ZH tracker records cross-project Zero-Horizon integration. The imported `components/mini-horizon/ROADMAP.md` continues to own detailed Mini Horizon V2 milestones.
-4. **No false qualification.** Local tests validate the imported Mini Horizon code on this host only. They do not qualify host confidentiality, runtime integration, isolation, production authority, durable storage or deployment.
-5. **No production or privileged changes.** This checkpoint records repository work only. No service install/restart, host enrollment, SSH authorization update, production deployment or Zero arming was performed.
+## Next checkpoint — ZH-CP-002
 
-## Risks and residuals
-
-- Arcum Zero's latest observed upstream record was T-124 and explicitly PARTIAL, not a security PASS. Re-check the current upstream HEAD/checkpoint before integration.
-- Arcum Horizon's latest observed checkpoint was HZ-001 (2026-12-15), 0/11 acceptance gates closed; remote workforce H07 remains open. Re-check its current state before any adapter work.
-- The imported Mini Horizon handoff contains older historical test counts. Prefer the newer BUILD-009/BUILD-010 logs, current ROADMAP and the exact ZH local test evidence above.
-- Dots and the ChatGPT builder do not automatically share a filesystem. GitHub is the coordination boundary; synchronize before editing.
-- The fleet enrollment installer supplied earlier was inspected but not executed; do not assume Gateway enrollment was completed.
-
-## Next checkpoint — ZH-CP-001
-
-**Objective:** synchronize and inventory the actual Arcum Zero source before designing the integration seam.
+**Objective:** complete the pinned local Arcum Zero checkout/import and establish a reproducible upstream test baseline.
 
 Acceptance criteria:
+1. Add the read-only key to the upstream private repo and clone without modifying upstream.
+2. Verify local HEAD equals 8a64fd0e32a9c4b662737024da987b9be4aecc66 (or record any upstream advance and explicitly choose the new SHA).
+3. Verify clean worktree, source tree count, Makefile and test scripts.
+4. Run make test-portable on the local checkout. Record toolchain/dependencies, exact exit, pass/fail counts and blockers.
+5. Keep destructive QEMU guest BPF harnesses unexecuted on this ordinary development host.
+6. Create the provenance-preserving zero-core/ source import with the original history; upstream remains untouched.
+7. Review ADR-0001 before changing Zero's arming or process lifecycle.
 
-1. Fetch and verify current `TEST11R/arcum-zero` `main` HEAD and record the exact SHA.
-2. Read its current README, checkpoint and tryout ledger, architecture, threat model, host-trust gates, arming sequence, build/test instructions and relevant source files.
-3. Produce a concrete source-tree inventory and identify build prerequisites.
-4. Map Zero's actual authority/lifecycle interfaces against Mini Horizon's current `LocalRuntime` / `LocalClient` embedding boundary.
-5. List mismatches and blockers. Do not invent APIs.
-6. Propose the smallest real source integration path that preserves history and leaves upstream untouched.
-7. Run only applicable read-only checks until the source inventory and implementation boundary are understood.
-8. Do not claim Zero Core is imported or integrated until source exists and a real composition test passes.
-
-**Next milestone:** ZH-001.  
-**Current overall state:** workspace baseline validated; product integration remains not started.
+**Next milestone:** ZH-001 completion, then ZH-002.

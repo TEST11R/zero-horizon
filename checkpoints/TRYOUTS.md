@@ -1,50 +1,62 @@
 # Zero-Horizon Tryouts and Test Evidence
 
-This is an evidence ledger, not a list of proposed tests. A successful test execution and a successful security result are different claims. Use PASS, FAIL, PARTIAL, BLOCKED or NOT RUN accurately.
+A test execution and a security result are different claims. A missing prerequisite is BLOCKED or NOT RUN, never PASS.
 
 ## ZH-T001 — Mini Horizon component map integrity (2026-12-18)
 
-- **Target:** `era` host; local checkout `/data/zero-horizon`; branch `integration/mini-horizon-v2-import`.
-- **Method:** `python3 components/mini-horizon/ci/check-component-integration.py`.
-- **Expected:** documented relative links and named Rust test references resolve.
-- **Observed:** exit 0; 47 relative links and 18 Rust test references verified.
+- **Target:** era; /data/zero-horizon; branch integration/mini-horizon-v2-import.
+- **Method:** python3 components/mini-horizon/ci/check-component-integration.py.
+- **Observed:** exit 0; 47 relative links and 18 named Rust test references verified.
 - **Verdict:** PASS for documentation/test-reference integrity only.
-- **Does not prove:** runtime integration, service reachability, security qualification or production readiness.
 
 ## ZH-T002 — Mini Horizon full local check script (2026-12-18)
 
-- **Target:** `era` host; `components/mini-horizon`; pinned project toolchain and offline dependency cache.
-- **Method:** `sh ci/check.sh`.
-- **Expected:** formatting, strict Clippy, locked/offline Rust tests, client-template Python tests and optimized release build all succeed.
-- **Observed:** script exit 0; duration 78.16 seconds. Rust test functions: 106 passed, 0 failed. Python template/generator tests: 8 passed. Formatting passed; strict Clippy passed with warnings denied; optimized release build passed.
+- **Target:** era; components/mini-horizon; pinned project toolchain and offline dependency cache.
+- **Method:** sh ci/check.sh.
+- **Observed:** exit 0; 78.16 seconds; 106 Rust tests passed, 8 Python template/generator tests passed, formatting passed, strict Clippy passed, optimized release build passed.
 - **Verdict:** PASS for this local Mini Horizon source/build/test slice.
-- **Does not prove:** Zero Core composition, canonical Auth/AMF activation, qualified SSDB durability, isolated provider invocation, Python network transport, live Terminal pilot, remote workforce execution or production security.
-- **Evidence source:** SentinelX local script-run result on 2026-12-18; detailed stdout retained in the execution/job history, not committed as a large build artifact.
+- **Does not prove:** Zero Core composition, canonical Auth/AMF, qualified SSDB durability, isolated provider invocation, Python network transport, live Terminal pilot, remote workforce or production security.
 
-## ZH-T003 — New unified workspace Git state (2026-12-18)
+## ZH-T003 — New unified workspace Git baseline (2026-12-18)
 
-- **Target:** `/data/zero-horizon`, branch `integration/mini-horizon-v2-import`.
-- **Method:** inspect `git status`, `git rev-parse HEAD`, upstream tracking and `git ls-remote`.
-- **Expected:** known clean baseline and remote revision before adding project checkpoint tracking.
-- **Observed:** at checkpoint start, local and remote both matched `ac00faa485d6d1ef54125911aa6a13c53e60bd5f`; worktree clean.
+- **Target:** /data/zero-horizon, integration/mini-horizon-v2-import.
+- **Method:** git status, git rev-parse HEAD, git ls-remote origin.
+- **Observed:** local and remote matched a908c4ffb79366e4188cfcd5c6f1b58df6b84454; worktree clean at the beginning of ZH-CP-001.
 - **Verdict:** PASS for source-control baseline observation.
-- **Does not prove:** Dots' local workspace is identical; Dots must independently fetch and verify.
 
-## Known blocked or unqualified areas — NOT PASS
+## ZH-T004 — Arcum Zero upstream tree and interface inventory (2026-12-18)
 
-- Zero Core checkout/import in the unified workspace: **NOT RUN**.
-- Zero ↔ Mini Horizon runtime composition: **NOT RUN**.
-- Auth/AMF production authority adapter: **NOT RUN**.
-- Qualified SSDB service recovery: **NOT RUN / BLOCKED on qualification**.
-- General isolated provider activation: **NOT QUALIFIED**.
-- Python V2 network client transport and arbitrary typed capability invocation: **NOT IMPLEMENTED / NOT RUN**.
-- Live Terminal V4 end-to-end pilot: **NOT RUN**.
-- Arcum Horizon remote workforce adapter: **DEFERRED / NOT RUN**.
-- Production deployment or host enrollment: **NOT RUN**.
+- **Target:** private GitHub repository TEST11R/arcum-zero; exact commit 8a64fd0e32a9c4b662737024da987b9be4aecc66.
+- **Method:** read-only Git tree API, README.md, docs/ARCHITECTURE.md, docs/ARMING.md, docs/THREAT-MODEL.md, docs/HOST-TRUST-GATES.md, Makefile, src/arcum.h, src/broker.c, src/owner.c, src/seal.c, src/probe.c, and tests/run-tests.sh.
+- **Observed:** exact commit/tree SHA matched; tree not truncated; 383 blobs and 36 directories, 2,080,105 bytes. Production broker path was observed to create its AF_UNIX socket, call arcum_seal_init(), register only getpid(), call arcum_seal_arm(), then apply AppArmor/Landlock. The broker socket's production path is owner/broker authenticated framing, not a generic app SDK.
+- **Verdict:** PASS for read-only source inventory and interface discovery.
+- **Does not prove:** local source checkout, build, runtime integration or security qualification.
+- **Evidence:** https://github.com/TEST11R/arcum-zero/commit/8a64fd0e32a9c4b662737024da987b9be4aecc66.
 
-## Entry template for next tryout
+## ZH-T005 — Arcum Zero local checkout and test baseline
 
-```text
+- **Target:** /data/zero-horizon/zero-core.
+- **Method:** not run; read-only SSH key generated but not yet enrolled in the upstream private repo.
+- **Observed:** no local Arcum Zero checkout exists under /data; the GitHub connector could read exact source files, but the existing deploy key on era is not authorized for arcum-zero.
+- **Verdict:** BLOCKED pending read-only deploy-key enrollment.
+- **Does not prove:** any build or test pass. No Arcum Zero code was built or executed.
+
+## Known not-run or unqualified areas
+
+- Zero Core source import into the unified workspace: NOT RUN.
+- Zero ↔ Mini Horizon runtime composition: NOT RUN.
+- Multi-process seal admission for a Mini Horizon subordinate runtime: NOT QUALIFIED.
+- Auth/AMF production authority adapter: NOT RUN.
+- Qualified SSDB service recovery: NOT RUN / BLOCKED.
+- General isolated provider activation: NOT QUALIFIED.
+- Python V2 network client transport and generic typed capability invocation: NOT IMPLEMENTED / NOT RUN.
+- Live Terminal V4 end-to-end pilot: NOT RUN.
+- Arcum Horizon remote-workforce adapter: DEFERRED / NOT RUN.
+- Production deployment, host enrollment and Zero arming: NOT RUN.
+
+## Entry template
+
+~~~text
 ## ZH-TNNN — short test name (YYYY-MM-DD)
 - Target:
 - Source commit / artifact:
@@ -57,4 +69,4 @@ This is an evidence ledger, not a list of proposed tests. A successful test exec
 - Does not prove:
 - Residual risk / next action:
 - Evidence reference:
-```
+~~~

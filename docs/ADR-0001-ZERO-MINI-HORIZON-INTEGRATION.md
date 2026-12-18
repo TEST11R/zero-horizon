@@ -1,0 +1,132 @@
+# ADR-0001 — Zero security authority and Mini Horizon runtime boundary
+
+**Status:** PROPOSED — architecture review required before runtime code
+**Date:** 2026-12-18
+**Scope:** TEST11R/zero-horizon
+**Inputs:** Arcum Zero main at 8a64fd0e32a9c4b662737024da987b9be4aecc66; Mini Horizon V2 import at 8df788899e5a81c894a35b4418312a3dabb5cf78; current Zero-Horizon branch baseline a908c4ffb79366e4188cfcd5c6f1b58df6b84454.
+
+This ADR is a proposed integration boundary derived from source inspection. It is not an accepted implementation, wire ABI, security qualification or authorization to deploy.
+
+## Context
+
+The product direction is:
+
+- Arcum Zero is the parent protected-execution and security platform.
+- Mini Horizon V2 is a subordinate local application/capability runtime embedded in the Zero product.
+- Arcum Horizon is a separate standalone application and is not part of this repository.
+
+The actual inspected Arcum Zero source is a C11 broker/owner/guest security project. The broker keeps an encrypted-volume DEK in secret memory and uses a pinned signed owner/broker protocol. Its production broker socket is not a general app runtime interface.
+
+Mini Horizon V2 is a Rust library with an in-process LocalRuntime / LocalClient boundary. Its own integration map explicitly says no generic HTTP, WebSocket, MCP or browser transport is shipped, and that Rust structs are not a stable cross-process ABI.
+
+## Proposed decision
+
+### 1. Keep Zero as the only security authority
+
+Zero must own:
+- secure/armed state and protected execution admission;
+- host and workload trust decisions;
+- trusted application identity admission and the source of principal context;
+- final policy allow/deny and revocation authority;
+- lifecycle of protected processes and shutdown/recovery behavior;
+- authority needed to admit or deny side effects.
+
+Mini Horizon may own:
+- application-client manifests and local registration projections;
+- capability/provider metadata and compatibility planning;
+- dependency resolution and app-scoped binding preparation;
+- local task scheduling/orchestration and observable task state;
+- the V2-owned Rust/Python Client App Template and its generator.
+
+Mini Horizon must not mint its own production authority, trust caller-supplied tenant identity, turn discovery into permission, or bypass Zero's final allow/deny.
+
+### 2. Do not place Mini Horizon inside the cryptographic broker process
+
+**Recommendation:** keep the C broker's trusted computing base small. Do not link the Rust Mini Horizon runtime into arcum-broker or run arbitrary provider code in the broker address space.
+
+The broker currently owns high-value secret state (the DEK and broker identity/session material). Loading a general application runtime, template loader, provider catalogue or third-party extension framework into that address space would combine the application/runtime attack surface with the cryptographic broker.
+
+The intended product relationship is **embedded component, separate Zero-managed runtime boundary**, not a plugin loaded inside the broker.
+
+### 3. A normal sidecar is not yet acceptable
+
+A separate Mini Horizon process is not automatically protected by Zero.
+
+The inspected production startup in src/broker.c currently registers only the broker's own PID through arcum_seal_add_pid(getpid()) before arming. src/seal.c has a PID map and an add-PID function, but there is no verified Zero-owned Mini Horizon process supervisor, multi-process protected-lifecycle test, child/restart handling or app-runtime admission contract in the inspected source.
+
+The arming code includes a global existing-task blindfold sweep, foreign BPF-link descriptor handling and a last-protected-PID special case. A service started before arming may be affected by that sweep; a service started after arming is not shown to be admitted into the frozen protected PID set. Neither case constitutes a proven protected-runtime lifecycle.
+
+Before a separate Mini Horizon process can be treated as part of the protected Zero environment, Zero must deliberately design and test a bounded protected-process group/lifecycle, including:
+- exact process identity and PID-generation handling (PID reuse);
+- process start, admission, seal, restart, drain and termination order;
+- fork/exec races and all descendants;
+- inherited seccomp and file-descriptor behavior;
+- no unprotected fallback if one process cannot be admitted;
+- root-side visibility/ptrace/pidfd/fd probes for each protected process;
+- no interference with unrelated host processes;
+- explicit recovery/reboot behavior.
+
+Until this gate passes, any Mini Horizon process would be a development/test process only and must not be represented as protected or production-ready.
+
+### 4. Add a separate, typed Zero-owned app transport
+
+Do not reuse broker.sock, arcum_rpc, lab plaintext commands or the owner/broker AEAD session as the Mini Horizon app API. The broker socket has a different trust purpose and its production channel is specifically owner/broker authentication.
+
+The integration needs a separately reviewed, versioned app-facing boundary. Candidate shape: a Zero-managed local runtime supervisor that embeds/hosts the Mini Horizon Rust library and exposes typed app operations over a narrowly scoped authenticated local transport. The exact wire format, caller identity proof, credential source, resource scope, audit behavior and cancellation semantics must be specified before implementation.
+
+The runtime must receive trusted Zero-issued app/principal/authority context. An application cannot construct or inject AppVerifier, OperationAuthority, trusted identities, provider secrets or native driver handles.
+
+### 5. The Client App Template remains V2-owned
+
+Keep:
+- components/mini-horizon/templates/client-app/;
+- components/mini-horizon/tools/create_client_app.py;
+- common app manifest and non-secret client.config.toml;
+- Rust and Python template variants.
+
+The template is a developer starter, not a privileged app and not a production transport. Existing apps preserve their stable app IDs and product-owned code. Do not report Python capability invocation as live until the Python V2 adapter/transport and typed calls are implemented and qualified.
+
+### 6. Keep Arcum Horizon external and optional
+
+Arcum Horizon remains in TEST11R/arcum-horizon, with its own source tree, checkpoints and releases. Do not copy or merge its application into Zero-Horizon.
+
+A future narrow remote-workforce adapter is optional and must wait for actual Arcum Horizon H07, Auth, AMF and ANP contracts and their qualification. Native Mini Horizon local execution must not depend on Horizon being available and must not require a workforce lease.
+
+## Alternatives considered
+
+| Option | Decision | Reason |
+|---|---|---|
+| Link Mini Horizon directly into arcum-broker | Reject | Expands the cryptographic broker TCB and mixes provider/app code with DEK custody. |
+| Launch a normal unsealed sidecar and call it protected | Reject | A same-kernel host-root adversary may inspect it; current Zero production startup only enrolls the broker PID. |
+| Reuse broker.sock / legacy arcum_rpc as the app API | Reject | The socket is a broker/owner security protocol; legacy plaintext/lab RPC is not the production app authority boundary. |
+| Move Arcum Horizon into this repository | Reject | It is a distinct standalone product with remote-workforce authority and an independent lifecycle. |
+| Keep Mini Horizon as an external standalone product | Reject as product direction | It conflicts with the stated Zero product architecture; the runtime should be Zero-owned, but still isolated from the broker. |
+
+## Required integration acceptance tests
+
+1. **Authority:** no runtime task is admitted before Zero is ready; unarmed/unknown/revoked authority denies; Mini Horizon cannot self-grant.
+2. **Protected process lifecycle:** every process that can handle protected app state is enrolled and protected; post-arm spawns, fork, exec, PID reuse, restart and shutdown are covered.
+3. **Root adversary:** test pre-arm positive controls and post-arm negative controls per process, including procfs, pidfd, ptrace, signals, pre-held descriptors and BPF link inventory. Blocked/inconclusive results never count as PASS.
+4. **Broker isolation:** Mini Horizon/provider code cannot read or receive the DEK, owner private keys or broker signing material.
+5. **Transport:** authenticated caller identity, bounded frames, exact app/tenant/resource scope, replay/stale-generation denial, cancellation and audit.
+6. **Provider/app isolation:** at least two independent fixture apps share an eligible provider without sharing state, tasks, credentials, events, results, quotas or grants.
+7. **Template:** generated Rust and Python apps validate their manifest/config; real typed capability calls are tested only for runtimes with a qualified adapter.
+8. **Fail-closed lifecycle:** broker or supervisor crash/reboot/partial-start leaves the runtime unavailable, not silently downgraded to unprotected execution.
+
+## Consequences and open questions
+
+- Zero needs a reviewed protected-process management mechanism before Mini Horizon can run as a protected separate process.
+- A C/Rust boundary or local transport needs to be designed; there is no current public cross-process Mini Horizon ABI.
+- SSDB GRID remains the intended persistence backend, but durable service recovery is separately gated.
+- Auth and AMF remain canonical authorization dependencies. Do not invent substitute production authority.
+- The current Arcum Zero source is not host-confidential: T-124 is PARTIAL and all cited verifiers returned exit 77. The runtime integration must not be used to imply the underlying security objective is achieved.
+
+## Next implementation slice
+
+1. Obtain a clean, pinned local checkout of Arcum Zero source with original history.
+2. Run and record the non-destructive make test-portable baseline before touching source.
+3. Add a design/test harness for protected-process inventory and multi-PID admission without changing production arming or launching untrusted app code.
+4. Review the results before selecting the actual runtime process topology.
+5. Only then implement the Zero-owned Mini Horizon supervisor/adapter.
+
+**Status remains PROPOSED until reviewed and implemented.**

@@ -261,3 +261,28 @@ The top-level Zero-Horizon tracking files are now the current coordination sourc
 At the start of every builder session, read all applicable tracking files and synchronize the branch. At the end of every meaningful implementation slice, append evidence to the tryout ledger, update the latest checkpoint, and change milestone status only when its exit criteria have passed. Do not rewrite historic evidence.
 
 Arcum Horizon remains an external standalone repository. This workspace may record its future interface dependency, but must not copy its source tree into Zero-Horizon.
+
+
+---
+
+## 10. ZH-001 source inventory and integration-boundary findings
+
+The latest Arcum Zero source inventory is recorded in docs/ARCUM-ZERO-SOURCE-INVENTORY.md; the proposed trust-boundary decision is in docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md.
+
+Pinned Arcum Zero source inspected: TEST11R/arcum-zero/main at 8a64fd0e32a9c4b662737024da987b9be4aecc66. The tree has 383 files / 2,080,105 bytes. It is a C11 broker/owner/guest-security project; production broker owns the DEK in memfd_secret and exposes a signed owner/broker AF_UNIX channel. It does not currently provide a generic app/provider API.
+
+The production broker startup currently registers only getpid() with arcum_seal_add_pid() before arming. Do not call an unsealed Mini Horizon sidecar protected. Do not load Mini Horizon or third-party provider code into the cryptographic broker address space. A Zero-owned subordinate runtime process and a separate authenticated typed app transport are proposed, but the multi-process protected lifecycle and transport are not qualified.
+
+### Upstream read-only access needed
+
+A dedicated read-only SSH deploy key has been generated on era. Add this public key under TEST11R/arcum-zero → Settings → Deploy keys, with **Allow write access left unchecked**:
+
+~~~text
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDBn2qvLanMQwpCKD/TRsy/Wit85CZ4pB18XwEaXvrCk arcum-zero-source-readonly@era
+~~~
+
+Fingerprint: SHA256:J8JnuCEGu3g78nkkHm4hi+KKcxPw6x7EFjPg77E4oLs.
+
+The private key remains on era and is not included in GitHub or this handoff. Once the key is enrolled, clone and verify the exact upstream checkout, run only the non-destructive make test-portable baseline first, then import history-preservingly under zero-core/. Do not run destructive BPF guest harnesses on the ordinary development host.
+
+Arcum Horizon remains external and is not included.

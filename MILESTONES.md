@@ -1,9 +1,9 @@
 # Zero-Horizon Project Milestones
 
-**Project:** Arcum Zero + embedded Mini Horizon V2  
-**Tracker revision:** ZH-MILESTONES-000  
-**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)  
-**Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)  
+**Project:** Arcum Zero + embedded Mini Horizon V2
+**Tracker revision:** ZH-MILESTONES-000
+**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
+**Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Last reviewed:** 2026-12-18
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace. It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
@@ -31,9 +31,9 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ID | Milestone | Current state | Exit evidence |
 |---|---|---|---|
 | ZH-000 | Unified workspace and Mini Horizon source baseline | **VALIDATED — workspace baseline only** | New workspace exists; Mini Horizon subtree import/history preserved; clean integration branch; component map checks and full local Mini Horizon check suite pass. This is not Zero Core integration. |
-| ZH-001 | Arcum Zero source synchronization and architecture inventory | **PLANNED — next** | Verify current `arcum-zero/main`; inspect source tree, checkpoint, threat model, architecture, arming flow, tests and tryouts; record exact source SHA and compatibility map. No source copied yet. |
-| ZH-002 | Provenance-preserving Zero Core integration into this workspace | **PLANNED** | Approved source mapping and history-preserving integration plan; actual Zero Core source present; upstream repository unchanged; build/test baseline reproduced. No placeholder or README-only representation. |
-| ZH-003 | Zero ↔ Mini Horizon authority boundary and ADR | **PLANNED** | Reviewed typed embedding contract: Zero owns identity, security decision, protected lifecycle and admission; Mini Horizon owns local app/capability/provider planning and orchestration within Zero-authorized scope. Fail-closed tests cover unarmed, stale, revoked and unavailable authority. |
+| ZH-001 | Arcum Zero source synchronization and architecture inventory | **PARTIAL** | Pinned GitHub source tree and key interfaces inventoried at `8a64fd0e32a9c4b662737024da987b9be4aecc66`; local clone, provenance checks and `make test-portable` baseline still pending read-only deploy-key enrollment. |
+| ZH-002 | Provenance-preserving Zero Core integration into this workspace | **BLOCKED — upstream read-only SSH access** | After ZH-001 local baseline, import actual source/history under `zero-core/`; preserve upstream; verify tree and source commit. No source snapshot has been copied yet. |
+| ZH-003 | Zero ↔ Mini Horizon authority boundary and ADR | **PARTIAL — proposed ADR drafted** | Review and approve `docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md`, then implement and test the typed embedding contract: Zero owns identity, security decision, protected lifecycle and admission; Mini Horizon owns local app/capability/provider planning and orchestration within Zero-authorized scope. Fail-closed tests cover unarmed, stale, revoked and unavailable authority. |
 | ZH-004 | Real embedded runtime composition | **PLANNED** | Zero starts/owns the Mini Horizon component through an actual integration seam; lifecycle, shutdown, error propagation and denial behavior are tested. No mock-only or documentation-only completion. |
 | ZH-005 | V2-owned application template integrated with Zero | **PARTIAL** | Existing V2 template/generator supports Rust and Python starter/config scaffolding. Exit requires generated app validation and trusted enrollment/registration through the embedded runtime, while preserving stable app identity and product-owned code. |
 | ZH-006 | App-facing SDK/adapter and typed capability invocation | **PLANNED** | Versioned, documented and tested app interface; real transport/embedding boundary for supported runtimes; typed calls, task progress/results and revocation denial. Python transport is not currently qualified. |
