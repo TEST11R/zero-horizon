@@ -16,7 +16,8 @@
 - Previous checkpoint commit: 1c90893e85e5c98be51c7bec9df5d40c0dccbd29 (CP-004, local only; not pushed).
 - CP-005 implementation commit: c82c1ce9d692ec245bdd687081426329447165f5 (local only; not pushed).
 - CP-005 checkpoint metadata commit: 0f3e46e471ca7f20c955600fe01f9df9a1e3e024 (local only; not pushed).
-- CP-006 implementation commit: fb7f75805e1e7c959c32cfbc267a77b230cded96 (local only; not pushed).\n- CP-006 build-artifact cleanup commit: 7460f5d182d23fdfd1bebcd3198301edca1f058b (local only; not pushed).
+- CP-006 implementation commit: fb7f75805e1e7c959c32cfbc267a77b230cded96 (local only; not pushed).
+- CP-006 build-artifact cleanup commit: 7460f5d182d23fdfd1bebcd3198301edca1f058b (local only; not pushed).
 - Direct SSH authentication to origin failed from the isolated host with Permission denied (publickey); GitHub API had independently verified the shared branch base. No remote update was attempted.
 - Original TEST11R/arcum-zero and Mini Horizon V2 repositories remain unchanged. Arcum Horizon remains external and was not imported.
 

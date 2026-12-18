@@ -6,9 +6,9 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-006 (post-reap task-storage PIDFD check, pending commit)
+**Latest local lifecycle checkpoint:** ZH-CP-006, implementation fb7f75805e1e7c959c32cfbc267a77b230cded96; build-artifact cleanup 7460f5d182d23fdfd1bebcd3198301edca1f058b (both local only; not pushed)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-006 follow-on task-storage lifetime test on work/zero-lifecycle-b5a2fe6; local and not pushed
+**Current lifecycle work:** ZH-CP-006 commits fb7f75805e1e7c959c32cfbc267a77b230cded96 and 7460f5d182d23fdfd1bebcd3198301edca1f058b on work/zero-lifecycle-b5a2fe6; local and not pushed
 
 **Latest checkpoint:** ZH-CP-006 in checkpoints/LATEST.md
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
