@@ -20,3 +20,7 @@ Upstream source: https://github.com/TEST11R/mini-horizon-v2
 ## Continuation handoff
 
 Read [ZERO-HORIZON-CONTINUATION-HANDOFF.md](ZERO-HORIZON-CONTINUATION-HANDOFF.md) before continuing cross-repository integration. It records the verified workspace state, roadmap gates, external project checkpoints, and builder instructions.
+
+## Project checkpoint and milestone tracking
+
+Use [MILESTONES.md](MILESTONES.md) for the top-level Zero-Horizon integration gates, [checkpoints/LATEST.md](checkpoints/LATEST.md) for the current local project checkpoint, and [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md) for test evidence. The detailed Mini Horizon component milestones remain in [components/mini-horizon/ROADMAP.md](components/mini-horizon/ROADMAP.md). Arcum Horizon is a separate standalone project and is not part of this repository.
