@@ -1,0 +1,16 @@
+[package]
+name = "mini-horizon-v2"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["event", "fs", "net", "process"] }

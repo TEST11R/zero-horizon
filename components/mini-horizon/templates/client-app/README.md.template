@@ -1,0 +1,47 @@
+# {{APP_NAME}}
+
+Generated from Mini Horizon V2's first-party Client App Template.
+
+## Identity and ownership
+
+- Application ID: {{APP_ID}}
+- Publisher: {{PUBLISHER_ID}}
+- Version: {{APP_VERSION}}
+- Runtime: {{RUNTIME}}
+
+Each generated app has its own identity, deployment lifecycle, data, configuration and product UX. Mini Horizon V2 owns reusable capability contracts, provider compatibility, provider lifecycle and app-scoped capability bindings.
+
+## Before first login: configure the app
+
+client.config.toml is the non-secret bootstrap configuration read before any user authentication. It declares API/panel origins, authentication realms, OIDC issuer/client/audience/callback settings, session-cookie namespaces and tenant-binding rules. A pre-auth screen can display or validate these settings before presenting a login choice.
+
+The file contains no password, client secret, bearer token, signing key or permission grant. Secret values are supplied through the host's secret/environment facility. The template stores only the name of the environment variable that should supply a confidential OIDC client secret. Public OIDC clients should use authorization-code flow with S256 PKCE and no client secret.
+
+No auth realm is silently enabled. Configure its provider and exact callback before enabling it. Production endpoints require HTTPS. Local HTTP is limited to explicitly enabled loopback development.
+
+## Capability use
+
+app.manifest.toml declares required and optional versioned capability requirements. It is a local project descriptor, not a signed V2 wire manifest or an authorization grant.
+
+The app asks the trusted V2 embedding to inspect compatibility and bind exact operations. A missing reusable ability is submitted as a capability proposal to V2; it is not implemented as a private copy inside this app. Registration, provider health and capability discovery never grant authority.
+
+## Runtime boundary
+
+- Rust starter: uses the actual current in-process LocalClient API for capability planning and exact operation binding.
+- Python starter: uses the same language-neutral config and app manifest and provides an injected-client protocol boundary. The current V2 repository does not yet provide a qualified Python SDK or network transport. The Python template therefore does not fake a connection or claim provider invocation.
+
+The trusted embedding owns authenticated app identity, AppVerifier, OperationAuthority, provider configuration and scoped client injection. Application code must not construct or receive those authority implementations.
+
+## Generate
+
+From the Mini Horizon V2 checkout:
+
+~~~sh
+python3 tools/create_client_app.py --name "Example App" --slug example-app --publisher example.publisher --runtime python --output ../example-app
+~~~
+
+Use --runtime rust for the Rust starter. The generator pins Rust apps to an exact V2 Git revision by default. --sdk-path is a local Rust-development option.
+
+## Preserve product boundaries
+
+Product-specific routes, UI, database schema, modules and domain workflows belong in the generated app. Shared V2 capability resolution, reusable provider lifecycle, grants and execution do not. Do not rebuild an existing app by deleting these product features; migrate it in tested slices while preserving identities, data and external contracts.
