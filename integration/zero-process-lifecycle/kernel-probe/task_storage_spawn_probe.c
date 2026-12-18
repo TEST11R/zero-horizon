@@ -1,0 +1,987 @@
+#define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <linux/bpf_common.h>
+#include <linux/sched.h>
+#include <signal.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define ZH_MAGIC_CHILD 0x5a17
+#define ZH_PERMIT_AVAILABLE 1
+#define ZH_PERMIT_CONSUMED 0
+#define ZH_BPF_LOG_SIZE (256U * 1024U)
+
+struct zh_btf_header {
+    uint16_t magic;
+    uint8_t version;
+    uint8_t flags;
+    uint32_t hdr_len;
+    uint32_t type_off;
+    uint32_t type_len;
+    uint32_t str_off;
+    uint32_t str_len;
+};
+
+struct zh_btf_type {
+    uint32_t name_off;
+    uint32_t info;
+    uint32_t size_or_type;
+};
+
+struct zh_btf_blob {
+    unsigned char *data;
+    size_t size;
+    const struct zh_btf_header *header;
+    const unsigned char *types;
+    const char *strings;
+    uint32_t int_type_id;
+    uint32_t task_alloc_type_id;
+};
+
+static int zh_bpf(enum bpf_cmd command, union bpf_attr *attr)
+{
+    return (int)syscall(SYS_bpf, command, attr, sizeof(*attr));
+}
+
+static const char *zh_btf_string(const struct zh_btf_blob *blob, uint32_t offset)
+{
+    if (offset >= blob->header->str_len)
+        return NULL;
+    return blob->strings + offset;
+}
+
+static size_t zh_btf_extra_size(uint32_t kind, uint32_t vlen)
+{
+    switch (kind) {
+    case 1:  /* INT */
+        return sizeof(uint32_t);
+    case 3:  /* ARRAY */
+        return 3U * sizeof(uint32_t);
+    case 4:  /* STRUCT */
+    case 5:  /* UNION */
+    case 15: /* DATASEC */
+    case 19: /* ENUM64 */
+        return (size_t)vlen * 3U * sizeof(uint32_t);
+    case 6:  /* ENUM */
+    case 13: /* FUNC_PROTO */
+        return (size_t)vlen * 2U * sizeof(uint32_t);
+    case 14: /* VAR */
+    case 17: /* DECL_TAG */
+        return sizeof(uint32_t);
+    case 2:  /* PTR */
+    case 7:  /* FWD */
+    case 8:  /* TYPEDEF */
+    case 9:  /* VOLATILE */
+    case 10: /* CONST */
+    case 11: /* RESTRICT */
+    case 12: /* FUNC */
+    case 16: /* FLOAT */
+    case 18: /* TYPE_TAG */
+        return 0;
+    default:
+        return SIZE_MAX;
+    }
+}
+
+static int zh_btf_open(struct zh_btf_blob *blob, const char *path)
+{
+    struct stat st;
+    size_t offset;
+    size_t type_end;
+
+    memset(blob, 0, sizeof(*blob));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct zh_btf_header)) {
+        int saved = errno ? errno : EINVAL;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+
+    blob->size = (size_t)st.st_size;
+    blob->data = calloc(1, blob->size);
+    if (!blob->data) {
+        close(fd);
+        return -1;
+    }
+
+    size_t done = 0;
+    while (done < blob->size) {
+        ssize_t n = read(fd, blob->data + done, blob->size - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            int saved = n == 0 ? EIO : errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    close(fd);
+
+    blob->header = (const struct zh_btf_header *)blob->data;
+    if (blob->header->magic != 0xeb9f ||
+        blob->header->hdr_len > blob->size ||
+        blob->header->type_off > blob->size - blob->header->hdr_len ||
+        blob->header->type_len > blob->size - blob->header->hdr_len - blob->header->type_off ||
+        blob->header->str_off > blob->size - blob->header->hdr_len ||
+        blob->header->str_len > blob->size - blob->header->hdr_len - blob->header->str_off) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    blob->types = blob->data + blob->header->hdr_len + blob->header->type_off;
+    blob->strings = (const char *)(blob->data + blob->header->hdr_len +
+                                   blob->header->str_off);
+    type_end = blob->header->type_len;
+    offset = 0;
+
+    uint32_t type_id = 1;
+    while (offset < type_end) {
+        const struct zh_btf_type *type;
+        uint32_t kind;
+        uint32_t vlen;
+        size_t extra;
+        size_t record_size;
+        const char *name;
+
+        if (type_end - offset < sizeof(*type)) {
+            errno = EINVAL;
+            return -1;
+        }
+        type = (const struct zh_btf_type *)(blob->types + offset);
+        kind = (type->info >> 24) & 0x1fU;
+        vlen = type->info & 0xffffU;
+        extra = zh_btf_extra_size(kind, vlen);
+        if (extra == SIZE_MAX || extra > type_end - offset - sizeof(*type)) {
+            errno = EINVAL;
+            return -1;
+        }
+        record_size = sizeof(*type) + extra;
+        name = zh_btf_string(blob, type->name_off);
+        if (!name) {
+            errno = EINVAL;
+            return -1;
+        }
+
+        if (kind == 1 && type->size_or_type == sizeof(int) &&
+            strcmp(name, "int") == 0 && !blob->int_type_id)
+            blob->int_type_id = type_id;
+        if (kind == 12 && strcmp(name, "bpf_lsm_task_alloc") == 0)
+            blob->task_alloc_type_id = type_id;
+
+        offset += record_size;
+        type_id++;
+    }
+
+    if (!blob->int_type_id || !blob->task_alloc_type_id) {
+        fprintf(stderr, "BTF parser did not find int or bpf_lsm_task_alloc (int=%u hook=%u)\n",
+                blob->int_type_id, blob->task_alloc_type_id);
+        errno = ENOENT;
+        return -1;
+    }
+    return 0;
+}
+
+static int zh_vmlinux_btf_fd(void)
+{
+    uint32_t start_id = 0;
+
+    for (;;) {
+        union bpf_attr next = {};
+        next.start_id = start_id;
+        if (zh_bpf(BPF_BTF_GET_NEXT_ID, &next) != 0) {
+            if (errno == ENOENT)
+                break;
+            return -1;
+        }
+
+        uint32_t id = next.next_id;
+        union bpf_attr get = {};
+        get.btf_id = id;
+        int fd = zh_bpf(BPF_BTF_GET_FD_BY_ID, &get);
+        if (fd < 0) {
+            start_id = id;
+            continue;
+        }
+
+        char name[64] = {};
+        struct bpf_btf_info info = {};
+        info.name = (uint64_t)(uintptr_t)name;
+        info.name_len = sizeof(name);
+
+        union bpf_attr query = {};
+        query.info.bpf_fd = (uint32_t)fd;
+        query.info.info = (uint64_t)(uintptr_t)&info;
+        query.info.info_len = sizeof(info);
+
+        if (zh_bpf(BPF_OBJ_GET_INFO_BY_FD, &query) == 0 &&
+            info.kernel_btf && strcmp(name, "vmlinux") == 0)
+            return fd;
+
+        close(fd);
+        start_id = id;
+    }
+
+    errno = ENOENT;
+    return -1;
+}
+
+
+static int zh_load_minimal_int_btf(void)
+{
+    struct {
+        struct zh_btf_header header;
+        struct zh_btf_type int_type;
+        uint32_t int_data;
+        char strings[5];
+    } __attribute__((packed)) btf = {
+        .header = {
+            .magic = 0xeb9f,
+            .version = 1,
+            .flags = 0,
+            .hdr_len = sizeof(struct zh_btf_header),
+            .type_off = 0,
+            .type_len = sizeof(struct zh_btf_type) + sizeof(uint32_t),
+            .str_off = sizeof(struct zh_btf_type) + sizeof(uint32_t),
+            .str_len = 5,
+        },
+        .int_type = {
+            .name_off = 1,
+            .info = (1U << 24), /* BTF_KIND_INT, vlen=0 */
+            .size_or_type = sizeof(int),
+        },
+        .int_data = (1U << 24) | 32U, /* signed 32-bit integer */
+        .strings = { '\0', 'i', 'n', 't', '\0' },
+    };
+    static char log[65536];
+    union bpf_attr attr = {};
+    attr.btf = (uint64_t)(uintptr_t)&btf;
+    attr.btf_size = sizeof(btf);
+    attr.btf_log_buf = (uint64_t)(uintptr_t)log;
+    attr.btf_log_size = sizeof(log);
+    attr.btf_log_level = 1;
+    int fd = zh_bpf(BPF_BTF_LOAD, &attr);
+    if (fd < 0)
+        fprintf(stderr, "BPF_BTF_LOAD(minimal int BTF) failed: %s\nBTF log:\n%s\n",
+                strerror(errno), log);
+    return fd;
+}
+
+static int zh_create_plain_array_map(void)
+{
+    union bpf_attr attr = {};
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = sizeof(uint32_t);
+    attr.value_size = sizeof(uint32_t);
+    attr.max_entries = 1;
+    memcpy(attr.map_name, "zh015_probe", sizeof("zh015_probe"));
+    return zh_bpf(BPF_MAP_CREATE, &attr);
+}
+
+static int zh_create_task_storage_map(int btf_fd, uint32_t int_id)
+{
+    union bpf_attr attr = {};
+    attr.map_type = BPF_MAP_TYPE_TASK_STORAGE;
+    attr.key_size = sizeof(int);
+    attr.value_size = sizeof(int);
+    attr.max_entries = 0;
+    attr.map_flags = BPF_F_NO_PREALLOC;
+    memcpy(attr.map_name, "zh015_permit", sizeof("zh015_permit"));
+    attr.btf_fd = (uint32_t)btf_fd;
+    attr.btf_key_type_id = int_id;
+    attr.btf_value_type_id = int_id;
+    return zh_bpf(BPF_MAP_CREATE, &attr);
+}
+
+static int zh_update_pidfd(int map_fd, int pidfd, int value)
+{
+    union bpf_attr attr = {};
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&pidfd;
+    attr.value = (uint64_t)(uintptr_t)&value;
+    attr.flags = BPF_ANY;
+    return zh_bpf(BPF_MAP_UPDATE_ELEM, &attr);
+}
+
+static int zh_lookup_pidfd(int map_fd, int pidfd, int *value)
+{
+    union bpf_attr attr = {};
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&pidfd;
+    attr.value = (uint64_t)(uintptr_t)value;
+    return zh_bpf(BPF_MAP_LOOKUP_ELEM, &attr);
+}
+
+static int zh_load_task_alloc_program(int map_fd, uint32_t hook_btf_id)
+{
+
+    struct bpf_insn insns[] = {
+        /* Save LSM ctx in R8 and extract the new child task_struct * in R7. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_8,
+          .src_reg = BPF_REG_1 },
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_7,
+          .src_reg = BPF_REG_8, .off = 0 },
+
+        /* Only tasks already carrying a Zero task-storage record are mediated. */
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_get_current_task_btf },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_PSEUDO_MAP_FD, .imm = map_fd },
+        { .code = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_3,
+          .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_4,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 22, .imm = 0 },
+
+        /* A tagged task may create a child only with an available permit. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 0 },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 15, .imm = ZH_PERMIT_AVAILABLE },
+
+        /* Atomically consume permit: cmpxchg(*permit, expected=1, new=0). */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = ZH_PERMIT_AVAILABLE },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_1,
+          .imm = ZH_PERMIT_CONSUMED },
+        { .code = BPF_STX | BPF_ATOMIC | BPF_W, .dst_reg = BPF_REG_6,
+          .src_reg = BPF_REG_1, .off = 0, .imm = BPF_CMPXCHG },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 11, .imm = ZH_PERMIT_AVAILABLE },
+
+        /* Create the child's task-storage record before task_alloc returns. */
+        { .code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_PSEUDO_MAP_FD, .imm = map_fd },
+        { .code = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_7 },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -4, .imm = ZH_MAGIC_CHILD },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_3,
+          .src_reg = BPF_REG_10 },
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_3,
+          .imm = -4 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_4,
+          .imm = BPF_LOCAL_STORAGE_GET_F_CREATE },
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 4, .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_EXIT },
+
+        /* No permit or already consumed permit: deny tagged parent. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = -EPERM },
+        { .code = BPF_JMP | BPF_EXIT },
+
+        /* Failed child storage allocation: fail closed. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = -ENOMEM },
+        { .code = BPF_JMP | BPF_EXIT },
+
+        /* No task-storage record means the task is outside Zero policy. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_EXIT },
+    };
+
+    static char log[ZH_BPF_LOG_SIZE];
+    static const char license[] = "GPL";
+    union bpf_attr attr = {};
+    attr.prog_type = BPF_PROG_TYPE_LSM;
+    attr.insn_cnt = (uint32_t)(sizeof(insns) / sizeof(insns[0]));
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    attr.log_size = sizeof(log);
+    attr.log_level = 1;
+    memcpy(attr.prog_name, "zh015_talloc", sizeof("zh015_talloc"));
+    attr.expected_attach_type = BPF_LSM_MAC;
+    attr.prog_flags = BPF_F_SLEEPABLE;
+    attr.attach_btf_id = hook_btf_id;
+
+    int fd = zh_bpf(BPF_PROG_LOAD, &attr);
+    if (fd < 0)
+        fprintf(stderr, "BPF_PROG_LOAD failed: %s\nVerifier log:\n%s\n",
+                strerror(errno), log);
+    else
+        puts("PASS: sleepable task_alloc BPF program passed verifier");
+    return fd;
+}
+
+static int zh_attach_lsm(int program_fd)
+{
+    union bpf_attr attr = {};
+    attr.link_create.prog_fd = (uint32_t)program_fd;
+    attr.link_create.target_fd = 0;
+    attr.link_create.attach_type = BPF_LSM_MAC;
+    return zh_bpf(BPF_LINK_CREATE, &attr);
+}
+
+static int zh_child_value(int map_fd, pid_t child, int expected)
+{
+    int pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+    if (pidfd < 0) {
+        fprintf(stderr, "pidfd_open(%ld): %s\n", (long)child, strerror(errno));
+        return -1;
+    }
+
+    int value = -1;
+    int rc = zh_lookup_pidfd(map_fd, pidfd, &value);
+    if (rc != 0) {
+        fprintf(stderr, "TASK_STORAGE lookup for child pidfd failed: %s\n",
+                strerror(errno));
+        close(pidfd);
+        return -1;
+    }
+    close(pidfd);
+
+    if (value != expected) {
+        fprintf(stderr, "child task-storage value mismatch: expected=0x%x actual=0x%x\n",
+                expected, value);
+        return -1;
+    }
+    return 0;
+}
+
+
+
+struct zh_untracked_worker {
+    pid_t pid;
+    int command_fd;
+    int result_fd;
+};
+
+static int zh_untracked_worker_prepare(struct zh_untracked_worker *worker)
+{
+    int command_pipe[2] = {-1, -1};
+    int result_pipe[2] = {-1, -1};
+    memset(worker, 0, sizeof(*worker));
+    worker->pid = -1;
+    worker->command_fd = -1;
+    worker->result_fd = -1;
+
+    if (pipe(command_pipe) != 0) {
+        fprintf(stderr, "command pipe for untracked-task test: %s\n", strerror(errno));
+        return -1;
+    }
+    if (pipe(result_pipe) != 0) {
+        int saved = errno;
+        close(command_pipe[0]);
+        close(command_pipe[1]);
+        errno = saved;
+        fprintf(stderr, "result pipe for untracked-task test: %s\n", strerror(errno));
+        return -1;
+    }
+
+    pid_t child = fork();
+    if (child < 0) {
+        fprintf(stderr, "fork untracked worker before hook attach: %s\n",
+                strerror(errno));
+        close(command_pipe[0]);
+        close(command_pipe[1]);
+        close(result_pipe[0]);
+        close(result_pipe[1]);
+        return -1;
+    }
+    if (child == 0) {
+        close(command_pipe[1]);
+        close(result_pipe[0]);
+        char token = 0;
+        ssize_t got;
+        do {
+            got = read(command_pipe[0], &token, sizeof(token));
+        } while (got < 0 && errno == EINTR);
+        close(command_pipe[0]);
+        if (got != (ssize_t)sizeof(token) || token != 'G')
+            _exit(81);
+
+        pid_t grandchild = fork();
+        int allowed = 0;
+        if (grandchild == 0)
+            _exit(0);
+        if (grandchild > 0) {
+            int status = 0;
+            pid_t waited;
+            do {
+                waited = waitpid(grandchild, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            allowed = waited == grandchild && WIFEXITED(status) &&
+                      WEXITSTATUS(status) == 0;
+        }
+
+        ssize_t wrote = write(result_pipe[1], &allowed, sizeof(allowed));
+        close(result_pipe[1]);
+        _exit(wrote == (ssize_t)sizeof(allowed) && allowed ? 0 : 82);
+    }
+
+    close(command_pipe[0]);
+    close(result_pipe[1]);
+    worker->pid = child;
+    worker->command_fd = command_pipe[1];
+    worker->result_fd = result_pipe[0];
+    return 0;
+}
+
+static int zh_untracked_worker_run(struct zh_untracked_worker *worker)
+{
+    char token = 'G';
+    ssize_t wrote = write(worker->command_fd, &token, sizeof(token));
+    close(worker->command_fd);
+    worker->command_fd = -1;
+    if (wrote != (ssize_t)sizeof(token)) {
+        fprintf(stderr, "signal untracked worker: %s\n", strerror(errno));
+        return -1;
+    }
+
+    int allowed = 0;
+    ssize_t got;
+    do {
+        got = read(worker->result_fd, &allowed, sizeof(allowed));
+    } while (got < 0 && errno == EINTR);
+    close(worker->result_fd);
+    worker->result_fd = -1;
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(worker->pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    pid_t child = worker->pid;
+    worker->pid = -1;
+
+    if (got != (ssize_t)sizeof(allowed) || !allowed ||
+        waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "untracked task was unexpectedly prevented from forking\n");
+        return -1;
+    }
+    puts("PASS: task_alloc allows descendants of tasks with no Zero storage record");
+    return 0;
+}
+
+static void zh_untracked_worker_cleanup(struct zh_untracked_worker *worker)
+{
+    if (worker->command_fd >= 0)
+        close(worker->command_fd);
+    if (worker->result_fd >= 0)
+        close(worker->result_fd);
+    if (worker->pid > 0) {
+        kill(worker->pid, SIGKILL);
+        while (waitpid(worker->pid, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
+    worker->pid = -1;
+    worker->command_fd = -1;
+    worker->result_fd = -1;
+}
+
+static int zh_spawn_and_check(int map_fd)
+{
+    int status_pipe[2];
+    if (pipe(status_pipe) != 0) {
+        fprintf(stderr, "pipe for child self-check: %s\n", strerror(errno));
+        return -1;
+    }
+
+    pid_t child = fork();
+    if (child < 0) {
+        fprintf(stderr, "fork with available permit failed: %s\n", strerror(errno));
+        close(status_pipe[0]);
+        close(status_pipe[1]);
+        return -1;
+    }
+    if (child == 0) {
+        close(status_pipe[0]);
+        errno = 0;
+        pid_t nested = fork();
+        int nested_result = 0;
+        if (nested < 0 && errno == EPERM) {
+            nested_result = 1;
+        } else if (nested == 0) {
+            _exit(90);
+        } else if (nested > 0) {
+            kill(nested, SIGKILL);
+            waitpid(nested, NULL, 0);
+        }
+        ssize_t wrote = write(status_pipe[1], &nested_result, sizeof(nested_result));
+        close(status_pipe[1]);
+        if (wrote != (ssize_t)sizeof(nested_result))
+            _exit(93);
+        for (;;)
+            pause();
+    }
+
+    close(status_pipe[1]);
+    int nested_result = 0;
+    ssize_t got;
+    do {
+        got = read(status_pipe[0], &nested_result, sizeof(nested_result));
+    } while (got < 0 && errno == EINTR);
+    close(status_pipe[0]);
+
+    if (got != (ssize_t)sizeof(nested_result) || nested_result != 1) {
+        fprintf(stderr, "child workload was not denied from spawning a descendant\n");
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return -1;
+    }
+    puts("PASS: tagged workload cannot fork a descendant without a spawn permit");
+
+    if (zh_child_value(map_fd, child, ZH_MAGIC_CHILD) != 0) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        return -1;
+    }
+
+    printf("PASS: task_alloc attached child storage before child user code ran (pid=%ld)\n",
+           (long)child);
+    kill(child, SIGTERM);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+    }
+    return 0;
+}
+
+
+static int zh_expect_clone3_denied(void)
+{
+#ifdef SYS_clone3
+    struct {
+        uint64_t flags;
+        const char *label;
+    } variants[] = {
+        {0, "clone3"},
+    };
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        struct clone_args args = {};
+        args.flags = variants[i].flags;
+        args.exit_signal = SIGCHLD;
+        errno = 0;
+        long result = syscall(SYS_clone3, &args, sizeof(args));
+        if (result == 0)
+            _exit(91);
+        if (result < 0 && errno == EPERM) {
+            printf("PASS: task_alloc denied %s without a permit\n", variants[i].label);
+            continue;
+        }
+        if (result > 0)
+            waitpid((pid_t)result, NULL, 0);
+        fprintf(stderr, "%s denial expected EPERM, result=%ld errno=%d (%s)\n",
+                variants[i].label, result, errno, strerror(errno));
+        return -1;
+    }
+    return 0;
+#else
+    fprintf(stderr, "clone3 syscall number is unavailable in build headers\n");
+    return -1;
+#endif
+}
+
+static int zh_expect_vfork_denied(void)
+{
+    errno = 0;
+    pid_t result = vfork();
+    if (result == 0)
+        _exit(92);
+    if (result < 0 && errno == EPERM) {
+        puts("PASS: task_alloc denied vfork without a permit");
+        return 0;
+    }
+    if (result > 0)
+        waitpid(result, NULL, 0);
+    fprintf(stderr, "vfork denial expected EPERM, result=%ld errno=%d (%s)\n",
+            (long)result, errno, strerror(errno));
+    return -1;
+}
+
+static int zh_plain_clone_child(void *unused)
+{
+    (void)unused;
+    return 0;
+}
+
+
+static int zh_expect_legacy_clone_denied(void)
+{
+    const size_t stack_size = 64U * 1024U;
+    void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) {
+        fprintf(stderr, "mmap for clone stack: %s\n", strerror(errno));
+        return -1;
+    }
+
+    struct {
+        int flags;
+        const char *label;
+    } variants[] = {
+        {SIGCHLD, "legacy clone"},
+        {CLONE_PARENT | SIGCHLD, "legacy clone CLONE_PARENT"},
+    };
+
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        errno = 0;
+        int child = clone(zh_plain_clone_child, (char *)stack + stack_size,
+                          variants[i].flags, NULL);
+        if (child < 0 && errno == EPERM) {
+            printf("PASS: task_alloc denied %s without a permit\n",
+                   variants[i].label);
+            continue;
+        }
+        if (child > 0)
+            waitpid(child, NULL, 0);
+        munmap(stack, stack_size);
+        fprintf(stderr, "%s denial expected EPERM, result=%d errno=%d (%s)\n",
+                variants[i].label, child, errno, strerror(errno));
+        return -1;
+    }
+
+    munmap(stack, stack_size);
+    return 0;
+}
+
+static int zh_thread_child(void *opaque)
+{
+    atomic_int *done = opaque;
+    atomic_store_explicit(done, 1, memory_order_release);
+    return 0;
+}
+
+static int zh_expect_clone_thread_denied(void)
+{
+    const size_t stack_size = 64U * 1024U;
+    void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) {
+        fprintf(stderr, "mmap for CLONE_THREAD stack: %s\n", strerror(errno));
+        return -1;
+    }
+
+    atomic_int done = ATOMIC_VAR_INIT(0);
+    int flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                CLONE_THREAD | CLONE_SYSVSEM;
+    errno = 0;
+    int thread_id = clone(zh_thread_child, (char *)stack + stack_size,
+                          flags, &done);
+    if (thread_id < 0 && errno == EPERM) {
+        munmap(stack, stack_size);
+        puts("PASS: task_alloc denied CLONE_THREAD without a permit");
+        return 0;
+    }
+    if (thread_id > 0) {
+        for (unsigned i = 0; i < 1000000U &&
+             atomic_load_explicit(&done, memory_order_acquire) == 0; i++)
+            sched_yield();
+        if (atomic_load_explicit(&done, memory_order_acquire) == 1)
+            munmap(stack, stack_size);
+        fprintf(stderr, "CLONE_THREAD unexpectedly succeeded (tid=%d)\n", thread_id);
+        return -1;
+    }
+    munmap(stack, stack_size);
+    fprintf(stderr, "CLONE_THREAD denial expected EPERM, result=%d errno=%d (%s)\n",
+            thread_id, errno, strerror(errno));
+    return -1;
+}
+
+int main(int argc, char **argv)
+{
+    struct zh_btf_blob btf = {};
+    int btf_fd = -1;
+    int map_fd = -1;
+    int program_fd = -1;
+    int link_fd = -1;
+    int self_pidfd = -1;
+    int rc = 1;
+    struct zh_untracked_worker untracked = {
+        .pid = -1, .command_fd = -1, .result_fd = -1
+    };
+
+    if (argc == 2 && strcmp(argv[1], "--inspect-btf") == 0) {
+        if (zh_btf_open(&btf, "/sys/kernel/btf/vmlinux") != 0) {
+            fprintf(stderr, "BTF inspect failed: %s\n", strerror(errno));
+            free(btf.data);
+            return 1;
+        }
+        printf("BTF_INSPECT_PASS int_type_id=%u bpf_lsm_task_alloc_id=%u\n",
+               btf.int_type_id, btf.task_alloc_type_id);
+        free(btf.data);
+        return 0;
+    }
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s [--inspect-btf]\n", argv[0]);
+        return 2;
+    }
+
+    puts("ZH015_TASK_STORAGE_SPAWN_PROBE_BEGIN");
+    fflush(stdout);
+
+    if (zh_btf_open(&btf, "/sys/kernel/btf/vmlinux") != 0) {
+        fprintf(stderr, "read/parse vmlinux BTF: %s\n", strerror(errno));
+        goto out;
+    }
+    printf("BTF: int_type_id=%u bpf_lsm_task_alloc_id=%u\n",
+           btf.int_type_id, btf.task_alloc_type_id);
+
+    btf_fd = zh_vmlinux_btf_fd();
+    if (btf_fd < 0) {
+        fprintf(stderr, "BPF_BTF_GET_FD_BY_ID(vmlinux): %s\n", strerror(errno));
+        goto out;
+    }
+    printf("PASS: opened kernel vmlinux BTF object (fd=%d)\n", btf_fd);
+
+    int plain_map_fd = zh_create_plain_array_map();
+    if (plain_map_fd < 0) {
+        fprintf(stderr, "BPF_MAP_CREATE(plain ARRAY control) failed: %s\n", strerror(errno));
+        goto out;
+    }
+    puts("PASS: plain ARRAY map create control");
+    close(plain_map_fd);
+
+    int user_btf_fd = zh_load_minimal_int_btf();
+    if (user_btf_fd < 0)
+        goto out;
+    puts("PASS: loaded minimal userspace BTF object containing signed int");
+
+    map_fd = zh_create_task_storage_map(user_btf_fd, 1);
+    close(user_btf_fd);
+    if (map_fd < 0) {
+        fprintf(stderr, "BPF_MAP_CREATE(TASK_STORAGE with user BTF): %s\n", strerror(errno));
+        goto out;
+    }
+    puts("PASS: TASK_STORAGE created with userspace BTF int key/value, key_size=4, max_entries=0, NO_PREALLOC");
+
+    self_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    if (self_pidfd < 0) {
+        fprintf(stderr, "pidfd_open(self): %s\n", strerror(errno));
+        goto out;
+    }
+
+    int permit = ZH_PERMIT_AVAILABLE;
+    if (zh_update_pidfd(map_fd, self_pidfd, permit) != 0) {
+        fprintf(stderr, "TASK_STORAGE pidfd update(self): %s\n", strerror(errno));
+        goto out;
+    }
+    int readback = -1;
+    if (zh_lookup_pidfd(map_fd, self_pidfd, &readback) != 0 ||
+        readback != ZH_PERMIT_AVAILABLE) {
+        fprintf(stderr, "TASK_STORAGE pidfd lookup(self) mismatch: value=%d errno=%s\n",
+                readback, strerror(errno));
+        goto out;
+    }
+    puts("PASS: userspace pidfd-keyed task-storage update and lookup");
+
+    if (zh_untracked_worker_prepare(&untracked) != 0)
+        goto out;
+
+    program_fd = zh_load_task_alloc_program(map_fd, btf.task_alloc_type_id);
+    if (program_fd < 0)
+        goto out;
+
+    link_fd = zh_attach_lsm(program_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "BPF_LINK_CREATE(task_alloc): %s\n", strerror(errno));
+        goto out;
+    }
+    puts("PASS: sleepable BPF LSM task_alloc hook attached in disposable QEMU guest");
+
+    if (zh_untracked_worker_run(&untracked) != 0)
+        goto out;
+
+    if (zh_spawn_and_check(map_fd) != 0)
+        goto out;
+
+    readback = -1;
+    if (zh_lookup_pidfd(map_fd, self_pidfd, &readback) != 0 ||
+        readback != ZH_PERMIT_CONSUMED) {
+        fprintf(stderr, "permit not consumed: value=%d errno=%s\n",
+                readback, strerror(errno));
+        goto out;
+    }
+    puts("PASS: one-shot spawn permit changed from 1 to 0");
+
+    errno = 0;
+    pid_t denied = fork();
+    if (denied == 0) {
+        _exit(99);
+    }
+    if (denied > 0) {
+        kill(denied, SIGKILL);
+        waitpid(denied, NULL, 0);
+        fprintf(stderr, "FAIL: second fork unexpectedly succeeded without a permit\n");
+        goto out;
+    }
+    if (errno != EPERM) {
+        fprintf(stderr, "FAIL: unpermitted fork returned errno=%d (%s), expected EPERM\n",
+                errno, strerror(errno));
+        goto out;
+    }
+    puts("PASS: task_alloc denied a second fork after the permit was consumed");
+
+    if (zh_expect_legacy_clone_denied() != 0 ||
+        zh_expect_clone3_denied() != 0 ||
+        zh_expect_vfork_denied() != 0 ||
+        zh_expect_clone_thread_denied() != 0)
+        goto out;
+
+    permit = ZH_PERMIT_AVAILABLE;
+    if (zh_update_pidfd(map_fd, self_pidfd, permit) != 0) {
+        fprintf(stderr, "re-arm permit through pidfd map update: %s\n", strerror(errno));
+        goto out;
+    }
+    puts("PASS: supervisor re-armed its one-shot permit through pidfd map update");
+
+    if (zh_spawn_and_check(map_fd) != 0)
+        goto out;
+    readback = -1;
+    if (zh_lookup_pidfd(map_fd, self_pidfd, &readback) != 0 ||
+        readback != ZH_PERMIT_CONSUMED) {
+        fprintf(stderr, "second permit not consumed: value=%d errno=%s\n",
+                readback, strerror(errno));
+        goto out;
+    }
+    puts("PASS: re-armed permit admitted exactly one further child");
+
+    puts("ZH015_TASK_STORAGE_SPAWN_PROBE_PASS");
+    rc = 0;
+
+out:
+    zh_untracked_worker_cleanup(&untracked);
+    if (link_fd >= 0)
+        close(link_fd);
+    if (program_fd >= 0)
+        close(program_fd);
+    if (self_pidfd >= 0)
+        close(self_pidfd);
+    if (map_fd >= 0)
+        close(map_fd);
+    if (btf_fd >= 0)
+        close(btf_fd);
+    free(btf.data);
+    if (rc != 0)
+        puts("ZH015_TASK_STORAGE_SPAWN_PROBE_FAIL");
+    fflush(stdout);
+    return rc;
+}

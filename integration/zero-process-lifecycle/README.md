@@ -124,3 +124,17 @@ protected merely because this prototype can launch it.
 No BPF program was loaded, no production broker was started, no production
 arming occurred, no host policy/service was changed, and no destructive guest
 test or deployment was performed.
+
+
+## Disposable kernel admission probe (ZH-015)
+
+A separate experimental BPF program and harness now live under
+integration/zero-process-lifecycle/kernel-probe/. In a disposable QEMU TCG
+guest running the exact Oracle 7.0.0-1017 kernel, the task-storage map
+creation, sleepable task_alloc LSM verifier/attachment, one-shot permit
+consumption, pre-runnable child tagging, untracked-task allow control,
+descendant denial, and selected fork/clone variants passed in three fresh
+guest boots. This is not wired to the lifecycle callbacks or production Zero
+Core. The raw serial logs and exact limits are recorded in the kernel-probe
+README and its results directory. ZH-015 remains PARTIAL; the probe is not
+production admission or group sealing.

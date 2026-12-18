@@ -6,11 +6,11 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-004 (working tree currently uncommitted)
+**Latest local lifecycle checkpoint:** ZH-CP-005 (disposable task_alloc/TASK_STORAGE proof; local, pending commit)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-004, local and not pushed
+**Current lifecycle work:** ZH-CP-005, isolated and not pushed
 
-**Latest checkpoint:** ZH-CP-004 in checkpoints/LATEST.md
+**Latest checkpoint:** ZH-CP-005 in checkpoints/LATEST.md
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -231,48 +231,49 @@ These snapshots are context only. Refresh both repositories' HEAD and checkpoint
 
 ---
 
-## 8. Immediate next assignment — kernel-backed group admission
+## 8. Immediate next assignment — complete the kernel-backed group contract
 
-The userspace lifecycle is now a substantially tested, non-production launch
-prototype. The next work is the real Zero kernel-backed group admission
-contract, not another Mini Horizon implementation pass.
+The first disposable-kernel task-storage spawn-permit proof has passed. Read
+ZH-CP-005, ZH-T027 and docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md section 12
+before changing the prototype. This is still an experimental proof, not
+production Zero admission or group sealing.
 
-1. Read docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md section 11 and the
-   exact Oracle 1017 source evidence in ZH-T026. Source ordering and helper
-   dispatch are now confirmed; BPF verifier acceptance and runtime remain open.
-2. Keep the first kernel experiment in a disposable VM/kernel. Do not create,
-   load or attach BPF programs on the ordinary era host for this task.
-3. Implement the smallest BTF-aware BPF_MAP_TYPE_TASK_STORAGE map-create
-   probe; verify the exact key/value BTF IDs, map flags, capacity semantics,
-   privilege checks and kernel return codes. Then test task_storage_get/delete
-   from a sleepable BPF LSM task_alloc program using the new task pointer.
-   Allocation failure must deny child creation.
-4. Prototype a single-threaded Zero supervisor with one bounded spawn permit
-   stored in its task record. The task_alloc hook must consume the permit
-   exactly once and attach the child record before the child can be scheduled.
-   A post-fork pidfd update is only a verification/recovery step, never the
-   sole admission barrier.
-5. Prove the hook's timing and coverage for fork, clone, clone3, vfork,
-   CLONE_THREAD, CLONE_PARENT, concurrent/repeated permit use and failed
-   creation. The initial workload policy should be single-threaded and deny
-   all later task/thread creation after activation.
-6. Verify group-leader handling for ptrace/task_kill, task-storage lifetime
-   cleanup, PID reuse and pidfd identity. Test bprm_check_security against
-   immutable measured content; an opened FD/inode alone is not immutability.
-7. Define the atomic PREPARING → FROZEN → ACTIVE transition and prove no
-   child executes before the complete group is guarded and the kernel commits
-   the policy. Include supervisor crash, abort, drain, reboot and partial
-   failure cases.
-8. Preserve T-119–T-124 historical verdicts exactly. PARTIAL, BLOCKED,
-   INCONCLUSIVE and exit 77 are not security PASS results. Keep all current
-   userspace lifecycle callbacks as test stubs; do not wire them to
-   arcum_seal_add_pid()/arcum_seal_arm().
-9. Only after ZH-015 passes should protected Mini Horizon runtime composition
-   begin. Arcum Horizon remains a separate standalone project.
+1. Preserve integration/zero-process-lifecycle/kernel-probe/ as a standalone
+   disposable-guest harness. Reproduce against the exact Oracle 1017 guest
+   before changing the BPF instruction sequence. Never attach its hook on the
+   ordinary era host.
+2. Extend the tested creation matrix with remaining relevant clone flags,
+   allocation failure, stale PIDFD, PID reuse and task-storage cleanup
+   after task exit. Prove whether task_free needs an explicit policy action or
+   whether automatic task-storage lifetime cleanup is sufficient.
+3. Test permit concurrency and decide/enforce the first supervisor model.
+   Keep the initial production supervisor single-threaded until concurrent
+   issuance and serialization have explicit verifier/runtime evidence.
+4. Replace the demonstration integer with a typed record for group ID,
+   generation/policy epoch, member role, lifecycle state and executable
+   policy. Review identity binding and map-FD/permit custody; an arbitrary
+   privileged process must not be able to self-register as the Zero supervisor.
+5. Keep untracked tasks outside the protected domain and allowed to operate
+   normally. Prove the Zero runtime cannot deliver protected app code, secrets,
+   provider data or capability grants to an unregistered task.
+6. Extend ptrace/task_kill policy to the admitted task record and handle
+   thread-group leaders consistently. Qualify every existing thread or deny
+   task/thread creation after ACTIVE.
+7. Implement bprm_check_security for immutable measured executable content.
+   The userspace prototype's opened inode and metadata are not an image digest.
+8. Implement multi-member PREPARING, FROZEN, ACTIVE, DRAINING and ABORTED state
+   transitions with a kernel-owned group identity. The group gate must not
+   release any member until the whole group policy is installed and verified.
+9. Test supervisor crash, abort, drain, partial group failure, reboot and
+   recovery. Keep T-119–T-124 PARTIAL/BLOCKED/INCONCLUSIVE/exit-77 statuses
+   unchanged; none is a security PASS.
+10. Only after ZH-015's full exit matrix passes may protected Mini Horizon
+    runtime composition begin. Arcum Horizon remains a separate standalone
+    project.
 
-No live host BPF attachment, broker startup, production arming, policy change,
-service installation, destructive guest test or deployment is authorized by
-this handoff.
+No production arcum_seal_add_pid()/arcum_seal_arm() calls, broker startup,
+ordinary-host BPF attachment, host policy/service change, destructive guest
+test or deployment is authorized by this handoff.
 
 ## 9. Local checkpoint and milestone discipline
 
@@ -335,7 +336,7 @@ The development host is AArch64, while the inspected Arcum Zero source uses x86 
 
 - Isolated worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 - Branch: work/zero-lifecycle-b5a2fe6
-- Local implementation commit: dfa6fc16e617394fa33a78c3b818e21a83ff3d1c (not pushed)
+- Local implementation commit: dfa6fc16e617394fa33a78c3b818e21a83ff3d1c (historical CP-003 commit; not pushed)
 - Base commit: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
 - New code: integration/zero-process-lifecycle/
 - The shared /data/zero-horizon checkout remained untouched.
@@ -370,6 +371,7 @@ This section supersedes the earlier Immediate first assignment and Phase A sourc
 - Branch: work/zero-lifecycle-b5a2fe6
 - Base: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
 - Files: integration/zero-process-lifecycle/{include/zp_lifecycle.h,src/zp_lifecycle.c,tests/test_lifecycle.c,Makefile,README.md}
+- CP-004 commits: 1b59ac16d82fbb2f220f1690344843c743e57eb4 and 1c90893e85e5c98be51c7bec9df5d40c0dccbd29 (local only; not pushed).
 - New design: docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md
 - Shared /data/zero-horizon checkout remains untouched.
 
@@ -389,4 +391,10 @@ Callbacks are stubs. The prototype is not connected to BPF LSM or production Zer
 
 No production broker startup, arming, host security-policy change, service installation, BPF guest attack test, Mini Horizon launch or deployment was performed.
 
-The immediate next gate is ZH-015: qualify a one-shot task_alloc spawn-permit plus BPF task-storage design in a disposable kernel, then implement whole-group admission, measured exec and deny-by-default descendant control before ZH-004.
+This CP-004 next-gate note is historical and is superseded by ZH-CP-005.
+The one-shot task_alloc/TASK_STORAGE probe has now passed in a disposable
+Oracle 1017 QEMU guest (ZH-T027). Continue with the remaining ZH-015 work in
+section 8 above: typed group identity, authenticated permit custody, full
+task-creation coverage, task-storage lifetime, ptrace/task_kill, measured
+immutable exec, atomic multi-member seal/commit and crash/reboot recovery.
+Protected Mini Horizon composition remains gated until those criteria pass.

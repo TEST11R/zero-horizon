@@ -43,3 +43,11 @@ the exact implemented boundary and remaining kernel/security gates.
 The design contract for the next kernel-backed Zero process-group admission
 milestone is in docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. It is proposed
 and not yet implemented.
+
+
+### Disposable-kernel ZH-015 experiment
+
+The isolated task-storage task_alloc probe and its raw QEMU guest evidence
+are under integration/zero-process-lifecycle/kernel-probe/. It is an
+experimental verifier/runtime proof only; no ordinary-host BPF hook is
+attached and ZH-015 is still PARTIAL.

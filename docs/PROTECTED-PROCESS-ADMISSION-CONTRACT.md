@@ -462,8 +462,147 @@ disposable-kernel gates.
 7. Prove that task-storage deletion on task destruction cannot leave a stale
    authorization and that the task-free/exit race fails closed.
 
-**Decision:** BPF task storage is the first feasibility spike to prototype on a
-disposable test kernel. This is not yet a selected production architecture:
-the installed header/BTF inspection only shows that the symbols exist. The
-verifier, map update path, actual task-allocation hook execution, atomic group
-seal, fork/clone denial and exec measurement are still untested.
+**Decision at ZH-T026:** BPF task storage was selected for the first
+disposable-kernel feasibility spike, but not as a production architecture.
+The static header/BTF and exact-source review alone did not prove runtime
+behavior. ZH-T027 in section 12 subsequently passed TASK_STORAGE map creation,
+pidfd update/lookup, verifier acceptance, task_alloc attachment, one-shot
+permit consumption, pre-runnable child tagging and the listed fork/clone
+denials in a disposable Oracle 1017 guest. Production group sealing,
+authenticated supervisor/permit custody, complete task-creation coverage,
+measured immutable exec and recovery remain unproven.
+
+
+## 12. First disposable-kernel runtime proof — ZH-T027
+
+A minimal implementation of the task-storage spawn-permit candidate now passes
+a real BPF verifier and task-creation test in a disposable QEMU guest running
+the exact Oracle kernel build installed on the development host.
+
+### Guest and test identity
+
+- Kernel: Linux 7.0.0-1017-oracle, Ubuntu package
+  7.0.0-1017.21~24.04.1, AArch64.
+- Kernel build string observed in the guest:
+  #21~24.04.1-Ubuntu SMP Mon Nov 16 17:28:05 UTC 2026.
+- QEMU: 8.2.2, AArch64 virt, GICv3, 2 vCPUs, 1 GiB RAM, TCG software
+  emulation. No /dev/kvm was present, so this was not a hardware-accelerated VM.
+- Guest LSM list included bpf; /sys/kernel/btf/vmlinux was present.
+  Guest lockdown reported [none]; unprivileged BPF remained disabled.
+- Kernel Image SHA256:
+  1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- Static probe binary SHA256:
+  2093ee8535ed2a6414bf9ba0e99e6830e6e0894d322985e30e63432f9d8d01b2.
+- Raw output from three fresh boots is preserved at
+  integration/zero-process-lifecycle/kernel-probe/results/.
+
+### Implemented in the disposable probe
+
+The probe is separate from zero-core/src/seal.c and uses raw bpf(2)
+syscalls. It loads a small userspace BTF object containing signed 32-bit int
+for the task-storage map's key/value type, creates a
+BPF_MAP_TYPE_TASK_STORAGE map with BPF_F_NO_PREALLOC, zero max entries and
+BTF IDs, then uses PIDFD-keyed update/lookup on the supervisor task.
+
+It loads a BPF_PROG_TYPE_LSM program for bpf_lsm_task_alloc with
+BPF_F_SLEEPABLE, and attaches it using BPF_LINK_CREATE with BPF_LSM_MAC.
+The verifier accepts the program and the link attaches.
+
+The tested task policy is intentionally minimal:
+
+- If the current task has no Zero task-storage record, it is outside this
+  prototype's protected domain and task creation is allowed unchanged.
+- If a record exists, only the value 1 is a valid one-shot spawn permit.
+- The hook atomically compares/exchanges that permit from 1 to 0.
+- It creates a child task-storage record with marker 0x5a17 on the new
+  task_struct pointer before security_task_alloc() returns.
+- A tagged child, or a supervisor with a consumed permit, cannot create a
+  further task. A child-storage allocation failure returns -ENOMEM.
+
+This allows ordinary unrelated tasks to continue creating processes while
+forcing tasks explicitly admitted into this prototype's protected domain to
+use the supervisor permit path. The distinction matters: a global no-permit
+means deny rule would also block unrelated kernel and user task creation.
+
+### Exact positive and negative results
+
+Each successful guest run verified all of the following:
+
+1. Plain ARRAY map creation control passed.
+2. Minimal userspace BTF load passed.
+3. TASK_STORAGE map creation passed.
+4. Userspace PIDFD-keyed task-storage update and lookup passed.
+5. Sleepable task_alloc BPF LSM program passed the kernel verifier.
+6. BPF LSM hook attachment passed.
+7. A task created before hook attachment, with no Zero storage record, was
+   able to fork after attachment.
+8. A supervisor with permit 1 forked a child; the child's 0x5a17 storage
+   marker was visible through its PIDFD immediately after fork returned.
+9. That tagged workload's own attempt to fork a descendant was denied.
+10. The supervisor's permit was observed as 0 after use; another fork was
+    denied with EPERM.
+11. Legacy clone with and without CLONE_PARENT, clone3 without
+    CLONE_PARENT, vfork and CLONE_THREAD were each denied without a permit.
+12. Re-arming the supervisor by PIDFD-keyed task-storage update admitted
+    exactly one further child and consumed the permit again.
+
+Three consecutive fresh QEMU boots all emitted
+ZH015_QEMU_GUEST_PROBE_PASS. Each included both legacy clone variants
+(with and without CLONE_PARENT). No workqueue worker creation failure
+occurred with the final scoped policy.
+
+### Important design refinements discovered during the probe
+
+- For map key/value BTF, the task-storage map accepted a separately loaded
+  userspace BTF int object. Passing the kernel vmlinux BTF FD as the map's
+  map-BTF object returned EPERM; using a minimal userspace BTF object passed.
+  The vmlinux BTF FD remains the source for resolving the LSM attach function.
+- The first verifier attempt accidentally passed a scalar rather than the
+  task_alloc child task pointer. Preserving the LSM context and loading
+  argument 0 as struct task_struct * corrected the verifier failure.
+- The first policy denied every task_alloc without a permit, including tasks
+  outside the protected domain. That produced a kernel workqueue thread
+  creation failure during guest shutdown. The final program allows a current
+  task with no Zero storage record and applies the permit rule only to tagged
+  tasks. The untracked-task fork control now passes, and the final guest shuts
+  down without the workqueue warning.
+
+### Scope of this PASS and what it does not prove
+
+ZH-T027 is PASS for this specific task_alloc + TASK_STORAGE spawn-permit
+prototype on the tested Oracle 7.0.0-1017 kernel in QEMU TCG. It is not a
+production security qualification and does not close ZH-015.
+
+Not yet proven:
+
+- remaining clone flag combinations and every other kernel task-creation
+  path. The tested subset was fork, legacy clone with SIGCHLD, legacy clone
+  with CLONE_PARENT, clone3 without CLONE_PARENT, vfork and CLONE_THREAD.
+  A separate clone3 request with CLONE_PARENT returned EINVAL during syscall
+  validation, before task_alloc, and is not counted as an LSM denial.
+- Concurrent or multi-threaded supervisor permit issuance. The intended
+  first pilot remains a dedicated single-threaded supervisor.
+- PID reuse races, PIDFD exit semantics, task-storage removal after task exit,
+  task_free/exit races, fork allocation failures and supervisor-crash races.
+- Production identity/authentication of the supervisor, safe custody of the
+  task-storage map FD, authorization of PIDFD map updates, group IDs/generations,
+  roles, app scopes or policy epochs.
+- Multiple-member group preparation, atomic whole-group seal/commit or a
+  group-wide release gate.
+- Ptrace/task-kill integration, target thread-group resolution, immutable
+  measured executable enforcement or bprm_check_security.
+- Supervisor drain/abort/reboot behavior, persistent policy recovery,
+  hostile-root resistance, outer hypervisor confidentiality or production
+  deployment.
+
+Because tasks without storage remain ungoverned, production must ensure that
+protected app code and secrets are never released to an unregistered task.
+The authority that creates the supervisor record and provisions its one-shot
+permit must itself be trusted and separately qualified.
+
+The prototype remains under
+integration/zero-process-lifecycle/kernel-probe/. It is not called from
+broker startup or production Zero arming. The ordinary era host was used
+only to build the static test binary and read its BTF in inspect-only mode;
+all BPF map creation, program loading, verifier execution, link attachment and
+process tests occurred in the QEMU guest.

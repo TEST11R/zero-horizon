@@ -208,3 +208,26 @@ program load, hook attachment, spawn probe, fork/clone enforcement or
 group-wide seal has been tested. ZH-015 remains PARTIAL and ADR-0001 remains
 PROPOSED. See docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md and
 checkpoints/TRYOUTS.md (ZH-T026).
+
+
+## ZH-CP-005 — first exact-kernel task admission runtime proof (2026-12-18)
+
+A standalone probe under integration/zero-process-lifecycle/kernel-probe/
+now creates BPF task storage, loads a sleepable BPF LSM task_alloc program,
+passes the Oracle 1017 kernel verifier and attaches the hook in a disposable
+QEMU TCG guest booted from the exact host kernel image. The hook consumes a
+one-shot supervisor permit atomically and attaches a child task-storage record
+before the child can run. PIDFD lookup sees the marker after fork returns.
+Tagged descendant fork, supervisor fork without a permit, legacy clone,
+clone3, vfork and CLONE_THREAD are denied. A task created before hook attach
+with no Zero storage record is allowed to fork, proving the final prototype
+does not globally deny untracked tasks. Re-arming the permit admits exactly
+one further child. Three consecutive guest boots passed; raw logs are
+preserved in the kernel-probe results directory.
+
+This is a narrow verifier/runtime proof for Oracle 7.0.0-1017 only. It does not
+implement production supervisor identity or permit custody, group IDs/epochs,
+multi-member group sealing, measured immutable exec, ptrace/task_kill target
+resolution, reboot recovery or hostile-root resistance. The probe remains
+disconnected from production Zero Core; no host BPF attachment or production
+arming occurred. ZH-015 remains PARTIAL and ADR-0001 remains PROPOSED.
