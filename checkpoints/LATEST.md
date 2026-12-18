@@ -14,7 +14,7 @@
 - Shared checkout: /data/zero-horizon, branch integration/mini-horizon-v2-import. It remains untouched and clean.
 - Local branch: work/zero-lifecycle-b5a2fe6.
 - Previous checkpoint commit: 1c90893e85e5c98be51c7bec9df5d40c0dccbd29 (CP-004, local only; not pushed).
-- CP-005 changes are being prepared in this isolated worktree; verify the final commit ID after commit.
+- CP-005 implementation commit: c82c1ce9d692ec245bdd687081426329447165f5 (local only; not pushed).
 - Direct SSH authentication to origin failed from the isolated host with Permission denied (publickey); GitHub API had independently verified the shared branch base. No remote update was attempted.
 - Original TEST11R/arcum-zero and Mini Horizon V2 repositories remain unchanged. Arcum Horizon remains external and was not imported.
 

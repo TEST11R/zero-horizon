@@ -6,9 +6,9 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-005 (disposable task_alloc/TASK_STORAGE proof; local, pending commit)
+**Latest local lifecycle checkpoint:** ZH-CP-005, commit c82c1ce9d692ec245bdd687081426329447165f5 (local only; not pushed)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-005, isolated and not pushed
+**Current lifecycle work:** ZH-CP-005, commit c82c1ce9d692ec245bdd687081426329447165f5 on work/zero-lifecycle-b5a2fe6; local and not pushed
 
 **Latest checkpoint:** ZH-CP-005 in checkpoints/LATEST.md
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
