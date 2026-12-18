@@ -5,6 +5,7 @@
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (remote head verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
+**Local implementation commit:** dfa6fc16e617394fa33a78c3b818e21a83ff3d1c (not pushed)
 **Scope:** Zero protected-process lifecycle prototype; Mini Horizon implementation was not touched.
 **Stage:** **PARTIAL — non-production lifecycle prototype implemented and tested; Zero kernel admission/arming integration remains unqualified.**
 
@@ -74,6 +75,11 @@ make CC=x86_64-linux-gnu-gcc all
 
 Compiler: x86_64-linux-gnu-gcc 13.3.0
 Result: compile succeeded with -Werror. The produced x86-64 binary was not executed on the AArch64 host. Build artifacts were cleaned.
+
+Static analyzer:
+cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fanalyzer -I include -o /tmp/zp-lifecycle-analyzer src/zp_lifecycle.c tests/test_lifecycle.c
+
+Result: no analyzer warnings; the resulting seven-scenario test executable passed. The analyzer first exposed a descriptor leak in the failure-test fixture; that fixture was fixed before the final clean run.
 
 ## 4. Critical production integration gaps
 

@@ -305,6 +305,7 @@ The development host is AArch64, while the inspected Arcum Zero source uses x86 
 
 - Isolated worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 - Branch: work/zero-lifecycle-b5a2fe6
+- Local implementation commit: dfa6fc16e617394fa33a78c3b818e21a83ff3d1c (not pushed)
 - Base commit: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
 - New code: integration/zero-process-lifecycle/
 - The shared /data/zero-horizon checkout remained untouched.
@@ -316,6 +317,7 @@ The development host is AArch64, while the inspected Arcum Zero source uses x86 
 - AddressSanitizer + UndefinedBehaviorSanitizer: all seven scenarios passed.
 - x86-64 cross-compilation with x86_64-linux-gnu-gcc 13.3.0: passed compile-only; the resulting binary was not executed.
 - Build output was cleaned.
+- GCC 13.3 -fanalyzer completed without warnings and its seven-scenario binary passed.
 - See checkpoints/LATEST.md, checkpoints/TRYOUTS.md (ZH-T013 through ZH-T016), and MILESTONES.md (ZH-014).
 
 ### Exact security boundary
