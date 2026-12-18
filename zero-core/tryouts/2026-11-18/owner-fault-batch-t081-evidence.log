@@ -1,0 +1,87 @@
+ARCUM ZERO T-081 — MULTI-TEST BATCH, RED/GREEN DIRECTORY CLOSE ERROR
+UTC date: 2026-11-18
+Branch: engineering/t071-sealed-object-and-link-adversary, PR #3 (DRAFT)
+Host: Linux 6.18.57 x86_64; GCC 14.2.0; Clang 17.0.0
+All tests executed locally, not in a sealed Debian guest or complete private checkout.
+
+SOURCE INTEGRITY
+Source files from latest PR at start of batch matched local Git blob hashes:
+  pre-fix src/owner_keyfile.c f1ae36c58b97f047e128b9c40490e7bdfb2c5b77
+  pre-fix tests/owner-keyfile-test.c ea8f3374f1d7e4a209cd8b1e79f4034ea8063393
+  pre-fix tests/owner-keygen-file-test.c 8328b0e2435ad8c7695f47d1dbf95066a98a4669
+  src/util.c 0a828401efe9061234d42cf40ba2f897993e8758
+  tests/read-file-limit-test.c 355096c4a15486b62c9f59ba152d119281d6f626
+
+INITIAL BATCH, BEFORE T-081 FIX
+- GCC and Clang, ASan+UBSan, root and UID 65534:
+  4 suites (strict reader, new-only writer, T-080 directory regression,
+  T-078 bounded file regression) x 2 compilers x 2 UIDs = 16 executions
+  PASS 16, FAIL 0, compiled binaries 8.
+- Compilation -Wall -Wextra -Werror -Wpedantic -std=c11 -D_GNU_SOURCE,
+  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined.
+- util.c test uses minimal API-compatible local arcum.h, not the full
+  original 13k+ byte header.
+
+ADVERSARIAL I/O FAULT HARNESS
+Used local C harness linking exact owner_keyfile.c and util.c modules with
+linker --wrap for write, read, close and fsync.
+58 CHECK assertions per execution include:
+  key writer EINTR retry, partial write, write EIO, zero-progress write,
+  file/parent fsync EIO and no-clobber cleanup;
+  key reader EINTR, partial read, EIO, early EOF, close errors, modes
+  0400/0640/0644, hardlink, symlink, private nested directory, FIFO;
+  binary NUL/0xff data, exact-zero/overlimit file, 1 GiB sparse file
+  limited to 64 bytes, directory/nonregular input rejection.
+RED observed against exact pre-fix owner reader:
+  FAIL adversity case=reader parent close failure clears output
+  exit 1, errno=EIO
+CAUSE:
+  open_private_key_parent() used (void)close(dir) while traversing
+  intermediate parent directory components, continuing when close failed.
+FIX (T-081):
+  Check intermediate close result; if nonzero, close newly opened next
+  directory fd and return failure. The reader must keep caller output zero.
+Green harness GCC+Clang x UID0+UID65534:
+  PASS adversarial I/O: 58 independent assertions (...)
+  4 executions passed, 0 failed, 232 assertion evaluations in all.
+
+COMMITTED EXACT BLOB REGRESSIONS
+Modified original keyfile reader and keygen test programs to wrap close and
+test close faults for every relevant reader descriptor and first two writer
+intermediate directories. Existing tests remain wired into portable/full:
+  src/owner_keyfile.c d13fd436dff59f9b8c60bd25b39a78a7111325c3
+  tests/owner-keyfile-test.c 0d168bcf4a8e41327fbfc037515bd1d022576787
+  tests/owner-keygen-file-test.c 1a651677ef0d5fcf7948d7c81a64c4784f94db20
+  Makefile links both tests with -Wl,--wrap=close and writer with
+  -Wl,--wrap=fsync (production source unchanged by test hooks).
+Rebuilt from those exact byte-identical blobs, GCC + Clang ASan+UBSan,
+-Werror -Wpedantic; each program passed as UID 0 and UID 65534:
+  2 suites x 2 compilers x 2 UIDs = 8 executions; PASS 8 FAIL 0.
+
+STABILITY/STRESS
+12 repeated iterations x 4 binaries (GCC/Clang reader+writer) x
+2 user identities = 96 additional executions; PASS 96 FAIL 0.
+GCC -fanalyzer and clang --analyze on owner_keyfile.c and util.c
+returned no warning diagnostics for these module-level invocations.
+
+COUNTING RULE
+Initial 16 + adversarial 4 + updated exact-blob 8 + stress 96
+= 124 local test executions; all GREEN after the T-081 fix.
+This count is NOT 124 unique independent test cases; the 58 CHECK assertions
+per adversarial harness run include setup, cleanup, error and success checks.
+
+BLOCKERS / SECURITY CLAIMS
+- Full original private repository make -j2, make test-portable,
+  make test-auth-lab, make test and complete test runner NOT RUN.
+- Full original arcum.h was not available in this local module harness.
+- No signed sealed Debian guest OBJECT_RESULT, no disposable root-privileged
+  BPF_LINK_DETACH LINK_RESULT, no Firecracker/jailer or hostile VPS root test.
+- These module tests do not prove confidentiality from outer host root,
+  BPF link immutability, confidentiality of plaintext during an active
+  guest session, or resistance to rollback.
+- Preserve draft PR #3; do not merge based solely on this test batch.
+
+VERDICT
+T-081 IMPLEMENTED; confirmed red-to-green fault injection on exact source
+and updated exact-source linked GCC/Clang sanitizer tests PASS both UIDs.
+Full repository and privileged guest security evidence remains NOT RUN.

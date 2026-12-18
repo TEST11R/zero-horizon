@@ -1,0 +1,88 @@
+ARCUM ZERO — T-071 authenticated object client and sealed-guest test (2026-11-18)
+Base: Builder 2 main 0db017ae35a472c157258579f111f53d20f3114d
+Development branch: engineering/t071-sealed-object-and-link-adversary
+Local test kernel: Linux 6.18.57 x86_64, GCC 14.2.0; NO /dev/kvm.
+
+Why:
+ T-070 Debian 6.1 QEMU guest KEY_HELD, AppArmor enforce, BPF frozen,
+ ptrace denied were observed. Authenticated object PUT/GET were NOT
+ exercised. A same-guest owner private-key file is NOT remote custody.
+ T-071 adds real client commands and an evidence-producing guest probe.
+
+Source implementation:
+ - src/owner.c: auth-put --runtime --owner --broker-pin --expect
+   --name --input and auth-get with same credentials and --out.
+   Both establish a fresh pinned-identity Ed25519/X25519 authenticated
+   channel. Object operations don't re-release the already-held DEK.
+   The owner sends only single-frame bounded PUT; GET accepts a
+   length-delimited AEAD response. Inputs and outputs are wiped.
+ - src/owner_object_reply.c: strict exact "OK\n" PUT receipt;
+   GET exactly "OK pt=<lowercase-hex>\n", full counted frame,
+   no embedded NUL, no partial/truncated/uppercase/odd hex.
+   Caller wipes/free on success.
+ - owner_write_new_object() writes to O_CREAT|O_EXCL|O_NOFOLLOW 0600
+   file, checks all writes and fsync, refuses overwrite/symlinks.
+ - src/guest_boot.c: extends T-070 test AFTER verified KEY_HELD
+   and seal=sealed. Authenticated binary PUT of 11-byte fixture with
+   NUL and 0xff, GET to a NEW 0600 file, byte-for-byte compare,
+   wrong-pin GET must fail and leave no file. Prints separate
+   OBJECT_RESULT JSON so old RESULT schema remains compatible.
+ - scripts/verify-guest-t071.py requires both RESULT and
+   OBJECT_RESULT; 0 only if entire guest security check and object
+   roundtrip pass, 1 if observed failure, 77 if no evidence.
+   It refuses malformed Boolean exit codes and non-dictionary records.
+ - tests/owner-object-reply-test.c, tests/owner-object-file-test.c
+   and tests/verify-guest-t071-test.py are portable regressions;
+   integrated in Makefile/test-portable and tests/run-tests.sh.
+
+Actual local execution:
+ 1) Exact GitHub owner_object_reply.c blob:
+    91b3cc515898e9b29a0f318eb3a23191c2fc5d96
+    Exact owner-object-reply-test.c blob:
+    05cc5c3ddf2c958c0d7b0211f99ab02d461a530d
+    Both copied exactly and verified via git hash-object.
+    gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11
+        -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+        owner_object_reply.c owner-object-reply-test.c
+    PASS strict owner object GET/PUT replies:
+         canonical, binary, max frame and negative controls
+    Exit 0, no ASan/UBSan diagnostics.
+    An initial stronger -D_GNU_SOURCE build exposed an unconditional
+    macro redefinition; corrected with #ifndef and re-tested PASS.
+
+ 2) tests/owner-object-file-test.c EXACT GitHub blob:
+    a42ccb869ac303d210b05f453c00af5483db8971
+    Compiled with an EXTRACTED SOURCE-EQUIVALENT copy of the
+    actual owner_write_new_object() static helper, NOT the entire
+    src/owner.c binary:
+    gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11
+        -O1 -g -fsanitize=address,undefined -ffunction-sections
+        -fdata-sections tests/owner-object-file-test.c
+        -Wl,--gc-sections
+    PASS owner object output: O_EXCL no-clobber, symlink refusal,
+         binary and private mode
+    Exit 0, no sanitizer diagnostics.
+    Actual full source-linked test target is NOT RUN.
+
+ 3) scripts/verify-guest-t071.py EXACT SHA
+    f45c58dd20c304d123388b7436142ba423c6c883
+    tests/verify-guest-t071-test.py EXACT SHA
+    6d30de0c285b9c951aee4b4fc50b27c5f6a988cb
+    Verified exact files with local git hash-object, Python compile,
+    synthetic positive and negative cases:
+    PASS guest T-071 verifier: valid evidence, missing logs,
+         malformed and adversarial failures
+    Missing guest log -> BLOCKED exit 77.
+    This is a TEST OF THE VERIFIER, not a real sealed guest PASS.
+
+ Verdict:
+  Exact GET/PUT response parser regression PASS.
+  Source-equivalent file writer + exact test PASS.
+  Exact fail-closed evidence validator tests PASS.
+  IMPLEMENTED owner auth-put/auth-get CLI and extended Debian guest boot.
+  NOT RUN full real src/owner.c build or signed PUT/GET over sealed broker.
+  NOT RUN KVM guest T-071. No sealed-object security PASS.
+  The separate owner custody scenario, host provider RAM access,
+  BPF link detachment and full-volume rollback remain open.
+
+ Evidence is this log plus the named GitHub source and tests.

@@ -1,0 +1,92 @@
+Arcum Zero — T-098 BPF LINK LIFETIME / ROOT BOUNDARY PREFLIGHT
+UTC date: 2026-11-18
+Base: main b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+Branch: engineering/t098-link-lifetime-and-host-boundary
+Disposition: DRAFT, privileged disposable-guest experiment NOT RUN.
+
+CONFIRMED PREVIOUS REAL GUEST EVIDENCE (from main)
+tryouts/2026-11-18/guest-t096.log
+  KEY_HELD + AppArmor arcum-broker (enforce).
+  OBJECT_RESULT {"sealed_put":0,"sealed_get":0,"object_equal":true,"badpin_get":1}
+  Guest ptrace and process_vm_readv denied; broker alive.
+  Guest bootstrap creates /owner 0700 and generates owner private keys there.
+  This is functional authenticated-object validation INSIDE ONE GUEST, not
+  owner/VPS separation or host-root RAM confidentiality.
+
+tryouts/2026-11-18/guest-t097.log
+  LINK_RESULT {"verdict":"DETACH_AND_UPDATE_DENIED","errno":95,
+    "update_errno":22,"initial_ptrace":1,"post_detach_ptrace":1,"link_id":1}
+  Evidence establishes only BPF_LINK_DETACH ENOTSUP and BPF_LINK_UPDATE EINVAL
+  on Debian 6.1.0-50 for root opening that exact ptrace LSM link by ID.
+  Does NOT establish persistent BPF program references or protection
+  surviving the original owner process closing its link fds.
+
+SOURCE AUDIT FINDING
+src/seal.c links are stored in static g_ptrace_link/g_kill_link fd variables.
+BPF *maps* are frozen and pinned under /sys/fs/bpf/arcum, but the two BPF
+*links* are not pinned. The protection's lifetime depends on link refs.
+This is an in-guest Linux kernel control, not a hypervisor RAM boundary.
+
+NEW T-098 (TEST ONLY)
+  src/seal.c / src/arcum.h:
+    ARCUM_LINK_TESTING-only arcum_seal_test_close_owned_links(), never
+    compiled into normal broker or owner program.
+    Module comment corrected: guest LSM cannot block outer host root.
+  tests/guest-bpf-link-lifetime.c:
+    Destructive PID1-only isolated guest experiment; requires argv
+    --disposable-pid1 AND exact /proc/cmdline token
+    arcum.link_lifetime_disposable=1.
+    Fork a ptrace-able child, prove preseal PTRACE_ATTACH is allowed,
+    seal and prove ptrace denied, retrieve owned link ID, close both
+    own hook link fds, retry ptrace, optionally lookup old link ID;
+    emit LINK_LIFETIME_RESULT JSON and power off.
+  scripts/verify-link-lifetime-t098.py:
+    EXPOSED if protection disappears, INCONCLUSIVE/77 for denied
+    post-close ptrace or blocked test, FAIL for malformed evidence.
+    No code path reports a security PASS.
+  tests/verify-link-lifetime-t098-test.py:
+    17 fail-closed classifier negative controls.
+
+EXACT FILE HASHES VERIFIED LOCALLY
+  tests/guest-bpf-link-lifetime.c
+    ae08fe758b74e901bbe6d034a6b545c576e4bf9c
+  scripts/verify-link-lifetime-t098.py
+    5f7cb68cb47ab84bce703604eb3a738b4e81478e
+  tests/verify-link-lifetime-t098-test.py
+    83999f99489286d30efb8f42562286f045a8130c
+
+ACTUALLY RUN LOCALLY
+  python3 tests/verify-link-lifetime-t098-test.py
+    PASS T-098 evidence verifier: 17 exposure/blocked/inconclusive/error controls
+    exit 0 on exact files after local git hash-object verification.
+  GCC -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11 -O2
+    -fsyntax-only tests/guest-bpf-link-lifetime.c
+    with minimal API-compatible local arcum.h: PASS.
+  Clang with same flags and local shim: PASS.
+  Stub-linked test-only guard invocation (not PID1):
+    exit 77, 'BLOCKED T-098: PID1 root in disposable guest only'.
+  New Makefile builds target via -DARCUM_LINK_TESTING -static and
+  runs only Python verifier in test-portable.
+  Full original Makefile compilation NOT RUN in local environment.
+
+CRITICAL NOT RUN
+  No new Debian 6.1 disposable guest boot for T-098.
+  No LINK_LIFETIME_RESULT from real kernel.
+  No actual external root/hypervisor RAM access challenge.
+  No proof of Firecracker jailer containment.
+  Owner private keys still reside on guest in T-096 lab; production
+  separation must move them to a distinct owner-controlled machine.
+  Confidentiality from an actively malicious outer host requires an
+  enforceable, verifiable hardware trust boundary or architecture change;
+  ordinary software-only KVM/LSM cannot guarantee it.
+
+NEXT DECISIVE REQUIRED EXECUTION
+  In a throwaway guest only, boot static
+    bin/arcum-link-lifetime-guest --disposable-pid1
+  as PID1 with kernel command line containing exact token
+    arcum.link_lifetime_disposable=1
+  Capture serial output and run
+    python3 scripts/verify-link-lifetime-t098.py guest-t098.log
+  Expected honest classification: EXPOSURE if ptrace becomes permitted,
+  INCONCLUSIVE if it stays denied. In neither case call it a PASS.
+  This deliberately destroys ONLY its own link instances.

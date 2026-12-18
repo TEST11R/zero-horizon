@@ -1,0 +1,119 @@
+Arcum Zero T-065 / T-066 — actual source-level durability + protocol response tests
+Date: 2026-11-18
+Branch: engineering/owner-reply-validation-20261118
+Base: Builder 2's df01d2e (T-059)
+Local kernel: Linux 6.18.57 x86_64, uid 0
+Compiler: gcc (Debian 14.2.0-19) 14.2.0
+No private full GitHub checkout, /dev/kvm, enabled Landlock, BPF LSM
+or Firecracker jail in this local execution environment.
+
+T-065 — UNLOCK nonce journal parsing, replay detection and crash durability
+Source finding in previous src/broker.c:
+  nonce_seen() used fopen(g_runtime/nonces,"r") and returned unseen (0)
+  on ANY fopen error, not just ENOENT. The loop ignored malformed
+  or truncated records, including later records after a matching line.
+  nonce_commit() used write(fd,record,strlen(record)) and considered
+  any nonnegative result a success, even a short write. It did not
+  call fsync() and did not confirm the initial journal directory entry
+  was persisted.
+Implementation:
+  - src/nonce_journal.h / src/nonce_journal.c, linked into BOTH real
+    arcum-broker and arcum-broker-test; real broker's nonce_seen and
+    nonce_commit now digest then delegate to the strict module.
+  - Only valid lowercase 64-hex digests accepted; record exactly 65
+    bytes (hex plus LF); no malformed extra/truncated record accepted.
+    A missing file means fresh ONLY on ENOENT; any other open error,
+    symlink, multi-link inode, nonregular file, wrong owner,
+    group/world-readable mode, over-8MiB file or bad record fails closed.
+  - Append exactly 65 bytes; reject short/failed write; fsync file.
+    On a new file opened with O_CREAT|O_EXCL, fsync the parent runtime
+    directory too, so a successful return has checked persistence of
+    the new filename as well as file data. fsync/close errors fail.
+  - One broker process serializes UNLOCK requests. This module does
+    not claim atomic cross-process append or protection against a root
+    adversary deleting/truncating an entire valid journal.
+  - Added tests/nonce-journal-test.c and
+    tests/nonce-journal-fault-test.c, linked to make test-portable and
+    tests/run-tests.sh, including linker --wrap=fsync fault injection.
+
+EXACT COMMITTED SOURCE used for local compilation (verified with
+git hash-object; same GitHub blob hashes):
+  src/nonce_journal.c                85f986b703bed138aca1b8b2181b976ced856be5
+  src/nonce_journal.h                0033b379322e3ea33550a557dff70729c71a9dd4
+  tests/nonce-journal-test.c         b1209d9775f5d99db8f02a25b0e6c6e910cb8337
+  tests/nonce-journal-fault-test.c   040f5220c8918f9ae86d6467b9b5290cec8609e6
+
+Compile and execute in a standalone directory:
+  gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11
+      -fsanitize=address,undefined -fno-omit-frame-pointer
+      -o nonce-journal-test nonce_journal.c nonce-journal-test.c
+  ASAN_OPTIONS=detect_leaks=1 ./nonce-journal-test
+  PASS nonce journal exact records, durable append, corruption,
+       symlink, alias and mode rejection
+  Exit 0; no ASan or UBSan diagnostics.
+
+  gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11
+      -fsanitize=address,undefined -fno-omit-frame-pointer
+      nonce_journal.c nonce-journal-fault-test.c -Wl,--wrap=fsync
+      -o nonce-journal-fault-test
+  ASAN_OPTIONS=detect_leaks=1 ./nonce-journal-fault-test
+  PASS nonce journal fsync failures fail closed; new file syncs
+       parent directory
+  Exit 0; no ASan or UBSan diagnostics.
+
+Negative inputs actually tested:
+  - Duplicate digest seen; different digest unseen.
+  - Malformed/uppercase digest input; incorrect newline and invalid
+    hex in a LATER journal record.
+  - Truncated last record causes both read and append refusal.
+  - Hardlink alias, world-readable file and symlink refusal; verified
+    symlink target remains unchanged.
+  - Normal new file calls fsync twice (file + parent directory);
+    existing file calls it once.
+  - Injected EIO into each fsync position => journal commit returns -1.
+
+Additional privilege-boundary check:
+  runuser -u nobody -- env ASAN_OPTIONS=detect_leaks=1 ./nonce-journal-test
+  PASS nonce journal exact records, durable append, corruption, symlink,
+       alias and mode rejection
+  runuser -u nobody -- env ASAN_OPTIONS=detect_leaks=1 ./nonce-journal-fault-test
+  PASS nonce journal fsync failures fail closed; new file syncs parent directory
+  Both exit 0 as unprivileged UID 65534, no ASan/UBSan diagnostics.
+
+Verdict: PASS for exact module and exact portable tests under ASan/UBSan.
+NOT RUN: full Arcum broker link, signed real UNLOCK path, actual
+AppArmor/Landlock confinement, BPF root-detach, supported VPS distro,
+or power-cut/crash recovery on physical storage.
+Root can still delete or roll back a host journal if the kernel policy
+does not prevent it; cryptographic freshness requires independent
+owner-held state. Journal hygiene is not host-root rollback resistance.
+
+T-066 — Canonical oversized authenticated GET error delimiter
+Finding:
+  src/broker.c used a literal double escaped backslash in the C
+  string "ERR response-too-large\\n", producing ASCII backslash+n on
+  the wire rather than a newline terminator. This violated the textual
+  authenticated RPC reply grammar and could confuse a line parser.
+Implementation:
+  - src/rpc_budget.c now centralizes
+    arcum_rpc_get_oversize_error() returning exactly
+    "ERR response-too-large\n" with a real LF byte.
+  - src/broker.c uses the canonical function, not a duplicated literal.
+  - tests/rpc-budget-test.c verifies the byte length, exact string,
+    and final LF along with existing GET/PUT frame boundary checks.
+  - The real broker still returns an encrypted ERR for oversized GET,
+    not a successful GET of an object > one hex frame.
+Actual local test:
+  src/rpc_budget.c Git blob       047822bede26c23b84ac7f6985fe18974a7dfd70
+  tests/rpc-budget-test.c blob    e972a85a8acdb0b4a73b9a81bb6cf65dcd68cfb2
+  Exact sources compiled with a minimal stub arcum.h containing the
+  same ARCUM_CHANNEL_MAX_PLAIN, ARCUM_MAX_PLAIN and function prototypes.
+  gcc -Wall -Wextra -Werror -Wpedantic -std=c11 -O1 -g
+      -fsanitize=address,undefined -fno-omit-frame-pointer
+      -o rpc_budget_test_new rpc_budget.c rpc_budget_test.c
+  ASAN_OPTIONS=detect_leaks=1 ./rpc_budget_test_new
+  PASS authenticated GET/PUT single-frame text size budget boundaries
+  Exit 0; no ASan/UBSan diagnostics.
+Verdict: PASS for exact pure source and test, NOT RUN for complete
+broker executable, signed channel actual error transmission,
+full target distribution matrix or adversarial host-root.

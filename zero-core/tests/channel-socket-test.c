@@ -1,0 +1,105 @@
+/* Actual local AF_UNIX socketpair regression for experimental frames.
+ * Does not invoke or arm the production broker; keys are test-only.
+ */
+#include "arcum.h"
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define CHECK(c,what) do { if (!(c)) { fprintf(stderr,"FAIL %s line=%d\n",what,__LINE__); return 1; } } while (0)
+
+static int init_pair(struct arcum_channel *o, struct arcum_channel *b) {
+    uint8_t shared[32];
+    const uint8_t transcript[] = "arcum-zero-channel:test-only-pinned-context";
+    memset(shared, 0x59, sizeof shared);
+    return arcum_channel_init(o, shared, transcript, sizeof transcript - 1, 0) ||
+           arcum_channel_init(b, shared, transcript, sizeof transcript - 1, 1);
+}
+
+int main(void) {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
+    struct arcum_channel owner, broker;
+    CHECK(init_pair(&owner, &broker) == 0, "channel init");
+    const uint8_t req[] = "GET name=private";
+    const uint8_t reply[] = "OK pt=encrypted";
+    uint8_t plain[512], frame[512];
+    size_t n=0, nf=0;
+    CHECK(arcum_channel_socket_send(fds[0], &owner, req, sizeof req - 1) == 0,
+          "socket encrypted request");
+    CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) == 0 &&
+          n == sizeof req - 1 && memcmp(plain, req, n) == 0,
+          "broker accepted encrypted socket request");
+    CHECK(arcum_channel_socket_send(fds[1], &broker, reply, sizeof reply - 1) == 0,
+          "socket encrypted response");
+    CHECK(arcum_channel_socket_recv(fds[0], &owner, plain, sizeof plain, &n) == 0 &&
+          n == sizeof reply - 1 && memcmp(plain, reply, n) == 0,
+          "owner accepted encrypted socket reply");
+    CHECK(arcum_channel_socket_send(fds[0], &owner, NULL, 0) == 0,
+          "socket empty encrypted request");
+    CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) == 0 &&
+          n == 0, "socket empty request authenticated");
+    arcum_channel_clear(&owner);
+    arcum_channel_clear(&broker);
+    close(fds[0]); close(fds[1]);
+
+    /* A truncated stream must invalidate the receiver keys/counters. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair truncated");
+    CHECK(init_pair(&owner, &broker) == 0, "init truncated");
+    const uint8_t broken[] = {1,0,0,0};
+    CHECK(send(fds[0], broken, sizeof broken, 0) == (ssize_t)sizeof broken,
+          "send truncated header");
+    CHECK(shutdown(fds[0], SHUT_WR) == 0, "shutdown writer");
+    CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) != 0 &&
+          broker.initialized == 0 && n == 0, "truncated stream closes channel");
+    arcum_channel_clear(&owner);
+    close(fds[0]); close(fds[1]);
+
+    /* Untrusted length is rejected before allocating a frame body. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair oversize");
+    CHECK(init_pair(&owner, &broker) == 0, "init oversize");
+    uint8_t huge[13] = {0};
+    huge[0] = 1;
+    uint32_t bad = ARCUM_CHANNEL_MAX_PLAIN + 1;
+    huge[9] = (uint8_t)(bad >> 24); huge[10] = (uint8_t)(bad >> 16);
+    huge[11] = (uint8_t)(bad >> 8); huge[12] = (uint8_t)bad;
+    CHECK(send(fds[0], huge, sizeof huge, 0) == (ssize_t)sizeof huge,
+          "send oversize length");
+    CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) != 0 &&
+          broker.initialized == 0, "oversize frame rejected");
+    arcum_channel_clear(&owner);
+    close(fds[0]); close(fds[1]);
+
+    /* Tampered frame sent over the actual socket fails AEAD verification. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair tamper");
+    CHECK(init_pair(&owner, &broker) == 0, "init tamper");
+    CHECK(arcum_channel_seal(&owner, req, sizeof req - 1,
+                             frame, sizeof frame, &nf) == 0, "seal for tamper");
+    frame[nf - 1] ^= 1;
+    CHECK(send(fds[0], frame, nf, 0) == (ssize_t)nf, "send tampered frame");
+    CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) != 0 &&
+          broker.initialized == 0 && n == 0, "tamper rejects socket and wipes state");
+    arcum_channel_clear(&owner);
+    close(fds[0]); close(fds[1]);
+
+    /* Chunked writes are reassembled into exactly one encrypted frame. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair chunked");
+    CHECK(init_pair(&owner, &broker) == 0, "init chunked");
+    CHECK(arcum_channel_seal(&owner, req, sizeof req - 1,
+                             frame, sizeof frame, &nf) == 0, "seal for split");
+    CHECK(send(fds[0], frame, 3, 0) == 3, "chunk one");
+    CHECK(send(fds[0], frame + 3, 10, 0) == 10, "chunk two");
+    CHECK(send(fds[0], frame + 13, nf - 13, 0) == (ssize_t)(nf - 13),
+          "chunk body");
+    CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) == 0 &&
+          n == sizeof req - 1 && memcmp(plain, req, n) == 0,
+          "chunked framed message reassembled");
+    arcum_channel_clear(&owner);
+    arcum_channel_clear(&broker);
+    close(fds[0]); close(fds[1]);
+
+    puts("PASS authenticated AF_UNIX frame transport: two-way, partial, truncated, oversized, tampered");
+    return 0;
+}

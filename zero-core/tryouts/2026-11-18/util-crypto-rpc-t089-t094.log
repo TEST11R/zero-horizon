@@ -1,0 +1,87 @@
+ARCUM ZERO — T-089 TO T-094 BATCH: CRYPTO PRIMITIVES AND LEGACY RPC
+UTC date: 2026-11-18. PR #3 DRAFT, base main 0db017ae35a472c157258579f111f53d20f3114d.
+Local Linux x86_64; GCC 14.2.0, Clang 17.0.0, UID 0 and UID 65534.
+
+SOURCE AUTHENTICITY
+Original exact GitHub src/util.c blob 0a828401efe9061234d42cf40ba2f897993e8758
+was reconstructed locally byte-for-byte and git hash-object matched.
+Final corrected exact GitHub util.c blob:
+  b5fb7973b10ccabefbba29162cf5d616af49b9b5
+Committed exact regression test blobs:
+  tests/util-primitive-boundary-test.c 5a460d9e76151cafa80075893ea1ce03af15837b
+  tests/rpc-legacy-framing-test.c cea4fd6940140f6d7a6177d7867aa6f904d498d8
+All three final blob hashes reproduced from local test files and matched
+connected GitHub returned content hashes.
+The *entire exact util.c translation unit* is compiled and linked.
+Local compilation uses a minimal API-compatible arcum.h rather than
+the repository's complete 13KB arcum.h (full repo build NOT RUN).
+
+REPRODUCED NEGATIVE CONTROLS ON ORIGINAL SOURCE (GCC ASan+UBSan)
+- T-089: arcum_hex_encode(n=SIZE_MAX/2+1, cap=1) passed overflowing
+  capacity arithmetic and produced AddressSanitizer stack-buffer-overflow.
+  Exit 1; ASan confirmed out-of-bounds access.
+- T-089 decode: arcum_hex_decode_exact("",out,SIZE_MAX/2+1) allowed
+  overflowing byte count and produced AddressSanitizer global-buffer-overflow.
+  Exit 1; ASan confirmed out-of-bounds access.
+- T-090: mocked syscall(SYS_getrandom) returned zero progress;
+  original arcum_random spun without advancing. timeout 1s exited 124.
+- T-092: mock send returned zero on connected socket;
+  legacy arcum_rpc spun. timeout 1s exited 124.
+- T-091 partial output on malformed hex and T-093 unsafe reply handling
+  are independently verified by source inspection, then regression-tested
+  against the patched source; do not count them as independently executed
+  old-binary negative controls.
+
+FIXES
+T-089: overflow-safe hex encoded size (n > (SIZE_MAX-1)/2 rejects)
+and decoded length guard (outlen > SIZE_MAX/2 rejects).
+T-090: fail if getrandom syscall returns 0 instead of looping indefinitely.
+T-091: explicit_bzero caller output when a normally-sized decoded hex
+input has wrong length or any invalid character after partial decoding.
+T-092: fail on zero-byte send progress (also when newline send fails);
+continue correctly after EINTR and short positive sends.
+T-093: reset resp_out to NULL on failure; require a complete nonempty
+newline-terminated reply, reject embedded NUL or same-chunk bytes after LF,
+reject oversized or unterminated frames, cleanse failed buffers.
+T-094: tests fragmented valid replies, fragmented NUL, receive EIO,
+2MiB exact-length successful newline-terminated response and overlimit
+unterminated replies; no additional production change needed.
+
+EXECUTION MATRIX ON FINAL EXACT SOURCE AND TEST BLOBS
+GCC/Clang x ASan+UBSan -O1 / optimized -O2 x UID0/UID65534.
+For each of 8 configurations:
+  util-primitive-boundary-test PASS (513 hex lengths/roundtrip,
+    invalid nibble/length zero-on-error, overflow rejection, RNG zero,
+    EINTR and partial progress + error injection)
+  rpc-legacy-framing-test PASS (10 baseline and 4 added framing/fault
+    cases, including exact 2MiB boundary)
+=> 16/16 fresh compiled test executions PASS, no sanitizer reports.
+Also reran 12 previously compiled T-086/087/088 owner-key test binaries;
+12/12 PASS (these binaries test the unchanged owner-key module).
+GCC -fanalyzer and Clang --analyze of final src/util.c: zero diagnostics.
+Combined locally executed batch: 28 successful program runs (16 fresh,
+12 previously compiled). These are NOT 28 distinct unique cases.
+
+INTEGRATION
+Makefile 'all' and 'test-portable' compile/run both regressions using
+production src/util.c, function/data section GC and mock syscall/recv/send/
+connect via linker --wrap. tests/run-tests.sh also executes both.
+Source and regression files are committed to the PR branch only.
+
+RESIDUALS / SECURITY BOUNDARIES
+- Full original private repository make -j2, make test-portable,
+  make test, owner-broker real connected Unix socket, and all source
+  original-header builds NOT RUN here. Mock RPC does not prove production
+  remote transport interoperability or sealed guest crypto.
+- arcum_rpc is a legacy line-oriented RPC: it rejects additional data
+  present in the same received chunk after newline. It does NOT authenticate
+  the peer or assert anything about subsequent bytes arriving later.
+- No signed sealed Debian OBJECT_RESULT, disposable live-root
+  BPF_LINK_DETACH, host root confidentiality, Firecracker/jailer, rollback.
+- GitHub Actions attempts previously showed no executed job steps/logs.
+  CI full-build outcome remains BLOCKED/UNKNOWN.
+- Keep PR #3 DRAFT and DO NOT MERGE as a verified security boundary.
+
+VERDICT
+T-089 to T-094 implemented, module-level PASS; four original-source
+red probes reproduced; original full repo/system testing still pending.

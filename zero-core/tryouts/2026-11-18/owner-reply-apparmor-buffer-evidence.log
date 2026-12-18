@@ -1,0 +1,101 @@
+Arcum Zero — T-060, T-061 and T-062 engineering evidence
+Date: 2026-11-18
+Base: df01d2e92008784c8907f599f44e623b24fb2967
+Branch: engineering/owner-reply-validation-20261118
+Local test environment: Linux 6.18.57 x86_64, GCC 14.2.0
+No actual Arcum production broker, BPF LSM, Firecracker, or AppArmor
+profile transition was executed in this sandbox.
+
+T-060 — Production owner response grammar / unlock receipt
+Finding:
+  In Builder 2's auth-unlock path the signed broker SESSION reply was
+  parsed via strstr/sscanf, and an encrypted UNLOCK reply was accepted
+  as success if strncmp(resp, "OK", 2) == 0. This could mark a malformed
+  OKAY, bare OK, or unrelated authenticated text as successful unlock.
+Implementation:
+  src/owner_reply.c implements length-delimited canonical SESSION:
+    OK pub=<64 lowerhex> measurement=<64 lowerhex>\n
+  It checks the exact byte count, prefix, separator, lowercase hex and
+  expected measurement; clears the public-key output on failure.
+  Return codes: 0 success, -1 malformed, -2 measurement mismatch.
+  It also requires the exact UNLOCK receipt:
+    OK state=KEY_HELD\n
+  src/owner.c now validates counted channel responses, rejects embedded
+  NUL/suffix data, uses only the owner's pretrusted expected measurement
+  in the UNLOCK signature and checks the exact receipt before returning
+  success. Extra ephemeral variables and network buffers are cleansed.
+  Makefile and tests/run-tests.sh include the portable new regression.
+Executed local test:
+  GitHub src/owner_reply.c blob:
+    10246ebbf845102b219732c7687e7ac3e59768df
+  GitHub tests/owner-reply-test.c blob:
+    cdc720d649708886389823c6a002965bbd302930
+  Both exact files were independently reproduced in the local container
+  and matched by git hash-object (same two hashes above).
+  gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11
+      -fsanitize=undefined -fno-omit-frame-pointer
+      owner_reply.c owner_reply_test.c -o owner_reply_test
+  ./owner_reply_test
+  PASS strict owner SESSION and UNLOCK reply parsing: canonical only
+  Exit 0, no UBSan diagnostics.
+Verdict: PASS for the exact new parser and exact portable test source.
+  NOT RUN: full repo-linked arcum-owner auth-unlock / arcum-broker,
+  full make test-portable, stock Ubuntu/Debian/KVM guest, external
+  owner machine or a post-arm host-root adversary.
+
+T-061 — Plaintext response and request stack-residual reduction
+Finding:
+  Production serve_production() accumulated decrypted requests in an
+  8192-byte ordinary stack buffer and did not clear it on success/failure.
+  PUT commands can contain plaintext object data as hex strings.
+  handle() placed plaintext GET reply bytes in a 700000-byte stack array
+  and returned without cleansing the used response region.
+Implementation:
+  src/broker.c now calls arcum_cleanse(cmd,sizeof cmd) after dispatch
+  and on rejected/failed channel receives.
+  After sending an encrypted GET reply, it clears exactly
+  n+1 bytes including the NUL terminator in the response array.
+  No new RPC capability, key release, or profile bypass is enabled.
+Verdict: IMPLEMENTED source, NOT RUN against actual broker or dynamic
+  memory scrapers. Does not prevent inspection of plaintext during its
+  legitimate processing or if a privileged root can detach LSM links.
+
+T-062 — AppArmor exact-profile enforce-mode readback
+Finding:
+  The production confinement check accepted a profile whose name
+  merely starts with "arcum-broker" and whose label contains
+  "(enforce)" anywhere. That is weaker than verifying the intended
+  exact profile and mode.
+Implementation:
+  src/apparmor.c now passes the byte count returned by read() to
+  arcum_apparmor_label_enforcing(label,len,"arcum-broker").
+  The parser validates exact profile identity and literal enforce
+  suffix, allowing only trailing whitespace and optionally exactly
+  one terminating NUL. It rejects longer profile prefixes, complains,
+  unconfined labels, extra tokens and hidden NUL followed by bytes.
+  Makefile and tests/run-tests.sh include tests/apparmor-label-test.c
+  in portable and full regressions.
+Local environment discovery:
+  /proc/self/attr/current returned b'kernel\\x00' (7 bytes) on the
+  sandbox, showing a terminal NUL may be included in a procattr read;
+  the helper was adjusted to accept one terminal NUL, not a suffix.
+Executed local source-equivalent test:
+  gcc -Wall -Wextra -Werror -Wpedantic -std=c11 -O1 -g
+      -fsanitize=undefined -fno-omit-frame-pointer
+      apparmor_label_standalone.c apparmor_label_test.c
+      -o apparmor_label_test
+  ./apparmor_label_test
+  PASS exact AppArmor profile/enforce-mode readback (no prefix confusion)
+  Exit 0, no UBSan diagnostics.
+Verdict: PASS for source-equivalent pure label parser and negative cases.
+  NOT RUN for full repo-linked src/apparmor.c, actual AppArmor profile
+  loading/transition or live production broker. This sandbox's
+  "kernel" label is NOT evidence of arcum-broker confinement.
+
+Engineering boundaries:
+  Builder 2's T-059 reported successful authenticated KEY_HELD within
+  a Debian 6.1 QEMU guest, not a jailed Firecracker microVM.
+  T-060–T-062 do not repeat that guest and cannot certify BPF-link
+  detach resistance, encrypted GET under adversarial trace, remote
+  owner key custody, or same-kernel host root confidentiality.
+  Software-only constraints remain unchanged.

@@ -1,0 +1,105 @@
+ARCUM ZERO — T-109: INDEPENDENT BPF PTRACE AND SIGNAL LINK LIFETIME
+Date: 2026-11-18
+Branch: engineering/t098-link-lifetime-and-host-boundary
+PR #4 DRAFT, main base b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+SECURITY MOTIVE
+T-098/T-099 initially tracked only the ptrace BPF link ID.
+T-105 added SIGUSR1 enforcement probes for the kill hook, but it
+still did not track the kill-hook link itself. If another guest LSM
+denies signals after Arcum's kill BPF link disappears, the test
+could incorrectly classify Arcum as retaining its own signal
+protection. A returned EPERM is not proof of attached BPF identity.
+
+T-109 CHANGE
+Production src/seal.c adds ARCUM_LINK_TESTING-only
+  arcum_seal_test_kill_link_id()
+which independently obtains the exact existing kill-hook BPF link ID
+with BPF_OBJ_GET_INFO_BY_FD. It is NOT compiled into the production
+broker. Both guest experiments require kill_id > 0 and different from
+ptrace link ID; otherwise BLOCKED, never a PASS.
+
+T-098 unpinned holder-FD closure experiment:
+  - pre-close BPF_LINK_GET_FD_BY_ID must succeed separately for ptrace
+    AND kill BPF links. Both temporary FDs are immediately closed.
+  - close both original holder FDs and independently check both IDs
+    again by BPF_LINK_GET_FD_BY_ID.
+  - if either link lookup returns ENOENT -> EXPOSED even when ptrace
+    or SIGUSR1 remains denied by another security policy.
+  - EPERM/EACCES on link lookup -> INCONCLUSIVE (cannot prove link loss);
+    separate block/error conditions retain their distinctions.
+  - LINK_LIFETIME_RESULT now includes kill_link_id,
+    pre_close_kill_link_lookup_errno, post_close_kill_link_lookup_errno.
+
+T-099 pinned-FD-closure and guest-root-unpin experiment:
+  - separately requires both pinned link IDs remain openable after
+    owner-held FD closure, regardless of other LSM denial.
+  - after a new guest-root process unpins both paths, checks BOTH
+    link IDs separately, plus independent SIGUSR1 and ptrace probes.
+  - if kill link disappears after pinning or unpinning -> EXPOSED even
+    if signal delivery is still denied by other policies.
+  - LINK_PIN_RESULT now includes kill_link_id,
+    pinned_kill_link_lookup_errno, post_unpin_kill_link_lookup_errno.
+
+TEST FILES / INTEGRATION
+  src/seal.c + src/arcum.h test-only hook/prototype updated.
+  tests/guest-bpf-link-lifetime.c and guest-bpf-link-pin-unpin.c.
+  scripts/verify-link-lifetime-t098.py and verify-link-pin-t099.py.
+  Expanded exact regression tests T098 (49 assertions) and T099 (59).
+  Updated safe mock-QEMU fixtures for T104 and T106 to include
+  independent ptrace+kill link evidence.
+  One caught mock-fixture bug: missing JSON '}' after the new
+  kill-link fields. Corrected both committed scripts and verified
+  exact Git blob hashes of the local passing versions.
+  tests/run-tests.sh now expects T099 59 cases, not 47.
+
+OBSERVED LOCAL RESULTS (not live Debian guest)
+  Exact committed Python verifier source and test Git blobs matched
+  locally by git hash-object.
+  T-098 evidence classifier: PASS 49/49.
+  T-099 pin/unpin classifier: PASS 59/59.
+  T-100 independent owner custody classifier: PASS 16/16.
+  T-104 fake QEMU driver: PASS 5/5.
+  T-106 independent two-guest mocked batch: PASS 4/4.
+  T-107 root process visibility classifier: PASS 28/28.
+  T-108 BPF inventory visibility classifier: PASS 24/24.
+  TOTAL: PASS 185/185 safe assertions across seven suites. These are
+  separate deterministic checks, NOT 185 real BPF attacks.
+  T-098 and T-099 exact updated C guest harnesses matched their GitHub
+  blobs locally and each passed GCC 14.2.0 AND Clang 17 strict syntax
+  checks: -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -O2.
+  Non-PID1 stub-linked guards for both binaries, both compilers:
+  four executions exit 77, and do not attach/detach BPF.
+  Neither original complete seal.c nor the full Makefile was linked
+  in this local container. Minimal compatible header/stub was used.
+
+EXACT CURRENT GIT BLOBS MATCHED LOCALLY
+  tests/guest-bpf-link-lifetime.c:
+    6de1b53da1ff07158319dd2e765fa2709c6daead
+  tests/guest-bpf-link-pin-unpin.c:
+    c9c7738d258a3ff5ee428a6c8f5cbd2cb1396c3a
+  scripts/verify-link-lifetime-t098.py:
+    9eed3b3aa0a4af05d1e5679f116fffa932b93a95
+  scripts/verify-link-pin-t099.py:
+    720b17dcbe660c190ec5984bbb584db8a1a5870d
+  tests/verify-link-lifetime-t098-test.py:
+    d61c3e93244df228abb7981554d1c02513f2fc3d
+  tests/verify-link-pin-t099-test.py:
+    55b78af2d910179fa993dd86bcb81d1f6c075334
+  tests/disposable-link-runner-test.sh:
+    75ef1030a653b59d877e2b4cd96861f6f9f5cae9
+  tests/disposable-link-batch-test.sh:
+    c87f58423649bdf6d96e393d4034a3a398c5e7bf
+
+NOT RUN / HONEST SECURITY GATES
+  - No real Debian 6.1 T098/T099 disposable guest boot after T109.
+  - No observed new LINK_LIFETIME_RESULT or LINK_PIN_RESULT from kernel.
+  - No independently verified owner quote/attested session.
+  - No demonstration of outer-host root RAM confidentiality.
+  - Full GitHub CI and native Makefile build still blocked/unknown.
+  - The root same-kernel proc/BPF visibility tests remain unrun in
+    real sealed guest (T107/T108).
+
+VERDICT: T109 verifier/harness PRE-FLIGHT PASS; real root BPF link
+survival/loss security outcome remains NOT RUN. Do not merge PR #4
+as a proven hostile-root security boundary.

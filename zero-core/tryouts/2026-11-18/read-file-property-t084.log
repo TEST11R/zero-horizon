@@ -1,0 +1,48 @@
+ARCUM ZERO T-084 — COMMITTED SOURCE-LINKED FILE READER SIZE MATRIX
+Date UTC: 2026-11-18
+PR #3 DRAFT; engineering/t071-sealed-object-and-link-adversary
+
+New test: tests/read-file-property-test.c
+Git blob SHA 45b76cb28c9dd492533250b70582174ec28f8e32
+Production module: src/util.c
+Git blob SHA 0a828401efe9061234d42cf40ba2f897993e8758
+Exact test and module source bytes reproduced locally and git hash-object
+matched connected GitHub returned blob identities.
+
+METHOD
+For each size 0..8192 inclusive, write a deterministic binary file and
+try four caller maxima: len-1 (except len0), len, len+1 and SIZE_MAX.
+Also test 8193, 16383, 16384, 16385, 65535, 65536, 65537 bytes with
+nine maxima apiece: len-1, len, len+1, SIZE_MAX, 0, 1, 4095, 4096, 4097.
+Each success must have correct counted length and byte-exact payload;
+each expected refusal must reset caller pointer to NULL and out_len to 0.
+8,193 lengths x 4 + 7 lengths x 9 = 32,835 cases per run.
+Tests O_NOFOLLOW/regular file and error handling separately in T-078.
+
+EXECUTION
+Local Linux 6.18.57, GCC 14.2 and Clang 17, root UID 0 and UID 65534,
+both ASan+UBSan (-O1) and optimized -O2 builds:
+  GCC sanitize root: PASS 32835, exit 0
+  GCC sanitize nobody: PASS 32835, exit 0
+  GCC -O2 root: PASS 32835, exit 0
+  GCC -O2 nobody: PASS 32835, exit 0
+  Clang sanitize root: PASS 32835, exit 0
+  Clang sanitize nobody: PASS 32835, exit 0
+  Clang -O2 root: PASS 32835, exit 0
+  Clang -O2 nobody: PASS 32835, exit 0
+Total eight executable passes, 262,680 case evaluations.
+No sanitizer findings.
+
+TEST RUNTIME SCOPE
+Compiled exact full src/util.c with exact committed source test and
+-ffunction-sections/-fdata-sections/-Wl,--gc-sections.
+Used minimal API-compatible src/arcum.h in local isolated test environment,
+not the repository complete arcum.h, so full original Makefile and all other
+link dependencies remain NOT RUN until CI or full private checkout is available.
+Makefile target arcum-read-file-property-test added to all/test-portable and
+tests/run-tests.sh with exact PASS marker.
+
+VERDICT
+PASS repeatable module-level property regression. Does not prove protected
+guest root isolation, outer-host confidentiality or authenticated GET.
+Keep PR DRAFT.

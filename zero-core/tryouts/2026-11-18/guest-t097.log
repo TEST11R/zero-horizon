@@ -1,0 +1,10 @@
+c[?7l[2J[0mSeaBIOS (version 1.16.2-debian-1.16.2-1)
+Booting from ROM...
+Probing EDD (edd=off to disable)... ok
+c[?7l[2Jarcum-seal: task_struct.tgid offset = 2420 bytes
+arcum-seal: btf ptrace=78606 kill=78481 attach_type=27
+arcum-seal: BPF LSM hooks loaded (ptrace, kill)
+arcum-seal: protected pid 77
+arcum-seal: SEALED — LSM links active; map state frozen
+LINK_RESULT {"verdict":"DETACH_AND_UPDATE_DENIED","errno":95,"update_errno":22,"initial_ptrace":1,"post_detach_ptrace":1,"link_id":1}
+[    1.985964] reboot: Power down

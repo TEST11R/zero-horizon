@@ -1,0 +1,31 @@
+Arcum Zero T-042 — production legacy RPC default-deny regression
+Date: 2026-11-17
+Kernel: Linux 6.18.57 x86_64, UID 0, GCC 14.2.0
+Scope: isolated local C replica of src/rpc_policy.c plus policy checks;
+NOT a running production broker and NOT the full repository checkout.
+
+Reason for change:
+Earlier production policy denied only GET/PUT/UNLOCK, but still allowed
+unauthenticated SESSION, STATUS, MEASURE, ZERO and unknown verbs.
+SESSION creates an ephemeral private key inside the broker; ZERO can
+terminate a broker; a blacklist can accidentally allow future commands.
+The legacy RPC dispatch must be default-deny in production until a
+separate authenticated owner channel is actually installed.
+
+Change committed:
+src/rpc_policy.c now allows all legacy RPC verbs only in profile=lab,
+and returns false for EVERY production or unknown-profile verb.
+tests/rpc-policy-test.c now checks production denials of
+GET PUT UNLOCK SESSION STATUS MEASURE ZERO UNSUPPORTED.
+src/broker.c already calls arcum_rpc_command_allowed() before dispatch
+and refuses production startup while owner_channel_ready() == false.
+
+Standalone regression:
+$ gcc -Wall -Wextra -Werror -O2 -std=c11 rpc_policy_strict.c rpc_policy_strict_test.c -o rpc_policy_strict_test
+$ ./rpc_policy_strict_test
+PASS strict production RPC default deny (8 verbs), lab preserved
+exit=0
+
+Verdict: PASS for isolated pure authorization function only.
+NOT RUN for full broker binary or socket-level owner authentication.
+Production remains disabled and no actual live handler is exposed.

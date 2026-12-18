@@ -1,0 +1,73 @@
+Arcum Zero T-080 — strict owner key reader parent path custody
+UTC date: 2026-11-18
+Branch: engineering/t071-sealed-object-and-link-adversary / PR #3 (DRAFT)
+
+ISSUE / NEGATIVE CONTROL
+The T-076 owner reader used O_NOFOLLOW only on the final path component, while
+the T-079 owner writer resolved all parent components using private anchored
+directory handles. Reading ed25519.priv via a symlinked ancestor was accepted
+by the old reader if the final file was canonical mode 0600.
+
+Before source change, built the exact T-079 key reader module with a local
+independent T-080 adversary harness and ran ASan+UBSan:
+  FAIL T-080 symlinked ancestor accepted
+  exit 5 (expected FAIL; demonstrates missing ancestor validation).
+
+CHANGE
+- src/owner_keyfile.c: shared open_private_key_parent() for key writer and
+  reader, validating eUID-owned 0700-or-tighter final parent, walking every
+  directory component with O_DIRECTORY/O_NOFOLLOW via dirfd; reader opens
+  the leaf through openat(... O_NOFOLLOW...), checks close(dir) before read,
+  then retains existing parser zero-on-error and link/mode verification.
+- tests/owner-keyfile-test.c: new original-production-test regressions for
+  parent-alias symlink and mode-0777 parent, with output zero-on-error checks.
+- src/owner_keyfile.h: document private parent requirement for all key reads.
+
+TESTED — exact committed Git blobs, not merely source-equivalent (Linux x86_64)
+Reproduced GitHub file text locally and verified git hash-object equals
+GitHub's returned SHA-1 blob IDs:
+  src/owner_keyfile.c:
+    f1ae36c58b97f047e128b9c40490e7bdfb2c5b77
+  tests/owner-keyfile-test.c:
+    ea8f3374f1d7e4a209cd8b1e79f4034ea8063393
+  tests/owner-keygen-file-test.c:
+    8328b0e2435ad8c7695f47d1dbf95066a98a4669
+  Header before T-080 documentation-only change:
+    24463b444039384c0896cabe248af0c77a0f0c29
+
+Compiled linked real production module with exact committed reader test:
+  gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11 -O1 -g \
+      -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc \
+      -o key-reader-linked tests/owner-keyfile-test.c src/owner_keyfile.c
+Executed ASAN_OPTIONS=detect_leaks=1 ./key-reader-linked:
+  PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error
+  exit 0 as root (UID 0)
+Executed via setpriv --reuid=65534 --regid=65534 --clear-groups:
+  PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error
+  exit 0 as UID 65534
+
+Also built source linked committed writer test with -Wl,--wrap=fsync and ran
+both UID variants under ASan+UBSan:
+  PASS keygen new-only output: no-clobber, mode 0600, private symlink-free parent, fsync failures
+  exit 0 for both variants.
+
+Additional standalone red-to-green harness:
+  Before change: FAIL T-080 symlinked ancestor accepted (exit 5)
+  After change: PASS T-080 private owner key reader parent and symlink rejection
+  exit 0 as local user and UID 65534.
+
+NOT RUN / LIMITATION
+- Full repository make -j2, make test-portable and complete run-tests.sh,
+  or real authenticated owner/broker/guest binaries were not run here.
+- The local test environment cannot access the private repo over DNS; the
+  exact relevant GitHub blobs were reconstructed from connected GitHub
+  file content, and git hash-object matched each SHA. No private SSH clone.
+- Parent-private path checks do not establish security against same-eUID
+  compromise, malicious outer host/root/kernel, or ciphertext rollback.
+- No Debian sealed authenticated GET, no separate disposable live-root
+  BPF_LINK_DETACH proof, no Firecracker/jailer host boundary proof.
+
+VERDICT
+T-080 code and exact committed source-linked reader/writer test binaries PASS
+locally under sanitizers as both user contexts. Full repo and privileged
+adversarial results NOT RUN/BLOCKED; PR #3 remains DRAFT, do not merge.

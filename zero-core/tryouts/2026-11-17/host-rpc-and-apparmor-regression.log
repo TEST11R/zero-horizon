@@ -1,0 +1,41 @@
+Arcum Zero T-035/T-036 — host-only regression evidence
+Date: 2026-11-17
+Environment: ChatGPT sandbox container, Linux 6.18.57 x86_64, UID 0;
+no /dev/kvm, no /sys/kernel/btf/vmlinux.
+Build tool: gcc (Debian 14.2.0-19).
+No full Arcum repository checkout is available in this container.
+
+T-035: Independent local C replicas of src/rpc_policy.c and the
+test logic in tests/rpc-policy-test.c were compiled and executed:
+$ gcc -Wall -Wextra -Werror -O2 -std=c11    /mnt/data/arcum_work/rpc_policy.c /mnt/data/arcum_work/rpc_policy_test.c    -o /mnt/data/arcum_work/rpc_policy_test
+$ /mnt/data/arcum_work/rpc_policy_test
+PASS rpc policy: production denies GET/PUT/UNLOCK, lab compatible, unknown profiles fail closed
+Exit: 0
+Checks: GET/PUT/UNLOCK denied for production and allowed for lab,
+STATUS/MEASURE/SESSION/ZERO permitted in both,
+invalid/empty/null profile and null command fail closed,
+production owner-channel-ready returns false.
+The repository's actual src/broker.c has NOT been built/executed in this
+container, and the test does not prove host-root cannot spoof a broker.
+
+T-036: Exact AppArmor policy text from the repository was copied locally.
+$ apparmor_parser --version
+AppArmor parser version 4.1.0
+$ apparmor_parser -Q -K /mnt/data/arcum_work/arcum-broker.profile
+Cache read/write disabled: interface file missing.
+(Kernel needs AppArmor 2.4 compatibility patch.)
+Exit: 0
+Follow-up offline shell test of the same local profile:
+PASS AppArmor profile compiles offline (not an enforcement test)
+Exit: 0
+The policy was NOT loaded into the kernel; /sys/kernel/security/apparmor
+is absent. This result validates parsing only with userspace parser v4.1.0.
+A stock Ubuntu 22.04/24.04 or Debian 12 parser/kernel runtime is NOT RUN.
+
+Source changes recorded in branch (untested together on supported host):
+- src/rpc_policy.c denies unsafe production RPC and exposes explicit
+  owner-channel readiness false.
+- src/broker.c refuses production arm and daemon startup if channel absent.
+- src/apparmor.c no longer pretends raw text writes to securityfs/.load
+  can load a binary AppArmor policy.
+No production confidentiality PASS is claimed.

@@ -1,0 +1,89 @@
+ARCUM ZERO — T-101/T-102 BPF LINK-LOSS EVIDENCE TRUTH AND POSITIVE CONTROL
+UTC date: 2026-11-18
+Draft PR #4 branch engineering/t098-link-lifetime-and-host-boundary
+Base main b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+MISSION
+Distinguish the actual fate of Arcum's ptrace BPF LSM link from ptrace
+outcomes imposed by other security controls. T-097's unsupported
+DETACH/UPDATE syscalls did not test closing the owner-held link FDs.
+T-098/T-099, in separate destructive disposable guests, must not hide
+removal of Arcum's link behind an unrelated AppArmor/Yama denial.
+
+T-101 — VALIDATED CORRECTION
+Old T-098/T-099 logic could report INCONCLUSIVE whenever ptrace stayed
+denied after owner-FD closure or guest-root unpin, even when a BPF link
+lookup returned ENOENT. That loses the crucial fact that Arcum's own
+enforcement hook disappeared. It also treated any failed BPF link-ID
+lookup, including EPERM/EACCES, as equivalent to a missing link in the
+T-099 pinned state.
+
+Changed exact production-linked guest test code and Python evaluator:
+  - post-close ptrace 0 -> EXPOSED regardless of link lookup outcome.
+  - post-close ptrace EPERM/EACCES + BPF link lookup ENOENT -> EXPOSED:
+    Arcum link disappeared; another policy still blocks ptrace.
+  - post-close ptrace EPERM/EACCES + link lookup 0 -> INCONCLUSIVE:
+    link remains referenced.
+  - post-close ptrace EPERM/EACCES + link lookup error other than ENOENT
+    -> INCONCLUSIVE: link lookup unavailable; absence NOT proven.
+  - post-close ptrace ESRCH/EIO or other unexpected error -> BLOCKED;
+    not evidence of LSM enforcement.
+  - legacy inconclusive labels claiming success despite ENOENT are
+    deliberately rejected as inconsistent.
+The evaluator never emits a security PASS.
+
+T-102 — PRE-CLOSURE POSITIVE CONTROL
+T-098 now proves BPF_LINK_GET_FD_BY_ID succeeds on its OWN ptrace link
+BEFORE closing the owner-held link FDs. The temporary lookup FD is
+closed and the close result is checked. A failed lookup yields
+BLOCKED_PRE_CLOSE_LINK_LOOKUP, not a security verdict.
+The exact numeric pre-close result is included in the JSON as
+pre_close_link_lookup_errno; the evaluator requires it equals zero
+before it can classify any post-close result.
+Both T-098 and T-099 link_lookup helpers check close(fd) failures.
+
+LOCAL TEST RESULTS — REAL TEST VERIFIER EXECUTIONS, NOT GUEST ATTACK
+  Python 3 T-098 evidence classifier:
+    PASS 31/31 negative controls, exit 0
+  Python 3 T-099 pin/unpin classifier:
+    PASS 37/37 negative controls, exit 0
+  Python 3 T-100 guest owner custody classifier:
+    PASS 16/16 negative controls, exit 0
+  TOTAL: 84/84 deterministic safe classifier assertions.
+  GCC and Clang -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11
+    -fsyntax-only tests/guest-bpf-link-lifetime.c -> PASS both.
+    -fsyntax-only tests/guest-bpf-link-pin-unpin.c -> PASS both.
+  Minimal API-compatible local arcum.h; not a full repo build.
+  Stub-linked guards outside PID 1 exit 77, no BPF mutation.
+
+EXACT COMMITTED BLOB IDENTITY (git hash-object locally matched GitHub)
+  tests/guest-bpf-link-lifetime.c
+    09e3b1e9e51db77382f448bac590ccb4c9414535
+  tests/guest-bpf-link-pin-unpin.c
+    a7bf8f482b2e1fa8f9082d78f0e8acba316a72d9
+  scripts/verify-link-lifetime-t098.py
+    4cb388c646452e86b80ccc76ae7c941f124e34db
+  tests/verify-link-lifetime-t098-test.py
+    1477005381ad7e9ca981faee023854ec06f872aa
+  scripts/verify-link-pin-t099.py
+    53bca8c85d420b1038a2a2619f788d5ede2ae6a2
+  tests/verify-link-pin-t099-test.py
+    a64fbd9cb08fab9a8430ea6c5f8a3aa67610408e
+
+CAVEAT
+An ENOENT link lookup is evidence of absence only when the previous
+authorized lookup on that same BPF link was successful; T-102 adds this
+positive control for T-098, while T-099 requires a successful pinned
+link lookup prior to guest-root unpin.
+This remains a local classifier/syntax preflight. No real T-098/T-099
+disposable Debian guest serial output exists here. No outer host RAM
+confidentiality, confidential VM attestation, or owner hardware
+enrollment has been verified. T-096 object workflow PASS and T-097
+kernel syscall observations stand with their original limited scope.
+
+RELEASE / NEXT DECISIVE TEST
+Run BOTH static harnesses as PID 1 of separate throwaway Debian guests
+with exact T-098/T-099 kernel boot flags, capture raw serial JSON and
+run the committed verifier against each. Do not run destructive probes
+on the production broker, shared host, or live Arcum workers.
+Keep PR #4 DRAFT and do not claim HOST-CONFIDENTIAL.

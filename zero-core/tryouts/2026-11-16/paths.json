@@ -1,0 +1,43 @@
+{
+  "yama_sysctl": false,
+  "config_security_off": true,
+  "ptrace_attach": true,
+  "secret_byte_changed": false,
+  "core_pattern": "core",
+  "fd_open": {
+    "pidfd_open_errno": 0,
+    "pidfd_getfd_errno": 0,
+    "pread_errno": 29,
+    "pread_canary": false,
+    "mmap_errno": 0,
+    "mmap_canary": true,
+    "proc_fd_reopen_errno": 6,
+    "proc_fd_errno": 6,
+    "proc_fd_canary": false,
+    "map_files_errno": 1,
+    "map_files_errno": 1,
+    "map_files_canary": false,
+    "map_files_mmap_errno": 1,
+    "map_files_mmap_canary": false,
+    "pvm_write_errno": 14,
+    "proc_mem_pwrite_errno": 5,
+    "poke_errno": 5
+  },
+  "fd_closed": {
+    "fd_path_gone": true,
+    "pidfd_getfd_errno": 9,
+    "pread_errno": 9,
+    "pread_canary": false,
+    "mmap_errno": 9,
+    "mmap_canary": false,
+    "proc_fd_reopen_errno": 2,
+    "proc_fd_errno": 2,
+    "proc_fd_canary": false,
+    "map_files_errno": 1,
+    "map_files_errno": 1,
+    "map_files_canary": false
+  },
+  "core_dumpable_1": {"produced": true, "wcore": true, "secret_canary": true, "anon_canary": true},
+  "core_dumpable_0": {"produced": false, "wcore": false, "secret_canary": false, "anon_canary": false},
+  "core_dumpable_1_dontdump": {"produced": true, "wcore": true, "secret_canary": true, "anon_canary": true}
+}

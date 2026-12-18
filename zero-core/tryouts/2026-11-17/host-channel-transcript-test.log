@@ -1,0 +1,23 @@
+Arcum Zero T-037 — canonical broker identity challenge transcript
+Date: 2026-11-17
+Target: ChatGPT Linux 6.18.57 x86_64 container, UID 0,
+gcc Debian 14.2.0. No /dev/kvm or exposed BTF.
+
+Implementation branch:
+- src/owner_channel.c: strict lowercase fixed-length 32-byte hex transcript
+  builder with role and protocol domain separation.
+- tests/owner-channel-test.c: deterministic transcript, fresh challenge
+  changes output, uppercase/rejected input, too-small output, null input.
+- src/arcum.h and Makefile/test runner updated.
+
+Independent local identical-function C replica:
+$ gcc -std=c11 -Wall -Wextra -Werror -O2     /mnt/data/arcum_work/owner_channel.c     /mnt/data/arcum_work/owner_channel_test.c     -o /mnt/data/arcum_work/owner_channel_test
+$ /mnt/data/arcum_work/owner_channel_test
+PASS channel transcript deterministic challenge bound canonical hex validated
+Exit=0.
+
+Verdict: PASS for pure canonicalization and input validation only.
+NOT RUN against a live Arcum broker, signed identity, or host-root MITM.
+No server private-key provisioning, signed transcript, identity pin,
+transport AEAD, replay counter or client proof is implemented yet.
+Production readiness remains false.

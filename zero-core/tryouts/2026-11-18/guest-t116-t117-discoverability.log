@@ -1,0 +1,109 @@
+ARCUM ZERO — T-116 / T-117 SAME-KERNEL ROOT DISCOVERABILITY
+Date: 2026-11-18
+Branch: engineering/t116-bpf-root-discoverability
+Base main: 33ec7bad09a9ad8036c21fbca94cf946d4c7ab5f
+
+ACTUAL OLD DEBIAN KERNEL EVIDENCE — T-116
+Original real guest boot source:
+  tryouts/2026-11-18/guest-t115-debian/serial.log
+  Git blob 2bb74ecebead0c429e131ec2837afe43512eb6a8
+Debian 6.1.0-50-cloud-amd64; QEMU TCG; PID1 root disposable guest;
+cmdline token arcum.link_retain_disposable=1.
+T-115 proved ptrace and unlink/rename/rmdir/mount/umount/detach
+were denied with EPERM while all eight Arcum links remained pinned.
+
+Independently parsed the REAL LINK_INVENTORY_RESULT and
+LINK_RETAIN_RESULT JSON from the archived serial:
+  before_checked=true; after_checked=true
+  before_ids=[1,2,3,4,5,6,7,8]
+  after_ids=[1,2,3,4,5,6,7,8]
+  before_program_ids=[1,2,3,4,5,6,7,8]
+  after_program_ids=[1,2,3,4,5,6,7,8]
+  before_errno=[0,0,0,0,0,0,0,0]
+  after_errno=[0,0,0,0,0,0,0,0]
+  after_id_lookup_errno=[0,0,0,0,0,0,0,0]
+  sealed_ptrace_errno=1; post_ptrace_errno=1; owner_close_errno=0
+  verdict=RETAINED_ATTACKS_DENIED
+This is real evidence that guest root could BPF_OBJ_GET all eight
+*KNOWN PIN PATHS*, inspect link type/id and program id, after seal
+and after owner-held FD closure. Link retention and pinned-object
+confidentiality are different properties.
+This DOES NOT establish unknown-name directory enumeration, protected
+broker /proc visibility, private memory reads, or outer-host attack.
+
+T-116 ARTIFACTS
+  scripts/verify-known-pins-t116.py: typed evidence classifier;
+    returns VISIBLE/1 on any known pinned BPF link opened after
+    independently corroborated seal, BLOCKED/77 on absent baseline.
+  tests/fixtures/guest-t115-known-pins.txt: exactly the two
+    non-secret LINK_RETAIN_RESULT and LINK_INVENTORY_RESULT lines
+    extracted from the original T-115 Debian serial, byte-equal to
+    those same two original serial lines:
+    fixture git blob 66575a037c84a926a7a67f953923be8846a26ba3
+  tests/verify-known-pins-t116-test.py: 27 source regression
+    scenarios, including the actual archived real witness.
+    Committed to make test-portable and full tests/run-tests.sh.
+    Direct external JS parsing of original serial CONFIRMED eight
+    read-only BPF_OBJ_GET successes. Full Python regression was
+    NOT RUN in this environment: private checkout not locally available.
+
+T-117 — NEW REAL GUEST EXPERIMENT, NOT YET RUN
+  tests/guest-bpf-link-retain.c now forks a separate UID-0
+  observer process AFTER seal. This observer is NOT in the sealed
+  protected-child set. The trusted PID1 parent verifies the target
+  child remains alive, waits for the observer to send a fixed-size
+  errno-only record over a pipe, then checks it remains alive again.
+  New root observer does NOT print or copy target process bytes.
+  Fork inherits a snapshot of PID1's address space: this is stronger
+  than probing from trusted PID1, but not identical to an independent
+  exec'd login or outer-host adversary.
+  Probes execute *before releasing the live arcum_seal_add_pid-
+  protected fixture child*, after all T-115 link retention attacks:
+    - enumerates /proc and searches for exact protected child PID
+    - reads only one byte of /proc/<pid>/status and discards it
+    - attempts /proc/<pid>/task and /proc/<pid>/fd directory listing
+    - readlinks /proc/<pid>/exe without printing path
+    - enumerates /sys/fs/bpf/arcum entries, counting exact 8 hook
+      filenames without printing their names, process data or keys
+  Output ROOT_DISCOVERY_RESULT has typed errno-only fields and
+  arcum_pin_names_found count; protected_child_alive, checked, and
+  separate_root_process=true are required. No mutation, ptrace, memread or credential exposure
+  occurs in this new probe.
+  scripts/verify-root-discovery-t117.py independently correlates
+  ROOT_DISCOVERY_RESULT to current LINK_RETAIN_RESULT and eight-link
+  LINK_INVENTORY_RESULT, requiring a live protected child, denied
+  ptrace and retained eight-link identities. Any observed metadata
+  access is VISIBLE/1, not automatically plaintext disclosure.
+  tests/verify-root-discovery-t117-test.py contains 29 synthetic
+  adversarial evidence assertions.
+  scripts/run-disposable-link-guest.sh now invokes the T-117
+  verifier on mode t112, preserving root-visibility-verification.log
+  separately from link-retention/inventory verdicts. A visibility
+  exposure cannot be hidden behind an inconclusive retention check.
+  Updated safe fake-QEMU harness has two additional T-117 scenarios:
+  simulated root visible and simulated no confirmed visibility,
+  each with the correct final status. Expected 12 mock cases.
+  These new Python / mock tests were committed but not executed.
+  No actual T-117 Debian guest serial exists yet.
+
+REPRODUCTION — TRUSTED DISPOSABLE DEBIAN 6.1 ONLY
+  make bin/arcum-link-retain-guest
+  bash scripts/run-disposable-link-guest.sh --mode t112 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-retain-guest \
+    --evidence-dir /tmp/arcum-t117-visibility-NEW \
+    --accel tcg --disposable-guest-ack
+Expected output: ROOT_DISCOVERY_RESULT and three separate
+verification logs. The runner NEVER reports a security PASS.
+The guest harness C and complete native source build are NOT RUN in
+this environment. No /dev/kvm or local QEMU is available.
+
+DESIGN CONSEQUENCE
+Arcum's current pinned BPF LSM link retention protects the links from
+the tested mutation operations. It does not hide known bpffs paths
+from privileged guest root. A stronger non-enumeration tier requires
+an explicit allow/deny policy for BPF object GET, bpffs directory
+enumeration, and /proc exposure, with separate trusted positive
+controls and preserved boot/recovery semantics. Do not weaken the
+working retention hooks without a separate guest test.
+Main is unchanged. PR remains DRAFT.

@@ -1,0 +1,49 @@
+ARCUM ZERO — T-095 REAL LOCAL UNIX SOCKET INTEGRATION
+UTC date: 2026-11-18. PR #3 DRAFT.
+Production source exact Git blob:
+  src/util.c b5fb7973b10ccabefbba29162cf5d616af49b9b5
+Exact committed test Git blob:
+  tests/rpc-real-socket-test.c ec9d13f810333015445d01d8f654f83f7111159f
+
+METHOD
+Each of six scenarios creates a private /tmp directory, listens on an
+actual AF_UNIX SOCK_STREAM socket, forks a server, accepts a connection,
+receives the actual client request STATUS plus LF, and sends a response.
+Client calls real production arcum_rpc() over socket/connect/send/recv:
+  1. Valid exact OK + LF → accepted and decoded as "OK".
+  2. OK without LF followed by EOF → rejected, output NULL.
+  3. Embedded NUL inside apparent OK reply → rejected, output NULL.
+  4. OK + LF + extra byte sent in one buffer → rejected, output NULL.
+  5. Fragmented valid O and K+LF → accepted as "OK".
+  6. Empty response then EOF → rejected, output NULL.
+Parent waits for server exit 0 and removes the socket and directory.
+An alarm limits the entire program to 12 seconds.
+No network transport, broker, fake connect, or mocked recv/send in this test.
+
+EXECUTION (EXACT util.c + exact test, minimal API-compatible header)
+GCC 14.2 and Clang 17; ASan+UBSan -O1 and optimized -O2;
+UID 0 and UID 65534 (via setpriv).
+All eight compiled program executions: PASS; no sanitizer reports.
+No kernel root/BPF privileges or KVM required.
+
+T-089–T-095 FINAL BATCH
+16 additional source-linked unit/mock program passes (T-089–T-094)
+plus 8 real Unix-socket integration passes (T-095) = 24 freshly
+compiled program executions. 12 earlier T-086–T-088 binaries
+were rerun successfully (unchanged owner-key source), so a total of
+36 locally observed successful executions across the combined batch.
+The totals count program executions, not unique assertions.
+GCC -fanalyzer and Clang --analyze on final src/util.c had zero diagnostics.
+
+LIMITATIONS
+- Only exact util.c and test source were reconstructed locally,
+  with a minimal API-compatible arcum.h. Complete real Makefile build
+  and broker/owner integration remain NOT RUN.
+- Does not prove production authenticated owner channel, sealed
+  Debian guest cryptographic result, privileged BPF detachment denial
+  or confidentiality against outer VPS root.
+- A line-framed RPC parser cannot detect arbitrary additional
+  bytes delivered after it has returned following newline.
+- PR #3 remains draft; do not merge as a verified security boundary.
+
+VERDICT T-095: PASS real local Unix stream socket integration.

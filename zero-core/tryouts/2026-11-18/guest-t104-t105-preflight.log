@@ -1,0 +1,121 @@
+ARCUM ZERO T-104 / T-105 — DISPOSABLE QEMU ATTACK DRIVER AND DUAL LSM-HOOK PROBES
+Date UTC: 2026-11-18
+Branch: engineering/t098-link-lifetime-and-host-boundary (PR #4 DRAFT)
+Base: main b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+SECURITY QUESTION
+Not: can we decode another key or verify a broker password?
+Question: when an untrusted guest-root operator closes or unpins BPF LSM
+link references, do Arcum's ptrace AND task_kill enforcement hooks survive?
+A separate outside hypervisor can inspect ordinary guest RAM regardless.
+
+T-104 — ACTUAL IMPLEMENTATION
+scripts/run-disposable-link-guest.sh
+  Build a fresh minimal cpio+gzip initramfs containing ONLY the static
+  T-098 or T-099 guest test executable as /init.
+  Require explicit --disposable-guest-ack, user-supplied guest kernel and
+  static binary; reject symlinks, absent kernel/binary, missing QEMU,
+  missing /dev/kvm when accel=kvm, dynamically linked binaries, invalid
+  arguments and pre-existing evidence directories.
+  QEMU: -nodefaults -nic none, NO host disk/drive, -kernel and -initrd,
+  -serial file:NEW_PRIVATE_DIR/serial.log, limited runtime via timeout.
+  Boot-tag kernel command line:
+    T-098 arcum.link_lifetime_disposable=1
+    T-099 arcum.link_pin_disposable=1
+  Guest /init receives --disposable-pid1 only inside the VM.
+  Preserve kernel/test-binary SHA256, complete serial, QEMU stdout/stderr,
+  verification output and boot recipe. Invoke existing fail-closed verifier.
+  Return 1 on exposed/invalid evidence; 77 on blocked/inconclusive/missing.
+  NEVER return 0 / security PASS.
+tests/disposable-link-runner-test.sh
+  Uses fake QEMU and static dummy /init (does not boot a real kernel),
+  validates absence of network/disk flags and per-mode boot tag.
+  Observed PASS 5/5 safe checks:
+    synthetic T-098 exposure -> exit 1
+    synthetic T-099 inconclusive -> exit 77
+    empty serial -> blocked exit 77
+    existing evidence dir -> blocked exit 77, never overwritten
+    missing operator disposable-guest acknowledgement -> rejected exit 2
+  Bash -n PASS, source git blob SHA matches exact committed GitHub version:
+    script c8cccc0fdc50defb8bc5e7685a4099832ae7bdfa
+    test   238a51764f60d1701a2a31003457b90732a59596
+  This test checks runner orchestration only; it is NOT a live BPF test.
+
+T-105 — TWO BPF HOOKS, NOT ONLY PTRACE
+tests/guest-bpf-link-lifetime.c
+  Added SIGUSR1 caught by protected fixture child with pipe readiness,
+  so root can probe the real task_kill hook without killing the child.
+  Require positive preseal SIGUSR1 delivery (kill syscall return 0).
+  Require sealed SIGUSR1 be denied with EPERM/EACCES; otherwise EXPOSED
+  or BLOCKED based on observed errno.
+  After closing owner-held BPF link FDs, check SIGUSR1 separately from
+  ptrace: if ANY hook permits its forbidden operation, EXPOSED.
+  Report preseal_signal_errno, sealed_signal_errno,
+  post_close_signal_errno in LINK_LIFETIME_RESULT.
+tests/guest-bpf-link-pin-unpin.c
+  Same safe caught signal checks preseal, sealed, after pinned owner
+  FD closure and after separate guest-root unpin.
+  Report preseal_signal_errno, sealed_signal_errno,
+  pinned_signal_errno, post_unpin_signal_errno in LINK_PIN_RESULT.
+  A remaining ptrace denial cannot conceal restored signal delivery.
+Corresponding Python evaluators now reject missing/contradictory signal
+baseline fields, and report exposed on a successful protected SIGUSR1.
+All existing blocked/inconclusive meanings remain fail closed.
+
+EXACT COMMITTED GIT BLOB INTEGRITY
+  tests/guest-bpf-link-lifetime.c
+    69c22f223453b93c63dd9d87f83e79af37138f0c
+  tests/guest-bpf-link-pin-unpin.c
+    a62c04becf1906726a5e020cbb9828bc28d9a47b
+  scripts/verify-link-lifetime-t098.py
+    68717224da132e86685dd0bd836d6b7e93f23c9d
+  tests/verify-link-lifetime-t098-test.py
+    46d2aafcbbae2507640c0488e2b73cc28f8c0813
+  scripts/verify-link-pin-t099.py
+    7af10f602f2ffe1253d3eb06c602338625f77106
+  tests/verify-link-pin-t099-test.py
+    f9ff9b5b36a473e2f7df378da414505be40fb3c1
+  scripts/run-disposable-link-guest.sh
+    c8cccc0fdc50defb8bc5e7685a4099832ae7bdfa
+  tests/disposable-link-runner-test.sh
+    238a51764f60d1701a2a31003457b90732a59596
+All above Git blob IDs verified against local bit-identical source.
+
+REAL LOCAL TEST EXECUTIONS
+  Python T-098 evidence classifier: 39/39 PASS
+  Python T-099 evidence classifier: 47/47 PASS
+  Python T-100 custody classifier: 16/16 PASS
+  T-104 fake-QEMU runner safety: 5/5 PASS
+  TOTAL 107/107 local safe assertions (these are not guest attacks).
+  GCC 14.2 and Clang 17, -std=c11 -Wall -Wextra -Werror -Wpedantic:
+    T-098 and T-099 exact guest C source syntax PASS both compilers.
+    Stub-linked --disposable-pid1 on non-PID1 host: both compilers x
+    both test binaries exit 77, no real bpf(2) link operations.
+  static dummy binary used only for fake-QEMU runner orchestration.
+
+DECISIVE GUEST BOOTS — NOT RUN IN THIS ENVIRONMENT
+No /dev/kvm and no qemu-system-x86_64 in local container.
+The actual Debian 6.1 kernel BPF link loss after FD close / pin unpin
+is STILL UNVERIFIED. No LINK_LIFETIME_RESULT nor LINK_PIN_RESULT from
+a real new guest has been observed. No provider-host RAM confidentiality
+or production Firecracker support is proven.
+
+BUILDER REPRODUCTION EXAMPLES (ONLY TRUSTED DISPOSABLE HOST)
+  make bin/arcum-link-lifetime-guest bin/arcum-link-pin-unpin-guest
+  bash scripts/run-disposable-link-guest.sh --mode t098 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-lifetime-guest \
+    --evidence-dir /tmp/arcum-t098-unique --disposable-guest-ack
+  bash scripts/run-disposable-link-guest.sh --mode t099 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-pin-unpin-guest \
+    --evidence-dir /tmp/arcum-t099-unique --disposable-guest-ack
+  If KVM is unavailable but QEMU is installed: use --accel tcg.
+Never run the raw test executable directly on a production broker host.
+No disks and no NIC are attached to the created QEMU VM.
+
+VERDICT
+T-104 safe runner PRE-FLIGHT PASS.
+T-105 test-code/verifier PRE-FLIGHT PASS.
+T-098/T-099 actual BPF root adversary outcome: NOT RUN.
+PR #4 remains DRAFT and MUST NOT be merged as a security proof.

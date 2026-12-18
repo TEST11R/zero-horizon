@@ -1,0 +1,13 @@
+{
+  "mode": "inject",
+  "pid": 1165,
+  "ptrace_attach": true,
+  "syscall_insn": "found",
+  "secret_mapped": true,
+  "prctl_ret": -1,
+  "openat_ret": 7,
+  "write_ret": 32,
+  "exfil_match": true,
+  "regs_restored": true,
+  "alive_after": true
+}

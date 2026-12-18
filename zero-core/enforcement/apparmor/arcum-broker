@@ -1,0 +1,39 @@
+# Tracee-side confinement for the production broker.
+# No #include: the guest initrd does not ship the full abstractions tree.
+# The parser must accept this file on its own. Loading it is mandatory in
+# production; a missing parser or a non-enforcing transition fails closed.
+# deny ptrace does not replace the BPF LSM seal.
+
+profile arcum-broker flags=(attach_disconnected) {
+  capability dac_override,
+  capability ipc_lock,
+  network unix,
+
+  /arcum/** r,
+  /lib/** r,
+  /lib64/** r,
+  /usr/lib/** r,
+  /usr/lib64/** r,
+  /run/ rw,
+  /run/** rw,
+  /vol/** rw,
+  /dev/null rw,
+  /dev/urandom r,
+  /dev/random r,
+  /proc/self/** r,
+  /proc/thread-self/** r,
+  /proc/[0-9]*/attr/** r,
+  /proc/[0-9]*/task/[0-9]*/attr/** r,
+  /sys/kernel/security/apparmor/** r,
+
+  deny ptrace,
+  deny ptrace (readby, tracedby),
+  deny ptrace (readby, tracedby) peer=unconfined,
+
+  deny /proc/*/mem r,
+  deny /dev/mem r,
+  deny /proc/kcore r,
+  deny mount,
+  deny umount,
+  deny capability sys_module,
+}

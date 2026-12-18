@@ -1,0 +1,2 @@
+3d616aa853fe11b1c0ea99a1cdb4fb6ddc9010ba7c4562de700ad94264989654  /tmp/extract/linux/boot/vmlinuz-6.1.0-50-cloud-amd64
+7a8ce62ee42dee00580db3abdf2296397e6ecd52e67933ac4789095eeeff5c7c  /tmp/wt-guest-t122-ninth/bin/arcum-link-retain-guest

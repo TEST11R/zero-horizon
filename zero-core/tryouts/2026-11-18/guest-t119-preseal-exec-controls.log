@@ -1,0 +1,141 @@
+ARCUM ZERO — T-119 CLEAN ROOT OBSERVER: PRESEAL CONTROL + FD ZERO-INHERITANCE
+Date: 2026-11-18
+Branch: engineering/t116-bpf-root-discoverability
+Draft PR #6, base main 33ec7bad09a9ad8036c21fbca94cf946d4c7ab5f
+
+THREAT AND DEFECTS FIXED
+T-118 used a new process and clean exec after sealing, with
+close_range(4, UINT_MAX, 0), but fd 0/1/2 were still inherited from
+the seal-owning PID1 (potential console/owner descriptors).
+T-118 also had NO same-observer preseal /proc positive control, so
+a postseal EACCES could have come from pre-existing filesystem,
+procfs, namespace or security policy rather than Arcum's hooks.
+
+T-119 MODIFIED DISPOSABLE-GUEST C
+tests/guest-bpf-link-retain.c:
+  BEFORE seal, after initial ptrace positive control, run EXACTLY
+  the same independent fork+close_range+execve UID-0 observer
+  against the live protected-target fixture child.
+  Require preseal process PID listing, /proc/<pid>/status read,
+  /proc/<pid>/task listing, /proc/<pid>/fd listing, and
+  /proc/<pid>/exe readlink all report errno=0.
+  This is a positive control for the observation environment,
+  NOT a promise that all Arcum hooks directly deny procfs reads.
+  If any preseal control fails or exec observer does not complete,
+  emit BLOCKED_PRESEAL_FRESH_ROOT_CONTROL; never claim protection.
+  In both pre/post observations, the child remaps the errno-only
+  report pipe to fd3; close_range(4,UINT_MAX,0) must succeed;
+  now ALSO close inherited fd0, fd1 and fd2. Then execve /init
+  with fixed minimal PATH and LANG environment.
+  The FRESH exec observer itself verifies after exec:
+    fd0/fd1/fd2 F_GETFD => EBADF, fd3 F_GETFD => success.
+  Any inherited descriptor/no fd3 causes blocked observation.
+  Parent requires exit=0, exact IPC record and live target.
+  When postseal succeeds, set observer_fd_clean=true.
+  Emit ROOT_DISCOVERY_RESULT with typed:
+    preseal_root_checked, five preseal *_errno fields,
+    observer_fd_clean and previous postseal process/BPF fields.
+  Postseal continues to measure PID/status/task/fd/exe,
+  bpffs pin name enumeration, known-pin BPF_OBJ_GET and
+  BPF_LINK_GET_NEXT_ID/BPF_LINK_GET_FD_BY_ID, all read-only.
+  This test is still PID1 + exact disposable-boot-marker gated.
+  Neither the real Debian root observer nor full guest C source
+  was compiled or booted from this local environment.
+
+T-119 PYTHON EVIDENCE CLASSIFIER
+scripts/verify-root-discovery-t117.py:
+  Validates typed booleans and all five preseal proc status fields.
+  Requires preseal_root_checked=true, observer_fd_clean=true
+  and ALL five preseal proc probes errno=0 before returning
+  a postseal "VISIBLE" or "INCONCLUSIVE" classification.
+  This prevents a pre-existing proc denial or inherited owner
+  descriptor from masquerading as Arcum security evidence.
+  Missing/invalid baseline => BLOCKED/77; malformed => FAIL/1.
+tests/verify-root-discovery-t117-test.py:
+  50 typed cases incl 5 negative preseal controls, dirty stdio,
+  absent exec evidence, invalid BPF enum/open and visible metadata.
+  Reconstructed BOTH files byte-for-byte from GitHub in the container;
+  git hash-object matches exactly:
+    verifier ce9f326535beb0beaa99c82f09251c9b1a0de7ce
+    tests    7327876722ff161f43b098a9139ec6315cfcf617
+  Actual execution:
+    python3 tests/verify-root-discovery-t117-test.py
+    PASS T-117 root process and bpffs enumeration evidence: 50 controls
+    Exit 0; python3 -m py_compile PASS.
+  These classify evidence, not actual guest-root kernel attack results.
+
+SAFE REAL-PROCESS NEGATIVE CONTROLS — ACTUAL EXECUTED
+New standalone tests/observer-exec-fd-t119.c uses real Linux
+fork/dup2/close_range/execve, no BPF/VM/privileged operation,
+with a deliberately open owner sentinel fd and sensitive env var.
+The observer examines its own fds after exec, checks owner env
+is absent, and reports only a one-character result to parent.
+Four cases:
+  clean -> PASS (only fd3 report pipe survives, no owner env)
+  skip close_range -> child detects inherited owner sentinel fd
+  skip stdio close -> child detects inherited fd 0/1/2
+  inherit parent environment -> child detects owner sentinel env
+Ran GCC AND Clang with the exact Makefile feature flag:
+  -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -Wpedantic -O2
+  Both binaries PASS each of 4 cases => 8 actual executions.
+  Exact GitHub C blob equals local compiled source:
+    327e968f77e2acbf2bf7762380c5caef0a4974f3
+  Local source SHA256:
+    79ac3137fd3b945fb2f234d012fe4f42a3bfb163fd24e841ea6a599f2eeb9da2
+  The new safe C target compiles under Makefile 'all' and
+  'test-portable', and tests/run-tests.sh executes it.
+  Native full Makefile with private repo NOT EXECUTED here.
+
+SAFE CI ATTEMPT (NO JOB STEPS)
+  GitHub Actions run 44467088771 on draft branch:
+  https://github.com/TEST11R/arcum-zero/actions/runs/44467088771
+  Ubuntu 22.04 and 24.04 jobs both finished failure with
+  steps=[], no checkout/make/compiler or test output.
+  This is UNKNOWN for the complete repository, NOT a source-level
+  compile error and NOT a security PASS.
+  Corrected the native test's _GNU_SOURCE feature guard after
+  the CI trigger; exact local GCC/Clang recompiles PASS.
+
+SAFE MOCK QEMU HARNESS (NOT RUN)
+  tests/disposable-link-runner-test.sh now configures 16 modes,
+  adding:
+    t112_dirty_fd: postseal observer_fd_clean=false -> BLOCKED/77
+    t112_preseal_denied: preseal status EACCES -> BLOCKED/77
+  Preserves visible process, visible BPF but denied proc,
+  fork-only witness, all-eight retained/changed ID, and
+  prohibited rename/rmdir scenarios.
+  These 16 mock QEMU modes were COMMITTED but NOT EXECUTED here.
+  tests/run-tests.sh expects 50 Python controls and 16 mock runs.
+  Do not misrepresent a configured/grepped fixture as executed.
+
+OLDER REAL DEBIAN SECURITY EVIDENCE
+  T-115, main 33ec7ba, actual disposable Debian 6.1:
+  All eight LSM links pinned; unchanged links and attached
+  programs; root mutation attacks all EPERM. PID1 owner was
+  still able to BPF_OBJ_GET eight known pin paths.
+  T-116 direct archived Debian evidence classifier previously
+  ran locally 27/27 safe cases and reported VISIBLE/1 on
+  those eight pinned links.
+  Independent later clean-exec root visibility remains UNKNOWN.
+
+CRITICAL UNRUN SECURITY GATES
+  * Full updated guest-bpf-link-retain.c compile/boot T119 Debian
+    6.1.0-50, no current ROOT_DISCOVERY_RESULT from a real guest.
+  * Full run of 16 safe fake QEMU scenarios.
+  * Actual sealed production broker's T-107/T-108 probes,
+    outer provider-root RAM, reboot survival.
+  * A read-only proc metadata observation is not plaintext access.
+  * PID1 fork+exec yields later new UID0 image, not a hostile
+    hypervisor or externally logged-in ownerless root session.
+
+TRUSTED DISPOSABLE DEBIAN REPRO ONLY
+  make bin/arcum-link-retain-guest
+  bash scripts/run-disposable-link-guest.sh --mode t112 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-retain-guest \
+    --evidence-dir /tmp/arcum-t119-root-controls-NEW \
+    --accel tcg --disposable-guest-ack
+Require serial ROOT_DISCOVERY_RESULT and independent
+root-visibility-verification.log from that guest.
+Test runner's exit 1 means observed exposure OR inconsistent
+evidence; exit 77 means blocked/inconclusive. Neither a PASS.

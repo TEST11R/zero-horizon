@@ -1,0 +1,1 @@
+VISIBLE T-118: independently exec'd guest root discovered protected worker /proc or Arcum pinned BPF metadata: pid_enum_errno, status_read_errno, task_dir_errno, fd_dir_errno, pin_dir_enum_errno, known_pin_open_errno, link_list_errno, link_open_errno, arcum_pin_names_found=8; no plaintext/private-memory disclosure was tested

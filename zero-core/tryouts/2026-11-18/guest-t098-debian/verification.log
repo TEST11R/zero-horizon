@@ -1,0 +1,1 @@
+EXPOSED T-098: closing only the owner-held BPF link fds restored root ptrace

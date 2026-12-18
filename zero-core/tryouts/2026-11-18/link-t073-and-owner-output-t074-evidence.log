@@ -1,0 +1,116 @@
+Arcum Zero | T-073 and T-074 | 2026-11-18
+Base Builder 2 main: 0db017ae35a472c157258579f111f53d20f3114d
+Engineering branch: engineering/t071-sealed-object-and-link-adversary
+Local environment: Linux 6.18.57 x86_64, GCC 14.2.0.
+No /dev/kvm, no full private checkout or privileged BPF LSM guest here.
+
+T-073: Ensure BPF detached-link test can attribute ptrace denial
+  - Previous T-072 harness checked ptrace only AFTER Arcum seal.
+    A Yama/LSM/capability restriction already blocking ptrace before
+    sealing could lead to mistaken attribution to Arcum BPF LSM.
+  - Updated tests/guest-bpf-link-detach.c to PTRACE_ATTACH and
+    PTRACE_DETACH its OWN child BEFORE loading any Arcum hooks.
+    If ptrace is not allowed at baseline, the test reports
+    BLOCKED_PREEXISTING_PTRACE_DENIAL and never continues as if
+    BPF protection had passed.
+  - Added scripts/verify-link-t073.py to classify real LINK_RESULT
+    records fail-closed. Return 1 = EXPOSED/bypass/failure, 77 =
+    missing or inconclusive test; there is deliberately NO automatic
+    'secure PASS' from denial errno alone. A detached link is an
+    Arcum exposure even if a DIFFERENT LSM continues to deny ptrace.
+    Malformed/duplicate records and Boolean numeric fields are refused.
+  - Added tests/verify-link-t073-test.py with synthetic exposed,
+    blocked, fail/malformed, duplicate and unsupported outcomes.
+  - Updated T-071 verifier to exclude process launch failure 127,
+    128+ signal exits and malformed booleans as successful wrong-pin
+    denial; only positive real exit codes 1..125 qualify.
+
+Local test observations:
+  TEST EXACT GitHub source blob via local git hash-object:
+    tests/guest-bpf-link-detach.c: 1d3f345d9f8c2f83def24de426e1db54006b5866
+  gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic
+      -std=c11 -fsyntax-only -I. guest-bpf-link-detach.c
+  PASS strict C syntax.
+  gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic
+      -std=c11 -static -I. guest-bpf-link-detach.c seal_stub.c
+      -o guest-link-preflight-t073
+  PASS static stub link. This binary is a SAFETY PREFLIGHT only,
+       not the real BPF seal.c binary.
+  ./guest-link-preflight-t073 --disposable-pid1
+    BLOCKED: run only as PID 1 in an isolated disposable guest
+  Exit 77, no BPF syscalls attempted.
+
+  EXACT source blob scripts/verify-link-t073.py:
+    af9e5ac3a13b5ecd1eaf9ff6118696bf507c0332
+  EXACT source blob tests/verify-link-t073-test.py:
+    c775250d3a1a15d5eee65ba6735dee6b929ac20c
+  Local git hash-object matched both.
+  python3 -m py_compile both files: PASS
+  python3 tests/verify-link-t073-test.py:
+    PASS T-073 link evaluator: EXPOSED failures and missing/BLOCKED controls
+  Exit 0. Only classification code tested, no real link detach.
+
+  EXACT source blobs for updated guest T-071 evidence verifier:
+    scripts/verify-guest-t071.py b0d6a8f8fb807e3f4849fe7c27527db1844adf32
+    tests/verify-guest-t071-test.py 29f70d43a3e467064018be21134cc0c151b4023c
+  Local hashes matched and Python tests PASS, exit 0, including
+  new negative controls for exit 127, signaled 128 and 137.
+
+T-073 verdict:
+  PASS exact source compilation and classifier regression.
+  PASS ordinary-host protective refusal, EXIT 77 (BLOCKED attack).
+  NOT RUN real disposable BPF link-detachment or complete QEMU guest.
+  NO host-root resistance or attached-link immutability PASS.
+
+T-074: real directly tested owner local GET output persistence
+  - Previous test included src/owner.c and the local portable run used
+    an extracted source-equivalent function. The same output writer
+    only fsynced the file, not its newly created directory entry.
+  - Refactored source to src/owner_file.c / src/owner_file.h,
+    linked directly into the production arcum-owner binary.
+    src/owner.c invokes arcum_owner_write_new_object().
+    Creates only NEW destination via O_CREAT|O_EXCL|O_NOFOLLOW,
+    sets exactly private 0600, loops over full write, verifies fsync
+    of FILE, verifies close, then fsync of PARENT DIRECTORY before
+    returning success. On errors, refuses success and unlinks its
+    newly created output best-effort. Parent directory must be
+    owner-controlled; this isn't a root-hardened off-host store.
+  - Converted tests/owner-object-file-test.c to link directly with
+    the production module, no crypto stubs or source-equivalent copy.
+  - Added tests/owner-file-fsync-test.c using GNU --wrap=fsync,
+    injecting EIO on file and directory fsync, and requiring
+    failed output / cleanup and successful recovery. Both tests in
+    Makefile all / test-portable and tests/run-tests.sh.
+  - Source/test exact matching GitHub blob hashes:
+    src/owner_file.c       18c813da9120cccd4ab5518cf069eb4a8bdf89de
+    src/owner_file.h       cd8db233e69d41f2e07d9e6da17d27a3ceff9550
+    tests/owner-object-file-test.c 92a21af381355a060d022b4c16bdfce80097223c
+    tests/owner-file-fsync-test.c  73649af30ddbe5f2c7af5fcb6e6b500091c85853
+  - Compiled exact production module+tests with
+    gcc -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -O1 -g
+        -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer
+        -Isrc tests/owner-object-file-test.c src/owner_file.c
+        -o owner-object-file-test-exact
+    ASAN_OPTIONS=detect_leaks=1 ./owner-object-file-test-exact
+    PASS owner object output: O_EXCL no-clobber, symlink refusal,
+         binary and private mode
+  - Compiled fault-injection test via
+    gcc [same flags] -Isrc tests/owner-file-fsync-test.c
+        src/owner_file.c -Wl,--wrap=fsync
+        -o owner-file-fsync-test-exact
+    ASAN_OPTIONS=detect_leaks=1 ./owner-file-fsync-test-exact
+    PASS owner output durability: file fsync and directory fsync
+         failure injection
+  - Both exact tests additionally PASS under runuser -u nobody,
+    UID 65534, no sanitizers warnings.
+  - Tests covered existing destination no-clobber, symlink target
+    unchanged, private binary 0600, empty output, invalid pointer,
+    normal file+directory fsync call count, injected EIO on each
+    fsync, file removal on errors, successful retry.
+  - The complete src/owner.c authenticated CLI remains NOT RUN here.
+    No actual signed sealed guest PUT/GET, Firecracker, provider-host
+    memory secrecy or physical power-cut recovery proof.
+
+T-074 verdict: PASS exact production owner_file module and both
+C tests under GCC ASan/UBSan and unprivileged UID 65534; IMPLEMENTED
+production owner CLI link; NOT RUN complete owner or real sealed guest.

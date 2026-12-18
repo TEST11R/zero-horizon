@@ -1,0 +1,74 @@
+Arcum Zero T-075 — owner-local remote signed object transport (2026-11-18)
+Base: Builder 2 merged main 0db017ae35a472c157258579f111f53d20f3114d
+Branch: engineering/t071-sealed-object-and-link-adversary
+Implementation goal: exercise the new T-071 auth-put/auth-get CLI from a
+SEPARATE owner machine without copying any private Ed25519 signing key,
+plaintext object, or at-rest DEK to the broker VPS.
+
+Implemented:
+ - scripts/owner-remote-object.sh with --host, --remote-sock,
+   --owner-dir, --broker-pin-file, --measurement-file, --mode put|get,
+   --name, and mode-specific --input/--out options.
+ - Verifies local preenrolled 64-lowercase-hex broker pin and expected
+   measurement, valid object name, local private Ed25519 key owned by
+   owner with no group/other permissions and no final symlink.
+ - Rejects unsafe SSH destination/remote socket option injection,
+   absent/symlink input, existing/symlink GET output, noncanonical pin,
+   missing owner CLI, and wrong mode before creating an SSH forward.
+ - Starts an OpenSSH Unix stream local forwarding socket using strict
+   host key checking, BatchMode, ExitOnForwardFailure and
+   StreamLocalBindUnlink=no. The forward resides in a private temp dir
+   and is removed when the local owner command exits.
+ - Invokes the EXISTING local arcum-owner auth-put/auth-get with only
+   the local key directory, preenrolled broker pin and measurement.
+   The SSH process only receives host and socket path arguments.
+   No plaintext is transmitted in an SSH remote command argument.
+ - This does not claim that trusting SSH's remote machine is sufficient;
+   Arcum owner still authenticates the broker cryptographically using
+   its separately enrolled Ed25519 pin and measurement.
+ - The original tested owner-remote-unlock.sh was NOT modified.
+ - Portable and full regression suites invoke a simulated SSH and
+   owner stub test; not the real broker / real SSH / real signatures.
+
+EXACT committed source/test blobs:
+ scripts/owner-remote-object.sh:
+   725f131ef875a594b8370073ded3206483ddeeb3
+ tests/owner-remote-object-test.sh:
+   97e7ec9c08f2d72059d2f9aed4c23ffef9b7e588
+ Local git hash-object matched both exact GitHub blob hashes.
+ An initial local test reconstruction used different inner heredoc
+ labels (SUBSSH/SUBOWNER instead of SH), giving a different blob;
+ those labels were normalized back to exact committed source BEFORE
+ the final successful tested execution.
+
+Actual local execution (Linux 6.18.57 x86_64, no /dev/kvm):
+ bash -n scripts/owner-remote-object.sh
+ bash -n tests/owner-remote-object-test.sh
+ timeout 20 bash tests/owner-remote-object-test.sh
+ Output:
+   PASS owner remote object launcher: local key custody, signed command selection and input failure guards
+ Exit 0.
+
+Positive simulation:
+  - A local Python AF_UNIX socket in the SSH stub is forwarded.
+  - Owner stub checks it receives local --owner, local runtime socket,
+    independently enrolled pin+measurement, and correct auth-put
+    (input) vs auth-get (new local output) arguments.
+  - Simulated binary content includes 0x00 and 0xff and is recovered.
+  - SSH argv was checked to contain neither private key names nor
+    local plaintext input/output names.
+Negative controls:
+  - Already-existing GET output is rejected before launching SSH.
+  - Noncanonical pin, group/world-readable signing key mode and
+    SSH option-injection destination rejected before SSH.
+  - No credential files were copied to a broker machine.
+
+Verdict: PASS exact Bash launcher and stub negative tests locally.
+IMPLEMENTED production owner CLI usage via existing auth-put/auth-get.
+NOT RUN: genuine OpenSSH forward to separate VPS, real Ed25519/X25519
+handshake, signed object PUT/GET on sealed production broker, or
+independently attested measurement enrollment. Root of an untrusted
+outer KVM host remains able to inspect its own guest memory. This
+simulation is NOT evidence of root-resistant live key custody.
+
+Current README tracking through T-075 and PR #3 draft.

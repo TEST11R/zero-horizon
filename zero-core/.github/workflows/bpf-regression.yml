@@ -1,0 +1,106 @@
+name: Arcum Zero - build and BPF regression probes
+
+# Draft PR commits previously triggered runner-less failures in this
+# private repository. Re-enable PR CI when review is requested; maintainers
+# can use workflow_dispatch manually. Push to main still triggers CI.
+on:
+  pull_request:
+    branches: [main]
+    types: [ready_for_review, reopened]
+  push:
+    # T-085: run full build+portable checks on the isolated draft engineering
+    # branch without marking the PR ready or changing protected main.
+    branches: [main, engineering/t071-sealed-object-and-link-adversary, engineering/t098-link-lifetime-and-host-boundary, engineering/t113-eight-link-identity-audit, engineering/t116-bpf-root-discoverability]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-and-probe:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build all Arcum binaries
+        run: make -j2
+      - name: Run portable crypto and authorization regression suite
+        shell: bash
+        run: |
+          mkdir -p evidence
+          set -o pipefail
+          make test-portable 2>&1 | tee evidence/portable-tests.log
+      - name: Verify owner never releases secrets under an unsupported host-confidential claim
+        shell: bash
+        run: |
+          bash -n scripts/owner-remote-object.sh scripts/owner-remote-unlock.sh \
+            tests/owner-host-confidential-gate-test.sh \
+            tests/owner-remote-object-test.sh tests/owner-remote-unlock-test.sh
+          make test-host-confidential-gate
+      - name: Verify authenticated volume-index tamper rejection
+        shell: bash
+        run: |
+          mkdir -p evidence
+          set +e
+          make test-volume-integrity >evidence/volume-index-integrity.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/volume-index-integrity.log
+          if [ "$rc" -eq 0 ]; then
+            echo "PASS authenticated index tamper regression"
+          elif [ "$rc" -eq 77 ]; then
+            echo "::notice::volume index test BLOCKED (memfd_secret unavailable)"
+          else
+            echo "::error::volume index regression FAIL exit $rc"
+            exit "$rc"
+          fi
+      - name: Run actual broker-owner authenticated lab integration
+        shell: bash
+        run: |
+          mkdir -p evidence
+          set +e
+          make test-auth-lab >evidence/auth-lab.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/auth-lab.log
+          if [ "$rc" -eq 0 ]; then
+            echo "PASS full broker-owner lab-auth integration"
+          elif [ "$rc" -eq 77 ]; then
+            echo "::notice::auth-lab integration BLOCKED (secretmem unavailable)"
+          else
+            echo "::error::auth-lab integration FAIL exit $rc"
+            exit "$rc"
+          fi
+      - name: Run non-destructive disposable-map regression probes
+        shell: bash
+        run: |
+          mkdir -p evidence
+          uname -a | tee evidence/kernel.txt
+          id | tee -a evidence/kernel.txt
+          for probe in arcum-bpf-freeze arcum-bpf-mutator; do
+            set +e
+            "./bin/$probe" >"evidence/$probe.log" 2>&1
+            code=$?
+            set -e
+            cat "evidence/$probe.log"
+            if [ "$code" -eq 0 ]; then
+              echo "PASS $probe on this runner kernel"
+            elif [ "$code" -eq 77 ]; then
+              echo "::notice::$probe BLOCKED (insufficient BPF privileges or unsupported kernel)"
+            else
+              echo "::error::$probe FAIL exit $code"
+              exit "$code"
+            fi
+          done
+      - name: Preserve exact evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arcum-bpf-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: warn

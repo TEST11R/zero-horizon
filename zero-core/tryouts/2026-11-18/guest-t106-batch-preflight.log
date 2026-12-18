@@ -1,0 +1,71 @@
+ARCUM ZERO T-106 — ONE-COMMAND TWO-GUEST BPF LINK ATTACK BATCH
+UTC date: 2026-11-18
+Branch: engineering/t098-link-lifetime-and-host-boundary, draft PR #4
+Parent main remains b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+IMPLEMENTATION
+scripts/run-disposable-link-batch.sh
+  Takes explicit --kernel, separate --t098-bin and --t099-bin,
+  --evidence-root NEW_DIRECTORY, --disposable-guest-ack, optional QEMU,
+  accelerator and timeout.
+  Calls the T-104 QEMU diskless/netless runner for T-098 and T-099
+  IN TWO SEPARATE GUESTS. Retains both per-guest serial logs,
+  verification output, QEMU stdout/stderr, SHA256s and recipe.
+  Continues to second guest even if first reports security exposure.
+  Writes batch.summary with both actual per-guest exit statuses.
+  Exit 1 if either guest is EXPOSED/invalid evidence or driver malfunctions.
+  Exit 77 if both are blocked/inconclusive. NEVER exit 0 / security PASS.
+  Prevents overwriting a preexisting evidence root.
+tests/disposable-link-batch-test.sh
+  Safe mock-QEMU tests, not a real guest; uses a compiled STATIC dummy
+  binary and trusted dummy kernel placeholder solely to exercise the
+  boot command composition and evidence classification.
+  4/4 assertions PASS:
+    1. T-098 simulated exposure exit1 + T-099 simulated inconclusive77
+       run independently, both logs retained, overall exit1.
+    2. Two missing-result serial logs -> both blocked/inconclusive, exit77.
+    3. Refusal to overwrite existing evidence root -> exit77.
+    4. Missing explicit disposable-guest acknowledgement -> exit2.
+  No BPF operation, real kernel or hypervisor experiment was invoked.
+
+EXACT COMMITTED GIT BLOBS VERIFIED LOCALLY
+  scripts/run-disposable-link-batch.sh
+    ee75e36de36cdb17ae410989fc0659476c27fe12
+  tests/disposable-link-batch-test.sh
+    4dede61b34836e54461c7b51d1bb458d2eba2cbc
+
+FINAL LOCAL TEST MATRIX
+  T-098 updated signal-aware verifier: 39/39 PASS
+  T-099 updated signal-aware verifier: 47/47 PASS
+  T-100 owner credential custody verifier: 16/16 PASS
+  T-104 disposable QEMU runner simulation: 5/5 PASS
+  T-106 dual disposable QEMU runner simulation: 4/4 PASS
+  Combined safe assertions: 111/111 PASS
+  T-098 guest C with GCC/Clang -Wall -Wextra -Werror -Wpedantic:
+    syntax PASS both.
+  T-099 guest C with GCC/Clang same flags:
+    syntax PASS both.
+  Earlier non-PID1 tests showed both real guest binaries refuse
+  execution with exit77, under GCC and Clang stub links.
+  These are tests of tooling/evidence, NOT real BPF security results.
+
+BUILDER DISPOSABLE GUEST EXECUTION EXAMPLE
+  make bin/arcum-link-lifetime-guest bin/arcum-link-pin-unpin-guest
+  bash scripts/run-disposable-link-batch.sh \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --t098-bin bin/arcum-link-lifetime-guest \
+    --t099-bin bin/arcum-link-pin-unpin-guest \
+    --evidence-root /tmp/arcum-link-security-unique \
+    --disposable-guest-ack
+  If QEMU installed without KVM, explicitly choose --accel tcg;
+  evidence remains limited to that emulated guest/kernel.
+  NEVER run standalone BPF link test on production shared kernel.
+
+GATE STATUS
+  Real Debian T-098 LINK_LIFETIME_RESULT: NOT RUN.
+  Real Debian T-099 LINK_PIN_RESULT: NOT RUN.
+  Outer hypervisor RAM secrecy: UNSOLVED for ordinary KVM.
+  Owner hardware quote verifier and session-bound key release:
+    NOT IMPLEMENTED.
+  Full private repo Makefile/CI: BLOCKED by runner-less GitHub jobs.
+  Keep PR #4 DRAFT and unmerged.

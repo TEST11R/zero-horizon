@@ -1,0 +1,62 @@
+Arcum Zero T-069 — full legacy lab stream responses, without changing signed RPC
+Date: 2026-11-18
+Base: TEST11R/arcum-zero main df01d2e (Builder 2 T-059).
+Branch: engineering/owner-reply-validation-20261118
+Local: Linux 6.18.57 x86_64, GCC 14.2.0, UID 0. No full private
+checkout or KVM/BPF/AppArmor/Firecracker guest accessible.
+
+Source finding:
+  src/broker.c reply_send() already routed g_reply_channel requests
+  to arcum_channel_socket_send(), whose internal send_exact() handles
+  short writes, zero progress and EINTR correctly.
+  However plaintext lab replies were written with ONE send(fd,resp,n)
+  and treated any nonnegative return as complete success. Linux
+  SOCK_STREAM send may return a short positive count. Large lab GET
+  response payloads (up to 524295 hex response bytes) may therefore
+  be truncated even after correct GET reply memory handling (T-067).
+
+Implemented:
+ - New src/stream_io.c: arcum_stream_send_all(fd,data,n) loops with
+   MSG_NOSIGNAL until the entire message has been submitted, handles
+   EINTR by retrying, and rejects zero progress, EIO, invalid fd and
+   a NULL pointer for nonzero length.
+ - src/broker.c reply_send() uses that helper ONLY for plaintext
+   lab/legacy socket replies. Signed production replies remain on
+   the existing AF_UNIX authenticated channel implementation; no
+   plaintext production downgrade was added.
+ - src/arcum.h declares the bounded helper.
+ - Makefile builds src/stream_io.c into both broker targets and builds
+   tests/stream-send-test.c with GNU -Wl,--wrap=send.
+ - make test-portable and tests/run-tests.sh exercise negative
+   short/zero/EINTR/error paths.
+
+EXACT committed source verification:
+ src/stream_io.c Git blob:        4a7f2a1c7a07ff8e83d8eb7091231196d6d795da
+ tests/stream-send-test.c blob:  0a3c363e8dd61f6a7dd4ac0bfcdf3b5c9ce987b8
+ Local git hash-object matched both exactly.
+
+Actually executed in local sandbox:
+ gcc -Wall -Wextra -Werror -Wpedantic -O1 -g -std=c11 \
+     -fsanitize=address,undefined -fno-omit-frame-pointer -I. \
+     stream_io.c stream-send-test.c -Wl,--wrap=send \
+     -o stream-send-test
+ ASAN_OPTIONS=detect_leaks=1 ./stream-send-test
+
+ Output:
+ PASS lab socket send-all: EIO and zero fail, EINTR and partial writes retry
+ Exit 0; no ASan/UBSan diagnostics.
+
+ Cases tested: 7-byte binary payload with NUL, 0xff, short 1-byte
+ writes until completion, EINTR then successful full send, EIO failure,
+ zero-progress failure after one call, zero-byte send no socket call,
+ invalid fd and NULL/nonzero request rejection, MSG_NOSIGNAL flags.
+
+Verdict:
+ PASS exact portable source+test and linker fault-injection under
+ ASan/UBSan. IMPLEMENTED broker wiring. NOT RUN the actual complete
+ arcum-broker-test or production binary; no real 524KB GET over a
+ Unix stream; no supported-KVM/host-root proof.
+ This is correctness and reliability for lab, not improved trust of
+ plaintext lab RPC or the external host kernel.
+
+Evidence location: this file; README Checkpoint and Tryouts (T-069).

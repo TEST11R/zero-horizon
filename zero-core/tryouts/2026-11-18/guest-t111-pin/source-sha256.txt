@@ -1,0 +1,2 @@
+3d616aa853fe11b1c0ea99a1cdb4fb6ddc9010ba7c4562de700ad94264989654  /tmp/extract/linux/boot/vmlinuz-6.1.0-50-cloud-amd64
+dffb091430a8b90556da922128926b4abf6fed7564cf994dce5da3f293c7c657  bin/arcum-link-pin-unpin-guest

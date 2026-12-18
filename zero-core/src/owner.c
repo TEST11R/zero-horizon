@@ -1,0 +1,480 @@
+#include "arcum.h"
+#include "owner_file.h"
+#include "owner_keyfile.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static int selftest(void) {
+    if (arcum_crypto_init() != 0) return 1;
+    if (arcum_seal_selfcheck() != 0) return 1;
+    uint8_t ed_pub[32], ed_priv[32], x_pub[32], x_priv[32];
+    uint8_t sig[64];
+    const char *msg = "arcum-selftest";
+    if (arcum_ed25519_keygen(ed_pub, ed_priv) != 0) return 1;
+    if (arcum_ed25519_sign(ed_priv, (const uint8_t *)msg, strlen(msg), sig) != 0) return 1;
+    if (arcum_ed25519_verify(ed_pub, (const uint8_t *)msg, strlen(msg), sig) != 0) return 1;
+    sig[0] ^= 1;
+    if (arcum_ed25519_verify(ed_pub, (const uint8_t *)msg, strlen(msg), sig) == 0) return 1;
+    if (arcum_x25519_keygen(x_pub, x_priv) != 0) return 1;
+    uint8_t eph_pub[32], eph_priv[32], shared1[32], shared2[32];
+    if (arcum_x25519_keygen(eph_pub, eph_priv) != 0) return 1;
+    if (arcum_x25519_shared(eph_priv, x_pub, shared1) != 0) return 1;
+    if (arcum_x25519_shared(x_priv, eph_pub, shared2) != 0) return 1;
+    if (memcmp(shared1, shared2, 32) != 0) return 1;
+    if (arcum_aead_selfcheck() != 0) return 1;
+    uint8_t key[32], nonce[12], pt[32], ct[32], tag[16], out[32];
+    if (arcum_random(key, 32) || arcum_random(nonce, 12) || arcum_random(pt, 32)) return 1;
+    if (arcum_aead_encrypt(key, nonce, (const uint8_t *)"aad", 3, pt, 32, ct, tag) != 0) return 1;
+    if (arcum_aead_decrypt(key, nonce, (const uint8_t *)"aad", 3, ct, 32, tag, out) != 0) return 1;
+    if (memcmp(pt, out, 32) != 0) return 1;
+    tag[0] ^= 1;
+    if (arcum_aead_decrypt(key, nonce, (const uint8_t *)"aad", 3, ct, 32, tag, out) == 0) return 1;
+    printf("OK selftest\n");
+    arcum_cleanse(ed_priv, sizeof ed_priv);
+    arcum_cleanse(x_priv, sizeof x_priv);
+    arcum_cleanse(eph_priv, sizeof eph_priv);
+    arcum_cleanse(key, sizeof key);
+    arcum_cleanse(pt, sizeof pt);
+    return 0;
+}
+
+static int do_keygen(const char *dir) {
+    if (arcum_crypto_init() != 0) return 1;
+    if (arcum_mkdir_p(dir, 0700) != 0) arcum_die("mkdir");
+    /* Refuse to regenerate any part of an existing owner identity.
+     * Failing midway through a four-file generation must never replace
+     * old private keys and make an encrypted volume unrecoverable. */
+    const char *parts[] = {"ed25519.pub","ed25519.priv",
+                           "x25519.pub","x25519.priv"};
+    char existing[512];
+    for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+        int n = snprintf(existing, sizeof existing, "%s/%s", dir, parts[i]);
+        struct stat st;
+        if (n < 0 || (size_t)n >= sizeof existing ||
+            lstat(existing, &st) == 0 || errno != ENOENT)
+            arcum_die("owner identity files already exist or are inaccessible");
+    }
+    uint8_t ed_pub[32], ed_priv[32], x_pub[32], x_priv[32];
+    if (arcum_ed25519_keygen(ed_pub, ed_priv) != 0 || arcum_x25519_keygen(x_pub, x_priv) != 0)
+        arcum_die("keygen");
+    char path[512];
+    snprintf(path, sizeof path, "%s/ed25519.pub", dir);
+    if (arcum_owner_write_new_key32(path, ed_pub) != 0) arcum_die("write ed pub");
+    snprintf(path, sizeof path, "%s/ed25519.priv", dir);
+    if (arcum_owner_write_new_key32(path, ed_priv) != 0) arcum_die("write ed priv");
+    snprintf(path, sizeof path, "%s/x25519.pub", dir);
+    if (arcum_owner_write_new_key32(path, x_pub) != 0) arcum_die("write x pub");
+    snprintf(path, sizeof path, "%s/x25519.priv", dir);
+    if (arcum_owner_write_new_key32(path, x_priv) != 0) arcum_die("write x priv");
+    arcum_cleanse(ed_priv, sizeof ed_priv);
+    arcum_cleanse(x_priv, sizeof x_priv);
+    printf("OK owner=%s\n", dir);
+    return 0;
+}
+
+static int do_unlock(const char *runtime, const char *owner, const char *volume,
+                     const char *expect, const char *nonce_hex, const char *dump_path) {
+    if (arcum_crypto_init() != 0) return 1;
+    uint8_t ed_priv[32], x_priv[32], dek[32];
+    char path[512];
+    snprintf(path, sizeof path, "%s/ed25519.priv", owner);
+    if (arcum_owner_read_key32(path, ed_priv, 1) != 0) arcum_die("read ed priv");
+    snprintf(path, sizeof path, "%s/x25519.priv", owner);
+    if (arcum_owner_read_key32(path, x_priv, 1) != 0) arcum_die("read x priv");
+    int urc = volume_owner_unwrap(volume, x_priv, dek);
+    if (urc != AR_OK) arcum_die("unwrap at-rest dek failed (%d)", urc);
+    char sock[512];
+    snprintf(sock, sizeof sock, "%s/broker.sock", runtime);
+    char *sess = NULL;
+    if (arcum_rpc(sock, "SESSION", &sess) != 0) arcum_die("session rpc failed");
+    char session_pub[80] = {0};
+    char measurement[80] = {0};
+    const char *sp = strstr(sess, "pub=");
+    const char *mp = strstr(sess, "measurement=");
+    if (!sp || !mp) arcum_die("bad session response: %s", sess);
+    sscanf(sp, "pub=%79s", session_pub);
+    sscanf(mp, "measurement=%79s", measurement);
+    free(sess);
+    if (expect && strcmp(expect, measurement) != 0) {
+        fprintf(stderr, "arcum-owner: measurement mismatch\n");
+        arcum_cleanse(dek, sizeof dek);
+        arcum_cleanse(ed_priv, sizeof ed_priv);
+        arcum_cleanse(x_priv, sizeof x_priv);
+        return 4;
+    }
+    uint8_t spub[32], eph_pub[32], eph_priv[32], shared[32], key[32], wn[12], wrapped[48], nonce[32], sig[64];
+    if (arcum_hex_decode_exact(session_pub, spub, 32) != 0) arcum_die("bad session pub");
+    if (nonce_hex) {
+        if (arcum_hex_decode_exact(nonce_hex, nonce, 32) != 0) arcum_die("bad nonce");
+    } else if (arcum_random(nonce, 32) != 0) {
+        arcum_die("rng");
+    }
+    if (arcum_random(wn, 12) != 0 || arcum_x25519_keygen(eph_pub, eph_priv) != 0) arcum_die("eph");
+    if (arcum_x25519_shared(eph_priv, spub, shared) != 0) arcum_die("ecdh");
+    if (arcum_hkdf_sha256(key, shared, 32, wn, 12, "arcum-zero-session-wrap-v1") != 0) arcum_die("hkdf");
+    if (arcum_aead_encrypt(key, wn, (const uint8_t *)"ARCZ-SESSION-v1", 15, dek, 32, wrapped, wrapped + 32) != 0)
+        arcum_die("session wrap");
+    char eh[65], wh[25], hh[97], nh[65];
+    arcum_hex_encode(eph_pub, 32, eh, sizeof eh);
+    arcum_hex_encode(wn, 12, wh, sizeof wh);
+    arcum_hex_encode(wrapped, 48, hh, sizeof hh);
+    arcum_hex_encode(nonce, 32, nh, sizeof nh);
+    char message[2048];
+    if (arcum_unlock_message(message, sizeof message, measurement, nh, eh, wh, hh) != 0) arcum_die("msg");
+    if (arcum_ed25519_sign(ed_priv, (uint8_t *)message, strlen(message), sig) != 0) arcum_die("sign");
+    char sigh[129];
+    arcum_hex_encode(sig, 64, sigh, sizeof sigh);
+    char *req = malloc(4096);
+    if (!req) arcum_die("oom");
+    snprintf(req, 4096, "UNLOCK nonce=%s sig=%s eph=%s wn=%s wrapped=%s", nh, sigh, eh, wh, hh);
+    if (dump_path) {
+        char *line = malloc(strlen(req) + 2);
+        sprintf(line, "%s\n", req);
+        if (arcum_write_file_mode(dump_path, line, strlen(line), 0600) != 0) arcum_die("dump");
+        free(line);
+    }
+    char *resp = NULL;
+    int rpc = arcum_rpc(sock, req, &resp);
+    free(req);
+    arcum_cleanse(dek, sizeof dek);
+    arcum_cleanse(ed_priv, sizeof ed_priv);
+    arcum_cleanse(x_priv, sizeof x_priv);
+    arcum_cleanse(eph_priv, sizeof eph_priv);
+    arcum_cleanse(shared, sizeof shared);
+    arcum_cleanse(key, sizeof key);
+    arcum_cleanse(wrapped, sizeof wrapped);
+    if (rpc != 0) arcum_die("unlock rpc failed");
+    printf("%s\n", resp);
+    int ok = strncmp(resp, "OK", 2) == 0;
+    free(resp);
+    return ok ? 0 : 1;
+}
+
+static int owner_connect(const char *runtime) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
+        close(fd);
+        return -1;
+    }
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    int n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/broker.sock", runtime);
+    if (n <= 0 || (size_t)n >= sizeof addr.sun_path ||
+        connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
+                            char *resp, size_t cap, size_t *reply_len) {
+    size_t n = 0;
+    if (reply_len) *reply_len = 0;
+    if (!cmd || !resp || !reply_len || cap < 2) return -1;
+    if (arcum_channel_socket_send(fd, ch, (const uint8_t *)cmd, strlen(cmd)) != 0)
+        return -1;
+    if (arcum_channel_socket_recv(fd, ch, (uint8_t *)resp, cap - 1, &n) != 0)
+        return -1;
+    /* Treat the wire frame as counted binary bytes until the exact
+     * protocol grammar has been verified. Hidden NUL/suffix bytes
+     * may never be silently discarded by string parsers. */
+    if (n == 0 || n >= cap || memchr(resp, 0, n) != NULL) {
+        arcum_cleanse(resp, cap);
+        return -1;
+    }
+    resp[n] = 0;
+    *reply_len = n;
+    return 0;
+}
+
+/* Production unlock. The broker pin and expected measurement must already
+ * be known. This does not read broker-identity.pub itself: a file the
+ * host root can replace is not a pin source. */
+static int do_auth_unlock(const char *runtime, const char *owner, const char *volume,
+                          const char *expect, const char *broker_pin_hex) {
+    if (!expect || !broker_pin_hex) return 1;
+    if (arcum_crypto_init() != 0) return 1;
+    uint8_t ed_priv[32], ed_pub[32], x_priv[32], dek[32], pin[32];
+    uint8_t spub[32], eph_pub[32], eph_priv[32], shared[32], key[32];
+    uint8_t wn[12], wrapped[48], nonce[32], sig[64];
+    char path[512];
+    struct arcum_channel ch;
+    int fd = -1;
+    int rc = 1;
+    char sess[512], resp[512], message[2048], req[4096];
+    memset(&ch, 0, sizeof ch);
+    explicit_bzero(ed_priv, sizeof ed_priv);
+    explicit_bzero(ed_pub, sizeof ed_pub);
+    explicit_bzero(x_priv, sizeof x_priv);
+    explicit_bzero(dek, sizeof dek);
+    explicit_bzero(pin, sizeof pin);
+    explicit_bzero(eph_priv, sizeof eph_priv);
+    explicit_bzero(shared, sizeof shared);
+    explicit_bzero(key, sizeof key);
+    explicit_bzero(wrapped, sizeof wrapped);
+    snprintf(path, sizeof path, "%s/ed25519.pub", owner);
+    if (arcum_owner_read_key32(path, ed_pub, 0) != 0) goto done;
+    snprintf(path, sizeof path, "%s/ed25519.priv", owner);
+    if (arcum_owner_read_key32(path, ed_priv, 1) != 0) goto done;
+    snprintf(path, sizeof path, "%s/x25519.priv", owner);
+    if (arcum_owner_read_key32(path, x_priv, 1) != 0) goto done;
+    if (arcum_hex_decode_exact(broker_pin_hex, pin, 32) != 0) goto done;
+    if (volume_owner_unwrap(volume, x_priv, dek) != AR_OK) goto done;
+    fd = owner_connect(runtime);
+    if (fd < 0) goto done;
+    if (arcum_handshake_owner(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
+    size_t sess_len = 0, reply_len = 0;
+    if (channel_exchange(fd, &ch, "SESSION", sess, sizeof sess, &sess_len) != 0)
+        goto done;
+    char session_pub[65] = {0};
+    int session_rc = arcum_owner_parse_session_reply((const uint8_t *)sess,
+                         sess_len, expect, session_pub);
+    if (session_rc != 0) {
+        fprintf(stderr, "auth-unlock: session reply rejected rc=%d len=%zu\n",
+                session_rc, sess_len);
+        if (session_rc == -2) rc = 4;
+        goto done;
+    }
+    if (arcum_hex_decode_exact(session_pub, spub, 32) != 0) goto done;
+    if (arcum_random(nonce, 32) != 0 || arcum_random(wn, 12) != 0 ||
+        arcum_x25519_keygen(eph_pub, eph_priv) != 0) goto done;
+    if (arcum_x25519_shared(eph_priv, spub, shared) != 0) goto done;
+    if (arcum_hkdf_sha256(key, shared, 32, wn, 12, "arcum-zero-session-wrap-v1") != 0) goto done;
+    if (arcum_aead_encrypt(key, wn, (const uint8_t *)"ARCZ-SESSION-v1", 15, dek, 32, wrapped, wrapped + 32) != 0)
+        goto done;
+    char eh[65], wh[25], hh[97], nh[65], sigh[129];
+    arcum_hex_encode(eph_pub, 32, eh, sizeof eh);
+    arcum_hex_encode(wn, 12, wh, sizeof wh);
+    arcum_hex_encode(wrapped, 48, hh, sizeof hh);
+    arcum_hex_encode(nonce, 32, nh, sizeof nh);
+    /* Sign the owner's pretrusted expected measurement, never a
+     * string extracted from a loosely parsed broker reply. */
+    if (arcum_unlock_message(message, sizeof message, expect, nh, eh, wh, hh) != 0) goto done;
+    if (arcum_ed25519_sign(ed_priv, (uint8_t *)message, strlen(message), sig) != 0) goto done;
+    arcum_hex_encode(sig, 64, sigh, sizeof sigh);
+    int kn = snprintf(req, sizeof req, "UNLOCK nonce=%s sig=%s eph=%s wn=%s wrapped=%s",
+                      nh, sigh, eh, wh, hh);
+    if (kn < 0 || (size_t)kn >= sizeof req) goto done;
+    if (channel_exchange(fd, &ch, req, resp, sizeof resp, &reply_len) != 0)
+        goto done;
+    /* A verified AEAD record is not a successful unlock receipt merely
+     * because it begins with OK. Do not accept OKAY, bare OK, partial
+     * success, NUL-suffix, or unrelated authenticated command replies. */
+    if (!arcum_owner_unlock_reply_success((const uint8_t *)resp, reply_len)) {
+        fprintf(stderr, "auth-unlock: receipt rejected len=%zu\n", reply_len);
+        if (reply_len > 0 && reply_len < sizeof resp &&
+            memcmp(resp, "ERR", 3) == 0)
+            fprintf(stderr, "auth-unlock: %.*s\n", (int)reply_len, resp);
+        goto done;
+    }
+    puts("OK state=KEY_HELD");
+    rc = 0;
+done:
+    if (fd >= 0) close(fd);
+    arcum_channel_clear(&ch);
+    arcum_cleanse(ed_priv, sizeof ed_priv);
+    arcum_cleanse(ed_pub, sizeof ed_pub);
+    arcum_cleanse(x_priv, sizeof x_priv);
+    arcum_cleanse(dek, sizeof dek);
+    arcum_cleanse(pin, sizeof pin);
+    arcum_cleanse(eph_priv, sizeof eph_priv);
+    arcum_cleanse(shared, sizeof shared);
+    arcum_cleanse(key, sizeof key);
+    arcum_cleanse(wrapped, sizeof wrapped);
+    arcum_cleanse(spub, sizeof spub);
+    arcum_cleanse(eph_pub, sizeof eph_pub);
+    arcum_cleanse(wn, sizeof wn);
+    arcum_cleanse(nonce, sizeof nonce);
+    arcum_cleanse(sig, sizeof sig);
+    arcum_cleanse(sess, sizeof sess);
+    arcum_cleanse(resp, sizeof resp);
+    arcum_cleanse(message, sizeof message);
+    arcum_cleanse(req, sizeof req);
+    return rc;
+}
+
+/* Authenticated object commands require a fresh signed broker handshake,
+ * but do not release a DEK or consult any untrusted broker-side pin file.
+ * Only the pinned owner Ed25519 key is needed after prior KEY_HELD UNLOCK. */
+static int valid_object_name(const char *name) {
+    size_t len = name ? strlen(name) : 0;
+    if (len == 0 || len > 63) return 0;
+    for (size_t i=0; i<len; i++) {
+        unsigned char ch=(unsigned char)name[i];
+        if (!((ch>='a' && ch<='z') || (ch>='A' && ch<='Z') ||
+              (ch>='0' && ch<='9') || ch=='.' || ch=='_' || ch=='-'))
+            return 0;
+    }
+    return 1;
+}
+static int do_auth_object(const char *runtime,const char *owner,
+                          const char *broker_pin,const char *expect,
+                          const char *name,const char *input,
+                          const char *out_path,int put) {
+    if (!runtime||!owner||!broker_pin||!expect||!valid_object_name(name) ||
+        (put && !input) || (!put && !out_path) || arcum_crypto_init()!=0)
+        return 1;
+    uint8_t ed_priv[32]={0},ed_pub[32]={0},pin[32]={0};
+    uint8_t *input_data=NULL,*output_data=NULL;
+    size_t input_len=0,output_len=0;
+    struct arcum_channel ch;
+    memset(&ch,0,sizeof ch);
+    int fd=-1,rc=1;
+    char path[512];
+    char *request=NULL,*response=NULL;
+    size_t request_cap=0,response_len=0;
+    if (snprintf(path,sizeof path,"%s/ed25519.pub",owner)>=(int)sizeof path ||
+        arcum_owner_read_key32(path,ed_pub,0)!=0) goto done;
+    if (snprintf(path,sizeof path,"%s/ed25519.priv",owner)>=(int)sizeof path ||
+        arcum_owner_read_key32(path,ed_priv,1)!=0) goto done;
+    if (arcum_hex_decode_exact(broker_pin,pin,32)!=0) goto done;
+    if (put) {
+        if (arcum_read_file(input,&input_data,&input_len,ARCUM_MAX_PLAIN)!=0)
+            goto done;
+        if (!arcum_rpc_put_single_frame_fits(strlen(name),input_len))
+            goto done; /* no silent oversized / truncated PUT */
+        request_cap=9u+strlen(name)+4u+2u*input_len+1u;
+    } else {
+        request_cap=sizeof "GET name=" + strlen(name);
+    }
+    request=malloc(request_cap);
+    response=malloc(ARCUM_CHANNEL_MAX_PLAIN+1u);
+    if (!request||!response) goto done;
+    int n;
+    if (put) {
+        n=snprintf(request,request_cap,"PUT name=%s pt=",name);
+        if (n<0 || (size_t)n+2u*input_len+1u>request_cap ||
+            arcum_hex_encode(input_data,input_len,request+n,
+                             request_cap-(size_t)n)!=0) goto done;
+    } else {
+        n=snprintf(request,request_cap,"GET name=%s",name);
+        if (n<0 || (size_t)n>=request_cap) goto done;
+    }
+    fd=owner_connect(runtime);
+    if (fd<0 ||
+        arcum_handshake_owner(fd,ed_priv,ed_pub,pin,expect,&ch)!=0 ||
+        arcum_channel_socket_send(fd,&ch,(uint8_t *)request,strlen(request))!=0 ||
+        arcum_channel_socket_recv(fd,&ch,(uint8_t *)response,
+                                  ARCUM_CHANNEL_MAX_PLAIN,&response_len)!=0 ||
+        response_len==0 || memchr(response,0,response_len)!=NULL)
+        goto done;
+    if (put) {
+        if (!arcum_owner_put_reply_success((uint8_t *)response,response_len))
+            goto done;
+        puts("OK stored");
+    } else {
+        if (arcum_owner_parse_get_reply((uint8_t *)response,response_len,
+                                        &output_data,&output_len)!=0 ||
+            arcum_owner_write_new_object(out_path,output_data,output_len)!=0)
+            goto done;
+        printf("OK retrieved bytes=%zu\n",output_len);
+    }
+    rc=0;
+done:
+    if (fd>=0) close(fd);
+    arcum_channel_clear(&ch);
+    arcum_cleanse(ed_priv,sizeof ed_priv);
+    arcum_cleanse(ed_pub,sizeof ed_pub);
+    arcum_cleanse(pin,sizeof pin);
+    if (input_data) { arcum_cleanse(input_data,input_len?input_len:1); free(input_data); }
+    if (output_data) { arcum_cleanse(output_data,output_len?output_len:1); free(output_data); }
+    if (request) { arcum_cleanse(request,request_cap); free(request); }
+    if (response) { arcum_cleanse(response,ARCUM_CHANNEL_MAX_PLAIN+1u); free(response); }
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    const char *cmd = NULL;
+    const char *dir = NULL, *runtime = NULL, *owner = NULL, *volume = NULL;
+    const char *expect = NULL, *nonce = NULL, *dump = NULL, *broker_pin = NULL;
+    const char *name = NULL, *input = NULL;
+    int require_host_confidential = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) dir = argv[++i];
+        else if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) runtime = argv[++i];
+        else if (strcmp(argv[i], "--owner") == 0 && i + 1 < argc) owner = argv[++i];
+        else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) volume = argv[++i];
+        else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) expect = argv[++i];
+        else if (strcmp(argv[i], "--broker-pin") == 0 && i + 1 < argc) broker_pin = argv[++i];
+        else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) name = argv[++i];
+        else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input = argv[++i];
+        else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
+        else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
+        else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
+        else if (!cmd) cmd = argv[i];
+        else {
+            fprintf(stderr, "unknown arg %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!cmd) {
+        fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
+        return 1;
+    }
+    /* T-103: a valid broker signature and a sealed guest LSM are not proof
+     * against the outer VPS/hypervisor root. There is no hardware quote
+     * verifier or owner-bound attested session in this release. If a caller
+     * explicitly requests host confidentiality, refuse BEFORE reading any
+     * owner private key, opening an object, or contacting the broker.
+     * Do not accept /dev/kvm, a measurement string, or self-reported TEE
+     * flags as a substitute for independently verified attestation. */
+    if (require_host_confidential) {
+        if (strcmp(cmd, "auth-unlock") == 0 ||
+            strcmp(cmd, "auth-put") == 0 ||
+            strcmp(cmd, "auth-get") == 0 ||
+            strcmp(cmd, "unlock") == 0) {
+            fprintf(stderr, "BLOCKED host-confidential release: independent SEV-SNP/TDX attestation and session-bound key release are not implemented\n");
+            return 77;
+        }
+        fprintf(stderr, "invalid --require-host-confidential for non-release command\n");
+        return 2;
+    }
+    if (strcmp(cmd, "auth-get") == 0 || strcmp(cmd, "auth-put") == 0) {
+        if (!runtime || !owner || !broker_pin || !expect || !name ||
+            (strcmp(cmd,"auth-put")==0 && !input) ||
+            (strcmp(cmd,"auth-get")==0 && !dir)) {
+            fprintf(stderr,"auth-get/auth-put require --runtime --owner --broker-pin --expect --name and --out/--input\n");
+            return 1;
+        }
+        return do_auth_object(runtime,owner,broker_pin,expect,name,input,dir,
+                              strcmp(cmd,"auth-put")==0);
+    }
+    if (strcmp(cmd, "selftest") == 0) return selftest();
+    if (strcmp(cmd, "keygen") == 0) {
+        if (!dir) arcum_die("keygen needs --out");
+        return do_keygen(dir);
+    }
+    if (strcmp(cmd, "auth-status") == 0) {
+        /* A diagnostic lab-only handshake, NOT production authorization.
+         * Broker identity is supplied explicitly, never fetched from the
+         * socket currently being authenticated. */
+        if (!runtime || !owner || !broker_pin || !expect)
+            arcum_die("auth-status needs --runtime --owner --broker-pin --expect");
+        return arcum_owner_auth_status_test(runtime, owner, broker_pin, expect);
+    }
+    if (strcmp(cmd, "auth-unlock") == 0) {
+        if (!runtime || !owner || !volume || !broker_pin || !expect)
+            arcum_die("auth-unlock needs --runtime --owner --volume --broker-pin --expect");
+        return do_auth_unlock(runtime, owner, volume, expect, broker_pin);
+    }
+    if (strcmp(cmd, "unlock") == 0) {
+        if (!runtime || !owner || !volume) arcum_die("unlock needs --runtime --owner --volume");
+        return do_unlock(runtime, owner, volume, expect, nonce, dump);
+    }
+    fprintf(stderr, "unknown command\n");
+    return 1;
+}

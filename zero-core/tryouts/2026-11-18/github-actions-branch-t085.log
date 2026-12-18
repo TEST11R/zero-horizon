@@ -1,0 +1,46 @@
+ARCUM ZERO T-085 — ATTEMPT FULL BUILD / TESTS THROUGH PR BRANCH CI
+UTC date: 2026-11-18
+PR #3 DRAFT — base main remains 0db017ae35a472c157258579f111f53d20f3114d
+Branch engineering/t071-sealed-object-and-link-adversary
+
+BACKGROUND
+PR branch had no completed CI run because .github/workflows/bpf-regression.yml
+triggered only on push to main, or ready_for_review/reopened pull requests.
+Keeping PR DRAFT is intentional because full sealed guest and BPF adversary
+tests remain unverified. Do not merge or mark ready just to activate Actions.
+
+METHOD
+Modified ONLY branch workflow .github/workflows/bpf-regression.yml:
+  on.push.branches:
+    [main, engineering/t071-sealed-object-and-link-adversary]
+Committed on the draft PR branch at f0dc4d7ba9dbf99dd431a4747630e02959758ae1.
+The existing workflow explicitly runs make -j2, make test-portable,
+make test-volume-integrity and make test-auth-lab on Ubuntu 22.04 and 24.04,
+plus non-destructive BPF map checks if a runner reaches those steps.
+
+OBSERVED
+GitHub Actions accepted the push trigger. The three runs observed at time
+of inspection were all status=completed, conclusion=failure:
+  https://github.com/TEST11R/arcum-zero/actions/runs/44270112359
+    head=f0dc4d7ba9dbf99dd431a4747630e02959758ae1
+  https://github.com/TEST11R/arcum-zero/actions/runs/44270204277
+    head=b6ff50811f6074860e3ac28d82b1804295e9cad3
+  https://github.com/TEST11R/arcum-zero/actions/runs/44270210950
+    head=d1954217e49f3a61b9ab9ca7492b87f1813a2b00
+Each had two jobs, ubuntu-22.04 and ubuntu-24.04, marked failure.
+Latest run job IDs:
+  ubuntu-24.04: 134684631808
+  ubuntu-22.04: 134684632305
+For these jobs fetch_workflow_job_steps returned steps=[]; no evidence
+artifacts exist. Attempts to fetch job logs returned GitHub API 404
+BlobNotFound from log storage. Thus there is NO COMPILE OR TEST OUTPUT.
+
+VERDICT / LIMITATIONS
+CI trigger: SUCCESS (workflow registered runs).
+Full build/test outcome: BLOCKED / UNKNOWN, not a failing C compilation.
+Failure is consistent with pre-runner/no-steps unavailability, but cause
+cannot be independently established from missing job logs.
+The branch workflow still triggers on engineering pushes. Do not claim
+Ubuntu build failures or root boundary tests from these results.
+No sealed Debian OBJECT_RESULT, no disposable BPF link-detach result.
+Preserve DRAFT status and main branch unchanged.

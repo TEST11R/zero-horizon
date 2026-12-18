@@ -1,0 +1,10 @@
+c[?7l[2J[0mSeaBIOS (version 1.16.2-debian-1.16.2-1)
+Booting from ROM...
+Probing EDD (edd=off to disable)... ok
+c[?7l[2Jguest-boot: finit_module /modules/irqbypass.ko () -> 0
+guest-boot: finit_module /modules/kvm.ko () -> 0
+guest-boot: finit_module /modules/kvm-intel.ko (nested=1) -> 0
+RESULT {"devkvm":true,"mod_irq":0,"mod_kvm":0,"mod_intel":0,"keygen":0,"init":0,"arm":0,"lsm":"lockdown,capability,landlock,yama,apparmor,tomoyo,bpf","init_err":"OK volume=/vol/volume","arm_err":"OK profile=production capable=1","state":"state=KEY_HELD profile=production seal=sealed seccomp=denylist key_held=1 claim=sealed-required","daemon_err":"arcum-broker: enrolled public identity (private key is secretmem-only) arcum-seal: task_struct.tgid offset = 2420 bytes arcum-seal: btf ptrace=78606 kill=78481 attach_type=27 arcum-seal: BPF LSM hooks loaded (ptrace, kill) arcum-seal: protected pid 85 arcum-seal: SEALED — LSM links active; map state frozen Warning from stdin (line 1): config file '/etc/apparmor/parser.conf' not found arcum-apparmor: profile loaded via apparmor_parser arcum-apparmor: enforcing profile verified: arcum-broker (enforce)  arcum-landlock: filesystem restricted to runtime, volume inode and read-only policy arcum-broker: listening /run/broker.sock profile=production seal=sealed","plain":0,"plain_resp":"ERR owner-channel-required","badpin":1,"unlock":0,"unlock_err":"OK state=KEY_HELD","apparmor_current":"arcum-broker (enforce)","apparmor_enforce":true,"attach":1,"pvm":1,"sigkill":13,"broker_alive":true}
+OBJECT_RESULT {"sealed_put":0,"sealed_get":0,"object_equal":true,"badpin_get":1}
+OBJECT_DIAG {"keygen_err":"OK owner=/owner","put_err":"OK stored","get_err":"OK retrieved bytes=11"}
+[    3.515972] reboot: Power down

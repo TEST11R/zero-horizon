@@ -1,0 +1,133 @@
+ARCUM ZERO — T-118 CLEAN EXEC ROOT VISIBILITY / BPF DISCOVERY
+Date: 2026-11-18
+Branch: engineering/t116-bpf-root-discoverability, draft PR #6
+Base main: 33ec7bad09a9ad8036c21fbca94cf946d4c7ab5f
+
+SECURITY MOTIVE
+T-115 proved on real Debian 6.1 that the original seal-owning
+PID1 root could reopen every known pinned Arcum BPF LSM link
+after sealing, despite all eight hook IDs staying attached and
+ptrace/namespace mutation returning EPERM.
+T-117 initially proposed a post-seal forked root observer, but
+a fork inherits the owner's address space and descriptor table.
+That is not a clean model of later guest-root compromise.
+
+T-118 NEW DISPOSABLE-GUEST EXPERIMENT — NOT RUN ON DEBIAN
+In tests/guest-bpf-link-retain.c:
+  - Only real PID1 with an explicit disposable boot marker can
+    arm the original eight-hook seal or run destructive attacks.
+  - After seal, owner link-FD closure and link-retention attacks,
+    PID1 checks the arcum_seal_add_pid-enrolled target child alive.
+  - PID1 forks a new root observer; its only child-side setup is
+    the errno-only IPC pipe, remapped to fd 3.
+  - The child MUST successfully close_range(4, UINT_MAX, 0)
+    before exec. If unsupported or failed, the observation is
+    BLOCKED / not checked. Prevents inherited BPF/map/owner FDs
+    from making the later root appear more privileged.
+  - execve('/init', ... '--t118-observer', minimal fixed envp)
+    replaces inherited process memory AND owner environment.
+    The observer path verifies getpid()!=1, getppid()==1,
+    geteuid()==0, the exact disposable kernel boot marker and
+    strict PID/pipe descriptors.
+  - The fresh root process probes protected child's PID listing
+    in /proc, a single discarded status byte, task/fd directories,
+    and exe readlink; no target content or pathname is printed.
+  - It also enumerates exact Arcum bpffs pin filenames (count only),
+    calls read-only BPF_OBJ_GET on a known ptrace pin, and
+    BPF_LINK_GET_NEXT_ID then BPF_LINK_GET_FD_BY_ID. It immediately
+    closes every returned BPF FD. Kernel-wide link enumeration
+    alone does NOT prove that the discovered link belongs to Arcum;
+    known-pin BPF_OBJ_GET is Arcum-specific.
+  - The child writes only a bounded fixed-size errno/count record
+    to fd 3. PID1 checks the observer exited zero and the enrolled
+    protected child is still alive. Success means
+    ROOT_DISCOVERY_RESULT {fresh_exec_process:true,...}.
+  - No plaintext, private key, process content or descriptor target
+    is copied into the guest serial or this evidence log.
+  - Full C guest build and new Debian boot are NOT RUN here.
+
+VERIFIER AND SAFE NEGATIVE CONTROLS
+scripts/verify-root-discovery-t117.py now requires typed:
+  separate_root_process=true, fresh_exec_process=true,
+  known_pin_open_errno, link_list_errno, link_open_errno,
+  and corroborating before/after eight link identities and
+  ptrace still denied against live protected child.
+It identifies a BPF link GET_NEXT_ID open with a legitimately
+unattempted -1 FD open as inconsistent ONLY if enumeration succeeded;
+when enumeration failed, that -1 is an expected sentinel.
+Confirmed visibility of ANY path is exit1 VISIBLE, even if other
+process metadata probes fail. No visibility is INCONCLUSIVE/77,
+not a security PASS.
+
+First run of exact current verifier + tests caught an invalid
+negative-control fixture: the test claimed link enumeration had
+succeeded but link FD open remained -1. The verifier returned
+FAIL (correct); fixed the fixture to pair link_list_errno=0 and
+link_open_errno=0 for the successful-enumeration control.
+Exact committed scripts and test reconstructed under
+/mnt/data/arcum-t118, Git hashes verified:
+  verifier script Git blob
+    aa4bd532ab488d900a78aa25dc4fb8ab0d2d9b14
+  negative-control test Git blob
+    bad69f43fef27a2fae2cadb4d6542eb6c6114255
+Observed local result:
+  PASS T-117 root process and bpffs enumeration evidence:
+  40 controls (exit 0).
+  python3 -m py_compile on these scripts PASS.
+  This is NOT a real kernel-level observer result.
+
+REAL T-115 WITNESS T-116 RE-VERIFIED LOCALLY
+Reconstructed the exact existing T-116 verifier, 27-case regression
+and original two-line real T-115 non-secret guest witness, Git hashes:
+  verifier 9d922820dbfc9cef7431cf9b8d426a89509e3c7b
+  tests    359acc1c1f04991e3e5a81cd664501a05e79ca43
+  witness  66575a037c84a926a7a67f953923be8846a26ba3
+Observed:
+  PASS T-116 real-evidence known-pin visibility classifier:
+    27 cases (exit 0).
+  Running verifier directly on real T-115 witness returned:
+    VISIBLE T-116: guest root successfully opened 8/8 known
+    Arcum bpffs LSM link pins after seal; exit code 1.
+  This proves known-pin accessibility by the original PID1
+  (not the later independent T-118 root observer).
+  Combined locally executed Python checks: 67/67 PASS.
+  Local GCC -std=c11 -Wall -Wextra -Werror -pedantic
+  check verified __NR_close_range and UINT_MAX headers compile.
+
+MOCK QEMU AND INTEGRATION
+  Updated tests/disposable-link-runner-test.sh to require
+  ROOT_DISCOVERY_RESULT fresh_exec_process=true.
+  Added two simulated mode-t112 cases:
+    - proc metadata denied, but independently enumerated BPF link
+      or known pinned object visible -> VISIBLE/exit 1
+    - fork-only process where fresh_exec_process=false ->
+      BLOCKED/exit 77, not a valid T-118 adversarial witness
+  Existing T-117 visible and hidden cases remain.
+  tests/run-tests.sh expects 40 source Python checks and
+  14 safe mock-QEMU scenarios. Makefile test-portable executes
+  the Python verifiers, never destructive BPF guest operations.
+  The 14 mock scenarios were configured but NOT run locally;
+  neither entire shell runner nor full native Makefile were run.
+
+SECURITY GATES STILL OPEN
+  - No new executable C guest compiled against full private
+    repository or booted as PID1 on Debian 6.1 for T-118.
+  - No live ROOT_DISCOVERY_RESULT from a fresh exec root observer.
+  - Production KVM-backed broker T-107/T-108 remains NOT RUN.
+  - No proven /proc non-enumeration, unknown-name BPF hiding,
+    reboot survival, kernel-exploit resistance, or hostile
+    outer-host RAM confidentiality.
+  - Do NOT promote classifier successes to a security PASS.
+  - Keep PR #6 DRAFT, main unchanged.
+
+TRUSTED DISPOSABLE QEMU DEBIAN REPRO
+  make bin/arcum-link-retain-guest
+  bash scripts/run-disposable-link-guest.sh \
+    --mode t112 \
+    --kernel /boot/vmlinuz-6.1.0-50-cloud-amd64 \
+    --binary bin/arcum-link-retain-guest \
+    --evidence-dir /tmp/arcum-t118-root-exec-NEW \
+    --accel tcg --disposable-guest-ack
+  Inspect serial.log ROOT_DISCOVERY_RESULT and the independent
+  root-visibility-verification.log. Never execute the destructive
+  harness on a shared/production VPS kernel.

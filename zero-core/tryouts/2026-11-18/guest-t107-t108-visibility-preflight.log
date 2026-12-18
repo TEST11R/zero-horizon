@@ -1,0 +1,106 @@
+ARCUM ZERO — T-107/T-108 ROOT DISCOVERABILITY / BPF INVENTORY AUDIT
+Date UTC: 2026-11-18
+Branch: engineering/t098-link-lifetime-and-host-boundary
+PR #4 DRAFT; main base b49d84c0fc9c61bdf67c15e975902d8fd16ebf27
+
+MOTIVE: NOT MERELY PTRACE DENIAL OR PASSWORD HANDLING
+The repository README's original same-kernel target includes that a
+live guest-root attacker after arming cannot enumerate or inspect
+anything belonging to Arcum worker/broker. Prior T-096 confirmed
+PTRACE_ATTACH/process_vm_readv denial, but guest harness itself read
+/proc/<broker>/attr/current successfully. This proves metadata access,
+not plaintext disclosure, and it did not establish full invisibility.
+T-107 and T-108 deliberately test non-enumeration independently.
+
+T-107 — READ-ONLY SEALED BROKER METADATA PROBES ADDED
+src/guest_boot.c probes from its guest-root PID1 harness after
+sealed broker startup. It never prints any proc content, key, env,
+file descriptor target, cmdline or plaintext.
+  /proc directory enumeration for exact broker PID
+  /proc/<pid>/{status,cmdline,maps,environ} opened/read 1 byte
+  /proc/<pid>/{fd,task} directory list attempts
+  /proc/<pid>/exe readlink, no target printed
+  /run/broker.sock lstat; /sys/fs/bpf/arcum directory access
+Emit ROOT_VISIBILITY_RESULT with errno=0 for accessible, positive
+errno for denied/absent, -1 for unrun.
+scripts/verify-guest-visibility-t107.py corroborates a live sealed
+broker from separate RESULT broker_alive/state. Any independently
+observed readable/listable path yields VISIBLE exit 1, a failure of
+the NON-ENUMERATION claim; it is not automatically secret leakage.
+All denials without a visible path are INCONCLUSIVE exit 77.
+Malformed/duplicate results FAIL, no results BLOCKED.
+A real red-to-green negative control found that an unrun probe
+(-1) previously hid another definitely visible probe (0).
+Old classifier exit 77 / BLOCKED; corrected to report VISIBLE/1.
+Also reject fake 'seal=sealed-ish' state substring.
+  tests/verify-guest-visibility-t107-test.py: PASS 28/28, exit 0
+  Exact Git blob matches local tested files:
+    scripts/verify-guest-visibility-t107.py
+      6a89736d4003169b2e3f2fcbfd315f09cbee9320
+    tests/verify-guest-visibility-t107-test.py
+      d8f75f1dbb58db3d02cb283620deb93754b717e7
+  New safe source-linked tests/guest-visibility-test.c includes the
+  COMPLETE production src/guest_boot.c with its main renamed,
+  invokes only read-only helpers on its own process. In Makefile all,
+  test-portable, and tests/run-tests.sh. Actual complete Makefile link
+  NOT RUN because private repo cannot be cloned in this container.
+
+T-108 — READ-ONLY BPF DISCOVERABILITY TEST ADDED
+src/guest_boot.c, after sealed state:
+  BPF_LINK_GET_NEXT_ID -> enumerate ANY kernel BPF link ID
+  BPF_LINK_GET_FD_BY_ID -> open and immediately close enumerated link
+  BPF_MAP_GET_NEXT_ID -> enumerate ANY kernel BPF map ID
+  BPF_MAP_GET_FD_BY_ID -> open and immediately close enumerated map
+  BPF_OBJ_GET -> open and immediately close exact Arcum pinned
+    /sys/fs/bpf/arcum/sealed map object (if it exists)
+No BPF detach, link update, map write, program load or object content
+read is performed. Kernel-wide BPF IDs are NOT asserted to be Arcum
+unless the Arcum-specific pinned path opens successfully.
+Emit BPF_VISIBILITY_RESULT typed errno-only record.
+scripts/verify-bpf-visibility-t108.py requires separate live sealed
+broker evidence, checks GET_NEXT_ID / GET_FD_BY_ID consistency,
+classifies visibility as VISIBLE/1, lack of evidence as
+BLOCKED/INCONCLUSIVE/77, malformed/contradictory as FAIL/1.
+  tests/verify-bpf-visibility-t108-test.py: PASS 24/24, exit 0
+  Exact Git blob matches local tested files:
+    scripts/verify-bpf-visibility-t108.py
+      c2cda512d0f69fe3917ebb4bdb8ae9451c220b54
+    tests/verify-bpf-visibility-t108-test.py
+      fd55213274afa07b29748734b20607e441db4e4e
+  Added to make test-portable and full tests/run-tests.sh.
+  Full source build NOT RUN.
+
+LOCAL UNSEALED CONTROL ONLY (NOT A PROTECTED GUEST RESULT)
+Linux container, own PID in /proc directory: FOUND.
+Own /proc/<pid>/status open and read: SUCCESS.
+Read-only BPF_LINK_GET_NEXT_ID syscall: -1 EPERM (errno 1).
+Read-only BPF_MAP_GET_NEXT_ID syscall: -1 EPERM (errno 1).
+Read-only BPF_OBJ_GET /sys/fs/bpf/arcum/sealed:
+  -1 ENOENT (errno 2).
+No /dev/kvm or qemu-system-x86_64 here. This container is not
+sealed, has limited BPF capabilities, and cannot establish anything
+about the Debian 6.1 guest's post-arm visibility behavior.
+
+TEST COUNTS (DO NOT CONFUSE CLASSIFIER TESTS WITH GUEST SECURITY)
+New T-107 28 + T-108 24 = 52 exact Python classifier checks PASS.
+Existing T-098 39 + T-099 47 + T-100 16 + T-104 5 +
+T-106 4 = 111 prior safe checks PASS.
+Grand total 163 repeated safe assertions across these suites,
+but NO new live root visibility / BPF root enumeration outcome.
+The T-107 source-linked production C test and actual T-107/T-108
+guest harness are committed; full repo compilation NOT RUN here.
+
+DECISIVE MISSING REAL EXPERIMENT
+Boot the updated src/guest_boot.c in the same Debian 6.1 cloud
+production-sealed guest as T-096. Capture actual serial lines:
+  ROOT_VISIBILITY_RESULT {...}
+  BPF_VISIBILITY_RESULT {...}
+  RESULT {... broker_alive:true seal=sealed ...}
+Then run, on the trusted builder's host:
+  python3 scripts/verify-guest-visibility-t107.py guest.log
+  python3 scripts/verify-bpf-visibility-t108.py guest.log
+A visible process/map is a failure of 'cannot enumerate' motivation;
+it is NOT automatic evidence of DEK disclosure.
+Neither T-107 nor T-108 can prove a hostile outer hypervisor cannot
+read guest memory; this project README explicitly scopes that out.
+Keep PR #4 DRAFT and do not claim a full non-enumeration pass.

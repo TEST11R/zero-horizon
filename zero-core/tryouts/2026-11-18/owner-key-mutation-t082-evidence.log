@@ -1,0 +1,67 @@
+ARCUM ZERO T-082 — CANONICAL OWNER KEY FILE GRAMMAR MUTATION SWEEP
+UTC date: 2026-11-18
+Branch: engineering/t071-sealed-object-and-link-adversary; PR #3 DRAFT
+
+GOAL
+Keep the strict 32-byte canonical lowercase-hex keyfile parser from
+accepting hidden suffix data, uppercase/illegal nibbles, hidden NULs,
+noncanonical byte lengths or malformed LF terminators.
+Every rejected key must also clear the 32-byte caller output buffer.
+
+COMMITTED FILES
+  tests/owner-key-mutation-test.c
+    Git blob c4941ea6e8eca1243de5e9d06d3cc689693d45cc
+  src/owner_keyfile.c (T-081 fix)
+    Git blob d13fd436dff59f9b8c60bd25b39a78a7111325c3
+Local git hash-object for test matched returned GitHub blob SHA.
+Makefile adds the target arcum-owner-key-mutation-test to both "all" and
+"test-portable"; tests/run-tests.sh adds it to full runner.
+
+MUTATION MATRIX — 2,011 test cases PER execution
+  91 lengths 0 through 90: accept exactly 64 bytes or 65 with LF;
+    every other length rejected, key output cleared.
+  1024 lowercase-hex variants: all 16 legal digits in each of 64
+    encoding positions, verify exact decoded 32-byte key.
+  640 illegal byte mutations: 10 forbidden bytes in each of 64
+    encoding positions, verify rejection and zero-on-error.
+  256 hidden suffix mutations: valid 64 hex + LF followed by
+    every possible single byte 0..255, verify reject and clear.
+  TOTAL 91 + 1024 + 640 + 256 = 2011 cases.
+Test creates files under private mkdtemp path and cleans all fixtures.
+
+EXECUTION — Linux 6.18.57 x86_64, GCC 14.2.0 and Clang 17
+ASan+UBSan: -D_GNU_SOURCE -Wall -Wextra -Werror -Wpedantic -std=c11
+  -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined
+  GCC root UID 0: PASS 2011 cases, exit 0, no sanitizer diagnostics
+  GCC nobody UID 65534: PASS 2011 cases, exit 0
+  Clang root UID 0: PASS 2011 cases, exit 0
+  Clang nobody UID 65534: PASS 2011 cases, exit 0
+Non-sanitizer optimized: -O2 -Wall -Wextra -Werror -Wpedantic
+  GCC root UID 0: PASS 2011 cases, exit 0
+  GCC nobody UID 65534: PASS 2011 cases, exit 0
+  Clang root UID 0: PASS 2011 cases, exit 0
+  Clang nobody UID 65534: PASS 2011 cases, exit 0
+TOTAL: 8 successful program executions x 2011 cases = 16,088
+case evaluations across compiler/UID/optimization variants.
+These are repeated executions of 2011 unique mutations, not 16088
+independent unique cases.
+
+PREVIOUS BATCH RUNNING TOTAL
+T-081 log recorded 124 local successful executions (16 normal, four
+adversarial I/O, eight exact blob fixed reader/writer, 96 stress).
+Adding 8 T-082 local program executions gives 132 green local
+executions in the current two-stage batch, plus static analyzer checks.
+
+LIMITATIONS
+- The full complete private repo Makefile command with original arcum.h
+  was not run in this environment. All linked owner-key parser tests
+  used exact production owner_keyfile.c and matching header API.
+- No sealed Debian authenticated OBJECT_RESULT, no live privileged
+  disposable-root BPF link-detach, no Firecracker/jailer.
+- Deterministic parser mutations do not prove host-root confidentiality
+  or ciphertext freshness and are not coverage-guided fuzzing.
+
+VERDICT
+T-082 TEST ADDED and integrated into portable/full test wiring.
+PASS 2011-case mutation grammar in all eight local executions; no production
+parser change needed. PR #3 remains DRAFT.

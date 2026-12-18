@@ -1,0 +1,67 @@
+Arcum Zero T-055 — Landlock exact-file policy and volume object enforcement
+Date: 2026-11-17
+Source: engineering/root-boundary-audit-20261117
+Target: stock Ubuntu 22.04/24.04 and Debian 12 kernels, BPF/secretmem
+not needed for this disposable Landlock path test.
+Actual sandbox: Linux 6.18.57 x86_64, UID 0, C compiler GCC.
+
+Source finding:
+src/broker.c invokes guard_inputs() for each legacy or authenticated
+request and re-hashes g_policy via arcum_sha256_file(g_policy). The
+previous Landlock rules allowed the runtime dir, entire volume parent,
+libraries and executable dir, but did NOT explicitly allow the policy
+file. A policy outside those granted subtrees (e.g. repository
+enforcement/policy.manifest relative to bin/arcum-broker-test) would
+be unreadable after Landlock arm and guard_inputs would call
+halt_now() on the first request. This is a source-level logic finding,
+not a reproduced live-broker incident.
+
+Implemented:
+- arcum_landlock_restrict(runtime, volume, policy) adds an explicit
+  O_PATH|O_NOFOLLOW rule permitting READ_FILE only on the exact regular
+  policy inode. Symlink and non-regular policy rejected.
+- Changes volume access from READ/WRITE across volume PARENT directory
+  (often /tmp) to READ_FILE / WRITE_FILE and, when ABI >= 3,
+  TRUNCATE access on the exact regular encrypted volume inode.
+  Sibling files are not granted; no rename/creation is used by
+  volume_put(), which updates the existing container file in-place.
+  Nonexistent/symlink/nonregular volume path rejected.
+- Both production and lab broker branches pass g_policy.
+- tests/landlock-path-test.c forks a disposable child for confinement;
+  pretests symlink policy and missing volume rejection, then checks
+  exact policy read, denial of policy write/sibling read, exact volume
+  read/write, denial of sibling volume reads/writes.
+- Makefile builds arcum-landlock-path-test and tests/run-tests.sh
+  records PASS/FAIL/BLOCKED without treating an absent kernel API
+  as a successful isolation test.
+
+Local reproducible kernel probe of the same rule principle (not
+full repository-linked test):
+$ gcc -Wall -Wextra -Werror -O2 -std=c11
+    /mnt/data/arcum_work/landlock_inode_probe.c
+    -o /mnt/data/arcum_work/landlock_inode_probe
+Compilation: PASS exit 0.
+$ /mnt/data/arcum_work/landlock_inode_probe
+kernel-primitive-result=BLOCKED (77)
+$ /tmp/landlock_errno
+landlock_abi=-1 errno=38
+The direct landlock_create_ruleset(..., LANDLOCK_CREATE_RULESET_VERSION)
+returned ENOSYS. Thus no Landlock rule could be installed and no
+real-kernel enforcement test was performed here. The standalone
+kernel probe does not test/compile the exact linked repository function.
+
+Verdict:
+- Source fix and repo test harness: IMPLEMENTED.
+- Standalone C kernel probe compilation: PASS.
+- Actual Landlock file isolation and negative kernel checks: BLOCKED
+  (ENOSYS on this container).
+- Actual broker after sandbox and make test-auth-lab: NOT RUN.
+No claim of host-root kernel enforcement. The kernel and privileged
+production broker limitations remain as in the README threat model.
+
+Cause/cure: policy rehash after Landlock requires explicit policy read
+allowance. Broad volume parent access was unnecessary object-level
+authority; restrict to exact volume inode. Validate on a supported
+kernel with Landlock enabled and capture both positive and negative
+file-access checks. Do not report a full production PASS until BPF
+LSM link-detachment/AppArmor/VM checks also pass.

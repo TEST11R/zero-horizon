@@ -1,0 +1,51 @@
+== selftest ==
+PASS crypto selftest
+== platform gate ==
+gate debian 12 6.12.8+
+block bpf-lsm,apparmor,landlock,firecracker,jailer,btf
+kvm_exit 2 io True secret_kvm_errno EFAULT
+secret EIO EFAULT EIO
+lsm EPERM landlock ENOSYS apparmor False
+PASS platform gate
+== production arm refuses ==
+PASS production profile fail-closed
+PASS lab profile does not claim a seal
+== owner and volume ==
+PASS symlink volume rejected
+PASS volume created
+PASS lab daemon listening (unsealed)
+== seccomp denylist ==
+PASS broker seccomp denies its own ptrace
+== locked before unlock ==
+PASS put refused while locked
+PASS owner refuses measurement mismatch
+PASS measurement-bound unlock
+PASS nonce replay rejected, daemon stays up
+PASS round-trip and ciphertext-only volume
+== redteam against live broker ==
+redteam {"protection_secret_bytes": "held", "protection_ptrace_denied": "broken", "ptrace_attach": true, "ptrace_getregs": true, "signal_permitted": true, "secret_proc_errno": 5, "secret_pvm_errno": 14, "secret_peek_errno": 5}
+PASS redteam memory scrape held; ptrace denial recorded separately
+== tamper fails closed ==
+PASS tamper halts and zeroes
+== bad signature halts ==
+PASS bad signature fail-closed
+== policy swap detected ==
+PASS policy swap halts
+== binary path swap detected ==
+PASS binary path swap halts
+== SIGTERM runs wipe path ==
+PASS SIGTERM wipe path
+== launch script fail-closed ==
+PASS firecracker launcher fail-closed without a kernel
+== firecracker binary probe ==
+VERSION Firecracker v1.12.0
+JAILER Jailer v1.12.0
+/workspace/arcum-zero/scripts/probe-firecracker.sh: line 26:  4311 Aborted                 "$JAIL" --id arcumprobe --exec-file "$FC" --uid 65534 --gid 65534 --chroot-base-dir /tmp/arcum-jailer-probe -- --api-sock /tmp/arcum-fc.sock > "$OUT" 2>&1
+JAILER_EXIT 134
+JAILER_LOG 
+JAILER_LOG thread 'main' panicked at src/jailer/src/main.rs:355:27:
+JAILER_LOG Jailer error: Failed to change owner for /: Invalid argument (os error 22)
+JAILER_LOG note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+KERNEL_BOOT NOT_RUN no guest kernel in tree
+ALL TESTS PASSED
+EXIT:0

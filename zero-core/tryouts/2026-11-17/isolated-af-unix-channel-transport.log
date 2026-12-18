@@ -1,0 +1,36 @@
+Arcum Zero T-044 — AF_UNIX encrypted binary transport smoke and adversarial checks
+Date: 2026-11-17
+System: ChatGPT container, Linux 6.18.57 x86_64, UID 0
+Toolchain: GCC 14.2.0 with -Wall -Wextra -Werror -O1 -g
+           -fsanitize=undefined -fno-omit-frame-pointer -std=c11
+Crypto: OpenSSL 3.5.5 AES-256-GCM, SHA256 and HKDF-equivalent EVP/HMAC shims.
+Code: Isolated source-equivalent local versions of src/channel_socket.c,
+      src/channel_frame.c, test/channel-socket-test.c with shim.
+      NOT a full Github repo build or actual production broker.
+
+Test:
+$ gcc -Wall -Wextra -Werror -O1 -g -fsanitize=undefined      -fno-omit-frame-pointer -std=c11 -I.      channel_socket.c channel_frame.c channel_frame_crypto_shim.c      channel_socket_test.c -lcrypto -o channel_socket_test
+$ ./channel_socket_test
+PASS authenticated AF_UNIX frame transport: two-way, partial, truncated, oversized, tampered
+exit 0; no UBSan diagnostics.
+
+Positive controls:
+- Real AF_UNIX SOCK_STREAM socketpair sends encrypted GET, peer decrypts.
+- Peer encrypts response, owner decrypts.
+- Authenticated empty frame accepted with plaintext length 0.
+- A frame written in 3 / 10 / remainder byte chunks is fully reassembled.
+
+Negative controls:
+- Sender writes a partial header then shuts down; receiver returns error
+  and invalidates its entire channel key state.
+- Sender supplies an oversized 32-bit length; receiver rejects before
+  allocating the claimed body and destroys session state.
+- Sender modifies the GCM tag; receiver rejects and destroys session.
+
+Security scope:
+PASS for this local transport primitive and listed tests only.
+No actual Arcum broker/owner RPC integration, pre-pinned broker
+identity provisioning, live root socket attack, kernel BPF LSM
+or Firecracker security claim. The module is intentionally not compiled
+into production broker, and the production channel readiness gate stays
+false. The caller must close the socket after any transport failure.
