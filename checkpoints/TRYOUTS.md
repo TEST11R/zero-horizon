@@ -294,3 +294,20 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the observed post-reap PIDFD lookup behavior on this exact kernel and probe path.
 - **Does not prove:** PID reuse resistance, exact storage-object reclamation timing, all task_free/exit races, failed-fork cleanup, concurrent supervisor semantics or production lifecycle qualification. ZH-015 remains PARTIAL.
 - **Safety boundary:** all BPF map creation, verifier and LSM attachment occurred in the disposable QEMU guest. No ordinary-host BPF hook or production Zero arming was used.
+
+
+## ZH-T029 — numeric PID reuse with retained old PIDFD (2026-12-19)
+
+- **Type:** disposable-kernel PID identity and TASK_STORAGE runtime test; not production integration.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, Canonical package 7.0.0-1017.21~24.04.1; QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Test correction:** lowering kernel.pid_max caps the allocatable PID range but does not reset the allocator cursor. The harness now sets pid_max=301, advances through the range until PID 300 is allocated, retains that task's PIDFD, verifies its task-storage lookup becomes ENOENT after exit/reaping, then forks again and observes PID 300 reused by a distinct live task.
+- **Observed:** new PID 300's PIDFD resolves the new 0x5a17 task-storage marker. The retained old PIDFD still returns ENOENT; pidfd_send_signal(old_pidfd, 0) returns ESRCH while pidfd_send_signal(new_pidfd, 0) succeeds. Guest pid_max is restored to 32768 before the rest of the probe continues.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed the complete ZH-T027 and ZH-T028 test matrix plus numeric PID 300 reuse. Each boot allocated PID 300 on scan allocation 215, reaped it, then immediately observed a distinct child reusing PID 300. No workqueue worker-creation warning was observed.
+- **Final probe binary SHA256:** 2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** 815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 2b405202a6c33240f2c4b38c4690cc8c8989182ac0103ac84af255ec83d78f6f; run 2 85be1eb805d871cab018d675381ea7284b55885d85e4e440365d9487ee3182cb; run 3 f6164369811f765bc13f3d67bacb229cd7c289550bebe8bd1eb38224d49e6f24. Compressed with gzip -n -9: run 1 3777b8befaaa421ef08d4c8fac94961910adf3210204780c58c7a7635fe46dcb; run 2 e1adfd9a366b82d3e97ab103bc355eae6ed3211981ac68fff522929029291118; run 3 d86bb780a57cf7c5793bddb537daf2f40429c6968420425130a6ee42a1f6612d.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-pid-reuse-run-{1,2,3}.serial.log.gz.
+- **Static checks:** strict static AArch64 build, GCC -fanalyzer -fsyntax-only, x86-64 -Werror compile-only, inspect-only BTF mode and git diff --check passed.
+- **Verdict:** PASS for numeric PID reuse identity isolation through retained PIDFD lookup and pidfd_send_signal(0) on this exact kernel and test path. This is not a proof of exact task-storage backing-memory reclamation or all task_free/exit races. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier execution, LSM attachment, PID range manipulation and process tests occurred inside disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.

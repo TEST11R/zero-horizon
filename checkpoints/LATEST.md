@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-006
+# Zero-Horizon Checkpoint — ZH-CP-007
 
-**Date:** 2026-12-18
+**Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** extend the disposable Oracle 1017 task-storage admission proof with post-reap PIDFD lookup/lifetime evidence.
-**Stage:** **PARTIAL — task_alloc one-shot permit and post-reap PIDFD lookup proofs passed in an exact Oracle 1017 QEMU guest; production group admission, measured exec and recovery remain open.**
+**Scope:** extend the disposable Oracle 1017 task-storage admission proof with deterministic numeric PID reuse and retained PIDFD identity evidence.
+**Stage:** **PARTIAL — task_alloc one-shot permit, post-reap lookup and numeric PID 300 reuse/PIDFD identity proofs passed in three fresh exact Oracle 1017 QEMU boots; production group admission, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -131,8 +131,9 @@ production Zero Core.
 1. Extend kernel-path coverage: remaining relevant clone flags, clone
    failure paths and any task creation path not yet shown to invoke the
    tested LSM hook before user code.
-2. Verify task-storage cleanup on task exit/free, PID reuse, stale PIDFD
-   behavior, fork allocation failure and the task_free/exit race.
+2. Verify task-storage cleanup on task exit/free, broader PID namespace reuse,
+   fork allocation failure and the task_free/exit race. ZH-T029 now proves the
+   tested numeric PID 300 reuse case remains isolated by retained PIDFD identity.
 3. Add concurrency tests and decide whether the supervisor must be enforced
    single-threaded. The first pilot remains single-threaded until concurrent
    permit semantics are proven.
@@ -276,3 +277,47 @@ This proves the observed lookup result after child exit and reaping; it does
 not prove exact task-storage backing-memory reclamation timing, PID reuse,
 task_free/exit races, failed-fork cleanup or production recovery. ZH-015
 remains PARTIAL.
+
+
+## 12. ZH-CP-007 — numeric PID reuse and retained PIDFD identity
+
+The disposable Oracle 1017 probe now deterministically reuses a numeric PID.
+The earlier test attempted to reuse PID 83, which was not the correct target
+for a bounded allocator-wrap test. The corrected harness narrows the guest
+kernel.pid_max to 301, advances the allocator to PID 300, retains the old
+task's PIDFD, lets the child exit and be reaped, then forks a new task and
+observes PID 300 reused by that distinct task.
+
+### Runtime result
+
+- Three consecutive fresh QEMU 8.2.2 TCG boots passed the full ZH-T027 and
+  ZH-T028 matrix plus the numeric PID reuse test.
+- Each run allocated PID 300 on scan allocation 215, reaped it, and observed
+  the next task receive PID 300.
+- The new PIDFD resolved the new task's 0x5a17 TASK_STORAGE marker.
+- Lookup through the retained old PIDFD continued to return ENOENT after the
+  numeric PID had been reused.
+- pidfd_send_signal(old_pidfd, 0) returned ESRCH; the same liveness check
+  through the new PIDFD succeeded.
+- The guest pid_max was restored to 32768 before the remainder of the probe
+  ran. No workqueue worker-creation warning was observed.
+- Probe binary SHA256:
+  2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
+- Initramfs SHA256:
+  815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
+- Kernel Image SHA256 remains
+  1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- Compressed serial captures and uncompressed/compressed hashes are recorded
+  in checkpoints/TRYOUTS.md under ZH-T029.
+
+### Qualification limits
+
+This proves the observed PIDFD/task-storage identity behavior for the
+specific numeric PID 300 reuse sequence on the exact Oracle 1017 kernel and
+tested guest setup. It does not prove exact task-storage backing-memory
+reclamation timing, every task_free/exit interleaving, PID namespace variants,
+failed-fork cleanup, concurrent supervisor issuance, or production recovery.
+The BPF probe remains separate from zero-core/src/seal.c.
+
+ZH-015 remains PARTIAL. No production Zero integration, protected Mini
+Horizon launch, host BPF attachment, production arming or deployment occurred.

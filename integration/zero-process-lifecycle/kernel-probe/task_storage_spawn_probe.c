@@ -599,8 +599,14 @@ static void zh_untracked_worker_cleanup(struct zh_untracked_worker *worker)
     worker->result_fd = -1;
 }
 
-static int zh_spawn_and_check(int map_fd)
+static int zh_spawn_and_check(int map_fd, int *retained_pidfd_out,
+                              pid_t *retired_pid_out)
 {
+    if (retained_pidfd_out)
+        *retained_pidfd_out = -1;
+    if (retired_pid_out)
+        *retired_pid_out = -1;
+
     int status_pipe[2];
     if (pipe(status_pipe) != 0) {
         fprintf(stderr, "pipe for child self-check: %s\n", strerror(errno));
@@ -683,9 +689,322 @@ static int zh_spawn_and_check(int map_fd)
         return -1;
     }
     puts("PASS: task-storage lookup returns ENOENT after child exit and reaping");
+
+    if (retired_pid_out)
+        *retired_pid_out = child;
+    if (retained_pidfd_out)
+        *retained_pidfd_out = child_pidfd;
+    else
+        close(child_pidfd);
     return 0;
 }
 
+
+static int zh_read_pid_max(void)
+{
+    char buffer[64] = {};
+    int fd = open("/proc/sys/kernel/pid_max", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t count;
+    do {
+        count = read(fd, buffer, sizeof(buffer) - 1);
+    } while (count < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (count <= 0) {
+        errno = count == 0 ? EIO : saved;
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(buffer, &end, 10);
+    if (errno || end == buffer || value < 301 || value > 4194304) {
+        errno = EINVAL;
+        return -1;
+    }
+    return (int)value;
+}
+
+
+static int zh_write_pid_max(int value)
+{
+    char buffer[32];
+    int length = snprintf(buffer, sizeof(buffer), "%d\n", value);
+    if (length <= 0 || (size_t)length >= sizeof(buffer)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = open("/proc/sys/kernel/pid_max", O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t count;
+    do {
+        count = write(fd, buffer, (size_t)length);
+    } while (count < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (count != length) {
+        errno = count < 0 ? saved : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+
+static int zh_test_pid_reuse(int map_fd, int self_pidfd)
+{
+    const int narrowed_pid_max = 301;
+    const pid_t reusable_pid = 300;
+    int original_pid_max = zh_read_pid_max();
+    int old_pidfd = -1;
+    int new_pidfd = -1;
+    int result = -1;
+
+    if (original_pid_max < 0) {
+        fprintf(stderr, "read guest pid_max: %s\n", strerror(errno));
+        return -1;
+    }
+    printf("PID_REUSE_BEGIN target_pid=%ld original_pid_max=%d narrowed_pid_max=%d\n",
+           (long)reusable_pid, original_pid_max, narrowed_pid_max);
+    if (zh_write_pid_max(narrowed_pid_max) != 0) {
+        fprintf(stderr, "narrow guest pid_max: %s\n", strerror(errno));
+        return -1;
+    }
+    int effective_pid_max = zh_read_pid_max();
+    printf("PID_REUSE_CONFIG requested_pid_max=%d effective_pid_max=%d\n",
+           narrowed_pid_max, effective_pid_max);
+    if (effective_pid_max != narrowed_pid_max) {
+        fprintf(stderr, "guest pid_max read-back mismatch\n");
+        goto restore;
+    }
+
+    for (int attempt = 0; attempt < 400; attempt++) {
+        if (zh_update_pidfd(map_fd, self_pidfd, ZH_PERMIT_AVAILABLE) != 0) {
+            fprintf(stderr, "re-arm supervisor permit at PID allocation %d: %s\n",
+                    attempt + 1, strerror(errno));
+            goto restore;
+        }
+
+        int gate[2] = {-1, -1};
+        if (pipe(gate) != 0) {
+            fprintf(stderr, "PID reuse gate pipe: %s\n", strerror(errno));
+            goto restore;
+        }
+        pid_t child = fork();
+        if (child < 0) {
+            fprintf(stderr, "fork at PID allocation %d: %s\n",
+                    attempt + 1, strerror(errno));
+            close(gate[0]);
+            close(gate[1]);
+            goto restore;
+        }
+        if (child == 0) {
+            close(gate[1]);
+            char token = 0;
+            ssize_t count;
+            do {
+                count = read(gate[0], &token, sizeof(token));
+            } while (count < 0 && errno == EINTR);
+            close(gate[0]);
+            _exit(0);
+        }
+        close(gate[0]);
+
+        if (child != reusable_pid) {
+            close(gate[1]);
+            int status = 0;
+            pid_t waited;
+            do {
+                waited = waitpid(child, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "intermediate PID %ld did not reap cleanly\n",
+                        (long)child);
+                goto restore;
+            }
+            if (attempt < 3 || (attempt + 1) % 50 == 0)
+                printf("PID_REUSE_SCAN allocation=%d pid=%ld\n",
+                       attempt + 1, (long)child);
+            continue;
+        }
+
+        printf("PID_REUSE_RETIRED_CANDIDATE pid=%ld allocation=%d\n",
+               (long)child, attempt + 1);
+        old_pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+        if (old_pidfd < 0) {
+            fprintf(stderr, "pidfd_open retired PID: %s\n", strerror(errno));
+            close(gate[1]);
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+            goto restore;
+        }
+        int marker = -1;
+        if (zh_lookup_pidfd(map_fd, old_pidfd, &marker) != 0 ||
+            marker != ZH_MAGIC_CHILD) {
+            fprintf(stderr, "retired candidate marker mismatch: value=0x%x errno=%s\n",
+                    marker, strerror(errno));
+            close(gate[1]);
+            kill(child, SIGKILL);
+            waitpid(child, NULL, 0);
+            goto restore;
+        }
+        char token = 'G';
+        ssize_t wrote;
+        do {
+            wrote = write(gate[1], &token, sizeof(token));
+        } while (wrote < 0 && errno == EINTR);
+        close(gate[1]);
+        int status = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(child, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (wrote != (ssize_t)sizeof(token) || waited != child ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "retired PID 300 child did not exit/reap cleanly\n");
+            goto restore;
+        }
+        int stale_value = -1;
+        errno = 0;
+        int old_lookup_rc = zh_lookup_pidfd(map_fd, old_pidfd, &stale_value);
+        if (old_lookup_rc == 0 || errno != ENOENT) {
+            fprintf(stderr, "retired PIDFD expected ENOENT before reuse: rc=%d errno=%d value=0x%x\n",
+                    old_lookup_rc, errno, stale_value);
+            goto restore;
+        }
+        puts("PASS: PID 300 task-storage lookup returns ENOENT after exit and reaping");
+        break;
+    }
+
+    if (old_pidfd < 0) {
+        fprintf(stderr, "PID 300 was not allocated within the bounded scan\n");
+        goto restore;
+    }
+
+    if (zh_update_pidfd(map_fd, self_pidfd, ZH_PERMIT_AVAILABLE) != 0) {
+        fprintf(stderr, "re-arm supervisor for PID 300 reuse: %s\n", strerror(errno));
+        goto restore;
+    }
+    int gate[2] = {-1, -1};
+    if (pipe(gate) != 0) {
+        fprintf(stderr, "reused PID gate pipe: %s\n", strerror(errno));
+        goto restore;
+    }
+    pid_t reused_child = fork();
+    if (reused_child < 0) {
+        fprintf(stderr, "fork to reuse PID 300: %s\n", strerror(errno));
+        close(gate[0]);
+        close(gate[1]);
+        goto restore;
+    }
+    if (reused_child == 0) {
+        close(gate[1]);
+        char token = 0;
+        ssize_t count;
+        do {
+            count = read(gate[0], &token, sizeof(token));
+        } while (count < 0 && errno == EINTR);
+        close(gate[0]);
+        _exit(0);
+    }
+    close(gate[0]);
+    printf("PID_REUSE_NEW_TASK pid=%ld\n", (long)reused_child);
+    if (reused_child != reusable_pid) {
+        fprintf(stderr, "expected reused PID 300, got %ld\n", (long)reused_child);
+        close(gate[1]);
+        kill(reused_child, SIGKILL);
+        waitpid(reused_child, NULL, 0);
+        goto restore;
+    }
+
+    new_pidfd = (int)syscall(SYS_pidfd_open, reused_child, 0);
+    if (new_pidfd < 0) {
+        fprintf(stderr, "pidfd_open reused PID 300: %s\n", strerror(errno));
+        close(gate[1]);
+        kill(reused_child, SIGKILL);
+        waitpid(reused_child, NULL, 0);
+        goto restore;
+    }
+    int new_value = -1;
+    if (zh_lookup_pidfd(map_fd, new_pidfd, &new_value) != 0 ||
+        new_value != ZH_MAGIC_CHILD) {
+        fprintf(stderr, "new PIDFD marker mismatch: value=0x%x errno=%s\n",
+                new_value, strerror(errno));
+        close(gate[1]);
+        kill(reused_child, SIGKILL);
+        waitpid(reused_child, NULL, 0);
+        goto restore;
+    }
+
+    int stale_value = -1;
+    errno = 0;
+    int old_lookup_rc = zh_lookup_pidfd(map_fd, old_pidfd, &stale_value);
+    int old_lookup_errno = errno;
+    if (old_lookup_rc == 0 || old_lookup_errno != ENOENT) {
+        fprintf(stderr, "old PIDFD resolved after numeric PID reuse: rc=%d errno=%d value=0x%x\n",
+                old_lookup_rc, old_lookup_errno, stale_value);
+        close(gate[1]);
+        kill(reused_child, SIGKILL);
+        waitpid(reused_child, NULL, 0);
+        goto restore;
+    }
+    errno = 0;
+    long old_signal_rc = syscall(SYS_pidfd_send_signal, old_pidfd, 0, NULL, 0);
+    int old_signal_errno = errno;
+    if (old_signal_rc == 0 || old_signal_errno != ESRCH) {
+        fprintf(stderr, "old PIDFD signal-0 expected ESRCH: rc=%ld errno=%d\n",
+                old_signal_rc, old_signal_errno);
+        close(gate[1]);
+        kill(reused_child, SIGKILL);
+        waitpid(reused_child, NULL, 0);
+        goto restore;
+    }
+    if (syscall(SYS_pidfd_send_signal, new_pidfd, 0, NULL, 0) != 0) {
+        fprintf(stderr, "new PIDFD signal-0 liveness check failed: %s\n",
+                strerror(errno));
+        close(gate[1]);
+        kill(reused_child, SIGKILL);
+        waitpid(reused_child, NULL, 0);
+        goto restore;
+    }
+
+    char token = 'G';
+    ssize_t wrote;
+    do {
+        wrote = write(gate[1], &token, sizeof(token));
+    } while (wrote < 0 && errno == EINTR);
+    close(gate[1]);
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(reused_child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (wrote != (ssize_t)sizeof(token) || waited != reused_child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "reused PID 300 child did not exit/reap cleanly\n");
+        goto restore;
+    }
+
+    puts("PASS: numeric PID 300 was reused by a distinct task");
+    puts("PASS: fresh PIDFD resolves the new task-storage marker while retained old PIDFD remains ENOENT");
+    puts("PASS: pidfd_send_signal(0) returns ESRCH for old PIDFD and succeeds for new PIDFD");
+    result = 0;
+
+restore:
+    if (new_pidfd >= 0)
+        close(new_pidfd);
+    if (old_pidfd >= 0)
+        close(old_pidfd);
+    if (zh_write_pid_max(original_pid_max) != 0) {
+        fprintf(stderr, "restore guest pid_max to %d failed: %s\n",
+                original_pid_max, strerror(errno));
+        result = -1;
+    } else if (result == 0) {
+        puts("PASS: guest pid_max restored after isolated PID reuse test");
+    }
+    return result;
+}
 
 static int zh_expect_clone3_denied(void)
 {
@@ -835,6 +1154,8 @@ int main(int argc, char **argv)
     int program_fd = -1;
     int link_fd = -1;
     int self_pidfd = -1;
+    int retired_child_pidfd = -1;
+    pid_t retired_child_pid = -1;
     int rc = 1;
     struct zh_untracked_worker untracked = {
         .pid = -1, .command_fd = -1, .result_fd = -1
@@ -931,7 +1252,8 @@ int main(int argc, char **argv)
     if (zh_untracked_worker_run(&untracked) != 0)
         goto out;
 
-    if (zh_spawn_and_check(map_fd) != 0)
+    if (zh_spawn_and_check(map_fd, &retired_child_pidfd,
+                           &retired_child_pid) != 0)
         goto out;
 
     readback = -1;
@@ -967,6 +1289,13 @@ int main(int argc, char **argv)
         zh_expect_clone_thread_denied() != 0)
         goto out;
 
+    if (zh_test_pid_reuse(map_fd, self_pidfd) != 0)
+        goto out;
+    if (retired_child_pidfd >= 0) {
+        close(retired_child_pidfd);
+        retired_child_pidfd = -1;
+    }
+
     permit = ZH_PERMIT_AVAILABLE;
     if (zh_update_pidfd(map_fd, self_pidfd, permit) != 0) {
         fprintf(stderr, "re-arm permit through pidfd map update: %s\n", strerror(errno));
@@ -974,7 +1303,7 @@ int main(int argc, char **argv)
     }
     puts("PASS: supervisor re-armed its one-shot permit through pidfd map update");
 
-    if (zh_spawn_and_check(map_fd) != 0)
+    if (zh_spawn_and_check(map_fd, NULL, NULL) != 0)
         goto out;
     readback = -1;
     if (zh_lookup_pidfd(map_fd, self_pidfd, &readback) != 0 ||
@@ -994,6 +1323,8 @@ out:
         close(link_fd);
     if (program_fd >= 0)
         close(program_fd);
+    if (retired_child_pidfd >= 0)
+        close(retired_child_pidfd);
     if (self_pidfd >= 0)
         close(self_pidfd);
     if (map_fd >= 0)

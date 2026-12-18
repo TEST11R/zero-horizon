@@ -398,3 +398,21 @@ section 8 above: typed group identity, authenticated permit custody, full
 task-creation coverage, task-storage lifetime, ptrace/task_kill, measured
 immutable exec, atomic multi-member seal/commit and crash/reboot recovery.
 Protected Mini Horizon composition remains gated until those criteria pass.
+
+
+---
+
+## 13. ZH-CP-007 — numeric PID reuse identity proof (2026-12-19)
+
+- Worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
+- Branch: work/zero-lifecycle-b5a2fe6
+- Base: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
+- New test: integration/zero-process-lifecycle/kernel-probe/task_storage_spawn_probe.c
+- Evidence: checkpoints/TRYOUTS.md (ZH-T029), checkpoints/LATEST.md (ZH-CP-007), docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md section 13, and kernel-probe/README.md.
+- Result: three fresh exact Oracle 1017 QEMU TCG boots passed numeric PID 300 retirement/reuse. Old PIDFD TASK_STORAGE lookup remained ENOENT and old pidfd signal-0 returned ESRCH; fresh PIDFD resolved the new task's marker and signal-0 succeeded. The guest pid_max was restored after the test.
+- Probe binary SHA256: 2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
+- Initramfs SHA256: 815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
+- Limit: this does not establish exact task-storage memory reclamation timing or every task_free/exit race. ZH-015 remains PARTIAL.
+- Safety: only the disposable QEMU guest created BPF maps/programs or attached the BPF LSM hook. No production Zero arming, broker startup, host policy change, service install, Mini Horizon launch or deployment.
+- Git: implementation and evidence are local only until the focused commit is made; no push has been attempted. The shared /data/zero-horizon checkout remains untouched.
+- Next gate: inspect the complete diff, run the full local lifecycle test suite and final strict/static checks, commit the focused CP-007 change, then continue with task_free/exit races and typed authenticated group records. Do not close ZH-015 or begin protected Mini Horizon composition.

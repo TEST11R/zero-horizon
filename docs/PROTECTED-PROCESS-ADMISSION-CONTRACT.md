@@ -611,3 +611,36 @@ broker startup or production Zero arming. The ordinary era host was used
 only to build the static test binary and read its BTF in inspect-only mode;
 all BPF map creation, program loading, verifier execution, link attachment and
 process tests occurred in the QEMU guest.
+
+
+## 13. Numeric PID reuse and retained PIDFD identity — ZH-T029
+
+A follow-on disposable-kernel test now exercises actual numeric PID reuse
+rather than relying only on the post-reap PIDFD lookup result.
+
+The guest sets kernel.pid_max to 301. Because this caps the PID range but
+does not reset the allocator cursor, the harness creates and reaps tasks until
+PID 300 is allocated. It retains that task's PIDFD, verifies its TASK_STORAGE
+marker while alive, allows it to exit, reaps it, and confirms the old PIDFD
+lookup returns ENOENT. It then creates another task and observes numeric PID
+300 reused by that distinct task.
+
+On the new task, a fresh PIDFD resolves the new 0x5a17 marker. The retained
+old PIDFD still returns ENOENT. pidfd_send_signal(old_pidfd, 0) returns
+ESRCH, while the same liveness check on the new PIDFD succeeds. The guest
+restores pid_max to 32768 before continuing the rest of the probe.
+
+This complete matrix passed in three consecutive fresh QEMU TCG boots of the
+exact Oracle 7.0.0-1017.21~24.04.1 AArch64 kernel. Probe binary SHA256:
+2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
+Initramfs SHA256:
+815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
+Exact serial capture hashes and paths are recorded in ZH-T029 in
+checkpoints/TRYOUTS.md.
+
+This proves the tested numeric PID 300 reuse sequence remains isolated by
+retained PIDFD identity for TASK_STORAGE lookup and signal-0 behavior. It
+does not prove exact backing-memory reclamation timing, all task_free/exit
+interleavings, PID namespace variants, failed-fork cleanup or production
+supervisor lifecycle behavior. The probe remains separate from
+zero-core/src/seal.c; ZH-015 remains PARTIAL.

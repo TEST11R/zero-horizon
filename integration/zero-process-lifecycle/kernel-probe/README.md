@@ -33,6 +33,10 @@ The userspace harness checks:
 - that tagged workload cannot create a descendant;
 - after the child exits and is reaped, lookup through its still-open PIDFD
   returns ENOENT rather than exposing the old task-storage marker;
+- with guest pid_max narrowed to 301, PID 300 is allocated, retired and
+  reallocated to a distinct task; the retained old PIDFD remains ENOENT and
+  pidfd_send_signal(0) returns ESRCH, while the fresh PIDFD resolves the new
+  task-storage marker and passes its liveness check;
 - the consumed supervisor cannot fork, use legacy clone with or without
   CLONE_PARENT, use clone3, call vfork, or create a CLONE_THREAD thread;
 - re-arming the supervisor permits exactly one more child.
@@ -43,16 +47,17 @@ The guest boots the exact Canonical Oracle kernel image matching the host:
 7.0.0-1017-oracle, package 7.0.0-1017.21~24.04.1, under QEMU 8.2.2
 AArch64 TCG (virt, GICv3, 2 CPUs, 1 GiB RAM). It reports BPF LSM active and
 /sys/kernel/btf/vmlinux present. The ZH-T027 admission probe passed in three consecutive fresh guest boots.
-A follow-on build adding the post-reap PIDFD lookup check also passed in three
-consecutive fresh boots (ZH-T028). Raw serial captures are preserved byte-exact
-as gzip files under results/. Their hashes are listed in
-checkpoints/TRYOUTS.md (ZH-T027 and ZH-T028); gzip uses -n -9 without timestamp
-metadata.
+A follow-on build adding the post-reap PIDFD lookup check passed in three
+consecutive fresh boots (ZH-T028). The next build also forced numeric PID 300
+reuse and passed the old-versus-new PIDFD identity checks in three consecutive
+fresh boots (ZH-T029). Raw serial captures are preserved byte-exact as gzip
+files under results/. Their hashes are listed in checkpoints/TRYOUTS.md; gzip
+uses -n -9 without timestamp metadata.
 
-The lifetime-test build SHA256 is
-333aae7e5297fe560ed579c18838ba5c203c8b4ac608767fd09a78504f21442b.
+The ZH-T029 probe binary SHA256 is
+2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
 The corresponding initramfs SHA256 is
-2c56cd18b2d2c1f4f8bdfa9483e3f7142ff8b2542dc87305bc664f8750c8f715.
+815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
 
 Build on an AArch64 host with a static libc toolchain:
 
@@ -67,11 +72,13 @@ No BPF map, program or hook is created on the ordinary host.
 
 A PASS proves this mechanism only for the tested Oracle 1017 kernel build and
 the tested task-creation paths. It does not prove every possible clone flag or
-creation mechanism, concurrent multi-threaded supervisor issuance, PID reuse,
-exact task-storage backing-memory reclamation timing or all task_free/exit
-races, group-wide atomic seal/commit, immutable measured exec, ptrace/task-kill
+creation mechanism, concurrent multi-threaded supervisor issuance, exact
+task-storage backing-memory reclamation timing or all task_free/exit races,
+group-wide atomic seal/commit, immutable measured exec, ptrace/task-kill
 policy integration, crash/reboot recovery, hostile-root resistance or
-production integration.
+production integration. The PID-reuse result is limited to the tested PIDFD
+lookup and signal-0 behavior on this exact kernel; it is not a proof of every
+PID allocator namespace or task-free interleaving.
 
 The prototype uses only a 32-bit demonstration value, not a production group
 identifier, generation, member role, app scope or policy epoch. Untracked
