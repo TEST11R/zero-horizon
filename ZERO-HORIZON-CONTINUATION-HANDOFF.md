@@ -245,3 +245,19 @@ First synchronize and inspect the current Arcum Zero source. Then:
 If a dependency is blocked, continue independent safe work and state the exact blocker. Do not claim the full integration is complete because the import, template or local test suite passes.
 
 **North-star outcome:** Arcum Zero remains the protected execution/security platform; Mini Horizon V2 becomes its embedded local capability and application runtime; the V2-owned app template lets independent applications begin from a common starter; Arcum Horizon remains a separate standalone remote-workforce application connected only through future qualified interfaces.
+
+
+---
+
+## 9. Local checkpoint and milestone discipline
+
+The top-level Zero-Horizon tracking files are now the current coordination source:
+
+- `MILESTONES.md` — cross-project Zero-Horizon milestone register (ZH-000 onward).
+- `checkpoints/LATEST.md` — current top-level project checkpoint and measurable next checkpoint.
+- `checkpoints/TRYOUTS.md` — actual local test/tryout evidence, with explicit limits.
+- `components/mini-horizon/ROADMAP.md` — detailed Mini Horizon component milestones only.
+
+At the start of every builder session, read all applicable tracking files and synchronize the branch. At the end of every meaningful implementation slice, append evidence to the tryout ledger, update the latest checkpoint, and change milestone status only when its exit criteria have passed. Do not rewrite historic evidence.
+
+Arcum Horizon remains an external standalone repository. This workspace may record its future interface dependency, but must not copy its source tree into Zero-Horizon.
