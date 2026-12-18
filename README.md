@@ -16,3 +16,7 @@ Mini Horizon V2 has been imported under `components/mini-horizon/` from `impleme
 The source import is complete; runtime integration with Zero Core, authenticated authority wiring, provider isolation qualification, and end-to-end qualification remain separate engineering work. The original Mini Horizon V2 repository remains untouched as the upstream reference during migration.
 
 Upstream source: https://github.com/TEST11R/mini-horizon-v2
+
+## Continuation handoff
+
+Read [ZERO-HORIZON-CONTINUATION-HANDOFF.md](ZERO-HORIZON-CONTINUATION-HANDOFF.md) before continuing cross-repository integration. It records the verified workspace state, roadmap gates, external project checkpoints, and builder instructions.
