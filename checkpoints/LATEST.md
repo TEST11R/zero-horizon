@@ -3,6 +3,8 @@
 **Date:** 2026-12-18
 **Workspace:** /data/zero-horizon
 **Branch:** integration/mini-horizon-v2-import
+**ZH-001 inventory/ADR commit:** cc77be6f95fb34ac925d94eec4e30e2573840376
+**Pinned Arcum Zero source:** 8a64fd0e32a9c4b662737024da987b9be4aecc66
 **Stage:** **PARTIAL — upstream Arcum Zero source inventory and trust-boundary assessment complete; local checkout/build still blocked.**
 
 ## Completed in this checkpoint
@@ -16,6 +18,7 @@
 - Confirmed Mini Horizon V2 currently offers an in-process Rust LocalRuntime / LocalClient boundary and no generic HTTP/WebSocket/MCP/browser transport. It is not currently wired to Zero Core.
 - Drafted a proposed Zero ↔ Mini Horizon trust-boundary ADR. The key recommendation is to keep Mini Horizon out of the cryptographic broker address space and require a Zero-owned protected runtime boundary and separately reviewed typed app transport.
 - Generated a dedicated SSH deploy key on era for read-only access to TEST11R/arcum-zero. Its public key is in the continuation handoff; the private key remains on the host.
+- Checked local tool availability: GCC 13.3.0, GNU Make 4.3, OpenSSL/libcrypto 3.0.13, Git 2.43.0. This is environment preflight only; the upstream Arcum Zero source has not yet been built.
 
 ## Evidence and non-claims
 
@@ -40,7 +43,7 @@ See:
 
 ## Outstanding / blockers
 
-- Read-only deploy key must be added to TEST11R/arcum-zero.
+- Read-only deploy key must be added to TEST11R/arcum-zero. A live SSH authentication check still returns Permission denied (publickey).
 - Clone exact source commit locally; verify origin, branch, ancestry, clean worktree and file hashes.
 - Run the upstream non-destructive make test-portable baseline.
 - Import source history-preservingly under zero-core/.

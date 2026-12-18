@@ -70,3 +70,13 @@ A test execution and a security result are different claims. A missing prerequis
 - Residual risk / next action:
 - Evidence reference:
 ~~~
+
+## ZH-T006 — Arcum Zero upstream read-only SSH enrollment preflight (2026-12-18)
+
+- **Target:** era host; private repository TEST11R/arcum-zero.
+- **Method:** GIT_SSH_COMMAND using the dedicated key /opt/sentinelx-cloud-core/.ssh/arcum-zero-source-readonly to run git ls-remote git@github.com:TEST11R/arcum-zero.git HEAD.
+- **Expected:** public-key authentication succeeds after a read-only deploy key is registered with the upstream repository.
+- **Observed:** Permission denied (publickey); no clone or source mutation occurred.
+- **Verdict:** BLOCKED pending deploy-key enrollment.
+- **Does not prove:** source repository is unavailable; GitHub API read-only file/tree access was already verified at the pinned SHA.
+- **Next action:** add the public key from the continuation handoff with write access disabled, then repeat the exact read-only SSH check.
