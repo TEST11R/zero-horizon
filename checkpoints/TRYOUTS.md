@@ -277,3 +277,20 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for this task_alloc + TASK_STORAGE spawn-permit prototype on this exact kernel build and tested creation paths. ZH-015 remains PARTIAL.
 - **Does not prove:** remaining clone flags and creation paths (clone3 with CLONE_PARENT returned EINVAL before task_alloc and was not counted); multi-threaded/concurrent supervisor; PID reuse and task-storage exit cleanup; group ID/generation/roles; whole-group seal/commit; measured immutable exec; ptrace/task_kill; crash/reboot recovery; hostile-root/hypervisor resistance; production authority or integration.
 - **Safety boundary:** no BPF map/program was created on the ordinary era host, no host LSM hook was attached, no production broker/arming/service/policy/deployment action occurred. All BPF map creation, verifier and attachment work ran inside the disposable QEMU guest.
+
+
+## ZH-T028 — task-storage PIDFD lookup after child exit and reaping (2026-12-18)
+
+- **Type:** follow-on disposable-kernel runtime test.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 guest, Canonical package 7.0.0-1017.21~24.04.1, QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Probe change:** retain the admitted child's PIDFD after verifying the 0x5a17 task-storage marker, terminate the child, reap it with waitpid(), and perform another TASK_STORAGE lookup through the still-open PIDFD.
+- **Observed:** lookup returned ENOENT after exit and reaping. The old marker was not reachable through the retained PIDFD.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed the entire ZH-T027 matrix plus this post-reap PIDFD lookup check. No workqueue worker creation warning occurred.
+- **Final probe binary SHA256:** 333aae7e5297fe560ed579c18838ba5c203c8b4ac608767fd09a78504f21442b.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** 2c56cd18b2d2c1f4f8bdfa9483e3f7142ff8b2542dc87305bc664f8750c8f715.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 bbfae64ec3c0345a625845cc1d9291e4ccaaf7f4809812ad32b1bd6c43006043; run 2 6ef9e080cc82d5dee96b6732bebcbbde3c3ce3bfb28dd8de9884fa1c57fba436; run 3 de7aed5590ba084884e5c9de7db56ee27477fb36665c1662b4ae68599c0d36c7. Compressed with gzip -n -9: run 1 288235fa7cce5dfacf0fe6983b9e97f8f28094a503e2a253dbf415d0e00e7729; run 2 45f92ba6b16328a3c19ded7b5f58bed7dcd6cbbec98bc20b80538a8cc89c2f08; run 3 bf8a89858f747db35d31feeac4783da063816ce88cf8893e9c03c4d61ee60427.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-lifetime-run-{1,2,3}.serial.log.gz.
+- **Verdict:** PASS for the observed post-reap PIDFD lookup behavior on this exact kernel and probe path.
+- **Does not prove:** PID reuse resistance, exact storage-object reclamation timing, all task_free/exit races, failed-fork cleanup, concurrent supervisor semantics or production lifecycle qualification. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier and LSM attachment occurred in the disposable QEMU guest. No ordinary-host BPF hook or production Zero arming was used.

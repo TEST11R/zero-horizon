@@ -31,6 +31,8 @@ The userspace harness checks:
 - a permitted supervisor creates a child whose task-storage marker is visible
   through its PIDFD immediately after fork() returns;
 - that tagged workload cannot create a descendant;
+- after the child exits and is reaped, lookup through its still-open PIDFD
+  returns ENOENT rather than exposing the old task-storage marker;
 - the consumed supervisor cannot fork, use legacy clone with or without
   CLONE_PARENT, use clone3, call vfork, or create a CLONE_THREAD thread;
 - re-arming the supervisor permits exactly one more child.
@@ -40,10 +42,17 @@ The userspace harness checks:
 The guest boots the exact Canonical Oracle kernel image matching the host:
 7.0.0-1017-oracle, package 7.0.0-1017.21~24.04.1, under QEMU 8.2.2
 AArch64 TCG (virt, GICv3, 2 CPUs, 1 GiB RAM). It reports BPF LSM active and
-/sys/kernel/btf/vmlinux present. The complete probe passed in three
-consecutive fresh guest boots. Raw serial captures are preserved byte-exact
-as gzip files under results/. Their uncompressed hashes are listed in
-checkpoints/TRYOUTS.md (ZH-T027); gzip files use deterministic gzip -n -9.
+/sys/kernel/btf/vmlinux present. The ZH-T027 admission probe passed in three consecutive fresh guest boots.
+A follow-on build adding the post-reap PIDFD lookup check also passed in three
+consecutive fresh boots (ZH-T028). Raw serial captures are preserved byte-exact
+as gzip files under results/. Their hashes are listed in
+checkpoints/TRYOUTS.md (ZH-T027 and ZH-T028); gzip uses -n -9 without timestamp
+metadata.
+
+The lifetime-test build SHA256 is
+333aae7e5297fe560ed579c18838ba5c203c8b4ac608767fd09a78504f21442b.
+The corresponding initramfs SHA256 is
+2c56cd18b2d2c1f4f8bdfa9483e3f7142ff8b2542dc87305bc664f8750c8f715.
 
 Build on an AArch64 host with a static libc toolchain:
 
@@ -57,11 +66,12 @@ No BPF map, program or hook is created on the ordinary host.
 ## Strict limits
 
 A PASS proves this mechanism only for the tested Oracle 1017 kernel build and
-the tested task-creation paths. It does not prove every possible clone flag or creation mechanism,
-concurrent multi-threaded supervisor issuance, PID reuse,
-task-storage cleanup after exit, group-wide atomic seal/commit, immutable
-measured exec, ptrace/task-kill policy integration, crash/reboot recovery,
-hostile-root resistance or production integration.
+the tested task-creation paths. It does not prove every possible clone flag or
+creation mechanism, concurrent multi-threaded supervisor issuance, PID reuse,
+exact task-storage backing-memory reclamation timing or all task_free/exit
+races, group-wide atomic seal/commit, immutable measured exec, ptrace/task-kill
+policy integration, crash/reboot recovery, hostile-root resistance or
+production integration.
 
 The prototype uses only a 32-bit demonstration value, not a production group
 identifier, generation, member role, app scope or policy epoch. Untracked

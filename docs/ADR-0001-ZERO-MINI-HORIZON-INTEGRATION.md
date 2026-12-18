@@ -231,3 +231,18 @@ multi-member group sealing, measured immutable exec, ptrace/task_kill target
 resolution, reboot recovery or hostile-root resistance. The probe remains
 disconnected from production Zero Core; no host BPF attachment or production
 arming occurred. ZH-015 remains PARTIAL and ADR-0001 remains PROPOSED.
+
+
+## ZH-CP-006 — post-reap task-storage lookup evidence (2026-12-18)
+
+The disposable task_alloc probe now retains the admitted child's PIDFD after
+checking its task-storage marker, terminates and reaps the child, and performs
+another TASK_STORAGE lookup through that same still-open PIDFD. Lookup returns
+ENOENT after exit/reaping; the prior marker is no longer reachable via that
+PIDFD. The check passed in three consecutive fresh Oracle 1017 QEMU TCG boots.
+Raw serial evidence is stored in the kernel-probe results folder and indexed
+in checkpoints/TRYOUTS.md (ZH-T028).
+
+This is not proof of exact backing-memory reclamation timing, PID reuse,
+task_free/exit race safety or production lifecycle recovery. ZH-015 remains
+PARTIAL and ADR-0001 remains PROPOSED.

@@ -545,6 +545,9 @@ Each successful guest run verified all of the following:
     CLONE_PARENT, vfork and CLONE_THREAD were each denied without a permit.
 12. Re-arming the supervisor by PIDFD-keyed task-storage update admitted
     exactly one further child and consumed the permit again.
+13. For each protected child, the harness retained its PIDFD, terminated and
+    reaped the child, then queried task storage through the still-open PIDFD.
+    Lookup returned ENOENT rather than exposing the old marker.
 
 Three consecutive fresh QEMU boots all emitted
 ZH015_QEMU_GUEST_PROBE_PASS. Each included both legacy clone variants
@@ -582,8 +585,10 @@ Not yet proven:
   validation, before task_alloc, and is not counted as an LSM denial.
 - Concurrent or multi-threaded supervisor permit issuance. The intended
   first pilot remains a dedicated single-threaded supervisor.
-- PID reuse races, PIDFD exit semantics, task-storage removal after task exit,
-  task_free/exit races, fork allocation failures and supervisor-crash races.
+- PID reuse races, task_free/exit races, fork allocation failures and
+  supervisor-crash races. The tested post-reap PIDFD lookup returns ENOENT,
+  but that alone does not prove the exact timing of task-storage memory
+  reclamation or every exit/free interleaving.
 - Production identity/authentication of the supervisor, safe custody of the
   task-storage map FD, authorization of PIDFD map updates, group IDs/generations,
   roles, app scopes or policy epochs.

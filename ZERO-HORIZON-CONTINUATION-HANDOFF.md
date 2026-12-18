@@ -6,11 +6,11 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-005, commit c82c1ce9d692ec245bdd687081426329447165f5 (local only; not pushed)
+**Latest local lifecycle checkpoint:** ZH-CP-006 (post-reap task-storage PIDFD check, pending commit)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-005, commit c82c1ce9d692ec245bdd687081426329447165f5 on work/zero-lifecycle-b5a2fe6; local and not pushed
+**Current lifecycle work:** ZH-CP-006 follow-on task-storage lifetime test on work/zero-lifecycle-b5a2fe6; local and not pushed
 
-**Latest checkpoint:** ZH-CP-005 in checkpoints/LATEST.md
+**Latest checkpoint:** ZH-CP-006 in checkpoints/LATEST.md
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -243,9 +243,9 @@ production Zero admission or group sealing.
    before changing the BPF instruction sequence. Never attach its hook on the
    ordinary era host.
 2. Extend the tested creation matrix with remaining relevant clone flags,
-   allocation failure, stale PIDFD, PID reuse and task-storage cleanup
-   after task exit. Prove whether task_free needs an explicit policy action or
-   whether automatic task-storage lifetime cleanup is sufficient.
+   allocation failure, stale PIDFD and PID reuse. The basic retained-PIDFD
+   lookup after exit/reaping now returns ENOENT; prove exact task_free cleanup,
+   storage reclamation timing and all task_free/exit interleavings.
 3. Test permit concurrency and decide/enforce the first supervisor model.
    Keep the initial production supervisor single-threaded until concurrent
    issuance and serialization have explicit verifier/runtime evidence.

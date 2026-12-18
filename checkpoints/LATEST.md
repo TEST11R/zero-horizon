@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-005
+# Zero-Horizon Checkpoint — ZH-CP-006
 
 **Date:** 2026-12-18
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** first disposable-kernel BPF task-storage admission proof following the CP-004 userspace lifecycle slice.
-**Stage:** **PARTIAL — task_alloc one-shot spawn-permit proof passed in an exact Oracle 1017 QEMU guest; production group admission, measured exec and recovery remain open.**
+**Scope:** extend the disposable Oracle 1017 task-storage admission proof with post-reap PIDFD lookup/lifetime evidence.
+**Stage:** **PARTIAL — task_alloc one-shot permit and post-reap PIDFD lookup proofs passed in an exact Oracle 1017 QEMU guest; production group admission, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -15,6 +15,8 @@
 - Local branch: work/zero-lifecycle-b5a2fe6.
 - Previous checkpoint commit: 1c90893e85e5c98be51c7bec9df5d40c0dccbd29 (CP-004, local only; not pushed).
 - CP-005 implementation commit: c82c1ce9d692ec245bdd687081426329447165f5 (local only; not pushed).
+- CP-005 checkpoint metadata commit: 0f3e46e471ca7f20c955600fe01f9df9a1e3e024 (local only; not pushed).
+- CP-006 task-storage lifetime test and documentation are being prepared in this isolated worktree.
 - Direct SSH authentication to origin failed from the isolated host with Permission denied (publickey); GitHub API had independently verified the shared branch base. No remote update was attempted.
 - Original TEST11R/arcum-zero and Mini Horizon V2 repositories remain unchanged. Arcum Horizon remains external and was not imported.
 
@@ -250,3 +252,26 @@ docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md and checkpoints/TRYOUTS.md (ZH-T027
 disposable exact-kernel task_alloc/TASK_STORAGE one-shot spawn-permit proof.
 Production Zero process-group admission, measured exec, whole-group seal/commit
 and protected Mini Horizon execution remain open.
+
+
+## 11. ZH-CP-006 — post-reap task-storage PIDFD lookup
+
+The disposable probe now retains the admitted child's PIDFD after verifying
+its task-storage marker. It terminates the child, reaps it with waitpid(), and
+then queries TASK_STORAGE through the same still-open PIDFD. The kernel returns
+ENOENT; the previous marker is no longer reachable through that PIDFD.
+
+This check passed in three consecutive fresh QEMU TCG boots running the exact
+Oracle 1017 kernel. The final probe binary SHA256 is
+333aae7e5297fe560ed579c18838ba5c203c8b4ac608767fd09a78504f21442b.
+The updated initramfs SHA256 is
+2c56cd18b2d2c1f4f8bdfa9483e3f7142ff8b2542dc87305bc664f8750c8f715.
+Compressed raw serial captures are preserved at
+integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-lifetime-run-{1,2,3}.serial.log.gz.
+See checkpoints/TRYOUTS.md (ZH-T028) for all uncompressed and compressed
+capture hashes.
+
+This proves the observed lookup result after child exit and reaping; it does
+not prove exact task-storage backing-memory reclamation timing, PID reuse,
+task_free/exit races, failed-fork cleanup or production recovery. ZH-015
+remains PARTIAL.

@@ -442,7 +442,8 @@ static int zh_attach_lsm(int program_fd)
     return zh_bpf(BPF_LINK_CREATE, &attr);
 }
 
-static int zh_child_value(int map_fd, pid_t child, int expected)
+
+static int zh_child_pidfd_with_value(int map_fd, pid_t child, int expected)
 {
     int pidfd = (int)syscall(SYS_pidfd_open, child, 0);
     if (pidfd < 0) {
@@ -451,21 +452,20 @@ static int zh_child_value(int map_fd, pid_t child, int expected)
     }
 
     int value = -1;
-    int rc = zh_lookup_pidfd(map_fd, pidfd, &value);
-    if (rc != 0) {
+    if (zh_lookup_pidfd(map_fd, pidfd, &value) != 0) {
         fprintf(stderr, "TASK_STORAGE lookup for child pidfd failed: %s\n",
                 strerror(errno));
         close(pidfd);
         return -1;
     }
-    close(pidfd);
 
     if (value != expected) {
         fprintf(stderr, "child task-storage value mismatch: expected=0x%x actual=0x%x\n",
                 expected, value);
+        close(pidfd);
         return -1;
     }
-    return 0;
+    return pidfd;
 }
 
 
@@ -651,7 +651,8 @@ static int zh_spawn_and_check(int map_fd)
     }
     puts("PASS: tagged workload cannot fork a descendant without a spawn permit");
 
-    if (zh_child_value(map_fd, child, ZH_MAGIC_CHILD) != 0) {
+    int child_pidfd = zh_child_pidfd_with_value(map_fd, child, ZH_MAGIC_CHILD);
+    if (child_pidfd < 0) {
         kill(child, SIGKILL);
         waitpid(child, NULL, 0);
         return -1;
@@ -660,8 +661,28 @@ static int zh_spawn_and_check(int map_fd)
     printf("PASS: task_alloc attached child storage before child user code ran (pid=%ld)\n",
            (long)child);
     kill(child, SIGTERM);
-    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child) {
+        fprintf(stderr, "waitpid for protected child failed: %s\n", strerror(errno));
+        close(child_pidfd);
+        return -1;
     }
+
+    int stale_value = -1;
+    errno = 0;
+    int lookup_rc = zh_lookup_pidfd(map_fd, child_pidfd, &stale_value);
+    int lookup_errno = errno;
+    close(child_pidfd);
+    if (lookup_rc == 0 || lookup_errno != ENOENT) {
+        fprintf(stderr, "task storage remained visible after child reaping: rc=%d errno=%d value=0x%x\n",
+                lookup_rc, lookup_errno, stale_value);
+        return -1;
+    }
+    puts("PASS: task-storage lookup returns ENOENT after child exit and reaping");
     return 0;
 }
 
