@@ -167,3 +167,93 @@ A test execution and a security result are different claims. A missing prerequis
 - **Observed:** compilation completed with -Werror and all seven scenarios passed. A first analyzer pass found an error-path file-descriptor leak in the new test fixture; the fixture was corrected, and the final analyzer pass completed without warnings.
 - **Verdict:** PASS for this static-analyzer run on the current prototype source.
 - **Does not prove:** complete absence of defects or production security qualification.
+
+## ZH-T017 — shared-gate manager-owned lifecycle native tests (2026-12-18)
+
+- **Target:** integration/zero-process-lifecycle on isolated branch work/zero-lifecycle-b5a2fe6.
+- **Environment:** era; Linux 7.0.0-1017-oracle AArch64; GCC 13.3.0.
+- **Exact command:** make clean && make test with -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE.
+- **Observed:** exit 0; 12 scenarios passed: single shared futex release; post-freeze admission denial; partial enrollment abort; arm failure denial; exited-process rejection; executable inode pinning across path replacement; symlink rejection; execveat failure abort; no_new_privs/null-stdio/inherited-FD hygiene; bounded 32-member group; shutdown-before-release; supervisor death after exec.
+- **Additional lifecycle behavior:** direct children are reaped through retained pidfds using waitid(P_PIDFD); exit status is recorded.
+- **Verdict:** PASS for the non-production userspace group launcher/state machine in this environment.
+- **Does not prove:** BPF LSM integration, measured immutable executable content, descendant/fork protection, production security or hostile-root resistance.
+
+## ZH-T018 — shared-gate lifecycle ASan/UBSan run (2026-12-18)
+
+- **Target:** same 12-scenario lifecycle suite.
+- **Exact command:** make clean && make CFLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer' test.
+- **Observed:** exit 0; all 12 scenarios passed with AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Verdict:** PASS for this instrumented prototype test run.
+- **Does not prove:** complete absence of defects or production security qualification.
+
+## ZH-T019 — GCC static analyzer on shared-gate lifecycle (2026-12-18)
+
+- **Target:** lifecycle source and tests.
+- **Exact command:** cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fanalyzer -I include -o /tmp/zp-lifecycle-analyzer src/zp_lifecycle.c tests/test_lifecycle.c; execute the binary.
+- **Observed:** exit 0; no analyzer warnings; all 12 scenarios passed.
+- **Verdict:** PASS for this GCC analyzer run only.
+
+## ZH-T020 — shared-gate lifecycle x86-64 cross-compilation (2026-12-18)
+
+- **Target:** lifecycle source and tests; x86-64 compile target on AArch64 host.
+- **Toolchain:** x86_64-linux-gnu-gcc 13.3.0.
+- **Exact command:** make clean && make CC=x86_64-linux-gnu-gcc all && make clean.
+- **Observed:** compile succeeded with -Wall -Wextra -Werror. The generated x86-64 binary was not executed.
+- **Verdict:** PASS for cross-compilation only; no x86 runtime result.
+
+## ZH-T021 — Arcum Zero historical T-119–T-124 evidence review (2026-12-18)
+
+- **Target:** imported zero-core/tryouts and source Makefile comments.
+- **Evidence read:** T-121 pre-open and root-visibility verifier outputs; T-122 ninth-link output; T-123 owner-PID memory-handle output; T-124 PID-oracle and pre-open outputs; T-119 Makefile clean-exec/close_range comment.
+- **Observed:** T-121 contains a limited previously acquired BPF link FD fstat observation, while later T-124 pre-open verification is inconclusive; T-122 says reboot/hostile-host/missing PID-oracle/complete invisibility are not proven; T-123 reports /proc/1/mem opened O_RDONLY with no bytes read; T-124 PID-oracle calls returned ESRCH for both protected and nonexistent PIDs and root visibility remained inconclusive.
+- **Verdict:** evidence reviewed; no historical security PASS upgraded. T-124 remains PARTIAL.
+
+## ZH-T022 — running-kernel BPF task-storage feasibility preflight (2026-12-18)
+
+- **Target:** era; running kernel Linux 7.0.0-1017-oracle, AArch64.
+- **Exact command:** integration/zero-process-lifecycle/scripts/check-task-storage-prereqs.sh.
+- **Observed:** running vmlinux BTF contains bpf_lsm_task_alloc, bpf_lsm_task_free, bpf_lsm_ptrace_access_check, bpf_lsm_task_kill, and bpf_lsm_bprm_check_security; installed kernel LSM hook header declares corresponding hooks; installed BPF UAPI exposes BPF_MAP_TYPE_TASK_STORAGE and helper IDs 156/157. Script completed its static preflight.
+- **Verdict:** PARTIAL — static host capability evidence only. This did not create a BPF map, load/attach an LSM program, run the verifier or exercise task-storage pidfd updates.
+- **Next action:** prototype BTF-aware task-storage map creation and helper verifier behavior only in a disposable kernel/test VM; verify pidfd-key semantics and task_alloc denial before any production source changes.
+
+
+## ZH-T023 — lifecycle repeatability stress and preflight script validation (2026-12-18)
+
+- **Target:** integration/zero-process-lifecycle on era.
+- **Commands:** sh -n scripts/check-task-storage-prereqs.sh; run the read-only preflight; then make clean && make && execute build/test-lifecycle five consecutive times; make clean.
+- **Observed:** shell syntax check passed; static task-storage preflight passed its BTF/UAPI/LSM header checks with explicit PARTIAL-only caveat; all 12 lifecycle tests passed in each of five consecutive runs (60 scenario executions); generated build artifacts were removed.
+- **Verdict:** PASS for lifecycle test repeatability and preflight-script syntax/output. The kernel preflight remains static only.
+- **Does not prove:** BPF map creation, verifier acceptance, program attachment, task-storage pidfd updates, actual fork/clone enforcement or production security.
+
+
+## ZH-T024 — task-allocation spawn-permit protocol refinement (2026-12-18)
+
+- **Type:** design refinement; not a test or implementation.
+- **Inputs:** ZH-T021 historical T-119–T-124 review; ZH-T022 static BTF/UAPI/LSM-header preflight; current PROTECTED-PROCESS-ADMISSION-CONTRACT.md.
+- **Decision:** the first kernel prototype should investigate a one-shot spawn permit on a dedicated single-threaded supervisor, consumed by a task-allocation LSM hook that attaches task storage to the new child before it becomes runnable. A post-fork pidfd-keyed update is verification/recovery only because it occurs after the child exists.
+- **Unproven requirements:** task_alloc timing and coverage; task-storage helper verifier acceptance in that hook; new-task pointer validity; atomic permit consumption; all fork/clone variants; task/group-leader semantics; immutable executable measurement; and atomic group seal/commit.
+- **Verdict:** DESIGN ONLY / NOT IMPLEMENTED / NOT TESTED. ZH-015 remains PARTIAL and must not be treated as passed.
+- **Safety boundary:** no BPF map/program was created or loaded and no hook was attached on the era host. The next experiment requires a disposable kernel/VM.
+
+
+## ZH-T025 — imported Zero BPF loader and task_alloc timing source review (2026-12-18)
+
+- **Type:** read-only source/API review; not a kernel test.
+- **Target:** imported zero-core/src/seal.c, zero-core/enforcement/bpf/seal_lsm.bpf.c, installed era kernel BTF/headers, and public upstream Linux source references.
+- **Observed in imported source:** raw bpf(2) map/program loader exists; current map-create wrapper does not set BTF key/value type IDs; current maps are ARRAY/HASH; current production LSM links include ptrace_access_check/task_kill; no TASK_STORAGE map or task_storage_get/delete integration exists.
+- **API review:** TASK_STORAGE requires BTF key/value types, key_size=4, max_entries=0 and BPF_F_NO_PREALLOC. task_storage_get/delete are documented for BPF_PROG_TYPE_LSM; userspace PIDFD map access only operates on existing tasks.
+- **Hook timing review:** public upstream copy_process() shows security_task_alloc() after the child BPF-storage pointer is initialized and before pid/tgid/group_leader are assigned later in the function. Treat this as a candidate ordering observation only; the exact Oracle 7.0 kernel source must be matched before implementation.
+- **Verdict:** SOURCE REVIEW ONLY / NOT A TEST. No map creation, program load, verifier run, LSM attachment or process creation probe occurred.
+- **Superseded by:** ZH-T026 completed the exact Oracle 1017 source-package inspection. ZH-T025 remains a historical public-upstream review only; its source-order uncertainty is resolved by T026, while all verifier/runtime and clone-coverage tests remain open.
+
+
+## ZH-T026 — exact Oracle 1017 kernel source and task-storage helper review (2026-12-18)
+
+- **Type:** exact-release source/API review; not a kernel test.
+- **Host identity:** uname -r = 7.0.0-1017-oracle; installed header package linux-headers-7.0.0-1017-oracle = 7.0.0-1017.21~24.04.1.
+- **Source:** Canonical Launchpad linux-oracle-7.0 7.0.0-1017.21~24.04.1 .dsc, orig tarball and release diff. SHA256 values of the orig tarball and diff match the .dsc declarations. Reconstructed patched kernel/fork.c SHA256: 138826f43b9c0361c76f26bf70ddc0f4df09ef1ec3ab2090ed29a202117eb9de.
+- **Observed:** dup_task_struct() sets task usage refcount to 1 and initializes bpf_storage before security_task_alloc(); that function dispatches task_alloc and propagates nonzero denial; task_alloc receives task_struct* plus clone_flags; PID/TGID/group_leader are assigned later; wake_up_new_task() comes later. task_alloc is listed among sleepable BPF LSM hooks. Its helper dispatch falls through tracing_prog_func_proto() to base helper prototypes, where task_storage_get is registered. The task-storage helper requires RCU and a refcounted task; the verified ordering satisfies those source-level preconditions. free_task() calls bpf_task_storage_free().
+- **Map constraints:** BPF_MAP_TYPE_TASK_STORAGE map allocation requires BPF_F_NO_PREALLOC, max_entries=0, key_size=sizeof(int), nonzero value_size and BTF key/value IDs; BTF key type must be i32.
+- **Loader gap:** imported zero-core/src/seal.c does not populate BTF key/value IDs or create TASK_STORAGE maps and has no task_storage_get/delete BPF path.
+- **Verdict:** SOURCE REVIEW ONLY / NOT A TEST. No map creation, verifier run, program load, LSM attachment, spawn attempt or fork/clone runtime test occurred. Exact source findings do not qualify ZH-015.
+- **Next action:** implement a minimal BTF-aware map-create and sleepable task_alloc probe in a disposable VM/kernel; then prove child task storage is attached before scheduling and the verifier accepts the full helper/permit path.

@@ -6,7 +6,7 @@
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Last reviewed:** 2026-12-18
 
-This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-014). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
+This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
 ## Project boundary
 
@@ -44,21 +44,23 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-011 | Release, install, recovery and operations | **PLANNED** | Signed/version-pinned independent artifacts, install/update/rollback and off-host backup/restore evidence, observability/runbooks and explicit operator approval. |
 | ZH-012 | Optional Arcum Horizon remote-workforce adapter | **DEFERRED / EXTERNAL GATE** | Arcum Horizon remains in its own repository. Only consider a narrow adapter after Horizon workforce milestone H07 and Auth/AMF/ANP/host qualification are reviewed. Native local execution must work without Horizon. |
 | ZH-013 | Architecture target matrix and AArch64 qualification | **PLANNED** | Confirm supported host architectures; Arcum Zero source currently uses x86 CPUID/AES-NI. Qualify native x86-64 first; implement and test an AArch64 crypto/CPU path before advertising ARM64 support. |
-| ZH-014 | Zero protected-process lifecycle prototype | **PARTIAL — prototype tested; production kernel admission open** | Non-production pidfd-backed process-group state machine and seven tests exist under integration/zero-process-lifecycle/; strict native, ASan/UBSan and GCC analyzer runs pass. Exit requires reviewed trusted launcher, group-capable Zero kernel admission/arming, descendant/fork policy, crash/reboot handling and root-adversary evidence. |
+| ZH-014 | Zero protected-process lifecycle prototype | **PARTIAL — shared-gate manager-owned launcher tested** | Non-production manager-owned ELF launcher, shared futex group commit, pidfd identity/reaping and 12 tests exist under integration/zero-process-lifecycle/. Strict native, ASan/UBSan, GCC analyzer and x86-64 cross-compilation pass; production security integration remains open. |
+| ZH-015 | Kernel-backed protected-process group admission | **PARTIAL — exact-source task-storage candidate identified; verifier/runtime untested** | Exact Canonical linux-oracle-7.0 7.0.0-1017.21~24.04.1 source confirms child task-storage/refcount initialization before task_alloc, later PID/TGID assignment, task_alloc denial propagation, sleepable BPF LSM status and task_storage_get helper dispatch. No map/program/verifier/attachment/runtime probe has run. Next qualify BTF-aware TASK_STORAGE map creation, helper use on the new task pointer, pidfd-based post-create verification, atomic one-shot permit, fork/clone/descendant denial, leader/thread identity, group seal/commit, immutable measured exec and failure/reboot behavior in a disposable kernel. Must pass before ZH-004 runtime composition. |
 
 ## Dependency order
 
 1. ZH-001 source synchronization and inventory.
 2. ZH-002 provenance-preserving Zero Core integration.
 3. ZH-003 authority boundary and ADR.
-4. ZH-014 protected-process lifecycle prototype and production admission design.
-5. ZH-004 real runtime composition.
-6. ZH-005 and ZH-006 application template, trusted adapter and typed invocation.
-7. ZH-007 isolated provider lifecycle.
-8. ZH-008 and ZH-009 canonical persistence and authority integrations, respecting each dependency's own gate.
-9. ZH-010 Terminal V4 pilot.
-10. ZH-011 release/operations.
-11. ZH-012 remains optional, external and separately gated. ZH-013 is a cross-cutting architecture qualification gate before multi-architecture release claims.
+4. ZH-014 protected-process lifecycle prototype.
+5. ZH-015 kernel-backed group admission, measured exec and descendant policy.
+6. ZH-004 real runtime composition.
+7. ZH-005 and ZH-006 application template, trusted adapter and typed invocation.
+8. ZH-007 isolated provider lifecycle.
+9. ZH-008 and ZH-009 canonical persistence and authority integrations, respecting each dependency's own gate.
+10. ZH-010 Terminal V4 pilot.
+11. ZH-011 release/operations.
+12. ZH-012 remains optional, external and separately gated. ZH-013 is a cross-cutting architecture qualification gate before multi-architecture release claims.
 
 Parallel work is allowed only when it does not bypass a dependency or cause two builders to edit the same files.
 

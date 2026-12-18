@@ -1,0 +1,469 @@
+# Zero protected-process admission contract
+
+**Status:** proposed design contract for review; not an implemented kernel API.
+**Scope:** establish a safe process identity, admission, arm, exec and lifecycle
+boundary before Zero starts Mini Horizon as a protected subordinate runtime.
+
+## 1. Why the existing seal API is insufficient
+
+The pinned Arcum Zero source revision is
+8a64fd0e32a9c4b662737024da987b9be4aecc66.
+
+The current public C surface exposes arcum_seal_init(),
+arcum_seal_add_pid(pid) and arcum_seal_arm(). In the implementation:
+
+- arcum_seal_add_pid() writes a numeric PID key to the BPF hash map, then
+  updates the process-global g_last_protected_pid.
+- arcum_seal_arm() uses only that last PID for its protected-target checks
+  and arm-time exclusions.
+- The map is frozen as part of arm. There is no qualified post-arm member
+  admission operation.
+- Production broker.c calls arcum_seal_add_pid(getpid()) once and arms the
+  broker itself.
+- A child created after that one-PID enrollment is not thereby a member of the
+  broker's protected set.
+
+This makes multiple calls to arcum_seal_add_pid() an unsafe shortcut: the
+latest PID becomes the single process-global arm target, while the other PID
+entries do not gain a complete supervisor/lifecycle contract. This prototype
+does not call that API.
+
+## 2. Required authority separation
+
+The production topology must have three separate roles:
+
+1. **Broker:** retains its existing secret-bearing owner/broker duties. It must
+   not fork the app runtime or provider processes. No application workload or
+   provider code belongs in the broker address space.
+2. **Zero runtime supervisor:** a separately started, measured and least-
+   privilege process with no broker secrets. It owns app/provider launch,
+   identity registration, lifecycle and audit. It must fail closed on restart
+   or loss of the owning authority.
+3. **Protected workload processes:** created by the supervisor through a
+   controlled launch barrier. Each process is admitted before its workload
+   image runs. They receive only an app-scoped capability interface, not BPF
+   map FDs, privileged Zero controls or broker owner keys.
+
+Mini Horizon remains an application/capability runtime under Zero authorization.
+It does not become the security authority. Arcum Horizon remains an external,
+optional service and is not part of this process tree.
+
+## 3. Process identity and executable identity
+
+### Process identity
+
+The supervisor must not treat a numeric PID as a durable identity.
+
+For every candidate, retain a pidfd and record enough immutable context to
+reject stale references: group generation, process start time, PID-namespace
+identity, role and an opaque member slot. Every operation must validate that
+the handle still refers to the enrolled task.
+
+The kernel-facing interface should receive the pidfd (or an equivalent kernel
+task handle) and retain a reference to the task identity. A kernel-side member
+record must be tied to the lifetime of the task, not merely a reusable integer
+PID. If a numeric key is used internally, it must be paired with a kernel-
+verified non-reusable task identity and lifecycle rules.
+
+### Executable identity
+
+A pre-opened executable FD prevents path replacement between admission and
+exec, but it does not guarantee that the underlying inode's bytes cannot be
+modified by another writer. File device/inode/size/mtime metadata is not a
+cryptographic measurement.
+
+Production admission must bind the member to an immutable measured executable:
+- use a kernel-verifiable digest/measurement and immutable content mechanism;
+- validate the image during the kernel exec path (for example, through an
+  appropriate bprm/IMA/fs-verity integration);
+- reject a different image, interpreter, set-ID transition or unapproved
+  dynamic loader according to the workload policy;
+- record the approved image measurement in audit evidence.
+
+The prototype's ELF checks, openat2 path resolution and execveat file descriptor
+are launch-hardening tests only; they are not a signed-image policy.
+
+## 4. Admission state machine
+
+The intended group state machine is:
+
+| State | Allowed operation | Required invariant |
+|---|---|---|
+| PREPARING | create group, add held child | No workload image executes; membership is mutable only by the supervisor. |
+| FROZEN | arm and commit | The complete member set is fixed; every pidfd/task and measured image is revalidated. |
+| ACTIVE | typed workload operations, observe, drain | Only listed task identities are authorized; no silent membership expansion. |
+| DRAINING | terminate and await exit | New work/admission denied; all members are signalled through stable handles. |
+| STOPPED | audit and destroy | Every member has exited and handles/authority are revoked. |
+| FAILED_CLOSED | abort only | Workload operations denied; every known member is terminated or reported as an explicit unresolved failure. |
+
+Any failure before ACTIVE must prevent workload release. Any partial child
+exec after the shared release point must trigger an abort of every member and
+a failed checkpoint; it must never be reported as a successful group launch.
+
+The prototype uses one shared atomic futex gate to commit all already-enrolled
+children, rather than sending per-child release messages. It verifies each
+child's exec status through a close-on-exec pipe. This is a stronger userspace
+barrier but does not replace atomic kernel admission.
+
+## 5. Required kernel API shape
+
+The next implementation should be designed as a kernel-owned group handle
+(for example, an anon-inode FD with versioned ioctl operations), not as repeated
+writes to the existing single-PID map.
+
+Minimum conceptual operations:
+
+- GROUP_CREATE(policy, generation) — create an opaque group handle and bind it
+  to an authorized, dedicated supervisor identity.
+- GROUP_PREPARE_CHILD(role, measured_exec, app_scope) — install one bounded,
+  one-shot spawn permit on that supervisor while the group is PREPARING. The
+  permit binds the next eligible child to the group generation, role and
+  executable policy. It is not a reusable PID allowlist entry.
+- GROUP_TASK_ALLOC(child_task, clone_flags) — kernel-side admission point:
+  consume the supervisor's permit exactly once and attach the child task's
+  group record before that task can run. Reject unpermitted or out-of-state
+  creation. This names the conceptual operation; the actual BPF LSM hook,
+  helper availability, atomic consumption and timing remain unverified.
+- GROUP_VERIFY(pidfd, expected_identity) — after creation, verify the exact
+  task-storage record, pidfd identity, namespace and executable policy. This
+  is a verification/recovery path, not the admission barrier.
+- GROUP_SEAL() — freeze the expected membership and policy epoch, verify every
+  admitted entry, then transition the complete group to FROZEN as one kernel-
+  owned operation. Partial installation is failure.
+- GROUP_COMMIT() — transition the group to ACTIVE only after the kernel
+  confirms every member is guarded; the shared userspace gate may be released
+  only after this operation succeeds.
+- GROUP_DRAIN(deadline) — deny new work and begin controlled termination.
+- GROUP_ABORT(reason) — revoke group authority and terminate/restrict every
+  member; retain explicit failure evidence if a task cannot be contained.
+- GROUP_QUERY() — return authenticated generation, policy epoch, member
+  states and revocation status without leaking unrelated task metadata.
+
+The lead candidate is BPF task storage plus a one-shot supervisor spawn permit
+consumed from a task-allocation LSM hook before the child becomes runnable.
+A post-fork pidfd update alone is not sufficient because the child exists
+before the update. The candidate still needs exact-kernel verifier and runtime
+proof. Do not assume helper use in task_alloc, atomic permit consumption,
+task-pointer validity, or complete coverage of fork/clone variants.
+
+## 6. Fork, clone, vfork and exec policy
+
+The default policy after group sealing is **deny unregistered descendants**.
+
+There are only two acceptable future choices:
+
+1. Deny fork/clone/vfork for protected workloads and require all process
+   creation to return through the trusted supervisor; or
+2. Implement a kernel-mediated child-admission hook which makes child
+   membership and policy effective before the child can execute user code or
+   become externally observable as an unprotected task.
+
+A userspace "notice child after fork and then add its PID" design has a race:
+the child exists and can run before enrollment. Seccomp or a parent-side
+monitor is not a substitute for proving atomic child admission.
+
+Every exec must remain in the already admitted task identity and satisfy the
+approved executable measurement. An execveat FD pins the file object, but
+the kernel must verify immutable measured contents and policy at the actual
+exec boundary.
+
+No new member may join an ACTIVE group through the prototype. If workload
+requirements need new workers, a future kernel API must provide atomic dynamic
+admission or require a controlled group-generation rollover where all members
+are stopped and the complete set is re-armed.
+
+## 7. Supervisor lifecycle and fail-closed rules
+
+- Supervisor must be started independently from the broker and must not inherit
+  broker secrets, keys, mappings, file descriptors or environment.
+- Child bootstrap must use a parent-death signal and verify the expected parent
+  after setting it, to close the setup race.
+- Before workload exec, clear inherited signal state, set no_new_privs, sanitize
+  standard streams, and ensure unrelated descriptors do not survive exec.
+- Supervisor shutdown drains every child by pidfd, waits to one shared deadline,
+  escalates if required, then reaps direct children through waitid(P_PIDFD) and
+  records each terminal status. It must not signal or wait by numeric PID when
+  it has a pidfd.
+- Supervisor crash causes children to terminate, not be adopted as implicitly
+  protected workloads.
+- Reboot destroys ephemeral process handles and group authority. Restart must
+  require an owner-authorized fresh generation; no automatic re-arm from stale
+  persisted PID records.
+- An explicit FAILED_CLOSED state and durable audit record are required whenever
+  termination or revocation cannot be confirmed.
+
+## 8. Existing Arcum Zero evidence that constrains this design
+
+The imported source tree includes the exact historical tryouts. Their findings
+must be kept distinct from the new local lifecycle tests:
+
+- **T-119:** the source Makefile describes a safe native real-process
+  close_range plus clean-exec positive/negative test. That is useful descriptor
+  hygiene evidence, not proof of a protected process group.
+- **T-121:** the 2026-11-19 guest-t121-preopen-fix4 record says a previously
+  acquired BPF link FD remained usable for fstat after arm; its root-visibility
+  verifier is explicitly inconclusive. A later T-124 pre-open verifier is also
+  inconclusive, so do not promote either into a complete descriptor-revocation
+  claim.
+- **T-122:** its nine tested BPF link/program identities were retained in the
+  tested guest, but the verifier explicitly says reboot, hostile host, missing
+  process oracles and complete invisibility were not proven.
+- **T-123:** the recorded clean guest-root test opened /proc/1/mem read-only
+  after seal; no memory bytes were read. This is an observed metadata/memory
+  handle, not proof that secret contents were extracted, but it is a material
+  residual access path.
+- **T-124:** the process-oracle verifier returned ESRCH for both protected and
+  nonexistent PIDs, which does not prove general process invisibility. The
+  root-visibility result remained inconclusive. T-124 remains PARTIAL, not a
+  security PASS.
+- Several adjacent link-retention checks explicitly label their result
+  INCONCLUSIVE rather than PASS. Do not treat exit 77/BLOCKED or absence of an
+  observed attack as positive security evidence.
+
+The lifecycle prototype cannot close any of these host-root, BPF-link, procfs,
+pid-oracle or reboot gaps.
+
+## 9. Acceptance matrix before Mini Horizon integration
+
+The actual kernel-backed group implementation must have positive and negative
+tests for:
+
+1. wrong supervisor, wrong generation, duplicate member and foreign pidfd;
+2. task exit, PID reuse, namespace change and pidfd close races;
+3. complete multi-member admission, atomic group seal and partial-seal failure;
+4. fork/clone/vfork race before and after freeze;
+5. exec-by-path replacement, inode mutation, changed measurement and
+   interpreter/dynamic-loader substitution;
+6. pre-opened procfs/BPF handles, descriptor inheritance and all relevant
+   target-operation hooks;
+7. post-arm BPF link detachment/unpin and map-update attempts;
+8. supervisor exit before commit, after commit and during drain;
+9. restart, host reboot, stale generations and owner-authorized re-enrollment;
+10. hostile guest-root probes and the separately declared host/hypervisor threat
+    boundary.
+
+Only after this matrix is reviewed and passed should the Zero runtime supervisor
+be permitted to host Mini Horizon as a protected workload. Until then, this
+design and the userspace prototype are groundwork only.
+
+## 10. Explicit non-goals
+
+This contract does not claim protection from a malicious provider hypervisor,
+kernel exploit, firmware compromise, host console/snapshot access or a hostile
+outer host. Those threat boundaries require separate hardware/host evidence.
+
+## 11. Source-level feasibility finding — task storage is the lead candidate
+
+The installed development kernel provides a promising existing primitive that
+should be tested before considering a custom anon-inode group ioctl.
+
+### Observed on the era kernel
+
+On Linux 7.0.0-1017-oracle AArch64, the running
+/sys/kernel/btf/vmlinux strings contain all of these BPF LSM wrapper names:
+
+- bpf_lsm_task_alloc
+- bpf_lsm_task_free
+- bpf_lsm_ptrace_access_check
+- bpf_lsm_task_kill
+- bpf_lsm_bprm_check_security
+
+The matching installed kernel header
+/usr/src/linux-headers-7.0.0-1017-oracle/include/linux/lsm_hook_defs.h
+declares the corresponding task_alloc, task_free, ptrace_access_check,
+task_kill, and bprm_check_security hooks. The installed BPF UAPI header
+exposes BPF_MAP_TYPE_TASK_STORAGE, task_storage_get helper ID 156 and
+task_storage_delete helper ID 157.
+
+The host preflight is reproducible with:
+
+    integration/zero-process-lifecycle/scripts/check-task-storage-prereqs.sh
+
+That script only reads BTF strings and installed headers. It does not create
+maps, load/attach BPF, or prove verifier acceptance.
+
+### Why this is a better candidate than a numeric PID hash
+
+Linux task storage associates a value with a kernel task_struct, and the
+storage is automatically removed when that task is destroyed. The helper
+bpf_task_storage_get is documented for BPF LSM program type. The task-storage
+map interface also documents pidfd-based userspace access to task entries.
+This offers a credible route to bind admission to task lifetime rather than a
+reusable numeric PID.
+
+References:
+- eBPF task storage map semantics:
+  https://docs.ebpf.io/linux/map-type/BPF_MAP_TYPE_TASK_STORAGE/
+- bpf_task_storage_get helper and supported BPF program types:
+  https://docs.ebpf.io/linux/helper-function/bpf_task_storage_get/
+- BPF LSM program type:
+  https://docs.ebpf.io/linux/program-type/BPF_PROG_TYPE_LSM/
+
+### Proposed first kernel prototype
+
+Use a BPF task-storage map with a compact value such as:
+
+- group identifier;
+- group generation / policy epoch;
+- member role;
+- lifecycle state or immutable authorization flags;
+- measured executable policy reference.
+
+Do not make a post-fork userspace pidfd map update the only admission step:
+the child exists before that update, and root-side observation or ptrace may
+race the update. Instead, prototype a one-shot spawn permit on a dedicated
+Zero supervisor task:
+
+1. The Zero supervisor has a task-storage record granting it the supervisor
+   role for one group in PREPARING state.
+2. Before each launch, the supervisor publishes one bounded, one-shot spawn
+   permit containing the group generation and child role. The launch path is
+   serialized; the supervisor is single-threaded for the first prototype.
+3. Its fork/clone operation enters the BPF LSM task_alloc hook. The hook reads
+   the current supervisor's task-storage record, verifies PREPARING and the
+   outstanding permit, atomically consumes that permit, then creates the child
+   task-storage record on the new task_struct before it can be scheduled.
+4. The child remains in the userspace shared gate. The supervisor obtains a
+   pidfd and verifies that the task-storage record, task identity and measured
+   executable policy agree with its expected member.
+5. If the task_alloc hook sees a protected workload as current and its group
+   is FROZEN or ACTIVE, it denies new task allocation by default. This is the
+   fork/clone/vfork and thread-creation boundary; no after-the-fact userspace
+   watcher is relied upon.
+6. The group state is changed to FROZEN/ACTIVE only after every member is
+   present and the group-seal operation has verified every entry. Only then
+   is the shared userspace gate released.
+
+This is a candidate protocol, not an implemented one. The first disposable
+kernel proof must show that task_alloc runs in the expected part of
+copy_process(), that the task pointer is valid for task_storage_get(), that
+the verifier accepts the helper and atomic permit consumption, and that an
+LSM denial prevents the child from reaching user code.
+
+For ptrace and task_kill, the guard should resolve the task-storage entry for
+the target task's group leader (or explicitly enroll every existing thread).
+The simplest first policy is a single-threaded workload: only the leader is
+admitted, and task_alloc denies every later thread/process creation. The
+exact group_leader BTF access and helper use still require verifier tests.
+
+The supervisor should use pidfd-keyed task-storage lookup/update where
+supported to verify and manage the exact admitted task. It must not treat that
+userspace pidfd update path as a substitute for the task_alloc admission
+barrier. Group state should be held in a separate BPF policy map keyed by
+group identifier/epoch. All map values must be populated and verified before
+the state becomes ACTIVE and maps are frozen against further userspace writes.
+
+A bprm_check_security hook is a candidate for enforcing measured executable
+transitions. task_free or the task-storage lifetime itself can support cleanup.
+The final order of map freeze, state publication, whole-group seal and gate
+commit must be proven atomic enough that no workload executes while its
+membership or policy can still change.
+
+### Exact Oracle 1017 source and helper-path findings
+
+The running host is 7.0.0-1017-oracle; the installed matching header
+package is linux-headers-7.0.0-1017-oracle 7.0.0-1017.21~24.04.1.
+I reconstructed the matching Canonical source package
+linux-oracle-7.0 7.0.0-1017.21~24.04.1 from its Launchpad .dsc, orig
+tarball and release diff. The orig tarball and diff SHA256 values match the
+checksums declared in that .dsc. The relevant resulting source files were
+patched from that release diff before inspection; this is stronger than the
+earlier generic upstream 7.0 source review.
+
+Relevant exact-release observations:
+
+- In kernel/fork.c, dup_task_struct() sets tsk->usage to 1 and initializes
+  tsk->bpf_storage to NULL before returning the new task. copy_process()
+  then calls security_task_alloc(p, clone_flags). Only later does it assign
+  p->pid, p->group_leader and p->tgid; wake_up_new_task(p) is later
+  still. The task-allocation hook therefore receives a valid task pointer with
+  an initialized storage slot and positive usage refcount, but no assigned
+  PID/TGID/group-leader identity yet.
+- In security/security.c, security_task_alloc() first calls
+  lsm_task_alloc(task), then call_int_hook(task_alloc, task, clone_flags).
+  A nonzero hook return is propagated and creation follows the fork failure
+  cleanup path. This is a real deny point before the child is made runnable.
+- In include/linux/lsm_hook_defs.h, the hook is declared as
+  int task_alloc(struct task_struct *task, u64 clone_flags). The generated
+  BPF LSM hook set includes it; it is not among the disabled hooks. It is
+  listed in sleepable_lsm_hooks, so a sleepable LSM program is available for
+  this hook in this exact source package.
+- The exact BPF LSM verifier dispatch in kernel/bpf/bpf_lsm.c falls back to
+  tracing_prog_func_proto(). That chain reaches bpf_base_func_proto(),
+  where BPF_FUNC_task_storage_get and BPF_FUNC_task_storage_delete are
+  registered. Their prototypes accept a BTF-typed struct task_struct *.
+  The trampoline's sleepable entry acquires rcu_read_lock_trace(), matching
+  the RCU requirement enforced by bpf_task_storage_get(). This source path
+  supports trying the helper in this hook; it is not verifier/runtime proof.
+- bpf_task_storage_get() checks bpf_rcu_lock_held(), reads the task's
+  storage pointer, and creates storage only when task->usage is nonzero and
+  BPF_LOCAL_STORAGE_GET_F_CREATE is requested. The ordering above satisfies
+  the source-level preconditions at security_task_alloc(). Allocation errors
+  return NULL and must become a fail-closed hook denial.
+- The exact storage-map allocator rejects creation unless BPF_F_NO_PREALLOC
+  is set, max_entries is zero, key_size equals sizeof(int), value_size is
+  nonzero, and BTF key/value IDs are present; it also checks that the BTF key
+  type is i32. The imported Zero bpf_map_create() wrapper has fields for BTF
+  IDs but does not set them, and currently creates only ARRAY/HASH maps. It
+  has no TASK_STORAGE or task storage helper path yet.
+- Userspace TASK_STORAGE lookup/update/delete resolves the key as a PIDFD
+  using pidfd_get_pid() and then finds the existing task. That is suitable
+  for post-creation verification/recovery, not pre-runnable child admission.
+  Task storage is released from free_task() through bpf_task_storage_free()
+  as the task lifetime ends.
+
+Source provenance and inspected files:
+
+- Launchpad source .dsc:
+  https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/linux-oracle-7.0/7.0.0-1017.21~24.04.1/linux-oracle-7.0_7.0.0-1017.21~24.04.1.dsc
+- Original kernel source tarball:
+  https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/linux-oracle-7.0/7.0.0-1017.21~24.04.1/linux-oracle-7.0_7.0.0.orig.tar.gz
+- Exact Ubuntu package patch:
+  https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/linux-oracle-7.0/7.0.0-1017.21~24.04.1/linux-oracle-7.0_7.0.0-1017.21~24.04.1.diff.gz
+- SHA256: .dsc 1958f04f619b206e2b42abfb7564a4a078904c9684cb760b526fcd835b3c338c;
+  orig tarball c6343795c8c7e4feff55f5b309365c8e0eaf49cd6abcb412e32315313f149536;
+  package diff 3615b39baef8246dc3361ca0947660a806a8d877b4c62159c31fbb2f7ff81e88.
+- Reconstructed patched kernel/fork.c SHA256:
+  138826f43b9c0361c76f26bf70ddc0f4df09ef1ec3ab2090ed29a202117eb9de.
+
+This is an exact-release source/API review, not a BPF runtime test. It does not
+prove verifier acceptance for task_storage_get() in task_alloc, actual
+runtime RCU/helper behavior, atomic one-shot permit consumption, BPF program
+attachment, clone-path coverage or group-wide sealing. These remain separate
+disposable-kernel gates.
+
+### Critical qualifications before selecting this architecture
+
+1. The current bpf_map_create() wrapper does not populate BTF key/value IDs
+   and cannot create a BPF task-storage map as written. The map requires
+   BTF-aware creation and the correct BPF_F_NO_PREALLOC / zero-capacity
+   semantics; use the exact-release allocator rules above when extending the wrapper.
+2. Confirm that this exact running kernel accepts BPF_MAP_UPDATE_ELEM with
+   a pidfd key for task storage, and that the supervisor's permissions are
+   constrained to its own authorized group. Treat this as a verification and
+   recovery interface, not the only child-admission mechanism. Do not rely on
+   generic docs alone.
+3. The LSM task_alloc hook must be shown to run for every relevant clone path
+   before the new task can execute, and the new task_struct must be valid for
+   task_storage_get at that point. Test fork, clone, clone3, vfork, thread
+   creation, CLONE_PARENT, concurrent permit reuse, fork failure and supervisor
+   races in a disposable kernel.
+4. Existing guard hooks receive a task_struct pointer target. If admission is
+   attached only to a thread-group leader, ptrace/task-kill must resolve
+   target->group_leader before querying storage, or every existing thread
+   must be admitted explicitly. The simple first pilot should launch a single-
+   threaded workload and deny new thread/task creation once ACTIVE.
+5. The group ACTIVE state, map freeze and final gate authorization must not
+   have a window where task-storage entries are user-modifiable or where
+   workload code runs before all task guards are effective.
+6. bprm_check_security must enforce immutable measured image content. An inode
+   handle and file metadata are not sufficient; test fs-verity/IMA or another
+   kernel-enforced immutable measurement.
+7. Prove that task-storage deletion on task destruction cannot leave a stale
+   authorization and that the task-free/exit race fails closed.
+
+**Decision:** BPF task storage is the first feasibility spike to prototype on a
+disposable test kernel. This is not yet a selected production architecture:
+the installed header/BTF inspection only shows that the symbols exist. The
+verifier, map update path, actual task-allocation hook execution, atomic group
+seal, fork/clone denial and exec measurement are still untested.

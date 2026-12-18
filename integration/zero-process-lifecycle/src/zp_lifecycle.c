@@ -1,15 +1,24 @@
 #include "zp_lifecycle.h"
+
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/close_range.h>
+#include <linux/futex.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,256 +33,732 @@
 # endif
 #endif
 
+extern char **environ;
+
+enum child_message_type { CHILD_READY = 1, CHILD_ERROR = 2 };
+struct child_message { uint32_t type; int32_t error_number; };
+
 struct proc_snapshot { pid_t ppid; uint64_t start_ticks; };
 
 static int proc_snapshot_read(pid_t pid, struct proc_snapshot *out) {
     char path[64], buf[4096], *p;
     int fd, field;
     ssize_t n;
-    if (pid <= 0 || !out) { errno=EINVAL; return -1; }
-    if (snprintf(path,sizeof(path),"/proc/%ld/stat",(long)pid)>=(int)sizeof(path)) { errno=ENAMETOOLONG; return -1; }
-    fd=open(path,O_RDONLY|O_CLOEXEC);
-    if (fd<0) return -1;
-    do { n=read(fd,buf,sizeof(buf)-1); } while(n<0 && errno==EINTR);
-    { int e=errno; close(fd); errno=e; }
-    if(n<=0) { if(n==0) errno=EIO; return -1; }
-    buf[n]='\0';
-    /* comm may contain spaces and ')'; the last ')' closes the comm field. */
-    p=strrchr(buf,')');
-    if(!p) { errno=EPROTO; return -1; }
-    p++; out->ppid=-1; out->start_ticks=0;
-    for(field=3;field<=22;field++) {
-        char *start,*endptr=NULL,saved;
-        unsigned long long v;
-        while(*p==' ' || *p=='\t') p++;
-        if(!*p || *p=='\n') { errno=EPROTO; return -1; }
-        start=p;
-        while(*p && *p!=' ' && *p!='\t' && *p!='\n') p++;
-        saved=*p; *p='\0';
-        if(field==4) {
-            long x=strtol(start,&endptr,10);
-            if(endptr==start || *endptr || x<0 || x>INT_MAX) { *p=saved; errno=EPROTO; return -1; }
-            out->ppid=(pid_t)x;
-        } else if(field==22) {
-            errno=0; v=strtoull(start,&endptr,10);
-            if(errno || endptr==start || *endptr) { *p=saved; errno=EPROTO; return -1; }
-            out->start_ticks=(uint64_t)v;
-        }
-        *p=saved;
+
+    if (pid <= 0 || !out) { errno = EINVAL; return -1; }
+    if (snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
     }
-    if(out->ppid<0 || out->start_ticks==0) { errno=EPROTO; return -1; }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    do { n = read(fd, buf, sizeof(buf) - 1); } while (n < 0 && errno == EINTR);
+    { int saved = errno; close(fd); errno = saved; }
+    if (n <= 0) { if (n == 0) errno = EIO; return -1; }
+    buf[n] = '\0';
+
+    /* comm may contain spaces and ')'; the final ')' ends the comm field. */
+    p = strrchr(buf, ')');
+    if (!p) { errno = EPROTO; return -1; }
+    p++;
+    out->ppid = -1;
+    out->start_ticks = 0;
+    for (field = 3; field <= 22; field++) {
+        char *start, *endptr = NULL, saved;
+        unsigned long long value;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '\n') { errno = EPROTO; return -1; }
+        start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+        saved = *p;
+        *p = '\0';
+        if (field == 4) {
+            long parent = strtol(start, &endptr, 10);
+            if (endptr == start || *endptr || parent < 0 || parent > INT_MAX) {
+                *p = saved; errno = EPROTO; return -1;
+            }
+            out->ppid = (pid_t)parent;
+        } else if (field == 22) {
+            errno = 0;
+            value = strtoull(start, &endptr, 10);
+            if (errno || endptr == start || *endptr) {
+                *p = saved; errno = EPROTO; return -1;
+            }
+            out->start_ticks = (uint64_t)value;
+        }
+        *p = saved;
+    }
+    if (out->ppid < 0 || out->start_ticks == 0) { errno = EPROTO; return -1; }
     return 0;
 }
 
 static int pidfd_open_checked(pid_t pid) {
 #ifdef SYS_pidfd_open
-    int fd=(int)syscall(SYS_pidfd_open,pid,0u);
-    if(fd>=0) {
-        int f=fcntl(fd,F_GETFD);
-        if(f<0 || fcntl(fd,F_SETFD,f|FD_CLOEXEC)<0) { int e=errno; close(fd); errno=e; return -1; }
+    int fd = (int)syscall(SYS_pidfd_open, pid, 0u);
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags < 0 || fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) {
+            int saved = errno; close(fd); errno = saved; return -1;
+        }
     }
     return fd;
 #else
-    (void)pid; errno=ENOSYS; return -1;
+    (void)pid; errno = ENOSYS; return -1;
 #endif
 }
-static int pidfd_send(int fd,int sig) {
+
+static int pidfd_send(int fd, int sig) {
 #ifdef SYS_pidfd_send_signal
-    return (int)syscall(SYS_pidfd_send_signal,fd,sig,NULL,0u);
+    return (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0u);
 #else
-    (void)fd; (void)sig; errno=ENOSYS; return -1;
+    (void)fd; (void)sig; errno = ENOSYS; return -1;
 #endif
 }
-/* 1 alive, 0 exited, -1 error. */
+
+/* 1 = alive, 0 = exited, -1 = poll error. */
 static int pidfd_alive(int fd) {
-    struct pollfd p={.fd=fd,.events=POLLIN|POLLHUP|POLLERR,.revents=0};
-    int r; do { r=poll(&p,1,0); } while(r<0 && errno==EINTR);
-    if(r<0) return -1;
-    if(r==0) return 1;
-    if(p.revents&(POLLIN|POLLHUP|POLLERR|POLLNVAL)) return 0;
-    errno=EIO; return -1;
-}
-static int pidfd_wait(int fd,int ms) {
-    struct pollfd p={.fd=fd,.events=POLLIN|POLLHUP|POLLERR,.revents=0};
-    int r; do { r=poll(&p,1,ms); } while(r<0 && errno==EINTR);
-    if(r<0) return -1;
-    if(r==0) return 0;
-    return (p.revents&(POLLIN|POLLHUP|POLLERR))?1:(errno=EIO,-1);
-}
-static int snapshot_identity(pid_t pid,uint64_t *ticks,uint64_t *dev,uint64_t *ino) {
-    struct proc_snapshot s; struct stat st; char path[64];
-    if(proc_snapshot_read(pid,&s)!=0) return -1;
-    if(snprintf(path,sizeof(path),"/proc/%ld/ns/pid",(long)pid)>=(int)sizeof(path)) { errno=ENAMETOOLONG; return -1; }
-    if(stat(path,&st)!=0) return -1;
-    *ticks=s.start_ticks; *dev=(uint64_t)st.st_dev; *ino=(uint64_t)st.st_ino; return 0;
-}
-static int member_alive(const struct zp_member *m) {
-    uint64_t t,d,i; int a=pidfd_alive(m->pidfd);
-    if(a!=1) { if(a==0) errno=ESRCH; return -1; }
-    if(snapshot_identity(m->ref.pid,&t,&d,&i)!=0) return -1;
-    if(t!=m->ref.start_ticks || d!=m->ref.pid_ns_device || i!=m->ref.pid_ns_inode) { errno=ESTALE; return -1; }
-    a=pidfd_alive(m->pidfd);
-    if(a!=1) { if(a==0) errno=ESRCH; return -1; }
-    return 0;
-}
-static void gate_close(struct zp_member *m) {
-    if(m->release_fd>=0) { close(m->release_fd); m->release_fd=-1; }
-}
-static int kill_all(struct zp_group *g) {
-    size_t i; int rc=0;
-    for(i=0;i<g->member_count;i++) {
-        struct zp_member *m=&g->members[i]; int a;
-        gate_close(m); if(m->pidfd<0) continue;
-        a=pidfd_alive(m->pidfd); if(a==0) continue;
-        if(a<0 || (pidfd_send(m->pidfd,SIGKILL)!=0 && errno!=ESRCH)) rc=-1;
-    }
-    for(i=0;i<g->member_count;i++) if(g->members[i].pidfd>=0 && pidfd_wait(g->members[i].pidfd,1000)!=1) rc=-1;
-    return rc;
-}
-
-int zp_group_init(struct zp_group *g,uint64_t generation) {
-    size_t i;
-    if(!g || !generation) { errno=EINVAL; return -1; }
-    memset(g,0,sizeof(*g));
-    for(i=0;i<ZP_GROUP_MAX_MEMBERS;i++) g->members[i].pidfd=g->members[i].release_fd=-1;
-    g->generation=generation; g->owner_pid=getpid(); g->state=ZP_GROUP_PREPARING; return 0;
-}
-
-int zp_group_admit_held(struct zp_group *g,pid_t pid,int gate_fd,
-                        enum zp_member_role role,struct zp_process_ref *out) {
-    struct zp_member m; struct proc_snapshot s; size_t i; int flags,alive;
-    if(!g || !out || pid<=0 || gate_fd<0 || role<ZP_ROLE_SUPERVISOR || role>ZP_ROLE_PROVIDER) { errno=EINVAL; return -1; }
-    if(g->state!=ZP_GROUP_PREPARING) { errno=EPERM; return -1; }
-    if(g->member_count>=ZP_GROUP_MAX_MEMBERS) { errno=ENOSPC; return -1; }
-    for(i=0;i<g->member_count;i++) if(g->members[i].ref.pid==pid) { errno=EEXIST; return -1; }
-    flags=fcntl(gate_fd,F_GETFD); if(flags<0) return -1;
-    if(fcntl(gate_fd,F_SETFD,flags|FD_CLOEXEC)<0) return -1;
-    memset(&m,0,sizeof(m)); m.pidfd=pidfd_open_checked(pid); m.release_fd=-1;
-    if(m.pidfd<0) return -1;
-    if(proc_snapshot_read(pid,&s)!=0) goto fail;
-    if(s.ppid!=g->owner_pid) { errno=EPERM; goto fail; }
-    if(snapshot_identity(pid,&m.ref.start_ticks,&m.ref.pid_ns_device,&m.ref.pid_ns_inode)!=0) goto fail;
-    alive=pidfd_alive(m.pidfd); if(alive!=1) { if(alive==0) errno=ESRCH; goto fail; }
-    m.ref.generation=g->generation; m.ref.pid=pid; m.ref.role=role; m.ref.slot=(uint32_t)g->member_count;
-    m.state=ZP_MEMBER_HELD; m.release_fd=gate_fd;
-    g->members[g->member_count]=m; *out=m.ref; g->member_count++; return 0;
-fail:
-    { int e=errno; close(m.pidfd); errno=e; } return -1;
-}
-
-int zp_group_validate_ref(struct zp_group *g,const struct zp_process_ref *r) {
-    struct zp_member *m;
-    if(!g || !r) { errno=EINVAL; return -1; }
-    if(r->generation!=g->generation || r->slot>=g->member_count) { errno=ESTALE; return -1; }
-    m=&g->members[r->slot];
-    if(m->ref.pid!=r->pid || m->ref.start_ticks!=r->start_ticks ||
-       m->ref.pid_ns_device!=r->pid_ns_device || m->ref.pid_ns_inode!=r->pid_ns_inode ||
-       m->ref.role!=r->role) { errno=ESTALE; return -1; }
-    return member_alive(m);
-}
-
-int zp_group_abort(struct zp_group *g) {
+    struct pollfd p = {.fd = fd, .events = POLLIN | POLLHUP | POLLERR, .revents = 0};
     int rc;
-    if(!g) { errno=EINVAL; return -1; }
-    if(g->state==ZP_GROUP_STOPPED) return 0;
-    g->state=ZP_GROUP_FAILED_CLOSED; rc=kill_all(g); if(rc) errno=EIO; return rc;
+    do { rc = poll(&p, 1, 0); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    if (rc == 0) return 1;
+    if (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) return 0;
+    errno = EIO;
+    return -1;
 }
 
-int zp_group_freeze(struct zp_group *g,zp_enroll_fn enroll,zp_arm_fn arm,void *ctx) {
-    size_t i; int saved;
-    if(!g || !enroll || !arm) { errno=EINVAL; return -1; }
-    if(g->state!=ZP_GROUP_PREPARING || !g->member_count) { errno=EPERM; return -1; }
-    for(i=0;i<g->member_count;i++) {
-        struct zp_member *m=&g->members[i];
-        if(member_alive(m)!=0) {
-            saved=errno?errno:ESTALE; (void)zp_group_abort(g); errno=saved; return -1;
-        }
-        errno=0;
-        if(enroll(&m->ref,ctx)!=0) {
-            saved=errno?errno:EACCES; (void)zp_group_abort(g); errno=saved; return -1;
-        }
-        m->state=ZP_MEMBER_ENROLLED;
-    }
-    for(i=0;i<g->member_count;i++) if(member_alive(&g->members[i])!=0) {
-        saved=errno?errno:ESTALE; (void)zp_group_abort(g); errno=saved; return -1;
-    }
-    errno=0;
-    if(arm(g->generation,g->member_count,ctx)!=0) {
-        saved=errno?errno:EACCES; (void)zp_group_abort(g); errno=saved; return -1;
-    }
-    for(i=0;i<g->member_count;i++) if(member_alive(&g->members[i])!=0) {
-        saved=errno?errno:ESTALE; (void)zp_group_abort(g); errno=saved; return -1;
-    }
-    g->state=ZP_GROUP_FROZEN; return 0;
+static int pidfd_wait(int fd, int timeout_ms) {
+    struct pollfd p = {.fd = fd, .events = POLLIN | POLLHUP | POLLERR, .revents = 0};
+    int rc;
+    do { rc = poll(&p, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    if (rc == 0) return 0;
+    return (p.revents & (POLLIN | POLLHUP | POLLERR)) ? 1 : (errno = EIO, -1);
 }
 
-int zp_group_release_all(struct zp_group *g) {
-    size_t i;
-    if(!g) { errno=EINVAL; return -1; }
-    if(g->state!=ZP_GROUP_FROZEN) { errno=EPERM; return -1; }
-    for(i=0;i<g->member_count;i++) {
-        struct zp_member *m=&g->members[i]; unsigned char b=ZP_RELEASE_BYTE; ssize_t n;
-        if(m->state!=ZP_MEMBER_ENROLLED || member_alive(m)!=0) {
-            int e=errno?errno:ESTALE; (void)zp_group_abort(g); errno=e; return -1;
-        }
-        do { n=send(m->release_fd,&b,1,MSG_NOSIGNAL); } while(n<0 && errno==EINTR);
-        if(n!=1) { int e=n<0?errno:EIO; (void)zp_group_abort(g); errno=e; return -1; }
-        gate_close(m); m->state=ZP_MEMBER_RELEASED;
+static int snapshot_identity(pid_t pid, uint64_t *ticks,
+                             uint64_t *ns_device, uint64_t *ns_inode) {
+    struct proc_snapshot snap;
+    struct stat st;
+    char path[64];
+    if (proc_snapshot_read(pid, &snap) != 0) return -1;
+    if (snprintf(path, sizeof(path), "/proc/%ld/ns/pid", (long)pid) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
     }
+    if (stat(path, &st) != 0) return -1;
+    *ticks = snap.start_ticks;
+    *ns_device = (uint64_t)st.st_dev;
+    *ns_inode = (uint64_t)st.st_ino;
     return 0;
+}
+
+static int futex_wait_state(struct zp_gate_page *gate) {
+    for (;;) {
+        uint32_t state = atomic_load_explicit(&gate->state, memory_order_acquire);
+        if (state == ZP_GATE_RELEASED) return 0;
+        if (state == ZP_GATE_ABORTED) { errno = ECANCELED; return -1; }
+        if (state != ZP_GATE_WAITING) { errno = EPROTO; return -1; }
+        if (syscall(SYS_futex, (uint32_t *)&gate->state, FUTEX_WAIT,
+                    ZP_GATE_WAITING, NULL, NULL, 0) < 0 &&
+            errno != EINTR && errno != EAGAIN)
+            return -1;
+    }
+}
+
+static int futex_wake_all(struct zp_gate_page *gate) {
+    long rc = syscall(SYS_futex, (uint32_t *)&gate->state, FUTEX_WAKE,
+                      INT_MAX, NULL, NULL, 0);
+    return rc < 0 ? -1 : 0;
+}
+
+static void child_report_error(int status_fd, int error_number) {
+    struct child_message msg = {.type = CHILD_ERROR, .error_number = error_number};
+    const char *p = (const char *)&msg;
+    size_t left = sizeof(msg);
+    while (left) {
+        ssize_t n = write(status_fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        p += n;
+        left -= (size_t)n;
+    }
+    _exit(127);
+}
+
+static int child_reset_signals(void) {
+    struct sigaction action;
+    sigset_t empty;
+    int sig;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    for (sig = 1; sig < NSIG; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP) continue;
+        if (sigaction(sig, &action, NULL) != 0 && errno != EINVAL) return -1;
+    }
+    sigemptyset(&empty);
+    return sigprocmask(SIG_SETMASK, &empty, NULL);
+}
+
+static void child_launch_exec(pid_t expected_parent, int executable_fd,
+                              int status_fd, struct zp_gate_page *gate,
+                              char *const argv[], char *const envp[]) {
+    int null_fd;
+
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0)
+        child_report_error(status_fd, errno);
+    if (getppid() != expected_parent)
+        child_report_error(status_fd, ECHILD);
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        child_report_error(status_fd, errno);
+    if (child_reset_signals() != 0)
+        child_report_error(status_fd, errno);
+
+    null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (null_fd < 0) child_report_error(status_fd, errno);
+    if (dup2(null_fd, STDIN_FILENO) < 0 ||
+        dup2(null_fd, STDOUT_FILENO) < 0 ||
+        dup2(null_fd, STDERR_FILENO) < 0)
+        child_report_error(status_fd, errno);
+    if (null_fd > STDERR_FILENO) close(null_fd);
+
+    /* Keep descriptors available only to this trusted bootstrap. All become
+     * CLOEXEC so no supervisor/broker descriptors survive the workload exec. */
+    if (syscall(SYS_close_range, 3u, UINT_MAX, CLOSE_RANGE_CLOEXEC) != 0)
+        child_report_error(status_fd, errno);
+
+    {
+        struct child_message ready = {.type = CHILD_READY, .error_number = 0};
+        const char *p = (const char *)&ready;
+        size_t left = sizeof(ready);
+        while (left) {
+            ssize_t n = write(status_fd, p, left);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) child_report_error(status_fd, n < 0 ? errno : EIO);
+            p += n;
+            left -= (size_t)n;
+        }
+    }
+
+    if (futex_wait_state(gate) != 0)
+        child_report_error(status_fd, errno);
+    syscall(SYS_execveat, executable_fd, "", argv, envp ? envp : environ, AT_EMPTY_PATH);
+    child_report_error(status_fd, errno);
+}
+
+static int open_exec_image(const char *path, struct stat *st_out) {
+    struct open_how how;
+    unsigned char ident[EI_NIDENT];
+    uint16_t machine = 0;
+    int fd;
+
+    if (!path || path[0] != '/' || !st_out) { errno = EINVAL; return -1; }
+    memset(&how, 0, sizeof(how));
+    how.flags = O_RDONLY | O_CLOEXEC;
+    how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd < 0) return -1;
+    if (fstat(fd, st_out) != 0) goto fail;
+    if (!S_ISREG(st_out->st_mode) ||
+        (st_out->st_mode & (S_ISUID | S_ISGID)) != 0 ||
+        (st_out->st_mode & 0111) == 0) {
+        errno = EACCES;
+        goto fail;
+    }
+    if (pread(fd, ident, sizeof(ident), 0) != (ssize_t)sizeof(ident) ||
+        memcmp(ident, ELFMAG, SELFMAG) != 0 ||
+        ident[EI_CLASS] != ELFCLASS64 || ident[EI_DATA] != ELFDATA2LSB) {
+        errno = ENOEXEC;
+        goto fail;
+    }
+    if (pread(fd, &machine, sizeof(machine), 18) != (ssize_t)sizeof(machine)) {
+        errno = ENOEXEC;
+        goto fail;
+    }
+#if defined(__aarch64__)
+    if (machine != EM_AARCH64) { errno = ENOEXEC; goto fail; }
+#elif defined(__x86_64__)
+    if (machine != EM_X86_64) { errno = ENOEXEC; goto fail; }
+#else
+    errno = ENOTSUP;
+    goto fail;
+#endif
+    return fd;
+fail:
+    {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    return -1;
 }
 
 static long long monotonic_ms(void) {
     struct timespec ts;
-    if(clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return -1;
-    return (long long)ts.tv_sec*1000LL + (long long)ts.tv_nsec/1000000LL;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (long long)ts.tv_sec * 1000LL + (long long)ts.tv_nsec / 1000000LL;
 }
 
-int zp_group_shutdown(struct zp_group *g,int grace_ms) {
-    size_t i; int rc=0; long long now,deadline;
-    if(!g || grace_ms<0) { errno=EINVAL; return -1; }
-    if(g->state==ZP_GROUP_STOPPED) return 0;
-    if(g->state==ZP_GROUP_FAILED_CLOSED) { errno=ECANCELED; return -1; }
-    now=monotonic_ms(); if(now<0) return -1;
-    deadline=now+(long long)grace_ms;
-    g->state=ZP_GROUP_DRAINING;
-    for(i=0;i<g->member_count;i++) {
-        struct zp_member *m=&g->members[i]; int a; gate_close(m);
-        a=m->pidfd>=0?pidfd_alive(m->pidfd):0;
-        if(a==0) continue;
-        if(a<0 || (pidfd_send(m->pidfd,SIGTERM)!=0 && errno!=ESRCH)) rc=-1;
-    }
-    for(i=0;i<g->member_count;i++) {
-        struct zp_member *m=&g->members[i]; int w,remaining; long long current;
-        if(m->pidfd<0) continue;
-        current=monotonic_ms();
-        if(current<0) { rc=-1; remaining=0; }
-        else {
-            long long left=deadline-current;
-            remaining=left>0?(left>INT_MAX?INT_MAX:(int)left):0;
-        }
-        w=pidfd_wait(m->pidfd,remaining);
-        if(w<0) rc=-1;
-        else if(w==0) {
-            if(pidfd_send(m->pidfd,SIGKILL)!=0 && errno!=ESRCH) rc=-1;
-            if(pidfd_wait(m->pidfd,1000)!=1) rc=-1;
-        }
-    }
-    if(!rc) { g->state=ZP_GROUP_STOPPED; return 0; }
-    g->state=ZP_GROUP_FAILED_CLOSED; errno=EIO; return -1;
+static int read_child_message(int fd, struct child_message *msg, int timeout_ms) {
+    struct pollfd p = {.fd = fd, .events = POLLIN | POLLHUP, .revents = 0};
+    int rc;
+    ssize_t got;
+    do { rc = poll(&p, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return -1;
+    if (rc == 0) { errno = ETIMEDOUT; return -1; }
+    do { got = read(fd, msg, sizeof(*msg)); } while (got < 0 && errno == EINTR);
+    if (got == 0) { errno = EPIPE; return 0; }
+    if (got != (ssize_t)sizeof(*msg)) { if (got >= 0) errno = EPROTO; return -1; }
+    return 1;
 }
 
-int zp_group_destroy(struct zp_group *g) {
+static int member_alive(const struct zp_member *member) {
+    uint64_t ticks, ns_device, ns_inode;
+    int alive = pidfd_alive(member->pidfd);
+    if (alive != 1) { if (alive == 0) errno = ESRCH; return -1; }
+    if (snapshot_identity(member->ref.pid, &ticks, &ns_device, &ns_inode) != 0)
+        return -1;
+    if (ticks != member->ref.start_ticks ||
+        ns_device != member->ref.pid_ns_device ||
+        ns_inode != member->ref.pid_ns_inode) {
+        errno = ESTALE;
+        return -1;
+    }
+    alive = pidfd_alive(member->pidfd);
+    if (alive != 1) { if (alive == 0) errno = ESRCH; return -1; }
+    return 0;
+}
+
+static void close_status(struct zp_member *member) {
+    if (member->exec_status_fd >= 0) {
+        close(member->exec_status_fd);
+        member->exec_status_fd = -1;
+    }
+}
+
+/* Reap only through the retained pidfd so PID reuse cannot redirect wait. */
+static int reap_member(struct zp_member *member) {
+    siginfo_t info;
+    if (member->reaped) return 0;
+    memset(&info, 0, sizeof(info));
+    if (waitid(P_PIDFD, (id_t)member->pidfd, &info, WEXITED) != 0) {
+        if (errno == ECHILD) {
+            member->reaped = 1;
+            return 0;
+        }
+        return -1;
+    }
+    if (info.si_pid == 0) { errno = EPROTO; return -1; }
+    if (info.si_code == CLD_EXITED)
+        member->wait_status = W_EXITCODE(info.si_status, 0);
+    else if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED)
+        member->wait_status = W_EXITCODE(0, info.si_status);
+    else {
+        errno = EPROTO;
+        return -1;
+    }
+    member->reaped = 1;
+    return 0;
+}
+
+static int kill_all(struct zp_group *group) {
     size_t i;
-    if(!g) { errno=EINVAL; return -1; }
-    if(g->state!=ZP_GROUP_STOPPED && g->state!=ZP_GROUP_EMPTY) {
-        if(zp_group_abort(g)!=0) return -1;
+    int result = 0;
+    if (group->gate) {
+        atomic_store_explicit(&group->gate->state, ZP_GATE_ABORTED, memory_order_release);
+        if (futex_wake_all(group->gate) != 0) result = -1;
     }
-    for(i=0;i<g->member_count;i++) {
-        gate_close(&g->members[i]);
-        if(g->members[i].pidfd>=0) close(g->members[i].pidfd);
-        g->members[i].pidfd=-1;
+    for (i = 0; i < group->member_count; i++) {
+        struct zp_member *member = &group->members[i];
+        int alive;
+        if (member->pidfd < 0) continue;
+        alive = pidfd_alive(member->pidfd);
+        if (alive == 0) continue;
+        if (alive < 0 || (pidfd_send(member->pidfd, SIGKILL) != 0 && errno != ESRCH))
+            result = -1;
     }
-    g->member_count=0; g->state=ZP_GROUP_EMPTY;
+    for (i = 0; i < group->member_count; i++) {
+        if (group->members[i].pidfd >= 0) {
+            if (pidfd_wait(group->members[i].pidfd, 1000) != 1 ||
+                reap_member(&group->members[i]) != 0)
+                result = -1;
+        }
+        close_status(&group->members[i]);
+    }
+    return result;
+}
+
+int zp_group_init(struct zp_group *group, uint64_t generation) {
+    size_t i;
+    int fd;
+    long page_size;
+
+    if (!group || generation == 0) { errno = EINVAL; return -1; }
+    memset(group, 0, sizeof(*group));
+    group->gate_fd = -1;
+    for (i = 0; i < ZP_GROUP_MAX_MEMBERS; i++) {
+        group->members[i].pidfd = -1;
+        group->members[i].exec_status_fd = -1;
+    }
+    page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) { errno = EINVAL; return -1; }
+    fd = memfd_create("zero-process-gate", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -1;
+    if (ftruncate(fd, page_size) != 0 ||
+        fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        int saved = errno; close(fd); errno = saved; return -1;
+    }
+    group->gate = mmap(NULL, (size_t)page_size, PROT_READ | PROT_WRITE,
+                       MAP_SHARED, fd, 0);
+    if (group->gate == MAP_FAILED) {
+        int saved = errno; group->gate = NULL; close(fd); errno = saved; return -1;
+    }
+    if (!atomic_is_lock_free(&group->gate->state)) {
+        munmap(group->gate, (size_t)page_size);
+        close(fd);
+        group->gate = NULL;
+        errno = ENOTSUP;
+        return -1;
+    }
+    atomic_init(&group->gate->state, ZP_GATE_WAITING);
+    group->generation = generation;
+    group->owner_pid = getpid();
+    group->state = ZP_GROUP_PREPARING;
+    group->gate_fd = fd;
+    group->gate_size = (size_t)page_size;
+    return 0;
+}
+
+int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
+                             char *const argv[], char *const envp[],
+                             enum zp_member_role role,
+                             struct zp_process_ref *out_ref) {
+    struct stat executable_stat;
+    struct proc_snapshot snap;
+    struct zp_member member;
+    struct child_message msg;
+    int executable_fd = -1, status_pipe[2] = {-1, -1};
+    int pidfd = -1;
+    pid_t pid;
+    int message_rc;
+
+    if (!group || !argv || !argv[0] || !out_ref ||
+        role < ZP_ROLE_SUPERVISOR || role > ZP_ROLE_PROVIDER) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (group->state != ZP_GROUP_PREPARING) { errno = EPERM; return -1; }
+    if (group->member_count >= ZP_GROUP_MAX_MEMBERS) { errno = ENOSPC; return -1; }
+
+    executable_fd = open_exec_image(path, &executable_stat);
+    if (executable_fd < 0) return -1;
+    if (pipe2(status_pipe, O_CLOEXEC) != 0) goto parent_fail;
+
+    pid = fork();
+    if (pid < 0) goto parent_fail;
+    if (pid == 0) {
+        close(status_pipe[0]);
+        child_launch_exec(group->owner_pid, executable_fd, status_pipe[1],
+                          group->gate, argv, envp);
+        _exit(127);
+    }
+
+    close(status_pipe[1]);
+    status_pipe[1] = -1;
+    close(executable_fd);
+    executable_fd = -1;
+
+    pidfd = pidfd_open_checked(pid);
+    if (pidfd < 0) goto child_fail;
+    if (proc_snapshot_read(pid, &snap) != 0) goto child_fail;
+    if (snap.ppid != group->owner_pid) { errno = EPERM; goto child_fail; }
+
+    message_rc = read_child_message(status_pipe[0], &msg, ZP_EXEC_READY_TIMEOUT_MS);
+    if (message_rc != 1 || msg.type != CHILD_READY) {
+        if (message_rc == 1 && msg.type == CHILD_ERROR)
+            errno = msg.error_number > 0 ? msg.error_number : EACCES;
+        else if (message_rc == 0)
+            errno = ECHILD;
+        goto child_fail;
+    }
+
+    memset(&member, 0, sizeof(member));
+    member.pidfd = pidfd;
+    member.exec_status_fd = status_pipe[0];
+    member.state = ZP_MEMBER_HELD;
+    member.ref.generation = group->generation;
+    member.ref.pid = pid;
+    member.ref.role = role;
+    member.ref.slot = (uint32_t)group->member_count;
+    member.ref.start_ticks = snap.start_ticks;
+    if (snapshot_identity(pid, &member.ref.start_ticks,
+                          &member.ref.pid_ns_device, &member.ref.pid_ns_inode) != 0)
+        goto child_fail;
+    member.ref.exec_device = (uint64_t)executable_stat.st_dev;
+    member.ref.exec_inode = (uint64_t)executable_stat.st_ino;
+    member.ref.exec_size = (uint64_t)executable_stat.st_size;
+    member.ref.exec_mtime_ns =
+        (int64_t)executable_stat.st_mtim.tv_sec * 1000000000LL +
+        (int64_t)executable_stat.st_mtim.tv_nsec;
+    if (pidfd_alive(pidfd) != 1) { errno = ESRCH; goto child_fail; }
+
+    group->members[group->member_count++] = member;
+    *out_ref = member.ref;
+    return 0;
+
+child_fail:
+    {
+        int saved = errno;
+        if (pidfd >= 0) {
+            (void)pidfd_send(pidfd, SIGKILL);
+            (void)pidfd_wait(pidfd, 1000);
+            close(pidfd);
+        } else {
+            /* The child remains our unreaped direct child until waitpid, so
+             * the numeric PID cannot be recycled ahead of this cleanup. */
+            (void)kill(pid, SIGKILL);
+        }
+        {
+            int status;
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        }
+        errno = saved;
+    }
+parent_fail:
+    {
+        int saved = errno;
+        if (executable_fd >= 0) close(executable_fd);
+        if (status_pipe[0] >= 0) close(status_pipe[0]);
+        if (status_pipe[1] >= 0) close(status_pipe[1]);
+        errno = saved;
+    }
+    return -1;
+}
+
+int zp_group_validate_ref(struct zp_group *group, const struct zp_process_ref *ref) {
+    struct zp_member *member;
+    if (!group || !ref) { errno = EINVAL; return -1; }
+    if (ref->generation != group->generation || ref->slot >= group->member_count) {
+        errno = ESTALE;
+        return -1;
+    }
+    member = &group->members[ref->slot];
+    if (member->ref.pid != ref->pid ||
+        member->ref.start_ticks != ref->start_ticks ||
+        member->ref.pid_ns_device != ref->pid_ns_device ||
+        member->ref.pid_ns_inode != ref->pid_ns_inode ||
+        member->ref.exec_device != ref->exec_device ||
+        member->ref.exec_inode != ref->exec_inode ||
+        member->ref.exec_size != ref->exec_size ||
+        member->ref.exec_mtime_ns != ref->exec_mtime_ns ||
+        member->ref.role != ref->role) {
+        errno = ESTALE;
+        return -1;
+    }
+    return member_alive(member);
+}
+
+int zp_group_abort(struct zp_group *group) {
+    int rc;
+    if (!group) { errno = EINVAL; return -1; }
+    if (group->state == ZP_GROUP_STOPPED) return 0;
+    group->state = ZP_GROUP_FAILED_CLOSED;
+    rc = kill_all(group);
+    if (rc != 0) errno = EIO;
+    return rc;
+}
+
+int zp_group_freeze(struct zp_group *group, zp_enroll_fn enroll_fn,
+                    zp_arm_fn arm_fn, void *context) {
+    size_t i;
+    int saved;
+    if (!group || !enroll_fn || !arm_fn) { errno = EINVAL; return -1; }
+    if (group->state != ZP_GROUP_PREPARING || group->member_count == 0) {
+        errno = EPERM;
+        return -1;
+    }
+    for (i = 0; i < group->member_count; i++) {
+        struct zp_member *member = &group->members[i];
+        if (member_alive(member) != 0) {
+            saved = errno ? errno : ESTALE;
+            (void)zp_group_abort(group);
+            errno = saved;
+            return -1;
+        }
+        errno = 0;
+        if (enroll_fn(&member->ref, context) != 0) {
+            saved = errno ? errno : EACCES;
+            (void)zp_group_abort(group);
+            errno = saved;
+            return -1;
+        }
+        member->state = ZP_MEMBER_ENROLLED;
+    }
+    for (i = 0; i < group->member_count; i++) {
+        if (member_alive(&group->members[i]) != 0) {
+            saved = errno ? errno : ESTALE;
+            (void)zp_group_abort(group);
+            errno = saved;
+            return -1;
+        }
+    }
+    errno = 0;
+    if (arm_fn(group->generation, group->member_count, context) != 0) {
+        saved = errno ? errno : EACCES;
+        (void)zp_group_abort(group);
+        errno = saved;
+        return -1;
+    }
+    for (i = 0; i < group->member_count; i++) {
+        if (member_alive(&group->members[i]) != 0) {
+            saved = errno ? errno : ESTALE;
+            (void)zp_group_abort(group);
+            errno = saved;
+            return -1;
+        }
+    }
+    group->state = ZP_GROUP_FROZEN;
+    return 0;
+}
+
+int zp_group_release_all(struct zp_group *group) {
+    size_t i;
+    long wake_count;
+    long long now, deadline;
+
+    if (!group) { errno = EINVAL; return -1; }
+    if (group->state != ZP_GROUP_FROZEN || !group->gate) {
+        errno = EPERM;
+        return -1;
+    }
+    for (i = 0; i < group->member_count; i++) {
+        if (group->members[i].state != ZP_MEMBER_ENROLLED ||
+            member_alive(&group->members[i]) != 0) {
+            int saved = errno ? errno : ESTALE;
+            (void)zp_group_abort(group);
+            errno = saved;
+            return -1;
+        }
+    }
+
+    /* One shared state transition is the group commit point. A process that
+     * starts waiting later observes RELEASED and never misses the wake-up. */
+    atomic_store_explicit(&group->gate->state, ZP_GATE_RELEASED, memory_order_release);
+    wake_count = syscall(SYS_futex, (uint32_t *)&group->gate->state, FUTEX_WAKE,
+                         INT_MAX, NULL, NULL, 0);
+    if (wake_count < 0) {
+        int saved = errno;
+        (void)zp_group_abort(group);
+        errno = saved;
+        return -1;
+    }
+
+    now = monotonic_ms();
+    if (now < 0) { int saved = errno; (void)zp_group_abort(group); errno = saved; return -1; }
+    deadline = now + ZP_EXEC_COMMIT_TIMEOUT_MS;
+    for (i = 0; i < group->member_count; i++) {
+        struct zp_member *member = &group->members[i];
+        struct child_message msg;
+        long long current = monotonic_ms();
+        int remaining, rc;
+        if (current < 0) { int saved = errno; (void)zp_group_abort(group); errno = saved; return -1; }
+        remaining = deadline > current ?
+            (deadline - current > INT_MAX ? INT_MAX : (int)(deadline - current)) : 0;
+        rc = read_child_message(member->exec_status_fd, &msg, remaining);
+        if (rc != 0) {
+            int saved = (rc < 0) ? errno : (msg.type == CHILD_ERROR ?
+                (msg.error_number > 0 ? msg.error_number : EACCES) : EPROTO);
+            (void)zp_group_abort(group);
+            errno = saved;
+            return -1;
+        }
+        /* EOF is success: close-on-exec removed the child's status writer. */
+        close_status(member);
+        member->state = ZP_MEMBER_EXECUTED;
+    }
+    group->state = ZP_GROUP_ACTIVE;
+    return 0;
+}
+
+int zp_group_shutdown(struct zp_group *group, int grace_ms) {
+    size_t i;
+    int result = 0;
+    long long now, deadline;
+
+    if (!group || grace_ms < 0) { errno = EINVAL; return -1; }
+    if (group->state == ZP_GROUP_STOPPED) return 0;
+    if (group->state == ZP_GROUP_FAILED_CLOSED) { errno = ECANCELED; return -1; }
+    if (group->state != ZP_GROUP_PREPARING &&
+        group->state != ZP_GROUP_FROZEN &&
+        group->state != ZP_GROUP_ACTIVE) {
+        errno = EPERM;
+        return -1;
+    }
+    now = monotonic_ms();
+    if (now < 0) return -1;
+    deadline = now + (long long)grace_ms;
+    group->state = ZP_GROUP_DRAINING;
+    if (group->gate) {
+        atomic_store_explicit(&group->gate->state, ZP_GATE_ABORTED, memory_order_release);
+        if (futex_wake_all(group->gate) != 0) result = -1;
+    }
+
+    for (i = 0; i < group->member_count; i++) {
+        int alive = pidfd_alive(group->members[i].pidfd);
+        if (alive == 0) continue;
+        if (alive < 0 ||
+            (pidfd_send(group->members[i].pidfd, SIGTERM) != 0 && errno != ESRCH))
+            result = -1;
+    }
+    for (i = 0; i < group->member_count; i++) {
+        int remaining, wait_rc;
+        long long current = monotonic_ms();
+        if (current < 0) { result = -1; remaining = 0; }
+        else {
+            long long left = deadline - current;
+            remaining = left > 0 ? (left > INT_MAX ? INT_MAX : (int)left) : 0;
+        }
+        wait_rc = pidfd_wait(group->members[i].pidfd, remaining);
+        if (wait_rc < 0) {
+            result = -1;
+        } else if (wait_rc == 0) {
+            int kill_wait;
+            if (pidfd_send(group->members[i].pidfd, SIGKILL) != 0 && errno != ESRCH)
+                result = -1;
+            kill_wait = pidfd_wait(group->members[i].pidfd, 1000);
+            if (kill_wait != 1 || reap_member(&group->members[i]) != 0)
+                result = -1;
+        } else if (reap_member(&group->members[i]) != 0) {
+            result = -1;
+        }
+    }
+    if (result == 0) { group->state = ZP_GROUP_STOPPED; return 0; }
+    group->state = ZP_GROUP_FAILED_CLOSED;
+    errno = EIO;
+    return -1;
+}
+
+int zp_group_destroy(struct zp_group *group) {
+    size_t i;
+    if (!group) { errno = EINVAL; return -1; }
+    if (group->state != ZP_GROUP_STOPPED && group->state != ZP_GROUP_EMPTY) {
+        if (zp_group_abort(group) != 0) return -1;
+    }
+    for (i = 0; i < group->member_count; i++) {
+        close_status(&group->members[i]);
+        if (group->members[i].pidfd >= 0) close(group->members[i].pidfd);
+        group->members[i].pidfd = -1;
+    }
+    if (group->gate) {
+        munmap(group->gate, group->gate_size);
+        group->gate = NULL;
+    }
+    if (group->gate_fd >= 0) {
+        close(group->gate_fd);
+        group->gate_fd = -1;
+    }
+    group->member_count = 0;
+    group->state = ZP_GROUP_EMPTY;
     return 0;
 }

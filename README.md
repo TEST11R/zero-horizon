@@ -37,3 +37,9 @@ A non-production pidfd-backed process-group lifecycle prototype and tests are
 kept under integration/zero-process-lifecycle/. It is deliberately separate
 from Zero Core production arming; see its README and the latest checkpoint for
 the exact implemented boundary and remaining kernel/security gates.
+
+## Protected-process admission contract
+
+The design contract for the next kernel-backed Zero process-group admission
+milestone is in docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. It is proposed
+and not yet implemented.

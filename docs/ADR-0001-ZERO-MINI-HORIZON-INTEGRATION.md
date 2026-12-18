@@ -151,3 +151,60 @@ descendants, and must not be launched from the secret-bearing broker process.
 A production supervisor, group-capable kernel admission API, descendant
 controls, exec/descriptor hygiene and adversarial qualification remain
 prerequisites.
+
+
+## ZH-CP-004 — shared-gate process launcher and kernel admission contract (2026-12-18)
+
+The non-production prototype under integration/zero-process-lifecycle/ has
+moved from caller-supplied per-child socket gates to a manager-owned launcher
+and one shared atomic futex gate. It opens executable ELF files before fork,
+holds each direct child in a trusted bootstrap, applies no_new_privs and
+descriptor hygiene, enrolls the whole set through callbacks, publishes one
+group release state, executes via execveat on the already-open file descriptor,
+and checks each exec status. It retains pidfds and reaps direct children using
+waitid(P_PIDFD). Twelve native scenarios, twelve ASan/UBSan scenarios and
+twelve GCC analyzer scenarios pass; x86-64 cross-compilation passes but was not
+executed on the AArch64 host.
+
+The proposed production kernel API, task identity, measured executable
+enforcement, descendant policy and hostile-root acceptance gates are specified
+in docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. This does not change ADR-0001
+from PROPOSED and does not qualify Zero security. The callbacks remain stubs;
+the current single-g_last_protected_pid seal API is still unsuitable for group
+admission. Mini Horizon has not been launched by this prototype.
+
+
+### Task-storage feasibility preflight — ZH-T022
+
+On era (Linux 7.0.0-1017-oracle, AArch64), the read-only preflight found
+bpf_lsm_task_alloc, bpf_lsm_task_free, bpf_lsm_ptrace_access_check,
+bpf_lsm_task_kill and bpf_lsm_bprm_check_security in running vmlinux BTF.
+The installed UAPI exposes BPF_MAP_TYPE_TASK_STORAGE and task-storage helper
+IDs 156/157; the matching LSM hook header declares the hooks.
+
+This makes task storage the leading first kernel prototype candidate, not a
+qualified implementation. No BPF map/program was created or loaded. The
+verifier, task-storage pidfd map-update path, task_alloc clone-denial behavior,
+thread-group leader handling and atomic group commit all remain untested.
+See docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md and
+checkpoints/TRYOUTS.md (ZH-T022).
+
+
+### Exact Oracle 1017 task-storage source review — ZH-T026
+
+A read-only reconstruction of Canonical linux-oracle-7.0 7.0.0-1017.21~24.04.1
+confirms task_alloc runs after the child task's usage reference and BPF storage
+pointer are initialized, but before PID/TGID/group_leader assignment and before
+wake_up_new_task(). The hook can deny creation by returning an error.
+The exact BPF LSM source lists task_alloc as sleepable and routes its default
+helper lookup through tracing/base helpers where task_storage_get is
+registered. The task-storage helper's RCU and task-refcount preconditions are
+consistent with the observed task_alloc ordering.
+
+This strengthens the feasibility case for a one-shot spawn permit consumed by
+task_alloc and a child storage record attached before the child can run. It is
+still only source/API evidence: no BTF-aware map creation, verifier run,
+program load, hook attachment, spawn probe, fork/clone enforcement or
+group-wide seal has been tested. ZH-015 remains PARTIAL and ADR-0001 remains
+PROPOSED. See docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md and
+checkpoints/TRYOUTS.md (ZH-T026).

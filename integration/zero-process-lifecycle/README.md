@@ -1,63 +1,126 @@
 # Zero protected-process lifecycle prototype
 
-Status: prototype, non-production, not wired to Arcum Zero arming.
+**Status: non-production prototype. It is not connected to Arcum Zero's BPF LSM or production arming.**
 
-This is the missing lifecycle slice before Mini Horizon runtime composition.
-It is isolated under integration/ and does not modify imported upstream Zero
-Core files.
+This is a downstream-only engineering slice in the isolated zero-horizon
+worktree. It does not modify the imported upstream Zero Core implementation.
 
-## Implemented
+## What it implements
 
-- Single process-group generation with a bounded 32-member admission set.
-- Direct-child admission while each child is held behind a private Unix socketpair gate.
-- Retained Linux pidfd handles, plus /proc start-time and PID-namespace
-  device/inode snapshots to detect stale identity and PID reuse.
-- Two-phase admission: enroll every member, then call one group-arm callback.
-- No child receives a release byte until all enrollments and the arm callback pass.
-- Post-freeze admission is rejected.
-- Any enrollment, identity or release failure latches FAILED_CLOSED and terminates
-  the held group through pidfds. There is no kill(pid) fallback.
-- Shutdown closes unreleased gates, sends SIGTERM to active members, waits,
-  then sends pidfd SIGKILL after the grace window.
+- A bounded 32-member group with one generation and one shared commit gate.
+- A single shared memfd page containing an atomic state word; the mapping is
+  shared by every pre-exec child and is woken with a process-shared futex.
+- Manager-owned direct-child creation. Callers do not hand the manager an
+  arbitrary PID and a presumed gate descriptor.
+- Executable opening via openat2() with RESOLVE_NO_SYMLINKS and
+  RESOLVE_NO_MAGICLINKS; the target must be a regular executable ELF64,
+  little-endian binary for the host architecture, and must not have set-ID bits.
+- The executable is opened before fork() and invoked later using
+  execveat(AT_EMPTY_PATH) on that already-open descriptor. Replacing the path
+  after admission does not change which inode the child executes.
+- A trusted child bootstrap which sets PR_SET_PDEATHSIG=SIGKILL,
+  PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
+  stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
+  CLOEXEC before reporting READY and waiting on the shared gate.
+- pidfd retention and direct-child reaping via waitid(P_PIDFD), with recorded
+  exit status, plus /proc start-time and PID-namespace identity snapshots,
+  plus executable inode metadata in the member reference.
+- Two-phase callbacks: enroll every member, then call the group-arm callback
+  exactly once. No application workload executes before the shared gate commit.
+- One atomic release transition wakes all pre-created children. Each child
+  then uses execveat; a close-on-exec status pipe reports success by EOF or
+  an exec error by an explicit error message.
+- Fail-closed group abort on enrollment, arm, exec, identity or timeout failure.
+- No admission after freeze, pidfd-based shutdown, and a parent-death signal
+  which terminates children if the supervisor exits unexpectedly.
 
-## Gate contract
+## Lifecycle protocol
 
-The launcher must create every direct child behind a private Unix socketpair gate before
-calling zp_group_admit_held(). The child blocks reading exactly one byte. It
-must exit on EOF or any byte other than ZP_RELEASE_BYTE. The parent transfers
-the write descriptor to the group. The module does not spawn or exec workloads.
-The C API verifies direct-child ownership and pins that process with a pidfd,
-but it cannot independently prove that the child is blocked on the supplied
-gate. That remains a trusted-launcher precondition and a qualification gap.
+1. zp_group_init() creates the shared gate in WAITING.
+2. zp_group_spawn_exec_held() opens and validates an ELF executable, forks a
+   direct child, and waits for the child bootstrap's READY message. The child
+   is not executing application code; it is blocked at the shared group gate.
+3. The supervisor retains a pidfd and records process identity and executable
+   inode metadata for each child.
+4. zp_group_freeze() verifies every member, calls the enrollment callback
+   for every member, rechecks identities, then calls the group-arm callback.
+   Any failure changes the gate to ABORTED and terminates the group.
+5. zp_group_release_all() performs one release-store of RELEASED, wakes all
+   waiters, and verifies each close-on-exec status channel. An exec failure or
+   timeout aborts the group.
+6. zp_group_shutdown() signals members by pidfd, waits to a shared deadline,
+   then escalates to pidfd SIGKILL.
 
-## Security boundary and open gaps
+The atomic gate removes the previous per-member release-send window. The group
+is already expected to be enrolled and armed before the shared commit is
+published. This is still userspace coordination, not a kernel security group.
 
-This is a process-lifecycle state machine and test seam, not a Zero security
-mechanism. Test callbacks are stubs; they do not call production BPF LSM code.
+## Test evidence
 
-The current zero-core/src/seal.c and zero-core/src/broker.c interface is not
-qualified for multi-process group admission:
+The test executable has 12 scenarios:
 
-- arcum_seal_add_pid() updates the PID map but also sets one
-  g_last_protected_pid.
-- arcum_seal_arm() uses that one last PID in arm-time checks and exclusions.
-- The PID map is frozen during arm; no qualified post-arm admission exists.
-- Descendant creation after freeze is not monitored or dynamically admitted.
-- The production broker enrolls only getpid() and arms itself.
-- Do not call a fork-based launcher from the secret-bearing broker address
-  space; a fork child could inherit process state and sensitive mappings.
+1. multi-member two-phase admission and one shared atomic release;
+2. admission denied after freeze;
+3. partial enrollment failure aborts every member before exec;
+4. arm failure prevents workload execution;
+5. process exit before freeze blocks admission;
+6. executable inode remains pinned across path replacement;
+7. symlink executable target rejected;
+8. execveat failure is reported and aborts the group;
+9. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
+10. 32-member limit enforced; a 33rd launch is rejected;
+11. shutdown before release keeps workloads unexecuted;
+12. supervisor death terminates an already-exec'd workload.
 
-Production integration still needs a reviewed supervisor outside the broker,
-a genuinely group-capable Zero kernel interface, controlled spawn/exec and
-descriptor hygiene, descendant policy/enforcement, crash/reboot handling,
-and root-adversary tests. No Mini Horizon process launched using this prototype
-may be described as protected.
+On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 12
+scenarios pass with strict warnings, AddressSanitizer + UndefinedBehaviorSanitizer,
+and GCC -fanalyzer. An x86-64 cross-build also compiles with -Werror, but
+that binary has not been executed on this AArch64 host.
 
-## Build
-
-Requires Linux pidfd_open and pidfd_send_signal support:
+Run:
 
     make test
 
-Tests use disposable held child fixtures and pidfds only. They do not load BPF,
-arm Zero, change host policy, start services, or launch Mini Horizon/provider code.
+## Security boundary and unresolved gaps
+
+This prototype is a lifecycle and launcher test seam, not a Zero security
+mechanism. The enrollment and arm callbacks are test stubs. They do not call
+arcum_seal_add_pid() or arcum_seal_arm().
+
+Important limits:
+
+- The executable file descriptor pins an inode, not immutable file contents.
+  Another writer with access to the same inode could modify bytes before exec.
+  Production requires a kernel-verified immutable measurement (for example,
+  fs-verity/IMA or an equivalent measured-exec contract).
+- The supplied argv and envp are trusted supervisor inputs. The prototype does
+  not parse manifests, validate arguments, sanitize every environment
+  variable, set working directory, create namespaces/cgroups, or install a
+  workload-specific seccomp/Landlock policy.
+- The process that calls fork() must be a dedicated supervisor with no broker
+  secrets in its address space. Never call this launcher from the
+  secret-bearing Arcum Zero broker.
+- PR_SET_PDEATHSIG covers supervisor exit for this direct-child topology;
+  it is not a restart protocol. Supervisor restart, adoption and reboot
+  recovery are not implemented. The tested behavior is fail-closed termination.
+- Children are not allowed to be added after the group freezes. The prototype
+  does not prevent an executed workload from calling fork/clone and creating
+  unregistered descendants. A kernel policy must deny this by default or
+  perform atomic kernel-mediated descendant admission.
+- The executable identity in zp_process_ref is metadata, not a cryptographic
+  image digest and not an LSM-enforced exec authorization.
+- The callbacks do not prove BPF LSM hook attachment, map membership, map
+  immutability, hostile-root resistance, PID-oracle resistance, complete
+  process invisibility, or host confidentiality.
+- The current zero-core/src/seal.c still stores a single
+  g_last_protected_pid; arcum_seal_arm() uses that single PID in arm-time
+  logic and freezes the PID map. Production broker.c enrolls only its own PID.
+  Do not connect this group prototype to that API as though it supports groups.
+
+The proposed kernel contract and evidence analysis are recorded in
+docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. No Mini Horizon process is
+protected merely because this prototype can launch it.
+
+No BPF program was loaded, no production broker was started, no production
+arming occurred, no host policy/service was changed, and no destructive guest
+test or deployment was performed.

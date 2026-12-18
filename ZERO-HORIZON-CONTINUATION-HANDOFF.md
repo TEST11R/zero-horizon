@@ -6,10 +6,11 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
+**Latest local lifecycle checkpoint:** ZH-CP-004 (working tree currently uncommitted)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-003, local and not pushed
+**Current lifecycle work:** ZH-CP-004, local and not pushed
 
-**Latest checkpoint:** ZH-CP-003 in checkpoints/LATEST.md
+**Latest checkpoint:** ZH-CP-004 in checkpoints/LATEST.md
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -230,19 +231,48 @@ These snapshots are context only. Refresh both repositories' HEAD and checkpoint
 
 ---
 
-## 8. Immediate next assignment — protected-process lifecycle
+## 8. Immediate next assignment — kernel-backed group admission
 
-The Zero Core source/history import is complete. The next work is not another Mini Horizon implementation pass.
+The userspace lifecycle is now a substantially tested, non-production launch
+prototype. The next work is the real Zero kernel-backed group admission
+contract, not another Mini Horizon implementation pass.
 
-1. Review integration/zero-process-lifecycle/ and its seven tests on the isolated worktree.
-2. Keep the prototype clearly non-production until its trusted gate and callback ownership semantics are reviewed.
-3. Design a group-capable Zero kernel admission API. Do not wire the prototype to the current g_last_protected_pid single-last-PID behavior or frozen PID-map path.
-4. Define fork/clone/exec and descendant policy, including fail-closed handling after freeze.
-5. Qualify supervisor startup, partial admission, PID reuse, restart, shutdown, crash and reboot without arming the production broker.
-6. Run the full upstream make test-portable suite on native x86-64 and review the latest T-119–T-124 evidence.
-7. Only after the lifecycle and kernel gates pass should protected Mini Horizon runtime composition begin.
+1. Read docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md section 11 and the
+   exact Oracle 1017 source evidence in ZH-T026. Source ordering and helper
+   dispatch are now confirmed; BPF verifier acceptance and runtime remain open.
+2. Keep the first kernel experiment in a disposable VM/kernel. Do not create,
+   load or attach BPF programs on the ordinary era host for this task.
+3. Implement the smallest BTF-aware BPF_MAP_TYPE_TASK_STORAGE map-create
+   probe; verify the exact key/value BTF IDs, map flags, capacity semantics,
+   privilege checks and kernel return codes. Then test task_storage_get/delete
+   from a sleepable BPF LSM task_alloc program using the new task pointer.
+   Allocation failure must deny child creation.
+4. Prototype a single-threaded Zero supervisor with one bounded spawn permit
+   stored in its task record. The task_alloc hook must consume the permit
+   exactly once and attach the child record before the child can be scheduled.
+   A post-fork pidfd update is only a verification/recovery step, never the
+   sole admission barrier.
+5. Prove the hook's timing and coverage for fork, clone, clone3, vfork,
+   CLONE_THREAD, CLONE_PARENT, concurrent/repeated permit use and failed
+   creation. The initial workload policy should be single-threaded and deny
+   all later task/thread creation after activation.
+6. Verify group-leader handling for ptrace/task_kill, task-storage lifetime
+   cleanup, PID reuse and pidfd identity. Test bprm_check_security against
+   immutable measured content; an opened FD/inode alone is not immutability.
+7. Define the atomic PREPARING → FROZEN → ACTIVE transition and prove no
+   child executes before the complete group is guarded and the kernel commits
+   the policy. Include supervisor crash, abort, drain, reboot and partial
+   failure cases.
+8. Preserve T-119–T-124 historical verdicts exactly. PARTIAL, BLOCKED,
+   INCONCLUSIVE and exit 77 are not security PASS results. Keep all current
+   userspace lifecycle callbacks as test stubs; do not wire them to
+   arcum_seal_add_pid()/arcum_seal_arm().
+9. Only after ZH-015 passes should protected Mini Horizon runtime composition
+   begin. Arcum Horizon remains a separate standalone project.
 
-The current prototype is useful engineering progress, not proof that any Mini Horizon process is protected. Arcum Horizon remains external and independent.
+No live host BPF attachment, broker startup, production arming, policy change,
+service installation, destructive guest test or deployment is authorized by
+this handoff.
 
 ## 9. Local checkpoint and milestone discipline
 
@@ -309,6 +339,7 @@ The development host is AArch64, while the inspected Arcum Zero source uses x86 
 - Base commit: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
 - New code: integration/zero-process-lifecycle/
 - The shared /data/zero-horizon checkout remained untouched.
+- Current local source/documentation work is not yet committed or pushed; verify git status and record the final commit SHA after commit.
 - The command path used in this work session successfully performed file writes, native builds and tests inside the isolated worktree. No Fleet-specific denial result was observed in this session.
 
 ### Evidence
@@ -327,3 +358,35 @@ The prototype uses pidfds and process identity snapshots, and coordinates held-c
 No broker start, Zero production arming, host policy change, service installation, destructive BPF test, Mini Horizon process launch or deployment was performed.
 
 This section supersedes the earlier Immediate first assignment and Phase A source-import instructions where they conflict. The next builder should continue from the isolated lifecycle branch, verify its local Git state, and preserve the shared integration branch.
+
+
+---
+
+## 12. ZH-CP-004 — shared-gate launcher and kernel contract
+
+### Implementation
+
+- Worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
+- Branch: work/zero-lifecycle-b5a2fe6
+- Base: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
+- Files: integration/zero-process-lifecycle/{include/zp_lifecycle.h,src/zp_lifecycle.c,tests/test_lifecycle.c,Makefile,README.md}
+- New design: docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md
+- Shared /data/zero-horizon checkout remains untouched.
+
+### Verification
+
+- 12 native AArch64 strict tests passed.
+- 12 ASan/UBSan tests passed.
+- GCC -fanalyzer completed with no warnings; 12 scenarios passed.
+- Each direct child is waited/reaped by its retained pidfd using waitid(P_PIDFD); exit status is stored in the member record.
+- x86_64-linux-gnu-gcc 13.3.0 cross-compilation passed with -Werror; binary not executed.
+- Includes shared futex commit, exec inode path-replacement test, symlink rejection, exec failure, 32-member bound, inherited FD/no_new_privs/stdio checks, parent-death after exec and pidfd-based child reaping.
+- Build outputs cleaned after each verification.
+
+### Exact boundary
+
+Callbacks are stubs. The prototype is not connected to BPF LSM or production Zero arming. It does not enforce immutable executable bytes, workload sandboxing or fork/clone descendant policy. It must run from a separate supervisor with no broker secrets. Historical T-121 through T-124 results retain their INCONCLUSIVE/VISIBLE/PARTIAL labels; see the kernel contract for the evidence summary.
+
+No production broker startup, arming, host security-policy change, service installation, BPF guest attack test, Mini Horizon launch or deployment was performed.
+
+The immediate next gate is ZH-015: qualify a one-shot task_alloc spawn-permit plus BPF task-storage design in a disposable kernel, then implement whole-group admission, measured exec and deny-by-default descendant control before ZH-004.
