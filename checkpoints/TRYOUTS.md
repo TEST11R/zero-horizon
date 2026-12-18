@@ -129,3 +129,41 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verification:** direct launcher call returned exit 77 with the expected BLOCKED message before credentials/SSH; exact imported test script then passed both the T-103 fail-closed and normal stub-forward tests.
 - **Verdict:** PASS for downstream test-harness correction.
 - **Upstream:** TEST11R/arcum-zero remains unchanged; patch exists only in zero-horizon.
+
+
+## ZH-T013 — Zero protected-process lifecycle prototype native tests (2026-12-18)
+
+- **Target:** era; isolated worktree branch work/zero-lifecycle-b5a2fe6; integration/zero-process-lifecycle.
+- **Source base:** zero-horizon b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21.
+- **Environment:** Linux 7.0.0-1017-oracle aarch64; GCC 13.3.0.
+- **Exact command:** make clean && make test, with -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE.
+- **Observed:** exit 0. Seven scenarios passed: group enrollment with stale-generation rejection and gated release; post-freeze admission denial; partial-enrollment abort; pidfd shutdown; arm-callback failure abort; exited-process rejection before freeze; partial-release failure kills already-released and still-held members.
+- **Verdict:** PASS for the non-production lifecycle state machine and pidfd test behavior on this AArch64 host.
+- **Does not prove:** integration with Zero's BPF LSM, protected execution, trusted gate creation, descendant control, production security or x86-64 runtime behavior.
+
+## ZH-T014 — Zero lifecycle prototype ASan/UBSan run (2026-12-18)
+
+- **Target:** same isolated lifecycle prototype on era.
+- **Exact command:** make clean && make CFLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer' test.
+- **Observed:** exit 0; all seven lifecycle scenarios passed with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
+- **Verdict:** PASS for this instrumented prototype test run.
+- **Does not prove:** absence of all memory/concurrency defects or production security qualification.
+
+## ZH-T015 — Zero lifecycle prototype x86-64 cross-compilation (2026-12-18)
+
+- **Target:** isolated lifecycle prototype on AArch64 host; x86-64 target.
+- **Toolchain:** x86_64-linux-gnu-gcc 13.3.0.
+- **Exact command:** make clean && make CC=x86_64-linux-gnu-gcc all && make clean.
+- **Observed:** compile completed successfully with -Wall -Wextra -Werror; binary was not run.
+- **Verdict:** PASS for x86-64 cross-compilation only.
+- **Does not prove:** x86-64 runtime behavior or the full Arcum Zero make test-portable suite.
+
+
+## ZH-T016 — GCC static analyzer on lifecycle prototype (2026-12-18)
+
+- **Target:** integration/zero-process-lifecycle/src/zp_lifecycle.c and tests/test_lifecycle.c.
+- **Compiler:** GCC 13.3.0 on AArch64.
+- **Exact command:** cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fanalyzer -I include -o /tmp/zp-lifecycle-analyzer src/zp_lifecycle.c tests/test_lifecycle.c; execute /tmp/zp-lifecycle-analyzer.
+- **Observed:** compilation completed with -Werror and all seven scenarios passed. A first analyzer pass found an error-path file-descriptor leak in the new test fixture; the fixture was corrected, and the final analyzer pass completed without warnings.
+- **Verdict:** PASS for this static-analyzer run on the current prototype source.
+- **Does not prove:** complete absence of defects or production security qualification.

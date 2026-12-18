@@ -130,3 +130,24 @@ A future narrow remote-workforce adapter is optional and must wait for actual Ar
 5. Only then implement the Zero-owned Mini Horizon supervisor/adapter.
 
 **Status remains PROPOSED until reviewed and implemented.**
+
+
+## Prototype evidence — ZH-CP-003 (2026-12-18)
+
+A downstream-only, non-production lifecycle prototype now exists at
+integration/zero-process-lifecycle/. It provides a bounded group state machine,
+direct-child admission with a held release-gate contract, pidfd process identity,
+/proc start-time and PID-namespace snapshots, two-phase enrollment/arm callbacks,
+admission freeze, stale-reference denial and pidfd-based shutdown. Seven native
+AArch64 scenarios and the same seven ASan/UBSan scenarios pass; x86-64
+cross-compilation passes but was not run.
+
+This evidence does not change the ADR status from PROPOSED. The callbacks are
+test stubs and are not connected to Zero's BPF LSM. The current production
+seal path still uses a single g_last_protected_pid, freezes its PID map, and
+lacks qualified post-arm group admission. The prototype does not verify that a
+caller-supplied child is actually blocked on its gate, does not contain forked
+descendants, and must not be launched from the secret-bearing broker process.
+A production supervisor, group-capable kernel admission API, descendant
+controls, exec/descriptor hygiene and adversarial qualification remain
+prerequisites.

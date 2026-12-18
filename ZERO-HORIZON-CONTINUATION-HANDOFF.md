@@ -1,12 +1,15 @@
 # ZERO-HORIZON — CONTINUATION HANDOFF
 
 **Prepared:** 2026-12-18
-**Workspace:** `/data/zero-horizon`
+**Shared workspace:** `/data/zero-horizon` (read-only during this lifecycle slice)
+**Isolated lifecycle worktree:** `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`
 **Repository:** `TEST11R/zero-horizon`
-**Current branch:** `integration/mini-horizon-v2-import`
-**ZH-CP-002 publication commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
+**Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
+**Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
+**ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
+**Current lifecycle work:** ZH-CP-003, local and not pushed
 
-**Latest checkpoint:** ZH-CP-002 in checkpoints/LATEST.md
+**Latest checkpoint:** ZH-CP-003 in checkpoints/LATEST.md
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -46,26 +49,19 @@ Mini Horizon handles local orchestration. Arcum Horizon owns the remote workforc
 
 ---
 
-## 2. What is physically present in the new workspace
+## 2. What is physically present in the unified workspace
 
-The checkout at `/data/zero-horizon` was verified as follows:
+The shared checkout and isolated lifecycle worktree must be distinguished:
 
-- Branch: `integration/mini-horizon-v2-import`
-- HEAD: `85ec738695400e6f104665637fc0cbc2803076f0`
-- Upstream tracking branch: `origin/integration/mini-horizon-v2-import`
-- Mini Horizon files under `components/mini-horizon/`: 291 tracked files
-- Total tracked files at that checkpoint: 292
-- Git worktree was clean before this handoff file was created.
-- The Mini Horizon import is a Git subtree-style merge. Its original source commit is an ancestor in this repository's history.
-- The original `mini-horizon-v2` repository has not been modified by this import.
+- Shared checkout: /data/zero-horizon, branch integration/mini-horizon-v2-import, base/remote HEAD b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 at the latest verified GitHub API read.
+- Isolated lifecycle worktree on host era: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6.
+- Isolated branch: work/zero-lifecycle-b5a2fe6, created from exact commit b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21.
+- The shared checkout remained clean and unchanged during the lifecycle prototype work.
+- components/mini-horizon/ contains the imported Mini Horizon V2 source and its original ancestry.
+- zero-core/ contains the Arcum Zero Core source imported with full Git history from upstream commit 8a64fd0e32a9c4b662737024da987b9be4aecc66; the original upstream repository has not been changed.
+- Arcum Horizon source was not imported.
 
-**Critical reality check:** this new repository currently contains the root `README.md` and `components/mini-horizon/`. It does NOT yet contain the Arcum Zero Core source tree. The root README describes the intended architecture; that description is not evidence that Mini Horizon is already running inside Zero Core.
-
-The Arcum Zero source repo is accessible through the connected GitHub account, but it has not been checked out into `/data/zero-horizon`. The previous local checkout `/data/gpt-zero/zero-horizon` is the older copy; use `/data/zero-horizon` as the new workspace.
-
-The attempted Fleet Gateway enrollment command was inspected but not executed. Do not assume that enrollment or remote Gateway access was established.
-
----
+The local isolated worktree is the only place where lifecycle prototype files are being changed. Do not edit the shared checkout in place. Remote SSH access to origin failed from the host with Permission denied (publickey); the GitHub connector independently verified the integration branch head at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21. No feature branch push has been made by this work session.
 
 ## 3. Current Mini Horizon implementation and verification
 
@@ -170,12 +166,13 @@ These snapshots are context only. Refresh both repositories' HEAD and checkpoint
 
 ## 6. Required continuation sequence for Zero-Horizon
 
-### Phase A — synchronize and recover the real Zero baseline
-1. Inspect `git status`, branch, remotes and current HEAD in `/data/zero-horizon`. Fetch before editing. Preserve all work from Dots or another builder.
-2. Read this handoff and the Mini Horizon documents listed above.
-3. Synchronize `TEST11R/arcum-zero` `main` and inspect the actual source, architecture, threat model, arming sequence, host-trust gates, tests, checkpoints and tryouts.
-4. Establish a provenance-preserving import/integration plan for Arcum Zero Core into this unified repository. Choose the path only after inspecting the actual tree; preserve source history and keep the original source repository untouched. Do not replace existing Zero code with the Mini Horizon README or a placeholder.
-5. Compare the current Zero security interfaces with Mini Horizon's actual Rust embedding interfaces. Record mismatches and unresolved assumptions before writing adapters.
+### Phase A — synchronize and recover the real Zero baseline — completed for this snapshot
+
+1. The shared repository branch was verified at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 through the GitHub API. The isolated local worktree was created from that exact commit.
+2. Arcum Zero Core source was imported under zero-core/ with non-squashed Git subtree history, pinned to upstream commit 8a64fd0e32a9c4b662737024da987b9be4aecc66. Its original repository remains untouched.
+3. The source tree, trust boundaries and existing C APIs were recorded in docs/ARCUM-ZERO-SOURCE-INVENTORY.md.
+4. The Zero/Mini Horizon boundary and process admission gap were documented in docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md.
+5. The current lifecycle slice is the next prerequisite. Continue on the isolated branch and verify its local status before editing. Direct SSH fetch from era was unavailable during this session (Permission denied (publickey)); do not assume the remote has changed based on the host checkout alone. The GitHub API was used to verify the shared integration branch base.
 
 ### Phase B — define and implement the Zero ↔ Mini Horizon boundary
 1. Zero remains the root security authority. It owns trusted identity, arming state, protected execution admission, security policy, lifecycle and the final allow/deny decision.
@@ -233,25 +230,19 @@ These snapshots are context only. Refresh both repositories' HEAD and checkpoint
 
 ---
 
-## 8. Immediate first assignment
+## 8. Immediate next assignment — protected-process lifecycle
 
-**Do not start by adding another architecture-only document or rewriting the Mini Horizon roadmap.**
+The Zero Core source/history import is complete. The next work is not another Mini Horizon implementation pass.
 
-First synchronize and inspect the current Arcum Zero source. Then:
+1. Review integration/zero-process-lifecycle/ and its seven tests on the isolated worktree.
+2. Keep the prototype clearly non-production until its trusted gate and callback ownership semantics are reviewed.
+3. Design a group-capable Zero kernel admission API. Do not wire the prototype to the current g_last_protected_pid single-last-PID behavior or frozen PID-map path.
+4. Define fork/clone/exec and descendant policy, including fail-closed handling after freeze.
+5. Qualify supervisor startup, partial admission, PID reuse, restart, shutdown, crash and reboot without arming the production broker.
+6. Run the full upstream make test-portable suite on native x86-64 and review the latest T-119–T-124 evidence.
+7. Only after the lifecycle and kernel gates pass should protected Mini Horizon runtime composition begin.
 
-1. Produce a concise source-tree and interface inventory of Arcum Zero Core.
-2. Map each relevant Zero authority/lifecycle/security interface to the Mini Horizon V2 embedding boundary.
-3. Identify the exact files and smallest real integration slice.
-4. Implement that slice with fail-closed positive/negative tests.
-5. Run the current Mini Horizon check suite plus the new Zero integration tests.
-6. Record a new Zero-Horizon checkpoint with actual evidence and commit it.
-
-If a dependency is blocked, continue independent safe work and state the exact blocker. Do not claim the full integration is complete because the import, template or local test suite passes.
-
-**North-star outcome:** Arcum Zero remains the protected execution/security platform; Mini Horizon V2 becomes its embedded local capability and application runtime; the V2-owned app template lets independent applications begin from a common starter; Arcum Horizon remains a separate standalone remote-workforce application connected only through future qualified interfaces.
-
-
----
+The current prototype is useful engineering progress, not proof that any Mini Horizon process is protected. Arcum Horizon remains external and independent.
 
 ## 9. Local checkpoint and milestone discipline
 
@@ -296,7 +287,7 @@ The development host is AArch64, while the inspected Arcum Zero source uses x86 
 - The local source checkout used for import is /tmp/arcum-zero-upstream (read-only upstream remote); no upstream files were changed.
 - Build outputs were removed after cross-compilation.
 
-### Next assignment for Dots and the ChatGPT builder
+### Historical CP-002 continuation assignment (superseded by ZH-CP-003)
 
 1. Fetch and verify this branch and current HEAD before editing.
 2. Read docs/ARCUM-ZERO-SOURCE-INVENTORY.md, docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md and the latest checkpoint.
@@ -304,3 +295,33 @@ The development host is AArch64, while the inspected Arcum Zero source uses x86 
 4. Review T-119 to T-124 and design a Zero-owned protected-process lifecycle before launching Mini Horizon as a protected subordinate runtime.
 5. Keep Mini Horizon out of the cryptographic broker address space. Define a separate authenticated, typed app transport; do not reuse broker.sock.
 6. Keep Arcum Horizon in its separate standalone repository. No source or project files from Arcum Horizon belong in zero-horizon.
+
+
+---
+
+## 11. ZH-CP-003 — isolated Zero process-lifecycle prototype
+
+### Implementation path
+
+- Isolated worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
+- Branch: work/zero-lifecycle-b5a2fe6
+- Base commit: b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21
+- New code: integration/zero-process-lifecycle/
+- The shared /data/zero-horizon checkout remained untouched.
+- The command path used in this work session successfully performed file writes, native builds and tests inside the isolated worktree. No Fleet-specific denial result was observed in this session.
+
+### Evidence
+
+- Native AArch64 GCC 13.3 strict build with -Werror: seven lifecycle test scenarios passed.
+- AddressSanitizer + UndefinedBehaviorSanitizer: all seven scenarios passed.
+- x86-64 cross-compilation with x86_64-linux-gnu-gcc 13.3.0: passed compile-only; the resulting binary was not executed.
+- Build output was cleaned.
+- See checkpoints/LATEST.md, checkpoints/TRYOUTS.md (ZH-T013 through ZH-T016), and MILESTONES.md (ZH-014).
+
+### Exact security boundary
+
+The prototype uses pidfds and process identity snapshots, and coordinates held-child release after callbacks. The callback tests are stubs. This code is not connected to BPF LSM, production arcum_seal_add_pid() or arcum_seal_arm(). The current Zero seal path still has a single g_last_protected_pid behavior, freezes the PID map, and does not provide qualified post-arm group admission. Descendant/fork containment, trusted held-gate verification, a supervisor outside the secret-bearing broker, and root-adversary qualification remain open.
+
+No broker start, Zero production arming, host policy change, service installation, destructive BPF test, Mini Horizon process launch or deployment was performed.
+
+This section supersedes the earlier Immediate first assignment and Phase A source-import instructions where they conflict. The next builder should continue from the isolated lifecycle branch, verify its local Git state, and preserve the shared integration branch.

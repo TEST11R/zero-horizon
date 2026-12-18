@@ -6,7 +6,7 @@
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Last reviewed:** 2026-12-18
 
-This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-013). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
+This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-014). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
 ## Project boundary
 
@@ -33,7 +33,7 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-000 | Unified workspace and Mini Horizon source baseline | **VALIDATED — workspace baseline only** | New workspace exists; Mini Horizon subtree import/history preserved; clean integration branch; component map checks and full local Mini Horizon check suite pass. This is not Zero Core integration. |
 | ZH-001 | Arcum Zero source synchronization and architecture inventory | **PARTIAL — source verified; native C tests blocked** | Read-only checkout at `8a64fd0e32a9c4b662737024da987b9be4aecc66`, 383 files; architecture-neutral tests passed; full portable C execution requires x86-64 user-mode execution. |
 | ZH-002 | Provenance-preserving Zero Core integration into this workspace | **PARTIAL — imported with full Git history** | 383 files imported under `zero-core/`; source commit ancestry preserved; initial subtree hash matched upstream; 53-target x86-64 cross-build passed. Native C tests remain unexecuted on ARM64 host. |
-| ZH-003 | Zero ↔ Mini Horizon authority boundary and ADR | **PARTIAL — proposed ADR drafted** | Review and approve `docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md`, then implement and test the typed embedding contract: Zero owns identity, security decision, protected lifecycle and admission; Mini Horizon owns local app/capability/provider planning and orchestration within Zero-authorized scope. Fail-closed tests cover unarmed, stale, revoked and unavailable authority. |
+| ZH-003 | Zero ↔ Mini Horizon authority boundary and ADR | **PARTIAL — proposed ADR plus non-production lifecycle seam** | Review and approve ADR-0001. A separate process-lifecycle prototype now tests group admission sequencing, but no production Zero/Mini Horizon authority or runtime contract is wired. |
 | ZH-004 | Real embedded runtime composition | **PLANNED** | Zero starts/owns the Mini Horizon component through an actual integration seam; lifecycle, shutdown, error propagation and denial behavior are tested. No mock-only or documentation-only completion. |
 | ZH-005 | V2-owned application template integrated with Zero | **PARTIAL** | Existing V2 template/generator supports Rust and Python starter/config scaffolding. Exit requires generated app validation and trusted enrollment/registration through the embedded runtime, while preserving stable app identity and product-owned code. |
 | ZH-006 | App-facing SDK/adapter and typed capability invocation | **PLANNED** | Versioned, documented and tested app interface; real transport/embedding boundary for supported runtimes; typed calls, task progress/results and revocation denial. Python transport is not currently qualified. |
@@ -44,19 +44,21 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-011 | Release, install, recovery and operations | **PLANNED** | Signed/version-pinned independent artifacts, install/update/rollback and off-host backup/restore evidence, observability/runbooks and explicit operator approval. |
 | ZH-012 | Optional Arcum Horizon remote-workforce adapter | **DEFERRED / EXTERNAL GATE** | Arcum Horizon remains in its own repository. Only consider a narrow adapter after Horizon workforce milestone H07 and Auth/AMF/ANP/host qualification are reviewed. Native local execution must work without Horizon. |
 | ZH-013 | Architecture target matrix and AArch64 qualification | **PLANNED** | Confirm supported host architectures; Arcum Zero source currently uses x86 CPUID/AES-NI. Qualify native x86-64 first; implement and test an AArch64 crypto/CPU path before advertising ARM64 support. |
+| ZH-014 | Zero protected-process lifecycle prototype | **PARTIAL — prototype tested; production kernel admission open** | Non-production pidfd-backed process-group state machine and seven tests exist under integration/zero-process-lifecycle/; strict native, ASan/UBSan and GCC analyzer runs pass. Exit requires reviewed trusted launcher, group-capable Zero kernel admission/arming, descendant/fork policy, crash/reboot handling and root-adversary evidence. |
 
 ## Dependency order
 
 1. ZH-001 source synchronization and inventory.
 2. ZH-002 provenance-preserving Zero Core integration.
 3. ZH-003 authority boundary and ADR.
-4. ZH-004 real runtime composition.
-5. ZH-005 and ZH-006 application template, trusted adapter and typed invocation.
-6. ZH-007 isolated provider lifecycle.
-7. ZH-008 and ZH-009 canonical persistence and authority integrations, respecting each dependency's own gate.
-8. ZH-010 Terminal V4 pilot.
-9. ZH-011 release/operations.
-10. ZH-012 remains optional, external and separately gated. ZH-013 is a cross-cutting architecture qualification gate before multi-architecture release claims.
+4. ZH-014 protected-process lifecycle prototype and production admission design.
+5. ZH-004 real runtime composition.
+6. ZH-005 and ZH-006 application template, trusted adapter and typed invocation.
+7. ZH-007 isolated provider lifecycle.
+8. ZH-008 and ZH-009 canonical persistence and authority integrations, respecting each dependency's own gate.
+9. ZH-010 Terminal V4 pilot.
+10. ZH-011 release/operations.
+11. ZH-012 remains optional, external and separately gated. ZH-013 is a cross-cutting architecture qualification gate before multi-architecture release claims.
 
 Parallel work is allowed only when it does not bypass a dependency or cause two builders to edit the same files.
 

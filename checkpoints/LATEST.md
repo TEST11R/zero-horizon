@@ -1,77 +1,101 @@
-# Zero-Horizon Checkpoint — ZH-CP-002
+# Zero-Horizon Checkpoint — ZH-CP-003
 
 **Date:** 2026-12-18
-**Workspace:** /data/zero-horizon
-**Branch:** integration/mini-horizon-v2-import
-**Imported Arcum Zero source:** 8a64fd0e32a9c4b662737024da987b9be4aecc66
-**Subtree import commit:** 0c5be7ba4ec50637eddc768e6d67a1c67d26ef68
-**Stage:** **PARTIAL — real Zero Core source and history imported; full C test execution blocked by host architecture.**
+**Repository:** TEST11R/zero-horizon
+**Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (remote head verified through GitHub API)
+**Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
+**Isolated branch:** work/zero-lifecycle-b5a2fe6
+**Scope:** Zero protected-process lifecycle prototype; Mini Horizon implementation was not touched.
+**Stage:** **PARTIAL — non-production lifecycle prototype implemented and tested; Zero kernel admission/arming integration remains unqualified.**
 
-## 1. Verified repository state
+## 1. Repository and isolation state
 
-- Destination branch was synchronized with origin at f551d327a4328ba13cee79ec50e13f559ac4358d before import.
-- Read-only SSH key was accepted by TEST11R/arcum-zero. ls-remote reported the same HEAD on HEAD and refs/heads/main.
-- Exact upstream commit 8a64fd0e32a9c4b662737024da987b9be4aecc66 was cloned to /tmp/arcum-zero-upstream.
-- Source checkout was main, clean and at the exact pinned SHA; it contained 383 tracked files and 2,080,105 bytes.
-- Full source history was imported non-squashed under zero-core/ with git subtree. Source commit is an ancestor of the new destination HEAD.
-- Immediately after import, git rev-parse HEAD:zero-core equaled the upstream root tree SHA acee5935e60f11342e35e179e3066399ae9ad483. This verified the initial 383-file import was byte/tree-identical.
-- One downstream-only fix was then applied to zero-core/tests/owner-remote-unlock-test.sh to forward the T-103 flag through its test helper. The upstream source repo remains untouched and clean.
-- Arcum Horizon was not copied or modified.
+- The isolated worktree was created from exact base commit b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 under UID 993 on host era.
+- Its branch is work/zero-lifecycle-b5a2fe6.
+- The shared checkout at /data/zero-horizon remains on integration/mini-horizon-v2-import, clean at the base commit. No edits were made there.
+- The remote integration branch was checked through the GitHub connector and still pointed to b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 at the time of this checkpoint.
+- Direct SSH access to origin from the isolated host failed with Permission denied (publickey). No remote push was attempted.
+- Direct commands through the SentinelX execution path succeeded in the isolated worktree, including file creation, compilation and tests. No Fleet-specific command denial or policy result was available in this session; do not attribute the earlier restriction to a verified Fleet policy.
 
-## 2. Build and test evidence
+## 2. Lifecycle prototype implemented
 
-### Successful
+New downstream-only module: integration/zero-process-lifecycle/
 
-- Cross-build of all upstream Makefile targets from the imported zero-core tree:
-  make -C zero-core -j4 CC=x86_64-linux-gnu-gcc all
-  **53 build targets compiled successfully.**
-- The 35 portable-test binary targets are included in that build.
-- 14 architecture-neutral Python/shell test invocations passed, producing 16 PASS records:
-  T-073, T-098, T-099, T-104, T-106, T-100, T-107, T-108, T-116, T-117, T-113, T-103 remote object, T-071 guest evidence verifier and T-103 remote unlock.
-- T-103 direct confidential-host gate returned exit 77 before credentials/SSH.
-- The upstream remote-unlock shell test initially failed because its helper dropped forwarded arguments. The exact imported test passed after the downstream one-line fix.
-- Cross-build outputs were cleaned from zero-core/bin after verification.
+Files:
+- include/zp_lifecycle.h
+- src/zp_lifecycle.c
+- tests/test_lifecycle.c
+- Makefile
+- README.md
 
-### Blocked / not run
+Implemented behaviors:
+- bounded process group (32 members) and unique generation;
+- direct-child admission only;
+- retained pidfd per admitted process;
+- identity snapshot using /proc start-time plus PID namespace device/inode;
+- stale generation and process-identity rejection;
+- held Unix socketpair release-gate contract;
+- two-phase callback protocol: enroll all members, then one group-arm callback;
+- no release token until the complete set passes;
+- post-freeze admission denial;
+- fail-closed abort of all members after partial enrollment, arm or release failure;
+- pidfd-based SIGTERM / bounded wait / pidfd SIGKILL shutdown path;
+- no fallback signal by numeric PID.
 
-- The host architecture is AArch64. The Arcum Zero revision contains x86-specific CPUID/AES-NI implementation in src/aead.c. The native Makefile attempt fails on missing cpuid.h before tests.
-- No qemu-x86_64 user-mode emulator is installed. x86-64 cross-compiled test binaries cannot execute on this AArch64 host.
-- Therefore make test-portable was **not completed**. It must be run on native x86-64 or a properly configured x86 user-mode environment.
-- No destructive BPF link tests, disposable privileged guest experiments, broker startup, production arming, host enrollment, deployment or production service change was performed.
-- Cross-compile emitted non-fatal warnings; see the source build output and current host toolchain record.
+The prototype does not spawn children and relies on a trusted launcher to create each direct child blocked behind the supplied gate. The API cannot independently prove that a child is blocked on that gate. Descendant creation after release is not monitored or prevented.
 
-## 3. Integration architecture findings retained
+## 3. Test evidence
 
-- Arcum Zero is the security authority; Mini Horizon V2 is the embedded local application/capability runtime.
-- The Zero broker's production startup currently registers only its own PID before arming.
-- Do not link general Mini Horizon or provider code into the cryptographic broker.
-- A regular sidecar must not be called protected until Zero has a tested protected-process-group lifecycle, including fork/exec/restart/race and revocation behavior.
-- The broker owner socket remains an owner/broker protocol, not a Mini Horizon app API.
-- The proposed authority/transport separation remains in docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md.
-- Arcum Horizon remains an independent standalone project.
+Environment:
+- Host: era
+- Kernel: Linux 7.0.0-1017-oracle, aarch64
+- Native compiler: GCC 13.3.0
+- Strict flags: -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE
 
-## 4. Milestone status
+Native command:
+make clean && make test
 
-- ZH-000: validated workspace and Mini Horizon import baseline.
-- ZH-001: partial — upstream clone and inventory verified; full portable C test execution blocked on x86 execution environment.
-- ZH-002: partial — all 383 source files and source history imported; 53-target cross-build passed; runtime tests remain incomplete.
-- ZH-003: partial — ADR-0001 proposed, not yet approved or implemented.
-- ZH-004 onward: implementation gates remain open.
-- ZH-013: architecture target matrix added; decide supported architectures and the AArch64 path before advertising ARM64 support.
+Result: exit 0; seven scenarios passed:
+1. group enrollment, stale-generation rejection and gated release;
+2. post-freeze admission denial;
+3. partial enrollment failure aborts all held processes before arm/release;
+4. pidfd-based shutdown and wait;
+5. arm-callback failure aborts held process before release;
+6. process exit before freeze prevents group admission;
+7. partial release failure kills already-released and still-held members.
 
-## 5. Next checkpoint — ZH-CP-003
+Sanitizer command:
+make CFLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer' test
 
-**Objective:** complete native Arcum Zero test execution and start a verified Zero-owned Mini Horizon process-boundary implementation plan.
+Result: exit 0; all seven scenarios passed under AddressSanitizer and UndefinedBehaviorSanitizer.
 
-Acceptance criteria:
-1. Run make test-portable from zero-core/ on native x86-64 (or an approved x86 user-mode environment), record exact compiler version, output, exit code, test counts and residuals.
-2. Re-run the direct T-103 test and the corrected owner-remote-unlock-test.sh on the same environment.
-3. Review existing historical tryouts, especially T-119 to T-124, and do not treat verifier exit 77 as a security PASS.
-4. Review ADR-0001 and the exact src/seal.c/broker.c process-admission constraints.
-5. Specify a Zero-owned protected process group/lifecycle design, including identity, PID reuse, fork/exec, pre-arm/post-arm process admission, descendants, restart, shutdown and fail-closed behavior.
-6. Add non-destructive tests for the process manager and admission protocol before changing production arming.
-7. Keep Mini Horizon outside the cryptographic broker address space and do not reuse broker.sock as app transport.
-8. Do not change Arcum Zero upstream; any later upstream patch requires its own review and explicit push authorization.
-9. Update checkpoints and milestone statuses only when their evidence-based exit criteria pass.
+x86-64 compile-only:
+make CC=x86_64-linux-gnu-gcc all
 
-**Current overall state:** Zero Core source imported with full history; application/runtime and security integration not yet implemented or qualified.
+Compiler: x86_64-linux-gnu-gcc 13.3.0
+Result: compile succeeded with -Werror. The produced x86-64 binary was not executed on the AArch64 host. Build artifacts were cleaned.
+
+## 4. Critical production integration gaps
+
+This prototype is NOT a production Zero protection mechanism:
+- callback functions in tests are stubs; no call into arcum_seal_add_pid() or arcum_seal_arm() occurred;
+- current Zero Core seal code has a single g_last_protected_pid path and freezes the PID map during arm;
+- current broker startup enrolls only its own PID;
+- no qualified group-capable BPF interface exists in this branch;
+- gate blocking is a trusted-launcher precondition, not kernel-attested by this module;
+- descendants/fork/clone after release are not contained by this prototype;
+- no supervisor crash, host reboot, exec measurement, descriptor-hygiene or root-adversary qualification was performed;
+- the full upstream make test-portable suite remains uncompleted on native x86-64;
+- Arcum Zero T-124 remains PARTIAL; no production arming/security conclusion follows from this work.
+
+No production arming, broker startup, service installation, host policy change, destructive BPF guest test, Mini Horizon launch or deployment was performed.
+
+## 5. Next acceptance work
+
+1. Review the prototype and tests for API/ownership semantics; preserve the explicit non-production boundary.
+2. Define a real Zero-owned process supervisor outside the secret-bearing broker address space.
+3. Design a group-capable Zero kernel admission API, including complete member set registration and arm-time treatment of every member; do not wire this prototype to the current single-last-PID behavior.
+4. Define kernel-enforced fork/clone/exec and descendant policy, or prove an equivalent admission/rejection mechanism.
+5. Qualify held spawn/exec, pidfd identity, PID reuse, partial startup, restart, drain, shutdown, supervisor crash and reboot.
+6. Run the full Arcum Zero portable C suite on native x86-64 and review T-119 through T-124.
+7. Only after those gates pass should the Mini Horizon process composition be implemented. Arcum Horizon remains external and was not imported.

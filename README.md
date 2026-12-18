@@ -30,3 +30,10 @@ Use [MILESTONES.md](MILESTONES.md) for the top-level Zero-Horizon integration ga
 Read [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md) and [proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md) before changing the security/process boundary.
 
 Arcum Zero's pinned source and full Git history are now imported under `zero-core/`. See [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md), [the proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md), and [the latest checkpoint](checkpoints/LATEST.md) for build/test limitations and next gates.
+
+## Zero process-lifecycle prototype
+
+A non-production pidfd-backed process-group lifecycle prototype and tests are
+kept under integration/zero-process-lifecycle/. It is deliberately separate
+from Zero Core production arming; see its README and the latest checkpoint for
+the exact implemented boundary and remaining kernel/security gates.
