@@ -1,7 +1,7 @@
 # Zero-Horizon Project Milestones
 
 **Project:** Arcum Zero + embedded Mini Horizon V2
-**Tracker revision:** ZH-MILESTONES-000
+**Tracker revision:** ZH-MILESTONES-001
 **Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Last reviewed:** 2026-12-18

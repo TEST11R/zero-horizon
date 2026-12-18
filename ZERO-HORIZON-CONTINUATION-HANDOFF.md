@@ -4,7 +4,11 @@
 **Workspace:** `/data/zero-horizon`
 **Repository:** `TEST11R/zero-horizon`
 **Current branch:** `integration/mini-horizon-v2-import`
-**Verified workspace HEAD before this handoff:** `85ec738695400e6f104665637fc0cbc2803076f0`
+**ZH-CP-002 publication commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
+
+**Latest checkpoint:** ZH-CP-002 in checkpoints/LATEST.md
+**Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
+**Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
 This is the shared continuation point for Dots and the ChatGPT engineering assistant. Read this first, then verify the live repository state before editing. This file records what is actually present and what remains unproven. It is not permission to deploy, change a live service, install a privileged component, or access secrets.
 
