@@ -28,3 +28,5 @@ Use [MILESTONES.md](MILESTONES.md) for the top-level Zero-Horizon integration ga
 ## Arcum Zero integration investigation
 
 Read [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md) and [proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md) before changing the security/process boundary.
+
+Arcum Zero's pinned source and full Git history are now imported under `zero-core/`. See [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md), [the proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md), and [the latest checkpoint](checkpoints/LATEST.md) for build/test limitations and next gates.

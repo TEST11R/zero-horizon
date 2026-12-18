@@ -85,7 +85,7 @@ call() {
       --host "operator@broker" --remote-sock "/run/arcum/broker.sock" \
       --owner-dir "$BASE/keys" --header "$BASE/header" \
       --broker-pin-file "$BASE/pin" --measurement-file "$BASE/measurement" \
-      --owner-bin "$BASE/owner-stub" --ssh-bin "$BASE/ssh-stub"
+      --owner-bin "$BASE/owner-stub" --ssh-bin "$BASE/ssh-stub" "$@"
 }
 output="$(call)"
 [[ "$output" == "OK state=KEY_HELD" ]] || { echo "FAIL positive local launch"; exit 1; }

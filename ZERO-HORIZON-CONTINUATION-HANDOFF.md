@@ -265,24 +265,38 @@ Arcum Horizon remains an external standalone repository. This workspace may reco
 
 ---
 
-## 10. ZH-001 source inventory and integration-boundary findings
+## 10. ZH-CP-002 — source import and current continuation
 
-The latest Arcum Zero source inventory is recorded in docs/ARCUM-ZERO-SOURCE-INVENTORY.md; the proposed trust-boundary decision is in docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md.
+### Verified source import
 
-Pinned Arcum Zero source inspected: TEST11R/arcum-zero/main at 8a64fd0e32a9c4b662737024da987b9be4aecc66. The tree has 383 files / 2,080,105 bytes. It is a C11 broker/owner/guest-security project; production broker owns the DEK in memfd_secret and exposes a signed owner/broker AF_UNIX channel. It does not currently provide a generic app/provider API.
+- Private upstream: TEST11R/arcum-zero
+- Upstream branch: main
+- Exact source commit: 8a64fd0e32a9c4b662737024da987b9be4aecc66
+- Imported location: zero-core/
+- Source tree: 383 files / 2,080,105 bytes
+- Subtree merge commit: 0c5be7ba4ec50637eddc768e6d67a1c67d26ef68
+- Original upstream Git history is preserved as a non-squashed subtree ancestry; the original source repository remains untouched.
+- Downstream-only test harness fix: zero-core/tests/owner-remote-unlock-test.sh now forwards "$@" to the launcher so T-103 is actually tested.
 
-The production broker startup currently registers only getpid() with arcum_seal_add_pid() before arming. Do not call an unsealed Mini Horizon sidecar protected. Do not load Mini Horizon or third-party provider code into the cryptographic broker address space. A Zero-owned subordinate runtime process and a separate authenticated typed app transport are proposed, but the multi-process protected lifecycle and transport are not qualified.
+### Build/test result and limitation
 
-### Upstream read-only access needed
+All 53 Arcum Zero Makefile targets cross-compiled successfully with x86_64-linux-gnu-gcc 13.3.0. The 35 portable-test binaries are included. Fourteen architecture-neutral Python/shell test invocations passed (16 PASS output records).
 
-A dedicated read-only SSH deploy key has been generated on era. Add this public key under TEST11R/arcum-zero → Settings → Deploy keys, with **Allow write access left unchecked**:
+The development host is AArch64, while the inspected Arcum Zero source uses x86 CPUID/AES-NI implementation. Native make test-portable fails at cpuid.h; no qemu-x86_64 user-mode emulator is installed. The x86 binaries built successfully but cannot execute on this ARM64 host. Do not report the full C portable test suite as passed. No broker was started, no production arming ran, and no destructive BPF guest test was run.
 
-~~~text
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDBn2qvLanMQwpCKD/TRsy/Wit85CZ4pB18XwEaXvrCk arcum-zero-source-readonly@era
-~~~
+### Current shared branch
 
-Fingerprint: SHA256:J8JnuCEGu3g78nkkHm4hi+KKcxPw6x7EFjPg77E4oLs.
+- Repo: TEST11R/zero-horizon
+- Branch: integration/mini-horizon-v2-import
+- Read checkpoints/LATEST.md, MILESTONES.md and checkpoints/TRYOUTS.md before editing.
+- The local source checkout used for import is /tmp/arcum-zero-upstream (read-only upstream remote); no upstream files were changed.
+- Build outputs were removed after cross-compilation.
 
-The private key remains on era and is not included in GitHub or this handoff. Once the key is enrolled, clone and verify the exact upstream checkout, run only the non-destructive make test-portable baseline first, then import history-preservingly under zero-core/. Do not run destructive BPF guest harnesses on the ordinary development host.
+### Next assignment for Dots and the ChatGPT builder
 
-Arcum Horizon remains external and is not included.
+1. Fetch and verify this branch and current HEAD before editing.
+2. Read docs/ARCUM-ZERO-SOURCE-INVENTORY.md, docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md and the latest checkpoint.
+3. Run make test-portable on a native x86-64 host or approved x86 user-mode environment. Record full evidence. Never run destructive BPF guest harnesses on the ordinary development server.
+4. Review T-119 to T-124 and design a Zero-owned protected-process lifecycle before launching Mini Horizon as a protected subordinate runtime.
+5. Keep Mini Horizon out of the cryptographic broker address space. Define a separate authenticated, typed app transport; do not reuse broker.sock.
+6. Keep Arcum Horizon in its separate standalone repository. No source or project files from Arcum Horizon belong in zero-horizon.

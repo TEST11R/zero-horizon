@@ -3,36 +3,31 @@
 **Inspection date:** 2026-12-18
 **Repository:** TEST11R/arcum-zero (private)
 **Branch:** main
-**Pinned source commit inspected:** 8a64fd0e32a9c4b662737024da987b9be4aecc66
-**Source tree SHA:** same as pinned commit; recursive tree response was not truncated.
-**Local checkout in Zero-Horizon:** not yet present. This inventory was read from the pinned GitHub source tree and selected exact files; it is not a local build or test.
+**Pinned upstream commit:** 8a64fd0e32a9c4b662737024da987b9be4aecc66
+**Upstream root tree:** acee5935e60f11342e35e179e3066399ae9ad483
+**Imported path:** zero-core/ in TEST11R/zero-horizon
 
-## 1. Tree inventory
+## 1. Source tree and provenance
 
-The pinned upstream tree contains **383 tracked files**, approximately **2,080,105 bytes**, across:
+The pinned upstream tree contains **383 tracked files** and **2,080,105 bytes**:
+- 36 C source files;
+- 64 test files;
+- 19 scripts;
+- 5 documents;
+- 3 enforcement files;
+- 252 tryout/evidence files;
+- root Makefile, README and .gitignore.
 
-| Top-level location | Files | Purpose |
-|---|---:|---|
-| .github/ | 1 | BPF regression workflow |
-| .gitignore | 1 | Ignore rules |
-| Makefile | 1 | C builds and test targets |
-| README.md | 1 | Project checkpoint and historical test record |
-| docs/ | 5 | Architecture, threat model, arming, objects and host trust gates |
-| enforcement/ | 3 | AppArmor profile, BPF LSM program and policy manifest |
-| scripts/ | 19 | Firecracker/jailer launch, owner remote operations and evidence verifiers |
-| src/ | 36 | C implementation |
-| tests/ | 64 | C/Python/shell tests and fixtures |
-| tryouts/ | 252 | Historical test logs, guest serial output, recipes and evidence |
+The source was cloned to a temporary host checkout using a dedicated read-only deploy key. The checkout HEAD, branch and tree metadata were verified against upstream. The original private repository was not modified.
 
-The complete upstream source and tryout ledger remain in the original private repository. The unified repository does not yet contain this source snapshot; importing it locally requires read-only SSH access to the private upstream.
+The full source history was imported into this repository with a non-squashed Git subtree merge at commit 0c5be7ba4ec50637eddc768e6d67a1c67d26ef68. The original source commit is an ancestor of the Zero-Horizon branch. Immediately after import, the target zero-core subtree tree hash exactly matched the upstream root tree hash. A single downstream integration-only test-harness fix was then applied (see section 7); no upstream source history was rewritten.
 
 ## 2. Actual implementation shape
 
-The source is a C project (C11/GCC Makefile), not a Rust application host.
+The source is a C11 project (GCC Makefile), not a Rust application host.
 
-Main pieces described by the upstream architecture:
-
-- **arcum-gate**: live host/kernel capability probe. Its output is intended to report observed capabilities, not inferred capabilities.
+Main pieces:
+- **arcum-gate**: live host/kernel capability probe. It is intended to report observed capabilities, not inferred capabilities.
 - **arcum-broker**: daemon for one encrypted volume. It holds the data-encryption key in a memfd_secret mapping and serves the volume.
 - **arcum-owner**: separate owner-side CLI for Ed25519 authorization, X25519 unwrap and signed broker communication. Owner private keys are meant to remain on the owner-controlled machine.
 - **arcum-redteam**: root-side access probes against a live broker.
@@ -45,14 +40,13 @@ Main pieces described by the upstream architecture:
 ## 3. Existing process and trust boundaries
 
 Pinned-source observations:
-
 1. arcum-broker is the security-sensitive daemon. Its DEK is mapped from memfd_secret; the secret FD is closed after mapping.
 2. The production daemon performs the host/kernel probe and refuses the production path when required capabilities are missing.
 3. The daemon creates its local broker.sock AF_UNIX stream socket and chmods it to 0600.
 4. The production request handler is serve_production(). Plaintext production commands are refused; the signed owner/broker handshake is used before encrypted command frames are accepted.
-5. The production startup path shown in src/broker.c calls arcum_seal_init(), then arcum_seal_add_pid(getpid()), then arcum_seal_arm(), followed by AppArmor and Landlock enforcement.
-6. The current production startup path registers the broker PID only. src/seal.c has a PID map with a maximum of 64 entries and an arcum_seal_add_pid() function, but the current daemon has no Mini Horizon process supervisor or tested multi-process protected-runtime lifecycle. The arming code also carries a g_last_protected_pid special case and performs a global existing-task sweep. Do not infer that an additional service is protected merely because the map has spare capacity.
-7. The local broker socket is an owner/broker protocol endpoint, not a general app-client API. The legacy arcum_rpc helper and test/lab commands must not be reused as a Mini Horizon production transport.
+5. The production startup path in src/broker.c calls arcum_seal_init(), then arcum_seal_add_pid(getpid()), then arcum_seal_arm(), followed by AppArmor and Landlock enforcement.
+6. The current production startup path registers the broker PID only. src/seal.c has a PID map and an add-PID function, but the current daemon has no Mini Horizon process supervisor or tested multi-process protected-runtime lifecycle. Do not infer that another service is protected merely because the map has spare capacity.
+7. The broker socket is an owner/broker protocol endpoint, not a general app-client API. The legacy arcum_rpc helper and test/lab commands must not be reused as a Mini Horizon production transport.
 
 ## 4. Existing public C surface
 
@@ -76,34 +70,38 @@ The T-124 record states that some PID-oracle and pre-held BPF-link observations 
 
 The production profile is designed to refuse startup unless KVM, secretmem, BPF LSM, AppArmor, Landlock, BTF, Firecracker and jailer checks pass. The local production gate is not a blanket proof of host confidentiality.
 
-## 6. Build and test targets recorded upstream
+## 6. Build and test targets
 
-The README says the repository uses make and make test.
-
-The Makefile additionally defines:
-- make test-portable: explicitly documented as requiring no KVM, BPF LSM, AppArmor, bpffs or root. This is the first safe baseline target to run after the source checkout is imported.
-- make test-volume-integrity: separate encrypted-volume integrity regression; depends on kernel secretmem.
-- make test-auth-lab: runs the actual broker-test/owner lab path; it is not production arming.
+The upstream Makefile defines:
+- make test-portable: documented as requiring no KVM, BPF LSM, AppArmor, bpffs or root;
+- make test-volume-integrity: separate encrypted-volume integrity regression; depends on kernel secretmem;
+- make test-auth-lab: actual broker-test/owner lab path; it is not production arming;
 - make test: builds all targets and runs tests/run-tests.sh.
 
-Destructive BPF link detach/lifetime/unpin guest harnesses are explicitly excluded from normal test targets and must only run as PID 1 in a deliberately disposable guest with their explicit opt-ins. Do not run those on the development server.
+Destructive BPF link detach/lifetime/unpin guest harnesses are excluded from normal test targets and must only run as PID 1 in a deliberately disposable guest with explicit opt-ins. They were not run on the development server.
 
-**No Arcum Zero build or test was run in the new Zero-Horizon workspace during this inventory.** That requires the exact source checkout and a recorded toolchain/dependency baseline.
+### Results on the imported revision
 
-## 7. Source import status
+- Full cross-build: **53 build targets compiled successfully** using x86_64-linux-gnu-gcc 13.3.0.
+- Portable-test binary dependencies: **35 targets compiled successfully**.
+- Architecture-neutral Python/shell verifier and stub suites: 14 invocations passed (16 PASS records).
+- Full C test execution: **BLOCKED** on the current ARM64 host. The source uses x86 CPUID/AES-NI implementation in src/aead.c; the host has no x86 user-mode emulator. Direct native make test-portable stops at missing cpuid.h. Cross-compiled x86-64 binaries cannot execute natively on AArch64.
+- Non-fatal build warnings were observed in the cross-build (duplicate _GNU_SOURCE defines, format-truncation warnings in a test, and ignored write-result warnings in disposable guest test harnesses). They did not stop the 53-target build.
 
-- Exact upstream revision and complete Git tree were verified read-only through GitHub.
-- The original private arcum-zero repository remains untouched.
-- No source files have yet been copied into zero-core/.
-- A dedicated SSH deploy key has been generated on era for **read-only** access to this upstream repository. Add its public key as a read-only deploy key to TEST11R/arcum-zero before the history-preserving local checkout/import.
-- Do not enable write access for this source key. The existing zero-horizon write key is separate.
+No broker was started or armed. No production service or host policy was changed.
 
-## 8. Immediate next work
+## 7. Downstream test-harness correction
 
-1. Establish read-only SSH access and clone the exact arcum-zero/main source into a temporary checkout.
-2. Verify source HEAD, ancestry, clean worktree, file hashes and upstream test instructions.
-3. Run make test-portable first; record actual compiler, dependencies, command, counts and failures. Do not run destructive guest harnesses.
-4. Only after that baseline, integrate the source history-preservingly under zero-core/ in the unified repository.
-5. Implement Mini Horizon integration as a separate ZH-owned design and code path. Do not change the upstream original repository.
+The upstream tests/owner-remote-unlock-test.sh helper defined call() without forwarding additional arguments to scripts/owner-remote-unlock.sh. Its T-103 assertion therefore did not pass --require-host-confidential and failed with exit 0. The production launcher itself correctly rejects that request with exit 77 before credential access.
 
-This inventory is a source review. It is not an integration, a security approval, a deployment or a test pass.
+A one-line, downstream-only correction was committed in zero-core/tests/owner-remote-unlock-test.sh: append "$@" to the helper's command. The exact imported test then passed. The original TEST11R/arcum-zero source repository remains untouched.
+
+## 8. Integration implications
+
+- Mini Horizon must not be loaded into the cryptographic broker address space.
+- Do not call an unsealed Mini Horizon sidecar protected. A Zero-owned protected-process lifecycle and admission contract must be designed and qualified first.
+- Do not use broker.sock, legacy arcum_rpc or lab plaintext calls as a general Mini Horizon app API.
+- Mini Horizon's Rust LocalRuntime/LocalClient is currently in-process only; a separate typed, authenticated app transport is still a design and implementation task.
+- Arcum Horizon remains a separate standalone project and was not imported.
+
+This inventory documents source inspection, import provenance and development-host build checks. It is not a security approval, deployment or production integration.

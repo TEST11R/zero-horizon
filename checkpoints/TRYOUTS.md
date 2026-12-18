@@ -80,3 +80,52 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** BLOCKED pending deploy-key enrollment.
 - **Does not prove:** source repository is unavailable; GitHub API read-only file/tree access was already verified at the pinned SHA.
 - **Next action:** add the public key from the continuation handoff with write access disabled, then repeat the exact read-only SSH check.
+
+## ZH-T007 — Arcum Zero read-only source checkout and pinned tree verification (2026-12-18)
+
+- **Target:** era host; private repository TEST11R/arcum-zero.
+- **Method:** read-only SSH git ls-remote; git clone --no-tags; verify branch, HEAD, source origin, worktree, tracked count and bytes.
+- **Observed:** SSH authentication succeeded with read-only deploy key. HEAD and main both resolved to 8a64fd0e32a9c4b662737024da987b9be4aecc66. Clean main checkout; 383 tracked files, 2,080,105 bytes.
+- **Verdict:** PASS for read-only source checkout and provenance baseline.
+- **Does not prove:** compile/test/security readiness.
+
+## ZH-T008 — Full Arcum Zero x86-64 cross-build from pinned source (2026-12-18)
+
+- **Target:** /tmp/arcum-zero-upstream and later imported /data/zero-horizon/zero-core; host kernel architecture AArch64.
+- **Method:** make -j4 CC=x86_64-linux-gnu-gcc all, GCC cross-toolchain 13.3.0, GNU Make 4.3, OpenSSL/libcrypto 3.0.13.
+- **Observed:** all 53 Makefile build targets compiled successfully, including broker, broker-test, owner, gate, redteam, guest harnesses and test executables. The 35 test-portable binary dependencies are included. Build outputs were cleaned after verification.
+- **Verdict:** PASS for x86-64 cross-compilation only.
+- **Does not prove:** binary execution, runtime behavior, production arming or host security. Non-fatal warnings occurred: _GNU_SOURCE redefinitions, test-only snprintf truncation diagnostics and ignored write() return values in disposable guest harnesses.
+
+## ZH-T009 — Architecture-neutral Arcum Zero Python/shell fixture tests (2026-12-18)
+
+- **Target:** pinned Arcum Zero source, later rerun from imported zero-core/.
+- **Method:** 14 invocations across T-073, T-098, T-099, T-104, T-106, T-100, T-107, T-108, T-116, T-117, T-113, T-103 owner object, T-071 guest evidence verifier and T-103 remote unlock.
+- **Observed:** all 14 invocations passed, producing 16 PASS output records. Disposable QEMU runner/batch tests used their safe mocked-QEMU fixtures only.
+- **Verdict:** PASS for these architecture-neutral parser, evidence-classifier and launcher-stub tests.
+- **Does not prove:** the C portable test binaries, real QEMU/BPF link attacks, real SSH or production owner/broker execution.
+
+## ZH-T010 — Full portable C test execution attempt (2026-12-18)
+
+- **Target:** AArch64 era development host; Arcum Zero pinned source.
+- **Method:** make test-portable.
+- **Observed:** native cc build stops at src/aead.c because x86 cpuid.h is unavailable to the AArch64 compiler. The source includes x86 CPUID/AES-NI inline assembly. An x86-64 cross-compiler is installed and builds all 53 targets, but no qemu-x86_64 user-mode emulator or x86 binfmt handler is installed, so those x86 binaries cannot be executed on this host.
+- **Verdict:** BLOCKED; full make test-portable has not passed.
+- **Does not prove:** a source-code regression. It identifies a host architecture/test execution mismatch. Run on native x86-64 or a configured x86 user-mode environment.
+
+## ZH-T011 — Full-history Zero Core subtree import (2026-12-18)
+
+- **Target:** /data/zero-horizon, branch integration/mini-horizon-v2-import.
+- **Method:** non-squashed git subtree add --prefix=zero-core /tmp/arcum-zero-upstream main.
+- **Observed:** merge commit 0c5be7ba4ec50637eddc768e6d67a1c67d26ef68; upstream commit 8a64fd0e32a9c4b662737024da987b9be4aecc66 is an ancestor of destination HEAD. Imported subtree initially had exact upstream root tree SHA acee5935e60f11342e35e179e3066399ae9ad483; 383 tracked files. The original source checkout is clean and upstream unchanged.
+- **Verdict:** PASS for actual full-history source import and provenance.
+- **Does not prove:** Zero/Mini Horizon runtime integration or security acceptance.
+
+## ZH-T012 — Downstream T-103 remote-unlock test-harness fix (2026-12-18)
+
+- **Target:** zero-core/tests/owner-remote-unlock-test.sh.
+- **Finding:** helper function call() omitted "$@", so its confidential-host test never forwarded --require-host-confidential; the test incorrectly failed with exit 0 even though the production launcher directly returned exit 77.
+- **Change:** one-line downstream correction appends "$@" to the test helper command.
+- **Verification:** direct launcher call returned exit 77 with the expected BLOCKED message before credentials/SSH; exact imported test script then passed both the T-103 fail-closed and normal stub-forward tests.
+- **Verdict:** PASS for downstream test-harness correction.
+- **Upstream:** TEST11R/arcum-zero remains unchanged; patch exists only in zero-horizon.
