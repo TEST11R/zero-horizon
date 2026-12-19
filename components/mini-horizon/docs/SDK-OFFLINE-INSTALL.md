@@ -166,6 +166,13 @@ and rechecks the current reference before publishing the inactive copy.
 The receipt records this explicit preparation intent, not a rollback
 decision, evidence of what is actively serving, or release approval.
 
+The disposable `tools/rehearse_host_update.py` harness takes two independently
+pinned host builds and gives each a distinct synthetic configuration. It
+checks update and previous-release staging, rejects mismatched binary/config
+pairs for both the candidate and the current reference, and verifies that
+test selection and synthetic state survive those refusals. It neither
+executes either host nor restores production state.
+
 For local host-binary reproducibility evidence, run
 `sh ci/check-reproducible.sh` with the pinned Rust 1.85 toolchain and populated
 offline Cargo cache on supported Linux. In two fresh source/build directories
