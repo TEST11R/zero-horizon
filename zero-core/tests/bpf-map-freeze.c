@@ -2,7 +2,9 @@
  * Exit 0 PASS, 1 FAIL, 77 BLOCKED (insufficient privilege/unsupported BPF).
  * Does not mutate any existing kernel policy or Arcum process.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <linux/bpf.h>
 #include <stdint.h>

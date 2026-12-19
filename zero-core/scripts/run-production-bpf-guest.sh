@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 3 ]; then
+    echo "usage: $0 KERNEL_IMAGE ROOTFS_TEMPLATE_DIR OUTPUT_DIR" >&2
+    exit 2
+fi
+kernel_image=$(realpath "$1")
+rootfs_template=$(realpath "$2")
+out=$(realpath -m "$3")
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+zero_core=$(CDPATH= cd -- "$script_dir/.." && pwd)
+qemu=${QEMU_SYSTEM_AARCH64:-qemu-system-aarch64}
+
+command -v "$qemu" >/dev/null 2>&1 || { echo "missing $qemu" >&2; exit 1; }
+command -v cpio >/dev/null 2>&1 || { echo "missing cpio" >&2; exit 1; }
+command -v gzip >/dev/null 2>&1 || { echo "missing gzip" >&2; exit 1; }
+test -f "$kernel_image" || { echo "kernel image not found" >&2; exit 1; }
+test -x "$rootfs_template/bin/busybox" || { echo "rootfs template must contain executable /bin/busybox" >&2; exit 1; }
+
+make -C "$zero_core" bin/arcum-bpf-command-policy-guest
+mkdir -p "$out"
+sha256sum "$kernel_image" "$zero_core/bin/arcum-bpf-command-policy-guest" > "$out/input-sha256.txt"
+
+for mode in full-seal-init arm-success; do
+    case "$mode" in
+        full-seal-init) marker=ZH029_PRODUCTION_BPF_COMMAND_POLICY_PASS ;;
+        arm-success) marker=ZH031_AARCH64_FULL_ARM_PASS ;;
+    esac
+    for run in 1 2 3; do
+        work="$out/$mode-run-$run"
+        rm -rf "$work"
+        mkdir -p "$work/root"
+        cp -a "$rootfs_template/." "$work/root/"
+        cp "$zero_core/bin/arcum-bpf-command-policy-guest" "$work/root/bin/arcum-bpf-command-policy-guest"
+        cat > "$work/root/init" <<INIT
+#!/bin/sh
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t securityfs securityfs /sys/kernel/security
+echo '[Arcum Zero] $mode run $run'
+/bin/arcum-bpf-command-policy-guest --$mode
+rc=\$?
+echo "[Arcum Zero] guest exit=\$rc"
+/bin/busybox sync
+/bin/busybox poweroff -f
+sleep 1
+exit "\$rc"
+INIT
+        chmod 755 "$work/root/init"
+        (cd "$work/root" && find . -print0 | sort -z | cpio --null -o -H newc 2>/dev/null | gzip -n -9 > "$work/initramfs.cpio.gz")
+        timeout 120 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 \
+            -nographic -monitor none -no-reboot -kernel "$kernel_image" \
+            -initrd "$work/initramfs.cpio.gz" \
+            -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' \
+            > "$work/serial.log" 2>&1
+        grep -q "$marker" "$work/serial.log" || {
+            echo "FAIL $mode run $run; see $work/serial.log" >&2
+            tail -100 "$work/serial.log" >&2
+            exit 1
+        }
+        if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then
+            echo "FAIL kernel fault signature in $mode run $run" >&2
+            exit 1
+        fi
+        gzip -n -9 -c "$work/serial.log" > "$work/serial.log.gz"
+        sha256sum "$work/initramfs.cpio.gz" "$work/serial.log" "$work/serial.log.gz" >> "$out/input-sha256.txt"
+        echo "PASS $mode run $run"
+    done
+done

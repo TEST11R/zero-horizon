@@ -741,9 +741,10 @@ the platform gate but the core-dump control was inconclusive because core
 dumps route through Apport. Exact details and release restrictions are in
 `docs/ARCHITECTURE-PORTABILITY.md`, CP-027 and ZH-T049.
 
-AArch64 protected execution remains unsupported. ZH-013 and ZH-015 remain
-PARTIAL; ADR-0001 remains PROPOSED. No production BPF was attached and no
-workload was armed or deployed.
+Historical status at this checkpoint: AArch64 protected execution was still
+unsupported. This was superseded by ZH-CP-031, which adds and guest-qualifies
+the AArch64 arm path. ZH-013 and ZH-015 remain PARTIAL; ADR-0001 remains
+PROPOSED. No ordinary-host workload was armed or deployed.
 
 
 ---
@@ -797,4 +798,64 @@ The production bytecode has not been loaded/attached in a disposable guest
 after this change. ZH-T044's exact-pid_tgid candidate runtime result is
 analogous, not production verifier evidence. Valid-attribute owner/non-owner
 tests and authenticated supervisor authority remain open. ZH-015 remains
-PARTIAL; AArch64 production sealing remains unsupported and fail-closed.
+PARTIAL at CP-029; AArch64 production sealing was still unsupported at that
+checkpoint. This was superseded by CP-031's three-boot AArch64 full-arm guest
+qualification.
+
+
+---
+
+## 35. ZH-CP-030 — production BPF verifier and command matrix (2026-12-19)
+
+The production BTF reader now traverses anonymous struct/union members,
+allowing it to resolve the `struct file` and `struct dentry` path/name offsets
+on the exact Oracle 1017 BTF. `build_getattr_deny()` had two early branches
+that jumped to `EXIT` while R0 still held an untrusted map value; both now
+land on the explicit `R0=0` allow return. The production `arcum_seal_selfcheck()`
+checks BTF offsets and the ptrace/kill branch targets.
+
+A static guest test now links the real production `seal.c` builders. Three
+fresh exact Oracle 1017 AArch64 QEMU TCG boots passed full production
+`arcum_seal_init()` with all 13 LSM links loaded and pinned. The 36 distinct
+BPF command values were tested: all 36 return EPERM to a non-owner; the 8
+explicit deny-all commands also deny the owner; the remaining 28 reach the
+owner-mediated command path. Valid-attribute owner/non-owner checks cover map
+create, lookup, next-key, freeze, object pin and object get. Same-TGID sibling
+thread BPF map creation is denied.
+
+The reproducible guest runner is
+`zero-core/scripts/run-production-bpf-guest.sh`; compressed serial evidence is
+under `zero-core/tests/results/`. This is production-bytecode verifier/runtime
+evidence inside a disposable guest, not ordinary-host arming or hostile
+hypervisor/root proof.
+
+## 36. ZH-CP-031 — AArch64 full arm, foreign FD revocation and shutdown policy
+(2026-12-19)
+
+Implemented the AArch64 ptrace/syscall-injection counterpart using
+`PTRACE_GETREGSET`/`PTRACE_SETREGSET`, `NT_PRSTATUS`, `svc #0; brk #0`, and
+remote `prctl(PR_SET_NO_NEW_PRIVS)` followed by `PR_SET_SECCOMP`. The AArch64
+seccomp filter hides `pidfd_open`/`pidfd_getfd` and signal-0 probes for
+`kill`, `tkill`, `tgkill` and `pidfd_send_signal`. Foreign BPF link discovery
+accepts both `anon_inode:bpf_link` and `anon_inode:bpf-link`.
+
+The production task-kill BPF program now authorizes only the exact owner
+thread to send SIGTERM or SIGKILL to protected workers; non-owner signals and
+other owner signals are denied. The guest arm test creates a protected child
+and a separate foreign holder before arm. The foreign holder inherits all 13
+production BPF link FDs and a data-map FD. The arm path remotely closes all
+13 link FDs, blindfolds three existing tasks, freezes map state and publishes
+`sealed=1`. After arm, pidfd_open, pidfd_getfd using a pre-arm pidfd and
+`kill(pid,0)` return ESRCH. The foreign holder's valid map create/lookup and
+object pin/get calls return EPERM; owner map lookup/object get/map create
+remain allowed. Non-owner SIGTERM and owner SIGUSR1 are denied; owner SIGTERM
+and SIGKILL succeed.
+
+The full arm test passed three fresh exact Oracle 1017 AArch64 QEMU TCG boots,
+with no kernel panic, BUG or workqueue warning. `make all` and `make
+test-portable` passed natively on AArch64; `make
+CC=x86_64-linux-gnu-gcc all` passed compile-only. Native x86-64 runtime is
+still required. ZH-015 remains PARTIAL: authenticated supervisor authority,
+full group admission/commit/revocation, measured immutable exec, remaining
+task/clone lifetime cases, crash/reboot recovery and independent security
+review remain open. Mini Horizon protected launch remains blocked.

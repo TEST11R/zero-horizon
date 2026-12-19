@@ -1,41 +1,47 @@
-# Zero-Horizon Checkpoint — ZH-CP-029
+# Zero-Horizon Checkpoint — ZH-CP-031
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Isolated worktree:** `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`
 **Branch:** `work/zero-lifecycle-b5a2fe6`
-**Parent:** ZH-CP-028 (`9143d58`)
-**Scope:** exact owner-thread identity for production BPF command mediation.
-
-## Result
-
-**PARTIAL — production BPF command mediation now binds to an exact `pid_tgid` rather than TGID alone. Source checks and full AArch64/x86-64 builds pass; production bytecode runtime qualification remains open.**
+**Parent checkpoint:** ZH-CP-030
+**Scope:** AArch64 full `arcum_seal_arm()` path, remote foreign BPF-link FD revocation, pidfd/signal blindfold and post-arm owner/non-owner custody.
 
 ## Changes
 
-- Added a dedicated `BPF_MAP_TYPE_ARRAY` owner map with a 4-byte key and 8-byte value. It stores the complete `((uint64_t)tgid << 32) | tid` identity.
-- `build_bpf_cmd_deny()` now compares the full 64-bit value returned by `bpf_get_current_pid_tgid()` against the 64-bit map value. It no longer shifts to TGID or loads a 32-bit owner value. Sibling threads in the same process do not inherit BPF command authority.
-- The exact owner map is created and seeded before the command hook is attached, then frozen before `sealed=1` is published.
-- Added checked `current_pid_tgid()` acquisition. The owner identity is captured once at `arcum_seal_init()`; `arcum_seal_arm()` verifies it is running on the same thread before revocation or arming side effects. A different thread fails closed before `sealed=1` publication.
-- The existing 4-byte TGID map remains for file/bpffs and other LSM hooks; only BPF command mediation uses the new exact-thread map.
-- Extended the static checker to require the 8-byte map, full-width load/compare, frozen map, init-to-arm thread continuity and pre-side-effect guard.
+- Added AArch64 `PTRACE_GETREGSET`/`PTRACE_SETREGSET` support using `NT_PRSTATUS` and `struct user_pt_regs`.
+- Added an AArch64 `svc #0; brk #0` remote syscall trampoline for closing foreign BPF-link FDs and injecting `prctl()` operations.
+- Remote blindfold injection sets `PR_SET_NO_NEW_PRIVS` and then `PR_SET_SECCOMP`.
+- Added the AArch64 seccomp filter for `pidfd_open` (434), `pidfd_getfd` (438), `kill` (129), `tkill` (130), `tgkill` (131), and `pidfd_send_signal` (424). pidfd access and signal-0 probes return ESRCH.
+- Foreign BPF-link discovery accepts both `anon_inode:bpf_link` and `anon_inode:bpf-link` spellings.
+- Replaced the generic task-kill guard with a dedicated production policy: only the exact owner thread may send SIGTERM or SIGKILL to protected workers. Non-owner signals and other owner signals are denied.
+- Added a reproducible guest runner: `zero-core/scripts/run-production-bpf-guest.sh`.
 
-## Verification
+## Full-arm runtime evidence
 
-Environment: `era`, AArch64, GCC 13.3.0.
+Exact Canonical Oracle `7.0.0-1017.21~24.04.1` AArch64 kernel; QEMU 8.2.2 TCG, `virt`/GICv3, 2 vCPUs, 1 GiB RAM. Three fresh boots passed.
 
-- Static BPF instruction-flow checker — PASS: 8 explicit deny-all, 28 exact-pid_tgid owner-mediated, 0 unrestricted default-allow; all command branches and jump targets checked.
-- Strict AArch64 `seal.c` compile with `-Wall -Wextra -Werror` — PASS.
-- Strict x86-64 cross-compile of `seal.c` with `x86_64-linux-gnu-gcc` — PASS.
-- Full AArch64 `make all` — PASS.
-- Full AArch64 `make test-portable` — PASS.
-- Full x86-64 `make CC=x86_64-linux-gnu-gcc all` — PASS, compile-only; no x86 runtime was executed.
-- The portable suite still emits pre-existing warnings in legacy test sources (redefined `_GNU_SOURCE`, path truncation diagnostics and ignored test-fixture writes); no test failed.
+Each run:
 
-## Evidence boundary
+1. Passed production `arcum_seal_selfcheck()` and loaded/pinned all 13 production BPF LSM links.
+2. Created a protected worker and a separate unprotected foreign holder before arm. The foreign holder inherited all 13 production BPF link FDs and a data-map FD.
+3. `arcum_seal_arm()` remotely closed all 13 foreign link FDs and blindfolded three existing tasks.
+4. Froze map state and published `sealed=1`.
+5. Denied `pidfd_open`, `pidfd_getfd` (including through a pidfd opened before arm), and `kill(pid,0)` with ESRCH.
+6. Denied the foreign holder's valid BPF map create/lookup and object pin/get calls with EPERM, despite its pre-existing map FD. Owner map lookup, object get and map create remained allowed.
+7. Denied non-owner SIGTERM and owner SIGUSR1. Exact owner-thread SIGTERM and SIGKILL were allowed, and the protected worker was successfully shut down.
 
-ZH-T044 previously proved the disposable candidate's exact-pid_tgid guard denies a sibling thread sharing the owner TGID, and denied all tested non-owner BPF operations across three fresh exact Oracle 1017 QEMU boots. CP-029 applies the same exact identity concept to production source, but that prior candidate evidence is not production-bytecode verifier evidence.
+All three boots passed `ZH031_AARCH64_FULL_ARM_PASS`; no kernel panic, BUG or workqueue warning. Compressed serial evidence is in `zero-core/tests/results/oracle-1017-aarch64-full-arm-run-{1,2,3}.serial.log.gz`. Full details and hashes are in ZH-T050.
 
-The changed production BPF program has not been loaded or attached in a disposable guest after CP-028/CP-029. Valid-attribute owner/non-owner tests for all 28 owner-mediated command IDs, production BPF verifier acceptance, and exact-kernel runtime tests remain open. The owner thread is a local broker thread identity, not an authenticated principal against a hostile root. The existing TGID map remains for other hooks. AArch64 production sealing remains unsupported and fail-closed; no host arming or deployment was performed.
+## Build/regression status
 
-ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. Mini Horizon protected execution remains blocked. No push or deployment was performed.
+- Native AArch64 `make all`: PASS.
+- Native AArch64 `make test-portable`: PASS.
+- `make CC=x86_64-linux-gnu-gcc all`: PASS, compile-only; no x86 runtime was executed.
+- Final AArch64 `make all`, `make test-portable` and x86-64 cross-build all completed with zero compiler warnings after cleanup.
+- Source checker and runner shell syntax: PASS.
+- Build warning cleanup: guarded duplicate `_GNU_SOURCE` definitions, checked four previously ignored guest pipe writes, and enlarged Landlock test path buffers.
+
+## Remaining limits
+
+ZH-015 remains PARTIAL. The guest pilot does not prove resistance to a malicious provider hypervisor, kernel exploit or every possible in-guest root interface. Authenticated supervisor identity and owner-thread lifecycle, complete multi-member group admission/commit/revoke/restart, measured immutable exec, remaining task/clone/namespace paths, crash/reboot recovery and independent security review remain open. Protected Mini Horizon launch remains blocked. No ordinary-host BPF program was loaded or armed, and no deployment or push was performed.

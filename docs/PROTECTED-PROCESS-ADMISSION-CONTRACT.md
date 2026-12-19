@@ -945,3 +945,46 @@ probe Makefile and prevents silent coverage drift. Three fresh exact Oracle
 1017 QEMU TCG boots passed. This establishes candidate deny-all command-ID
 coverage only; production `build_bpf_cmd_deny()` still has default-allow gaps
 and no production policy change has been made. ZH-015 remains PARTIAL.
+
+
+## 30. Production BPF command policy and verifier qualification — ZH-CP-030
+
+The earlier candidate/production gap recorded in sections 24–29 is historical
+and has been superseded. The current production `build_bpf_cmd_deny()` has
+8 explicit deny-all commands and 28 commands mediated by the frozen exact
+64-bit pid_tgid owner map; there is no unrestricted default-allow path.
+A same-TGID sibling thread does not inherit owner authority.
+
+The BTF member reader now traverses anonymous struct/union members, and the
+`build_getattr_deny()` early-allow branches now land on an explicit R0=0
+return. The production `arcum_seal_selfcheck()` checks BTF offsets and
+ptrace/task-kill branch targets. In three fresh exact Oracle 1017 AArch64
+QEMU TCG boots, full production `arcum_seal_init()` loaded and pinned all
+13 BPF LSM links. The real production BPF command hook denied all 36 distinct
+UAPI commands to non-owners; valid-attribute owner/non-owner tests covered
+map create/lookup/next-key/freeze and object pin/get.
+
+## 31. AArch64 full arm and post-arm custody pilot — ZH-CP-031
+
+The AArch64 arm path is no longer the earlier ENOTSUP stub. It now uses
+`PTRACE_GETREGSET`/`PTRACE_SETREGSET`, an `svc #0; brk #0` remote syscall
+trampoline, remote no_new_privs/seccomp installation and AArch64 syscall
+filters for pidfd and signal-0 blindfolding. Foreign BPF link discovery
+recognizes both common anon_inode spellings.
+
+Three fresh exact Oracle 1017 QEMU TCG boots passed full `arcum_seal_arm()`.
+A pre-arm foreign holder inherited all 13 BPF link FDs and a data-map FD;
+arm remotely closed all 13 links, blindfolded three tasks, froze maps and
+published sealed=1. Post-arm pidfd_open/pidfd_getfd and signal-0 probes were
+hidden. Valid BPF map create/lookup and object pin/get from the foreign holder
+were denied, while owner map lookup/object get/map create remained available.
+The exact owner thread alone could send SIGTERM/SIGKILL to the protected
+worker; non-owner SIGTERM and owner SIGUSR1 were denied.
+
+This is a disposable guest pilot. It does not close the remaining ZH-015
+requirements: authenticated supervisor authority, owner TID lifecycle,
+complete multi-member group admission/commit/revoke/restart, measured immutable
+exec, full task/clone/namespace coverage, crash/reboot recovery, all possible
+FD/mount/proc attack paths or independent security review. It does not prove
+resistance to a malicious provider hypervisor or kernel exploit. Mini Horizon
+protected launch remains blocked; ADR-0001 remains PROPOSED.

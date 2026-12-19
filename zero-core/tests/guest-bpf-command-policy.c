@@ -1,0 +1,490 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "arcum.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int arcum_seal_test_init_command_guard(void);
+int arcum_seal_test_activate_command_guard(void);
+int arcum_seal_test_read_sealed(uint32_t *value);
+int arcum_seal_test_copy_owned_link_fds(int *out, int max);
+
+static int call_bpf(enum bpf_cmd command, union bpf_attr *attr) {
+    return (int)syscall(__NR_bpf, command, attr, sizeof(*attr));
+}
+
+struct command_case { enum bpf_cmd command; const char *name; };
+static const struct command_case commands[] = {
+    {BPF_MAP_CREATE, "BPF_MAP_CREATE"},
+    {BPF_MAP_LOOKUP_ELEM, "BPF_MAP_LOOKUP_ELEM"},
+    {BPF_MAP_UPDATE_ELEM, "BPF_MAP_UPDATE_ELEM"},
+    {BPF_MAP_DELETE_ELEM, "BPF_MAP_DELETE_ELEM"},
+    {BPF_MAP_GET_NEXT_KEY, "BPF_MAP_GET_NEXT_KEY"},
+    {BPF_PROG_LOAD, "BPF_PROG_LOAD"},
+    {BPF_OBJ_PIN, "BPF_OBJ_PIN"},
+    {BPF_OBJ_GET, "BPF_OBJ_GET"},
+    {BPF_PROG_ATTACH, "BPF_PROG_ATTACH"},
+    {BPF_PROG_DETACH, "BPF_PROG_DETACH"},
+    {BPF_PROG_TEST_RUN, "BPF_PROG_TEST_RUN"},
+    {BPF_PROG_GET_NEXT_ID, "BPF_PROG_GET_NEXT_ID"},
+    {BPF_MAP_GET_NEXT_ID, "BPF_MAP_GET_NEXT_ID"},
+    {BPF_PROG_GET_FD_BY_ID, "BPF_PROG_GET_FD_BY_ID"},
+    {BPF_MAP_GET_FD_BY_ID, "BPF_MAP_GET_FD_BY_ID"},
+    {BPF_OBJ_GET_INFO_BY_FD, "BPF_OBJ_GET_INFO_BY_FD"},
+    {BPF_PROG_QUERY, "BPF_PROG_QUERY"},
+    {BPF_RAW_TRACEPOINT_OPEN, "BPF_RAW_TRACEPOINT_OPEN"},
+    {BPF_BTF_LOAD, "BPF_BTF_LOAD"},
+    {BPF_BTF_GET_FD_BY_ID, "BPF_BTF_GET_FD_BY_ID"},
+    {BPF_TASK_FD_QUERY, "BPF_TASK_FD_QUERY"},
+    {BPF_MAP_LOOKUP_AND_DELETE_ELEM, "BPF_MAP_LOOKUP_AND_DELETE_ELEM"},
+    {BPF_MAP_FREEZE, "BPF_MAP_FREEZE"},
+    {BPF_BTF_GET_NEXT_ID, "BPF_BTF_GET_NEXT_ID"},
+    {BPF_MAP_LOOKUP_BATCH, "BPF_MAP_LOOKUP_BATCH"},
+    {BPF_MAP_LOOKUP_AND_DELETE_BATCH, "BPF_MAP_LOOKUP_AND_DELETE_BATCH"},
+    {BPF_MAP_UPDATE_BATCH, "BPF_MAP_UPDATE_BATCH"},
+    {BPF_MAP_DELETE_BATCH, "BPF_MAP_DELETE_BATCH"},
+    {BPF_LINK_CREATE, "BPF_LINK_CREATE"},
+    {BPF_LINK_UPDATE, "BPF_LINK_UPDATE"},
+    {BPF_LINK_GET_FD_BY_ID, "BPF_LINK_GET_FD_BY_ID"},
+    {BPF_LINK_GET_NEXT_ID, "BPF_LINK_GET_NEXT_ID"},
+    {BPF_ENABLE_STATS, "BPF_ENABLE_STATS"},
+    {BPF_ITER_CREATE, "BPF_ITER_CREATE"},
+    {BPF_LINK_DETACH, "BPF_LINK_DETACH"},
+    {BPF_PROG_BIND_MAP, "BPF_PROG_BIND_MAP"},
+};
+
+static int explicit_deny_all(enum bpf_cmd command) {
+    switch (command) {
+    case BPF_MAP_UPDATE_ELEM: case BPF_MAP_DELETE_ELEM:
+    case BPF_PROG_LOAD: case BPF_PROG_ATTACH: case BPF_PROG_DETACH:
+    case BPF_LINK_CREATE: case BPF_LINK_UPDATE: case BPF_LINK_DETACH:
+        return 1;
+    default: return 0;
+    }
+}
+
+static int test_owner_positive_controls(int seeded_map) {
+    uint32_t key = 0, value = 0, next_key = UINT32_MAX;
+    union bpf_attr attr;
+    int fd;
+
+    memset(&attr, 0, sizeof attr);
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = sizeof key;
+    attr.value_size = sizeof value;
+    attr.max_entries = 1;
+    fd = call_bpf(BPF_MAP_CREATE, &attr);
+    if (fd < 0) { perror("owner BPF_MAP_CREATE"); return -1; }
+
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)seeded_map;
+    attr.key = (uint64_t)(uintptr_t)&key;
+    attr.value = (uint64_t)(uintptr_t)&value;
+    if (call_bpf(BPF_MAP_LOOKUP_ELEM, &attr) != 0 || value != UINT32_C(0x5a17c0de)) {
+        perror("owner BPF_MAP_LOOKUP_ELEM"); return -1;
+    }
+
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)seeded_map;
+    attr.next_key = (uint64_t)(uintptr_t)&next_key;
+    if (call_bpf(BPF_MAP_GET_NEXT_KEY, &attr) != 0 || next_key != 0) {
+        perror("owner BPF_MAP_GET_NEXT_KEY"); return -1;
+    }
+
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)fd;
+    if (call_bpf(BPF_MAP_FREEZE, &attr) != 0) {
+        perror("owner BPF_MAP_FREEZE"); close(fd); return -1;
+    }
+    close(fd);
+
+    static const char pin[] = "/sys/fs/bpf/arcum/zh029-production-command-map";
+    memset(&attr, 0, sizeof attr);
+    attr.pathname = (uint64_t)(uintptr_t)pin;
+    attr.bpf_fd = (uint32_t)seeded_map;
+    if (call_bpf(BPF_OBJ_PIN, &attr) != 0) {
+        perror("owner BPF_OBJ_PIN"); return -1;
+    }
+    memset(&attr, 0, sizeof attr);
+    attr.pathname = (uint64_t)(uintptr_t)pin;
+    fd = call_bpf(BPF_OBJ_GET, &attr);
+    if (fd < 0) { perror("owner BPF_OBJ_GET"); return -1; }
+    close(fd);
+    puts("PASS production owner positive controls: MAP_CREATE, MAP_LOOKUP_ELEM, MAP_GET_NEXT_KEY, MAP_FREEZE, OBJ_PIN and OBJ_GET");
+    return 0;
+}
+
+static void *sibling_thread(void *unused) {
+    union bpf_attr attr;
+    (void)unused;
+    memset(&attr, 0, sizeof attr);
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = 4; attr.value_size = 4; attr.max_entries = 1;
+    errno = 0;
+    int rc = call_bpf(BPF_MAP_CREATE, &attr);
+    if (rc >= 0) { close(rc); return (void *)(uintptr_t)1; }
+    return (void *)(uintptr_t)(errno == EPERM ? 0 : 1);
+}
+
+static int child_expect_eprem(enum bpf_cmd command, union bpf_attr *attr,
+                              const char *name) {
+    errno = 0;
+    int rc = call_bpf(command, attr);
+    if (rc >= 0) close(rc);
+    if (rc != -1 || errno != EPERM) {
+        dprintf(2, "FAIL non-owner valid %s rc=%d errno=%d expected EPERM\n", name, rc, errno);
+        return -1;
+    }
+    return 0;
+}
+
+static int test_owner_command_disposition(void) {
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof attr);
+        errno = 0;
+        int rc = call_bpf(commands[i].command, &attr);
+        int expected_deny = explicit_deny_all(commands[i].command);
+        if (rc >= 0) close(rc);
+        if (expected_deny) {
+            if (rc != -1 || errno != EPERM) {
+                fprintf(stderr, "FAIL owner deny-all %s rc=%d errno=%d\n",
+                        commands[i].name, rc, errno);
+                return -1;
+            }
+        } else if (rc == -1 && errno == EPERM) {
+            fprintf(stderr, "FAIL owner-mediated command %s unexpectedly EPERM\n",
+                    commands[i].name);
+            return -1;
+        }
+    }
+    puts("PASS production owner disposition across all 36 commands: 8 explicit EPERM, 28 reach command validation");
+    return 0;
+}
+
+static int test_nonowner_all_commands(int seeded_map) {
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        uint32_t key = 0, value = 0, next_key = UINT32_MAX;
+        union bpf_attr valid;
+        memset(&valid, 0, sizeof valid);
+        valid.map_type = BPF_MAP_TYPE_ARRAY;
+        valid.key_size = 4; valid.value_size = 4; valid.max_entries = 1;
+        if (child_expect_eprem(BPF_MAP_CREATE, &valid, "MAP_CREATE") != 0) _exit(2);
+        memset(&valid, 0, sizeof valid);
+        valid.map_fd = (uint32_t)seeded_map;
+        valid.key = (uint64_t)(uintptr_t)&key;
+        valid.value = (uint64_t)(uintptr_t)&value;
+        if (child_expect_eprem(BPF_MAP_LOOKUP_ELEM, &valid, "MAP_LOOKUP_ELEM") != 0) _exit(3);
+        memset(&valid, 0, sizeof valid);
+        valid.map_fd = (uint32_t)seeded_map;
+        valid.next_key = (uint64_t)(uintptr_t)&next_key;
+        if (child_expect_eprem(BPF_MAP_GET_NEXT_KEY, &valid, "MAP_GET_NEXT_KEY") != 0) _exit(4);
+        memset(&valid, 0, sizeof valid);
+        valid.map_fd = (uint32_t)seeded_map;
+        if (child_expect_eprem(BPF_MAP_FREEZE, &valid, "MAP_FREEZE") != 0) _exit(5);
+        static const char pin[] = "/sys/fs/bpf/arcum/zh029-production-command-map";
+        memset(&valid, 0, sizeof valid);
+        valid.pathname = (uint64_t)(uintptr_t)pin;
+        valid.bpf_fd = (uint32_t)seeded_map;
+        if (child_expect_eprem(BPF_OBJ_PIN, &valid, "OBJ_PIN") != 0) _exit(6);
+        memset(&valid, 0, sizeof valid);
+        valid.pathname = (uint64_t)(uintptr_t)pin;
+        if (child_expect_eprem(BPF_OBJ_GET, &valid, "OBJ_GET") != 0) _exit(7);
+        for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+            union bpf_attr attr;
+            memset(&attr, 0, sizeof attr);
+            errno = 0;
+            int rc = call_bpf(commands[i].command, &attr);
+            if (rc >= 0) close(rc);
+            if (rc != -1 || errno != EPERM) {
+                dprintf(2, "FAIL non-owner %s rc=%d errno=%d expected EPERM\n",
+                        commands[i].name, rc, errno);
+                _exit(1);
+            }
+        }
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        return -1;
+    printf("PASS production non-owner denied all %zu distinct BPF command IDs\n",
+           sizeof commands / sizeof commands[0]);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (geteuid() != 0) {
+        fprintf(stderr, "must run as root in disposable guest\n");
+        return 77;
+    }
+
+    if (arcum_seal_selfcheck() != 0) {
+        fprintf(stderr, "FAIL arcum_seal_selfcheck\n"); return 1;
+    }
+    puts("PASS production seal selfcheck: BTF offsets, ptrace/kill branches, socket-filter and frozen-map checks");
+
+    if (argc > 1 && strcmp(argv[1], "--arm-success") == 0) {
+        int protected_gate[2], foreign_gate[2], foreign_result[2];
+        int link_fds[32];
+        uint32_t map_key = 0, map_value = UINT32_C(0x31c0ffee), observed = 0;
+        union bpf_attr map_attr;
+        static const char pinned_map[] = "/sys/fs/bpf/arcum/zh031-foreign-map";
+        static const char denied_pin[] = "/sys/fs/bpf/arcum/zh031-foreign-map-denied";
+        if (arcum_seal_init() != 0) { perror("full production arcum_seal_init"); return 1; }
+        memset(&map_attr, 0, sizeof map_attr);
+        map_attr.map_type = BPF_MAP_TYPE_ARRAY;
+        map_attr.key_size = sizeof map_key;
+        map_attr.value_size = sizeof map_value;
+        map_attr.max_entries = 1;
+        int data_fd = call_bpf(BPF_MAP_CREATE, &map_attr);
+        if (data_fd < 0) { perror("pre-arm data map create"); return 1; }
+        memset(&map_attr, 0, sizeof map_attr);
+        map_attr.map_fd = (uint32_t)data_fd;
+        map_attr.key = (uint64_t)(uintptr_t)&map_key;
+        map_attr.value = (uint64_t)(uintptr_t)&map_value;
+        if (call_bpf(BPF_MAP_UPDATE_ELEM, &map_attr) != 0) { perror("pre-arm data map seed"); return 1; }
+        memset(&map_attr, 0, sizeof map_attr);
+        map_attr.bpf_fd = (uint32_t)data_fd;
+        map_attr.pathname = (uint64_t)(uintptr_t)pinned_map;
+        if (call_bpf(BPF_OBJ_PIN, &map_attr) != 0) { perror("pre-arm data map pin"); return 1; }
+        int nlinks = arcum_seal_test_copy_owned_link_fds(link_fds, 32);
+        if (nlinks <= 0 || nlinks > 32) { perror("copy owned link FDs"); return 1; }
+        if (pipe(protected_gate) != 0 || pipe(foreign_gate) != 0 || pipe(foreign_result) != 0) {
+            perror("pipe setup"); return 1;
+        }
+        pid_t protected = fork();
+        if (protected < 0) { perror("fork protected"); return 1; }
+        if (protected == 0) {
+            close(protected_gate[1]);
+            signal(SIGTERM, SIG_IGN);
+            char byte;
+            ssize_t got = read(protected_gate[0], &byte, 1);
+            (void)got;
+            _exit(0);
+        }
+        int protected_remote_fd = protected_gate[0];
+        close(protected_gate[0]);
+        long protected_pidfd = syscall(SYS_pidfd_open, protected, 0);
+        if (protected_pidfd < 0) { perror("pre-arm pidfd_open"); return 1; }
+
+        pid_t foreign = fork();
+        if (foreign < 0) { perror("fork foreign holder"); return 1; }
+        if (foreign == 0) {
+            close(foreign_gate[1]);
+            close(foreign_result[0]);
+            char byte;
+            ssize_t got = read(foreign_gate[0], &byte, 1);
+            (void)got;
+            struct foreign_result {
+                int links_open;
+                int create_denied;
+                int lookup_denied;
+                int objget_denied;
+                int objpin_denied;
+            } result = {0, 0, 0, 0, 0};
+            for (int i = 0; i < nlinks; i++)
+                if (fcntl(link_fds[i], F_GETFD) >= 0) result.links_open++;
+            union bpf_attr denied;
+            memset(&denied, 0, sizeof denied);
+            denied.map_type = BPF_MAP_TYPE_ARRAY;
+            denied.key_size = 4; denied.value_size = 4; denied.max_entries = 1;
+            errno = 0;
+            int denied_fd = call_bpf(BPF_MAP_CREATE, &denied);
+            result.create_denied = denied_fd == -1 && errno == EPERM;
+            if (denied_fd >= 0) close(denied_fd);
+            memset(&denied, 0, sizeof denied);
+            denied.map_fd = (uint32_t)data_fd;
+            denied.key = (uint64_t)(uintptr_t)&map_key;
+            denied.value = (uint64_t)(uintptr_t)&observed;
+            errno = 0;
+            int lookup_rc = call_bpf(BPF_MAP_LOOKUP_ELEM, &denied);
+            result.lookup_denied = lookup_rc == -1 && errno == EPERM;
+            if (lookup_rc >= 0) close(lookup_rc);
+            memset(&denied, 0, sizeof denied);
+            denied.pathname = (uint64_t)(uintptr_t)pinned_map;
+            errno = 0;
+            int get_rc = call_bpf(BPF_OBJ_GET, &denied);
+            result.objget_denied = get_rc == -1 && errno == EPERM;
+            if (get_rc >= 0) close(get_rc);
+            memset(&denied, 0, sizeof denied);
+            denied.pathname = (uint64_t)(uintptr_t)denied_pin;
+            denied.bpf_fd = (uint32_t)data_fd;
+            errno = 0;
+            int pin_rc = call_bpf(BPF_OBJ_PIN, &denied);
+            result.objpin_denied = pin_rc == -1 && errno == EPERM;
+            if (pin_rc >= 0) close(pin_rc);
+            ssize_t wrote = write(foreign_result[1], &result, sizeof result);
+            _exit(wrote == sizeof result && result.links_open == 0 &&
+                  result.create_denied && result.lookup_denied &&
+                  result.objget_denied && result.objpin_denied ? 0 : 1);
+        }
+        close(foreign_gate[0]);
+        close(foreign_result[1]);
+        for (int i = 0; i < nlinks; i++) {
+            if (fcntl(link_fds[i], F_GETFD) < 0) {
+                fprintf(stderr, "FAIL owner lost link fd %d before arm\n", link_fds[i]); return 1;
+            }
+        }
+        if (arcum_seal_add_pid(protected) != 0) { perror("arcum_seal_add_pid"); return 1; }
+        if (arcum_seal_arm() != 0) { perror("arcum_seal_arm AArch64"); return 1; }
+        uint32_t sealed = 0;
+        if (arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 1) {
+            fprintf(stderr, "FAIL arm did not publish sealed=1 (sealed=%u)\n", sealed); return 1;
+        }
+        errno = 0;
+        long pfd = syscall(SYS_pidfd_open, protected, 0);
+        if (pfd >= 0) { close((int)pfd); fprintf(stderr, "FAIL pidfd_open escaped blindfold\n"); return 1; }
+        if (errno != ESRCH) { fprintf(stderr, "FAIL pidfd_open errno=%d expected ESRCH\n", errno); return 1; }
+        errno = 0;
+        long duplicated = syscall(438, protected_pidfd, protected_remote_fd, 0); /* pidfd_getfd */
+        if (duplicated >= 0) { close((int)duplicated); fprintf(stderr, "FAIL pidfd_getfd escaped blindfold\n"); return 1; }
+        if (errno != ESRCH) { fprintf(stderr, "FAIL pidfd_getfd errno=%d expected ESRCH\n", errno); return 1; }
+        close((int)protected_pidfd);
+        errno = 0;
+        if (kill(protected, 0) == 0 || errno != ESRCH) {
+            fprintf(stderr, "FAIL kill(pid,0) not hidden errno=%d\n", errno); return 1;
+        }
+        if (write(foreign_gate[1], "x", 1) != 1) { perror("release foreign holder"); return 1; }
+        struct foreign_result {
+            int links_open;
+            int create_denied;
+            int lookup_denied;
+            int objget_denied;
+            int objpin_denied;
+        } foreign_checks;
+        memset(&foreign_checks, 0, sizeof foreign_checks);
+        if (read(foreign_result[0], &foreign_checks, sizeof foreign_checks) != sizeof foreign_checks ||
+            foreign_checks.links_open != 0 || !foreign_checks.create_denied ||
+            !foreign_checks.lookup_denied || !foreign_checks.objget_denied ||
+            !foreign_checks.objpin_denied) {
+            fprintf(stderr, "FAIL foreign holder: links=%d create=%d lookup=%d objget=%d objpin=%d\n",
+                    foreign_checks.links_open, foreign_checks.create_denied,
+                    foreign_checks.lookup_denied, foreign_checks.objget_denied,
+                    foreign_checks.objpin_denied);
+            return 1;
+        }
+        int status = 0;
+        if (waitpid(foreign, &status, 0) != foreign || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL foreign link holder exit status\n"); return 1;
+        }
+        pid_t attacker = fork();
+        if (attacker < 0) { perror("fork attacker"); return 1; }
+        if (attacker == 0) {
+            errno = 0;
+            int rc = kill(protected, SIGTERM);
+            _exit(rc == -1 && errno == EPERM ? 0 : 1);
+        }
+        if (waitpid(attacker, &status, 0) != attacker || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL non-owner signal was not denied by task_kill\n"); return 1;
+        }
+        memset(&map_attr, 0, sizeof map_attr);
+        map_attr.map_fd = (uint32_t)data_fd;
+        map_attr.key = (uint64_t)(uintptr_t)&map_key;
+        map_attr.value = (uint64_t)(uintptr_t)&observed;
+        if (call_bpf(BPF_MAP_LOOKUP_ELEM, &map_attr) != 0 || observed != map_value) {
+            perror("owner BPF_MAP_LOOKUP_ELEM after arm"); return 1;
+        }
+        memset(&map_attr, 0, sizeof map_attr);
+        map_attr.pathname = (uint64_t)(uintptr_t)pinned_map;
+        int owner_get_fd = call_bpf(BPF_OBJ_GET, &map_attr);
+        if (owner_get_fd < 0) { perror("owner BPF_OBJ_GET after arm"); return 1; }
+        close(owner_get_fd);
+        memset(&map_attr, 0, sizeof map_attr);
+        map_attr.map_type = BPF_MAP_TYPE_ARRAY;
+        map_attr.key_size = 4; map_attr.value_size = 4; map_attr.max_entries = 1;
+        int owner_new_map = call_bpf(BPF_MAP_CREATE, &map_attr);
+        if (owner_new_map < 0) { perror("owner BPF_MAP_CREATE after arm"); return 1; }
+        close(owner_new_map);
+        errno = 0;
+        if (kill(protected, SIGUSR1) == 0 || errno != EPERM ||
+            waitpid(protected, &status, WNOHANG) != 0) {
+            fprintf(stderr, "FAIL owner signal outside SIGTERM/SIGKILL policy was not denied\n"); return 1;
+        }
+        if (kill(protected, SIGTERM) != 0) { perror("owner SIGTERM protected task"); return 1; }
+        if (waitpid(protected, &status, WNOHANG) != 0) {
+            fprintf(stderr, "FAIL owner SIGTERM should be permitted but ignored by test workload\n"); return 1;
+        }
+        if (kill(protected, SIGKILL) != 0) { perror("owner SIGKILL protected task"); return 1; }
+        if (waitpid(protected, &status, 0) != protected || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL protected child was not reaped after owner SIGKILL\n"); return 1;
+        }
+        close(protected_gate[1]); close(foreign_gate[1]); close(foreign_result[0]);
+        puts("PASS AArch64 arm: 13-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
+        puts("ZH031_AARCH64_FULL_ARM_PASS");
+        return 0;
+    }
+
+    uint32_t key = 0, value = UINT32_C(0x5a17c0de);
+    union bpf_attr attr;
+    int map_fd;
+    int full_init = argc > 1 && strcmp(argv[1], "--full-seal-init") == 0;
+    memset(&attr, 0, sizeof attr);
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = sizeof key;
+    attr.value_size = sizeof value;
+    attr.max_entries = 1;
+    map_fd = call_bpf(BPF_MAP_CREATE, &attr);
+    if (map_fd < 0) { perror("pre-seal test map create"); return 1; }
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&key;
+    attr.value = (uint64_t)(uintptr_t)&value;
+    if (call_bpf(BPF_MAP_UPDATE_ELEM, &attr) != 0) { perror("pre-seal seed map"); return 1; }
+
+    if (full_init) {
+        if (arcum_seal_init() != 0) { perror("full production arcum_seal_init / BPF verifier attach"); return 1; }
+        puts("PASS full production arcum_seal_init: all 13 LSM hooks loaded and pinned");
+    } else {
+        if (arcum_seal_test_init_command_guard() != 0) { perror("production bpf_lsm_bpf verifier/load/link"); return 1; }
+        puts("PASS production bpf_lsm_bpf command program loaded and linked by the real production builder");
+    }
+    if (arcum_seal_test_activate_command_guard() != 0) {
+        perror("test-only command-guard activation"); return 1;
+    }
+    puts("PASS production command guard activated with frozen exact pid_tgid owner map");
+
+    if (test_owner_positive_controls(map_fd) != 0) return 1;
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+        if (!explicit_deny_all(commands[i].command)) continue;
+        union bpf_attr zero;
+        memset(&zero, 0, sizeof zero);
+        errno = 0;
+        int rc = call_bpf(commands[i].command, &zero);
+        if (rc >= 0) close(rc);
+        if (rc != -1 || errno != EPERM) {
+            fprintf(stderr, "FAIL owner explicit deny-all %s rc=%d errno=%d\n",
+                    commands[i].name, rc, errno);
+            return 1;
+        }
+    }
+    puts("PASS production owner explicit deny-all matrix: all eight commands return EPERM");
+    if (test_owner_command_disposition() != 0) return 1;
+
+    pthread_t thread;
+    void *thread_result = NULL;
+    int prc = pthread_create(&thread, NULL, sibling_thread, NULL);
+    if (prc != 0 || pthread_join(thread, &thread_result) != 0 ||
+        (uintptr_t)thread_result != 0) {
+        fprintf(stderr, "FAIL same-TGID sibling thread was not denied BPF_MAP_CREATE\n");
+        return 1;
+    }
+    puts("PASS production exact pid_tgid guard denies sibling thread BPF_MAP_CREATE");
+    if (test_nonowner_all_commands(map_fd) != 0) {
+        fprintf(stderr, "FAIL production non-owner command matrix\n"); return 1;
+    }
+    puts("ZH029_PRODUCTION_BPF_COMMAND_POLICY_PASS");
+    return 0;
+}

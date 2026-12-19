@@ -651,3 +651,30 @@ A test execution and a security result are different claims. A missing prerequis
 - Static source checker verifies map size, full-width load/compare, command branch destinations, default owner route, owner match allow route, map freeze ordering and init-to-arm thread continuity.
 - Strict AArch64 and x86-64 cross-compile of `seal.c` passed; full AArch64 `make all` and `make test-portable` passed; full x86-64 cross-build passed (compile-only).
 - **Limit:** production bytecode has not yet been loaded/attached in a disposable guest after this change. ZH-T044's exact-pid_tgid candidate test (including sibling-thread denial) is analogous evidence, not production verifier/runtime evidence. Authenticated principal authority and valid-attribute per-command matrix remain open.
+
+
+## ZH-T049 — full production BPF init and 36-command custody matrix (2026-12-19)
+
+- **Kernel:** exact Canonical Oracle `7.0.0-1017.21~24.04.1`, AArch64; QEMU 8.2.2 TCG, `virt`/GICv3, 2 vCPUs, 1 GiB RAM.
+- **Production path:** guest binary links the actual `zero-core/src/seal.c`; calls `arcum_seal_selfcheck()` and full `arcum_seal_init()`. All 13 production BPF LSM hooks load and pin.
+- **Command policy:** all 36 distinct UAPI `bpf_cmd` values return EPERM to non-owner. Eight explicit deny-all commands also deny owner. The other 28 require the frozen exact 64-bit pid_tgid owner. Valid-attribute owner/non-owner controls cover map create, lookup, next-key, freeze, object pin and object get. Same-TGID sibling thread map creation is denied.
+- **Result:** three fresh QEMU TCG boots passed `ZH029_PRODUCTION_BPF_COMMAND_POLICY_PASS`; no kernel panic, BUG or workqueue warning.
+- **Kernel Image SHA256:** `1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a`.
+- **Guest test binary SHA256:** `59f4f8815ae9c19b9faf4784a579a7a1bef0b7f6b1e26c41ae986423eb0fc044`.
+- **Initramfs SHA256:** run 1 `aada679ece07457c08e668f610020741ce4f96931c83b96c13761242f7384ef2`; run 2 `22fc220274505de3c24d145ae6e660eb3c89f1ceb5cdee4c058c67ca39bd48e7`; run 3 `dfb0189a90e33cc6cd4ceda7d8d7a2a766501e150513dba358335cc1e93eb42d`.
+- **Compressed raw serial SHA256:** run 1 `e56a03db7b4a27755bfee34ba67e43ef6efb7e24b6f2c307a98d155c53071670`; run 2 `7bee0b5c932920a59247e479dbab290c09a11b2ce09b0eee6f972f344f24b159`; run 3 `8f8dd4a559b64f67694c94fdc5db7908c4356bce72d4de2b851a8c3bcde00da3`.
+- **Evidence files:** `zero-core/tests/results/oracle-1017-full-production-seal-command-policy-run-{1,2,3}.serial.log.gz`.
+
+## ZH-T050 — AArch64 full arm, foreign BPF-link revocation and post-arm custody (2026-12-19)
+
+- **Kernel/guest:** same exact Oracle 1017 AArch64 kernel and QEMU TCG configuration as ZH-T049.
+- **AArch64 arm path:** implemented `PTRACE_GETREGSET`/`PTRACE_SETREGSET` (`NT_PRSTATUS`), `svc #0; brk #0` remote syscall trampoline, remote `PR_SET_NO_NEW_PRIVS`/`PR_SET_SECCOMP`, and AArch64 seccomp syscall numbers. BPF-link FD discovery recognizes both `anon_inode:bpf_link` and `anon_inode:bpf-link`.
+- **Pre-arm holder:** a foreign unprotected process inherited all 13 production BPF link FDs and a data-map FD before arm. `arcum_seal_arm()` remotely closed all 13 foreign link FDs. Three existing tasks were blindfolded; map state was frozen and sealed state became 1.
+- **Post-arm checks:** pidfd_open and pidfd_getfd (using a pidfd opened before arm), plus `kill(pid,0)`, returned ESRCH. The foreign holder's valid map create/lookup and object pin/get returned EPERM despite its pre-existing map FD. Owner map lookup/object get/map create remained allowed. Non-owner SIGTERM and owner SIGUSR1 were denied; exact owner-thread SIGTERM and SIGKILL were allowed.
+- **Result:** three fresh QEMU TCG boots passed `ZH031_AARCH64_FULL_ARM_PASS`; no kernel panic, BUG or workqueue warning.
+- **Guest test binary SHA256:** `59f4f8815ae9c19b9faf4784a579a7a1bef0b7f6b1e26c41ae986423eb0fc044`.
+- **Initramfs SHA256:** run 1 `ce35a5bab2bb018024b66bb1373bb44399b1b5b60ab702c163df15ede382f9ec`; run 2 `09078cc07b666dff1715905ec9490345423504cbd9b8cd0464bd97b50c0178e2`; run 3 `9c277504e7cad0450b5d5b1caaf5c1eb1b681397cc1708973c8c90efeb4dfb7a`.
+- **Compressed raw serial SHA256:** run 1 `9164e43b7bc5049f132bdb3637b4a563d78bd25b89838278215a6efddff58c13`; run 2 `4fd8106fdad0b4a09e3794d82728cd42c54efab0517db895e01794342580248d`; run 3 `c659b65baa1e24c2f81e315c1aff4aef11ffa2781d2bbc2f6c00a75fbc31eff7`.
+- **Evidence files:** `zero-core/tests/results/oracle-1017-aarch64-full-arm-run-{1,2,3}.serial.log.gz`.
+- **Reproducibility:** `zero-core/scripts/run-production-bpf-guest.sh` runs both three-boot suites from a supplied kernel image and unpacked initramfs template.
+- **Limit:** this is a disposable guest pilot, not proof against provider hypervisor/root, kernel exploits or every in-guest root attack. Authenticated supervisor authority, full group lifecycle, measured immutable exec, remaining task/clone paths, crash/reboot recovery and independent review remain open.

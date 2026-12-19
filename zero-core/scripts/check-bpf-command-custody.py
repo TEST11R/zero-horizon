@@ -81,4 +81,43 @@ if owner_freeze < 0 or sealed_publish < 0 or owner_freeze > sealed_publish:
     raise SystemExit("FAIL: exact owner map is not frozen before sealed=1 publication")
 if "static int current_pid_tgid(uint64_t *out)" not in seal:
     raise SystemExit("FAIL: checked pid_tgid acquisition helper missing")
-print("PASS production BPF command policy: 8 explicit deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow")
+
+# Guard the exact verifier failure fixed on Oracle 1017: build_getattr_deny's
+# early allow branches must land on MOV64 R0,0, not the following EXIT.
+getattr_start = seal.find("static int build_getattr_deny(")
+getattr_end = seal.find("/* ---- Public API ---- */", getattr_start)
+if getattr_start < 0 or getattr_end < 0:
+    raise SystemExit("FAIL: build_getattr_deny() not found")
+getattr_body = seal[getattr_start:getattr_end]
+getattr_insns = re.findall(r"out\[n\+\+\] = (.*?);", getattr_body)
+getattr_allow = next((i for i, insn in enumerate(getattr_insns)
+                      if insn.startswith("I_MOV64_IMM(R0, 0)")), -1)
+getattr_branches = []
+for i, insn in enumerate(getattr_insns):
+    m = re.fullmatch(r"I_JEQ_IMM\(R0,\s*0,\s*(\d+)\).*", insn)
+    if m: getattr_branches.append(i + int(m.group(1)) + 1)
+    m = re.fullmatch(r"I_JNE_IMM\(R0,\s*1,\s*(\d+)\).*", insn)
+    if m: getattr_branches.append(i + int(m.group(1)) + 1)
+early_allow_targets = [target for index, target in enumerate(getattr_branches) if index < 2]
+if getattr_allow < 0 or len(getattr_branches) != 3 or early_allow_targets != [getattr_allow, getattr_allow]:
+    raise SystemExit("FAIL: getattr early allow branches do not target R0=0")
+if "btf_member_offset_in_type" not in seal or "BTF_KIND_UNION" not in seal or "name[0] == '\\0'" not in seal:
+    raise SystemExit("FAIL: BTF anonymous struct/union member traversal missing")
+
+kill_start = seal.find("static int build_kill_prog(")
+kill_end = seal.find("/* Return -EPERM once the sealed flag is 1", kill_start)
+if kill_start < 0 or kill_end < 0:
+    raise SystemExit("FAIL: dedicated task_kill policy builder missing")
+kill_body = seal[kill_start:kill_end]
+for required in ("owner_tid_fd", "I_LDX_W(R9, R1, 16)", "I_JEQ_IMM(R9, 9", "I_JEQ_IMM(R9, 15"):
+    if required not in kill_body:
+        raise SystemExit(f"FAIL: task_kill policy missing {required}")
+if "kill_jumps_valid(ins, nk)" not in seal:
+    raise SystemExit("FAIL: task_kill branch-target selfcheck missing")
+if seal.count('strstr(target, "bpf_link")') != 2 or seal.count('strstr(target, "bpf-link")') != 2:
+    raise SystemExit("FAIL: x86/AArch64 foreign BPF-link FD discovery must accept both kernel spellings")
+arm64 = seal[seal.find("#elif defined(__aarch64__)"):seal.find("#else\n/* Unsupported architectures")]
+for required in ("0xc00000b7u", "434", "438", "129", "130", "131", "424", "PR_SET_NO_NEW_PRIVS", "PTRACE_GETREGSET"):
+    if required not in arm64:
+        raise SystemExit(f"FAIL: AArch64 blindfold/revocation path missing {required}")
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; getattr/BTF, task_kill, and AArch64 blindfold checks pass")

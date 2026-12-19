@@ -231,7 +231,7 @@ int main(int argc,char **argv) {
     g_post_unpin_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int post=lookup_link(id);
     g_post_unpin_kill_link_lookup_errno=lookup_link(g_kill_link_id);
-    (void)write(pipes[1],"x",1);
+    if (write(pipes[1], "x", 1) != 1) { perror("release pin-unpin child"); return 1; }
     (void)close(pipes[1]);
     (void)waitpid(child,NULL,0);
     if(after==0)
