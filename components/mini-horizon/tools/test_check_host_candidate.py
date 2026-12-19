@@ -30,12 +30,13 @@ class HostCandidateTests(unittest.TestCase):
         self.config.write_bytes(BODY)
         self.config.chmod(0o400)
 
-    def check(self, directory=None, target=None, digest=None):
+    def check(self, directory=None, target=None, digest=None, stage_to=None, config_digest=None):
         return subprocess.run(
             [sys.executable, "-B", str(CHECK), str(directory or self.candidate),
              "--target", target or f"{platform.machine()}-linux",
              "--host-sha256", digest or self.host_digest,
-             "--config-sha256", hashlib.sha256(BODY).hexdigest()],
+             "--config-sha256", config_digest or hashlib.sha256(BODY).hexdigest(),
+             *(["--stage-to", str(stage_to)] if stage_to is not None else [])],
             stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=15,
         )
 
@@ -83,6 +84,58 @@ class HostCandidateTests(unittest.TestCase):
         self.host.unlink()
         self.host.symlink_to(BUILT_HOST)
         self.refuse(self.check())
+
+
+    def test_stage_copy_keeps_exact_current_and_previous_bytes(self):
+        parent = self.candidate.parent
+        previous = parent / "previous"
+        previous.mkdir(mode=0o700)
+        old_bytes = BODY.replace(b"storage_bytes=8192", b"storage_bytes=4096")
+        old_pin = hashlib.sha256(old_bytes).hexdigest()
+        (previous / "host.conf").write_bytes(old_bytes)
+        (previous / "host.conf").chmod(0o400)
+        shutil.copyfile(BUILT_HOST, previous / "mini-horizon-host")
+        (previous / "mini-horizon-host").chmod(0o500)
+        previous_inode = (previous / "mini-horizon-host").stat().st_ino
+        self.assertEqual(self.check(directory=previous, config_digest=old_pin).returncode, 0)
+        original_inode = self.host.stat().st_ino
+
+        existing = self.check(stage_to=previous)
+        self.refuse(existing)
+        self.assertEqual((previous / "host.conf").read_bytes(), old_bytes)
+        self.assertEqual({path.name for path in previous.iterdir()},
+                         {"host.conf", "mini-horizon-host"})
+
+        fresh = parent / "candidate-release-v1"
+        result = self.check(stage_to=fresh)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["scope"], "inactive-host-candidate-copy-only")
+        self.assertFalse(receipt["service_started"])
+        self.assertFalse(receipt["signature_verified"])
+        self.assertEqual(self.check(directory=fresh).returncode, 0)
+        self.assertEqual((fresh / "host.conf").read_bytes(), BODY)
+        staged_host_inode = (fresh / "mini-horizon-host").stat().st_ino
+        self.assertNotEqual(staged_host_inode, original_inode)
+
+        self.refuse(self.check(stage_to=fresh))
+        self.assertEqual((fresh / "mini-horizon-host").stat().st_ino, staged_host_inode)
+        self.assertEqual(self.check(directory=fresh).returncode, 0)
+        self.assertEqual(self.check(directory=self.candidate).returncode, 0)
+        self.assertEqual(self.host.stat().st_ino, original_inode)
+        self.assertEqual((previous / "host.conf").read_bytes(), old_bytes)
+        self.assertEqual((previous / "mini-horizon-host").stat().st_ino, previous_inode)
+        self.assertEqual(self.check(directory=previous, config_digest=old_pin).returncode, 0)
+        self.assertEqual({path.name for path in parent.iterdir()},
+                         {"candidate", "candidate-release-v1", "previous"})
+
+    def test_stage_refusal_with_wrong_pin_cleans_only_temporary_copy(self):
+        parent = self.candidate.parent
+        stage = parent / "candidate-release-v1"
+        self.refuse(self.check(digest="f" * 64, stage_to=stage))
+        self.assertFalse(stage.exists())
+        self.assertEqual({path.name for path in parent.iterdir()}, {"candidate"})
+        self.assertEqual(self.check(directory=self.candidate).returncode, 0)
 
 
 if __name__ == "__main__":
