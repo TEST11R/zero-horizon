@@ -264,9 +264,11 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         },
         tasks::{
             confirm_request_history, CheckedAdd, NativeTaskJournal, NativeTerminalOutcome,
-            RestoredRequestKey, Start, TaskError, TaskJournalError, TaskState, Ticket,
+            RequestHistoryError, RestoredRequestKey, Start, TaskError, TaskJournalError, TaskState,
+            Ticket,
         },
     };
+    use ssdb_storage::{export_backup, restore_backup, BackupKey, RestoreSource, RestoreTarget};
     use std::{
         cell::Cell,
         num::NonZeroUsize,
@@ -889,6 +891,19 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         (publication(stamp(scope, flat.generation())), rows)
     };
     let observed = publication(recheck(&path, scope, &key));
+    let backup_key = BackupKey::generate().unwrap();
+    let mut before_fresh_request = Vec::new();
+    export_backup(
+        RestoreSource {
+            path: &path,
+            scope,
+            generation: observed.generation.get(),
+            key: &key,
+        },
+        &backup_key,
+        &mut before_fresh_request,
+    )
+    .unwrap();
     let confirm_history = || {
         confirm_request_history(
             (
@@ -1044,19 +1059,22 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
     drop(restarted);
+    let row_key = |request: u64| {
+        format!(
+            "fixture/start/{}/{}/{}/{}",
+            other_pin.identity.tenant.as_str(),
+            other_pin.identity.client.as_str(),
+            other_pin.deployment_revision,
+            request,
+        )
+    };
     let current = {
         let flat = Flat::open_scoped(&path, scope, &key).unwrap();
         for (request, marker) in [
             (5, b"fixture-start-intent".as_slice()),
             (6, b"fixture-terminal-marker".as_slice()),
         ] {
-            let key = format!(
-                "fixture/start/{}/{}/{}/{}",
-                other_pin.identity.tenant.as_str(),
-                other_pin.identity.client.as_str(),
-                other_pin.deployment_revision,
-                request,
-            );
+            let key = row_key(request);
             assert_eq!(flat.get(key.as_bytes()).unwrap().unwrap().value(), marker);
         }
         publication(stamp(scope, flat.generation()))
@@ -1066,6 +1084,105 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         inspect_joined_startup_recovery(&other_pin, Some(&plan), Some(&history), Some(current)),
         Err(StartupRecoveryJoinError::PublicationChanged)
     );
+
+    // Restore only to a different disposable destination. A valid older
+    // backup does not contain the new terminal marker and cannot replace
+    // independently retained current authority.
+    let stale = directory.path().join("restore-before-fresh-request");
+    let stale_key = FlatKey::generate().unwrap();
+    let stale_scope = Scope {
+        epoch: nz(scope.epoch.get() + 1),
+        ..scope
+    };
+    restore_backup(
+        std::io::Cursor::new(before_fresh_request),
+        scope,
+        observed.generation.get(),
+        &key,
+        &backup_key,
+        RestoreTarget {
+            path: &stale,
+            epoch: stale_scope.epoch,
+            key: &stale_key,
+        },
+    )
+    .unwrap();
+    let stale_at = {
+        let restored = Flat::open_scoped(&stale, stale_scope, &stale_key).unwrap();
+        assert!(restored.get(row_key(6).as_bytes()).unwrap().is_none());
+        assert_eq!(
+            restored
+                .get(row_key(5).as_bytes())
+                .unwrap()
+                .unwrap()
+                .value(),
+            b"fixture-start-intent"
+        );
+        publication(stamp(stale_scope, restored.generation()))
+    };
+    assert!(matches!(
+        confirm_request_history(
+            (
+                &other_pin.identity.tenant,
+                &other_pin.identity.client,
+                other_pin.deployment_revision
+            ),
+            current,
+            stale_at,
+            stale_at,
+            Ok(requests.clone()),
+        ),
+        Err(RequestHistoryError::ScopeMismatch)
+    ));
+
+    // Recover again using the present journal, including its new terminal
+    // marker, and refuse a second submission through the bounded local path.
+    let present = {
+        let live = Flat::open_scoped(&path, scope, &key).unwrap();
+        let mut present = requests.to_vec();
+        let marker = row_key(6);
+        assert_eq!(
+            live.get(marker.as_bytes()).unwrap().unwrap().value(),
+            b"fixture-terminal-marker"
+        );
+        assert_eq!(publication(stamp(scope, live.generation())), current);
+        present.push(RestoredRequestKey {
+            request: nz(6),
+            ..requests[0].clone()
+        });
+        present
+    };
+    let present = confirm_request_history(
+        (
+            &other_pin.identity.tenant,
+            &other_pin.identity.client,
+            other_pin.deployment_revision,
+        ),
+        current,
+        current,
+        publication(recheck(&path, scope, &key)),
+        Ok(present),
+    )
+    .unwrap();
+    let mut reopened = LocalRuntime::with_recovered_task_journal(
+        &verifier,
+        &grants,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [present],
+        &journal,
+    )
+    .unwrap();
+    configure(&mut reopened);
+    reopened
+        .attach_recovered_installation(OTHER_MARKER, other_manifest.clone(), &other_pin)
+        .unwrap();
+    assert!(matches!(
+        submit(&mut reopened, &other_pin, 6),
+        Err(TaskError::Conflict)
+    ));
+    assert_eq!(journal.writes.get(), 4);
+    assert_eq!(journal.completed.get(), 3);
 }
 
 #[test]
