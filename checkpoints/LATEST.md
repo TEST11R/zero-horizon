@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-010
+# Zero-Horizon Checkpoint — ZH-CP-011
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** validate a BTF-typed 32-byte task record TASK_STORAGE map schema and PIDFD round-trip in a disposable Oracle 1017 guest, retaining the full prior admission/clone/lifetime matrix.
-**Stage:** **PARTIAL — separate BTF-typed task-record map creation and PIDFD round-trip passed in three fresh exact Oracle 1017 QEMU boots; the live task_alloc hook still uses the legacy u32 value, and production group admission, authority custody, measured exec and recovery remain open.**
+**Scope:** attach a separate typed-record `task_alloc` BPF LSM program in a disposable Oracle 1017 guest and verify permit consumption, inherited child identity/role/state and workload descendant denial, retaining the legacy-u32 regression matrix.
+**Stage:** **PARTIAL — typed-record task_alloc verifier/load/attach, one-shot permit consumption, inherited child record, workload descendant denial and re-arm passed in three fresh exact Oracle 1017 QEMU boots; authenticated authority, whole-group seal/commit, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -439,3 +439,46 @@ separate checkpoint, preserving the legacy probe as a regression baseline;
 then test inherited identity and role/state transitions. Do not wire it into
 production `zero-core/src/seal.c` until authority custody and group semantics
 are independently designed and reviewed.
+
+
+## 17. ZH-CP-011 — typed task_alloc hook and child-record inheritance
+
+A second, separate sleepable BPF LSM `task_alloc` program now consumes the
+BTF-typed 32-byte TASK_STORAGE record. The legacy-u32 hook is detached before
+the typed-hook phase and remains a regression baseline. The typed hook allows
+child creation only for a record with supervisor role, active lifecycle state
+and an available permit. It atomically consumes `spawn_permit` at byte offset
+24, then writes a complete child record before `task_alloc` returns: inherited
+`group_id`, `generation` and `policy_id`; workload role; active lifecycle
+state; consumed permit.
+
+The guest harness verifies the child record through PIDFD lookup, confirms
+that the workload role cannot fork a descendant, observes the supervisor's
+permit consumed, denies a second spawn, re-arms the supervisor and admits
+exactly one further child. The retained child PIDFD returns ENOENT after exit
+and reaping.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the typed
+program verifier/load/attach and all typed and legacy regression checks. The
+three runs also performed 600,000 concurrent lookup/exit observations: 242
+marker hits, 599,758 absent results, zero wrong values and zero unexpected
+errors.
+
+- Probe binary SHA256: `86df22115ab5c40754f149304436a0fc38ccb0a873c645b850aa1c97ce54c3e5`.
+- Initramfs SHA256: `e73dc95f54c18961e9992497781fed3768a977e36f64e8fc8de9f304d7f8694e`.
+- Compressed serial capture hashes/paths are recorded under ZH-T033 in
+  `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+**Limits:** untracked tasks are allowed; any process holding the map FD can
+update a task record in this prototype; authenticated supervisor identity and
+map-FD custody are not implemented. Concurrent issuance serialization,
+whole-group atomic seal/commit, measured immutable exec, production Zero
+integration, hostile-root resistance and reboot recovery remain open. The
+program is only an isolated guest experiment. ZH-015 remains PARTIAL.
+
+Next: add negative state/role/identity tests and test simultaneous permit
+consumption from multiple threads; separately design authenticated supervisor
+identity and map-FD custody. Do not connect this program to production
+`zero-core/src/seal.c` or claim Mini Horizon is protected.

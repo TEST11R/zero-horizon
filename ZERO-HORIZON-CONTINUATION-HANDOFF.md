@@ -468,3 +468,17 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Limit: typed map is separate from the active hook; active hook still uses the u32 demo value. No inherited group identity, authority custody, group seal/commit, production integration or Mini Horizon protection claim. ZH-015 remains PARTIAL.
 - Next: convert the disposable hook/harness to typed records and verify inheritance/state transitions, while preserving the u32 test baseline. Then separately design authenticated supervisor and map-FD custody.
 - Safety: all BPF runtime activity stayed in disposable QEMU; ordinary host untouched by BPF. Shared checkout untouched; no push, deployment or production arming.
+
+
+---
+
+## 17. ZH-CP-011 — typed task_alloc hook and record inheritance (2026-12-19)
+
+- Worktree: `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`; branch `work/zero-lifecycle-b5a2fe6`.
+- Base checkpoint commit: CP-010 `4c3b8224d544909e331182cc6d43a4ff694bf5bd`.
+- Added a separate typed-record sleepable BPF LSM task_alloc program. It checks supervisor role, active lifecycle state and permit=1; atomically consumes the permit at offset 24; creates a child record with inherited group ID/generation/policy ID and workload role/active state/permit=0.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed verifier/load/attach, child record lookup, descendant denial, post-reap ENOENT, permit consumption, denial of second spawn, re-arm and one further child. Prior legacy-u32 matrix also passed.
+- 600,000 concurrent lookup/exit calls across the three boots: 242 marker, 599,758 absent, zero wrong values/errors. Probe SHA256 `86df22115ab5c40754f149304436a0fc38ccb0a873c645b850aa1c97ce54c3e5`; initramfs SHA256 `e73dc95f54c18961e9992497781fed3768a977e36f64e8fc8de9f304d7f8694e`. Captures: ZH-T033 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limits: untracked tasks allowed; map-FD holder can modify records; no authenticated supervisor, map-FD custody, concurrent permit serialization, whole-group seal/commit, measured exec, production integration or reboot recovery. ZH-015 remains PARTIAL.
+- Next: test negative role/state/identity cases and concurrent permit races; design authority custody separately. No host BPF, production arming, Mini Horizon launch, push or deployment.

@@ -4,24 +4,28 @@ This executable is a disposable-guest experiment. It is not a production
 loader, is not linked to zero-core/src/seal.c, and must never be run against
 the ordinary host kernel.
 
-The admission hook currently uses a BPF_MAP_TYPE_TASK_STORAGE map whose value
-is a signed 32-bit demonstration integer. A separate ZH-T032 typed-record
-probe now also builds a userspace BTF object describing a 32-byte
-`zh_task_record` (group ID, generation, role, lifecycle state, spawn permit
-and policy ID), creates a second TASK_STORAGE map with that struct as its
-value type, and verifies PIDFD-keyed update/lookup round-tripping. This typed
-map is not yet wired into the admission hook; the live hook still consumes
-the legacy integer value. The harness then loads a sleepable BPF LSM program
-for bpf_lsm_task_alloc and attaches that hook inside the guest. The hook reads
-the current task's storage record and implements a deliberately scoped policy:
+The first admission phase uses a BPF_MAP_TYPE_TASK_STORAGE map whose value is
+a signed 32-bit demonstration integer. The ZH-T032/033 follow-on also builds
+a userspace BTF object describing a
+32-byte `zh_task_record` (group ID, generation, role, lifecycle state, spawn
+permit and policy ID), creates a typed TASK_STORAGE map, and verifies
+PIDFD-keyed update/lookup. A separate sleepable BPF LSM `task_alloc` program
+now consumes that typed map: it requires an active supervisor role and a
+one-shot permit, atomically consumes the permit at struct offset 24, and
+creates the child record before the hook returns. The child inherits group ID,
+generation and policy ID, but receives workload role, active lifecycle state
+and no spawn permit. The original u32 hook remains as an earlier regression
+baseline and is detached before the typed-hook experiment.
 
 1. A task with no Zero task-storage record is outside this prototype's
    protected domain; its task creation is allowed unchanged.
-2. A task with a storage record may create a child only when its value is the
-   one-shot permit value 1.
-3. The hook atomically consumes that permit with BPF compare-and-exchange.
+2. In the typed-hook phase, a task with a record may create a child only when
+   its role is supervisor, lifecycle state is active and spawn permit is 1.
+3. The hook atomically consumes the typed permit with BPF compare-and-exchange.
 4. Before security_task_alloc() returns, it attaches a child task-storage
-   record containing the marker 0x5a17.
+   record inheriting group ID, generation and policy ID, with workload role,
+   active lifecycle state and consumed permit. The legacy phase separately
+   attaches the historical 0x5a17 marker.
 5. A tagged child, or a supervisor whose permit was consumed, cannot create
    further tasks until the test harness re-arms its permit through a PIDFD-keyed
    task-storage update (this prototype does not authenticate that authority).
@@ -32,6 +36,7 @@ The userspace harness checks:
 - opening kernel vmlinux BTF and locating bpf_lsm_task_alloc;
 - loading a minimal userspace BTF int type and creating the legacy task-storage map;
 - loading a separate BTF struct type for the 32-byte task record and creating a typed TASK_STORAGE map;
+- loading/verifying/attaching a second sleepable task_alloc program that reads typed role/state/permit fields and writes a fully initialized typed child record;
 - PIDFD-keyed storage update and lookup;
 - sleepable BPF LSM verifier acceptance and hook attachment;
 - an untracked pre-existing task can still fork after hook attachment;
@@ -53,7 +58,8 @@ The userspace harness checks:
   performs 50,000 TASK_STORAGE lookups while each protected child exits and
   is reaped; every round must observe both the live marker and post-reap
   absence, with no wrong values or unexpected errors;
-- re-arming the supervisor permits exactly one more child.
+- re-arming the legacy and typed supervisors permits exactly one more child;
+- typed child records inherit group ID/generation/policy ID, receive workload role and cannot create descendants; post-reap PIDFD lookup returns ENOENT.
 
 ## Recorded disposable guest result
 
@@ -80,13 +86,17 @@ The ZH-T031 clone3 matrix probe binary SHA256 is
 The corresponding ZH-T031 initramfs SHA256 is
 f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
 
-The ZH-T032 typed-record probe binary SHA256 is
+The ZH-T032 typed-map probe binary SHA256 is
 1fa135d34861aa603c4a76f25a5d69eb99151f96f1386dc82ee51fdacd9db463.
 The corresponding initramfs SHA256 is
 954f5ba35593ab85f3a507711db49f39b0b6fa94864e5cf2faeff776739f79fd.
-Three fresh guest boots passed the typed map create/update/lookup test and
-all prior probe checks. The exact compressed serial captures and hashes are
-recorded under ZH-T032 in checkpoints/TRYOUTS.md.
+The ZH-T033 typed-hook probe binary SHA256 is
+86df22115ab5c40754f149304436a0fc38ccb0a873c645b850aa1c97ce54c3e5.
+The corresponding initramfs SHA256 is
+e73dc95f54c18961e9992497781fed3768a977e36f64e8fc8de9f304d7f8694e.
+Three fresh guest boots passed typed map creation, typed-hook verifier/load,
+record inheritance, workload-role denial, permit consumption/re-arm and all
+prior checks. Exact compressed captures are recorded under ZH-T033.
 
 Build on an AArch64 host with a static libc toolchain:
 
@@ -111,11 +121,12 @@ PID allocator namespace. The concurrent lookup/exit stress covers a bounded
 lookup pattern only and does not prove every task_free/exit interleaving or
 exact backing-memory reclamation timing.
 
-The live admission hook still uses only a 32-bit demonstration value, not a
-production group identifier, generation, member role, app scope or policy
-epoch. ZH-T032 proves only that a separate BTF-typed 32-byte task record map
-can be created and round-tripped by PIDFD; it does not yet prove that the
-BPF hook reads, inherits or enforces those fields. Untracked
+The typed task_alloc program is still an isolated guest prototype, not a
+production loader or authority mechanism. The original u32 hook remains a
+separate regression phase. The typed program demonstrates field reads,
+permit consumption and child-record inheritance, but does not establish
+production group sealing, app scope, policy epoch, authenticated supervisor
+identity or map-FD custody. Untracked
 tasks are allowed, so production must ensure protected code and secrets are
 never released to an unregistered task. Permit issuance and BPF map FD custody
 also require a separately authenticated Zero authority design.

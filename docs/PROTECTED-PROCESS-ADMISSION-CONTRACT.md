@@ -725,3 +725,27 @@ ABI, not an authenticated authority mechanism, and not evidence of group-wide
 seal/commit. The next prototype step is to convert the hook and userspace
 harness together, then test inheritance and state transitions. ZH-015 remains
 PARTIAL.
+
+
+## 17. Typed task_alloc enforcement prototype — ZH-T033
+
+A second sleepable BPF LSM `task_alloc` program now consumes the BTF-typed
+32-byte TASK_STORAGE record. It permits creation only when the current record
+has supervisor role, active lifecycle state and `spawn_permit=1`. It atomically
+consumes the permit at byte offset 24, then creates a complete child record
+before the hook returns. The child inherits group ID, generation and policy
+ID, while role becomes workload, lifecycle state active and spawn permit zero.
+
+Three fresh exact Oracle 1017 QEMU TCG boots passed verifier/load/attach,
+child-record PIDFD lookup, workload-role descendant denial, parent permit
+consumption, second-spawn denial, supervisor re-arm and one further admitted
+child. Child task-storage lookup through a retained PIDFD returned ENOENT
+after exit and reaping. The legacy-u32 hook remains a separate regression
+phase and is detached before the typed hook is attached.
+
+This is still an isolated test hook. Untracked tasks are allowed. Any process
+that obtains the map FD can update records; there is no authenticated
+supervisor identity, map-FD custody or issuance serialization. This does not
+provide whole-group atomic seal/commit, measured immutable exec, production
+Zero integration, hostile-root resistance or reboot recovery. ZH-015 remains
+PARTIAL.

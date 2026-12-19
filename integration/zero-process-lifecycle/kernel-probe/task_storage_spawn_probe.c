@@ -24,6 +24,9 @@
 #define ZH_MAGIC_CHILD 0x5a17
 #define ZH_PERMIT_AVAILABLE 1
 #define ZH_PERMIT_CONSUMED 0
+#define ZH_ROLE_SUPERVISOR 1
+#define ZH_ROLE_WORKLOAD 2
+#define ZH_LIFECYCLE_ACTIVE 1
 #define ZH_BPF_LOG_SIZE (256U * 1024U)
 
 struct zh_btf_header {
@@ -378,7 +381,7 @@ static int zh_create_typed_task_storage_map(int btf_fd)
     return zh_bpf(BPF_MAP_CREATE, &attr);
 }
 
-static int zh_test_typed_task_record(int pidfd)
+static int zh_test_typed_task_record(int pidfd, int *map_fd_out)
 {
     int btf_fd = zh_load_task_record_btf();
     if (btf_fd < 0)
@@ -412,16 +415,18 @@ static int zh_test_typed_task_record(int pidfd)
         rc = zh_bpf(BPF_MAP_LOOKUP_ELEM, &lookup);
     }
     int saved = errno;
-    close(map_fd);
     if (rc != 0) {
+        close(map_fd);
         errno = saved;
         fprintf(stderr, "typed TASK_STORAGE update/lookup: %s\n", strerror(errno));
         return -1;
     }
     if (memcmp(&expected, &actual, sizeof(expected)) != 0) {
+        close(map_fd);
         fprintf(stderr, "typed TASK_STORAGE record round-trip mismatch\n");
         return -1;
     }
+    *map_fd_out = map_fd;
     puts("PASS: BTF-typed 32-byte task record map create and pidfd update/lookup");
     return 0;
 }
@@ -574,6 +579,214 @@ static int zh_load_task_alloc_program(int map_fd, uint32_t hook_btf_id)
         puts("PASS: sleepable task_alloc BPF program passed verifier");
     return fd;
 }
+
+static int zh_update_typed_pidfd(int map_fd, int pidfd,
+                                 const struct zh_task_record *record)
+{
+    union bpf_attr attr = {};
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&pidfd;
+    attr.value = (uint64_t)(uintptr_t)record;
+    attr.flags = BPF_ANY;
+    return zh_bpf(BPF_MAP_UPDATE_ELEM, &attr);
+}
+
+static int zh_lookup_typed_pidfd(int map_fd, int pidfd,
+                                 struct zh_task_record *record)
+{
+    union bpf_attr attr = {};
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&pidfd;
+    attr.value = (uint64_t)(uintptr_t)record;
+    return zh_bpf(BPF_MAP_LOOKUP_ELEM, &attr);
+}
+
+static int zh_load_typed_task_alloc_program(int map_fd, uint32_t hook_btf_id)
+{
+    struct bpf_insn insns[] = {
+        /* Save context and the new child task_struct pointer. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_8,
+          .src_reg = BPF_REG_1 },
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_7,
+          .src_reg = BPF_REG_8, .off = 0 },
+        /* Find the current task's typed record. */
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_get_current_task_btf },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_PSEUDO_MAP_FD, .imm = map_fd },
+        { .code = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_3,
+          .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_4,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 34, .imm = 0 }, /* no record -> allow */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6,
+          .src_reg = BPF_REG_0 },
+        /* Only an active supervisor may consume a spawn permit. */
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 16 },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 29, .imm = ZH_ROLE_SUPERVISOR },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 20 },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 27, .imm = ZH_LIFECYCLE_ACTIVE },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 24 },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 25, .imm = ZH_PERMIT_AVAILABLE },
+        /* Atomic one-shot consume at struct offset 24. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = ZH_PERMIT_AVAILABLE },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_1,
+          .imm = ZH_PERMIT_CONSUMED },
+        { .code = BPF_STX | BPF_ATOMIC | BPF_W, .dst_reg = BPF_REG_6,
+          .src_reg = BPF_REG_1, .off = 24, .imm = BPF_CMPXCHG },
+        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 21, .imm = ZH_PERMIT_AVAILABLE },
+        /* Build child record on stack, inheriting immutable identity fields. */
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 0 },
+        { .code = BPF_STX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_10,
+          .src_reg = BPF_REG_0, .off = -32 },
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 8 },
+        { .code = BPF_STX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_10,
+          .src_reg = BPF_REG_0, .off = -24 },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -16, .imm = ZH_ROLE_WORKLOAD },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -12, .imm = ZH_LIFECYCLE_ACTIVE },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -8, .imm = ZH_PERMIT_CONSUMED },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 28 },
+        { .code = BPF_STX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .src_reg = BPF_REG_0, .off = -4 },
+        /* Attach the fully initialized record before task_alloc returns. */
+        { .code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_PSEUDO_MAP_FD, .imm = map_fd },
+        { .code = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_7 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_3,
+          .src_reg = BPF_REG_10 },
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_3,
+          .imm = -32 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_4,
+          .imm = BPF_LOCAL_STORAGE_GET_F_CREATE },
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 2, .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_EXIT },
+        /* Storage allocation failure: fail closed. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = -ENOMEM },
+        { .code = BPF_JMP | BPF_EXIT },
+        /* Not a supervisor, inactive, or no permit: deny. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = -EPERM },
+        { .code = BPF_JMP | BPF_EXIT },
+        /* Untracked task: outside this isolated test policy. */
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_EXIT },
+    };
+    static char log[ZH_BPF_LOG_SIZE];
+    static const char license[] = "GPL";
+    union bpf_attr attr = {};
+    attr.prog_type = BPF_PROG_TYPE_LSM;
+    attr.insn_cnt = (uint32_t)(sizeof(insns) / sizeof(insns[0]));
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    attr.log_size = sizeof(log);
+    attr.log_level = 1;
+    memcpy(attr.prog_name, "zh015_typed", sizeof("zh015_typed"));
+    attr.expected_attach_type = BPF_LSM_MAC;
+    attr.prog_flags = BPF_F_SLEEPABLE;
+    attr.attach_btf_id = hook_btf_id;
+    int fd = zh_bpf(BPF_PROG_LOAD, &attr);
+    if (fd < 0)
+        fprintf(stderr, "typed BPF_PROG_LOAD failed: %s\\nVerifier log:\\n%s\\n",
+                strerror(errno), log);
+    else
+        puts("PASS: typed-record sleepable task_alloc program passed verifier");
+    return fd;
+}
+
+static int zh_typed_spawn_child_and_verify(int map_fd, int self_pidfd,
+                                           const struct zh_task_record *parent)
+{
+    int result_pipe[2];
+    if (pipe(result_pipe) != 0)
+        return -1;
+    pid_t child = fork();
+    if (child < 0) {
+        close(result_pipe[0]); close(result_pipe[1]);
+        return -1;
+    }
+    if (child == 0) {
+        close(result_pipe[0]);
+        errno = 0;
+        pid_t nested = fork();
+        int denied = nested < 0 && errno == EPERM;
+        if (nested == 0) _exit(91);
+        if (nested > 0) { kill(nested, SIGKILL); waitpid(nested, NULL, 0); }
+        ssize_t wrote = write(result_pipe[1], &denied, sizeof(denied));
+        close(result_pipe[1]);
+        if (wrote != (ssize_t)sizeof(denied)) _exit(93);
+        for (;;) pause();
+    }
+    close(result_pipe[1]);
+    int denied = 0;
+    ssize_t got;
+    do { got = read(result_pipe[0], &denied, sizeof(denied)); }
+    while (got < 0 && errno == EINTR);
+    close(result_pipe[0]);
+    int pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+    if (got != (ssize_t)sizeof(denied) || !denied || pidfd < 0) {
+        kill(child, SIGKILL); waitpid(child, NULL, 0);
+        if (pidfd >= 0) close(pidfd);
+        fprintf(stderr, "typed child did not deny descendant creation\\n");
+        return -1;
+    }
+    struct zh_task_record actual = {};
+    if (zh_lookup_typed_pidfd(map_fd, pidfd, &actual) != 0 ||
+        actual.group_id != parent->group_id ||
+        actual.generation != parent->generation ||
+        actual.role != ZH_ROLE_WORKLOAD ||
+        actual.lifecycle_state != ZH_LIFECYCLE_ACTIVE ||
+        actual.spawn_permit != ZH_PERMIT_CONSUMED ||
+        actual.policy_id != parent->policy_id) {
+        fprintf(stderr, "typed child record inheritance mismatch\\n");
+        kill(child, SIGKILL); waitpid(child, NULL, 0); close(pidfd);
+        return -1;
+    }
+    kill(child, SIGKILL);
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    struct zh_task_record stale = {};
+    errno = 0;
+    int lookup_rc = zh_lookup_typed_pidfd(map_fd, pidfd, &stale);
+    int lookup_errno = errno;
+    close(pidfd);
+    if (lookup_rc == 0 || lookup_errno != ENOENT) {
+        fprintf(stderr, "typed child storage visible after reaping\\n");
+        return -1;
+    }
+    printf("PASS: typed child inherited group=%llu generation=%llu policy=%u; workload role denied descendants; post-reap PIDFD lookup ENOENT\\n",
+           (unsigned long long)actual.group_id,
+           (unsigned long long)actual.generation, actual.policy_id);
+    (void)self_pidfd;
+    return 0;
+}
+
 
 static int zh_attach_lsm(int program_fd)
 {
@@ -740,6 +953,68 @@ static void zh_untracked_worker_cleanup(struct zh_untracked_worker *worker)
     worker->command_fd = -1;
     worker->result_fd = -1;
 }
+
+
+static int zh_test_typed_task_alloc_hook(int map_fd, int self_pidfd,
+                                         uint32_t hook_btf_id)
+{
+    struct zh_task_record supervisor = {
+        .group_id = UINT64_C(0x9a7b6c5d4e3f2101),
+        .generation = 42,
+        .role = ZH_ROLE_SUPERVISOR,
+        .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
+        .spawn_permit = ZH_PERMIT_AVAILABLE,
+        .policy_id = 77,
+    };
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0) {
+        fprintf(stderr, "seed typed supervisor record: %s\\n", strerror(errno));
+        return -1;
+    }
+    struct zh_untracked_worker untracked = {
+        .pid = -1, .command_fd = -1, .result_fd = -1
+    };
+    if (zh_untracked_worker_prepare(&untracked) != 0)
+        return -1;
+    int prog_fd = zh_load_typed_task_alloc_program(map_fd, hook_btf_id);
+    if (prog_fd < 0) { zh_untracked_worker_cleanup(&untracked); return -1; }
+    int link_fd = zh_attach_lsm(prog_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "attach typed task_alloc hook: %s\\n", strerror(errno));
+        close(prog_fd); zh_untracked_worker_cleanup(&untracked); return -1;
+    }
+    int rc = -1;
+    if (zh_untracked_worker_run(&untracked) != 0)
+        goto out;
+    if (zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
+        goto out;
+    struct zh_task_record current = {};
+    if (zh_lookup_typed_pidfd(map_fd, self_pidfd, &current) != 0 ||
+        current.spawn_permit != ZH_PERMIT_CONSUMED) {
+        fprintf(stderr, "typed supervisor permit was not consumed\\n");
+        goto out;
+    }
+    errno = 0;
+    pid_t denied = fork();
+    if (denied == 0) _exit(92);
+    if (denied > 0) { kill(denied, SIGKILL); waitpid(denied, NULL, 0); }
+    if (denied >= 0 || errno != EPERM) {
+        fprintf(stderr, "typed supervisor fork without permit was not denied\\n");
+        goto out;
+    }
+    puts("PASS: typed supervisor one-shot permit consumed and subsequent spawn denied");
+    supervisor.spawn_permit = ZH_PERMIT_AVAILABLE;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
+        goto out;
+    puts("PASS: typed supervisor re-arm admitted exactly one additional child");
+    rc = 0;
+out:
+    close(link_fd);
+    close(prog_fd);
+    zh_untracked_worker_cleanup(&untracked);
+    return rc;
+}
+
 
 
 struct zh_lookup_race_request { uint32_t iterations; };
@@ -1496,6 +1771,7 @@ int main(int argc, char **argv)
     struct zh_btf_blob btf = {};
     int btf_fd = -1;
     int map_fd = -1;
+    int typed_map_fd = -1;
     int program_fd = -1;
     int link_fd = -1;
     int self_pidfd = -1;
@@ -1569,7 +1845,7 @@ int main(int argc, char **argv)
         goto out;
     }
 
-    if (zh_test_typed_task_record(self_pidfd) != 0)
+    if (zh_test_typed_task_record(self_pidfd, &typed_map_fd) != 0)
         goto out;
 
     int permit = ZH_PERMIT_AVAILABLE;
@@ -1669,6 +1945,13 @@ int main(int argc, char **argv)
     }
     puts("PASS: re-armed permit admitted exactly one further child");
 
+    /* Detach the legacy-u32 hook before exercising the typed-record hook. */
+    close(link_fd); link_fd = -1;
+    close(program_fd); program_fd = -1;
+    if (zh_test_typed_task_alloc_hook(typed_map_fd, self_pidfd,
+                                      btf.task_alloc_type_id) != 0)
+        goto out;
+
     puts("ZH015_TASK_STORAGE_SPAWN_PROBE_PASS");
     rc = 0;
 
@@ -1685,6 +1968,8 @@ out:
         close(self_pidfd);
     if (map_fd >= 0)
         close(map_fd);
+    if (typed_map_fd >= 0)
+        close(typed_map_fd);
     if (btf_fd >= 0)
         close(btf_fd);
     free(btf.data);

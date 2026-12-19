@@ -362,3 +362,20 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-typed-record-run-3.serial.log.gz` — SHA256 `84f067bce7783c1974e936a57addcc8e70334929fbbd1dc66697b7c90fa06c7e`.
 - Static checks: strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection mode passed. No BPF map/program/hook was created on the ordinary host.
 - Limit: the typed map is a separate schema/round-trip proof. The attached task_alloc hook still uses the legacy u32 value and does not yet read/inherit group ID, generation, role, lifecycle state or policy ID. No authenticated supervisor authority, map-FD custody, whole-group seal/commit or production integration is established. ZH-015 remains PARTIAL.
+
+
+## ZH-T033 — typed task_alloc admission, child-record inheritance and role enforcement
+
+- Added a separate sleepable BPF LSM `task_alloc` program attached to a BTF-typed 32-byte TASK_STORAGE map. The legacy-u32 hook is detached before this phase and remains a regression baseline.
+- Typed policy: only a record with `role=SUPERVISOR`, `lifecycle_state=ACTIVE` and `spawn_permit=1` can create a child. The hook atomically cmpxchg-consumes the permit at byte offset 24. It initializes all 32 bytes of the child record before returning from `task_alloc`: inherited `group_id`, `generation`, `policy_id`; `role=WORKLOAD`; `lifecycle_state=ACTIVE`; `spawn_permit=0`.
+- The typed child attempted to fork and received EPERM. Parent PIDFD lookup confirmed the child's exact group ID, generation, role, state, permit and policy ID. After the child exited/reaped, lookup through its retained PIDFD returned ENOENT. The supervisor's permit was observed consumed; a second spawn was denied; re-arm admitted exactly one additional child.
+- Three consecutive fresh QEMU TCG boots of exact Canonical Oracle 7.0.0-1017.21~24.04.1 AArch64 passed typed BPF verifier/load/attach, inheritance, descendant denial, post-reap lookup and all prior legacy admission/clone/PID reuse/lookup-exit checks. No workqueue warnings.
+- Across the three boots, concurrent lookup/exit stress recorded 242 marker hits and 599,758 absent results across 600,000 lookups; zero wrong values and zero unexpected errors.
+- Probe binary SHA256: `86df22115ab5c40754f149304436a0fc38ccb0a873c645b850aa1c97ce54c3e5`.
+- Initramfs SHA256: `e73dc95f54c18961e9992497781fed3768a977e36f64e8fc8de9f304d7f8694e`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-hook-run-1.serial.log.gz` — SHA256 `a0c631a7973f06ad119430034c50b8b12f60158d73f61e3d96d881bde0aba3cd`.
+  - run 2 `oracle-1017-qemu-tcg-typed-hook-run-2.serial.log.gz` — SHA256 `376b6f9883a91e27866e9367cdae7b68d2da94f369064a2462d46761697d2708`.
+  - run 3 `oracle-1017-qemu-tcg-typed-hook-run-3.serial.log.gz` — SHA256 `7add8fae255d19add7081d41b6bf02985cdb527bf5fca2b06bddaaf86acdda21`.
+- Static checks: strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection mode passed.
+- Limits: this remains an isolated task_alloc prototype. Untracked tasks are allowed; map-FD holders can update records without an authenticated supervisor model; there is no concurrent supervisor issuance serialization, whole-group atomic seal/commit, immutable measured exec, production integration, hostile-root proof or reboot recovery. ZH-015 remains PARTIAL. No host BPF runtime or production arming occurred.
