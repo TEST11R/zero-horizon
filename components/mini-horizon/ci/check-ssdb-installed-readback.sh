@@ -1,0 +1,55 @@
+#!/bin/sh
+# Qualify the V2 snapshot join against exact native file-only storage.
+set -eu
+if [ "$#" -ne 1 ]; then
+    printf '%s\n' "Usage: sh ci/check-ssdb-installed-readback.sh PATH_TO_EXACT_SSDB_SOURCE" >&2
+    exit 2
+fi
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+source_dir=$(CDPATH= cd -- "$1" && pwd -P)
+lab=$(mktemp -d)
+trap 'rm -rf -- "$lab"' EXIT
+python3 "$here/copy-pinned-fixture.py" "$here/fixtures/ssdb-storage-8cf908c.blobs" "$source_dir" "$lab"
+cat > "$lab/Cargo.toml" <<'ROOT'
+[workspace]
+members = ["crates/ssdb-storage", "libssdb"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+ROOT
+cp -- "$here/fixtures/ssdb-storage-8cf908c.Cargo.lock" "$lab/Cargo.lock"
+mkdir -p "$lab/crates/ssdb-storage/tests"
+cp -- "$here/fixtures/ssdb_installed_readback.rs" "$lab/crates/ssdb-storage/tests/v2_installed_readback.rs"
+cd "$lab"
+
+cargo +1.89.0 build --locked --offline --lib \
+    --manifest-path "$here/../Cargo.toml" --target-dir "$lab/horizon-target"
+cargo +1.89.0 rustc --locked --offline --message-format=json-render-diagnostics \
+    -p ssdb-storage --test v2_installed_readback -- \
+    -L "dependency=$lab/horizon-target/debug/deps" \
+    --extern "mini_horizon_v2=$lab/horizon-target/debug/libmini_horizon_v2.rlib" \
+    > "$lab/fixture-build.jsonl"
+binary=$(python3 - "$lab/fixture-build.jsonl" <<'PYTEST'
+import json
+import sys
+
+with open(sys.argv[1]) as output:
+    executable, = [
+        event["executable"]
+        for event in map(json.loads, output)
+        if event.get("reason") == "compiler-artifact"
+        and event["target"]["name"] == "v2_installed_readback"
+        and event.get("executable")
+    ]
+print(executable)
+PYTEST
+)
+name=native_installed_readback_joins_exact_active_row_and_rejects_retirement_race
+"$binary" "$name" --exact > "$lab/test.log" 2>&1 || {
+    cat "$lab/test.log" >&2
+    exit 1
+}
+cat "$lab/test.log"
+grep -F "test $name ... ok" "$lab/test.log" >/dev/null
