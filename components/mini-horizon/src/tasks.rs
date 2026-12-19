@@ -9,11 +9,12 @@ use crate::contracts::{ClientId, ProviderId, TenantId};
 use crate::native_host::{HostUsage, NativeHost, Reservation, ReservationError, ResourceRequest};
 use crate::registry::Catalogues;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const MAX_RESTORED_REQUESTS: usize = 1024;
 const PER_CLIENT_LIMIT: usize = 32;
 const PER_TENANT_LIMIT: usize = 64;
 const MAX_LIFETIME: Duration = Duration::from_secs(60);
@@ -318,12 +319,20 @@ pub struct NativeCleanup {
     pub pending: usize,
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-struct SubmissionKey {
-    tenant: TenantId,
-    client: ClientId,
-    client_revision: NonZeroU64,
-    request: NonZeroU64,
+/// Deny-only record from a trusted recovery adapter. It carries no prior
+/// result or execution authority and cannot establish a complete recovery.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RestoredRequestKey {
+    pub tenant: TenantId,
+    pub client: ClientId,
+    pub deployment_revision: NonZeroU64,
+    pub request: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestHistoryError {
+    LimitReached,
+    Duplicate,
 }
 
 pub struct NativeQueue {
@@ -331,7 +340,8 @@ pub struct NativeQueue {
     runtime: Arc<()>,
     next: u64,
     capacity: usize,
-    ids: BTreeMap<SubmissionKey, u64>,
+    ids: BTreeMap<RestoredRequestKey, u64>,
+    restored: BTreeSet<RestoredRequestKey>,
     tasks: BTreeMap<u64, Task>,
 }
 
@@ -343,8 +353,29 @@ impl NativeQueue {
             next: 0,
             capacity: capacity.get().min(1024),
             ids: BTreeMap::new(),
+            restored: BTreeSet::new(),
             tasks: BTreeMap::new(),
         }
+    }
+
+    /// Freeze an independently authenticated set before admitting work.
+    /// Never drop a key on overflow; every retained key stays denied for
+    /// this runtime. This does not rehydrate queued tasks or result custody.
+    pub(crate) fn with_restored_requests(
+        host: NativeHost,
+        capacity: NonZeroUsize,
+        restored: impl IntoIterator<Item = RestoredRequestKey>,
+    ) -> Result<Self, RequestHistoryError> {
+        let mut queue = Self::new(host, capacity);
+        for key in restored {
+            if queue.restored.len() >= MAX_RESTORED_REQUESTS {
+                return Err(RequestHistoryError::LimitReached);
+            }
+            if !queue.restored.insert(key) {
+                return Err(RequestHistoryError::Duplicate);
+            }
+        }
+        Ok(queue)
     }
 
     pub(crate) fn host_usage(&self) -> HostUsage {
@@ -499,12 +530,15 @@ impl NativeQueue {
         {
             return Err(TaskError::Unsupported);
         }
-        let key = SubmissionKey {
+        let key = RestoredRequestKey {
             tenant: scope.tenant.clone(),
             client: scope.client.clone(),
-            client_revision: binding.client_revision(),
+            deployment_revision: binding.client_revision(),
             request: idempotency,
         };
+        if self.restored.contains(&key) {
+            return Err(TaskError::Conflict);
+        }
         if let Some(id) = self.ids.get(&key) {
             let old = self.tasks.get(id).ok_or(TaskError::Missing)?;
             access.check(&old.binding)?;

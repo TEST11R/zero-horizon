@@ -9,8 +9,8 @@ use mini_horizon_v2::contracts::{
 use mini_horizon_v2::local_runtime::{LocalRuntime, PrepareError};
 use mini_horizon_v2::native_host::{HostCapacity, NativeHost};
 use mini_horizon_v2::tasks::{
-    CheckedAdd, NativeCleanup, Start, TaskError, TaskEvent, TaskProgress, TaskSnapshot, TaskState,
-    Ticket,
+    CheckedAdd, NativeCleanup, RequestHistoryError, RestoredRequestKey, Start, TaskError,
+    TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
 };
 use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -115,8 +115,13 @@ fn setup_with_host<T: AppVerifier + OperationAuthority>(
     auth: &T,
     host: NativeHost,
 ) -> (LocalRuntime<'_>, Manifest, Manifest) {
-    let mut runtime =
-        LocalRuntime::with_native_host(auth, auth, host, NonZeroUsize::new(8).unwrap());
+    let runtime = LocalRuntime::with_native_host(auth, auth, host, NonZeroUsize::new(8).unwrap());
+    register_fixture_clients(runtime)
+}
+
+fn register_fixture_clients(
+    mut runtime: LocalRuntime<'_>,
+) -> (LocalRuntime<'_>, Manifest, Manifest) {
     let one = manifest("fixture.one");
     let two = manifest("fixture.two");
     let requirement = &one.requirements[0];
@@ -2974,4 +2979,97 @@ fn saturated_queue_reclaims_only_expired_records_without_a_reservation() {
     }
     runtime.abandon_native(&active).unwrap();
     assert_eq!(runtime.native_usage().active_reservations, 0);
+}
+
+fn restored_request(revision: u64, request: u64) -> RestoredRequestKey {
+    RestoredRequestKey {
+        tenant: TenantId::new("fixture.tenant").unwrap(),
+        client: ClientId::new("fixture.one").unwrap(),
+        deployment_revision: NonZeroU64::new(revision).unwrap(),
+        request: NonZeroU64::new(request).unwrap(),
+    }
+}
+
+#[test]
+fn recovered_request_keys_deny_replay_without_recreating_tasks_or_blocking_other_apps() {
+    let auth = FixtureAuthority::enabled();
+    let runtime = LocalRuntime::with_restored_requests(
+        &auth,
+        &auth,
+        NativeHost::new(
+            HostCapacity {
+                parallelism: Some(NonZeroUsize::MIN),
+                memory_bytes: None,
+                storage_bytes: None,
+            },
+            NonZeroUsize::MIN,
+        ),
+        NonZeroUsize::new(8).unwrap(),
+        [restored_request(1, 7), restored_request(2, 8)],
+    )
+    .unwrap();
+    let (mut runtime, first, second) = register_fixture_clients(runtime);
+    let req = &first.requirements[0];
+    let mut client = runtime.client(&first, b"app-one").unwrap();
+    let binding = client
+        .bind(BindRequest {
+            capability: &req.capability,
+            operation: req.operations.first().unwrap(),
+        })
+        .unwrap();
+    assert!(matches!(
+        client.submit(
+            binding,
+            NonZeroU64::new(7).unwrap(),
+            CheckedAdd { left: 6, right: 7 },
+            Instant::now() + Duration::from_secs(5)
+        ),
+        Err(TaskError::Conflict)
+    ));
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+    let peer = submit(&mut runtime, &second, b"app-two", 7, 12);
+    let current = submit(&mut runtime, &first, b"app-one", 8, 1);
+    for (manifest, evidence, ticket, answer) in [
+        (&second, &b"app-two"[..], peer, 13),
+        (&first, &b"app-one"[..], current, 2),
+    ] {
+        let Start::Started(attempt) = runtime.start_native(manifest, evidence, &ticket).unwrap()
+        else {
+            panic!("fresh scoped request did not start")
+        };
+        assert_eq!(
+            runtime.finish_native(manifest, evidence, &attempt),
+            Ok(TaskState::Completed)
+        );
+        assert_eq!(
+            runtime.client(manifest, evidence).unwrap().observe(&ticket),
+            Ok((TaskState::Completed, Some(answer)))
+        );
+    }
+}
+
+#[test]
+fn restored_request_history_never_truncates_or_silently_accepts_duplicates() {
+    let auth = FixtureAuthority::enabled();
+    let host = || NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN);
+    assert!(matches!(
+        LocalRuntime::with_restored_requests(
+            &auth,
+            &auth,
+            host(),
+            NonZeroUsize::MIN,
+            [restored_request(1, 7), restored_request(1, 7)]
+        ),
+        Err(RequestHistoryError::Duplicate)
+    ));
+    assert!(matches!(
+        LocalRuntime::with_restored_requests(
+            &auth,
+            &auth,
+            host(),
+            NonZeroUsize::MIN,
+            (1..=1025).map(|key| restored_request(1, key))
+        ),
+        Err(RequestHistoryError::LimitReached)
+    ));
 }

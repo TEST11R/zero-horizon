@@ -259,7 +259,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             ProviderId, SupportedVersions,
         },
         local_runtime::LocalRuntime,
-        tasks::{CheckedAdd, Start, TaskError, TaskState, Ticket},
+        native_host::{HostCapacity, NativeHost},
+        tasks::{CheckedAdd, RestoredRequestKey, Start, TaskError, TaskState, Ticket},
     };
     use std::{
         cell::Cell,
@@ -399,6 +400,12 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     let mut other_pin = pin.clone();
     other_pin.identity.client = other_manifest.client.id.clone();
     other_pin.manifest_fingerprint = other_manifest.fingerprint().unwrap();
+    // A disposable fixture record, not a product history schema. The
+    // embedding reads a known consumed key before constructing a new queue.
+    let history_key = b"fixture/retained/primary-app-request";
+    let mut history_bytes = [0u8; 16];
+    history_bytes[..8].copy_from_slice(&pin.deployment_revision.get().to_be_bytes());
+    history_bytes[8..].copy_from_slice(&4u64.to_be_bytes());
     assert_eq!(
         commit_once(
             &path,
@@ -415,6 +422,11 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
                     key: OTHER_KEY,
                     expected_version: None,
                     value: &fixture_body(&other_pin, 1),
+                },
+                Mutation::CompareAndSet {
+                    key: history_key,
+                    expected_version: None,
+                    value: &history_bytes,
                 },
             ],
         )
@@ -452,12 +464,28 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         scope: [planned_scope(&pin), planned_scope(&other_pin)],
         uses: Cell::new(0),
     };
-    let mut runtime = LocalRuntime::new(
+    let saved_request = {
+        let storage = Flat::open_scoped(&path, scope, &key).unwrap();
+        let saved = storage.get(history_key).unwrap().unwrap();
+        assert_eq!(saved.version(), 1);
+        let bytes: [u8; 16] = saved.value().try_into().unwrap();
+        RestoredRequestKey {
+            tenant: pin.identity.tenant.clone(),
+            client: pin.identity.client.clone(),
+            deployment_revision: nz(u64::from_be_bytes(bytes[..8].try_into().unwrap())),
+            request: nz(u64::from_be_bytes(bytes[8..].try_into().unwrap())),
+        }
+    };
+    assert_eq!(saved_request.deployment_revision, pin.deployment_revision);
+    let old_request = saved_request.request;
+    let mut runtime = LocalRuntime::with_restored_requests(
         &verifier,
         &grants,
-        NonZeroUsize::MIN,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
         NonZeroUsize::new(8).unwrap(),
-    );
+        [saved_request],
+    )
+    .unwrap();
     let tenant = &pin.identity.tenant;
     {
         let (catalogue, bindings) = runtime.configure();
@@ -531,6 +559,29 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     runtime
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
+    {
+        let mut client = runtime.client(&manifest, MARKER).unwrap();
+        let handle = client
+            .bind_resource(
+                BindRequest {
+                    capability: &capability,
+                    operation: &operation,
+                },
+                target.clone(),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.submit_for_resource(
+                &target,
+                handle,
+                old_request,
+                CheckedAdd { left: 4, right: 40 },
+                Instant::now() + Duration::from_secs(30),
+            ),
+            Err(TaskError::Conflict)
+        ));
+    }
+    assert_eq!(runtime.native_usage().active_reservations, 0);
     let submit =
         |runtime: &mut LocalRuntime<'_>, manifest: &Manifest, marker: &[u8], request| -> Ticket {
             let mut client = runtime.client(manifest, marker).unwrap();

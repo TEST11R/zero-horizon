@@ -15,8 +15,8 @@ use crate::native_host::{HostCapacity, HostUsage, NativeHost};
 use crate::registry::{Catalogues, RegistryError};
 use crate::tasks::{
     Access, CapturedWindow, CheckedAdd, NativeCleanup, NativeQueue, NativeSnapshotResult,
-    SnapshotRead, Start, TaskAttempt, TaskError, TaskEvent, TaskProgress, TaskSnapshot, TaskState,
-    Ticket,
+    RequestHistoryError, RestoredRequestKey, SnapshotRead, Start, TaskAttempt, TaskError,
+    TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -191,6 +191,28 @@ impl<'trust> LocalRuntime<'trust> {
             verifier,
             authority,
         }
+    }
+
+    /// Trusted embedding only. Supply independently authenticated retained
+    /// idempotency keys for the exact app deployments, before exposing any
+    /// client. A known old request is denied, not re-created or returned.
+    /// An empty key set is not evidence of complete recovery, and this
+    /// constructor is not evidence that the host is ready to serve.
+    pub fn with_restored_requests(
+        verifier: &'trust dyn AppVerifier,
+        authority: &'trust dyn OperationAuthority,
+        host: NativeHost,
+        task_limit: NonZeroUsize,
+        restored: impl IntoIterator<Item = RestoredRequestKey>,
+    ) -> Result<Self, RequestHistoryError> {
+        Ok(Self {
+            catalogues: Catalogues::default(),
+            clients: ApplicationClients::default(),
+            bindings: BindingManager::default(),
+            tasks: NativeQueue::with_restored_requests(host, task_limit, restored)?,
+            verifier,
+            authority,
+        })
     }
 
     /// Trusted embedding only: never export these mutable references as an
