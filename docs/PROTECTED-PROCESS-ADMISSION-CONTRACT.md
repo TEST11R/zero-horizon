@@ -846,3 +846,25 @@ supervisor identity. Group identity values remain pre-seeded consistency
 fields, not cryptographic credentials. N-way contention, supervisor
 revocation, BPF program/link custody, production group seal/commit, measured
 exec and reboot recovery remain open. ZH-015 remains PARTIAL.
+
+
+## 24. BPF command custody candidate and production gap — ZH-T041
+
+A disposable candidate BPF LSM program attached to `bpf_lsm_bpf` allows the
+owner TGID and denies every tested BPF command from a forked non-owner holding
+inherited map/program/link FDs. Map lookup/update/delete/create, program load,
+link create/update/detach, object pin/get, BTF load, map enumeration and
+map-FD-by-ID were denied; owner map create/program load/map update/link create
+positive controls passed. Three fresh exact Oracle 1017 QEMU boots passed.
+
+This candidate is not the current production `build_bpf_cmd_deny()`. That
+function uses an explicit denylist plus selected owner-only inventory checks,
+then allows unmatched commands. Source review identifies at least
+BPF_MAP_CREATE, BPF_OBJ_PIN, BPF_BTF_LOAD and BPF_MAP_FREEZE as commands not
+explicitly denied or owner-gated by that function. No production code was
+changed. A full command allowlist/denylist review is required before arming.
+
+The LSM link type used in this probe returns EOPNOTSUPP for owner
+BPF_LINK_DETACH, so successful detach of a supported link type is not yet
+proved. Pre-existing FDs before arm, SCM_RIGHTS, procfs/pidfd_getfd, pinned
+object and owner TGID thread custody remain open. ZH-015 remains PARTIAL.

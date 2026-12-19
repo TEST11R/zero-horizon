@@ -203,3 +203,23 @@ processes; no production FD-custody policy is proved.
 ZH-015 therefore remains PARTIAL. Do not wire this probe directly into
 arcum_seal_add_pid() or arcum_seal_arm(), and do not claim that Mini Horizon
 is protected by the current prototype.
+
+
+## ZH-T041 BPF command custody candidate
+
+The probe now also locates `bpf_lsm_bpf` in vmlinux BTF and, inside the guest,
+loads a candidate owner-TGID BPF LSM command guard. It allows the test owner
+and denies all BPF commands from a non-owner fork child holding inherited map,
+program and link FDs. The non-owner command matrix includes map lookup/update/
+delete/create, program load, link create/update/detach, object pin/get, BTF
+load, map-key enumeration and map-FD-by-ID. Owner map create, program load,
+map update and link create positive controls are exercised.
+
+The ZH-T041 probe binary SHA256 is
+f214e7530c1cac2ef8ccb316f6457dbda152cf83a4da9b684fb7905aab184c9d.
+The corresponding initramfs SHA256 is
+3896dc902b8988bd354d552f6c74a9f269255276755e96a48a4ece93948c3165.
+Three fresh exact guest boots passed. Serial hashes and the production
+`build_bpf_cmd_deny()` policy gap are documented in `checkpoints/TRYOUTS.md`
+(ZH-T041) and `docs/BPF-COMMAND-CUSTODY-REVIEW.md`. This is a candidate guard,
+not production parity.

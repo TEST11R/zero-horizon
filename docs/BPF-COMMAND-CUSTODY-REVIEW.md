@@ -1,0 +1,78 @@
+# ZH-015 — BPF command custody and program/link control review
+
+**Status:** DISPOSABLE GUEST PROTOTYPE + PRODUCTION SOURCE GAP REVIEW
+**Date:** 2026-12-19
+**Scope:** `bpf_lsm_bpf` command mediation, non-owner access to inherited BPF FDs, and the current production command decision table.
+
+This review does not modify production `zero-core/src/seal.c`, load any BPF program on the ordinary host, or approve a production policy. The runtime experiment described below ran only in fresh disposable Oracle 1017 QEMU TCG guests.
+
+## 1. Disposable owner-TGID guard experiment — ZH-T041
+
+The probe loads a separate sleepable-independent BPF LSM program attached to `bpf_lsm_bpf`. It reads the requested BPF command and the current task's TGID, looks up a frozen owner-TGID map, permits commands from the owner TGID, and returns `-EPERM` for every BPF command from a non-owner. This candidate policy is deliberately deny-all for non-owner commands; it is not copied from production bytecode.
+
+The harness creates and seeds an owner map and a data map, freezes the owner map, attaches the guard, then forks a non-owner. The child inherits the data-map FD, owner-map FD, guard program FD and guard link FD. It attempts:
+
+- `BPF_MAP_LOOKUP_ELEM`, `BPF_MAP_UPDATE_ELEM`, `BPF_MAP_DELETE_ELEM`, and `BPF_MAP_CREATE`;
+- `BPF_PROG_LOAD`;
+- `BPF_LINK_CREATE`, `BPF_LINK_UPDATE`, and `BPF_LINK_DETACH`;
+- `BPF_OBJ_PIN` and `BPF_OBJ_GET`;
+- `BPF_BTF_LOAD`;
+- `BPF_MAP_GET_NEXT_KEY` and `BPF_MAP_GET_FD_BY_ID`.
+
+All tested non-owner operations return `EPERM`, including map lookup. The owner positive controls create a map, load a socket-filter program, update a map, and create an additional LSM link while the guard is attached. This demonstrates that the candidate can preserve owner operation while denying tested commands from a forked non-owner that holds inherited FDs.
+
+Three consecutive fresh exact Canonical Oracle 7.0.0-1017.21~24.04.1 AArch64 QEMU TCG boots passed the guard verifier/load/attach, non-owner command matrix and owner positive controls. The same full probe also re-ran the group budget, identity binding, two-supervisor race and prior legacy/typed admission tests. There were no workqueue warnings.
+
+Concurrent task-storage lookup/exit observations in the same boots totaled 600,000: 220 marker hits, 599,780 absent results, zero wrong values and zero unexpected errors.
+
+### Evidence
+
+- Probe binary SHA256: `f214e7530c1cac2ef8ccb316f6457dbda152cf83a4da9b684fb7905aab184c9d`.
+- Initramfs SHA256: `3896dc902b8988bd354d552f6c74a9f269255276755e96a48a4ece93948c3165`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-1.serial.log.gz` — SHA256 `e2f2c0729e6aab5a7011f7a99a46b6e338183d9856154e3e16d2d978c6939ce3`.
+  - run 2 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-2.serial.log.gz` — SHA256 `067ae472aa35d913e5c524cf871915104fe271a67f9a1c4e53ee40c0bd1c52e8`.
+  - run 3 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-3.serial.log.gz` — SHA256 `faee56ffbd92fa3e96a27afa3342429db591edceaa2214f4a8d9a464d40e435b`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- All 12 native zero-process lifecycle tests passed.
+
+## 2. Production `build_bpf_cmd_deny()` source audit — gap found
+
+The current production function in `zero-core/src/seal.c` is not the deny-all candidate tested above. It has an explicit deny list for:
+
+- `BPF_LINK_DETACH` (34), `BPF_LINK_UPDATE` (29), `BPF_LINK_CREATE` (28);
+- `BPF_PROG_DETACH` (9), `BPF_PROG_LOAD` (5), `BPF_PROG_ATTACH` (8);
+- `BPF_MAP_UPDATE_ELEM` (2), `BPF_MAP_DELETE_ELEM` (3).
+
+It sends a selected object/map/program/BTF/link inventory command set through an owner-TGID check. However, commands not matched by either the explicit deny list or the owner-only inventory checks fall through to the allow instruction. In particular, the current source does not explicitly deny or owner-gate:
+
+- `BPF_MAP_CREATE` (0);
+- `BPF_OBJ_PIN` (6);
+- `BPF_BTF_LOAD` (18);
+- `BPF_MAP_FREEZE` (22).
+
+This is a source-level review finding, not a production runtime exploit demonstration. It means the current production command guard does not implement a complete non-owner BPF command allowlist. Do not equate the disposable deny-all candidate with current production behavior.
+
+The production path already has additional bpffs inode/file hooks and map-freeze steps, but those do not change the command-table fact above. Any production change must be reviewed against the complete kernel `bpf(2)` command enum, map-FD/ID discovery, pin/unpin paths, BPF link lifecycle and legitimate Zero owner operations.
+
+## 3. Link-detach limitation observed
+
+The non-owner command guard denied `BPF_LINK_DETACH` with `EPERM` at the `bpf_lsm_bpf` hook. During a separate owner positive-control attempt, `BPF_LINK_DETACH` on the tested LSM link type returned `EOPNOTSUPP` even for the owner. Therefore this experiment proves command mediation reaches the non-owner call, but does not prove a successful owner detach operation or full detach control for a link type that supports detachment. A supported detachable link type must be qualified separately before making that claim.
+
+## 4. Authority and custody limitations
+
+- The test owner identity is a TGID stored in a frozen map. It is not a cryptographic credential, per-thread identity or proof of an authenticated Zero supervisor.
+- The child inherited BPF FDs across `fork()` after the candidate guard was attached. This covers inherited descriptors for a forked non-owner, but does not yet cover pre-existing processes holding FDs before arm, `SCM_RIGHTS` transfer, `/proc/<pid>/fd`, `pidfd_getfd`, pinned-object discovery, or every bpffs path.
+- The candidate denies all non-owner commands, while current production bytecode is a denylist with default allow for unlisted commands. Do not import the candidate into production without a full command-policy review and owner positive/negative acceptance matrix.
+- Existing BPF programs/links created before arm, FD aliases, owner TGID threads and same-UID/root processes remain part of the outstanding threat analysis.
+- No production `seal.c` source was modified. No production program was loaded or armed. No Mini Horizon workload was launched.
+
+## 5. Required next steps
+
+1. Review and decide the production BPF command policy: preferably explicit command allowlists for non-owner and owner, or a deny-by-default table with documented exceptions. Include map create/freeze, object pin/get, BTF load, program load/attach, link create/update/detach and inventory operations.
+2. Add table-driven tests against every UAPI `enum bpf_cmd` value for owner and non-owner. Verify error codes and that no command falls through unintentionally.
+3. Add pre-existing-process FD-custody tests: process holds map and link FDs before arm; test inherited/duplicated descriptors and `SCM_RIGHTS` transfer after arm. Cover `/proc` and `pidfd_getfd` where supported.
+4. Qualify a link type with real update/detach support and verify owner/non-owner behavior with valid link FDs; separately test pin/unpin and bpffs metadata paths.
+5. Review owner TGID thread trust and process restart/recovery before choosing a production authority interface.
+
+**Current result:** the candidate deny-all BPF LSM guard passed in three disposable boots; production source audit identified unlisted BPF commands that currently fall through to allow. No production code was changed. ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.

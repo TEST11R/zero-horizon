@@ -567,3 +567,16 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Probe SHA256 `7cf0c61a5e61203dc65fb1effbab8fa82fc8621379c316719db6cf451e988e00`; initramfs SHA256 `5ea3c61dbde130f2ad75b5e7548836bcbf3ca3ed9504dc3cf96b13b971769282`. Captures: ZH-T040 in `checkpoints/TRYOUTS.md`.
 - Strict build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
 - Limits: group identity fields are not cryptographic credentials; no N-way contention, group lifecycle/revocation, authenticated supervisor, program-load/link custody, production seal/commit, measured exec or reboot qualification. ZH-015 remains PARTIAL.
+
+
+---
+
+## 25. ZH-CP-019 — BPF command custody candidate and production source gap (2026-12-19)
+
+- Added separate candidate `bpf_lsm_bpf` guard: owner TGID may issue BPF commands; non-owner commands are denied EPERM. Child forked after guard attach inherited map/program/link FDs and could not issue tested map lookup/update/delete/create, program load, link create/update/detach, object pin/get, BTF load, map key enumeration or map-FD-by-ID.
+- Owner positive controls: BPF map create, socket-filter program load, map update and candidate LSM link create succeeded while guard attached.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed; 600,000 lookup/exit observations: 226 marker, 599,774 absent, zero wrong values/errors.
+- Probe SHA256 `f214e7530c1cac2ef8ccb316f6457dbda152cf83a4da9b684fb7905aab184c9d`; initramfs SHA256 `3896dc902b8988bd354d552f6c74a9f269255276755e96a48a4ece93948c3165`. Captures: ZH-T041 in `checkpoints/TRYOUTS.md`.
+- Strict build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
+- Production `build_bpf_cmd_deny()` source audit found unmatched BPF commands default to allow; at least MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE are not explicitly denied/owner-gated. No production change made. `docs/BPF-COMMAND-CUSTODY-REVIEW.md` records exact scope and follow-up.
+- Limit: candidate guard is not production parity; owner identity is TGID only; pre-existing FDs before arm/SCM_RIGHTS/procfs/pidfd_getfd remain open; owner BPF_LINK_DETACH on tested LSM link returned EOPNOTSUPP. ZH-015 remains PARTIAL.

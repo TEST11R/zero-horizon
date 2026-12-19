@@ -492,3 +492,23 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-shared-group-budget-race-run-3.serial.log.gz` — SHA256 `fd1ea24bcf38fedf5e0364b58cc283d10e189829aafddfe18fda80faed9ef918`.
 - Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF inspection, and all 12 zero-process lifecycle tests passed.
 - Limits: this remains a disposable guest hook. Group ID/generation/policy are consistency checks, not authenticated identity. Only two concurrent supervisors and a one-token race were exercised; broader N-way contention/soak, supervisor revocation/restart, group record lifecycle/cleanup, BPF program-load/link custody, production group seal/commit, measured exec, hostile-root resistance and reboot recovery remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T041 — non-owner BPF command guard and production command-table audit
+
+- Added a separate candidate sleepable-independent BPF LSM program attached to `bpf_lsm_bpf`. It reads the requested BPF command, compares current TGID with a frozen owner-TGID map, permits the owner, and denies every BPF command from a non-owner with EPERM. This candidate is deny-all for non-owner BPF commands; it is not the current production `build_bpf_cmd_deny()` implementation.
+- The harness forks a non-owner after the candidate guard is attached. The child inherits map, guard program and guard link FDs and attempts BPF_MAP_LOOKUP_ELEM, MAP_UPDATE_ELEM, MAP_DELETE_ELEM, MAP_CREATE, PROG_LOAD, LINK_CREATE, LINK_UPDATE, LINK_DETACH, OBJ_PIN, OBJ_GET, BTF_LOAD, MAP_GET_NEXT_KEY and MAP_GET_FD_BY_ID. Every tested call returns EPERM.
+- Owner positive controls while the guard is attached: BPF_MAP_CREATE, BPF_PROG_LOAD (socket-filter program), BPF_MAP_UPDATE_ELEM and BPF_LINK_CREATE all succeed.
+- The candidate owner map is seeded with the owner's TGID and frozen before attaching the command guard. The BPF command guard itself passes the exact guest kernel verifier.
+- Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 QEMU TCG boots passed the guard verifier/load/attach, full non-owner command denial matrix, owner positive controls and the complete preceding typed/group-budget/legacy regression matrix. No workqueue warnings.
+- Existing concurrent TASK_STORAGE lookup/exit stress in these runs: 200,000 calls per guest; aggregate 226 marker hits, 599,774 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `f214e7530c1cac2ef8ccb316f6457dbda152cf83a4da9b684fb7905aab184c9d`.
+- Initramfs SHA256: `3896dc902b8988bd354d552f6c74a9f269255276755e96a48a4ece93948c3165`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-1.serial.log.gz` — SHA256 `e2f2c0729e6aab5a7011f7a99a46b6e338183d9856154e3e16d2d978c6939ce3`.
+  - run 2 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-2.serial.log.gz` — SHA256 `067ae472aa35d913e5c524cf871915104fe271a67f9a1c4e53ee40c0bd1c52e8`.
+  - run 3 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-3.serial.log.gz` — SHA256 `faee56ffbd92fa3e96a27afa3342429db591edceaa2214f4a8d9a464d40e435b`.
+- Static strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF-inspection and all 12 zero-process lifecycle tests passed.
+- Production source audit: `zero-core/src/seal.c::build_bpf_cmd_deny()` denies a specific set (LINK_DETACH/UPDATE/CREATE, PROG_DETACH/LOAD/ATTACH, MAP_UPDATE/DELETE) and sends selected inventory commands through an owner check, but unmatched commands fall through to allow. At minimum MAP_CREATE (0), OBJ_PIN (6), BTF_LOAD (18) and MAP_FREEZE (22) are not explicitly denied or owner-gated in that function. This is a source audit finding; no production runtime test or production code change was made. See `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+- Link limitation: non-owner BPF_LINK_DETACH was denied by the hook, but a separate owner attempt on this LSM link type returned EOPNOTSUPP. This guest did not prove successful detach on a link type that supports detachment; a supported detachable link type remains to be qualified.
+- Scope limit: the non-owner child was forked after the candidate guard was attached and inherited FDs at that point. Pre-existing processes holding descriptors before arm, SCM_RIGHTS transfer, `/proc/<pid>/fd`, `pidfd_getfd`, bpffs pin paths, all BPF command IDs, owner TGID thread trust and production program/link custody are not yet qualified. The candidate guard is not production parity. ZH-015 remains PARTIAL.

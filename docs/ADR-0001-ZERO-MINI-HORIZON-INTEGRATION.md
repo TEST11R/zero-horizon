@@ -268,3 +268,18 @@ three candidate authority models (pre-authorized bounded budget,
 kernel-mediated authenticated Zero command, native Zeromium LSM records),
 required disposable experiments and hard gates. No option is selected and no
 production source is changed. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
+
+
+## ZH-CP-019 — BPF command custody candidate and production gap (2026-12-19)
+
+A disposable candidate `bpf_lsm_bpf` owner-TGID guard denied tested commands
+from a forked non-owner holding inherited map/program/link FDs and retained
+owner positive controls. Three fresh exact Oracle 1017 QEMU boots passed.
+
+Read-only review of current production `build_bpf_cmd_deny()` identified
+unlisted BPF commands that fall through to allow, including MAP_CREATE,
+OBJ_PIN, BTF_LOAD and MAP_FREEZE. No production `seal.c` change was made.
+The candidate guard is not production parity. Pre-existing FDs before arm,
+SCM_RIGHTS/procfs/pidfd_getfd, supported link detachment, owner TGID thread
+custody and authenticated supervisor identity remain open. ADR-0001 remains
+PROPOSED and ZH-015 remains PARTIAL. Detailed notes: `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.

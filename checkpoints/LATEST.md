@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-018
+# Zero-Horizon Checkpoint — ZH-CP-019
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** add a frozen group-wide HASH-map spawn budget keyed by group ID and bound to generation/policy; verify two supervisors share the counter, invalid identity is denied, and concurrent spends cannot over-admit.
-**Stage:** **PARTIAL — separate group-aware typed task_alloc policy consumes a pre-seeded frozen group counter shared by independent supervisors; generation/policy mismatches and missing group records deny before spend; a two-supervisor one-token race admitted exactly one child in three fresh exact Oracle 1017 QEMU boots. Authenticated authority and BPF program/link custody remain open.**
+**Scope:** test a deny-all-for-non-owner `bpf_lsm_bpf` command guard with inherited BPF FDs, owner positive controls, and compare the candidate policy with production `build_bpf_cmd_deny()` source.
+**Stage:** **PARTIAL — a separate candidate `bpf_lsm_bpf` guard denied all tested BPF commands from a forked non-owner holding inherited map/program/link FDs, while owner positive controls passed in three fresh Oracle 1017 QEMU boots. Production source audit found unlisted BPF commands that currently fall through to allow; no production code was changed. Pre-existing-FD, supported-link detach, and authenticated owner custody remain open.**
 
 ## 1. Repository and isolation state
 
@@ -719,3 +719,48 @@ to two supervisors and a single-token race; broader N-way contention, group
 record creation/revocation/restart, supervisor authentication, BPF program
 load/link custody, production group seal/commit, measured exec, hostile-root
 resistance and reboot recovery remain open. ZH-015 remains PARTIAL.
+
+
+## 25. ZH-CP-019 — BPF command custody candidate guard and production gap audit
+
+A separate candidate BPF LSM program attached to `bpf_lsm_bpf` now reads the
+requested BPF command and current TGID, compares it with a frozen owner-TGID
+map, allows the owner, and denies every non-owner BPF command with EPERM. It
+is deliberately deny-all for non-owner commands and is not the production
+`build_bpf_cmd_deny()` implementation.
+
+The harness forks a non-owner after guard attachment. That child inherits the
+data map, owner map, candidate guard program and link FDs. Its tested BPF
+MAP_LOOKUP/UPDATE/DELETE/CREATE, PROG_LOAD, LINK_CREATE/UPDATE/DETACH,
+OBJ_PIN/GET, BTF_LOAD, MAP_GET_NEXT_KEY and MAP_GET_FD_BY_ID calls all return
+EPERM. Owner positive controls for MAP_CREATE, PROG_LOAD, MAP_UPDATE and
+LINK_CREATE succeed while the guard remains attached.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the candidate
+guard verifier/load/attach, non-owner denial matrix, owner positive controls
+and all prior typed/group-budget/legacy tests. The runs also performed
+600,000 concurrent lookup/exit observations: 226 marker hits, 599,774 absent
+results, zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `f214e7530c1cac2ef8ccb316f6457dbda152cf83a4da9b684fb7905aab184c9d`.
+- Initramfs SHA256: `3896dc902b8988bd354d552f6c74a9f269255276755e96a48a4ece93948c3165`.
+- Serial capture hashes/paths are recorded under ZH-T041 in
+  `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only, ASan/UBSan
+  BTF-inspection and all 12 native lifecycle tests passed.
+
+**Production gap:** source review of `zero-core/src/seal.c::build_bpf_cmd_deny()`
+shows a command denylist plus selected owner-only inventory commands; commands
+not matched fall through to allow. The current function does not explicitly
+deny or owner-gate at least BPF_MAP_CREATE, BPF_OBJ_PIN, BPF_BTF_LOAD and
+BPF_MAP_FREEZE. The tested candidate guard is not production parity. See
+`docs/BPF-COMMAND-CUSTODY-REVIEW.md`. No production source or runtime state
+was changed.
+
+**Limitations:** non-owner FD inheritance was tested for a process forked
+after the guard attached, not a process already holding FDs before arm or
+SCM_RIGHTS/pidfd_getfd/procfs transfer. Non-owner BPF_LINK_DETACH returned
+EPERM, but owner BPF_LINK_DETACH on the tested LSM link type returned
+EOPNOTSUPP; successful detach of a link type that supports it remains
+unqualified. Owner TGID is a test identity, not a cryptographic credential.
+ZH-015 remains PARTIAL.

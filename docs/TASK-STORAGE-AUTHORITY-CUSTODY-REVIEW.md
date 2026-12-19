@@ -165,3 +165,32 @@ only checked for consistency against the frozen group record; the record must
 still be created by a trusted Zero authority before freeze. N-way contention,
 group lifecycle/cleanup/revocation, program-load/link custody and production
 seal integration remain open.
+
+
+## 11. ZH-T041 BPF command guard and production denylist gap
+
+A separate candidate BPF LSM `bpf_lsm_bpf` program was tested in three fresh
+exact Oracle 1017 QEMU boots. It allows the stored owner TGID and denies all
+BPF commands from a forked non-owner with inherited map/program/link FDs.
+The non-owner map lookup/update/delete/create, program load, link
+create/update/detach, object pin/get, BTF load, map-key enumeration and
+map-FD-by-ID calls returned EPERM. Owner positive controls for map create,
+program load, map update and link create succeeded. This candidate is
+intentionally deny-all for non-owner BPF commands.
+
+Read-only inspection of production `build_bpf_cmd_deny()` shows a narrower
+policy: explicit denials for link detach/update/create, program detach/load/
+attach and map update/delete; selected object/map/program/BTF/link inventory
+commands are sent through an owner-TGID check; unmatched commands fall
+through to allow. At least MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE are
+not explicitly denied or owner-gated. This is a source finding, not a
+production runtime test. The candidate guard is not production parity and no
+production `seal.c` change was made.
+
+The tested BPF_LSM link type returns EOPNOTSUPP for owner BPF_LINK_DETACH;
+therefore the non-owner EPERM proves command interception but not successful
+detach control on a link type that supports detach. The forked non-owner
+received inherited FDs after guard attachment; pre-existing process FDs before
+arm, SCM_RIGHTS/pidfd_getfd/procfs transfer and pinned-object lifecycle remain
+open. See `docs/BPF-COMMAND-CUSTODY-REVIEW.md` for detailed findings and next
+experiments.
