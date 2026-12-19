@@ -114,3 +114,24 @@ visible records are distinct. Orphaned dispatches, uncertain outcomes, queued
 rows without a new fence, and terminal rows that must be retained are all
 reported separately. This diagnostic does not authenticate a snapshot,
 restore a queue, or permit a service to accept work.
+
+### Inspect an inactive native-host candidate
+
+A separately built host candidate can be checked before release work. Put
+only the host ELF (`mini-horizon-host`, mode 0500) and its non-secret
+operator configuration (`host.conf`, mode 0400) in a private directory
+(mode 0700) under operator control. Use pins supplied from a trusted,
+independent record. Select the expected ELF header target explicitly:
+
+```sh
+python3 tools/check_host_candidate.py "$ABSOLUTE_CANDIDATE_DIR" \
+  --target x86_64-linux --host-sha256 "$HOST_SHA256" \
+  --config-sha256 "$HOST_CONFIG_SHA256"
+```
+
+This point-in-time, no-execution check verifies the named inventory, bytes
+and ELF header. It does not validate configuration semantics, verify
+signatures or ELF behavior, prove provenance or ABI compatibility, or
+authorize installation. The owner must exclude concurrent writers. The SDK
+is not this candidate, and no standalone host-service packaging support is
+enabled by this check.
