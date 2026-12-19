@@ -913,10 +913,15 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(journal.writes.get(), 3);
     assert_eq!(journal.completed.get(), 2);
     let fresh = submit(&mut restarted, &other_manifest, OTHER_MARKER, 6);
-    assert_eq!(
-        complete(&mut restarted, &other_manifest, OTHER_MARKER, &fresh),
-        Some(46)
-    );
+    let result = restarted
+        .drive_recovered_installed_task(&other_manifest, OTHER_MARKER, &other_pin, &target, &fresh)
+        .unwrap();
+    assert_eq!(result.state, TaskState::Completed);
+    assert_eq!(result.result, Some(46));
+    let repeated = restarted
+        .drive_recovered_installed_task(&other_manifest, OTHER_MARKER, &other_pin, &target, &fresh)
+        .unwrap();
+    assert_eq!(repeated.result, Some(46));
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
 }

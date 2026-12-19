@@ -750,6 +750,37 @@ impl<'trust> LocalRuntime<'trust> {
         )
     }
 
+    /// Drive a queued built-in for one exact recovered installation and
+    /// resource. Host-only: callers cannot supply the local attempt token
+    /// or completion data. No transport or external effect is implied.
+    pub fn drive_recovered_installed_task(
+        &mut self,
+        manifest: &Manifest,
+        evidence: &[u8],
+        expected: &RegistrationView,
+        resource: &ResourceScope,
+        ticket: &Ticket,
+    ) -> Result<TaskSnapshot, TaskError> {
+        let journal = self.task_journal;
+        let mut client = self
+            .client_for_recovered_installation(manifest, evidence, expected)
+            .map_err(|error| TaskError::Binding(BindingError::Client(error)))?;
+        client.with_queue_for(Some(resource), |queue, access| {
+            if let Start::Started(attempt) = queue.start_with_journal(access, ticket, journal)? {
+                if let Err(error) = queue.finish_with_journal(access, &attempt, journal) {
+                    // A denied finish can precede its own cleanup. Retire
+                    // only this native attempt without granting result access.
+                    match queue.abandon_attempt(&attempt) {
+                        Ok(()) | Err(TaskError::StaleAttempt) => {}
+                        Err(cleanup) => return Err(cleanup),
+                    }
+                    return Err(error);
+                }
+            }
+            queue.snapshot(access, ticket)
+        })
+    }
+
     /// Host-driver operation, not part of the application interface.
     pub fn start_native(
         &mut self,
