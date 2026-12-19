@@ -5,8 +5,12 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::num::{NonZeroU64, NonZeroUsize};
 
+use crate::bindings::OperationAuthority;
+use crate::bootstrap::{AppVerifier, BootstrapError, Manifest, RegistrationView};
+use crate::local_runtime::LocalRuntime;
 use crate::native_host::{HostCapacity, NativeHost};
 use crate::recovery::{RecoveryAction, RecoveryPlan};
+use crate::tasks::{ConfirmedRequestHistory, NativeTaskJournal, RequestHistoryError};
 
 pub const MAX_HOST_CONFIG_BYTES: usize = 256;
 
@@ -125,6 +129,53 @@ impl HostStartupConfig {
             self.cpu_slots,
         ))
     }
+}
+
+/// Inputs supplied only by the trusted host embedding, not by an app
+/// request or by the binary's diagnostic configuration file.
+pub struct RecoveredHostInputs<'trust> {
+    pub verifier: &'trust dyn AppVerifier,
+    pub authority: &'trust dyn OperationAuthority,
+    pub journal: &'trust dyn NativeTaskJournal,
+    pub task_limit: NonZeroUsize,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum RecoveredHostError {
+    Config(HostStartupError),
+    History(RequestHistoryError),
+    Installation(BootstrapError),
+}
+
+/// Compose the host budgets, separately supplied authorities and journal
+/// before handing a runtime back to the embedding. Refuse to hand back a
+/// partially attached runtime if the exact installed app or scoped history
+/// cannot be verified. This starts no listener and grants no operation.
+pub fn prepare_recovered_host<'trust>(
+    config: HostStartupConfig,
+    trusted: RecoveredHostInputs<'trust>,
+    histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+    manifest: &Manifest,
+    evidence: &[u8],
+    expected: &RegistrationView,
+) -> Result<LocalRuntime<'trust>, RecoveredHostError> {
+    let host = config.prepare().map_err(RecoveredHostError::Config)?;
+    let mut runtime = LocalRuntime::with_recovered_task_journal(
+        trusted.verifier,
+        trusted.authority,
+        host,
+        trusted.task_limit,
+        histories,
+        trusted.journal,
+    )
+    .map_err(RecoveredHostError::History)?;
+    runtime
+        .attach_installed_client(evidence, manifest.clone(), expected)
+        .map_err(RecoveredHostError::Installation)?;
+    runtime
+        .client_for_recovered_installation(manifest, evidence, expected)
+        .map_err(RecoveredHostError::Installation)?;
+    Ok(runtime)
 }
 
 /// What an embedding observed during startup inspection. A plan is scoped

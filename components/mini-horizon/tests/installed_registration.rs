@@ -348,6 +348,58 @@ fn recovered_installation_requires_one_exact_history_and_a_journal() {
         .client_for_recovered_installation(&manifest, EVIDENCE, &pin)
         .unwrap();
     assert_eq!(client.registration(), Ok(pin.clone()));
+
+    use mini_horizon_v2::host_startup::{
+        HostStartupConfig, RecoveredHostError, RecoveredHostInputs, prepare_recovered_host,
+    };
+    let config = HostStartupConfig::read(
+        &b"mini-horizon-host/1\ncpu_slots=1\nmemory_bytes=4096\nstorage_bytes=8192\n"[..],
+    )
+    .unwrap();
+    let inputs = || RecoveredHostInputs {
+        verifier: &authority,
+        authority: &NoGrants,
+        journal: &UnavailableJournal,
+        task_limit: NonZeroUsize::MIN,
+    };
+    assert!(matches!(
+        prepare_recovered_host(config, inputs(), [], &manifest, EVIDENCE, &pin),
+        Err(RecoveredHostError::Installation(
+            BootstrapError::AuthorityUnavailable
+        ))
+    ));
+    assert!(matches!(
+        prepare_recovered_host(
+            config,
+            inputs(),
+            [history(pin.deployment_revision)],
+            &manifest,
+            EVIDENCE,
+            &previous,
+        ),
+        Err(RecoveredHostError::Installation(BootstrapError::Denied))
+    ));
+    let mut prepared = prepare_recovered_host(
+        config,
+        inputs(),
+        [history(pin.deployment_revision)],
+        &manifest,
+        EVIDENCE,
+        &pin,
+    )
+    .unwrap();
+    let usage = prepared.native_usage();
+    assert_eq!(usage.cpu_limit, Some(NonZeroUsize::MIN));
+    assert_eq!(usage.memory_limit_bytes, Some(4096));
+    assert_eq!(usage.storage_limit_bytes, Some(8192));
+    assert_eq!(usage.active_reservations, 0);
+    assert_eq!(
+        prepared
+            .client_for_recovered_installation(&manifest, EVIDENCE, &pin)
+            .unwrap()
+            .registration(),
+        Ok(pin)
+    );
 }
 
 #[test]
