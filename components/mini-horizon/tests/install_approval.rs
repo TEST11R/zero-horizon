@@ -137,7 +137,8 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
     use mini_horizon_v2::{
         bootstrap::ProtectedInstalledPins,
         install_approval::{
-            CommittedApprovalRead, ControllerInstalledPins, InstallationApprovalReadback,
+            CommittedApprovalRead, ControllerInstalledPins, ControllerRecoveryFloor,
+            ControllerRecoveryFloorSource, InstallationApprovalReadback,
             MAX_INSTALL_APPROVAL_RECORD_BYTES,
         },
     };
@@ -156,6 +157,22 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
         ) -> Result<CommittedApprovalRead, BootstrapError> {
             self.calls.set(self.calls.get() + 1);
             (self.response)()
+        }
+    }
+
+    struct Recovery(InstalledPublication);
+    impl ControllerRecoveryFloorSource for Recovery {
+        fn read_current_floor(
+            &self,
+            scope: &InstalledReadScope<'_>,
+        ) -> Result<ControllerRecoveryFloor, BootstrapError> {
+            Ok(ControllerRecoveryFloor {
+                identity: scope.identity.clone(),
+                publication: self.0,
+                minimum_revision: n(1),
+                observed_at: Instant::now(),
+                valid_until: scope.deadline,
+            })
         }
     }
 
@@ -182,6 +199,7 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
                 let mut result = CommittedApprovalRead {
                     bytes: approval.encode_record(),
                     expected_revision: n(1),
+                    controller_publication: floor,
                     registration: installed.clone(),
                     floor,
                     observed_at: Instant::now(),
@@ -205,7 +223,8 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
                 Ok(result)
             },
         };
-        let pins = ControllerInstalledPins::new(&readback);
+        let recovery = Recovery(floor);
+        let pins = ControllerInstalledPins::new(&readback, &recovery);
         let response = pins.lookup(&lookup);
         match case {
             0 => {

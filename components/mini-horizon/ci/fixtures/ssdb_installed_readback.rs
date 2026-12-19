@@ -949,7 +949,8 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     use mini_horizon_v2::{
         bootstrap::{BootstrapError, InstalledReadScope},
         install_approval::{
-            CommittedApprovalRead, ControllerInstalledPins, InstallApproval, InstallApprovalError,
+            CommittedApprovalRead, ControllerInstalledPins, ControllerRecoveryFloor,
+            ControllerRecoveryFloorSource, InstallApproval, InstallApprovalError,
             InstallationApprovalReadback,
         },
     };
@@ -959,6 +960,23 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     };
 
     type Storage<'a> = (&'a Path, Scope, &'a FlatKey);
+
+    fn copy_closed_fixture(source: &Path, destination: &Path) {
+        let kind = source.symlink_metadata().unwrap().file_type();
+        if kind.is_dir() {
+            std::fs::create_dir(destination).unwrap();
+            for entry in source.read_dir().unwrap() {
+                let entry = entry.unwrap();
+                copy_closed_fixture(&entry.path(), &destination.join(entry.file_name()));
+            }
+        } else {
+            assert!(
+                kind.is_file(),
+                "fixture snapshot contains a non-regular entry"
+            );
+            std::fs::copy(source, destination).unwrap();
+        }
+    }
 
     struct ControllerSource<'a> {
         store: Storage<'a>,
@@ -983,8 +1001,33 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
             Ok(CommittedApprovalRead {
                 bytes: row.value().to_vec(),
                 expected_revision: self.current_revision.get(),
+                controller_publication: stamp(storage_scope, flat.generation()),
                 registration: self.registration.clone(),
                 floor: self.floor,
+                observed_at: Instant::now(),
+                valid_until: scope.deadline,
+            })
+        }
+    }
+
+    struct RecoverySource {
+        current: Cell<InstalledPublication>,
+        revision: Cell<NonZeroU64>,
+        available: Cell<bool>,
+    }
+
+    impl ControllerRecoveryFloorSource for RecoverySource {
+        fn read_current_floor(
+            &self,
+            scope: &InstalledReadScope<'_>,
+        ) -> Result<ControllerRecoveryFloor, BootstrapError> {
+            if !self.available.get() {
+                return Err(BootstrapError::AuthorityUnavailable);
+            }
+            Ok(ControllerRecoveryFloor {
+                identity: scope.identity.clone(),
+                publication: self.current.get(),
+                minimum_revision: self.revision.get(),
                 observed_at: Instant::now(),
                 valid_until: scope.deadline,
             })
@@ -1080,7 +1123,12 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         current_revision: Cell::new(nz(1)),
     };
     let native = NativeSource((&app_path, app_scope, &app_key));
-    let installed_pins = ControllerInstalledPins::new(&controller);
+    let independent = RecoverySource {
+        current: Cell::new(recheck(&path, scope, &key)),
+        revision: Cell::new(nz(1)),
+        available: Cell::new(true),
+    };
+    let installed_pins = ControllerInstalledPins::new(&controller, &independent);
     let combined = NativeInstalledRegistrationSource::new(&installed_pins, &native);
     let read_scope = || InstalledReadScope {
         identity: &registration.identity,
@@ -1092,6 +1140,34 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         combined.read_active(read_scope()).unwrap().registration,
         registration
     );
+
+    // Save both valid before-withdrawal snapshots. No production data,
+    // key rotation, or in-place restore is involved in this fixture.
+    let historical_controller = temp.path().join("old-controller");
+    let historical_app = temp.path().join("old-app");
+    copy_closed_fixture(&path, &historical_controller);
+    copy_closed_fixture(&app_path, &historical_app);
+    let historical_source = ControllerSource {
+        store: (&historical_controller, scope, &key),
+        record_key: row,
+        registration: &registration,
+        floor,
+        current_revision: Cell::new(nz(1)),
+    };
+    let historical_native = NativeSource((&historical_app, app_scope, &app_key));
+    let historical_pins = ControllerInstalledPins::new(&historical_source, &independent);
+    let historical = NativeInstalledRegistrationSource::new(&historical_pins, &historical_native);
+    assert_eq!(
+        historical.read_active(read_scope()).unwrap().registration,
+        registration
+    );
+
+    independent.available.set(false);
+    assert!(matches!(
+        historical.read_active(read_scope()),
+        Err(BootstrapError::AuthorityUnavailable),
+    ));
+    independent.available.set(true);
 
     let withdrawn = approval.withdraw(nz(1)).unwrap();
     let retired = withdrawn.encode_record();
@@ -1123,6 +1199,12 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     )
     .is_err());
     controller.current_revision.set(nz(2));
+    independent.current.set(recheck(&path, scope, &key));
+    independent.revision.set(nz(2));
+    assert!(matches!(
+        historical.read_active(read_scope()),
+        Err(BootstrapError::Denied)
+    ));
     assert_eq!(
         read(&app_path, app_scope, &app_key, &registration)
             .unwrap()
@@ -1161,7 +1243,64 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         Err(BootstrapError::Denied)
     ));
     assert_eq!(
-        reopened.advance(nz(2), registration, floor),
+        reopened.advance(nz(2), registration.clone(), floor),
         Err(InstallApprovalError::StaleInstallation),
     );
+
+    // Positive control after the withdrawal: publish a new exact
+    // installation and its separate controller approval at newer fences.
+    let mut replacement = registration.clone();
+    replacement.deployment_revision = nz(registration.deployment_revision.get() + 1);
+    assert_eq!(
+        commit_once(
+            &app_path,
+            app_scope,
+            &app_key,
+            RequestId([12; 16]),
+            &[Mutation::CompareAndSet {
+                key: KEY,
+                expected_version: Some(1),
+                value: &fixture_body(&replacement, 1),
+            }]
+        )
+        .unwrap(),
+        2,
+    );
+    let replacement_floor = recheck(&app_path, app_scope, &app_key);
+    let next = reopened
+        .advance(nz(2), replacement.clone(), replacement_floor)
+        .unwrap();
+    assert_eq!(
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([4; 16]),
+            &[Mutation::CompareAndSet {
+                key: row,
+                expected_version: Some(2),
+                value: &next.encode_record(),
+            }]
+        )
+        .unwrap(),
+        3,
+    );
+    independent.current.set(recheck(&path, scope, &key));
+    independent.revision.set(nz(3));
+    let current_controller = ControllerSource {
+        registration: &replacement,
+        floor: replacement_floor,
+        current_revision: Cell::new(nz(3)),
+        ..controller
+    };
+    let current_pins = ControllerInstalledPins::new(&current_controller, &independent);
+    let current = NativeInstalledRegistrationSource::new(&current_pins, &native);
+    assert_eq!(
+        current.read_active(read_scope()).unwrap().registration,
+        replacement
+    );
+    assert!(matches!(
+        historical.read_active(read_scope()),
+        Err(BootstrapError::Denied)
+    ));
 }
