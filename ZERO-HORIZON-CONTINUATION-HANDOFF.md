@@ -717,3 +717,30 @@ combinations remain untested. No production `seal.c`, BPF policy, arming,
 deployment or Mini Horizon integration changed. ZH-013 is PARTIAL; ZH-015
 remains PARTIAL. See `checkpoints/history/ZH-CP-026-2026-12-19.md` and
 ZH-T048 in `checkpoints/TRYOUTS.md`.
+
+
+---
+
+## 33. ZH-CP-027 — AArch64 full-build boundary (2026-12-19)
+
+The full Zero Core target set now compiles on AArch64. The x86 KVM smoke
+payload is architecture-gated and reports ENOTSUP on AArch64 rather than
+executing x86 opcodes. The x86-64 ptrace/syscall-injection arming helpers are
+compiled only on x86-64; non-x86 arming prerequisite stubs return ENOTSUP,
+so the seal cannot proceed without existing-task blindfold and foreign BPF
+link FD revocation. The x86 GPR/XMM red-team scanner builds only on x86-64
+and returns exit 77 on other architectures. The run-tests platform gate now
+separates x86 KVM payload qualification from AArch64.
+
+AArch64 full `make all`, `make test-portable`, and a complete x86-64
+cross-build (`make CC=x86_64-linux-gnu-gcc all`) passed. Strict `-Werror`
+compilation of probe/seal/redteam, and the 12-scenario lifecycle suite under normal,
+ASan/UBSan and GCC analyzer builds passed. Full `make test` is not PASS: the
+unprivileged run cannot access BPF self-check; root execution passed through
+the platform gate but the core-dump control was inconclusive because core
+dumps route through Apport. Exact details and release restrictions are in
+`docs/ARCHITECTURE-PORTABILITY.md`, CP-027 and ZH-T049.
+
+AArch64 protected execution remains unsupported. ZH-013 and ZH-015 remain
+PARTIAL; ADR-0001 remains PROPOSED. No production BPF was attached and no
+workload was armed or deployed.

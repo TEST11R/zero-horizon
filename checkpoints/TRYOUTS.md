@@ -615,3 +615,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Results:** strict `-Werror` AArch64 compile of `aead.c` passed; T-092/T-093/T-094 framing test passed; AEAD-backed volume-index integrity/tamper test passed; complete `make test-portable` passed with exit 0; `git diff --check` passed.
 - **x86-64 compile-only:** `x86_64-linux-gnu-gcc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE -Isrc -c src/aead.c` passed; no x86 runtime was executed.
 - **Scope:** portable native AArch64 regression only. No x86 runtime was available in this pass; no production seal/BPF/arming code changed. ZH-013 is PARTIAL and ZH-015 remains PARTIAL.
+
+
+## ZH-T049 — AArch64 full-build boundary and fail-closed x86-only security helpers
+
+- **Environment:** `era`, AArch64, Ubuntu 24.04, Linux 7.0.0-1017-oracle, GCC 13.3.0.
+- **Build:** full `make all` passed after isolating x86 KVM payload code, x86-64 ptrace syscall-injection code and x86 GPR/XMM red-team scanner.
+- **Security behavior:** non-x86 `arcum_seal_arm()` prerequisites return ENOTSUP; no AArch64 seal is allowed to proceed while skipping existing-task blindfolding or foreign BPF-link FD revocation. The x86 KVM payload is skipped on AArch64; this is not ARM KVM qualification. The x86-only redteam scanner returns exit 77 on other architectures.
+- **Regression:** `make test-portable` passed; strict `-Werror` compilation of `probe.c`, `seal.c`, `redteam.c` passed; lifecycle strict, ASan/UBSan and GCC analyzer suites each passed all 12 scenarios.
+- **x86-64 cross-build:** complete `make CC=x86_64-linux-gnu-gcc all` passed; no x86 runtime was executed.
+- **Full test status:** `make test` is not claimed PASS. Unprivileged execution stops at BPF self-check permission; root execution passes through the platform gate but stops at the core-dump positive control, inconclusive because core dumps are routed to Apport on this host.
+- **Limits:** AArch64 protected execution remains unsupported. Native ARM64 syscall/ptrace injection, seccomp policy, BPF-link FD revocation and KVM guest qualification are open. ZH-013 and ZH-015 remain PARTIAL.

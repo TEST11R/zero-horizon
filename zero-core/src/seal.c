@@ -1167,6 +1167,7 @@ int arcum_seal_add_pid(pid_t pid) {
  * forever when the LSM returns -ESRCH for a pid that still exists.
  * Signal 0 is the existence probe. A non-zero signal still enters the
  * kernel, where the LSM returns -EPERM. */
+#if defined(__x86_64__)
 static int install_pidfd_blindfold(void) {
     struct {
         uint16_t code;
@@ -1548,6 +1549,26 @@ static int revoke_foreign_bpf_links(void) {
     fprintf(stderr, "arcum-seal: revoked %d foreign bpf-link fd(s)\n", revoked);
     return 0;
 }
+
+#else
+/* The current arming implementation injects x86-64 syscall stubs into
+ * existing tasks and installs an x86-64 seccomp architecture filter. There
+ * is no AArch64 equivalent yet. Refuse arming rather than silently skipping
+ * the blindfold/FD-revocation steps. */
+static int install_pidfd_blindfold(void) {
+    errno = ENOTSUP;
+    fprintf(stderr, "arcum-seal: arming unsupported on this architecture (x86-64 syscall injection required)\n");
+    return -1;
+}
+static int blindfold_existing_tasks(void) {
+    errno = ENOTSUP;
+    return -1;
+}
+static int revoke_foreign_bpf_links(void) {
+    errno = ENOTSUP;
+    return -1;
+}
+#endif
 
 int arcum_seal_arm(void) {
     if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_nowned != SEAL_LINK_COUNT ||

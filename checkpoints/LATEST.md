@@ -1,43 +1,46 @@
-# Zero-Horizon Checkpoint — ZH-CP-026
+# Zero-Horizon Checkpoint — ZH-CP-027
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
-**Isolated worktree:** `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`
-**Branch:** `work/zero-lifecycle-b5a2fe6`
-**Parent checkpoint:** ZH-CP-025 (`2ed51d0` at start of this pass)
-**Scope:** native AArch64 portability of Zero Core's AES-GCM implementation and portable RPC framing regression.
+**Isolated branch:** `work/zero-lifecycle-b5a2fe6`
+**Parent:** ZH-CP-026 (`5d7776c`)
+**Scope:** full AArch64 build boundary and fail-closed handling of x86-only KVM, ptrace injection and red-team scanner code.
 
 ## Result
 
-**PARTIAL — AArch64 portable regression now passes.** The x86 CPUID/AES-NI implementation is compiled only on x86; AArch64 uses the existing software AES implementation. The T-092/T-093 test now wraps glibc's fortified `__recv_chk` symbol as well as `recv`, so the mocked receive path is actually exercised on AArch64.
+**PARTIAL — full Zero Core target set now builds on AArch64 and portable/lifecycle tests pass. Production sealing remains unsupported on AArch64 and fails closed.**
 
 ## Changes
 
-- `zero-core/src/aead.c`: guard `<cpuid.h>`, AES-NI detection, key expansion and block encryption behind x86 architecture checks; use existing software AES on non-x86.
-- `zero-core/tests/rpc-legacy-framing-test.c`: add a fortified `__recv_chk` wrapper that forwards to the existing deterministic receive mock.
-- `zero-core/Makefile`: link the RPC framing test with `--wrap=__recv_chk` in addition to the existing connect/send/recv wrappers.
-- No changes to `zero-core/src/seal.c`, BPF policy, production arming, service state, or Mini Horizon integration.
+- `zero-core/src/probe.c`: x86 KVM smoke code is compiled only on x86-64. AArch64 reports `ENOTSUP` for that x86-specific payload and continues independent secret-memory checks.
+- `zero-core/src/seal.c`: x86-64 ptrace/syscall injection helpers are compiled only on x86-64. Non-x86 arming prerequisite stubs return `ENOTSUP`; the code cannot proceed while omitting existing-task blindfolding or foreign BPF-link FD revocation.
+- `zero-core/src/redteam.c`: x86-64 GPR/XMM scanner is compiled only on x86-64; other architectures return exit 77 with an explicit unsupported message.
+- `zero-core/tests/run-tests.sh`: correct stale T-092/T-093 grep label and make the x86 KVM smoke gate architecture-aware. AArch64 skips only the x86 payload; it is not counted as ARM KVM qualification.
+- Added `docs/ARCHITECTURE-PORTABILITY.md` with the architecture matrix and release gates.
 
-## Verification on `era`
+## Verification
 
-Environment: AArch64, GCC 13.3.0.
+Environment: AArch64, Ubuntu 24.04, Linux 7.0.0-1017-oracle, GCC 13.3.0.
 
-- `gcc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE -Isrc -c src/aead.c -o /tmp/arcum-aead-aarch64.o` — PASS.
-- `make bin/arcum-rpc-legacy-framing-test bin/arcum-volume-index-integrity-test` — PASS.
-- `./bin/arcum-rpc-legacy-framing-test` — PASS, including normal/partial/interrupted send, interrupted receive, zero progress, EOF, malformed/trailing/NUL frames, fragmented frames, EIO and exact 2 MiB boundary.
-- `./bin/arcum-volume-index-integrity-test` — PASS; AEAD-backed encrypted volume index and tamper rejection.
-- `make test-portable` — PASS, exit 0; all configured portable native AArch64 regression binaries and evidence verifiers completed.
-- `git diff --check` — PASS.
-- `x86_64-linux-gnu-gcc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE -Isrc -c src/aead.c` — PASS (x86-64 compile-only; no x86 runtime executed).
+- `make -C zero-core all` — PASS; complete target set builds.
+- `make -C zero-core test-portable` — PASS.
+- `make -C zero-core CC=x86_64-linux-gnu-gcc all` — PASS as a complete x86-64 cross-build; x86 runtime was not executed.
+- Strict `-Werror` compile of `src/probe.c`, `src/seal.c`, `src/redteam.c` — PASS.
+- `make -C integration/zero-process-lifecycle test` — PASS, all 12 scenarios.
+- Same lifecycle suite under ASan/UBSan — PASS, all 12 scenarios.
+- Lifecycle GCC `-fanalyzer` build/run — PASS, all 12 scenarios.
+- `make -C zero-core test` — BLOCKED/INCONCLUSIVE, not PASS. Unprivileged execution cannot run BPF self-check (`EPERM`). Root execution passed through the architecture-aware platform gate, but stopped at the core-dump control because this host routes core dumps through Apport and the expected anonymous-memory core control was inconclusive.
+- No production BPF attachment, `arcum_seal_arm`, broker startup, deployment, or Mini Horizon launch was performed.
 
-The first AArch64 T-092 failure was traced to the binary importing `__recv_chk@GLIBC_2.17`, not `recv`; the original wrapper was therefore never called. The added fortified wrapper corrected the test harness. This was a test portability issue, not evidence of a production RPC defect.
+## Remaining security work
 
-## Limits / next gates
+- Native AArch64 implementations of existing-task blindfolding, syscall injection and foreign BPF-link FD revocation, or a reviewed architecture-neutral replacement.
+- Native AArch64 seccomp policy and KVM guest probe qualification.
+- Authenticated supervisor authority and task-storage/map-FD custody.
+- Complete task/clone/thread lifecycle, group revoke/restart/drain and crash/reboot recovery.
+- Production BPF command policy with valid command-specific owner/non-owner runtime matrix.
+- Measured immutable executable enforcement and atomic whole-group seal/commit.
+- Full privileged regression with conclusive core-dump controls, then disposable guest adversarial qualification.
+- Mini Horizon protected runtime integration remains blocked; Arcum Horizon remains external.
 
-- This validates the configured portable suite on this AArch64 host; it does not replace native x86-64 execution or cross-architecture qualification on other libc/compiler combinations.
-- AES-NI behavior on x86 was not re-run in this pass; the x86 path is guarded but still requires x86 build/runtime regression.
-- ZH-013 advances from PLANNED to PARTIAL, not VALIDATED.
-- ZH-015 remains PARTIAL. Authenticated supervisor authority, production BPF command policy, FD/pin custody, group lifecycle/revocation, full task lifecycle, measured immutable exec, whole-group seal/commit and crash/reboot fail-closed recovery remain open.
-- ADR-0001 remains PROPOSED. Mini Horizon remains unprotected and is not launched through this prototype. Arcum Horizon remains external.
-
-No push, deployment, host arming, or production BPF action was performed.
+ZH-013 remains PARTIAL. ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. No production security claim is advanced by this build qualification.
