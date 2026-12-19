@@ -821,30 +821,41 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(runtime.native_usage().active_reservations, 0);
     assert_eq!(journal.writes.get(), 2);
     assert_eq!(journal.completed.get(), 2);
+    // Leave one independently authorized request at durable start before
+    // the runtime is discarded. An intent without an outcome is not retryable.
+    let pending = submit(&mut runtime, &other_manifest, OTHER_MARKER, 5);
+    assert!(matches!(
+        runtime.start_native_for_resource(&other_manifest, OTHER_MARKER, &target, &pending),
+        Ok(Start::Started(_))
+    ));
+    assert_eq!(journal.writes.get(), 3);
+    assert_eq!(journal.completed.get(), 2);
     drop(runtime);
 
-    // Reopen native storage and confirm the recovered identity against the
-    // terminal row the first runtime actually wrote, rather than seeding it.
-    // This fixture knows the complete journal for the second app (one request).
-    let request = RestoredRequestKey {
+    // The fixture knows the complete journal for the second app: two rows.
+    // Confirm them from one reopened scoped file publication.
+    let requests = [4, 5].map(|request| RestoredRequestKey {
         tenant: other_pin.identity.tenant.clone(),
         client: other_pin.identity.client.clone(),
         deployment_revision: other_pin.deployment_revision,
-        request: nz(4),
-    };
-    let row = format!(
-        "fixture/start/{}/{}/{}/{}",
-        request.tenant.as_str(),
-        request.client.as_str(),
-        request.deployment_revision,
-        request.request,
-    );
+        request: nz(request),
+    });
     let history_at = {
         let flat = Flat::open_scoped(&path, scope, &key).unwrap();
-        let saved = flat.get(row.as_bytes()).unwrap().unwrap();
-        // The row version is the publication generation, not a write count.
-        assert_eq!(saved.version(), flat.generation());
-        assert_eq!(saved.value(), b"fixture-terminal-marker");
+        for (request, stage) in requests.iter().zip([
+            b"fixture-terminal-marker".as_slice(),
+            b"fixture-start-intent".as_slice(),
+        ]) {
+            let row = format!(
+                "fixture/start/{}/{}/{}/{}",
+                request.tenant.as_str(),
+                request.client.as_str(),
+                request.deployment_revision,
+                request.request,
+            );
+            let saved = flat.get(row.as_bytes()).unwrap().unwrap();
+            assert_eq!(saved.value(), stage);
+        }
         publication(stamp(scope, flat.generation()))
     };
     let history = confirm_request_history(
@@ -856,7 +867,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         publication(pins.floor),
         history_at,
         publication(recheck(&path, scope, &key)),
-        Ok([request]),
+        Ok(requests),
     )
     .unwrap();
     let mut restarted = LocalRuntime::with_recovered_task_journal(
@@ -872,7 +883,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     restarted
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
-    {
+    for request in [4, 5] {
         let mut client = restarted.client(&other_manifest, OTHER_MARKER).unwrap();
         let handle = client
             .bind_resource(
@@ -887,20 +898,23 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             client.submit_for_resource(
                 &target,
                 handle,
-                nz(4),
-                CheckedAdd { left: 4, right: 40 },
+                nz(request),
+                CheckedAdd {
+                    left: request,
+                    right: 40
+                },
                 Instant::now() + Duration::from_secs(30),
             ),
             Err(TaskError::Conflict)
         ));
     }
-    assert_eq!(journal.writes.get(), 2);
+    assert_eq!(journal.writes.get(), 3);
     assert_eq!(journal.completed.get(), 2);
-    let fresh = submit(&mut restarted, &other_manifest, OTHER_MARKER, 5);
+    let fresh = submit(&mut restarted, &other_manifest, OTHER_MARKER, 6);
     assert_eq!(
         complete(&mut restarted, &other_manifest, OTHER_MARKER, &fresh),
-        Some(45)
+        Some(46)
     );
-    assert_eq!(journal.writes.get(), 3);
+    assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
 }
