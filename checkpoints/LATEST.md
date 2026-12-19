@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-013
+# Zero-Horizon Checkpoint — ZH-CP-014
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** require nonzero group ID, generation and policy ID in typed task records and verify each zero-field record is denied in disposable Oracle 1017 guests.
-**Stage:** **PARTIAL — typed `task_alloc` rejects zero group ID, generation and policy ID in addition to invalid role/state/permit records; valid inherited child admission passed in three fresh exact Oracle 1017 QEMU boots. Identity authenticity, authority custody, whole-group seal/commit, measured exec and recovery remain open.**
+**Scope:** reconcile disposable typed task-storage re-arm behavior with production `seal.c` map freeze and owner authority; document the map-FD custody gap and required next experiments.
+**Stage:** **DESIGN REVIEW — production `seal.c` freezes its PID/owner maps at arm and remains single-target; the disposable typed probe's user-space re-arm is unauthenticated because map-FD possession permits updates. No production change made; authority model remains unselected.**
 
 ## 1. Repository and isolation state
 
@@ -546,3 +546,30 @@ rewrite them in this prototype. Group-wide atomic seal/commit, cross-task
 permit serialization, measured immutable exec, authenticated supervisor
 custody, production integration and reboot recovery remain open. ZH-015
 remains PARTIAL.
+
+
+## 20. ZH-CP-014 — task-storage authority and map-FD custody review
+
+Read-only inspection of production `zero-core/src/seal.c` confirms that
+`arcum_seal_add_pid()` writes a PID-to-u8 hash entry before arm,
+`g_last_protected_pid` remains a single-target arm precondition, and
+`arcum_seal_arm()` freezes PID, owner and sealed-state maps before publishing
+sealed state. The production path does not implement post-arm dynamic child
+admission or typed task records.
+
+The disposable typed task_alloc probe has a different control model: its
+userspace harness updates the TASK_STORAGE map to seed/re-arm permits. Any
+process holding that map FD can perform those updates. Nonzero identity fields
+are not authenticated. These models cannot be merged directly: production
+freeze blocks user-space re-arm, while the probe's update path is not a
+production authority boundary.
+
+`docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` records three candidate
+models—pre-authorized bounded spawn budget, kernel-mediated authenticated
+Zero admission command, and native Zeromium LSM task records—plus required
+map flag, FD transfer, BPF syscall, replay and lifecycle experiments. No
+option is selected. No production source or runtime state was changed.
+
+ADR-0001 remains PROPOSED. ZH-015 remains PARTIAL. Next: run the disposable
+map writer/FD custody experiments and review the authority model before any
+production integration.

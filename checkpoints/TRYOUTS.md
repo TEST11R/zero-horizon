@@ -411,3 +411,12 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-typed-identity-run-3.serial.log.gz` — SHA256 `0a7b0b59a91d39d0b3d809fe3cebd62d3d9abaa68a7fc2793bb9fb318b5f6b84`.
 - Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: nonzero identity fields are now required by this prototype but are not cryptographically authenticated or bound to a trusted owner. Map-FD holders can still rewrite them. No group-wide atomic seal/commit, cross-task issuance serialization, measured exec or production authority. ZH-015 remains PARTIAL.
+
+
+## ZH-T036 — production task-storage authority / map-FD custody source audit
+
+- Read-only inspection of `zero-core/src/seal.c` confirms production `g_pids_fd` is a PID-to-u8 HASH map, `g_owner_fd` stores owner TGID, `arcum_seal_add_pid()` updates before arm, and `arcum_seal_arm()` freezes PID/owner/sealed maps before publishing sealed state. `g_last_protected_pid` remains a single-target arm precondition.
+- The disposable typed probe uses a separate TASK_STORAGE map and userspace `BPF_MAP_UPDATE_ELEM` for seed/re-arm. Any process holding that FD can update the record; identity fields are not authenticated.
+- Finding: production freeze semantics and probe re-arm semantics are incompatible. Do not copy the probe into production `seal.c` without an authority redesign.
+- Added `docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` with candidate designs and required experiments. No production source or runtime state changed.
+- This is a source/design audit, not a runtime security test. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.

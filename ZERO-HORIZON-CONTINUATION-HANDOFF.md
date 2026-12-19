@@ -509,3 +509,14 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Probe SHA256 `2bdce5c46516d626d780b83601d6a626d7b3e47ffc1b8d8019a363eb0664b1f5`; initramfs SHA256 `a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998`. Captures: ZH-T035 in `checkpoints/TRYOUTS.md`.
 - Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: nonzero identity is not authenticated; map-FD holders can rewrite records. No supervisor custody, group-wide seal/commit, cross-task issuance serialization, measured exec, production integration or reboot recovery. ZH-015 remains PARTIAL.
+
+
+---
+
+## 20. ZH-CP-014 — production authority and map-FD custody review (2026-12-19)
+
+- Read-only audit of `zero-core/src/seal.c`: production uses PID-to-u8 hash plus owner-TGID map; `arcum_seal_add_pid()` is pre-arm; `g_last_protected_pid` is single-target; `arcum_seal_arm()` freezes PID, owner and sealed maps before publishing sealed state.
+- Disposable typed probe uses userspace TASK_STORAGE map updates for seed/re-arm; any map-FD holder can update. These lifecycle models cannot be copied together as-is.
+- Added `docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` with candidate authority models, map flag/FD transfer/BPF syscall experiments and production hard gates.
+- No production code, BPF runtime, arming or deployment changed. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
+- Next: disposable `BPF_F_RDONLY_USER`/map-freeze/FD-custody experiments, then human review of authority model.

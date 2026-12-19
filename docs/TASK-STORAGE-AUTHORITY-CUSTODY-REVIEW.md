@@ -1,0 +1,74 @@
+# ZH-015 — task-storage authority and map-FD custody review
+
+**Status:** DESIGN REVIEW / NOT APPROVED FOR PRODUCTION
+**Date:** 2026-12-19
+**Scope:** reconcile the disposable typed `task_alloc` proof with the current production `zero-core/src/seal.c` authority and arming model.
+
+This review records source facts and candidate designs. It is not a production implementation, security approval, or authorization to change `zero-core/src/seal.c`.
+
+## 1. Source facts from current production `seal.c`
+
+The current production seal path is materially different from the disposable typed task-storage probe:
+
+- `g_pids_fd` is a `BPF_MAP_TYPE_HASH` keyed by a 32-bit PID with a one-byte value. It is created with `BPF_F_RDONLY_PROG`.
+- `g_owner_fd` is a one-entry array containing the owner TGID, also created with `BPF_F_RDONLY_PROG`.
+- `arcum_seal_add_pid(pid)` updates the PID hash before arming and stores the most recent PID in `g_last_protected_pid`.
+- `arcum_seal_arm()` requires `g_last_protected_pid > 0`, verifies that one PID is present, then freezes the PID map, owner map and sealed-state map. It verifies that later user-space updates fail with `EPERM`.
+- The arm path sets the sealed flag only after the map freezes and existing-task blindfold work. The `build_bpf_cmd_deny()` hook also denies link/program/map control commands to non-owner TGIDs after seal.
+- The current API is therefore a pre-arm PID enrollment model with a single `g_last_protected_pid` gate. It does not implement post-arm child admission, typed task records, group ID/generation, or a dynamic supervisor permit protocol.
+
+Do not infer group capability from the existence of the PID hash. The map can hold multiple entries, but the arm precondition and runtime bookkeeping are still single-last-PID oriented.
+
+## 2. Source facts from the disposable probe
+
+The ZH-T033–T035 probe has a separate BTF-typed 32-byte `zh_task_record` and a sleepable BPF LSM `task_alloc` hook. The hook reads group ID, generation, role, lifecycle state, spawn permit and policy ID; it validates nonzero identity, supervisor role, active state and one-shot permit; atomically consumes the permit; and attaches an inherited child record before the child can run.
+
+The probe's current user-space harness still updates the TASK_STORAGE record through `BPF_MAP_UPDATE_ELEM` to seed and re-arm the supervisor. This is intentionally test-only. A process that holds the map FD can perform the same update. The probe does not authenticate the caller, bind identity fields to a trusted owner, or establish safe map-FD custody. Nonzero fields are structural checks, not cryptographic identity.
+
+## 3. The production gap
+
+There are two incompatible lifecycle models today:
+
+1. Production `seal.c`: user-space preloads a PID set, freezes it at arm, and disallows further user-space map updates.
+2. Disposable typed probe: a user-space holder of the TASK_STORAGE map FD can seed and re-arm records after the hook is attached.
+
+The first model cannot dynamically admit new children after the PID map is frozen. The second model cannot be treated as secure authority because map-FD possession is sufficient to mutate permits and identity fields.
+
+Therefore the disposable hook must not be copied into production `seal.c` as-is. It would either lose its re-arm path under map freeze or preserve an unauthenticated post-arm map-update path.
+
+## 4. Candidate authority models (not yet selected)
+
+### A. Pre-authorized bounded spawn budget
+
+Zero seeds a bounded group manifest and spawn budget before arming. After arming, BPF alone consumes budget atomically and writes per-task records. User space cannot mutate the manifest or task records. This avoids a user-space re-arm operation but imposes a fixed admission budget and requires proof that the exact map types accept the intended user-read-only / BPF-writable flags and helpers on each supported kernel.
+
+### B. Zero-owned authenticated admission command
+
+A protected Zero supervisor requests a narrowly scoped admission/re-arm operation through a kernel-mediated interface. The kernel verifies the supervisor identity, group ID, generation, lifecycle state, nonce/replay protection and requested transition before changing task state. A BPF LSM `task_prctl` hook or a native Zeromium LSM interface are candidates, not decisions. Merely checking TGID or possession of a map FD is insufficient unless the trusted supervisor process itself is protected and the threat model explicitly covers its threads and inherited descriptors.
+
+### C. Native Zeromium LSM task records
+
+Move authoritative per-task record ownership into the native kernel LSM layer. `task_alloc` can inherit and validate kernel-owned group metadata, and a dedicated Zero control interface can authorize state transitions. This is the strongest alignment with a kernel-owned authority boundary, but it requires a kernel ABI, locking/lifetime review, task-free/exit handling, fork/clone coverage and a separately qualified control channel.
+
+No option is accepted by this document. The choice must be reviewed against the actual threat model, supported kernels, restart/recovery behavior and Zero's broker isolation requirement.
+
+## 5. Required experiments before choosing
+
+1. On disposable guests only, test whether `BPF_F_RDONLY_USER` is accepted for the exact TASK_STORAGE and group metadata map types. Verify user-space update denial and BPF-side child-record creation separately. Do not infer support from generic map documentation.
+2. Test map freeze semantics independently from `BPF_F_RDONLY_USER` and `BPF_F_RDONLY_PROG`; record which writer classes remain able to update each map.
+3. Test inherited, duplicated and transferred map FDs: fork/exec inheritance, `SCM_RIGHTS`, `/proc/<pid>/fd`, `pidfd_getfd`, and stale descriptors held before arm.
+4. Test BPF syscall policy for owner and non-owner TGIDs, including map update/delete, map ID/FD discovery, program load, link update/detach and BTF discovery after arm.
+5. If a kernel-mediated re-arm command is prototyped, test wrong task, wrong group, stale generation, replayed nonce, duplicate request, concurrent request, revoked supervisor and supervisor restart.
+6. Test task-record creation and cleanup across all supported clone/task-creation paths, PID reuse, namespaces, allocation failure and `task_free`/exit races.
+7. Keep native Zeromium LSM implementation and BPF-only implementation as separate alternatives until the authority model is selected.
+
+## 6. Hard gates
+
+- No production `zero-core/src/seal.c` edits until the authority model is accepted.
+- No production BPF map, hook, arming, service installation or Mini Horizon launch as part of these experiments.
+- No claim that map freeze alone provides dynamic group admission.
+- No claim that nonzero group ID/generation/policy ID authenticates a task.
+- No claim that a map FD is secret or that file-descriptor possession is an adequate authorization check.
+- No Mini Horizon protected-execution claim until group admission, measured exec, descendant policy, recovery and hostile-root acceptance tests pass.
+
+**Current result:** ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. The next implementation slice is a disposable map-writer/FD-custody experiment, not production integration.

@@ -246,3 +246,25 @@ in checkpoints/TRYOUTS.md (ZH-T028).
 This is not proof of exact backing-memory reclamation timing, PID reuse,
 task_free/exit race safety or production lifecycle recovery. ZH-015 remains
 PARTIAL and ADR-0001 remains PROPOSED.
+
+
+## ZH-CP-014 — task-storage authority and map-FD custody review
+
+The current production `zero-core/src/seal.c` remains a pre-arm PID enrollment
+model: `arcum_seal_add_pid()` writes a PID-to-byte entry before arm,
+`g_last_protected_pid` is a single-target gate, and `arcum_seal_arm()` freezes
+the PID, owner and sealed-state maps before publishing the sealed flag. This
+path does not provide post-arm dynamic child admission or typed task records.
+
+The disposable ZH-T033–T035 typed task_alloc probe instead uses a separate
+TASK_STORAGE map and user-space `BPF_MAP_UPDATE_ELEM` to seed/re-arm records.
+Any process holding that map FD can perform those updates. Nonzero identity
+fields are not authenticated. Copying this prototype into production would
+therefore either conflict with production map freeze or introduce an
+unauthenticated post-arm update path.
+
+`docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` records the source facts,
+three candidate authority models (pre-authorized bounded budget,
+kernel-mediated authenticated Zero command, native Zeromium LSM records),
+required disposable experiments and hard gates. No option is selected and no
+production source is changed. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
