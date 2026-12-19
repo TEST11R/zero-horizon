@@ -690,3 +690,30 @@ per-command production policy. The implementation must use valid command-
 specific attributes and separately test legitimate owner operations,
 non-owner denials, unsupported operations, link custody and FD/pin paths.
 ZH-015 remains PARTIAL; Mini Horizon is not yet protected by the prototype.
+
+
+---
+
+## 32. ZH-CP-026 — native AArch64 portable regression (2026-12-19)
+
+The isolated branch now compiles Zero Core's existing software AES path on
+non-x86 architectures without including `cpuid.h` or parsing x86 AES-NI inline
+assembly. CPUID detection and AES-NI key expansion/block encryption remain
+compiled only on x86. On AArch64, the existing software AES implementation is
+used for key expansion and block encryption.
+
+The T-092/T-093 portable RPC test was also corrected for AArch64 glibc: the
+compiled binary imported `__recv_chk`, so `--wrap=recv` did not intercept the
+receive call. A fortified wrapper now forwards to the existing deterministic
+mock. The focused RPC framing test, AEAD-backed volume-index integrity test,
+strict `-Werror` AArch64 compile of `aead.c`, and complete `make test-portable`
+suite passed on `era` (AArch64, GCC 13.3.0). `git diff --check` passed. The guarded
+x86-64 AES-NI path also passed a strict cross-compile with
+`x86_64-linux-gnu-gcc`; this was compile-only, not an x86 runtime test.
+
+This is a native AArch64 portability result, not full multi-architecture
+qualification: x86 runtime regression was not repeated, and other libc/compiler
+combinations remain untested. No production `seal.c`, BPF policy, arming,
+deployment or Mini Horizon integration changed. ZH-013 is PARTIAL; ZH-015
+remains PARTIAL. See `checkpoints/history/ZH-CP-026-2026-12-19.md` and
+ZH-T048 in `checkpoints/TRYOUTS.md`.

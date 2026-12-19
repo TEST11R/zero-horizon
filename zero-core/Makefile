@@ -22,7 +22,7 @@ $(BIN)/arcum-rpc-real-socket-test: tests/rpc-real-socket-test.c src/util.c src/a
 	$(CC) $(CFLAGS) -Isrc -ffunction-sections -fdata-sections -o $@ tests/rpc-real-socket-test.c src/util.c -Wl,--gc-sections
 
 $(BIN)/arcum-rpc-legacy-framing-test: tests/rpc-legacy-framing-test.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -ffunction-sections -fdata-sections -o $@ tests/rpc-legacy-framing-test.c src/util.c -Wl,--gc-sections -Wl,--wrap=connect -Wl,--wrap=send -Wl,--wrap=recv
+	$(CC) $(CFLAGS) -Isrc -ffunction-sections -fdata-sections -o $@ tests/rpc-legacy-framing-test.c src/util.c -Wl,--gc-sections -Wl,--wrap=connect -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=__recv_chk
 
 $(BIN)/arcum-rpc-reply-test: tests/rpc-reply-test.c src/rpc_reply.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/rpc-reply-test.c src/rpc_reply.c

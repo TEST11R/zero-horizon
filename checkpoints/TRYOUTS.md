@@ -604,3 +604,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Inventory:** 36 distinct numeric command values; 8 explicit deny-all branches, 12 selected owner-TGID-only branches, and 16 unmatched commands that reach the default-allow return. `BPF_PROG_RUN` aliases `BPF_PROG_TEST_RUN` and is counted once.
 - **Artifact:** complete command/value/disposition table and interpretation are in section 10 of `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
 - **Limit:** source-level control-flow audit, not runtime exploit proof and not a final policy decision. Every default-allow command still needs a threat/semantics review and valid-attribute owner/non-owner tests. Production source was not changed; no host BPF runtime action occurred.
+
+
+## ZH-T048 — native AArch64 portable-suite regression and fortified recv wrapper
+
+- **Environment:** `era`, native AArch64, GCC 13.3.0.
+- **Finding:** the T-092/T-093 test binary imported `__recv_chk@GLIBC_2.17`; the previous `--wrap=recv` mock did not intercept that fortified entrypoint, so the test failed before its receive mock ran.
+- **Fix:** added `__wrap___recv_chk()` forwarding to the deterministic `__wrap_recv()` fixture and linked the test with `-Wl,--wrap=__recv_chk`.
+- **AArch64 source portability:** guarded CPUID/AES-NI code in `zero-core/src/aead.c` to x86; AArch64 uses the existing software AES key expansion and block implementation.
+- **Results:** strict `-Werror` AArch64 compile of `aead.c` passed; T-092/T-093/T-094 framing test passed; AEAD-backed volume-index integrity/tamper test passed; complete `make test-portable` passed with exit 0; `git diff --check` passed.
+- **x86-64 compile-only:** `x86_64-linux-gnu-gcc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE -Isrc -c src/aead.c` passed; no x86 runtime was executed.
+- **Scope:** portable native AArch64 regression only. No x86 runtime was available in this pass; no production seal/BPF/arming code changed. ZH-013 is PARTIAL and ZH-015 remains PARTIAL.

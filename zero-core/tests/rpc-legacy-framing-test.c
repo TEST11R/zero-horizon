@@ -57,6 +57,12 @@ ssize_t __wrap_recv(int fd,void *out,size_t max,int flags) {
     memcpy(out,msg,n);
     return (ssize_t)n;
 }
+/* AArch64 glibc may lower recv() to the fortified __recv_chk() entrypoint.
+ * Keep the same deterministic mock semantics when that ABI is selected. */
+ssize_t __wrap___recv_chk(int fd,void *out,size_t max,int flags,size_t buflen) {
+    (void)buflen; /* The mock owns an allocation at least max bytes long. */
+    return __wrap_recv(fd,out,max,flags);
+}
 #define CHECK(x,msg) do{if(!(x)){fprintf(stderr,"FAIL T-092/T-093 %s case=%d line=%d errno=%d\n",msg,scenario,__LINE__,errno);return 1;}}while(0)
 static int attempt(int which,int expect_good) {
     scenario=which;send_calls=0;recv_calls=0;recv_total=0;
