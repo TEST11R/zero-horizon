@@ -246,7 +246,7 @@ deny-all commands remain denied for both owner and non-owner tasks.
 | Current disposition after seal | Count | Commands |
 |---|---:|---|
 | Explicit deny-all | 8 | MAP_UPDATE_ELEM, MAP_DELETE_ELEM, PROG_LOAD, PROG_ATTACH, PROG_DETACH, LINK_CREATE, LINK_UPDATE, LINK_DETACH |
-| Owner-TGID only | 28 | Every other distinct UAPI `enum bpf_cmd` value in the reviewed 36-command header |
+| Exact owner-pid_tgid only | 28 | Every other distinct UAPI `enum bpf_cmd` value in the reviewed 36-command header |
 | Unrestricted default allow | **0** | None |
 
 The new default path is `I_JA(1)` at instruction 31, targeting the existing

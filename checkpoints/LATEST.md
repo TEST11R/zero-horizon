@@ -1,44 +1,41 @@
-# Zero-Horizon Checkpoint — ZH-CP-028
+# Zero-Horizon Checkpoint — ZH-CP-029
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Isolated worktree:** `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`
 **Branch:** `work/zero-lifecycle-b5a2fe6`
-**Parent:** ZH-CP-027 (`e6fb950`)
-**Scope:** production BPF command default-deny mediation and protected-process group revocation/restart prototype coverage.
+**Parent:** ZH-CP-028 (`9143d58`)
+**Scope:** exact owner-thread identity for production BPF command mediation.
 
 ## Result
 
-**PARTIAL — source-level BPF default-allow gap closed; group revocation/restart prototype gains a new tested scenario. Production BPF bytecode has not yet been loaded or exercised in a disposable guest after this change.**
+**PARTIAL — production BPF command mediation now binds to an exact `pid_tgid` rather than TGID alone. Source checks and full AArch64/x86-64 builds pass; production bytecode runtime qualification remains open.**
 
 ## Changes
 
-- `zero-core/src/seal.c::build_bpf_cmd_deny()` now routes every unmatched BPF command through the existing owner-TGID lookup instead of unconditional allow. The eight existing explicit deny-all commands remain denied for everyone. Current source disposition: 8 deny-all, 28 owner-TGID-mediated, 0 unrestricted default-allow.
-- Correctly expanded the raw BPF instruction layout to retain a reachable allow return for unsealed operations and owner matches. The unmatched branch skips that allow block and targets the owner check; owner-match jumps to the explicit `R0=0` allow return. The final program is 49 instructions.
-- Added `zero-core/scripts/check-bpf-command-custody.py`, integrated into `make all` and `make test-portable`. It parses the actual instruction sequence, checks all explicit command branches, computes branch destinations, verifies the unmatched path reaches the owner lookup, verifies owner-match reaches the explicit allow return, and checks the eight deny-all command destinations.
-- Extended the non-production lifecycle suite with active two-member group abort, SIGKILL revocation, pidfd reaping, failed-closed state latch, teardown, new-generation startup and stale-reference rejection.
-- Updated `docs/BPF-COMMAND-CUSTODY-REVIEW.md`, `MILESTONES.md`, `checkpoints/TRYOUTS.md` and this handoff.
+- Added a dedicated `BPF_MAP_TYPE_ARRAY` owner map with a 4-byte key and 8-byte value. It stores the complete `((uint64_t)tgid << 32) | tid` identity.
+- `build_bpf_cmd_deny()` now compares the full 64-bit value returned by `bpf_get_current_pid_tgid()` against the 64-bit map value. It no longer shifts to TGID or loads a 32-bit owner value. Sibling threads in the same process do not inherit BPF command authority.
+- The exact owner map is created and seeded before the command hook is attached, then frozen before `sealed=1` is published.
+- Added checked `current_pid_tgid()` acquisition. The owner identity is captured once at `arcum_seal_init()`; `arcum_seal_arm()` verifies it is running on the same thread before revocation or arming side effects. A different thread fails closed before `sealed=1` publication.
+- The existing 4-byte TGID map remains for file/bpffs and other LSM hooks; only BPF command mediation uses the new exact-thread map.
+- Extended the static checker to require the 8-byte map, full-width load/compare, frozen map, init-to-arm thread continuity and pre-side-effect guard.
 
 ## Verification
 
 Environment: `era`, AArch64, GCC 13.3.0.
 
-- `python3 zero-core/scripts/check-bpf-command-custody.py` — PASS: 8 explicit deny-all, 28 owner-mediated, 0 default-allow; all jump destinations checked.
-- `cc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE -Isrc -c zero-core/src/seal.c` — PASS.
-- `make -C zero-core all` — PASS, full AArch64 target set built.
-- `make -C zero-core test-portable` — PASS; all configured portable regressions and evidence verifiers completed. Existing compiler warnings in legacy test sources remain; they did not fail the suite.
-- `make -C zero-core CC=x86_64-linux-gnu-gcc all` — PASS, complete x86-64 cross-build only; no x86 runtime execution.
-- `make -C integration/zero-process-lifecycle clean test` — PASS, all 13 scenarios.
-- Same 13 lifecycle scenarios under ASan/UBSan — PASS.
-- Lifecycle GCC `-fanalyzer` build/run — PASS, all 13 scenarios.
-- `git diff --check` — PASS.
+- Static BPF instruction-flow checker — PASS: 8 explicit deny-all, 28 exact-pid_tgid owner-mediated, 0 unrestricted default-allow; all command branches and jump targets checked.
+- Strict AArch64 `seal.c` compile with `-Wall -Wextra -Werror` — PASS.
+- Strict x86-64 cross-compile of `seal.c` with `x86_64-linux-gnu-gcc` — PASS.
+- Full AArch64 `make all` — PASS.
+- Full AArch64 `make test-portable` — PASS.
+- Full x86-64 `make CC=x86_64-linux-gnu-gcc all` — PASS, compile-only; no x86 runtime was executed.
+- The portable suite still emits pre-existing warnings in legacy test sources (redefined `_GNU_SOURCE`, path truncation diagnostics and ignored test-fixture writes); no test failed.
 
-## Security interpretation and limits
+## Evidence boundary
 
-The production command hook no longer has an unrestricted default-allow path for non-owner tasks. This does not establish authenticated authority: the owner map still stores a TGID derived from the broker process, not a cryptographically authenticated kernel principal. Same-process thread identity, owner-thread death/restart, broker compromise, all FD duplication/pin routes, and command-specific safe owner semantics remain open. Eight commands remain explicitly denied even to the owner; the other 28 are owner-mediated, not yet approved one by one for all valid attributes.
+ZH-T044 previously proved the disposable candidate's exact-pid_tgid guard denies a sibling thread sharing the owner TGID, and denied all tested non-owner BPF operations across three fresh exact Oracle 1017 QEMU boots. CP-029 applies the same exact identity concept to production source, but that prior candidate evidence is not production-bytecode verifier evidence.
 
-The static checker is a source/instruction-flow regression guard, not the kernel BPF verifier. The separate CP-024/T-046 disposable candidate denied all 36 command IDs to a non-owner in three fresh Oracle 1017 QEMU boots, but that is not the production bytecode. The changed production bytecode still needs exact-kernel verifier/load/attach and valid-attribute owner/non-owner runtime tests in a disposable guest. No BPF program was attached and no production arming was performed in this pass.
+The changed production BPF program has not been loaded or attached in a disposable guest after CP-028/CP-029. Valid-attribute owner/non-owner tests for all 28 owner-mediated command IDs, production BPF verifier acceptance, and exact-kernel runtime tests remain open. The owner thread is a local broker thread identity, not an authenticated principal against a hostile root. The existing TGID map remains for other hooks. AArch64 production sealing remains unsupported and fail-closed; no host arming or deployment was performed.
 
-The new lifecycle test is userspace prototype evidence only. It proves the manager's SIGKILL/pidfd cleanup and generation invalidation behavior for the tested two-member group; it does not revoke kernel task-storage records, authenticate supervisor authority, or implement production group lifecycle.
-
-ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. Mini Horizon protected execution remains blocked. AArch64 production sealing remains unsupported and fail-closed. No push, deployment, host arming or Mini Horizon launch was performed.
+ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. Mini Horizon protected execution remains blocked. No push or deployment was performed.

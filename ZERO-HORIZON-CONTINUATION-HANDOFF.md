@@ -773,3 +773,28 @@ still identified by broker TGID, not authenticated kernel authority. The new
 revocation scenario is userspace prototype evidence only. ZH-015 remains
 PARTIAL; Mini Horizon protected execution remains blocked; AArch64 production
 sealing remains unsupported and fail-closed. See CP-028 and ZH-T050/T051.
+
+
+---
+
+## 34. ZH-CP-029 — exact owner-thread BPF command custody (2026-12-19)
+
+The production BPF command guard now uses a dedicated frozen 8-byte owner
+`pid_tgid` map. It compares the complete value from
+`bpf_get_current_pid_tgid()` rather than the TGID high word, so a sibling
+thread in the same process does not inherit BPF command authority. The owner
+identity is captured at `arcum_seal_init()`; `arcum_seal_arm()` checks the
+calling thread still matches before revocation or arming side effects. The
+separate 4-byte TGID map remains for file/bpffs and other LSM hooks.
+
+The static command-policy checker now verifies the 8-byte map, full-width
+load/compare, branch targets, default owner path, owner-match allow path,
+map-freeze-before-sealed ordering and init-to-arm thread continuity. Strict
+AArch64 and x86-64 `seal.c` compiles passed; full AArch64 `make all` and
+`make test-portable` passed; full x86-64 cross-build passed compile-only.
+
+The production bytecode has not been loaded/attached in a disposable guest
+after this change. ZH-T044's exact-pid_tgid candidate runtime result is
+analogous, not production verifier evidence. Valid-attribute owner/non-owner
+tests and authenticated supervisor authority remain open. ZH-015 remains
+PARTIAL; AArch64 production sealing remains unsupported and fail-closed.

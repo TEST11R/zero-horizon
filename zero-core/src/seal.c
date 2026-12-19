@@ -212,6 +212,8 @@ struct bpf_raw_insn {
 static int g_sealed_fd = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: sealed flag */
 static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_owner_fd  = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: owner tgid */
+static int g_owner_tid_fd = -1; /* BPF_MAP_TYPE_ARRAY, 1 entry: exact owner pid_tgid for bpf(2) */
+static uint64_t g_owner_pid_tgid; /* initialized once; arm must run on the same thread */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
 static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
 /* Every LSM link this process created. Closing the fd drops the hook
@@ -282,6 +284,20 @@ static int bpf_map_update(int fd, const void *key, const void *val, uint64_t fla
 static int bpf_map_freeze(int fd) {
     struct { uint32_t map_fd; } attr = {.map_fd = (uint32_t)fd};
     return (int)sys_bpf(BPF_MAP_FREEZE, &attr, sizeof attr);
+}
+
+static int current_pid_tgid(uint64_t *out) {
+    long tid;
+    pid_t tgid;
+    if (!out) { errno = EINVAL; return -1; }
+    tgid = getpid();
+    tid = syscall(SYS_gettid);
+    if (tgid <= 0 || tid <= 0) {
+        if (tid >= 0) errno = EINVAL;
+        return -1;
+    }
+    *out = ((uint64_t)(uint32_t)tgid << 32) | (uint32_t)tid;
+    return 0;
 }
 
 static int bpf_map_lookup(int fd, const void *key, void *val) {
@@ -603,11 +619,11 @@ static int build_sealed_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
 /* Eight explicitly forbidden mutation/link commands are denied for every
  * task once sealed. Every other BPF command must pass the owner-TGID check;
  * there is no default-allow command path. The owner check starts at insn 34
- * and deny is insn 47. Do not insert instructions without recomputing jumps. */
+ * and deny is insn 46. Do not insert instructions without recomputing jumps. */
 static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
-                              int sealed_fd, int owner_fd) {
+                              int sealed_fd, int owner_tid_fd) {
     int n = 0;
-    if (max < 49) return -1;
+    if (max < 48) return -1;
     out[n++] = I_LDX_W(R6, R1, 0);
     out[n++] = I_MOV32_IMM(R0, 0);
     out[n++] = I_STX_W(R10, R0, -4);
@@ -619,14 +635,14 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_JEQ_IMM(R0, 0, 23);             /* 8 → 32 (unsealed allow) */
     out[n++] = I_LDX_W(R0, R0, 0);
     out[n++] = I_JNE_IMM(R0, 1, 21);            /* 10 → 32 (unsealed allow) */
-    out[n++] = I_JEQ_IMM(R6, 34, 35);            /* BPF_LINK_DETACH → 47 */
-    out[n++] = I_JEQ_IMM(R6, 29, 34);            /* BPF_LINK_UPDATE → 47 */
-    out[n++] = I_JEQ_IMM(R6, 28, 33);            /* BPF_LINK_CREATE → 47 */
-    out[n++] = I_JEQ_IMM(R6, 9, 32);             /* BPF_PROG_DETACH → 47 */
-    out[n++] = I_JEQ_IMM(R6, 5, 31);             /* BPF_PROG_LOAD → 47 */
-    out[n++] = I_JEQ_IMM(R6, 2, 30);             /* BPF_MAP_UPDATE_ELEM → 47 */
-    out[n++] = I_JEQ_IMM(R6, 3, 29);             /* BPF_MAP_DELETE_ELEM → 47 */
-    out[n++] = I_JEQ_IMM(R6, 8, 28);             /* BPF_PROG_ATTACH → 47 */
+    out[n++] = I_JEQ_IMM(R6, 34, 34);            /* BPF_LINK_DETACH → 46 */
+    out[n++] = I_JEQ_IMM(R6, 29, 33);            /* BPF_LINK_UPDATE → 46 */
+    out[n++] = I_JEQ_IMM(R6, 28, 32);            /* BPF_LINK_CREATE → 46 */
+    out[n++] = I_JEQ_IMM(R6, 9, 31);             /* BPF_PROG_DETACH → 46 */
+    out[n++] = I_JEQ_IMM(R6, 5, 30);             /* BPF_PROG_LOAD → 46 */
+    out[n++] = I_JEQ_IMM(R6, 2, 29);             /* BPF_MAP_UPDATE_ELEM → 46 */
+    out[n++] = I_JEQ_IMM(R6, 3, 28);             /* BPF_MAP_DELETE_ELEM → 46 */
+    out[n++] = I_JEQ_IMM(R6, 8, 27);             /* BPF_PROG_ATTACH → 46 */
     out[n++] = I_JEQ_IMM(R6, 1, 14);             /* BPF_MAP_LOOKUP_ELEM → 34 */
     out[n++] = I_JEQ_IMM(R6, 4, 13);             /* BPF_MAP_GET_NEXT_KEY → 34 */
     out[n++] = I_JEQ_IMM(R6, 7, 12);             /* BPF_OBJ_GET → 34 */
@@ -643,19 +659,19 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_IMM(R0, 0);               /* 32 unsealed/owner allow */
     out[n++] = I_EXIT();                         /* 33 allow */
     out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 34 */
-    out[n++] = I_RSH64_IMM(R0, 32);
+    /* Compare the full pid_tgid; sibling threads do not inherit authority. */
     out[n++] = I_MOV64_REG(R7, R0);
     out[n++] = I_MOV32_IMM(R0, 0);
     out[n++] = I_STX_W(R10, R0, -4);
-    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);
+    out[n++] = I_LD_MAP_FD_LO(R1, owner_tid_fd);
     out[n++] = I_LD_MAP_FD_HI();
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 44 → 47 */
-    out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JEQ_REG(R0, R7, -15);           /* 46 → 32: set allow return */
-    out[n++] = I_MOV64_IMM(R0, -1);              /* 47 */
+    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 43 → 46 */
+    out[n++] = I_LDX_DW(R0, R0, 0);
+    out[n++] = I_JEQ_REG(R0, R7, -14);           /* 45 → 32: set allow return */
+    out[n++] = I_MOV64_IMM(R0, -1);              /* 46 */
     out[n++] = I_EXIT();
     return n;
 }
@@ -819,7 +835,7 @@ static int remember_link(int fd, const char *pin_name) {
 
 static int attach_sealed_hook(int btf_id, const char *name, const char *pin, int bpf_cmd) {
     struct bpf_raw_insn ins[64];
-    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_fd)
+    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_tid_fd)
                     : build_sealed_deny(ins, 64, g_sealed_fd);
     if (n < 0) return -1;
     int prog = bpf_prog_load_lsm(ins, n, btf_id, name, 1);
@@ -990,6 +1006,24 @@ int arcum_seal_init(void) {
         uint32_t owner = (uint32_t)getpid();
         if (owner == 0 || bpf_map_update(g_owner_fd, &key, &owner, 0) != 0) {
             fprintf(stderr, "arcum-seal: owner tgid: %s\n", strerror(errno));
+            return -1;
+        }
+    }
+    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG);
+    if (g_owner_tid_fd < 0) {
+        fprintf(stderr, "arcum-seal: owner pid_tgid map create: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        const uint32_t key = 0;
+        uint64_t owner;
+        if (current_pid_tgid(&owner) != 0) {
+            fprintf(stderr, "arcum-seal: cannot identify owner thread: %s\n", strerror(errno));
+            return -1;
+        }
+        g_owner_pid_tgid = owner;
+        if (bpf_map_update(g_owner_tid_fd, &key, &owner, 0) != 0) {
+            fprintf(stderr, "arcum-seal: owner pid_tgid: %s\n", strerror(errno));
             return -1;
         }
     }
@@ -1571,9 +1605,16 @@ static int revoke_foreign_bpf_links(void) {
 #endif
 
 int arcum_seal_arm(void) {
-    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_nowned != SEAL_LINK_COUNT ||
+    uint64_t current_owner;
+    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_owner_tid_fd < 0 ||
+        g_nowned != SEAL_LINK_COUNT ||
         g_ptrace_link < 0 || g_kill_link < 0 || g_last_protected_pid <= 0) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
+        return -1;
+    }
+    if (current_pid_tgid(&current_owner) != 0 || current_owner != g_owner_pid_tgid) {
+        errno = EPERM;
+        fprintf(stderr, "arcum-seal: arm must run on the original owner thread\n");
         return -1;
     }
     /* Revoke pre-held link fds and blind pidfd_open before sealed=1.
@@ -1612,6 +1653,18 @@ int arcum_seal_arm(void) {
         uint32_t owner = (uint32_t)getpid();
         if (bpf_map_update(g_owner_fd, &key, &owner, 0) == 0 || errno != EPERM) {
             fprintf(stderr, "arcum-seal: owner map was not sealed against updates\n");
+            return -1;
+        }
+    }
+    if (bpf_map_freeze(g_owner_tid_fd) != 0) {
+        fprintf(stderr, "arcum-seal: freeze owner pid_tgid map: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        const uint32_t key = 0;
+        uint64_t owner = current_owner;
+        if (bpf_map_update(g_owner_tid_fd, &key, &owner, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "arcum-seal: owner pid_tgid map was not sealed against updates\n");
             return -1;
         }
     }

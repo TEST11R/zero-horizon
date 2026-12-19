@@ -642,3 +642,12 @@ A test execution and a security result are different claims. A missing prerequis
 - After teardown, a new generation starts successfully. References from both prior-generation members are rejected with ESTALE while the new member reference validates and its workload executes after a fresh group commit.
 - Native strict lifecycle suite: all 13 scenarios PASS. ASan/UBSan: all 13 PASS. GCC `-fanalyzer`: all 13 PASS.
 - **Limit:** userspace lifecycle prototype only; no kernel TASK_STORAGE record revocation, authenticated supervisor, production group API or hostile-root qualification.
+
+
+## ZH-T052 — exact owner pid_tgid for production BPF command mediation (2026-12-19)
+
+- Added a dedicated 8-byte BPF array value for the full `bpf_get_current_pid_tgid()` identity. Production `build_bpf_cmd_deny()` compares the full 64-bit value and does not shift to TGID; sibling threads in the same process do not inherit BPF command authority.
+- The map is created/seeded before hook attachment and frozen before `sealed=1`. The owner identity is captured during `arcum_seal_init()`; `arcum_seal_arm()` rejects a different calling thread before revocation/arming side effects. The existing TGID map remains for other hooks.
+- Static source checker verifies map size, full-width load/compare, command branch destinations, default owner route, owner match allow route, map freeze ordering and init-to-arm thread continuity.
+- Strict AArch64 and x86-64 cross-compile of `seal.c` passed; full AArch64 `make all` and `make test-portable` passed; full x86-64 cross-build passed (compile-only).
+- **Limit:** production bytecode has not yet been loaded/attached in a disposable guest after this change. ZH-T044's exact-pid_tgid candidate test (including sibling-thread denial) is analogous evidence, not production verifier/runtime evidence. Authenticated principal authority and valid-attribute per-command matrix remain open.
