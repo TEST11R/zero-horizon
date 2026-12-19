@@ -6,7 +6,7 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-025; CP-024 implementation/evidence commit `bac617150178fa7c6fe48ed0d5376551bc372f64` plus CP-025 production command disposition source matrix; local only, not pushed
+**Latest local lifecycle checkpoint:** ZH-CP-025; CP-024 implementation/evidence commit `bac617150178fa7c6fe48ed0d5376551bc372f64`; CP-025 source-review commit `e4dfb19db495e44b6b723115f84d9a23c59b2f3b`; local only, not pushed
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
 **Current lifecycle work:** ZH-CP-024 implementation/evidence commit `bac617150178fa7c6fe48ed0d5376551bc372f64` tests all 36 distinct UAPI `bpf_cmd` values against the disposable non-owner candidate guard; three fresh Oracle 1017 QEMU boots and final static/regression checks passed; production policy unchanged; local only, not pushed
 

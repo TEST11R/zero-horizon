@@ -6,6 +6,7 @@
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
 **CP-024 implementation/evidence commit:** `bac617150178fa7c6fe48ed0d5376551bc372f64` (local only; not pushed)
+**CP-025 source-review commit:** `e4dfb19db495e44b6b723115f84d9a23c59b2f3b` (local only; not pushed)
 **Scope:** maintain complete candidate BPF command coverage and record the current production command disposition for all 36 distinct UAPI values.
 **Stage:** **PARTIAL — CP-024's disposable candidate guard denies all 36 distinct UAPI `bpf_cmd` values to a pre-existing non-owner across three fresh exact Oracle 1017 QEMU boots, with a build-time enum/table drift checker. CP-025 documents production source control flow: 8 explicit deny-all commands, 12 owner-TGID-only commands, and 16 default-allow commands. Production policy is unchanged; authenticated authority, valid owner/non-owner operation coverage and group lifecycle remain open.**
 
