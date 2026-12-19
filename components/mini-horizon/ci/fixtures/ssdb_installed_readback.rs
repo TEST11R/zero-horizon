@@ -2,12 +2,12 @@
 //! are fixtures, not a production registry schema or authenticated app.
 use mini_horizon_v2::{
     bootstrap::{
-        InstalledPublication, InstalledRowRead, InstalledRowState, Manifest, RegistrationView,
-        VerifiedApp, confirm_installed_row,
+        confirm_installed_row, InstalledPublication, InstalledRowRead, InstalledRowState, Manifest,
+        RegistrationView, VerifiedApp,
     },
     contracts::{ClientDescriptor, ClientId, PublisherId, TenantId, Version},
 };
-use ssdb_storage::{Flat, FlatKey, Identity, Mutation, RequestId, Scope, commit_once, provision};
+use ssdb_storage::{commit_once, provision, Flat, FlatKey, Identity, Mutation, RequestId, Scope};
 use std::{
     num::{NonZeroU32, NonZeroU64},
     path::Path,
@@ -150,15 +150,13 @@ fn native_installed_readback_joins_exact_active_row_and_rejects_retirement_race(
     let mut wrong = pin.clone();
     wrong.deployment_revision = nz(8);
     assert!(read(&path, scope, &key, &wrong).is_none());
-    assert!(
-        confirm_installed_row(
-            &wrong,
-            floor,
-            read(&path, scope, &key, &pin).unwrap(),
-            floor
-        )
-        .is_err()
-    );
+    assert!(confirm_installed_row(
+        &wrong,
+        floor,
+        read(&path, scope, &key, &pin).unwrap(),
+        floor
+    )
+    .is_err());
     wrong = pin.clone();
     wrong.identity.publisher = PublisherId::new("fixture.unrelated").unwrap();
     assert!(read(&path, scope, &key, &wrong).is_none());
@@ -177,26 +175,22 @@ fn native_installed_readback_joins_exact_active_row_and_rejects_retirement_race(
     assert!(read(&path, scope, &key, &wrong).is_none());
     let mut newer_floor = floor;
     newer_floor.generation = nz(2);
-    assert!(
-        confirm_installed_row(
-            &pin,
-            newer_floor,
-            read(&path, scope, &key, &pin).unwrap(),
-            floor
-        )
-        .is_err()
-    );
+    assert!(confirm_installed_row(
+        &pin,
+        newer_floor,
+        read(&path, scope, &key, &pin).unwrap(),
+        floor
+    )
+    .is_err());
     let mut other_epoch = floor;
     other_epoch.epoch = nz(2);
-    assert!(
-        confirm_installed_row(
-            &pin,
-            other_epoch,
-            read(&path, scope, &key, &pin).unwrap(),
-            floor
-        )
-        .is_err()
-    );
+    assert!(confirm_installed_row(
+        &pin,
+        other_epoch,
+        read(&path, scope, &key, &pin).unwrap(),
+        floor
+    )
+    .is_err());
 
     // Unrelated publication does not change the exact app row's version.
     assert_eq!(
@@ -262,8 +256,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         native_host::{HostCapacity, NativeHost},
         recovery::RecoveryPublication,
         tasks::{
-            CheckedAdd, NativeTaskJournal, NativeTerminalOutcome, RestoredRequestKey, Start,
-            TaskError, TaskJournalError, TaskState, Ticket, confirm_request_history,
+            confirm_request_history, CheckedAdd, NativeTaskJournal, NativeTerminalOutcome,
+            RestoredRequestKey, Start, TaskError, TaskJournalError, TaskState, Ticket,
         },
     };
     use std::{
@@ -610,7 +604,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     )
     .unwrap();
     let tenant = &pin.identity.tenant;
-    {
+    let configure = |runtime: &mut LocalRuntime<'_>| {
         let (catalogue, bindings) = runtime.configure();
         catalogue
             .register_capability(
@@ -629,7 +623,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
                     id: provider.clone(),
                     implementation_version: manifest.client.manifest_version,
                     capability: capability.clone(),
-                    supports: versions,
+                    supports: versions.clone(),
                 },
             )
             .unwrap();
@@ -648,7 +642,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         bindings
             .require_resource(tenant, &capability, &operation)
             .unwrap();
-    }
+    };
+    configure(&mut runtime);
     assert_eq!(
         runtime
             .attach_installed_client(MARKER, manifest.clone(), &pin)
@@ -671,11 +666,9 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     ));
     assert_eq!((reader.reads.get(), reader.fences.get()), (2, 1));
     reader.cutoff.set(future());
-    assert!(
-        runtime
-            .client_for_pinned_deployment(&manifest, MARKER, &pin)
-            .is_ok()
-    );
+    assert!(runtime
+        .client_for_pinned_deployment(&manifest, MARKER, &pin)
+        .is_ok());
     assert_eq!((reader.reads.get(), reader.fences.get()), (3, 2));
 
     assert_eq!(grants.uses.get(), 0, "registration is not a grant");
@@ -828,4 +821,86 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(runtime.native_usage().active_reservations, 0);
     assert_eq!(journal.writes.get(), 2);
     assert_eq!(journal.completed.get(), 2);
+    drop(runtime);
+
+    // Reopen native storage and confirm the recovered identity against the
+    // terminal row the first runtime actually wrote, rather than seeding it.
+    // This fixture knows the complete journal for the second app (one request).
+    let request = RestoredRequestKey {
+        tenant: other_pin.identity.tenant.clone(),
+        client: other_pin.identity.client.clone(),
+        deployment_revision: other_pin.deployment_revision,
+        request: nz(4),
+    };
+    let row = format!(
+        "fixture/start/{}/{}/{}/{}",
+        request.tenant.as_str(),
+        request.client.as_str(),
+        request.deployment_revision,
+        request.request,
+    );
+    let history_at = {
+        let flat = Flat::open_scoped(&path, scope, &key).unwrap();
+        let saved = flat.get(row.as_bytes()).unwrap().unwrap();
+        // The row version is the publication generation, not a write count.
+        assert_eq!(saved.version(), flat.generation());
+        assert_eq!(saved.value(), b"fixture-terminal-marker");
+        publication(stamp(scope, flat.generation()))
+    };
+    let history = confirm_request_history(
+        (
+            &other_pin.identity.tenant,
+            &other_pin.identity.client,
+            other_pin.deployment_revision,
+        ),
+        publication(pins.floor),
+        history_at,
+        publication(recheck(&path, scope, &key)),
+        Ok([request]),
+    )
+    .unwrap();
+    let mut restarted = LocalRuntime::with_recovered_task_journal(
+        &verifier,
+        &grants,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [history],
+        &journal,
+    )
+    .unwrap();
+    configure(&mut restarted);
+    restarted
+        .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
+        .unwrap();
+    {
+        let mut client = restarted.client(&other_manifest, OTHER_MARKER).unwrap();
+        let handle = client
+            .bind_resource(
+                BindRequest {
+                    capability: &capability,
+                    operation: &operation,
+                },
+                target.clone(),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.submit_for_resource(
+                &target,
+                handle,
+                nz(4),
+                CheckedAdd { left: 4, right: 40 },
+                Instant::now() + Duration::from_secs(30),
+            ),
+            Err(TaskError::Conflict)
+        ));
+    }
+    assert_eq!(journal.writes.get(), 2);
+    assert_eq!(journal.completed.get(), 2);
+    let fresh = submit(&mut restarted, &other_manifest, OTHER_MARKER, 5);
+    assert_eq!(
+        complete(&mut restarted, &other_manifest, OTHER_MARKER, &fresh),
+        Some(45)
+    );
+    assert_eq!(journal.writes.get(), 3);
+    assert_eq!(journal.completed.get(), 3);
 }
