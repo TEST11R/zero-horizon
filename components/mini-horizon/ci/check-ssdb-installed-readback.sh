@@ -48,7 +48,8 @@ PYTEST
 )
 for name in \
     native_installed_readback_joins_exact_active_row_and_rejects_retirement_race \
-    native_installed_readback_public_adapter_denies_after_real_retirement
+    native_installed_readback_public_adapter_denies_after_real_retirement \
+    controller_withdrawal_survives_file_reopen_without_accepting_old_approval
 do
     V2_CHECKED_ADD_CLIENT_FIXTURE="$lab/horizon-target/debug/examples/checked_add_client_fixture" \
         "$binary" "$name" --exact > "$lab/test.log" 2>&1 || {

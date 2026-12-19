@@ -939,3 +939,107 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
 }
+
+#[test]
+fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
+    use mini_horizon_v2::{
+        bootstrap::{BootstrapError, InstalledReadScope},
+        install_approval::{InstallApproval, InstallApprovalError},
+    };
+    use std::time::{Duration, Instant};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("controller-approvals");
+    let identity = Identity {
+        building: [71; 16],
+        flat: [72; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    provision(&path, identity, &key).unwrap();
+    let registration = registration();
+    // Distinct fixture application store coordinates. A controller row
+    // cannot provide its own approval floor just by being read.
+    let floor = InstalledPublication {
+        building: [61; 16],
+        rack: [62; 16],
+        epoch: nz(1),
+        generation: nz(4),
+    };
+    let approval = InstallApproval::initial(registration.clone(), floor).unwrap();
+    let active = approval.encode_record();
+    let row = b"controller/fixture.tenant/fixture.app";
+    assert_eq!(
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([1; 16]),
+            &[Mutation::CompareAndSet {
+                key: row,
+                expected_version: None,
+                value: &active,
+            }]
+        )
+        .unwrap(),
+        1,
+    );
+    let withdrawn = approval.withdraw(nz(1)).unwrap();
+    let retired = withdrawn.encode_record();
+    assert_eq!(
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([2; 16]),
+            &[Mutation::CompareAndSet {
+                key: row,
+                expected_version: Some(1),
+                value: &retired,
+            }]
+        )
+        .unwrap(),
+        2,
+    );
+    assert!(commit_once(
+        &path,
+        scope,
+        &key,
+        RequestId([3; 16]),
+        &[Mutation::CompareAndSet {
+            key: row,
+            expected_version: Some(1),
+            value: &active,
+        }]
+    )
+    .is_err());
+    let disk = {
+        let file = Flat::open_scoped(&path, scope, &key).unwrap();
+        assert_eq!(file.generation(), 2);
+        file.get(row).unwrap().unwrap().value().to_vec()
+    };
+
+    let reopened =
+        InstallApproval::reopen_record(&disk, nz(2), registration.clone(), floor).unwrap();
+    assert_eq!(reopened, withdrawn);
+    assert_eq!(
+        InstallApproval::reopen_record(&active, nz(2), registration.clone(), floor),
+        Err(InstallApprovalError::RecordMismatch),
+        "the prior authenticated bytes are not the committed current record",
+    );
+    let now = Instant::now();
+    let lookup = InstalledReadScope {
+        identity: &registration.identity,
+        manifest_version: registration.manifest_version,
+        manifest_fingerprint: registration.manifest_fingerprint,
+        deadline: now + Duration::from_secs(2),
+    };
+    assert!(matches!(
+        reopened.pin(&lookup, lookup.deadline),
+        Err(BootstrapError::Denied)
+    ));
+    assert_eq!(
+        reopened.advance(nz(2), registration, floor),
+        Err(InstallApprovalError::StaleInstallation),
+    );
+}

@@ -10,12 +10,15 @@ use crate::bootstrap::{
 };
 use std::{num::NonZeroU64, time::Instant};
 
+const RECORD_TAG: &[u8; 8] = b"MHIP0001";
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum InstallApprovalError {
     StaleControllerRevision,
     ChangedIdentity,
     StaleInstallation,
     InvalidPublication,
+    RecordMismatch,
     AlreadyWithdrawn,
     RevisionExhausted,
 }
@@ -105,6 +108,59 @@ impl InstallApproval {
             active: false,
             ..self.clone()
         })
+    }
+
+    /// Encode a controller record for a trusted compare-and-write store.
+    /// The bytes contain no bearer proof, key, or operation grant.
+    pub fn encode_record(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(RECORD_TAG);
+        bytes.push(u8::from(self.active));
+        bytes.extend_from_slice(&self.controller_revision.get().to_be_bytes());
+        bytes.extend_from_slice(&self.registration.deployment_revision.get().to_be_bytes());
+        for id in [
+            self.registration.identity.tenant.as_str(),
+            self.registration.identity.client.as_str(),
+            self.registration.identity.publisher.as_str(),
+        ] {
+            bytes.extend_from_slice(&(id.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(id.as_bytes());
+        }
+        let version = self.registration.manifest_version;
+        for value in [version.major.get(), version.minor, version.patch] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(self.registration.manifest_fingerprint.as_bytes());
+        bytes.extend_from_slice(&self.floor.building);
+        bytes.extend_from_slice(&self.floor.rack);
+        bytes.extend_from_slice(&self.floor.epoch.get().to_be_bytes());
+        bytes.extend_from_slice(&self.floor.generation.get().to_be_bytes());
+        bytes
+    }
+
+    /// Reopen an authenticated record against the exact independently
+    /// observed current controller revision and known installation/floor.
+    /// None of these expectations may be copied from the supplied bytes.
+    /// The backend authenticates the complete record, including withdrawal
+    /// state, and its current publication; encoding is not authentication.
+    pub fn reopen_record(
+        bytes: &[u8],
+        expected_controller_revision: NonZeroU64,
+        expected_registration: RegistrationView,
+        expected_floor: InstalledPublication,
+    ) -> Result<Self, InstallApprovalError> {
+        let active = match bytes.get(RECORD_TAG.len()) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Err(InstallApprovalError::RecordMismatch),
+        };
+        let mut record = Self::initial(expected_registration, expected_floor)?;
+        record.controller_revision = expected_controller_revision;
+        record.active = active;
+        if record.encode_record() != bytes {
+            return Err(InstallApprovalError::RecordMismatch);
+        }
+        Ok(record)
     }
 
     /// Project a fresh protected read, after the caller has authenticated
