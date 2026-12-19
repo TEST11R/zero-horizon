@@ -742,6 +742,24 @@ impl ApplicationClients {
         Self::registration_verified(catalogues, identity, manifest)
     }
 
+    /// Require a current authority-backed installation, not local enrollment.
+    pub(crate) fn installed_registration_only(
+        &self,
+        catalogues: &Catalogues,
+        verifier: Option<&dyn AppVerifier>,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<RegistrationView, BootstrapError> {
+        let identity = self.current_app(catalogues, verifier, evidence, manifest)?;
+        if !self
+            .installed
+            .contains(&(identity.tenant.clone(), identity.client.clone()))
+        {
+            return Err(BootstrapError::Denied);
+        }
+        Self::registration_verified(catalogues, identity, manifest)
+    }
+
     /// Read the exact registration and dependency plan from the same
     /// catalogue snapshot with one authentication. No bindings are issued.
     pub fn deployment(

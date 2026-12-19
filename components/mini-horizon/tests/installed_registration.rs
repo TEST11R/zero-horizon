@@ -190,6 +190,56 @@ fn attached_clients_follow_the_authority_and_cannot_replace_the_local_pin() {
 }
 
 #[test]
+fn installed_only_check_requires_current_authority_on_every_request() {
+    let (authority, manifest, current) = fixture();
+    let mut local = LocalRuntime::new(&authority, &NoGrants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    local.enroll_client(EVIDENCE, manifest.clone()).unwrap();
+    let local_pin = local
+        .client(&manifest, EVIDENCE)
+        .unwrap()
+        .registration()
+        .unwrap();
+    assert!(
+        local
+            .client_for_pinned_deployment(&manifest, EVIDENCE, &local_pin)
+            .is_ok()
+    );
+    assert_eq!(
+        local.check_installed_deployment(&manifest, EVIDENCE, &local_pin),
+        Err(BootstrapError::Denied)
+    );
+    assert_eq!(authority.checks.get(), 0);
+
+    let mut runtime =
+        LocalRuntime::new(&authority, &NoGrants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    runtime
+        .attach_installed_client(EVIDENCE, manifest.clone(), &current)
+        .unwrap();
+    assert_eq!(
+        runtime.check_installed_deployment(&manifest, EVIDENCE, &current),
+        Ok(())
+    );
+    let mut different = current.clone();
+    different.deployment_revision = NonZeroU64::new(8).unwrap();
+    assert_eq!(
+        runtime.check_installed_deployment(&manifest, EVIDENCE, &different),
+        Err(BootstrapError::Denied)
+    );
+    authority.unavailable.set(true);
+    assert_eq!(
+        runtime.check_installed_deployment(&manifest, EVIDENCE, &current),
+        Err(BootstrapError::AuthorityUnavailable)
+    );
+    authority.unavailable.set(false);
+    authority.current.replace(None);
+    assert_eq!(
+        runtime.check_installed_deployment(&manifest, EVIDENCE, &current),
+        Err(BootstrapError::Denied)
+    );
+    assert_eq!(authority.checks.get(), 5);
+}
+
+#[test]
 fn installed_registration_does_not_grant_operations() {
     let (authority, manifest, current) = fixture();
     let mut runtime =

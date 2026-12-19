@@ -462,6 +462,27 @@ impl<'trust> LocalRuntime<'trust> {
         })
     }
 
+    /// Confirm this request's exact installed deployment against trusted
+    /// app proof and current installation readback. Local enrollment cannot
+    /// satisfy this boundary. This returns no reusable session or grant.
+    pub fn check_installed_deployment(
+        &self,
+        manifest: &Manifest,
+        evidence: &[u8],
+        expected: &RegistrationView,
+    ) -> Result<(), BootstrapError> {
+        let current = self.clients.installed_registration_only(
+            &self.catalogues,
+            Some(self.verifier),
+            evidence,
+            manifest,
+        )?;
+        if &current != expected {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(())
+    }
+
     /// Open a local client only for this independently authenticated
     /// deployment pin. An identical manifest reinstalled at a new revision
     /// does not match. This does not grant any operation or resource access.
