@@ -6,11 +6,11 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-023; implementation/evidence commit `f1b01b17dcba01ea91faa3e70c3e6f8988ef311e` on `work/zero-lifecycle-b5a2fe6` (local only; not pushed)
+**Latest local lifecycle checkpoint:** ZH-CP-024; exhaustive 36-command candidate matrix and enum drift checker passed three fresh Oracle 1017 QEMU boots; local commit pending, not pushed
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-023 multi-group budget isolation and zero-budget non-borrowing; implementation/evidence commit `f1b01b17dcba01ea91faa3e70c3e6f8988ef311e`; three fresh Oracle 1017 QEMU boots passed; local only; not pushed
+**Current lifecycle work:** ZH-CP-024 tests all 36 distinct UAPI `bpf_cmd` values against the disposable non-owner candidate guard; three fresh Oracle 1017 QEMU boots and final static/regression checks passed; production policy unchanged; local commit pending, not pushed
 
-**Latest checkpoint:** ZH-CP-023 in `checkpoints/LATEST.md`
+**Latest checkpoint:** ZH-CP-024 in `checkpoints/LATEST.md`
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -644,3 +644,31 @@ immutable exec and whole-group seal/commit; (6) crash/reboot fail-closed
 recovery. Only after those gates may real Zero/Mini Horizon composition be
 considered. No production source was modified, no upstream push occurred,
 and Mini Horizon is not yet launched or protected by this prototype.
+
+
+---
+
+## 30. ZH-CP-024 — exhaustive BPF command-ID coverage (2026-12-19)
+
+The candidate BPF custody test now iterates all 36 distinct numeric commands
+in the configured UAPI `enum bpf_cmd` and requires EPERM for every command
+from the pre-existing non-owner. Added a Python table/header checker to the
+kernel-probe Makefile; the build now fails if the command table omits or
+duplicates a distinct UAPI enum value. Three fresh exact Oracle 1017 QEMU TCG
+boots passed all 36 denials and the complete prior group, descriptor and task
+lifecycle probe. Evidence is in ZH-T046, with compressed guest logs and hashes
+under `integration/zero-process-lifecycle/kernel-probe/results/`.
+
+**Important limit:** this verifies the disposable deny-all candidate. The
+production command hook is still unchanged and still has a default-allow path
+for unmatched commands. It needs an authenticated authority design and an
+explicit production command policy before it can inherit these claims.
+
+**Next engineering gates:** design/approve authenticated supervisor and map-FD
+custody; create a production owner/non-owner command policy and valid-operation
+matrix for all UAPI commands; implement group creation/membership/revoke/restart
+and stale-record cleanup; finish task_free/exit/clone/namespace qualification;
+then measured immutable exec and whole-group seal/commit; finally crash/reboot
+fail-closed recovery. Only after these gates may Zero/Mini Horizon composition
+be reconsidered. No production source was changed, no upstream push occurred,
+and Mini Horizon is not protected by this prototype.

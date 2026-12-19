@@ -268,3 +268,20 @@ group ID. It does not make those IDs cryptographic identities or prove a
 trusted supervisor. Group creation/membership/revoke/restart, authenticated
 authority, task_free/exit lifetime, production BPF command policy and
 whole-group seal/commit remain open. ZH-015 remains PARTIAL.
+
+
+
+## 29. Complete candidate BPF command-ID coverage — ZH-T046
+
+The disposable BPF custody test now verifies that the pre-existing non-owner
+holder receives EPERM for all 36 distinct numeric values in the configured
+`enum bpf_cmd`. A header/table checker is wired into the probe build and
+rejects missing, extra or duplicated enum entries. Three fresh exact Oracle
+1017 QEMU TCG boots passed the full matrix, along with existing FD custody,
+exact pid_tgid, group-budget and task lifecycle checks.
+
+This is full command-ID coverage for a deny-all candidate, not a production
+allowlist. The production `build_bpf_cmd_deny()` remains a denylist with
+unmatched-command default allow; no production code changed. Safe command
+exceptions, valid owner behavior for all commands, authenticated supervisor
+identity and FD/pin custody remain open. ZH-015 remains PARTIAL.

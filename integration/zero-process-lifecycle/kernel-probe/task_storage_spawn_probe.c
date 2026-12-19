@@ -733,6 +733,10 @@ static int zh_load_bpf_command_guard(int owner_map_fd, uint32_t hook_btf_id)
 }
 
 struct zh_bpf_custody_child_result {
+    uint32_t command_matrix_passed;
+    uint32_t command_matrix_failure_command;
+    int command_matrix_failure_rc;
+    int command_matrix_failure_errno;
     int lookup_rc;
     int lookup_errno;
     uint32_t lookup_value;
@@ -773,6 +777,50 @@ struct zh_bpf_custody_child_result {
     int proc_link_open_rc;
     int proc_link_open_errno;
     char proc_link_target[80];
+};
+
+/* One entry for each distinct UAPI enum bpf_cmd value. BPF_PROG_RUN is an
+ * alias of BPF_PROG_TEST_RUN and is therefore intentionally not duplicated. */
+static const struct {
+    enum bpf_cmd command;
+    const char *name;
+} zh_bpf_command_cases[] = {
+    {BPF_MAP_CREATE, "BPF_MAP_CREATE"},
+    {BPF_MAP_LOOKUP_ELEM, "BPF_MAP_LOOKUP_ELEM"},
+    {BPF_MAP_UPDATE_ELEM, "BPF_MAP_UPDATE_ELEM"},
+    {BPF_MAP_DELETE_ELEM, "BPF_MAP_DELETE_ELEM"},
+    {BPF_MAP_GET_NEXT_KEY, "BPF_MAP_GET_NEXT_KEY"},
+    {BPF_PROG_LOAD, "BPF_PROG_LOAD"},
+    {BPF_OBJ_PIN, "BPF_OBJ_PIN"},
+    {BPF_OBJ_GET, "BPF_OBJ_GET"},
+    {BPF_PROG_ATTACH, "BPF_PROG_ATTACH"},
+    {BPF_PROG_DETACH, "BPF_PROG_DETACH"},
+    {BPF_PROG_TEST_RUN, "BPF_PROG_TEST_RUN"},
+    {BPF_PROG_GET_NEXT_ID, "BPF_PROG_GET_NEXT_ID"},
+    {BPF_MAP_GET_NEXT_ID, "BPF_MAP_GET_NEXT_ID"},
+    {BPF_PROG_GET_FD_BY_ID, "BPF_PROG_GET_FD_BY_ID"},
+    {BPF_MAP_GET_FD_BY_ID, "BPF_MAP_GET_FD_BY_ID"},
+    {BPF_OBJ_GET_INFO_BY_FD, "BPF_OBJ_GET_INFO_BY_FD"},
+    {BPF_PROG_QUERY, "BPF_PROG_QUERY"},
+    {BPF_RAW_TRACEPOINT_OPEN, "BPF_RAW_TRACEPOINT_OPEN"},
+    {BPF_BTF_LOAD, "BPF_BTF_LOAD"},
+    {BPF_BTF_GET_FD_BY_ID, "BPF_BTF_GET_FD_BY_ID"},
+    {BPF_TASK_FD_QUERY, "BPF_TASK_FD_QUERY"},
+    {BPF_MAP_LOOKUP_AND_DELETE_ELEM, "BPF_MAP_LOOKUP_AND_DELETE_ELEM"},
+    {BPF_MAP_FREEZE, "BPF_MAP_FREEZE"},
+    {BPF_BTF_GET_NEXT_ID, "BPF_BTF_GET_NEXT_ID"},
+    {BPF_MAP_LOOKUP_BATCH, "BPF_MAP_LOOKUP_BATCH"},
+    {BPF_MAP_LOOKUP_AND_DELETE_BATCH, "BPF_MAP_LOOKUP_AND_DELETE_BATCH"},
+    {BPF_MAP_UPDATE_BATCH, "BPF_MAP_UPDATE_BATCH"},
+    {BPF_MAP_DELETE_BATCH, "BPF_MAP_DELETE_BATCH"},
+    {BPF_LINK_CREATE, "BPF_LINK_CREATE"},
+    {BPF_LINK_UPDATE, "BPF_LINK_UPDATE"},
+    {BPF_LINK_GET_FD_BY_ID, "BPF_LINK_GET_FD_BY_ID"},
+    {BPF_LINK_GET_NEXT_ID, "BPF_LINK_GET_NEXT_ID"},
+    {BPF_ENABLE_STATS, "BPF_ENABLE_STATS"},
+    {BPF_ITER_CREATE, "BPF_ITER_CREATE"},
+    {BPF_LINK_DETACH, "BPF_LINK_DETACH"},
+    {BPF_PROG_BIND_MAP, "BPF_PROG_BIND_MAP"},
 };
 
 static int zh_load_allow_bpf_lsm_program(uint32_t hook_btf_id)
@@ -1102,6 +1150,24 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
             result.map_get_fd_by_id_rc = zh_bpf(BPF_MAP_GET_FD_BY_ID, &child_map_by_id);
             result.map_get_fd_by_id_errno = errno;
             if (result.map_get_fd_by_id_rc >= 0) close(result.map_get_fd_by_id_rc);
+
+            for (size_t i = 0;
+                 i < sizeof(zh_bpf_command_cases) / sizeof(zh_bpf_command_cases[0]);
+                 i++) {
+                union bpf_attr empty_attr = {};
+                errno = 0;
+                int command_rc = zh_bpf(zh_bpf_command_cases[i].command,
+                                        &empty_attr);
+                int command_errno = errno;
+                if (command_rc >= 0 || command_errno != EPERM) {
+                    result.command_matrix_failure_command =
+                        (uint32_t)zh_bpf_command_cases[i].command;
+                    result.command_matrix_failure_rc = command_rc;
+                    result.command_matrix_failure_errno = command_errno;
+                    break;
+                }
+                result.command_matrix_passed++;
+            }
         }
         if (inherited_link_fd >= 0) close(inherited_link_fd);
         if (inherited_prog_fd >= 0) close(inherited_prog_fd);
@@ -1220,7 +1286,9 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
         child_result.obj_get_rc < 0 && child_result.obj_get_errno == EPERM &&
         child_result.btf_load_rc < 0 && child_result.btf_load_errno == EPERM &&
         child_result.map_next_key_rc < 0 && child_result.map_next_key_errno == EPERM &&
-        child_result.map_get_fd_by_id_rc < 0 && child_result.map_get_fd_by_id_errno == EPERM;
+        child_result.map_get_fd_by_id_rc < 0 && child_result.map_get_fd_by_id_errno == EPERM &&
+        child_result.command_matrix_passed ==
+            sizeof(zh_bpf_command_cases) / sizeof(zh_bpf_command_cases[0]);
     if (!ok) {
         fprintf(stderr, "pre-existing BPF custody matrix failed: lookup=%d/%d update=%d/%d delete=%d/%d map_create=%d/%d prog_load=%d/%d link_create=%d/%d link_update=%d/%d link_detach=%d/%d status=%d\\n",
             child_result.lookup_rc, child_result.lookup_errno,
@@ -1237,6 +1305,12 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
             child_result.btf_load_rc, child_result.btf_load_errno,
             child_result.map_next_key_rc, child_result.map_next_key_errno,
             child_result.map_get_fd_by_id_rc, child_result.map_get_fd_by_id_errno);
+        fprintf(stderr, "all-command matrix: passed=%u expected=%zu failed_cmd=%u rc=%d errno=%d\\n",
+            child_result.command_matrix_passed,
+            sizeof(zh_bpf_command_cases) / sizeof(zh_bpf_command_cases[0]),
+            child_result.command_matrix_failure_command,
+            child_result.command_matrix_failure_rc,
+            child_result.command_matrix_failure_errno);
         goto fail;
     }
     uint32_t final_value = 0;
@@ -1255,6 +1329,8 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
            child_result.pidfd_getfd_link_errno, child_result.pidfd_getfd_prog_errno,
            child_result.proc_link_readlink_rc, child_result.proc_link_target,
            child_result.proc_link_open_rc, child_result.proc_link_open_errno);
+    printf("PASS: candidate guard denied every one of %zu distinct UAPI enum bpf_cmd values to the pre-existing non-owner\\n",
+           sizeof(zh_bpf_command_cases) / sizeof(zh_bpf_command_cases[0]));
     puts("PASS: process holding map FDs before guard attach remained denied after arm; guard link/program FDs transferred with SCM_RIGHTS were also denied");
     puts("PASS: pre-existing holder could not change the owner-updated map value");
     close(guard_link_fd); close(guard_prog_fd);

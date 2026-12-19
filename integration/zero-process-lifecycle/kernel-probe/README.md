@@ -299,3 +299,29 @@ Serial capture hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T045).
 This is a disposable isolation proof; it does not authenticate supervisors
 or close production authority, group lifecycle/revoke/restart, whole-group
 seal/commit or reboot/crash requirements.
+
+
+
+### ZH-T046 — full distinct UAPI `bpf_cmd` candidate matrix
+
+The pre-existing non-owner BPF custody holder now submits every distinct
+command value in the configured `linux/bpf.h` `enum bpf_cmd` with a zeroed
+attribute. The deny-all candidate `bpf_lsm_bpf` guard must return EPERM for
+all 36 distinct numeric values; `BPF_PROG_RUN` is an alias and is not counted
+twice. This is in addition to the existing descriptor inheritance, SCM_RIGHTS,
+pidfd_getfd, procfs discovery, recovered-FD and owner positive-control tests.
+
+`check_bpf_command_enum.py` parses the configured header and verifies the
+source table has every distinct enum value exactly once. The Makefile invokes
+this check as part of `make all`, so newly added UAPI command values cannot be
+silently omitted from the candidate matrix. Three fresh exact Oracle 1017
+QEMU TCG boots passed all 36 denials and the full probe. Probe binary SHA256:
+`c3dc7e3357ddf0dc7cbb5903bf4797035687f1714877247645d467e5d1facb34`.
+Initramfs SHA256:
+`2fc32d4ab0a6c52209d735cbeebeac6df03649a05d69397ec339b69615a3335a`.
+Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T046).
+
+This verifies only the disposable deny-all non-owner candidate. Production
+`build_bpf_cmd_deny()` is unchanged and remains a denylist with default allow
+for unmatched commands; owner success for every command and authenticated
+production authority remain unqualified.

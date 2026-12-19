@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-023
+# Zero-Horizon Checkpoint — ZH-CP-024
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** qualify concurrent multi-group budget isolation, zero-budget non-borrowing, and preservation of unused group capacity in the disposable typed task_alloc hook.
-**Stage:** **PARTIAL — CP-023 adds a three-supervisor/four-group isolation test: two funded groups spend only their own one-token budgets, a zero-budget group is denied despite another group retaining three tokens, and the unused group's budget/identity remains unchanged. Three fresh exact Oracle 1017 QEMU boots passed, with zero lookup/exit stress errors. Authenticated authority, full group lifecycle and production policy remain open.**
+**Scope:** test every distinct UAPI `enum bpf_cmd` value against the disposable deny-all non-owner BPF LSM candidate guard, with build-time enum/table drift checking.
+**Stage:** **PARTIAL — CP-024 extends the disposable pre-existing-holder test to all 36 distinct command values in the selected UAPI `enum bpf_cmd`; every non-owner call returned EPERM in three fresh exact Oracle 1017 QEMU boots. A Makefile-integrated parser now checks the test table against `linux/bpf.h`. CP-023 multi-group non-borrowing remains in the regression. Production `build_bpf_cmd_deny()` is unchanged and still has default-allow gaps; authenticated authority and production parity remain open.**
 
 ## 1. Repository and isolation state
 
@@ -901,3 +901,31 @@ restart, production BPF command policy, FD/pin custody, complete task/clone
 lifecycle, measured exec, whole-group seal/commit, crash/reboot or Mini Horizon
 protected launch. No production source changed. ADR-0001 remains PROPOSED and
 ZH-015 remains PARTIAL.
+
+
+## 30. ZH-CP-024 — all 36 distinct UAPI BPF command values denied to non-owner
+
+The disposable pre-existing-holder custody test now submits every distinct
+command enumerator from the configured `linux/bpf.h` `enum bpf_cmd` (36 unique
+numeric values; the `BPF_PROG_RUN` alias is not double-counted) with a zeroed
+attribute and requires `EPERM` from the candidate non-owner guard. It retains
+the pre-existing map-FD holder, post-attach SCM_RIGHTS transfer, pidfd_getfd/
+procfs discovery, exact pid_tgid identity and owner positive controls.
+
+Added `check_bpf_command_enum.py`; the probe Makefile runs it on `all`. It
+compares the candidate command table against every distinct enum value and
+fails the build for missing, extra or duplicated commands. Three fresh exact
+Oracle 1017 QEMU boots denied 36/36 commands and reached the final probe PASS
+marker. The same runs performed 600,000 lookup/exit observations: 243 marker
+hits, 599,757 absent results, zero wrong values and zero unexpected errors.
+
+- Probe SHA256: `c3dc7e3357ddf0dc7cbb5903bf4797035687f1714877247645d467e5d1facb34`.
+- Initramfs SHA256: `2fc32d4ab0a6c52209d735cbeebeac6df03649a05d69397ec339b69615a3335a`.
+- Three compressed serial captures and hashes: ZH-T046 in `checkpoints/TRYOUTS.md`.
+
+This is candidate deny-all evidence, not production policy parity. Production
+`build_bpf_cmd_deny()` remains unchanged with unmatched-command default allow,
+including MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE gaps. Owner success for
+every command, authenticated supervisor authority, complete descriptor/pin
+custody and safe group lifecycle are not closed. ZH-015 remains PARTIAL and
+ADR-0001 remains PROPOSED.

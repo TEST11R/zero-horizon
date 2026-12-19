@@ -580,3 +580,19 @@ A test execution and a security result are different claims. A missing prerequis
   - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-3.serial.log.gz` — SHA256 `845ead41f3f8cd20e97e6304c04e8bd2244b518916d10c10d0321f8b82e6d8f1`.
 - **Static/regression checks:** strict AArch64 static probe build, GCC `-fanalyzer -fsyntax-only`, x86-64 pthread compile-only, ASan/UBSan BTF inspection, 12 native lifecycle tests, 12 ASan/UBSan lifecycle tests, lifecycle GCC analyzer and `git diff --check` passed.
 - **Limit:** this is a disposable group-budget experiment, not authenticated authority or production security qualification. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED.
+
+
+## ZH-T046 — all distinct UAPI BPF command values in candidate custody guard
+
+- **Environment:** exact Canonical Oracle `7.0.0-1017.21~24.04.1` AArch64 kernel in disposable QEMU TCG; three fresh boots.
+- **Coverage:** a pre-existing non-owner process attempts every distinct `enum bpf_cmd` value from the configured `/usr/include/linux/bpf.h` using zeroed `bpf_attr`; the candidate BPF LSM guard must return EPERM for each. All 36 distinct numeric command values passed. `BPF_PROG_RUN` is an alias of `BPF_PROG_TEST_RUN` and is not double-counted. The holder also retains the map FDs opened before attach, receives guard program/link FDs with SCM_RIGHTS, attempts pidfd_getfd duplication and procfs link discovery, and uses recovered FDs for the existing manual command attempts. Owner positive controls remain map create, program load, map update and link create.
+- **Drift prevention:** added `check_bpf_command_enum.py` to compare every distinct command in the configured header enum with `zh_bpf_command_cases`, rejecting missing/extra/duplicate entries. `make all` now runs it before compiling the probe.
+- **Result:** all three fresh runs denied all 36 commands and reached `ZH015_TASK_STORAGE_SPAWN_PROBE_PASS`; no workqueue warning, kernel panic or BUG match.
+- **Concurrent lookup/exit stress:** run1 80 marker / 199,920 absent; run2 77 / 199,923; run3 86 / 199,914. Aggregate 243 marker, 599,757 absent, zero wrong values/errors across 600,000 observations.
+- **Probe binary:** SHA256 `c3dc7e3357ddf0dc7cbb5903bf4797035687f1714877247645d467e5d1facb34`.
+- **Initramfs:** SHA256 `2fc32d4ab0a6c52209d735cbeebeac6df03649a05d69397ec339b69615a3335a`.
+- **Serial captures** (`gzip -n -9`):
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-1.serial.log.gz` — SHA256 `aa591c9fe0cd7dfc8a4df02624141ef55b4e2ffbb733f098d03754482901aae6`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-2.serial.log.gz` — SHA256 `33346c93c5ed15735769d6405eefefa87a150374422982af01fe2f6c4191f231`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-3.serial.log.gz` — SHA256 `4865e23cbccc210b00b0e96069f68e29a8ca91ef7bb96f710cc2d3ab81f4c4d7`.
+- **Limit:** all-command test is for disposable deny-all non-owner behavior only. Production `build_bpf_cmd_deny()` remains unchanged and has source-level default-allow gaps; ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.

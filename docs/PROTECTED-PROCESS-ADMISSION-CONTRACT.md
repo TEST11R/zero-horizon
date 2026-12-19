@@ -933,3 +933,15 @@ budget isolation in the disposable hook only. It does not provide
 cryptographic supervisor identity, safe group lifecycle/revocation/restart,
 production command mediation, whole-group atomic seal/commit, measured exec
 or crash/reboot recovery. ZH-015 remains PARTIAL and ADR-0001 remains PROPOSED.
+
+
+
+## 29. Full candidate BPF command-ID matrix — ZH-T046
+
+The disposable non-owner custody fixture now submits all 36 distinct command
+values in the selected UAPI `enum bpf_cmd` and requires EPERM from the
+candidate command hook. A Python enum-to-table consistency check runs from the
+probe Makefile and prevents silent coverage drift. Three fresh exact Oracle
+1017 QEMU TCG boots passed. This establishes candidate deny-all command-ID
+coverage only; production `build_bpf_cmd_deny()` still has default-allow gaps
+and no production policy change has been made. ZH-015 remains PARTIAL.

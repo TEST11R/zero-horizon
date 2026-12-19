@@ -134,3 +134,31 @@ must mediate use of recovered descriptors.
 Three fresh exact Oracle 1017 QEMU boots passed. Production `seal.c` remains
 unchanged and still has the TGID-level command-owner check and the unlisted
 command fall-through recorded above.
+
+
+
+## 9. ZH-T046 complete distinct UAPI command matrix in disposable candidate
+
+The candidate custody test now submits all 36 distinct numeric values from
+the configured `linux/bpf.h` `enum bpf_cmd` using a zeroed `bpf_attr` from the
+pre-existing non-owner holder. Each returns EPERM under the deny-all candidate
+`bpf_lsm_bpf` guard in three fresh exact Oracle 1017 QEMU TCG boots. The test
+continues to cover a pre-existing process with map FDs before guard attach,
+post-attach SCM_RIGHTS transfer of guard program/link FDs, pidfd_getfd
+attempts, procfs link discovery, exact pid_tgid sibling-thread denial and
+owner positive controls for map create, program load, map update and link
+create.
+
+Added `check_bpf_command_enum.py` and wired it into the probe Makefile. The
+checker canonicalizes enum aliases and verifies that the candidate matrix
+contains every distinct command exactly once, failing the build on missing,
+extra or duplicate entries. `BPF_PROG_RUN` is an alias for
+`BPF_PROG_TEST_RUN` and is counted once.
+
+This closes the candidate non-owner command-ID coverage gap for the selected
+UAPI header. It does **not** close the production gap in section 2: production
+`build_bpf_cmd_deny()` is still a denylist with default allow for unmatched
+commands, including the known MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE
+gaps. The candidate's all-command deny behavior is not copied into production;
+production still requires an approved authority model and command-by-command
+owner/non-owner policy and valid-operation testing. ZH-015 remains PARTIAL.
