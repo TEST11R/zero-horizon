@@ -240,3 +240,86 @@ fn provider_discovery_checks_catalogue_scope_and_compatibility() {
         ["p.a", "p.z"]
     );
 }
+
+#[test]
+fn capability_capacity_is_scoped_and_does_not_insert_rejections() {
+    let mut catalogue = Catalogues::default();
+    let tenant = TenantId::new("tenant.capacity").unwrap();
+    let peer = TenantId::new("tenant.peer").unwrap();
+    let descriptor = |index| CapabilityDescriptor {
+        id: CapabilityId::new(&format!("fixture.cap{index}")).unwrap(),
+        contract_version: ver(1, 0),
+        dependencies: Default::default(),
+    };
+    for index in 0..256 {
+        catalogue
+            .register_capability(&tenant, descriptor(index))
+            .unwrap();
+    }
+    assert_eq!(
+        catalogue.register_capability(&tenant, descriptor(0)),
+        Err(RegistryError::Duplicate)
+    );
+    let excess = descriptor(256);
+    assert_eq!(
+        catalogue.register_capability(&tenant, excess.clone()),
+        Err(RegistryError::LimitReached)
+    );
+    assert!(catalogue.capability(&tenant, &excess.id).is_none());
+    catalogue
+        .register_capability(&peer, excess.clone())
+        .unwrap();
+    assert!(catalogue.capability(&peer, &excess.id).is_some());
+}
+
+#[test]
+fn provider_capacity_preserves_index_and_other_tenants() {
+    let mut catalogue = Catalogues::default();
+    let tenant = TenantId::new("tenant.capacity").unwrap();
+    let peer = TenantId::new("tenant.peer").unwrap();
+    let capabilities: Vec<_> = (0..9)
+        .map(|index| CapabilityDescriptor {
+            id: CapabilityId::new(&format!("fixture.cap{index}")).unwrap(),
+            contract_version: ver(1, 0),
+            dependencies: Default::default(),
+        })
+        .collect();
+    for capability in &capabilities {
+        catalogue
+            .register_capability(&tenant, capability.clone())
+            .unwrap();
+    }
+    for (lane, capability) in capabilities.iter().take(8).enumerate() {
+        for slot in 0..64 {
+            let id = format!("fixture.provider-{lane}-{slot}");
+            catalogue
+                .register_provider(&tenant, provider(&id, &capability.id, 1))
+                .unwrap();
+        }
+        if lane == 0 {
+            // The tenant still has slots, but this capability does not.
+            assert_eq!(
+                catalogue.register_provider(&tenant, provider("fixture.extra", &capability.id, 1)),
+                Err(RegistryError::LimitReached)
+            );
+            assert_eq!(catalogue.providers_for(&tenant, &capability.id).count(), 64);
+        }
+    }
+    assert_eq!(
+        catalogue.register_provider(
+            &tenant,
+            provider("fixture.provider-0-0", &capabilities[0].id, 1),
+        ),
+        Err(RegistryError::Duplicate)
+    );
+    let last = &capabilities[8];
+    let candidate = provider("fixture.extra", &last.id, 1);
+    assert_eq!(
+        catalogue.register_provider(&tenant, candidate.clone()),
+        Err(RegistryError::LimitReached)
+    );
+    assert_eq!(catalogue.providers_for(&tenant, &last.id).count(), 0);
+    catalogue.register_capability(&peer, last.clone()).unwrap();
+    catalogue.register_provider(&peer, candidate).unwrap();
+    assert_eq!(catalogue.providers_for(&peer, &last.id).count(), 1);
+}
