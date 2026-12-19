@@ -254,7 +254,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         },
         host_request::CheckedAddRequest,
         host_startup::{
-            inspect_joined_startup_recovery, StartupRecoveryJoinError, StartupRecoveryObservation,
+            inspect_joined_startup_recovery, inspect_startup_task_custody,
+            StartupRecoveryJoinError, StartupRecoveryObservation, StartupTaskCustody,
         },
         local_runtime::LocalRuntime,
         native_host::{HostCapacity, NativeHost},
@@ -942,6 +943,34 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             terminal_rows_to_retain: 1,
         })
     );
+    let custody_key = |task| TaskKey {
+        tenant: other_pin.identity.tenant.clone(),
+        client: other_pin.identity.client.clone(),
+        task: nz(task),
+    };
+    let custody = |task: &TaskKey, current| {
+        inspect_startup_task_custody(&other_pin, task, Some(&plan), Some(&history), Some(current))
+    };
+    assert_eq!(
+        custody(&custody_key(4), observed),
+        Ok(StartupTaskCustody::TerminalRetained)
+    );
+    assert_eq!(
+        custody(&custody_key(5), observed),
+        Ok(StartupTaskCustody::OutcomeUnresolved)
+    );
+    assert_eq!(
+        custody(&custody_key(6), observed),
+        Ok(StartupTaskCustody::NotObserved)
+    );
+    let foreign = TaskKey {
+        client: pin.identity.client.clone(),
+        ..custody_key(5)
+    };
+    assert_eq!(
+        custody(&foreign, observed),
+        Err(StartupRecoveryJoinError::ScopeMismatch)
+    );
     let mut restarted = LocalRuntime::with_recovered_task_journal(
         &verifier,
         &grants,
@@ -1112,6 +1141,11 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         publication(stamp(scope, flat.generation()))
     };
     assert!(current.generation > observed.generation);
+    assert_eq!(
+        custody(&custody_key(5), current),
+        Err(StartupRecoveryJoinError::PublicationChanged)
+    );
+
     assert_eq!(
         inspect_joined_startup_recovery(&other_pin, Some(&plan), Some(&history), Some(current)),
         Err(StartupRecoveryJoinError::PublicationChanged)

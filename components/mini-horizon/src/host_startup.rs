@@ -10,7 +10,7 @@ use crate::bindings::OperationAuthority;
 use crate::bootstrap::{AppVerifier, BootstrapError, Manifest, RegistrationView};
 use crate::local_runtime::LocalRuntime;
 use crate::native_host::{HostCapacity, NativeHost};
-use crate::recovery::{RecoveryAction, RecoveryPlan, RecoveryPublication};
+use crate::recovery::{RecoveryAction, RecoveryPlan, RecoveryPublication, TaskKey};
 use crate::tasks::{ConfirmedRequestHistory, NativeTaskJournal, RequestHistoryError};
 
 pub const MAX_HOST_CONFIG_BYTES: usize = 256;
@@ -287,6 +287,51 @@ pub fn inspect_joined_startup_recovery(
     history: Option<&ConfirmedRequestHistory>,
     current: Option<RecoveryPublication>,
 ) -> Result<StartupRecoveryObservation, StartupRecoveryJoinError> {
+    let plan = checked_recovery_plan(expected, plan, history, current)?;
+    Ok(inspect_startup_recovery(Some(plan)))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupTaskCustody {
+    NotObserved,
+    DispatchWithoutRow,
+    OutcomeUnresolved,
+    QueuedNeedsFence,
+    TerminalRetained,
+}
+
+/// Inspect a task by its trusted host task key. The plan is tenant/client
+/// scoped, not a deployment-specific task lookup: do not expose this to an
+/// app or translate a caller's request ID into a task key. None of these
+/// observations grants authority to retry, release a result or start work.
+pub fn inspect_startup_task_custody(
+    expected: &RegistrationView,
+    task: &TaskKey,
+    plan: Option<&RecoveryPlan>,
+    history: Option<&ConfirmedRequestHistory>,
+    current: Option<RecoveryPublication>,
+) -> Result<StartupTaskCustody, StartupRecoveryJoinError> {
+    let plan = checked_recovery_plan(expected, plan, history, current)?;
+    if (&task.tenant, &task.client) != (&plan.scope().tenant, &plan.scope().client) {
+        return Err(StartupRecoveryJoinError::ScopeMismatch);
+    }
+    Ok(match plan.rows().get(task).map(|row| row.action) {
+        Some(RecoveryAction::RetainTerminal) => StartupTaskCustody::TerminalRetained,
+        Some(RecoveryAction::FenceBeforeRequeue { .. }) => StartupTaskCustody::QueuedNeedsFence,
+        Some(RecoveryAction::ReconcileUnknownOutcome) => StartupTaskCustody::OutcomeUnresolved,
+        None if plan.unresolved_without_rows().contains(task) => {
+            StartupTaskCustody::DispatchWithoutRow
+        }
+        None => StartupTaskCustody::NotObserved,
+    })
+}
+
+fn checked_recovery_plan<'plan>(
+    expected: &RegistrationView,
+    plan: Option<&'plan RecoveryPlan>,
+    history: Option<&ConfirmedRequestHistory>,
+    current: Option<RecoveryPublication>,
+) -> Result<&'plan RecoveryPlan, StartupRecoveryJoinError> {
     let (Some(plan), Some(history), Some(current)) = (plan, history, current) else {
         return Err(StartupRecoveryJoinError::Unavailable);
     };
@@ -302,7 +347,7 @@ pub fn inspect_joined_startup_recovery(
     if publication != current || history.publication() != current {
         return Err(StartupRecoveryJoinError::PublicationChanged);
     }
-    Ok(inspect_startup_recovery(Some(plan)))
+    Ok(plan)
 }
 
 #[cfg(test)]
