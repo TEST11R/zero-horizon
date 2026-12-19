@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-019
+# Zero-Horizon Checkpoint — ZH-CP-020
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** test a deny-all-for-non-owner `bpf_lsm_bpf` command guard with inherited BPF FDs, owner positive controls, and compare the candidate policy with production `build_bpf_cmd_deny()` source.
-**Stage:** **PARTIAL — a separate candidate `bpf_lsm_bpf` guard denied all tested BPF commands from a forked non-owner holding inherited map/program/link FDs, while owner positive controls passed in three fresh Oracle 1017 QEMU boots. Production source audit found unlisted BPF commands that currently fall through to allow; no production code was changed. Pre-existing-FD, supported-link detach, and authenticated owner custody remain open.**
+**Scope:** test a non-owner process that already holds BPF map FDs before candidate guard attachment, then receive guard program/link FDs by SCM_RIGHTS after attachment and exercise the non-owner BPF command matrix.
+**Stage:** **PARTIAL — the candidate `bpf_lsm_bpf` guard denied all tested BPF commands from a process forked before guard attachment that already held map FDs; the guard program/link FDs were then transferred with SCM_RIGHTS after attach and remained unusable by the non-owner. Three fresh exact Oracle 1017 QEMU boots passed. Production command-table gaps and `/proc`/pidfd FD paths remain open.**
 
 ## 1. Repository and isolation state
 
@@ -764,3 +764,34 @@ EPERM, but owner BPF_LINK_DETACH on the tested LSM link type returned
 EOPNOTSUPP; successful detach of a link type that supports it remains
 unqualified. Owner TGID is a test identity, not a cryptographic credential.
 ZH-015 remains PARTIAL.
+
+
+## 26. ZH-CP-020 — pre-existing BPF FD holder and SCM_RIGHTS custody
+
+The non-owner test process is now created before the candidate
+`bpf_lsm_bpf` guard is loaded or attached. It already holds the owner map and
+data map FDs. After the guard is attached, the owner sends the live guard
+program FD and guard link FD to that pre-existing process using Unix
+`SOCK_SEQPACKET` and `SCM_RIGHTS`. The holder attempts map lookup/update/delete/
+create, program load, link create/update/detach, object pin/get, BTF load, map
+key enumeration and map-FD-by-ID; all are denied with EPERM. The owner then
+confirms the data map still contains its own last update.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this
+pre-existing-FD/SCM_RIGHTS test and the complete earlier typed/group-budget/
+legacy matrix. The runs also performed 600,000 concurrent lookup/exit
+observations: 225 marker hits, 599,775 absent results, zero wrong values and
+zero unexpected errors.
+
+- Probe binary SHA256: `d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454`.
+- Initramfs SHA256: `9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac`.
+- Capture hashes/paths are recorded under ZH-T042 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only, ASan/UBSan
+  BTF-inspection and all 12 native lifecycle tests passed.
+
+This remains a candidate deny-all guard, not production parity. It does not
+cover `/proc/<pid>/fd`, `pidfd_getfd`, every FD duplication route, pre-pinned
+objects, compromised owner TGID/threads, or successful detach on a link type
+that supports it. Production `build_bpf_cmd_deny()` still has the unlisted
+command fall-through documented in `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+No production source changed; ZH-015 remains PARTIAL.

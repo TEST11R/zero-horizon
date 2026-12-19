@@ -76,3 +76,38 @@ The non-owner command guard denied `BPF_LINK_DETACH` with `EPERM` at the `bpf_ls
 5. Review owner TGID thread trust and process restart/recovery before choosing a production authority interface.
 
 **Current result:** the candidate deny-all BPF LSM guard passed in three disposable boots; production source audit identified unlisted BPF commands that currently fall through to allow. No production code was changed. ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.
+
+
+## 6. ZH-T042 pre-existing FD holder and SCM_RIGHTS transfer
+
+The custody harness was extended so the non-owner holder process is forked
+before `bpf_lsm_bpf` guard load/attach. It therefore already has the owner
+map and data map FDs when the guard is later attached. After guard attachment,
+the owner transfers the live guard link FD and guard program FD to that
+pre-existing process over a Unix `SOCK_SEQPACKET` socket using `SCM_RIGHTS`.
+The holder then executes the same BPF command matrix. All tested commands
+return EPERM, and the owner confirms the data map still contains the
+owner-written value after the holder exits.
+
+This passed in three consecutive fresh exact Oracle 1017 QEMU TCG boots, with
+the full typed/group-budget/legacy regression also passing. The test now covers
+map FDs held before guard attachment and guard link/program FDs transferred
+after attachment to a pre-existing process. It does not cover `/proc/<pid>/fd`,
+`pidfd_getfd`, all possible file-handle duplication paths, pinned link access,
+or a compromised owner TGID/thread.
+
+
+## 7. ZH-T042 pre-existing descriptors and SCM_RIGHTS
+
+The next test creates the non-owner process before guard load/attach. It
+already holds the owner/data map FDs. After guard attach, the owner sends the
+actual guard link FD and guard program FD over Unix `SOCK_SEQPACKET` using
+`SCM_RIGHTS`. The pre-existing process then performs the same tested BPF
+command matrix; every operation returns EPERM, and the owner verifies the
+data map value is unchanged. Three fresh exact Oracle 1017 QEMU boots passed.
+
+This covers a pre-existing process with open map FDs and a post-attach FD
+transfer of the program/link descriptors. It still does not cover
+`/proc/<pid>/fd`, `pidfd_getfd`, all duplication routes, bpffs pin paths, or a
+compromised owner TGID/thread. The production denylist gap in section 2 remains
+open; no production source was changed.

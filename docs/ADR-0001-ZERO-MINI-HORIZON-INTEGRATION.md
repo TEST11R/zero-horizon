@@ -283,3 +283,15 @@ The candidate guard is not production parity. Pre-existing FDs before arm,
 SCM_RIGHTS/procfs/pidfd_getfd, supported link detachment, owner TGID thread
 custody and authenticated supervisor identity remain open. ADR-0001 remains
 PROPOSED and ZH-015 remains PARTIAL. Detailed notes: `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+
+
+## ZH-CP-020 — pre-existing BPF FD holder custody (2026-12-19)
+
+The disposable BPF command-custody test now creates a non-owner process before
+`bpf_lsm_bpf` guard attach, leaving map FDs open across the guard transition.
+After attach the owner passes guard program/link FDs via SCM_RIGHTS; the
+pre-existing process is denied the tested BPF commands, and the map value
+remains unchanged. Three fresh exact Oracle 1017 QEMU boots passed. This is
+not production policy parity; `/proc/<pid>/fd`, `pidfd_getfd`, pinned objects
+and the production BPF command-table gap remain open. ADR-0001 stays PROPOSED;
+ZH-015 remains PARTIAL.

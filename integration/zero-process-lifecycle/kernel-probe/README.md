@@ -223,3 +223,21 @@ Three fresh exact guest boots passed. Serial hashes and the production
 `build_bpf_cmd_deny()` policy gap are documented in `checkpoints/TRYOUTS.md`
 (ZH-T041) and `docs/BPF-COMMAND-CUSTODY-REVIEW.md`. This is a candidate guard,
 not production parity.
+
+
+### ZH-T042 — pre-existing BPF FD holder
+
+The custody probe now forks its non-owner holder before the `bpf_lsm_bpf`
+candidate guard is loaded or attached. That process already owns map FDs when
+the guard is installed. The owner then transfers the live guard program and
+link FDs to it with `SCM_RIGHTS`. All tested non-owner BPF commands remain
+EPERM, and the owner confirms that the holder did not change its data map.
+Three fresh exact Oracle 1017 QEMU boots passed. This still does not cover
+`/proc/<pid>/fd`, `pidfd_getfd`, pinned-object discovery or production command
+policy parity.
+
+The ZH-T042 probe binary SHA256 is
+d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454.
+The corresponding initramfs SHA256 is
+9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac.
+Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T042).

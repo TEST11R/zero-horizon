@@ -512,3 +512,20 @@ A test execution and a security result are different claims. A missing prerequis
 - Production source audit: `zero-core/src/seal.c::build_bpf_cmd_deny()` denies a specific set (LINK_DETACH/UPDATE/CREATE, PROG_DETACH/LOAD/ATTACH, MAP_UPDATE/DELETE) and sends selected inventory commands through an owner check, but unmatched commands fall through to allow. At minimum MAP_CREATE (0), OBJ_PIN (6), BTF_LOAD (18) and MAP_FREEZE (22) are not explicitly denied or owner-gated in that function. This is a source audit finding; no production runtime test or production code change was made. See `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
 - Link limitation: non-owner BPF_LINK_DETACH was denied by the hook, but a separate owner attempt on this LSM link type returned EOPNOTSUPP. This guest did not prove successful detach on a link type that supports detachment; a supported detachable link type remains to be qualified.
 - Scope limit: the non-owner child was forked after the candidate guard was attached and inherited FDs at that point. Pre-existing processes holding descriptors before arm, SCM_RIGHTS transfer, `/proc/<pid>/fd`, `pidfd_getfd`, bpffs pin paths, all BPF command IDs, owner TGID thread trust and production program/link custody are not yet qualified. The candidate guard is not production parity. ZH-015 remains PARTIAL.
+
+
+## ZH-T042 — pre-existing BPF FD holder and post-attach SCM_RIGHTS transfer
+
+- Extended the BPF custody harness to fork a non-owner holder before loading/attaching the `bpf_lsm_bpf` candidate guard. The child already holds the owner-TGID map FD and data-map FD when guard attachment occurs.
+- After guard attach, the owner passes the live guard link FD and guard program FD to that already-running process using Unix `SOCK_SEQPACKET` + `SCM_RIGHTS`. The child then attempts BPF map lookup/update/delete/create, program load, link create/update/detach, object pin/get, BTF load, map key enumeration and map-FD-by-ID; all return EPERM.
+- Owner positive controls still create a map, load a socket-filter program, update the data map and create a second LSM link while guard is attached. After the non-owner exits, the owner looks up the data key and confirms the owner-written value is unchanged.
+- Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 QEMU TCG boots passed the pre-existing-FD/SCM_RIGHTS custody matrix and the complete typed/group-budget/legacy regression. No workqueue warnings.
+- Concurrent task-storage lookup/exit totals across these boots: 225 marker hits, 599,775 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454`.
+- Initramfs SHA256: `9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-1.serial.log.gz` — SHA256 `a982035ab2305830aaf6e98e5ce33e4645b118845669c50cfc4657d67d7a9639`.
+  - run 2 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-2.serial.log.gz` — SHA256 `da5e9dc834296fa1dd036e0553c2d9639efdcfcb2159ef5d6fb14ee69714b2ca`.
+  - run 3 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-3.serial.log.gz` — SHA256 `db8757100732099dae1c3107cacc1973e3abafe656be3e4a27073e8dedae3061`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF-inspection and all 12 native lifecycle tests passed.
+- Limit: `/proc/<pid>/fd`, `pidfd_getfd`, pinned-object discovery, all FD duplication/transfer routes, owner TGID/thread compromise, successful supported-link detach and production command-table gaps remain open. This remains a candidate guard, not production parity. ZH-015 remains PARTIAL.

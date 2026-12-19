@@ -194,3 +194,19 @@ received inherited FDs after guard attachment; pre-existing process FDs before
 arm, SCM_RIGHTS/pidfd_getfd/procfs transfer and pinned-object lifecycle remain
 open. See `docs/BPF-COMMAND-CUSTODY-REVIEW.md` for detailed findings and next
 experiments.
+
+
+## 12. ZH-T042 pre-existing process and SCM_RIGHTS custody
+
+The follow-up custody harness forks a non-owner before `bpf_lsm_bpf` guard
+attachment. That process already holds the owner and data map FDs. After the
+guard attaches, the owner transfers the live guard link/program FDs through
+SCM_RIGHTS. The pre-existing process is denied the tested BPF commands and
+the owner observes its data-map value unchanged. Three fresh Oracle 1017
+QEMU boots passed.
+
+This closes the simple after-attach-fork-only gap for map FDs: it now tests a
+process that existed and held FDs before the guard was installed. It does not
+cover procfs FD access, pidfd_getfd, pre-pinned objects, every duplication
+path, or compromised owner TGID/thread authority. Production command-table
+gaps identified in ZH-T041 remain unmodified.

@@ -868,3 +868,19 @@ The LSM link type used in this probe returns EOPNOTSUPP for owner
 BPF_LINK_DETACH, so successful detach of a supported link type is not yet
 proved. Pre-existing FDs before arm, SCM_RIGHTS, procfs/pidfd_getfd, pinned
 object and owner TGID thread custody remain open. ZH-015 remains PARTIAL.
+
+
+## 25. Pre-existing BPF descriptors and SCM_RIGHTS — ZH-T042
+
+The disposable command-custody test now creates a non-owner before the
+`bpf_lsm_bpf` candidate guard is loaded/attached. That process already holds
+owner-map and data-map FDs. After guard attachment, the owner transfers the
+actual guard link and program FDs using Unix `SCM_RIGHTS`. The pre-existing
+process is denied the tested map, program, link, object, BTF and enumeration
+commands with EPERM; the owner verifies its data-map value did not change.
+Three fresh exact Oracle 1017 QEMU boots passed.
+
+This does not cover `/proc/<pid>/fd`, `pidfd_getfd`, all FD duplication paths,
+pinned-object discovery, owner TGID/thread compromise or every supported
+link type. It remains a candidate guard, not production parity. The production
+command-table gap remains open. ZH-015 remains PARTIAL.

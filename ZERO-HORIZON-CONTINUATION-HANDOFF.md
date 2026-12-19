@@ -580,3 +580,15 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Strict build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
 - Production `build_bpf_cmd_deny()` source audit found unmatched BPF commands default to allow; at least MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE are not explicitly denied/owner-gated. No production change made. `docs/BPF-COMMAND-CUSTODY-REVIEW.md` records exact scope and follow-up.
 - Limit: candidate guard is not production parity; owner identity is TGID only; pre-existing FDs before arm/SCM_RIGHTS/procfs/pidfd_getfd remain open; owner BPF_LINK_DETACH on tested LSM link returned EOPNOTSUPP. ZH-015 remains PARTIAL.
+
+
+---
+
+## 26. ZH-CP-020 — pre-existing BPF FD holder and SCM_RIGHTS (2026-12-19)
+
+- The non-owner holder process is forked before `bpf_lsm_bpf` candidate guard load/attach, so it already holds owner-map and data-map FDs when the guard is installed.
+- After attach, parent passes the live guard link and program FDs to that pre-existing process with Unix `SOCK_SEQPACKET` + `SCM_RIGHTS`. The child is denied the tested BPF map/program/link/object/BTF/enumeration commands with EPERM. The owner confirms its last map value is unchanged.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed, along with all typed/group-budget/legacy tests. 600,000 concurrent lookup/exit calls: 225 marker, 599,775 absent, zero wrong values/errors.
+- Probe SHA256 `d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454`; initramfs SHA256 `9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac`. Captures: ZH-T042 in `checkpoints/TRYOUTS.md`.
+- Strict build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
+- Limits: `/proc/<pid>/fd`, `pidfd_getfd`, pre-pinned objects, all FD duplication paths, owner TGID/thread compromise and supported-link detach remain open; production `build_bpf_cmd_deny()` command gaps remain. No production source changed. ZH-015 remains PARTIAL.
