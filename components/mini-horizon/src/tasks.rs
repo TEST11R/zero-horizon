@@ -2,7 +2,7 @@
 //! durable claims, or remote fallback. A host must drive queued handles.
 
 use crate::bindings::{
-    AppContext, Binding, BindingError, BindingManager, OperationAuthority, ResourceScope,
+    AppContext, Binding, BindingError, BindingManager, OperationAuthority, ResourceScope, Scope,
 };
 use crate::bootstrap::{ApplicationClients, VerifiedApp};
 use crate::contracts::{ClientId, ProviderId, TenantId};
@@ -89,6 +89,7 @@ pub enum TaskError {
     Conflict,
     Missing,
     StaleAttempt,
+    StartJournal(StartJournalError),
     Deadline,
 }
 
@@ -276,6 +277,7 @@ impl TaskWork<&[u8]> {
 
 struct Task {
     binding: Binding,
+    request: RestoredRequestKey,
     input: TaskWork<Arc<[u8]>>,
     deadline: Instant,
     state: TaskState,
@@ -390,6 +392,27 @@ pub fn confirm_request_history(
         publication: history_at,
         keys,
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartJournalError {
+    AlreadyRecorded,
+    Unconfirmed,
+}
+
+/// Trusted native persistence adapter, never an app or provider capability.
+/// Succeed only for an atomic first publication of this exact deployment
+/// request and binding scope. An existing record or uncertain write does
+/// not authorize a start, even when its stored bytes match. Bound the write
+/// by the supplied deadline. A recorded start is an intent, not a receipt
+/// for a completed effect or permission to retry after recovery.
+pub trait NativeStartJournal {
+    fn record_start(
+        &self,
+        request: &RestoredRequestKey,
+        scope: &Scope,
+        deadline: Instant,
+    ) -> Result<(), StartJournalError>;
 }
 
 pub struct NativeQueue {
@@ -669,11 +692,12 @@ impl NativeQueue {
             }
         }
         let id = self.next.checked_add(1).ok_or(TaskError::Full)?;
-        self.ids.insert(key, id);
+        self.ids.insert(key.clone(), id);
         self.tasks.insert(
             id,
             Task {
                 binding,
+                request: key,
                 // Only a new, scoped and capacity-checked task owns a copy.
                 input: input.into_owned(),
                 deadline,
@@ -941,6 +965,15 @@ impl NativeQueue {
     /// Reserve native capacity without publishing a result. The split allows
     /// cancellation to win between start and finish even with one driver.
     pub fn start(&mut self, access: &Access<'_>, ticket: &Ticket) -> Result<Start, TaskError> {
+        self.start_with_journal(access, ticket, None)
+    }
+
+    pub(crate) fn start_with_journal(
+        &mut self,
+        access: &Access<'_>,
+        ticket: &Ticket,
+        journal: Option<&dyn NativeStartJournal>,
+    ) -> Result<Start, TaskError> {
         self.verify_ticket(access, ticket)?;
         let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
         if task.state != TaskState::Queued {
@@ -974,6 +1007,32 @@ impl NativeQueue {
             }
             result => result.map_err(TaskError::Native)?,
         };
+        if let Some(journal) = journal {
+            let task = self.tasks.get(&ticket.id).ok_or(TaskError::Missing)?;
+            let decision = journal
+                .record_start(&task.request, task.binding.scope(), deadline)
+                .map_err(TaskError::StartJournal)
+                .and_then(|()| self.verify_ticket(access, ticket))
+                .and_then(|()| {
+                    if retained(deadline, Instant::now()) {
+                        Ok(())
+                    } else {
+                        Err(TaskError::Deadline)
+                    }
+                });
+            if let Err(error) = decision {
+                let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
+                // Close the local attempt even if native cleanup fails.
+                // Keep any uncleared reservation tracked for expiry.
+                let cleanup = self.host.cancel(&reservation);
+                if cleanup.is_err() {
+                    task.reservation = Some(reservation);
+                }
+                task.finish(TaskState::Cancelled, None);
+                cleanup.map_err(TaskError::Native)?;
+                return Err(error);
+            }
+        }
         let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
         task.reservation = Some(reservation);
         task.state = TaskState::Running;

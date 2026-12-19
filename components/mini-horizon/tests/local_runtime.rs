@@ -3133,3 +3133,98 @@ fn recovered_empty_histories_are_bounded_without_admitting_work() {
         Err(RequestHistoryError::LimitReached)
     ));
 }
+
+#[test]
+fn journal_failure_cannot_publish_or_retry_a_native_start() {
+    use mini_horizon_v2::tasks::{NativeStartJournal, StartJournalError};
+
+    struct Unconfirmed(Cell<usize>);
+    impl NativeStartJournal for Unconfirmed {
+        fn record_start(
+            &self,
+            request: &RestoredRequestKey,
+            scope: &Scope,
+            deadline: Instant,
+        ) -> Result<(), StartJournalError> {
+            assert_eq!(request.request, NonZeroU64::MIN);
+            assert_eq!(request.client, scope.client);
+            assert_eq!(request.tenant, scope.tenant);
+            assert!(Instant::now() < deadline);
+            self.0.set(self.0.get() + 1);
+            Err(StartJournalError::Unconfirmed)
+        }
+    }
+    let auth = FixtureAuthority::enabled();
+    let journal = Unconfirmed(Cell::new(0));
+    let initial = LocalRuntime::with_recovered_start_journal(
+        &auth,
+        &auth,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [],
+        &journal,
+    )
+    .unwrap();
+    let (mut runtime, app, _) = register_fixture_clients(initial);
+    let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Err(TaskError::StartJournal(StartJournalError::Unconfirmed))
+    ));
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Ok(Start::Unchanged(TaskState::Cancelled))
+    ));
+    assert_eq!(journal.0.get(), 1);
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+    assert_eq!(
+        runtime
+            .client(&app, b"app-one")
+            .unwrap()
+            .progress(&ticket)
+            .unwrap(),
+        vec![TaskEvent::Queued, TaskEvent::Terminal(TaskState::Cancelled)]
+    );
+}
+
+#[test]
+fn a_journal_receipt_cannot_keep_a_revoked_grant_current() {
+    use mini_horizon_v2::tasks::{NativeStartJournal, StartJournalError};
+
+    struct RevokeOnCommit<'a>(&'a Cell<bool>);
+    impl NativeStartJournal for RevokeOnCommit<'_> {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), StartJournalError> {
+            self.0.set(false);
+            Ok(())
+        }
+    }
+
+    let auth = FixtureAuthority::enabled();
+    let journal = RevokeOnCommit(&auth.enabled);
+    let initial = LocalRuntime::with_recovered_start_journal(
+        &auth,
+        &auth,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [],
+        &journal,
+    )
+    .unwrap();
+    let (mut runtime, app, _) = register_fixture_clients(initial);
+    let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Err(TaskError::Binding(BindingError::Denied))
+    ));
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+    auth.enabled.set(true);
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Ok(Start::Unchanged(TaskState::Cancelled))
+    ));
+}

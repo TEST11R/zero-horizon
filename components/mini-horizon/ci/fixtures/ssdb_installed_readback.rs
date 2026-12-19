@@ -262,8 +262,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         native_host::{HostCapacity, NativeHost},
         recovery::RecoveryPublication,
         tasks::{
-            CheckedAdd, RestoredRequestKey, Start, TaskError, TaskState, Ticket,
-            confirm_request_history,
+            CheckedAdd, NativeStartJournal, RestoredRequestKey, Start, StartJournalError,
+            TaskError, TaskState, Ticket, confirm_request_history,
         },
     };
     use std::{
@@ -504,12 +504,63 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         Ok([saved_request]),
     )
     .unwrap();
-    let mut runtime = LocalRuntime::with_restored_requests(
+    struct FixtureJournal<'a> {
+        path: &'a Path,
+        scope: Scope,
+        key: &'a FlatKey,
+        writes: Cell<u8>,
+    }
+    impl NativeStartJournal for FixtureJournal<'_> {
+        fn record_start(
+            &self,
+            request: &RestoredRequestKey,
+            operation: &GrantScope,
+            deadline: Instant,
+        ) -> Result<(), StartJournalError> {
+            assert_eq!(operation.client, request.client);
+            assert_eq!(operation.tenant, request.tenant);
+            assert_eq!(operation.operation.as_str(), "checked-add");
+            if Instant::now() >= deadline {
+                return Err(StartJournalError::Unconfirmed);
+            }
+            let row = format!(
+                "fixture/start/{}/{}/{}/{}",
+                request.tenant.as_str(),
+                request.client.as_str(),
+                request.deployment_revision,
+                request.request,
+            );
+            let id = 100 + self.writes.get();
+            let change = [Mutation::CompareAndSet {
+                key: row.as_bytes(),
+                expected_version: None,
+                value: b"fixture-start-intent",
+            }];
+            commit_once(
+                self.path,
+                self.scope,
+                self.key,
+                RequestId([id; 16]),
+                &change,
+            )
+            .map_err(|_| StartJournalError::Unconfirmed)?;
+            self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+    }
+    let journal = FixtureJournal {
+        path: &path,
+        scope,
+        key: &key,
+        writes: Cell::new(0),
+    };
+    let mut runtime = LocalRuntime::with_recovered_start_journal(
         &verifier,
         &grants,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
         NonZeroUsize::new(8).unwrap(),
         [checked_history],
+        &journal,
     )
     .unwrap();
     let tenant = &pin.identity.tenant;
@@ -657,8 +708,10 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             ));
             result.result
         };
+    assert_eq!(journal.writes.get(), 0);
     let first = submit(&mut runtime, &manifest, MARKER, 2);
     assert_eq!(complete(&mut runtime, &manifest, MARKER, &first), Some(42));
+    assert_eq!(journal.writes.get(), 1);
     let queued = submit(&mut runtime, &manifest, MARKER, 3);
     let independent = submit(&mut runtime, &other_manifest, OTHER_MARKER, 4);
     // A handle may already exist when the native record is retired. Drop
@@ -689,7 +742,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
                 }],
             )
             .unwrap(),
-            2
+            3
         );
         assert_eq!(
             stale_client.snapshot_for_resource(&target, &first),
@@ -727,4 +780,5 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         Some(44)
     );
     assert_eq!(runtime.native_usage().active_reservations, 0);
+    assert_eq!(journal.writes.get(), 2);
 }

@@ -13,6 +13,7 @@ use crate::bootstrap::{
 use crate::contracts::{CapabilityId, OperationId, ProviderDescriptor, ProviderId, TenantId};
 use crate::native_host::{HostCapacity, HostUsage, NativeHost};
 use crate::registry::{Catalogues, RegistryError};
+use crate::tasks::NativeStartJournal;
 use crate::tasks::{
     Access, CapturedWindow, CheckedAdd, ConfirmedRequestHistory, NativeCleanup, NativeQueue,
     NativeSnapshotResult, RequestHistoryError, SnapshotRead, Start, TaskAttempt, TaskError,
@@ -66,6 +67,7 @@ pub struct LocalRuntime<'trust> {
     tasks: NativeQueue,
     verifier: &'trust dyn AppVerifier,
     authority: &'trust dyn OperationAuthority,
+    start_journal: Option<&'trust dyn NativeStartJournal>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,6 +192,7 @@ impl<'trust> LocalRuntime<'trust> {
             tasks: NativeQueue::new(host, task_limit),
             verifier,
             authority,
+            start_journal: None,
         }
     }
 
@@ -212,7 +215,26 @@ impl<'trust> LocalRuntime<'trust> {
             tasks: NativeQueue::with_restored_requests(host, task_limit, histories)?,
             verifier,
             authority,
+            start_journal: None,
         })
+    }
+
+    /// Opt in before serving any app request. Every native start through
+    /// this composition needs an independent first-write journal decision
+    /// and a fresh post-write authority check. Neither the supplied history
+    /// nor a journal acknowledgement establishes complete recovery.
+    pub fn with_recovered_start_journal(
+        verifier: &'trust dyn AppVerifier,
+        authority: &'trust dyn OperationAuthority,
+        host: NativeHost,
+        task_limit: NonZeroUsize,
+        histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+        journal: &'trust dyn NativeStartJournal,
+    ) -> Result<Self, RequestHistoryError> {
+        let mut runtime =
+            Self::with_restored_requests(verifier, authority, host, task_limit, histories)?;
+        runtime.start_journal = Some(journal);
+        Ok(runtime)
     }
 
     /// Trusted embedding only: never export these mutable references as an
@@ -634,8 +656,9 @@ impl<'trust> LocalRuntime<'trust> {
         evidence: &[u8],
         ticket: &Ticket,
     ) -> Result<Start, TaskError> {
+        let journal = self.start_journal;
         self.with_task_access(manifest, evidence, None, |queue, access| {
-            queue.start(access, ticket)
+            queue.start_with_journal(access, ticket, journal)
         })
     }
 
@@ -661,8 +684,9 @@ impl<'trust> LocalRuntime<'trust> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<Start, TaskError> {
+        let journal = self.start_journal;
         self.with_task_access(manifest, evidence, Some(resource), |queue, access| {
-            queue.start(access, ticket)
+            queue.start_with_journal(access, ticket, journal)
         })
     }
 
