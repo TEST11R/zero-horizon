@@ -472,3 +472,23 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-3.serial.log.gz` — SHA256 `dfea53f9228f7ebf71a5f328d90d2709d1c8595a3ae9fbf9fdff96aeb2b7494d`.
 - Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: this is a per-task/per-supervisor budget, not a shared group-wide budget across multiple supervisors. The three-attempt cmpxchg loop fails closed under repeated contention but has not been stress-tested with competing writers. Authenticated supervisor identity, BPF program-load/link custody, group-wide budget semantics and production integration remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T040 — frozen shared group budget, identity binding and concurrent spend race
+
+- Added a separate 16-byte group-budget value keyed by 64-bit `group_id`: `generation` u64 at offset 0, `policy_id` u32 at offset 8, and `remaining` u32 at offset 12. The TASK_STORAGE task record remains 32 bytes and carries the same group/generation/policy tuple plus role/lifecycle state.
+- The group-aware sleepable BPF LSM `task_alloc` hook validates a nonzero group ID, generation and policy ID, requires supervisor role + active lifecycle state, looks up the group record by group ID, and compares task generation/policy against the authoritative group record before spending. Missing group entries and metadata mismatches deny before decrement.
+- A bounded three-attempt cmpxchg loop atomically decrements `remaining` at group-value offset 12. Child task records inherit the validated group ID, generation and policy ID and receive workload role/active state/zero per-task permit.
+- The harness seeds two independent supervisor task records and one group record with budget 2, freezes both maps, then verifies supervisor A and supervisor B each consume one token. Both supervisors are denied further creation after the shared count reaches zero. User-space task-record rewrite and group-budget replenish remain EPERM after freeze.
+- Separate identity-negative cases verify EPERM and no budget consumption for (1) wrong generation with same group ID, (2) wrong policy ID with same group ID, and (3) a nonzero group ID absent from the group-budget map.
+- A synchronized shared-memory barrier releases two independent supervisors concurrently against a group count of 1. In each run exactly one is admitted and one is denied; the group counter reaches zero, with no duplicate spend.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the full previous legacy/typed matrix, shared sequential budget, identity-binding denials and concurrent single-token race. No workqueue warnings.
+- Existing lookup/exit stress in these same boots: 200,000 calls per guest; aggregate 212 marker hits, 599,788 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `7cf0c61a5e61203dc65fb1effbab8fa82fc8621379c316719db6cf451e988e00`.
+- Initramfs SHA256: `5ea3c61dbde130f2ad75b5e7548836bcbf3ca3ed9504dc3cf96b13b971769282`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-shared-group-budget-race-run-1.serial.log.gz` — SHA256 `74922a4902f4a2ba339e71b8688b4f04cd1950e4833f117cd575ae403ffbd4d8`.
+  - run 2 `oracle-1017-qemu-tcg-shared-group-budget-race-run-2.serial.log.gz` — SHA256 `33064c4f845e3b3a7cfa579d3eaab909169dacd92d1f777bd7074e9ba4f105d3`.
+  - run 3 `oracle-1017-qemu-tcg-shared-group-budget-race-run-3.serial.log.gz` — SHA256 `fd1ea24bcf38fedf5e0364b58cc283d10e189829aafddfe18fda80faed9ef918`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF inspection, and all 12 zero-process lifecycle tests passed.
+- Limits: this remains a disposable guest hook. Group ID/generation/policy are consistency checks, not authenticated identity. Only two concurrent supervisors and a one-token race were exercised; broader N-way contention/soak, supervisor revocation/restart, group record lifecycle/cleanup, BPF program-load/link custody, production group seal/commit, measured exec, hostile-root resistance and reboot recovery remain open. ZH-015 remains PARTIAL.

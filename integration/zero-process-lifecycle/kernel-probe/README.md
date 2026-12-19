@@ -5,17 +5,22 @@ loader, is not linked to zero-core/src/seal.c, and must never be run against
 the ordinary host kernel.
 
 The first admission phase uses a BPF_MAP_TYPE_TASK_STORAGE map whose value is
-a signed 32-bit demonstration integer. The ZH-T032/033 follow-on also builds
-a userspace BTF object describing a
-32-byte `zh_task_record` (group ID, generation, role, lifecycle state, spawn
-permit and policy ID), creates a typed TASK_STORAGE map, and verifies
-PIDFD-keyed update/lookup. A separate sleepable BPF LSM `task_alloc` program
-now consumes that typed map: it requires an active supervisor role and a
-one-shot permit, atomically consumes the permit at struct offset 24, and
-creates the child record before the hook returns. The child inherits group ID,
-generation and policy ID, but receives workload role, active lifecycle state
-and no spawn permit. The original u32 hook remains as an earlier regression
-baseline and is detached before the typed-hook experiment.
+a signed 32-bit demonstration integer. The ZH-T032/033 follow-on builds a
+userspace BTF object describing a 32-byte `zh_task_record` (group ID,
+generation, role, lifecycle state, spawn permit and policy ID), creates a
+typed TASK_STORAGE map, and verifies PIDFD-keyed update/lookup. A sleepable
+BPF LSM `task_alloc` prototype consumes a per-supervisor count in that record
+and creates inherited child records. It remains in the probe as a regression
+baseline. The ZH-T040 follow-on adds a separate BPF_MAP_TYPE_HASH group-budget
+map keyed by group ID; its 16-byte value binds generation and policy ID to a
+shared remaining-child count. The new group-aware hook validates the task
+record against the group record, atomically decrements the shared count with
+bounded compare/exchange retries, and writes the child record before the hook
+returns. TASK_STORAGE and group-budget maps are seeded before BPF_MAP_FREEZE:
+userspace updates are then denied while BPF-side task storage and budget writes
+continue. The per-supervisor hook and group-wide hook are separate test
+programs; the latter does not use the task record's `spawn_permit` as its
+shared counter.
 
 1. A task with no Zero task-storage record is outside this prototype's
    protected domain; its task creation is allowed unchanged.
@@ -26,10 +31,16 @@ baseline and is detached before the typed-hook experiment.
    record inheriting group ID, generation and policy ID, with workload role,
    active lifecycle state and consumed permit. The legacy phase separately
    attaches the historical 0x5a17 marker.
-5. A tagged child, or a supervisor whose permit was consumed, cannot create
-   further tasks until the test harness re-arms its permit through a PIDFD-keyed
-   task-storage update (this prototype does not authenticate that authority).
-6. If child storage allocation fails, the hook returns -ENOMEM and fails
+5. In the per-supervisor baseline, a tagged child or supervisor with an
+   exhausted per-task count cannot create further tasks. The test harness can
+   re-arm only before freeze; this prototype does not authenticate that
+   authority.
+6. In the group-aware phase, all supervisors with the same group ID,
+   generation and policy ID share one frozen HASH-map counter. A task record
+   with a mismatched generation/policy or a group ID without a group record is
+   denied before spending a token. A three-attempt cmpxchg loop decrements the
+   shared counter and fails closed on exhaustion or repeated contention.
+7. If child storage allocation fails, the hook returns -ENOMEM and fails
    closed.
 
 The userspace harness checks:
@@ -60,7 +71,10 @@ The userspace harness checks:
   absence, with no wrong values or unexpected errors;
 - re-arming the legacy and typed supervisors permits exactly one more child;
 - typed child records inherit group ID/generation/policy ID, receive workload role and cannot create descendants; post-reap PIDFD lookup returns ENOENT;
-- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid; the frozen supervisor variant treats `spawn_permit` as a bounded per-task count and decrements it with up to three cmpxchg attempts; it also rejects zero group ID, generation and policy ID. Restoring a valid active supervisor record with nonzero identity and a fresh permit succeeds.
+- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid; the frozen per-supervisor variant treats `spawn_permit` as a bounded per-task count and decrements it with up to three cmpxchg attempts; it also rejects zero group ID, generation and policy ID;
+- a separate frozen group-budget HASH map binds `group_id` to `generation`, `policy_id` and `remaining`; two independent valid supervisors share the same budget and cannot exceed it;
+- a supervisor with a mismatched generation, mismatched policy ID, or no matching group-budget key is denied before a group token is consumed;
+- two supervisors released from a shared barrier against one final group token produce exactly one admitted child and one EPERM denial; no duplicate budget spend is observed.
 
 ## Recorded disposable guest result
 
@@ -122,13 +136,35 @@ Three fresh boots confirmed the actual typed task_alloc hook can consume a
 pre-seeded permit and create inherited child storage after freeze, while
 user-space re-arm remains denied; details are in ZH-T038.
 
-The ZH-T039 three-token frozen-budget probe binary SHA256 is
+The ZH-T039 three-token per-supervisor probe binary SHA256 is
 b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d.
 The corresponding initramfs SHA256 is
 f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302.
-Three fresh boots confirmed exactly three child admissions, parent budget
-2/1/0, fourth-spawn denial and user-space re-arm denial; see ZH-T039.
-This is a per-supervisor budget, not a group-wide shared counter.
+Three fresh boots confirmed exactly three per-supervisor child admissions,
+parent count 2/1/0, fourth-spawn denial and user-space re-arm denial; see
+ZH-T039.
+
+The ZH-T040 shared-group-budget probe binary SHA256 is
+7cf0c61a5e61203dc65fb1effbab8fa82fc8621379c316719db6cf451e988e00.
+The corresponding initramfs SHA256 is
+5ea3c61dbde130f2ad75b5e7548836bcbf3ca3ed9504dc3cf96b13b971769282.
+Three fresh boots passed: two independent supervisors sharing one frozen
+budget; task/group generation and policy binding; denial for a missing group
+record; a synchronized two-supervisor race with one remaining token (exactly
+one admitted, one denied); and userspace update/replenish denial after freeze.
+Each run also passed the existing 200,000-lookup task-storage exit/reap stress
+check and the full legacy/typed admission matrix. Concurrent lookup totals
+across the three boots: 212 marker hits, 599,788 absent results, zero wrong
+values and zero unexpected errors.
+
+Compressed `gzip -n -9` serial captures:
+- run 1 `oracle-1017-qemu-tcg-shared-group-budget-race-run-1.serial.log.gz` — SHA256 `74922a4902f4a2ba339e71b8688b4f04cd1950e4833f117cd575ae403ffbd4d8`.
+- run 2 `oracle-1017-qemu-tcg-shared-group-budget-race-run-2.serial.log.gz` — SHA256 `33064c4f845e3b3a7cfa579d3eaab909169dacd92d1f777bd7074e9ba4f105d3`.
+- run 3 `oracle-1017-qemu-tcg-shared-group-budget-race-run-3.serial.log.gz` — SHA256 `fd1ea24bcf38fedf5e0364b58cc283d10e189829aafddfe18fda80faed9ef918`.
+
+Static strict AArch64 build, GCC analyzer, x86-64 compile-only and
+ASan/UBSan BTF-inspection passed. The separate 12-case zero-process lifecycle
+suite also passed in full.
 
 Build on an AArch64 host with a static libc toolchain:
 
@@ -153,15 +189,16 @@ PID allocator namespace. The concurrent lookup/exit stress covers a bounded
 lookup pattern only and does not prove every task_free/exit interleaving or
 exact backing-memory reclamation timing.
 
-The typed task_alloc program is still an isolated guest prototype, not a
-production loader or authority mechanism. The original u32 hook remains a
-separate regression phase. The typed program demonstrates field reads,
-permit consumption and child-record inheritance, but does not establish
-production group sealing, app scope, policy epoch, authenticated supervisor
-identity or map-FD custody. Untracked
-tasks are allowed, so production must ensure protected code and secrets are
-never released to an unregistered task. Permit issuance and BPF map FD custody
-also require a separately authenticated Zero authority design.
+The typed/group-aware task_alloc programs are still isolated guest prototypes,
+not production loaders or authority mechanisms. The original u32 hook and
+per-supervisor counter remain regression baselines. The group-aware prototype
+proves only a pre-seeded, frozen group budget; its generation and policy fields
+are consistency bindings, not cryptographic authentication. Untracked tasks
+are still allowed by this scoped probe. It does not establish production group
+seal/commit, trusted supervisor identity, group membership issuance, BPF
+program-load/link custody, app scope, measured exec, crash/reboot recovery or
+hostile-root resistance. BPF map and program FDs are still inherited by test
+processes; no production FD-custody policy is proved.
 
 ZH-015 therefore remains PARTIAL. Do not wire this probe directly into
 arcum_seal_add_pid() or arcum_seal_arm(), and do not claim that Mini Horizon

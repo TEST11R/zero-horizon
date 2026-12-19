@@ -139,3 +139,29 @@ shared by multiple supervisors. The bounded retry behavior has not been
 stress-tested with competing writers; on repeated cmpxchg failure the hook
 fails closed. A true group-wide budget requires a separate shared group
 record and its own atomicity/lifetime tests.
+
+
+## 10. ZH-T040 group-wide shared budget and task/group identity binding
+
+The latest disposable program adds a separate HASH map keyed by 64-bit group
+ID. Its 16-byte value contains generation, policy ID and remaining budget.
+The task_alloc hook validates a supervisor task record against the group
+record before spending; generation/policy mismatch or missing group key
+denies before decrement. It uses three statically unrolled cmpxchg attempts
+to decrement the shared value. Both task-storage and group-budget maps are
+seeded before freeze; user-space writes are denied after freeze while BPF
+continues to write child records and decrement the shared budget.
+
+Three fresh exact Oracle 1017 QEMU boots passed two supervisors sharing a
+budget of two, negative generation/policy/missing-group tests, and a
+synchronized two-supervisor race against one token: one child admitted, one
+denied in every run. Existing 600,000 bounded lookup/exit observations also
+passed with zero wrong values/errors.
+
+This closes the earlier per-supervisor-only budget limitation at the prototype
+level: multiple supervisors now reference one shared group counter. It does
+not authenticate those supervisors. The group ID/generation/policy tuple is
+only checked for consistency against the frozen group record; the record must
+still be created by a trusted Zero authority before freeze. N-way contention,
+group lifecycle/cleanup/revocation, program-load/link custody and production
+seal integration remain open.

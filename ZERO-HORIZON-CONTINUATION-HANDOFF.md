@@ -553,3 +553,17 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Three fresh exact Oracle 1017 QEMU boots passed. 600,000 concurrent lookup/exit calls: 219 marker, 599,781 absent, zero wrong values/errors.
 - Probe SHA256 `b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d`; initramfs SHA256 `f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302`. Captures: ZH-T039 in `checkpoints/TRYOUTS.md`.
 - Limit: per-supervisor count, not group-wide shared budget; cmpxchg contention stress and BPF program/link custody remain open. ZH-015 remains PARTIAL.
+
+
+---
+
+## 24. ZH-CP-018 — frozen shared group budget and concurrency proof (2026-12-19)
+
+- Added a group HASH map keyed by group ID with a 16-byte value: generation u64, policy ID u32, remaining u32.
+- Group-aware task_alloc validates the supervisor's group/generation/policy tuple against the frozen group record before spending; missing group, wrong generation and wrong policy deny before decrement.
+- Both TASK_STORAGE and group maps are seeded then frozen. BPF uses three bounded cmpxchg attempts to decrement the shared group count and creates inherited child task records. User-space changes/replenish remain EPERM.
+- Three fresh exact Oracle 1017 QEMU boots: two independent supervisors shared budget=2; a synchronized two-supervisor race against one token admitted exactly one and denied one in each run; all identity denials passed.
+- 600,000 lookup/exit observations: 212 marker, 599,788 absent, zero wrong values/errors.
+- Probe SHA256 `7cf0c61a5e61203dc65fb1effbab8fa82fc8621379c316719db6cf451e988e00`; initramfs SHA256 `5ea3c61dbde130f2ad75b5e7548836bcbf3ca3ed9504dc3cf96b13b971769282`. Captures: ZH-T040 in `checkpoints/TRYOUTS.md`.
+- Strict build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
+- Limits: group identity fields are not cryptographic credentials; no N-way contention, group lifecycle/revocation, authenticated supervisor, program-load/link custody, production seal/commit, measured exec or reboot qualification. ZH-015 remains PARTIAL.

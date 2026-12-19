@@ -825,3 +825,24 @@ identity and workload role. Three fresh exact Oracle 1017 QEMU boots passed.
 This is not a group-wide shared budget across multiple supervisors. Contended
 writer stress, authenticated authority, BPF program/link custody and
 production integration remain open. ZH-015 remains PARTIAL.
+
+
+## 23. Frozen shared group budget and supervisor binding — ZH-T040
+
+A disposable BPF_MAP_TYPE_HASH group map keyed by group ID now stores a
+16-byte generation/policy/remaining record. The group-aware task_alloc hook
+requires the supervisor task record's generation and policy ID to match the
+group record before spending. Missing group keys and mismatches deny without
+consuming budget. The hook atomically decrements the shared count with
+bounded cmpxchg attempts and creates the inherited child record.
+
+Both maps are frozen against user-space updates before the hook is attached.
+Two independent supervisors shared a budget of two; a synchronized
+two-supervisor race against one token admitted exactly one child and denied
+the other. Three fresh exact Oracle 1017 QEMU boots passed.
+
+This proves a shared counter in the disposable guest, not authenticated
+supervisor identity. Group identity values remain pre-seeded consistency
+fields, not cryptographic credentials. N-way contention, supervisor
+revocation, BPF program/link custody, production group seal/commit, measured
+exec and reboot recovery remain open. ZH-015 remains PARTIAL.

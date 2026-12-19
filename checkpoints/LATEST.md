@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-017
+# Zero-Horizon Checkpoint — ZH-CP-018
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** treat the frozen supervisor `spawn_permit` field as a bounded count; verify a pre-seeded three-token budget is atomically consumed to admit exactly three children after TASK_STORAGE freeze.
-**Stage:** **PARTIAL — the actual typed task_alloc policy atomically consumes a pre-seeded per-supervisor budget of three after TASK_STORAGE freeze, admits exactly three children and denies the fourth; user-space re-arm remains EPERM. Three fresh exact Oracle 1017 boots passed. Group-wide budget, authenticated authority and BPF program/link custody remain open.**
+**Scope:** add a frozen group-wide HASH-map spawn budget keyed by group ID and bound to generation/policy; verify two supervisors share the counter, invalid identity is denied, and concurrent spends cannot over-admit.
+**Stage:** **PARTIAL — separate group-aware typed task_alloc policy consumes a pre-seeded frozen group counter shared by independent supervisors; generation/policy mismatches and missing group records deny before spend; a two-supervisor one-token race admitted exactly one child in three fresh exact Oracle 1017 QEMU boots. Authenticated authority and BPF program/link custody remain open.**
 
 ## 1. Repository and isolation state
 
@@ -672,3 +672,50 @@ from competing writers has not been stress-tested. Authenticated supervisor
 identity, cross-task group-wide budget semantics, BPF program-load/link
 custody, production integration and hostile-root/reboot qualification remain
 open. ZH-015 remains PARTIAL.
+
+
+## 24. ZH-CP-018 — frozen shared group budget and concurrency proof
+
+A separate BPF_MAP_TYPE_HASH group-budget map now uses a 64-bit group ID key
+and a 16-byte value: generation (u64, offset 0), policy ID (u32, offset 8),
+and remaining child count (u32, offset 12). The group-aware task_alloc BPF
+program validates the current typed TASK_STORAGE record's group ID,
+generation, policy ID, supervisor role and active state; it looks up the
+group record and compares generation/policy before spending. Missing group
+records or mismatches are denied before the counter changes.
+
+Both maps are populated before BPF_MAP_FREEZE. The group-aware program uses
+a bounded three-attempt cmpxchg loop to atomically decrement the shared group
+count. Child records inherit the validated group/generation/policy tuple and
+receive workload role, active state and zero per-task permit. User-space task
+record mutation and group-budget replenish remain EPERM after freeze.
+
+Three fresh exact Oracle 1017 QEMU TCG boots passed the complete previous
+legacy/typed matrix and the following group tests:
+
+- Two independent supervisors with matching group/generation/policy share a
+  budget of 2: each consumes one, then both are denied when the shared count
+  reaches zero.
+- Wrong generation, wrong policy ID and a missing group-budget key each deny
+  before the group counter is consumed.
+- Two supervisors released concurrently from a shared-memory barrier against
+  one remaining token produce exactly one admitted child and one denial. No
+  duplicate budget spend occurred in any of the three boots.
+- Existing concurrent TASK_STORAGE lookup/exit stress in the same boots: 600,000
+  lookups total, 212 marker hits, 599,788 absent results, zero wrong values and
+  zero unexpected errors.
+
+- Probe binary SHA256: `7cf0c61a5e61203dc65fb1effbab8fa82fc8621379c316719db6cf451e988e00`.
+- Initramfs SHA256: `5ea3c61dbde130f2ad75b5e7548836bcbf3ca3ed9504dc3cf96b13b971769282`.
+- Compressed capture hashes/paths are recorded under ZH-T040 in
+  `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF
+  inspection and all 12 lifecycle tests passed.
+
+This is a disposable group-counter prototype, not production authority.
+Group ID/generation/policy fields are consistency bindings and are not
+cryptographically authenticated. The concurrency qualification is limited
+to two supervisors and a single-token race; broader N-way contention, group
+record creation/revocation/restart, supervisor authentication, BPF program
+load/link custody, production group seal/commit, measured exec, hostile-root
+resistance and reboot recovery remain open. ZH-015 remains PARTIAL.

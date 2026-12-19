@@ -606,6 +606,246 @@ static int zh_lookup_typed_pidfd(int map_fd, int pidfd,
     return zh_bpf(BPF_MAP_LOOKUP_ELEM, &attr);
 }
 
+struct zh_group_budget_record {
+    uint64_t generation;
+    uint32_t policy_id;
+    uint32_t remaining;
+};
+
+_Static_assert(sizeof(struct zh_group_budget_record) == 16,
+               "group budget record ABI must be 16 bytes");
+
+static int zh_create_group_budget_map(void)
+{
+    union bpf_attr attr = {};
+    attr.map_type = BPF_MAP_TYPE_HASH;
+    attr.key_size = sizeof(uint64_t);
+    attr.value_size = sizeof(struct zh_group_budget_record);
+    attr.max_entries = 16;
+    memcpy(attr.map_name, "zh015_gbudget", sizeof("zh015_gbudget"));
+    return zh_bpf(BPF_MAP_CREATE, &attr);
+}
+
+static int zh_update_group_budget(int map_fd, uint64_t group_id,
+                                  const struct zh_group_budget_record *record)
+{
+    union bpf_attr attr = {};
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&group_id;
+    attr.value = (uint64_t)(uintptr_t)record;
+    attr.flags = BPF_ANY;
+    return zh_bpf(BPF_MAP_UPDATE_ELEM, &attr);
+}
+
+static int zh_lookup_group_budget(int map_fd, uint64_t group_id,
+                                  struct zh_group_budget_record *record)
+{
+    union bpf_attr attr = {};
+    attr.map_fd = (uint32_t)map_fd;
+    attr.key = (uint64_t)(uintptr_t)&group_id;
+    attr.value = (uint64_t)(uintptr_t)record;
+    return zh_bpf(BPF_MAP_LOOKUP_ELEM, &attr);
+}
+
+static int zh_load_group_typed_task_alloc_program(int task_map_fd,
+                                                   int group_map_fd,
+                                                   uint32_t hook_btf_id)
+{
+    struct bpf_insn insns[96] = {};
+    int n = 0;
+    int deny_jumps[12], deny_n = 0;
+    int budget_zero_jumps[4], budget_zero_n = 0;
+    int child_jumps[4], child_n = 0;
+    int no_record_jump = -1;
+    int alloc_fail_jump = -1;
+#define EMIT_INSN(...) do { insns[n++] = __VA_ARGS__; } while (0)
+#define EMIT_DENY_JUMP(...) do { deny_jumps[deny_n++] = n; EMIT_INSN(__VA_ARGS__); } while (0)
+#define EMIT_ZERO_JUMP(...) do { budget_zero_jumps[budget_zero_n++] = n; EMIT_INSN(__VA_ARGS__); } while (0)
+#define EMIT_CHILD_JUMP(...) do { child_jumps[child_n++] = n; EMIT_INSN(__VA_ARGS__); } while (0)
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_8, .src_reg = BPF_REG_1 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_7, .src_reg = BPF_REG_8, .off = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_CALL,
+        .imm = BPF_FUNC_get_current_task_btf });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_2, .src_reg = BPF_REG_0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LD | BPF_DW | BPF_IMM,
+        .dst_reg = BPF_REG_1, .src_reg = BPF_PSEUDO_MAP_FD, .imm = task_map_fd });
+    EMIT_INSN((struct bpf_insn){ .code = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_3, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_4, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_CALL,
+        .imm = BPF_FUNC_task_storage_get });
+    no_record_jump = n;
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_6, .src_reg = BPF_REG_0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 0 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 8 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 28 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 16 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JNE | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = ZH_ROLE_SUPERVISOR });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 20 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JNE | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = ZH_LIFECYCLE_ACTIVE });
+    /* Use the group ID as the shared HASH-map key. */
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_STX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_10, .src_reg = BPF_REG_0, .off = -48 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LD | BPF_DW | BPF_IMM,
+        .dst_reg = BPF_REG_1, .src_reg = BPF_PSEUDO_MAP_FD, .imm = group_map_fd });
+    EMIT_INSN((struct bpf_insn){ .code = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_2, .src_reg = BPF_REG_10 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_ADD | BPF_K,
+        .dst_reg = BPF_REG_2, .imm = -48 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_CALL,
+        .imm = BPF_FUNC_map_lookup_elem });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_5, .src_reg = BPF_REG_0 });
+    /* Bind task identity to the authoritative group record before spend. */
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 8 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_1, .src_reg = BPF_REG_5, .off = 0 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JNE | BPF_X,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_1, .off = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 28 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_1, .src_reg = BPF_REG_5, .off = 8 });
+    EMIT_DENY_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JNE | BPF_X,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_1, .off = 0 });
+    /* Shared counter: bounded compare/exchange retries. */
+    for (int attempt = 0; attempt < 3; attempt++) {
+        EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+            .dst_reg = BPF_REG_0, .src_reg = BPF_REG_5, .off = 12 });
+        EMIT_ZERO_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+            .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+        EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+            .dst_reg = BPF_REG_2, .src_reg = BPF_REG_0 });
+        EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+            .dst_reg = BPF_REG_1, .src_reg = BPF_REG_0 });
+        EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_ADD | BPF_K,
+            .dst_reg = BPF_REG_1, .imm = -1 });
+        EMIT_INSN((struct bpf_insn){ .code = BPF_STX | BPF_ATOMIC | BPF_W,
+            .dst_reg = BPF_REG_5, .src_reg = BPF_REG_1,
+            .off = 12, .imm = BPF_CMPXCHG });
+        EMIT_CHILD_JUMP((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_X,
+            .dst_reg = BPF_REG_0, .src_reg = BPF_REG_2, .off = 0 });
+    }
+    int retry_exhausted_jump = n;
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_JA, .off = 0 });
+    int child_label = n;
+    /* Write complete child task record before task_alloc returns. */
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_STX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_10, .src_reg = BPF_REG_0, .off = -32 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 8 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_STX | BPF_MEM | BPF_DW,
+        .dst_reg = BPF_REG_10, .src_reg = BPF_REG_0, .off = -24 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ST | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_10, .off = -16, .imm = ZH_ROLE_WORKLOAD });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ST | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_10, .off = -12, .imm = ZH_LIFECYCLE_ACTIVE });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ST | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_10, .off = -8, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LDX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6, .off = 28 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_STX | BPF_MEM | BPF_W,
+        .dst_reg = BPF_REG_10, .src_reg = BPF_REG_0, .off = -4 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_LD | BPF_DW | BPF_IMM,
+        .dst_reg = BPF_REG_1, .src_reg = BPF_PSEUDO_MAP_FD, .imm = task_map_fd });
+    EMIT_INSN((struct bpf_insn){ .code = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_2, .src_reg = BPF_REG_7 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_X,
+        .dst_reg = BPF_REG_3, .src_reg = BPF_REG_10 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_ADD | BPF_K,
+        .dst_reg = BPF_REG_3, .imm = -32 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_4, .imm = BPF_LOCAL_STORAGE_GET_F_CREATE });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_CALL,
+        .imm = BPF_FUNC_task_storage_get });
+    alloc_fail_jump = n;
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_JEQ | BPF_K,
+        .dst_reg = BPF_REG_0, .off = 0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_EXIT });
+    int alloc_fail_label = n;
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_0, .imm = -ENOMEM });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_EXIT });
+    int deny_label = n;
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_0, .imm = -EPERM });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_EXIT });
+    int untracked_label = n;
+    EMIT_INSN((struct bpf_insn){ .code = BPF_ALU64 | BPF_MOV | BPF_K,
+        .dst_reg = BPF_REG_0, .imm = 0 });
+    EMIT_INSN((struct bpf_insn){ .code = BPF_JMP | BPF_EXIT });
+#undef EMIT_CHILD_JUMP
+#undef EMIT_ZERO_JUMP
+#undef EMIT_DENY_JUMP
+#undef EMIT_INSN
+    insns[no_record_jump].off = (int16_t)(untracked_label - no_record_jump - 1);
+    for (int i = 0; i < deny_n; i++)
+        insns[deny_jumps[i]].off = (int16_t)(deny_label - deny_jumps[i] - 1);
+    for (int i = 0; i < budget_zero_n; i++)
+        insns[budget_zero_jumps[i]].off = (int16_t)(deny_label - budget_zero_jumps[i] - 1);
+    for (int i = 0; i < child_n; i++)
+        insns[child_jumps[i]].off = (int16_t)(child_label - child_jumps[i] - 1);
+    insns[retry_exhausted_jump].off = (int16_t)(deny_label - retry_exhausted_jump - 1);
+    insns[alloc_fail_jump].off = (int16_t)(alloc_fail_label - alloc_fail_jump - 1);
+    if (n > (int)(sizeof(insns) / sizeof(insns[0]))) {
+        errno = E2BIG;
+        return -1;
+    }
+    static char log[ZH_BPF_LOG_SIZE];
+    static const char license[] = "GPL";
+    union bpf_attr attr = {};
+    attr.prog_type = BPF_PROG_TYPE_LSM;
+    attr.insn_cnt = (uint32_t)n;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    attr.log_size = sizeof(log);
+    attr.log_level = 1;
+    memcpy(attr.prog_name, "zh015_grp_adm", sizeof("zh015_grp_adm"));
+    attr.expected_attach_type = BPF_LSM_MAC;
+    attr.prog_flags = BPF_F_SLEEPABLE;
+    attr.attach_btf_id = hook_btf_id;
+    int fd = zh_bpf(BPF_PROG_LOAD, &attr);
+    if (fd < 0)
+        fprintf(stderr, "group-budget BPF_PROG_LOAD failed: %s\\nVerifier log:\\n%s\\n",
+                strerror(errno), log);
+    else
+        puts("PASS: shared-group-budget task_alloc program passed verifier");
+    return fd;
+}
+
 static int zh_load_typed_task_alloc_program(int map_fd, uint32_t hook_btf_id)
 {
     struct bpf_insn insns[] = {
@@ -1362,6 +1602,448 @@ out:
     close(prog_fd);
     close(self_pidfd);
     close(map_fd);
+    return rc;
+}
+
+
+struct zh_group_budget_worker_result {
+    uint32_t ok;
+    uint32_t remaining;
+};
+
+static int zh_test_shared_group_budget(uint32_t hook_btf_id)
+{
+    const uint64_t group_id = UINT64_C(0x76543210abcdef01);
+    const struct zh_task_record supervisor_record = {
+        .group_id = UINT64_C(0x76543210abcdef01),
+        .generation = 313,
+        .role = ZH_ROLE_SUPERVISOR,
+        .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
+        .spawn_permit = 0,
+        .policy_id = 9001,
+    };
+    const struct zh_group_budget_record seeded_budget = {
+        .generation = 313, .policy_id = 9001, .remaining = 2,
+    };
+    int btf_fd = zh_load_task_record_btf();
+    if (btf_fd < 0)
+        return -1;
+    int task_map_fd = zh_create_typed_task_storage_map(btf_fd);
+    close(btf_fd);
+    if (task_map_fd < 0) {
+        fprintf(stderr, "group test TASK_STORAGE create: %s\\n", strerror(errno));
+        return -1;
+    }
+    int group_map_fd = zh_create_group_budget_map();
+    if (group_map_fd < 0) {
+        fprintf(stderr, "group budget HASH create: %s\\n", strerror(errno));
+        close(task_map_fd);
+        return -1;
+    }
+    int self_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    if (self_pidfd < 0) { close(group_map_fd); close(task_map_fd); return -1; }
+    if (zh_update_typed_pidfd(task_map_fd, self_pidfd, &supervisor_record) != 0 ||
+        zh_update_group_budget(group_map_fd, group_id, &seeded_budget) != 0) {
+        fprintf(stderr, "seed group-wide supervisor/budget: %s\\n", strerror(errno));
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int start_pipe[2], result_pipe[2];
+    if (pipe(start_pipe) != 0 || pipe(result_pipe) != 0) {
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    pid_t supervisor_b = fork();
+    if (supervisor_b < 0) {
+        close(start_pipe[0]); close(start_pipe[1]);
+        close(result_pipe[0]); close(result_pipe[1]);
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    if (supervisor_b == 0) {
+        close(start_pipe[1]);
+        close(result_pipe[0]);
+        char token = 0;
+        ssize_t got;
+        do { got = read(start_pipe[0], &token, 1); }
+        while (got < 0 && errno == EINTR);
+        struct zh_group_budget_worker_result result = {};
+        struct zh_group_budget_record budget_now = {};
+        int own_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+        if (got == 1 && token == 'B' && own_pidfd >= 0 &&
+            zh_typed_spawn_child_and_verify(task_map_fd, own_pidfd,
+                                             &supervisor_record) == 0 &&
+            zh_lookup_group_budget(group_map_fd, group_id, &budget_now) == 0 &&
+            (result.remaining = budget_now.remaining) == 0 &&
+            zh_typed_expect_fork_denied("second supervisor after shared group budget exhaustion") == 0)
+            result.ok = 1;
+        if (own_pidfd >= 0) close(own_pidfd);
+        ssize_t wrote = write(result_pipe[1], &result, sizeof(result));
+        close(start_pipe[0]); close(result_pipe[1]);
+        close(self_pidfd); close(group_map_fd); close(task_map_fd);
+        _exit(wrote == (ssize_t)sizeof(result) && result.ok ? 0 : 1);
+    }
+    close(start_pipe[0]);
+    close(result_pipe[1]);
+    int supervisor_b_pidfd = (int)syscall(SYS_pidfd_open, supervisor_b, 0);
+    if (supervisor_b_pidfd < 0 ||
+        zh_update_typed_pidfd(task_map_fd, supervisor_b_pidfd,
+                              &supervisor_record) != 0) {
+        fprintf(stderr, "seed second supervisor task record: %s\\n", strerror(errno));
+        kill(supervisor_b, SIGKILL); waitpid(supervisor_b, NULL, 0);
+        if (supervisor_b_pidfd >= 0) close(supervisor_b_pidfd);
+        close(start_pipe[1]); close(result_pipe[0]);
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    if (zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)task_map_fd}) != 0 ||
+        zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)group_map_fd}) != 0) {
+        fprintf(stderr, "freeze shared group maps: %s\\n", strerror(errno));
+        kill(supervisor_b, SIGKILL); waitpid(supervisor_b, NULL, 0);
+        close(supervisor_b_pidfd); close(start_pipe[1]); close(result_pipe[0]);
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int prog_fd = zh_load_group_typed_task_alloc_program(task_map_fd,
+                                                          group_map_fd,
+                                                          hook_btf_id);
+    if (prog_fd < 0) {
+        kill(supervisor_b, SIGKILL); waitpid(supervisor_b, NULL, 0);
+        close(supervisor_b_pidfd); close(start_pipe[1]); close(result_pipe[0]);
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int link_fd = zh_attach_lsm(prog_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "attach shared group admission hook: %s\\n", strerror(errno));
+        close(prog_fd); kill(supervisor_b, SIGKILL); waitpid(supervisor_b, NULL, 0);
+        close(supervisor_b_pidfd); close(start_pipe[1]); close(result_pipe[0]);
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int rc = -1;
+    if (zh_typed_spawn_child_and_verify(task_map_fd, self_pidfd,
+                                         &supervisor_record) != 0)
+        goto out;
+    struct zh_group_budget_record budget_now = {};
+    if (zh_lookup_group_budget(group_map_fd, group_id, &budget_now) != 0 ||
+        budget_now.remaining != 1) {
+        fprintf(stderr, "group budget after supervisor A expected 1, got %u\\n", budget_now.remaining);
+        goto out;
+    }
+    char start = 'B';
+    ssize_t sent = write(start_pipe[1], &start, 1);
+    close(start_pipe[1]);
+    start_pipe[1] = -1;
+    if (sent != 1) {
+        fprintf(stderr, "could not start second supervisor\\n");
+        goto out;
+    }
+    struct zh_group_budget_worker_result worker = {};
+    ssize_t received;
+    do { received = read(result_pipe[0], &worker, sizeof(worker)); }
+    while (received < 0 && errno == EINTR);
+    close(result_pipe[0]);
+    result_pipe[0] = -1;
+    int worker_status = 0;
+    while (waitpid(supervisor_b, &worker_status, 0) < 0 && errno == EINTR) {}
+    if (received != (ssize_t)sizeof(worker) || !worker.ok ||
+        !WIFEXITED(worker_status) || WEXITSTATUS(worker_status) != 0 ||
+        worker.remaining != 0) {
+        fprintf(stderr, "second supervisor did not consume shared budget: read=%ld ok=%u remaining=%u status=%d\\n",
+                (long)received, worker.ok, worker.remaining, worker_status);
+        goto out;
+    }
+    if (zh_lookup_group_budget(group_map_fd, group_id, &budget_now) != 0 ||
+        budget_now.remaining != 0 ||
+        zh_typed_expect_fork_denied("first supervisor after second supervisor consumed group budget") != 0) {
+        fprintf(stderr, "shared group budget did not remain exhausted\\n");
+        goto out;
+    }
+    errno = 0;
+    struct zh_group_budget_record replenish = seeded_budget;
+    if (zh_update_group_budget(group_map_fd, group_id, &replenish) == 0 || errno != EPERM) {
+        fprintf(stderr, "frozen group budget map permitted user-space replenish\\n");
+        goto out;
+    }
+    errno = 0;
+    if (zh_update_typed_pidfd(task_map_fd, self_pidfd,
+                              &supervisor_record) == 0 || errno != EPERM) {
+        fprintf(stderr, "frozen task-storage map permitted supervisor record rewrite\\n");
+        goto out;
+    }
+    puts("PASS: two independent supervisors shared one frozen group budget; A and B consumed one each, then both were denied; user-space replenish stayed EPERM");
+    rc = 0;
+out:
+    if (start_pipe[1] >= 0) close(start_pipe[1]);
+    if (result_pipe[0] >= 0) close(result_pipe[0]);
+    close(link_fd); close(prog_fd); close(supervisor_b_pidfd);
+    close(self_pidfd); close(group_map_fd); close(task_map_fd);
+    return rc;
+}
+
+
+static int zh_test_group_identity_binding(uint32_t hook_btf_id, int mismatch_kind)
+{
+    const uint64_t group_id = UINT64_C(0x1234fedcba987654);
+    struct zh_task_record task_record = {
+        .group_id = UINT64_C(0x1234fedcba987654),
+        .generation = 515,
+        .role = ZH_ROLE_SUPERVISOR,
+        .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
+        .spawn_permit = 0,
+        .policy_id = 2026,
+    };
+    const struct zh_group_budget_record group_record = {
+        .generation = 515, .policy_id = 2026, .remaining = 1,
+    };
+    const char *label = "group identity mismatch";
+    if (mismatch_kind == 1) {
+        task_record.generation++;
+        label = "supervisor generation does not match group record";
+    } else if (mismatch_kind == 2) {
+        task_record.policy_id++;
+        label = "supervisor policy ID does not match group record";
+    } else if (mismatch_kind == 3) {
+        task_record.group_id++;
+        label = "supervisor group ID has no group budget record";
+    } else {
+        errno = EINVAL;
+        return -1;
+    }
+    int btf_fd = zh_load_task_record_btf();
+    if (btf_fd < 0)
+        return -1;
+    int task_map_fd = zh_create_typed_task_storage_map(btf_fd);
+    close(btf_fd);
+    int group_map_fd = zh_create_group_budget_map();
+    if (task_map_fd < 0 || group_map_fd < 0) {
+        if (task_map_fd >= 0) close(task_map_fd);
+        if (group_map_fd >= 0) close(group_map_fd);
+        return -1;
+    }
+    int self_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    if (self_pidfd < 0 ||
+        zh_update_typed_pidfd(task_map_fd, self_pidfd, &task_record) != 0 ||
+        zh_update_group_budget(group_map_fd, group_id, &group_record) != 0) {
+        fprintf(stderr, "seed group identity mismatch fixture: %s\\n", strerror(errno));
+        if (self_pidfd >= 0) close(self_pidfd);
+        close(group_map_fd); close(task_map_fd); return -1;
+    }
+    if (zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)task_map_fd}) != 0 ||
+        zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)group_map_fd}) != 0) {
+        fprintf(stderr, "freeze group identity fixture: %s\\n", strerror(errno));
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int prog_fd = zh_load_group_typed_task_alloc_program(task_map_fd,
+                                                          group_map_fd,
+                                                          hook_btf_id);
+    if (prog_fd < 0) {
+        close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int link_fd = zh_attach_lsm(prog_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "attach group identity binding hook: %s\\n", strerror(errno));
+        close(prog_fd); close(self_pidfd); close(group_map_fd); close(task_map_fd); return -1;
+    }
+    int rc = -1;
+    if (zh_typed_expect_fork_denied(label) != 0)
+        goto out;
+    struct zh_group_budget_record after = {};
+    if (zh_lookup_group_budget(group_map_fd, group_id, &after) != 0 ||
+        after.remaining != 1) {
+        fprintf(stderr, "identity mismatch consumed group budget unexpectedly\\n");
+        goto out;
+    }
+    printf("PASS: %s denied before shared group budget consumption\\n", label);
+    rc = 0;
+out:
+    close(link_fd); close(prog_fd); close(self_pidfd);
+    close(group_map_fd); close(task_map_fd);
+    return rc;
+}
+
+
+struct zh_group_race_shared {
+    _Atomic uint32_t start;
+};
+
+struct zh_group_race_result {
+    uint32_t admitted;
+    uint32_t error;
+};
+
+static int zh_read_exact(int fd, void *buffer, size_t length)
+{
+    unsigned char *p = buffer;
+    size_t done = 0;
+    while (done < length) {
+        ssize_t n = read(fd, p + done, length - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            if (n == 0) errno = EPIPE;
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int zh_test_shared_group_budget_race(uint32_t hook_btf_id)
+{
+    const uint64_t group_id = UINT64_C(0xa55a76543210fedc);
+    const struct zh_task_record supervisor_record = {
+        .group_id = UINT64_C(0xa55a76543210fedc),
+        .generation = 616,
+        .role = ZH_ROLE_SUPERVISOR,
+        .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
+        .spawn_permit = 0,
+        .policy_id = 1616,
+    };
+    const struct zh_group_budget_record seeded_budget = {
+        .generation = 616, .policy_id = 1616, .remaining = 1,
+    };
+    int btf_fd = zh_load_task_record_btf();
+    if (btf_fd < 0)
+        return -1;
+    int task_map_fd = zh_create_typed_task_storage_map(btf_fd);
+    close(btf_fd);
+    int group_map_fd = zh_create_group_budget_map();
+    if (task_map_fd < 0 || group_map_fd < 0) {
+        if (task_map_fd >= 0) close(task_map_fd);
+        if (group_map_fd >= 0) close(group_map_fd);
+        return -1;
+    }
+    int ready_pipe[2], result_pipe[2];
+    if (pipe(ready_pipe) != 0 || pipe(result_pipe) != 0) {
+        close(group_map_fd); close(task_map_fd); return -1;
+    }
+    struct zh_group_race_shared *shared = mmap(NULL, sizeof(*shared),
+        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) {
+        close(ready_pipe[0]); close(ready_pipe[1]);
+        close(result_pipe[0]); close(result_pipe[1]);
+        close(group_map_fd); close(task_map_fd); return -1;
+    }
+    atomic_init(&shared->start, 0);
+    if (zh_update_group_budget(group_map_fd, group_id, &seeded_budget) != 0) {
+        munmap(shared, sizeof(*shared)); close(ready_pipe[0]); close(ready_pipe[1]);
+        close(result_pipe[0]); close(result_pipe[1]); close(group_map_fd); close(task_map_fd);
+        return -1;
+    }
+    pid_t supervisors[2] = {-1, -1};
+    int supervisor_pidfds[2] = {-1, -1};
+    for (int i = 0; i < 2; i++) {
+        supervisors[i] = fork();
+        if (supervisors[i] < 0) {
+            for (int j = 0; j < i; j++) kill(supervisors[j], SIGKILL);
+            for (int j = 0; j < i; j++) waitpid(supervisors[j], NULL, 0);
+            munmap(shared, sizeof(*shared)); close(ready_pipe[0]); close(ready_pipe[1]);
+            close(result_pipe[0]); close(result_pipe[1]); close(group_map_fd); close(task_map_fd);
+            return -1;
+        }
+        if (supervisors[i] == 0) {
+            close(ready_pipe[0]);
+            close(result_pipe[0]);
+            int self_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+            char ready = 'R';
+            ssize_t wrote_ready = write(ready_pipe[1], &ready, 1);
+            while (atomic_load_explicit(&shared->start, memory_order_acquire) == 0)
+                sched_yield();
+            struct zh_group_race_result result = {};
+            if (self_pidfd < 0 || wrote_ready != 1) {
+                result.error = (uint32_t)(errno ? errno : EIO);
+            } else {
+                errno = 0;
+                int spawn_rc = zh_typed_spawn_child_and_verify(task_map_fd,
+                    self_pidfd, &supervisor_record);
+                if (spawn_rc == 0)
+                    result.admitted = 1;
+                else if (errno != EPERM)
+                    result.error = (uint32_t)(errno ? errno : EIO);
+            }
+            if (self_pidfd >= 0) close(self_pidfd);
+            ssize_t wrote_result = write(result_pipe[1], &result, sizeof(result));
+            close(ready_pipe[1]); close(result_pipe[1]);
+            close(group_map_fd); close(task_map_fd);
+            munmap(shared, sizeof(*shared));
+            _exit(wrote_result == (ssize_t)sizeof(result) && result.error == 0 ? 0 : 1);
+        }
+    }
+    close(ready_pipe[1]);
+    close(result_pipe[1]);
+    int rc = -1;
+    for (int i = 0; i < 2; i++) {
+        supervisor_pidfds[i] = (int)syscall(SYS_pidfd_open, supervisors[i], 0);
+        if (supervisor_pidfds[i] < 0 ||
+            zh_update_typed_pidfd(task_map_fd, supervisor_pidfds[i],
+                                  &supervisor_record) != 0) {
+            fprintf(stderr, "seed racing supervisor %d: %s\\n", i, strerror(errno));
+            goto out;
+        }
+    }
+    if (zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)task_map_fd}) != 0 ||
+        zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)group_map_fd}) != 0) {
+        fprintf(stderr, "freeze shared budget race maps: %s\\n", strerror(errno));
+        goto out;
+    }
+    int prog_fd = zh_load_group_typed_task_alloc_program(task_map_fd,
+                                                          group_map_fd,
+                                                          hook_btf_id);
+    if (prog_fd < 0)
+        goto out;
+    int link_fd = zh_attach_lsm(prog_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "attach shared budget race hook: %s\\n", strerror(errno));
+        close(prog_fd);
+        goto out;
+    }
+    char ready[2];
+    if (zh_read_exact(ready_pipe[0], ready, sizeof(ready)) != 0 ||
+        ready[0] != 'R' || ready[1] != 'R') {
+        fprintf(stderr, "both supervisors did not reach shared admission barrier\\n");
+        close(link_fd); close(prog_fd); goto out;
+    }
+    atomic_store_explicit(&shared->start, 1, memory_order_release);
+    struct zh_group_race_result results[2] = {};
+    if (zh_read_exact(result_pipe[0], &results[0], sizeof(results[0])) != 0 ||
+        zh_read_exact(result_pipe[0], &results[1], sizeof(results[1])) != 0) {
+        fprintf(stderr, "could not read both concurrent admission results: %s\\n", strerror(errno));
+        close(link_fd); close(prog_fd); goto out;
+    }
+    int statuses[2] = {0, 0};
+    for (int i = 0; i < 2; i++) {
+        while (waitpid(supervisors[i], &statuses[i], 0) < 0 && errno == EINTR) {}
+        supervisors[i] = -1;
+    }
+    uint32_t admitted = results[0].admitted + results[1].admitted;
+    struct zh_group_budget_record final_budget = {};
+    if (results[0].error || results[1].error || admitted != 1 ||
+        !WIFEXITED(statuses[0]) || WEXITSTATUS(statuses[0]) != 0 ||
+        !WIFEXITED(statuses[1]) || WEXITSTATUS(statuses[1]) != 0 ||
+        zh_lookup_group_budget(group_map_fd, group_id, &final_budget) != 0 ||
+        final_budget.remaining != 0) {
+        fprintf(stderr, "group budget race invariant failed: admitted=%u err=%u/%u status=%d/%d remaining=%u\\n",
+                admitted, results[0].error, results[1].error,
+                statuses[0], statuses[1], final_budget.remaining);
+        close(link_fd); close(prog_fd); goto out;
+    }
+    errno = 0;
+    struct zh_group_budget_record replenish = seeded_budget;
+    if (zh_update_group_budget(group_map_fd, group_id, &replenish) == 0 || errno != EPERM) {
+        fprintf(stderr, "racing frozen group map permitted user-space replenish\\n");
+        close(link_fd); close(prog_fd); goto out;
+    }
+    printf("PASS: two supervisors released concurrently against one group token; admitted=%u denied=%u; no duplicate budget spend\\n",
+           admitted, 2U - admitted);
+    close(link_fd); close(prog_fd);
+    rc = 0;
+out:
+    for (int i = 0; i < 2; i++) {
+        if (supervisors[i] > 0) {
+            /* A completed child is already reaped; ECHILD is harmless. */
+            kill(supervisors[i], SIGKILL);
+            while (waitpid(supervisors[i], NULL, 0) < 0 && errno == EINTR) {}
+        }
+        if (supervisor_pidfds[i] >= 0) close(supervisor_pidfds[i]);
+    }
+    close(ready_pipe[0]); close(result_pipe[0]);
+    munmap(shared, sizeof(*shared));
+    close(group_map_fd); close(task_map_fd);
     return rc;
 }
 
@@ -2303,6 +2985,12 @@ int main(int argc, char **argv)
     if (zh_test_readonly_user_task_storage(btf.task_alloc_type_id) != 0)
         goto out;
     if (zh_test_frozen_typed_admission(btf.task_alloc_type_id) != 0)
+        goto out;
+    if (zh_test_shared_group_budget(btf.task_alloc_type_id) != 0 ||
+        zh_test_group_identity_binding(btf.task_alloc_type_id, 1) != 0 ||
+        zh_test_group_identity_binding(btf.task_alloc_type_id, 2) != 0 ||
+        zh_test_group_identity_binding(btf.task_alloc_type_id, 3) != 0 ||
+        zh_test_shared_group_budget_race(btf.task_alloc_type_id) != 0)
         goto out;
 
     puts("ZH015_TASK_STORAGE_SPAWN_PROBE_PASS");
