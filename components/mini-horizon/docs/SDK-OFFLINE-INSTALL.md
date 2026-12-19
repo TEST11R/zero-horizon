@@ -213,3 +213,19 @@ source, current reference, or destination parent before publication. If
 the named destination cannot be confirmed afterward, it reports an
 uncertain outcome and retains the verified copy for inspection. This is
 still a point-in-time check; keep custody under exclusive operator control.
+
+### Verify the compile-only SSDB restart archive
+
+Use the V2-owned verifier and the archive SHA-256 from independent build
+custody, not a digest supplied by the archive itself:
+
+```sh
+python3 -B ci/verify-ssdb-restart-checks.py "$RESTART_TAR" \
+  --archive-sha256 "$TRUSTED_ARCHIVE_SHA256" --rust-host x86_64-unknown-linux-gnu
+```
+
+This checks the exact three-case inventory, compiler target, pinned SSDB
+source-manifest digest and executable digest without extracting or starting
+anything. It does not establish runtime ABI compatibility, socket support
+or a passing restart. Use the existing restart suite only on an eligible
+disposable host; the archive inspection is not service-restart evidence.
