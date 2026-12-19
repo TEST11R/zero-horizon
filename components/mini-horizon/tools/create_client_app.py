@@ -113,7 +113,16 @@ def main() -> int:
         "V2_DEPENDENCY": dependency,
     }
 
-    generated: list[Path] = []
+    # Render all assets before touching the destination. Replace tokens in
+    # the template, not token-like text supplied as application metadata.
+    generated: list[tuple[Path, str]] = []
+
+    def replace_token(match: re.Match[str]) -> str:
+        token = match.group()
+        key = token[2:-2]
+        if key not in replacements:
+            fail(f"unresolved template token in {relative}: {token}")
+        return replacements[key]
     sources = list(TEMPLATE.glob("*.template"))
     sources.extend((TEMPLATE / args.runtime).rglob("*.template"))
     for source in sorted(sources):
@@ -125,17 +134,13 @@ def main() -> int:
         target_relative_text = target_relative_text.replace("{{PACKAGE_NAME}}", crate_name)
         target_relative = Path(target_relative_text)
         target = destination / target_relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        content = source.read_text(encoding="utf-8")
-        for key, value in replacements.items():
-            content = content.replace("{{" + key + "}}", value)
-        unresolved = PLACEHOLDER_RE.findall(content)
-        if unresolved:
-            fail(f"unresolved template token(s) in {relative}: {', '.join(unresolved)}")
-        target.write_text(content, encoding="utf-8")
-        generated.append(target)
+        content = PLACEHOLDER_RE.sub(replace_token, source.read_text(encoding="utf-8"))
+        generated.append((target, content))
 
     destination.mkdir(parents=True, exist_ok=True)
+    for target, content in generated:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
     print(f"Generated {len(generated)} files for {name} ({app_id})")
     print(f"Output: {destination}")
     if args.runtime == "rust":
