@@ -3136,27 +3136,37 @@ fn recovered_empty_histories_are_bounded_without_admitting_work() {
 
 #[test]
 fn journal_failure_cannot_publish_or_retry_a_native_start() {
-    use mini_horizon_v2::tasks::{NativeStartJournal, StartJournalError};
+    use mini_horizon_v2::tasks::{NativeTaskJournal, TaskJournalError};
 
     struct Unconfirmed(Cell<usize>);
-    impl NativeStartJournal for Unconfirmed {
+    impl NativeTaskJournal for Unconfirmed {
         fn record_start(
             &self,
             request: &RestoredRequestKey,
             scope: &Scope,
             deadline: Instant,
-        ) -> Result<(), StartJournalError> {
+        ) -> Result<(), TaskJournalError> {
             assert_eq!(request.request, NonZeroU64::MIN);
             assert_eq!(request.client, scope.client);
             assert_eq!(request.tenant, scope.tenant);
             assert!(Instant::now() < deadline);
             self.0.set(self.0.get() + 1);
-            Err(StartJournalError::Unconfirmed)
+            Err(TaskJournalError::Unconfirmed)
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: mini_horizon_v2::tasks::NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("a denied start cannot record a terminal result")
         }
     }
     let auth = FixtureAuthority::enabled();
     let journal = Unconfirmed(Cell::new(0));
-    let initial = LocalRuntime::with_recovered_start_journal(
+    let initial = LocalRuntime::with_recovered_task_journal(
         &auth,
         &auth,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
@@ -3169,7 +3179,7 @@ fn journal_failure_cannot_publish_or_retry_a_native_start() {
     let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
     assert!(matches!(
         runtime.start_native(&app, b"app-one", &ticket),
-        Err(TaskError::StartJournal(StartJournalError::Unconfirmed))
+        Err(TaskError::Journal(TaskJournalError::Unconfirmed))
     ));
     assert!(matches!(
         runtime.start_native(&app, b"app-one", &ticket),
@@ -3189,24 +3199,34 @@ fn journal_failure_cannot_publish_or_retry_a_native_start() {
 
 #[test]
 fn a_journal_receipt_cannot_keep_a_revoked_grant_current() {
-    use mini_horizon_v2::tasks::{NativeStartJournal, StartJournalError};
+    use mini_horizon_v2::tasks::{NativeTaskJournal, TaskJournalError};
 
     struct RevokeOnCommit<'a>(&'a Cell<bool>);
-    impl NativeStartJournal for RevokeOnCommit<'_> {
+    impl NativeTaskJournal for RevokeOnCommit<'_> {
         fn record_start(
             &self,
             _: &RestoredRequestKey,
             _: &Scope,
             _: Instant,
-        ) -> Result<(), StartJournalError> {
+        ) -> Result<(), TaskJournalError> {
             self.0.set(false);
             Ok(())
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: mini_horizon_v2::tasks::NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("a denied start cannot record a terminal result")
         }
     }
 
     let auth = FixtureAuthority::enabled();
     let journal = RevokeOnCommit(&auth.enabled);
-    let initial = LocalRuntime::with_recovered_start_journal(
+    let initial = LocalRuntime::with_recovered_task_journal(
         &auth,
         &auth,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
@@ -3227,4 +3247,86 @@ fn a_journal_receipt_cannot_keep_a_revoked_grant_current() {
         runtime.start_native(&app, b"app-one", &ticket),
         Ok(Start::Unchanged(TaskState::Cancelled))
     ));
+}
+
+#[test]
+fn a_missing_terminal_receipt_or_revoked_grant_never_reveals_native_results() {
+    use mini_horizon_v2::tasks::{NativeTaskJournal, NativeTerminalOutcome, TaskJournalError};
+
+    struct TerminalFault<'a> {
+        revoke: bool,
+        enabled: &'a Cell<bool>,
+        calls: Cell<usize>,
+    }
+    impl NativeTaskJournal for TerminalFault<'_> {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            Ok(())
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            outcome: NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            assert_eq!(outcome, NativeTerminalOutcome::Completed);
+            self.calls.set(self.calls.get() + 1);
+            if self.revoke {
+                self.enabled.set(false);
+                Ok(())
+            } else {
+                Err(TaskJournalError::Unconfirmed)
+            }
+        }
+    }
+    for revoke in [false, true] {
+        let auth = FixtureAuthority::enabled();
+        let journal = TerminalFault {
+            revoke,
+            enabled: &auth.enabled,
+            calls: Cell::new(0),
+        };
+        let initial = LocalRuntime::with_recovered_task_journal(
+            &auth,
+            &auth,
+            NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+            NonZeroUsize::new(8).unwrap(),
+            [],
+            &journal,
+        )
+        .unwrap();
+        let (mut runtime, app, _) = register_fixture_clients(initial);
+        let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
+        let Start::Started(attempt) = runtime.start_native(&app, b"app-one", &ticket).unwrap()
+        else {
+            panic!("should start after confirmed intent")
+        };
+        let finished = runtime.finish_native(&app, b"app-one", &attempt);
+        if revoke {
+            assert_eq!(finished, Err(TaskError::Binding(BindingError::Denied)));
+            auth.enabled.set(true);
+        } else {
+            assert_eq!(
+                finished,
+                Err(TaskError::Journal(TaskJournalError::Unconfirmed))
+            );
+        }
+        assert_eq!(journal.calls.get(), 1);
+        assert_eq!(runtime.native_usage().active_reservations, 0);
+        assert_eq!(
+            runtime.client(&app, b"app-one").unwrap().observe(&ticket),
+            Ok((TaskState::Failed, None))
+        );
+        assert_eq!(
+            runtime.finish_native(&app, b"app-one", &attempt),
+            Err(TaskError::StaleAttempt)
+        );
+        assert_eq!(journal.calls.get(), 1);
+    }
 }

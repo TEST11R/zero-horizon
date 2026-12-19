@@ -89,7 +89,7 @@ pub enum TaskError {
     Conflict,
     Missing,
     StaleAttempt,
-    StartJournal(StartJournalError),
+    Journal(TaskJournalError),
     Deadline,
 }
 
@@ -395,9 +395,15 @@ pub fn confirm_request_history(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StartJournalError {
+pub enum TaskJournalError {
     AlreadyRecorded,
     Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeTerminalOutcome {
+    Completed,
+    Failed,
 }
 
 /// Trusted native persistence adapter, never an app or provider capability.
@@ -406,13 +412,25 @@ pub enum StartJournalError {
 /// not authorize a start, even when its stored bytes match. Bound the write
 /// by the supplied deadline. A recorded start is an intent, not a receipt
 /// for a completed effect or permission to retry after recovery.
-pub trait NativeStartJournal {
+pub trait NativeTaskJournal {
     fn record_start(
         &self,
         request: &RestoredRequestKey,
         scope: &Scope,
         deadline: Instant,
-    ) -> Result<(), StartJournalError>;
+    ) -> Result<(), TaskJournalError>;
+
+    /// Record only the outcome class for the exact prior start. Never
+    /// retain result bytes, allow duplicate writes to invent closure, or
+    /// use this marker as evidence of an external effect. Bound the native
+    /// compare-and-write by the original deadline.
+    fn record_terminal(
+        &self,
+        request: &RestoredRequestKey,
+        scope: &Scope,
+        outcome: NativeTerminalOutcome,
+        deadline: Instant,
+    ) -> Result<(), TaskJournalError>;
 }
 
 pub struct NativeQueue {
@@ -972,7 +990,7 @@ impl NativeQueue {
         &mut self,
         access: &Access<'_>,
         ticket: &Ticket,
-        journal: Option<&dyn NativeStartJournal>,
+        journal: Option<&dyn NativeTaskJournal>,
     ) -> Result<Start, TaskError> {
         self.verify_ticket(access, ticket)?;
         let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
@@ -1011,7 +1029,7 @@ impl NativeQueue {
             let task = self.tasks.get(&ticket.id).ok_or(TaskError::Missing)?;
             let decision = journal
                 .record_start(&task.request, task.binding.scope(), deadline)
-                .map_err(TaskError::StartJournal)
+                .map_err(TaskError::Journal)
                 .and_then(|()| self.verify_ticket(access, ticket))
                 .and_then(|()| {
                     if retained(deadline, Instant::now()) {
@@ -1062,6 +1080,15 @@ impl NativeQueue {
         access: &Access<'_>,
         attempt: &TaskAttempt,
     ) -> Result<TaskState, TaskError> {
+        self.finish_with_journal(access, attempt, None)
+    }
+
+    pub(crate) fn finish_with_journal(
+        &mut self,
+        access: &Access<'_>,
+        attempt: &TaskAttempt,
+        journal: Option<&dyn NativeTaskJournal>,
+    ) -> Result<TaskState, TaskError> {
         self.verify_ticket(access, &attempt.0)?;
         let task = self
             .tasks
@@ -1080,12 +1107,44 @@ impl NativeQueue {
             task.finish(TaskState::Failed, None);
             return Err(error);
         }
+        if !retained(task.deadline, Instant::now()) {
+            self.host.cancel(reservation).map_err(TaskError::Native)?;
+            task.reservation = None;
+            task.finish(TaskState::Expired, None);
+            return Ok(task.state);
+        }
         let snapshot_digest = match &task.input {
-            TaskWork::Snapshot { bytes, .. } if retained(task.deadline, Instant::now()) => {
-                Some(Sha256::digest(bytes.as_ref()).into())
-            }
+            TaskWork::Snapshot { bytes, .. } => Some(Sha256::digest(bytes.as_ref()).into()),
             _ => None,
         };
+        let (outcome, result) = match &task.input {
+            TaskWork::Add(input) => match input.left.checked_add(input.right) {
+                Some(value) => (TaskState::Completed, Some(value)),
+                None => (TaskState::Failed, None),
+            },
+            TaskWork::Snapshot { .. } => (TaskState::Completed, None),
+            TaskWork::DiscardedSnapshot => (TaskState::Failed, None),
+        };
+        if let Some(journal) = journal {
+            let terminal = if outcome == TaskState::Completed {
+                NativeTerminalOutcome::Completed
+            } else {
+                NativeTerminalOutcome::Failed
+            };
+            let decision = journal
+                .record_terminal(&task.request, task.binding.scope(), terminal, task.deadline)
+                .map_err(TaskError::Journal)
+                .and_then(|()| access.check(&task.binding));
+            if let Err(error) = decision {
+                let cleanup = self.host.cancel(reservation);
+                if cleanup.is_ok() {
+                    task.reservation = None;
+                }
+                task.finish(TaskState::Failed, None);
+                cleanup.map_err(TaskError::Native)?;
+                return Err(error);
+            }
+        }
         match self.host.complete(reservation, Instant::now()) {
             Ok(()) => task.reservation = None,
             Err(ReservationError::Deadline) => {
@@ -1095,14 +1154,6 @@ impl NativeQueue {
             }
             Err(error) => return Err(TaskError::Native(error)),
         }
-        let (outcome, result) = match &task.input {
-            TaskWork::Add(input) => match input.left.checked_add(input.right) {
-                Some(value) => (TaskState::Completed, Some(value)),
-                None => (TaskState::Failed, None),
-            },
-            TaskWork::Snapshot { .. } => (TaskState::Completed, None),
-            TaskWork::DiscardedSnapshot => (TaskState::Failed, None),
-        };
         task.finish(outcome, result);
         task.snapshot_digest = snapshot_digest;
         Ok(task.state)

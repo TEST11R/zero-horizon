@@ -262,8 +262,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         native_host::{HostCapacity, NativeHost},
         recovery::RecoveryPublication,
         tasks::{
-            CheckedAdd, NativeStartJournal, RestoredRequestKey, Start, StartJournalError,
-            TaskError, TaskState, Ticket, confirm_request_history,
+            CheckedAdd, NativeTaskJournal, NativeTerminalOutcome, RestoredRequestKey, Start,
+            TaskError, TaskJournalError, TaskState, Ticket, confirm_request_history,
         },
     };
     use std::{
@@ -509,19 +509,20 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         scope: Scope,
         key: &'a FlatKey,
         writes: Cell<u8>,
+        completed: Cell<u8>,
     }
-    impl NativeStartJournal for FixtureJournal<'_> {
+    impl NativeTaskJournal for FixtureJournal<'_> {
         fn record_start(
             &self,
             request: &RestoredRequestKey,
             operation: &GrantScope,
             deadline: Instant,
-        ) -> Result<(), StartJournalError> {
+        ) -> Result<(), TaskJournalError> {
             assert_eq!(operation.client, request.client);
             assert_eq!(operation.tenant, request.tenant);
             assert_eq!(operation.operation.as_str(), "checked-add");
             if Instant::now() >= deadline {
-                return Err(StartJournalError::Unconfirmed);
+                return Err(TaskJournalError::Unconfirmed);
             }
             let row = format!(
                 "fixture/start/{}/{}/{}/{}",
@@ -543,8 +544,52 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
                 RequestId([id; 16]),
                 &change,
             )
-            .map_err(|_| StartJournalError::Unconfirmed)?;
+            .map_err(|_| TaskJournalError::Unconfirmed)?;
             self.writes.set(self.writes.get() + 1);
+            Ok(())
+        }
+
+        fn record_terminal(
+            &self,
+            request: &RestoredRequestKey,
+            operation: &GrantScope,
+            outcome: NativeTerminalOutcome,
+            deadline: Instant,
+        ) -> Result<(), TaskJournalError> {
+            assert_eq!(operation.client, request.client);
+            assert_eq!(operation.tenant, request.tenant);
+            assert_eq!(outcome, NativeTerminalOutcome::Completed);
+            if Instant::now() >= deadline {
+                return Err(TaskJournalError::Unconfirmed);
+            }
+            let row = format!(
+                "fixture/start/{}/{}/{}/{}",
+                request.tenant.as_str(),
+                request.client.as_str(),
+                request.deployment_revision,
+                request.request,
+            );
+            let (generation, expected) = {
+                let flat = Flat::open_scoped(self.path, self.scope, self.key).unwrap();
+                let saved = flat.get(row.as_bytes()).unwrap().unwrap();
+                assert_eq!(saved.value(), b"fixture-start-intent");
+                (flat.generation(), saved.version())
+            };
+            let id = 110 + self.completed.get();
+            ssdb_storage::commit_once_at_generation(
+                self.path,
+                self.scope.into(),
+                self.key,
+                RequestId([id; 16]),
+                generation,
+                &[Mutation::CompareAndSet {
+                    key: row.as_bytes(),
+                    expected_version: Some(expected),
+                    value: b"fixture-terminal-marker",
+                }],
+            )
+            .map_err(|_| TaskJournalError::Unconfirmed)?;
+            self.completed.set(self.completed.get() + 1);
             Ok(())
         }
     }
@@ -553,8 +598,9 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         scope,
         key: &key,
         writes: Cell::new(0),
+        completed: Cell::new(0),
     };
-    let mut runtime = LocalRuntime::with_recovered_start_journal(
+    let mut runtime = LocalRuntime::with_recovered_task_journal(
         &verifier,
         &grants,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
@@ -742,7 +788,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
                 }],
             )
             .unwrap(),
-            3
+            4
         );
         assert_eq!(
             stale_client.snapshot_for_resource(&target, &first),
@@ -781,4 +827,5 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     );
     assert_eq!(runtime.native_usage().active_reservations, 0);
     assert_eq!(journal.writes.get(), 2);
+    assert_eq!(journal.completed.get(), 2);
 }
