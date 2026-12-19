@@ -275,3 +275,12 @@ test: all
 
 clean:
 	rm -rf $(BIN)
+
+$(BIN)/arcum-seal-recovery-test: tests/seal-recovery-test.c src/seal_recovery.c src/seal_recovery.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/seal-recovery-test.c src/seal_recovery.c
+
+.PHONY: test-seal-recovery
+all: $(BIN)/arcum-seal-recovery-test
+test-portable: test-seal-recovery
+test-seal-recovery: $(BIN)/arcum-seal-recovery-test
+	$(BIN)/arcum-seal-recovery-test
