@@ -6,11 +6,77 @@
 
 use crate::bootstrap::{
     BootstrapError, InstalledPublication, InstalledReadScope, ProtectedInstalledPin,
-    RegistrationView,
+    ProtectedInstalledPins, RegistrationView,
 };
 use std::{num::NonZeroU64, time::Instant};
 
 const RECORD_TAG: &[u8; 8] = b"MHIP0001";
+pub const MAX_INSTALL_APPROVAL_RECORD_BYTES: usize = 512;
+
+/// The read adapter has authenticated these bytes in the controller's
+/// current publication. Expected fields are independently resolved, never
+/// copied from an unverified record or supplied by the app.
+pub struct CommittedApprovalRead {
+    pub bytes: Vec<u8>,
+    pub expected_revision: NonZeroU64,
+    pub registration: RegistrationView,
+    pub floor: InstalledPublication,
+    pub observed_at: Instant,
+    pub valid_until: Instant,
+}
+
+/// Implemented by the trusted controller connection. Read each request
+/// afresh, bound the time and size before buffering, and fail closed on
+/// lost or unauthenticated controller readback.
+pub trait InstallationApprovalReadback {
+    fn read_committed(
+        &self,
+        scope: &InstalledReadScope<'_>,
+    ) -> Result<CommittedApprovalRead, BootstrapError>;
+}
+
+/// Convert fresh controller readback to the pins used by the existing app
+/// storage join. Construct with the independently authenticated controller
+/// adapter, not the app storage reader, and never expose it to an app.
+pub struct ControllerInstalledPins<'a> {
+    readback: &'a dyn InstallationApprovalReadback,
+}
+
+impl<'a> ControllerInstalledPins<'a> {
+    pub fn new(readback: &'a dyn InstallationApprovalReadback) -> Self {
+        Self { readback }
+    }
+}
+
+impl ProtectedInstalledPins for ControllerInstalledPins<'_> {
+    fn lookup(
+        &self,
+        scope: &InstalledReadScope<'_>,
+    ) -> Result<ProtectedInstalledPin, BootstrapError> {
+        let started = Instant::now();
+        if started >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let observed = self.readback.read_committed(scope)?;
+        let finished = Instant::now();
+        if finished >= scope.deadline
+            || observed.observed_at < started
+            || observed.observed_at > finished
+            || observed.valid_until <= finished
+            || observed.bytes.len() > MAX_INSTALL_APPROVAL_RECORD_BYTES
+        {
+            return Err(BootstrapError::Denied);
+        }
+        InstallApproval::reopen_record(
+            &observed.bytes,
+            observed.expected_revision,
+            observed.registration,
+            observed.floor,
+        )
+        .map_err(|_| BootstrapError::Denied)?
+        .pin(scope, observed.valid_until)
+    }
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum InstallApprovalError {

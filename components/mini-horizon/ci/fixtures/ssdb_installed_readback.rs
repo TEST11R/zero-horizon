@@ -944,11 +944,14 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
 fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     use mini_horizon_v2::bootstrap::{
         InstalledRegistrationSource, NativeInstalledObservation, NativeInstalledReader,
-        NativeInstalledRegistrationSource, ProtectedInstalledPin, ProtectedInstalledPins,
+        NativeInstalledRegistrationSource, ProtectedInstalledPin,
     };
     use mini_horizon_v2::{
         bootstrap::{BootstrapError, InstalledReadScope},
-        install_approval::{InstallApproval, InstallApprovalError},
+        install_approval::{
+            CommittedApprovalRead, ControllerInstalledPins, InstallApproval, InstallApprovalError,
+            InstallationApprovalReadback,
+        },
     };
     use std::{
         cell::Cell,
@@ -965,11 +968,11 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         current_revision: Cell<NonZeroU64>,
     }
 
-    impl ProtectedInstalledPins for ControllerSource<'_> {
-        fn lookup(
+    impl InstallationApprovalReadback for ControllerSource<'_> {
+        fn read_committed(
             &self,
             scope: &InstalledReadScope<'_>,
-        ) -> Result<ProtectedInstalledPin, BootstrapError> {
+        ) -> Result<CommittedApprovalRead, BootstrapError> {
             let (path, storage_scope, key) = self.store;
             let flat = Flat::open_scoped(path, storage_scope, key)
                 .map_err(|_| BootstrapError::AuthorityUnavailable)?;
@@ -977,14 +980,14 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
                 .get(self.record_key)
                 .map_err(|_| BootstrapError::AuthorityUnavailable)?
                 .ok_or(BootstrapError::Denied)?;
-            InstallApproval::reopen_record(
-                row.value(),
-                self.current_revision.get(),
-                self.registration.clone(),
-                self.floor,
-            )
-            .map_err(|_| BootstrapError::Denied)?
-            .pin(scope, scope.deadline)
+            Ok(CommittedApprovalRead {
+                bytes: row.value().to_vec(),
+                expected_revision: self.current_revision.get(),
+                registration: self.registration.clone(),
+                floor: self.floor,
+                observed_at: Instant::now(),
+                valid_until: scope.deadline,
+            })
         }
     }
 
@@ -1077,7 +1080,8 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         current_revision: Cell::new(nz(1)),
     };
     let native = NativeSource((&app_path, app_scope, &app_key));
-    let combined = NativeInstalledRegistrationSource::new(&controller, &native);
+    let installed_pins = ControllerInstalledPins::new(&controller);
+    let combined = NativeInstalledRegistrationSource::new(&installed_pins, &native);
     let read_scope = || InstalledReadScope {
         identity: &registration.identity,
         manifest_version: registration.manifest_version,
