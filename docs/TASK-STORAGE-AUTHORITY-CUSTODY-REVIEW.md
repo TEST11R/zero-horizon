@@ -121,3 +121,21 @@ Next: prototype a bounded group spawn budget that is seeded before freeze and
 consumed atomically by the BPF hook, while keeping user-space writes denied.
 Separately verify that the production `bpf_lsm_bpf` policy prevents
 unauthorized program load, map/FD discovery and link update/detach after arm.
+
+
+## 9. ZH-T039 bounded per-supervisor budget after freeze
+
+The frozen typed task_alloc path now treats the supervisor's `spawn_permit`
+field as a bounded count. A record with count 3 is seeded before freeze. The
+BPF hook rejects zero and performs a bounded, statically unrolled set of up to
+three cmpxchg attempts to decrement one token. It admits exactly three child
+records, observes parent counts 2, 1 and 0, and denies a fourth child.
+User-space re-arm after freeze remains EPERM. Each child receives inherited
+group/generation/policy identity and workload role and cannot create
+descendants. This passed in three fresh exact Oracle 1017 QEMU boots.
+
+This is a per-task/per-supervisor budget only. It is not a group-wide counter
+shared by multiple supervisors. The bounded retry behavior has not been
+stress-tested with competing writers; on repeated cmpxchg failure the hook
+fails closed. A true group-wide budget requires a separate shared group
+record and its own atomicity/lifetime tests.

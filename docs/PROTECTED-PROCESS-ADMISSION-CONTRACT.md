@@ -812,3 +812,16 @@ This proves one pre-seeded child permit only. A bounded multi-child group
 budget, authenticated supervisor, program-load/link custody, production
 integration and hostile-root/reboot qualification remain open. ZH-015
 remains PARTIAL.
+
+
+## 22. Frozen per-supervisor spawn budget — ZH-T039
+
+The frozen typed task_alloc hook now consumes a pre-seeded per-supervisor
+count of three using bounded cmpxchg attempts. It admits exactly three
+children, decrements the parent record to 2, 1 and 0, denies a fourth spawn,
+and rejects user-space re-arm after freeze. Each child receives the inherited
+identity and workload role. Three fresh exact Oracle 1017 QEMU boots passed.
+
+This is not a group-wide shared budget across multiple supervisors. Contended
+writer stress, authenticated authority, BPF program/link custody and
+production integration remain open. ZH-015 remains PARTIAL.

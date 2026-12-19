@@ -60,7 +60,7 @@ The userspace harness checks:
   absence, with no wrong values or unexpected errors;
 - re-arming the legacy and typed supervisors permits exactly one more child;
 - typed child records inherit group ID/generation/policy ID, receive workload role and cannot create descendants; post-reap PIDFD lookup returns ENOENT;
-- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid; it also rejects zero group ID, generation and policy ID. Restoring a valid active supervisor record with nonzero identity and a fresh permit succeeds.
+- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid; the frozen supervisor variant treats `spawn_permit` as a bounded per-task count and decrements it with up to three cmpxchg attempts; it also rejects zero group ID, generation and policy ID. Restoring a valid active supervisor record with nonzero identity and a fresh permit succeeds.
 
 ## Recorded disposable guest result
 
@@ -121,6 +121,14 @@ c77b4bd46408b54a172a8803a155809177104bdd6268f2b92af1f1b9f99350ef.
 Three fresh boots confirmed the actual typed task_alloc hook can consume a
 pre-seeded permit and create inherited child storage after freeze, while
 user-space re-arm remains denied; details are in ZH-T038.
+
+The ZH-T039 three-token frozen-budget probe binary SHA256 is
+b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d.
+The corresponding initramfs SHA256 is
+f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302.
+Three fresh boots confirmed exactly three child admissions, parent budget
+2/1/0, fourth-spawn denial and user-space re-arm denial; see ZH-T039.
+This is a per-supervisor budget, not a group-wide shared counter.
 
 Build on an AArch64 host with a static libc toolchain:
 

@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-016
+# Zero-Horizon Checkpoint — ZH-CP-017
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** seed a complete typed supervisor record before TASK_STORAGE freeze, then run the actual typed task_alloc policy after freeze and verify permit consumption, child inheritance and denied user-space re-arm.
-**Stage:** **PARTIAL — the actual typed task_alloc policy consumes a pre-seeded supervisor permit and creates inherited child records after TASK_STORAGE freeze; user-space re-arm remains EPERM. Three fresh exact Oracle 1017 boots passed. Group budget, authenticated authority and BPF program/link custody remain open.**
+**Scope:** treat the frozen supervisor `spawn_permit` field as a bounded count; verify a pre-seeded three-token budget is atomically consumed to admit exactly three children after TASK_STORAGE freeze.
+**Stage:** **PARTIAL — the actual typed task_alloc policy atomically consumes a pre-seeded per-supervisor budget of three after TASK_STORAGE freeze, admits exactly three children and denies the fourth; user-space re-arm remains EPERM. Three fresh exact Oracle 1017 boots passed. Group-wide budget, authenticated authority and BPF program/link custody remain open.**
 
 ## 1. Repository and isolation state
 
@@ -639,3 +639,36 @@ Dynamic trusted re-arm is intentionally denied after freeze. Multiple-child
 capacity, cross-task group budget semantics, authenticated supervisor
 identity, BPF program-load/link custody, production integration and
 hostile-root/reboot qualification remain open. ZH-015 remains PARTIAL.
+
+
+## 23. ZH-CP-017 — frozen per-supervisor three-token spawn budget
+
+The frozen typed-admission path now treats `spawn_permit` as a bounded count
+for the current supervisor task. A supervisor record with budget 3 is seeded
+before TASK_STORAGE freeze. The actual typed task_alloc BPF hook reads the
+count, rejects zero, and uses up to three statically unrolled compare/exchange
+attempts to atomically decrement one token. It admits exactly three children
+and the parent record is observed at remaining counts 2, 1 and 0.
+
+Each child inherits group ID, generation and policy ID, receives workload
+role/active state/zero budget, and cannot create descendants. A fourth spawn
+is denied. A user-space attempt to restore the budget after freeze returns
+EPERM. Each retained child PIDFD returns ENOENT after exit/reaping.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this budget
+path and the full prior typed/legacy matrix. The runs also performed 600,000
+concurrent lookup/exit observations: 219 marker hits, 599,781 absent results,
+zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d`.
+- Initramfs SHA256: `f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302`.
+- Capture hashes/paths are recorded under ZH-T039 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+This is a per-task/per-supervisor budget, not a group-wide budget shared by
+multiple supervisors. The bounded cmpxchg retries fail closed, but contention
+from competing writers has not been stress-tested. Authenticated supervisor
+identity, cross-task group-wide budget semantics, BPF program-load/link
+custody, production integration and hostile-root/reboot qualification remain
+open. ZH-015 remains PARTIAL.

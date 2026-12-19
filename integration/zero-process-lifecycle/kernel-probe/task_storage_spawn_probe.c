@@ -627,44 +627,76 @@ static int zh_load_typed_task_alloc_program(int map_fd, uint32_t hook_btf_id)
           .imm = 0 },
         { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
         { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 40, .imm = 0 }, /* no record -> allow */
+          .off = 56, .imm = 0 }, /* no record -> allow */
         { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6,
           .src_reg = BPF_REG_0 },
         /* Reject missing identity before interpreting role or permit. */
         { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 0 },
         { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 35, .imm = 0 },
+          .off = 51, .imm = 0 },
         { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 8 },
         { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 33, .imm = 0 },
+          .off = 49, .imm = 0 },
         { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 28 },
         { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 31, .imm = 0 },
-        /* Only an active supervisor may consume a spawn permit. */
+          .off = 47, .imm = 0 },
+        /* Only an active supervisor may consume a spawn budget. */
         { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 16 },
         { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 29, .imm = ZH_ROLE_SUPERVISOR },
+          .off = 45, .imm = ZH_ROLE_SUPERVISOR },
         { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 20 },
         { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 27, .imm = ZH_LIFECYCLE_ACTIVE },
+          .off = 43, .imm = ZH_LIFECYCLE_ACTIVE },
+        /* spawn_permit is a bounded count. Three unrolled cmpxchg attempts
+         * decrement one token; exhaustion or repeated contention denies. */
         { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 24 },
-        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 25, .imm = ZH_PERMIT_AVAILABLE },
-        /* Atomic one-shot consume at struct offset 24. */
-        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
-          .imm = ZH_PERMIT_AVAILABLE },
-        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_1,
-          .imm = ZH_PERMIT_CONSUMED },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 41, .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_1,
+          .imm = -1 },
         { .code = BPF_STX | BPF_ATOMIC | BPF_W, .dst_reg = BPF_REG_6,
           .src_reg = BPF_REG_1, .off = 24, .imm = BPF_CMPXCHG },
-        { .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 21, .imm = ZH_PERMIT_AVAILABLE },
+        { .code = BPF_JMP | BPF_JEQ | BPF_X, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_2, .off = 15 },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 24 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 34, .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_1,
+          .imm = -1 },
+        { .code = BPF_STX | BPF_ATOMIC | BPF_W, .dst_reg = BPF_REG_6,
+          .src_reg = BPF_REG_1, .off = 24, .imm = BPF_CMPXCHG },
+        { .code = BPF_JMP | BPF_JEQ | BPF_X, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_2, .off = 8 },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 24 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 27, .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_REG_0 },
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_1,
+          .imm = -1 },
+        { .code = BPF_STX | BPF_ATOMIC | BPF_W, .dst_reg = BPF_REG_6,
+          .src_reg = BPF_REG_1, .off = 24, .imm = BPF_CMPXCHG },
+        { .code = BPF_JMP | BPF_JEQ | BPF_X, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_2, .off = 1 },
+        { .code = BPF_JMP | BPF_JA, .off = 21 },
         /* Build child record on stack, inheriting immutable identity fields. */
         { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 0 },
@@ -1280,7 +1312,7 @@ static int zh_test_frozen_typed_admission(uint32_t hook_btf_id)
         .generation = 91,
         .role = ZH_ROLE_SUPERVISOR,
         .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
-        .spawn_permit = ZH_PERMIT_AVAILABLE,
+        .spawn_permit = 3,
         .policy_id = 1234,
     };
     if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0) {
@@ -1299,16 +1331,20 @@ static int zh_test_frozen_typed_admission(uint32_t hook_btf_id)
         close(prog_fd); close(self_pidfd); close(map_fd); return -1;
     }
     int rc = -1;
-    if (zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
-        goto out;
-    struct zh_task_record current = {};
-    if (zh_lookup_typed_pidfd(map_fd, self_pidfd, &current) != 0 ||
-        current.spawn_permit != ZH_PERMIT_CONSUMED ||
-        current.group_id != supervisor.group_id ||
-        current.generation != supervisor.generation ||
-        current.policy_id != supervisor.policy_id) {
-        fprintf(stderr, "frozen typed supervisor permit/identity mismatch\\n");
-        goto out;
+    for (uint32_t child_index = 0; child_index < 3; child_index++) {
+        if (zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
+            goto out;
+        struct zh_task_record current = {};
+        uint32_t expected_budget = 2U - child_index;
+        if (zh_lookup_typed_pidfd(map_fd, self_pidfd, &current) != 0 ||
+            current.spawn_permit != expected_budget ||
+            current.group_id != supervisor.group_id ||
+            current.generation != supervisor.generation ||
+            current.policy_id != supervisor.policy_id) {
+            fprintf(stderr, "frozen typed supervisor budget/identity mismatch: expected=%u\\n",
+                    expected_budget);
+            goto out;
+        }
     }
     errno = 0;
     int update_rc = zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor);
@@ -1317,9 +1353,9 @@ static int zh_test_frozen_typed_admission(uint32_t hook_btf_id)
                 update_rc, errno);
         goto out;
     }
-    if (zh_typed_expect_fork_denied("frozen supervisor after its pre-seeded permit was consumed") != 0)
+    if (zh_typed_expect_fork_denied("frozen supervisor after its three pre-seeded permits were consumed") != 0)
         goto out;
-    puts("PASS: frozen typed admission consumed pre-seeded permit, wrote child record, and denied user-space re-arm");
+    puts("PASS: frozen typed admission consumed exactly three pre-seeded permits, wrote three child records, and denied user-space re-arm");
     rc = 0;
 out:
     close(link_fd);

@@ -455,3 +455,20 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-frozen-typed-admission-run-3.serial.log.gz` — SHA256 `24b588c0504f1d5c719e149f083c7ae5ab05b2d43ffaf56cd07b3622638d4fa1`.
 - Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: this proves a pre-seeded one-child permit only. It does not establish a group-wide multi-child budget, dynamic trusted re-arm, authenticated supervisor identity, BPF program-load/link custody, production integration or hostile-root resistance. ZH-015 remains PARTIAL.
+
+
+## ZH-T039 — frozen per-supervisor three-token spawn budget
+
+- Changed the typed `spawn_permit` field to operate as a bounded per-supervisor count in the frozen-admission phase. The sleepable task_alloc BPF program reads the count, rejects zero, and uses up to three statically unrolled BPF compare/exchange attempts to atomically decrement one token. If all bounded attempts fail, it denies creation.
+- Seeded one supervisor record with budget 3 before `BPF_MAP_FREEZE`; attached the actual typed hook after freeze. The hook admitted exactly three children, with the parent record observed at remaining budgets 2, 1 and 0 after each child. Every child inherited group ID/generation/policy ID, received workload role/active state/zero budget, and was denied descendant creation.
+- A fourth child attempt was denied. A user-space attempt to restore the supervisor's budget after freeze returned EPERM. Each child PIDFD lookup returned ENOENT after exit/reaping.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the bounded-budget path and all prior typed/legacy/negative/map-freeze checks. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 219 marker hits, 599,781 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d`.
+- Initramfs SHA256: `f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-1.serial.log.gz` — SHA256 `7626802ca7dadfa163e7f539c901d4749cb9a72cc572994c33d1f76de05ddd8d`.
+  - run 2 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-2.serial.log.gz` — SHA256 `c1555eb23a420b4fee250fa7160d0c83df2d1341e26651bf27ec5d7756b69f24`.
+  - run 3 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-3.serial.log.gz` — SHA256 `dfea53f9228f7ebf71a5f328d90d2709d1c8595a3ae9fbf9fdff96aeb2b7494d`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this is a per-task/per-supervisor budget, not a shared group-wide budget across multiple supervisors. The three-attempt cmpxchg loop fails closed under repeated contention but has not been stress-tested with competing writers. Authenticated supervisor identity, BPF program-load/link custody, group-wide budget semantics and production integration remain open. ZH-015 remains PARTIAL.

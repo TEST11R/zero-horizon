@@ -542,3 +542,14 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Three fresh exact Oracle 1017 QEMU TCG boots passed. 600,000 concurrent lookup/exit calls: 242 marker, 599,758 absent, zero wrong values/errors.
 - Probe SHA256 `0c0ed286637adc6e245ed1c3c98e332a72f5b72dd8a771a194a68ca0745fdc3b`; initramfs SHA256 `c77b4bd46408b54a172a8803a155809177104bdd6268f2b92af1f1b9f99350ef`. Captures: ZH-T038 in `checkpoints/TRYOUTS.md`.
 - Limit: one pre-seeded permit only; no multi-child group budget, trusted re-arm, authenticated supervisor or program/link custody. ZH-015 remains PARTIAL.
+
+
+---
+
+## 23. ZH-CP-017 — frozen per-supervisor three-token budget (2026-12-19)
+
+- Seeded a supervisor record with `spawn_permit=3` before TASK_STORAGE freeze. The typed BPF task_alloc hook uses three statically unrolled cmpxchg attempts to decrement one token.
+- Three children admitted; parent budget verified 2, 1, 0. Fourth child denied. User-space re-arm after freeze EPERM. Each child inherited identity, workload role, denied descendants and returned PIDFD lookup ENOENT after reaping.
+- Three fresh exact Oracle 1017 QEMU boots passed. 600,000 concurrent lookup/exit calls: 219 marker, 599,781 absent, zero wrong values/errors.
+- Probe SHA256 `b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d`; initramfs SHA256 `f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302`. Captures: ZH-T039 in `checkpoints/TRYOUTS.md`.
+- Limit: per-supervisor count, not group-wide shared budget; cmpxchg contention stress and BPF program/link custody remain open. ZH-015 remains PARTIAL.
