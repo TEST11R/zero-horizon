@@ -409,6 +409,10 @@ int arcum_probe_run(struct arcum_probe *p) {
 
     p->btf = access("/sys/kernel/btf/vmlinux", R_OK) == 0;
     int lsm_ok = access("/sys/kernel/security/lsm", R_OK) == 0;
+    /* If securityfs was mounted by init before the probe, still record
+     * AppArmor availability. Previously the flag was set only in the
+     * branch where the probe itself mounted securityfs. */
+    p->apparmor = access("/sys/kernel/security/apparmor", F_OK) == 0;
     if (!lsm_ok) {
         if (mount("securityfs", "/sys/kernel/security", "securityfs", 0, NULL) == 0) {
             p->securityfs_errno = 0;

@@ -191,6 +191,9 @@ $(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h s
 $(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
+$(BIN)/arcum-owner-e2e-test: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+
 $(BIN)/arcum-redteam: src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 

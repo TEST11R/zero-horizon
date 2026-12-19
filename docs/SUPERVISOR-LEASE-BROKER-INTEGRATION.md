@@ -92,3 +92,21 @@ for the lifetime of that broker process. Credential persistence, explicit
 remote revocation, lease expiry, supervisor death/restart and anti-rollback
 remain open. Broker restart recovery and durable key-release gating are not
 implemented by this checkpoint.
+
+## CP-037 actual broker + owner guest integration
+
+CP-037 executes the actual broker daemon and owner client together in three
+fresh Oracle 1017 AArch64 QEMU boots. The second-phase signed lease is the
+production protocol, not a mocked signature. The owner completes KEY_HELD
+and performs authenticated PUT/GET on the still-open channel after the broker
+has sealed and applied AppArmor, Landlock and seccomp.
+
+The parser startup constraint is now explicit: load the AppArmor policy
+before BPF links are attached, then apply the enforcing profile only after
+lease-authorized supervisor promotion and BPF arm. This preserves fail-closed
+owner gating while allowing the parser's loader to inspect its trusted
+dependencies before the BPF getattr blindfold is active.
+
+The guest-only test broker waives nested KVM/Firecracker/jailer availability
+and still requires all in-guest security primitives. It is not evidence of
+hardware attestation or a production-capable outer runtime.

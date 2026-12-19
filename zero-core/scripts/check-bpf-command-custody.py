@@ -237,22 +237,27 @@ arm_helper_end = broker.find("/* One accepted production connection.", arm_helpe
 arm_helper = broker[arm_helper_start:arm_helper_end]
 authorize_at = arm_helper.find("arcum_seal_authorize_supervisor(")
 seal_arm_at = arm_helper.find("arcum_seal_arm()")
-apparmor_at = arm_helper.find("arcum_apparmor_load(")
+apparmor_apply_at = arm_helper.find("arcum_apparmor_apply(")
 landlock_at = arm_helper.find("arcum_landlock_restrict(")
 seccomp_at = arm_helper.find("arcum_seccomp_deny_dangerous(")
-if not (0 <= authorize_at < seal_arm_at < apparmor_at < landlock_at < seccomp_at):
-    raise SystemExit("FAIL broker owner-lease authorization / arm / AppArmor / Landlock / seccomp order")
+if not (0 <= authorize_at < seal_arm_at < apparmor_apply_at < landlock_at < seccomp_at):
+    raise SystemExit("FAIL broker owner-lease authorization / arm / AppArmor apply / Landlock / seccomp order")
 
 daemon_start = broker.find("static int daemon_main(void)")
 accept_loop = broker.find("for (;;) {\n        int cfd = accept", daemon_start)
 startup = broker[daemon_start:accept_loop]
-if startup.find("arcum_seal_init()") < 0 or startup.find("arcum_seal_add_pid(getpid())") < 0:
-    raise SystemExit("FAIL production broker must prepare BPF links and pending supervisor before listen")
+if startup.find("arcum_apparmor_load(") < 0 or startup.find("arcum_seal_init()") < 0 or startup.find("arcum_seal_add_pid(getpid())") < 0:
+    raise SystemExit("FAIL production broker must load the AppArmor policy and prepare BPF/pending supervisor before listen")
 prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
 lab_start = startup.find("} else {", prod_start)
 prod_startup = startup[prod_start:lab_start]
+load_at = prod_startup.find("arcum_apparmor_load(")
+init_at = prod_startup.find("arcum_seal_init()")
+enrol_at = prod_startup.find("arcum_seal_add_pid(getpid())")
+if not (0 <= load_at < init_at < enrol_at):
+    raise SystemExit("FAIL AppArmor policy must load before BPF hooks attach and supervisor enrolment")
 if "arcum_seal_arm()" in prod_startup or "arcum_apparmor_apply(" in prod_startup or "arcum_seccomp_deny_dangerous()" in prod_startup:
-    raise SystemExit("FAIL production broker must not arm before signed owner lease")
+    raise SystemExit("FAIL production broker must remain unarmed and unconfined until signed owner lease")
 if "g_supervisor_authority.highest_generation + 1" not in broker:
     raise SystemExit("FAIL broker lease generation is not monotonic")
 # CP036: verify concurrent shared-budget coverage across fork/vfork/clone3.
@@ -281,4 +286,59 @@ for required in (
     if required not in guest:
         raise SystemExit(f"FAIL CP036 concurrent task lifecycle test missing {required}")
 
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease ordering, concurrent fork/vfork/clone3 budget tests, BTF, task_kill and AArch64 blindfold checks pass")
+# CP037: the production broker and owner binaries are exercised together in
+# a disposable AArch64 guest. Only the nested-hypervisor probe bypass and the
+# persistent same-channel owner PUT/GET helper are ARCUM_TEST_HOOKS-only.
+for required in (
+    "static int g_e2e_production_test;",
+    'strcmp(argv[i], "--e2e-production-test") == 0',
+    "if (g_e2e_production_test)",
+    "!probe.secretmem_ok || !probe.bpf_lsm_ok",
+    "!probe.apparmor || !probe.landlock_ok || !probe.btf",
+    "arcum_apparmor_load(aa_profile)",
+    "arcum_seal_init()",
+    "arcum_seal_add_pid(getpid())",
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP037 broker e2e safety boundary missing {required}")
+startup = broker[daemon_start:accept_loop]
+prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
+lab_start = startup.find("} else {", prod_start)
+prod_startup = startup[prod_start:lab_start]
+if not (0 <= prod_startup.find("arcum_apparmor_load(") <
+        prod_startup.find("arcum_seal_init()") <
+        prod_startup.find("arcum_seal_add_pid(getpid())")):
+    raise SystemExit("FAIL AppArmor policy must load before BPF link attachment")
+if "arcum_seal_arm()" in prod_startup or "arcum_apparmor_apply(" in prod_startup:
+    raise SystemExit("FAIL production broker must stay unarmed/unconfined before lease")
+
+for required in (
+    'strcmp(argv[i], "--e2e-roundtrip") == 0',
+    "arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch)",
+    "owner_e2e_channel_roundtrip(fd, &ch)",
+    'PUT name=e2e-proof pt=',
+    'GET name=e2e-proof',
+    "arcum_owner_parse_get_reply",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL CP037 same-session owner object e2e missing {required}")
+
+runner = (Path(__file__).resolve().parent / "run-broker-owner-e2e-guest.sh").read_text(encoding="utf-8")
+for required in (
+    "arcum-broker-test",
+    "arcum-owner-e2e-test",
+    "apparmor_parser",
+    "parser.conf",
+    "--e2e-production-test daemon",
+    "--e2e-roundtrip",
+    "auth-unlock",
+    "ZH037_OWNER_BROKER_FULL_E2E_PASS",
+    "BPF LSM hooks loaded and pinned (14 links)",
+    "enforcing profile verified",
+    "filesystem restricted",
+    "E2E_RUNS",
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP037 e2e runner missing {required}")
+
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, full broker-owner E2E source/runner, BTF, task_kill and AArch64 blindfold checks pass")

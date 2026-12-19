@@ -45,3 +45,14 @@ full proof, and the broker's session generation is not persisted across daemon
 restart. Lease expiry, remote revocation, owner-thread death cleanup, durable
 credential rotation, full daemon/remote-owner QEMU integration and restart
 recovery remain open.
+
+## CP-037 daemon/client integration
+
+The actual production broker and owner processes now complete the signed
+lease and owner key-release sequence together in three fresh Oracle AArch64
+QEMU guest boots. The owner completes a same-channel authenticated PUT/GET
+after the broker has sealed, entered AppArmor enforce mode, applied Landlock
+and installed seccomp. The guest-only broker test waives only the outer
+nested-hypervisor availability gate; the in-guest security primitives remain
+required. Durable lease expiry/revocation, generation persistence, owner
+death/restart and outer-host attestation remain open.

@@ -52,6 +52,12 @@ static struct arcum_broker_identity g_broker_id;
  * generations are monotonic across authenticated channel reconnects. */
 static struct arcum_supervisor_authority g_supervisor_authority;
 static uint64_t g_supervisor_subject_pid_tgid;
+#ifdef ARCUM_TEST_HOOKS
+/* Only the disposable QEMU e2e binary may waive KVM/Firecracker/jailer
+ * availability. All in-guest security primitives remain hard requirements. */
+static int g_e2e_production_test;
+#endif
+
 
 /* Non-NULL only while an authenticated production command is in flight.
  * Replies then go out as channel frames, not plaintext. */
@@ -592,18 +598,17 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
                 strerror(errno));
         return -1;
     }
+    /* The policy was parsed at production startup before BPF links were
+     * attached. Apply the already-loaded enforcing profile only after the
+     * owner-signed lease has promoted TASK_STORAGE and BPF arm succeeds. */
     if (arcum_seal_arm() != 0) {
         fprintf(stderr, "arcum-broker: BPF seal arm failed after owner lease: %s\n",
                 strerror(errno));
         return -1;
     }
-    const char *aa_profile = "enforcement/apparmor/arcum-broker";
-    if (access(aa_profile, R_OK) != 0)
-        aa_profile = "/arcum/apparmor/arcum-broker";
     if (!arcum_apparmor_available() ||
-        arcum_apparmor_load(aa_profile) != 0 ||
         arcum_apparmor_apply("arcum-broker") != 0) {
-        fprintf(stderr, "arcum-broker: production requires an enforcing AppArmor broker profile\n");
+        fprintf(stderr, "arcum-broker: AppArmor enforcing transition failed after BPF arm\n");
         return -1;
     }
     if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
@@ -718,9 +723,27 @@ static int daemon_main(void) {
     if (arcum_probe_run(&probe) != 0) arcum_die("probe failed");
     snprintf(g_canonical, sizeof g_canonical, "%s", probe.canonical);
     if (strcmp(g_profile, "production") == 0 && !probe.production_capable) {
-        fprintf(stderr, "arcum: production arm refused: %s\n", probe.block_reason);
-        write_state("UNARMED");
-        return 2;
+#ifdef ARCUM_TEST_HOOKS
+        if (g_e2e_production_test) {
+            /* Do not waive any in-guest security primitive. Only nested
+             * hypervisor/runtime packaging gates are bypassed. */
+            if (!probe.secretmem_ok || !probe.bpf_lsm_ok ||
+                !probe.apparmor || !probe.landlock_ok || !probe.btf) {
+                fprintf(stderr,
+                        "arcum: e2e production prerequisites missing: %s\n",
+                        probe.block_reason);
+                write_state("UNARMED");
+                return 2;
+            }
+            fprintf(stderr,
+                    "arcum: TEST-ONLY production e2e: bypassing nested KVM/Firecracker/jailer; secretmem, BPF LSM, BTF, AppArmor and Landlock verified\n");
+        } else
+#endif
+        {
+            fprintf(stderr, "arcum: production arm refused: %s\n", probe.block_reason);
+            write_state("UNARMED");
+            return 2;
+        }
     }
     if (strcmp(g_profile, "production") == 0 &&
         !arcum_production_owner_channel_ready()) {
@@ -821,6 +844,15 @@ static int daemon_main(void) {
      * unauthenticated connections from opening spawn authority or sealing. */
     if (strcmp(g_profile, "production") == 0) {
         arcum_supervisor_authority_init(&g_supervisor_authority);
+        /* Load policy while still unconfined and before BPF task_alloc/getattr
+         * guards are attached. The broker does not enter the profile until a
+         * verified owner lease has promoted TASK_STORAGE and BPF arm passes. */
+        const char *aa_profile = "enforcement/apparmor/arcum-broker";
+        if (access(aa_profile, R_OK) != 0)
+            aa_profile = "/arcum/apparmor/arcum-broker";
+        if (!arcum_apparmor_available() ||
+            arcum_apparmor_load(aa_profile) != 0)
+            arcum_die("production requires a loadable AppArmor broker policy");
         if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
         if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
         g_sealed = 0;
@@ -1051,6 +1083,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--supervise") == 0) g_supervise = 1;
 #ifdef ARCUM_TEST_HOOKS
         else if (strcmp(argv[i], "--auth-test") == 0) g_auth_test = 1;
+        else if (strcmp(argv[i], "--e2e-production-test") == 0) g_e2e_production_test = 1;
 #endif
         else if (strcmp(argv[i], "--ed-pub") == 0 && i + 1 < argc) ed = argv[++i];
         else if (strcmp(argv[i], "--x-pub") == 0 && i + 1 < argc) xpub = argv[++i];

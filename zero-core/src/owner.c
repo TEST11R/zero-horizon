@@ -13,6 +13,55 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
+                            char *resp, size_t cap, size_t *reply_len);
+#ifdef ARCUM_TEST_HOOKS
+static int g_e2e_roundtrip;
+
+static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
+    static const uint8_t plain[] = "arcum-owner-broker-same-session-roundtrip-v1";
+    char hex[sizeof plain * 2 + 1];
+    char put_req[256], get_req[128], response[512];
+    uint8_t *got = NULL;
+    size_t response_len = 0, got_len = 0;
+    int rc = -1;
+    memset(hex, 0, sizeof hex);
+    memset(put_req, 0, sizeof put_req);
+    memset(get_req, 0, sizeof get_req);
+    memset(response, 0, sizeof response);
+    if (arcum_hex_encode(plain, sizeof plain - 1, hex, sizeof hex) != 0)
+        goto done;
+    int n = snprintf(put_req, sizeof put_req, "PUT name=e2e-proof pt=%s", hex);
+    if (n < 0 || (size_t)n >= sizeof put_req ||
+        channel_exchange(fd, ch, put_req, response, sizeof response,
+                         &response_len) != 0 ||
+        !arcum_owner_put_reply_success((const uint8_t *)response,
+                                       response_len))
+        goto done;
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    n = snprintf(get_req, sizeof get_req, "GET name=e2e-proof");
+    if (n < 0 || (size_t)n >= sizeof get_req ||
+        channel_exchange(fd, ch, get_req, response, sizeof response,
+                         &response_len) != 0 ||
+        arcum_owner_parse_get_reply((const uint8_t *)response, response_len,
+                                    &got, &got_len) != 0)
+        goto done;
+    if (got_len != sizeof plain - 1 ||
+        memcmp(got, plain, sizeof plain - 1) != 0)
+        goto done;
+    puts("PASS same-session authenticated PUT/GET round-trip after KEY_HELD");
+    rc = 0;
+done:
+    if (got) { arcum_cleanse(got, got_len ? got_len : 1); free(got); }
+    arcum_cleanse(hex, sizeof hex);
+    arcum_cleanse(put_req, sizeof put_req);
+    arcum_cleanse(get_req, sizeof get_req);
+    arcum_cleanse(response, sizeof response);
+    return rc;
+}
+#endif
+
 static int selftest(void) {
     if (arcum_crypto_init() != 0) return 1;
     if (arcum_seal_selfcheck() != 0) return 1;
@@ -282,6 +331,12 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         goto done;
     }
     puts("OK state=KEY_HELD");
+#ifdef ARCUM_TEST_HOOKS
+    if (g_e2e_roundtrip && owner_e2e_channel_roundtrip(fd, &ch) != 0) {
+        fprintf(stderr, "auth-unlock: same-session object round-trip failed\n");
+        goto done;
+    }
+#endif
     rc = 0;
 done:
     if (fd >= 0) close(fd);
@@ -415,6 +470,9 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
         else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
+#ifdef ARCUM_TEST_HOOKS
+        else if (strcmp(argv[i], "--e2e-roundtrip") == 0) g_e2e_roundtrip = 1;
+#endif
         else if (!cmd) cmd = argv[i];
         else {
             fprintf(stderr, "unknown arg %s\n", argv[i]);

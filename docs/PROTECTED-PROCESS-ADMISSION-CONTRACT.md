@@ -1141,3 +1141,31 @@ high-fan-in lock-free progress, every clone flag/combination, pthread or
 namespace paths, all task_free/exit races, or restart/revoke/rollover
 semantics. The eight-retry CAS remains fail-closed but can deny under extreme
 contention. ZH-015 remains PARTIAL.
+
+## 37. Full broker-owner QEMU integration pilot — ZH-CP-037
+
+The actual production broker and owner code now run together in a disposable
+AArch64 QEMU guest, separately from the earlier direct-seal harness and
+socketpair-only lease test. Three fresh boots pass the complete sequence:
+real owner identity generation and encrypted-volume creation; broker
+production startup; pinned mutual owner/broker handshake; channel-bound signed
+supervisor lease; pending TASK_STORAGE supervisor promotion; 14-link BPF arm;
+AppArmor policy load and enforcing profile transition; Landlock; seccomp;
+owner key release; authenticated same-channel PUT/GET round-trip.
+
+AppArmor policy load is now performed during production daemon startup before
+BPF hook attachment, because apparmor_parser is a short-lived setup process
+whose dynamic loader needs getattr on trusted shared libraries. The broker
+does not enter the profile until the signed owner lease promotes TASK_STORAGE
+and BPF arm succeeds. It then applies AppArmor, Landlock and seccomp before
+accepting authenticated commands or releasing a key.
+
+The QEMU-only arcum-broker-test --e2e-production-test switch bypasses only
+nested KVM/Firecracker/jailer availability. The guest must still pass
+secretmem, BPF LSM, BTF, AppArmor and Landlock checks. The owner e2e binary
+uses production owner code and the real encrypted lease and key-release
+protocol; its test-only addition performs PUT/GET on the same channel and
+compares returned plaintext without starting a new post-arm process.
+
+This is a QEMU integration pilot, not a production runtime or host-confidential
+attestation qualification. ZH-015 remains PARTIAL.
