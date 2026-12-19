@@ -2,17 +2,12 @@
 //! This module never opens a path, accepts a peer, spawns a process, or
 //! promotes the untrusted health result into readiness or execution authority.
 
-use super::{HEADER_BYTES, Header, Kind, MAX_BODY_BYTES, ReplyFence, WireError, encode};
+pub use super::Health;
+use super::{HEADER_BYTES, Header, Kind, ReplyFence, WireError, encode};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Health {
-    Unhealthy,
-    Healthy,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProbeError {
@@ -78,7 +73,7 @@ impl HealthChannel {
             }
         }
 
-        let mut frame = [0_u8; HEADER_BYTES + MAX_BODY_BYTES];
+        let mut frame = [0_u8; HEADER_BYTES + 1];
         read_before(stream, &mut frame[..HEADER_BYTES], end)?;
         let prefix = frame[..HEADER_BYTES]
             .try_into()
@@ -93,19 +88,14 @@ impl HealthChannel {
         read_before(stream, &mut frame[HEADER_BYTES..HEADER_BYTES + 1], end)?;
         remaining(end)?;
         self.fence
-            .accept(&frame[..HEADER_BYTES + 1], Instant::now())
+            .accept_health(&frame, Instant::now())
             .map_err(|error| {
                 if error == WireError::Expired {
                     ProbeError::Deadline
                 } else {
                     ProbeError::Protocol(error)
                 }
-            })?;
-        match frame[HEADER_BYTES] {
-            0 => Ok(Health::Unhealthy),
-            1 => Ok(Health::Healthy),
-            _ => Err(ProbeError::Protocol(WireError::Malformed)),
-        }
+            })
     }
 }
 

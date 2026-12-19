@@ -40,8 +40,9 @@ fn malformed_response_closes_the_channel() {
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let worker = thread::spawn(move || {
         let id = read_id(&mut peer);
-        peer.write_all(&encode(Kind::HealthReply, id, &[2]).unwrap())
-            .unwrap();
+        let mut malformed = encode(Kind::HealthReply, id, &[1]).unwrap();
+        *malformed.last_mut().unwrap() = 2;
+        peer.write_all(&malformed).unwrap();
     });
     let mut channel = HealthChannel::from_connected_socket(local).unwrap();
     assert_eq!(
