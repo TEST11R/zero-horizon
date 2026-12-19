@@ -737,6 +737,9 @@ fn competing_guarded_native_writes_commit_only_one_exact_receipt() {
 
 #[test]
 fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
+    use recovery::{
+        PublicationTerminalGuardError, RecoveryPublication, guard_terminal_update_at_publication,
+    };
     use ssdb_storage::{
         AppendReceiptScope, Column, ColumnType, TableError, TableTransaction, Value,
     };
@@ -883,23 +886,86 @@ fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
     let closure = IndependentClosure {
         dispatch: dispatch.clone(),
     };
-    let proposal =
-        guard_terminal_update(&dispatch, &current, Some(&witness_evidence), Some(&closure))
-            .unwrap();
-    let (_, _, guarded_revision) = proposal.condition();
-    let end = commit_once(
+    let base = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: number(admitted),
+    };
+    let latest = || RecoveryPublication {
+        generation: number(ssdb_storage::recover_scoped(&path, scope, &key).unwrap()),
+        ..base
+    };
+    let proposal = guard_terminal_update_at_publication(
+        base,
+        latest(),
+        latest(),
+        &dispatch,
+        &current,
+        Some(&witness_evidence),
+        Some(&closure),
+    )
+    .unwrap();
+    let (stale_base, _) = proposal.clone().into_condition();
+    let changed = commit_once(
         &path,
         scope,
         &key,
-        RequestId([91; 16]),
-        &[Mutation::CompareAndSet {
-            key: row_key,
-            expected_version: Some(guarded_revision.get()),
-            value: b"terminal",
+        RequestId([93; 16]),
+        &[Mutation::Put {
+            key: b"fixture/unrelated-publication",
+            value: b"new",
         }],
     )
     .unwrap();
-    assert_eq!(end, 4);
+    assert!(changed > stale_base.generation.get());
+    assert_eq!(
+        guard_terminal_update_at_publication(
+            base,
+            stale_base,
+            latest(),
+            &dispatch,
+            &current,
+            Some(&witness_evidence),
+            Some(&closure),
+        ),
+        Err(PublicationTerminalGuardError::WrongPublication)
+    );
+    let (_, stale_proposal) = proposal.into_condition();
+    let (_, _, revision) = stale_proposal.condition();
+    let write_terminal = |publication: RecoveryPublication, revision: NonZeroU64, id| {
+        ssdb_storage::commit_once_at_generation(
+            &path,
+            scope.into(),
+            &key,
+            RequestId([id; 16]),
+            publication.generation.get(),
+            &[Mutation::CompareAndSet {
+                key: row_key,
+                expected_version: Some(revision.get()),
+                value: b"terminal",
+            }],
+        )
+    };
+    assert!(matches!(
+        write_terminal(stale_base, revision, 94),
+        Err(Error::Conflict)
+    ));
+    let fresh = latest();
+    let (guarded_publication, proposal) = guard_terminal_update_at_publication(
+        base,
+        fresh,
+        latest(),
+        &dispatch,
+        &current,
+        Some(&witness_evidence),
+        Some(&closure),
+    )
+    .unwrap()
+    .into_condition();
+    let (_, _, guarded_revision) = proposal.condition();
+    let end = write_terminal(guarded_publication, guarded_revision, 91).unwrap();
+    assert_eq!(end, changed + 1);
     let terminal = Flat::open_scoped(&path, scope, &key).unwrap();
     let saved = terminal.get(row_key).unwrap().unwrap();
     assert_eq!(saved.value(), b"terminal");

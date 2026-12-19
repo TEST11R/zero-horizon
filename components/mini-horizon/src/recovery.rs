@@ -819,3 +819,52 @@ pub fn confirm_terminal_update(
         row_revision: current.row_revision,
     })
 }
+
+/// Terminal metadata write bound to a current native publication. This
+/// comparison cannot replace the independent receipt and closure checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicationTerminalUpdate {
+    base: RecoveryPublication,
+    proposal: TerminalUpdate,
+}
+
+impl PublicationTerminalUpdate {
+    pub fn into_condition(self) -> (RecoveryPublication, TerminalUpdate) {
+        (self.base, self.proposal)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicationTerminalGuardError {
+    WrongPublication,
+    Guard(TerminalGuardError),
+}
+
+/// Require the protected native scope and the independently rechecked
+/// publication before generating a terminal metadata compare. Both the
+/// exact native generation and row revision must reach the same CAS.
+pub fn guard_terminal_update_at_publication(
+    protected_floor: RecoveryPublication,
+    row_at: RecoveryPublication,
+    checked_at: RecoveryPublication,
+    exact: &DispatchIdentity,
+    current: &CurrentDispatchRow,
+    receipt: Option<&CommittedReceipt>,
+    closure: Option<&IndependentClosure>,
+) -> Result<PublicationTerminalUpdate, PublicationTerminalGuardError> {
+    if row_at != checked_at
+        || row_at.building != protected_floor.building
+        || row_at.flat != protected_floor.flat
+        || row_at.epoch != protected_floor.epoch
+        || row_at.epoch != current.epoch
+        || row_at.generation < protected_floor.generation
+    {
+        return Err(PublicationTerminalGuardError::WrongPublication);
+    }
+    let proposal = guard_terminal_update(exact, current, receipt, closure)
+        .map_err(PublicationTerminalGuardError::Guard)?;
+    Ok(PublicationTerminalUpdate {
+        base: row_at,
+        proposal,
+    })
+}
