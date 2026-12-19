@@ -80,7 +80,7 @@ def check_elf(header, target):
             and header_size == 64, "ELF header does not match the target")
 
 
-def inspect_file(directory, name, mode, digest, cleanup, target, destination):
+def inspect_file(directory, name, mode, digest, cleanup, target, destination, capture):
     initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
     require(stat.S_ISREG(initial.st_mode), "expected a regular candidate file")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -108,6 +108,8 @@ def inspect_file(directory, name, mode, digest, cleanup, target, destination):
         if name == HOST and len(header) < 64:
             header += data[: 64 - len(header)]
         sha.update(data)
+        if capture is not None:
+            capture.extend(data)
         if output is not None:
             output.write(data)
     require(size == before.st_size and metadata(os.fstat(fd)) == metadata(before),
@@ -129,7 +131,7 @@ def check_inputs(args):
             and re.fullmatch(r"[0-9a-f]{64}", args.config_sha256), "invalid digest pin")
 
 
-def inspect_layout(directory, args, destination=None):
+def inspect_layout(directory, args, destination=None, *, config_snapshot=None):
     with ExitStack() as cleanup:
         original = metadata(os.fstat(directory))
         check_inventory(directory)
@@ -137,7 +139,8 @@ def inspect_layout(directory, args, destination=None):
         for name, mode, digest in (
                 (HOST, 0o500, args.host_sha256), (CONFIG, 0o400, args.config_sha256)):
             artifacts[name] = inspect_file(
-                directory, name, mode, digest, cleanup, args.target, destination
+                directory, name, mode, digest, cleanup, args.target, destination,
+                config_snapshot if name == CONFIG else None,
             )
         check_inventory(directory)
         for name, (fd, expected, _) in artifacts.items():
@@ -240,6 +243,13 @@ def inspect(args):
     check_inputs(args)
     with ExitStack() as cleanup:
         source = open_candidate(args.directory, cleanup)
+        if args.pipe_verified_config:
+            require(args.stage_to is None and all(field is None for field in (
+                args.current_reference, args.current_host_sha256, args.current_config_sha256
+            )), "config piping is read-only")
+            snapshot = bytearray()
+            inspect_layout(source, args, config_snapshot=snapshot)
+            return bytes(snapshot)
         reference = inspect_current_reference(source, args, cleanup)
         if args.stage_to is None:
             artifacts = inspect_layout(source, args)
@@ -275,9 +285,17 @@ def main():
                      help="separate inactive reference when staging an explicit previous candidate")
     cli.add_argument("--current-host-sha256")
     cli.add_argument("--current-config-sha256")
+    cli.add_argument("--pipe-verified-config", action="store_true",
+                     help="pipe pinned non-secret config bytes for trusted local validation")
     args = cli.parse_args()
     try:
-        print(json.dumps(inspect(args), sort_keys=True, separators=(",", ":")))
+        if args.pipe_verified_config:
+            require(stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode),
+                    "verified config output requires a pipe")
+            sys.stdout.buffer.write(inspect(args))
+            sys.stdout.buffer.flush()
+        else:
+            print(json.dumps(inspect(args), sort_keys=True, separators=(",", ":")))
     except Refusal as error:
         cli.exit(1, f"candidate refused: {error}\n")
     except OSError:

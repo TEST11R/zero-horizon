@@ -198,6 +198,70 @@ class HostCandidateTests(unittest.TestCase):
         self.assertEqual(self.check().returncode, 0)
 
 
+    def verified_config_command(self, pin):
+        return [
+            sys.executable, "-B", str(CHECK), str(self.candidate),
+            "--target", f"{platform.machine()}-linux",
+            "--host-sha256", self.host_digest, "--config-sha256", pin,
+            "--pipe-verified-config",
+        ]
+
+    def verify_with_trusted_parser(self, checker_pin, parser_pin):
+        # Only the independently built tool is executed, never the candidate.
+        self.assertNotEqual(BUILT_HOST.stat().st_ino, self.host.stat().st_ino)
+        with subprocess.Popen(
+            self.verified_config_command(checker_pin), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+        ) as producer:
+            checked = subprocess.run(
+                [str(BUILT_HOST), "check-config-pinned", parser_pin],
+                stdin=producer.stdout, capture_output=True, check=False, timeout=15,
+            )
+            producer.stdout.close()
+            return producer.wait(timeout=15), checked
+
+    def test_exact_pinned_config_reaches_native_parser_but_never_runs_candidate(self):
+        pin = hashlib.sha256(BODY).hexdigest()
+        producer_status, parser = self.verify_with_trusted_parser(pin, pin)
+        self.assertEqual(producer_status, 0)
+        self.assertEqual(parser.returncode, 0, parser.stderr)
+        self.assertEqual(parser.stdout,
+                         b"configuration-syntax-valid digest_match=true service_started=false\n")
+        producer_status, parser = self.verify_with_trusted_parser("f" * 64, pin)
+        self.assertEqual(producer_status, 1)
+        self.assertEqual(parser.returncode, 1)
+        self.assertEqual(parser.stdout, b"")
+        producer_status, parser = self.verify_with_trusted_parser(pin, "f" * 64)
+        self.assertEqual(producer_status, 0)
+        self.assertEqual(parser.returncode, 1)
+        self.assertEqual(parser.stderr, b"configuration digest mismatch\n")
+
+        invalid = BODY + b"unknown-fixture-option=yes\n"
+        self.config.chmod(0o600)
+        self.config.write_bytes(invalid)
+        self.config.chmod(0o400)
+        malformed_pin = hashlib.sha256(invalid).hexdigest()
+        producer_status, parser = self.verify_with_trusted_parser(malformed_pin, malformed_pin)
+        self.assertEqual(producer_status, 0)
+        self.assertEqual(parser.returncode, 1)
+        self.assertEqual(parser.stdout, b"")
+        self.assertEqual(parser.stderr, b"invalid host configuration\n")
+
+    def test_config_pipe_refuses_regular_output_and_staging(self):
+        cmd = self.verified_config_command(hashlib.sha256(BODY).hexdigest())
+        redirected = self.candidate.parent / "not-a-pipe"
+        with redirected.open("xb") as output:
+            result = subprocess.run(cmd, stdout=output, stderr=subprocess.PIPE,
+                                    check=False, timeout=15)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(redirected.read_bytes(), b"")
+        stage = self.candidate.parent / "must-not-stage"
+        result = subprocess.run([*cmd, "--stage-to", str(stage)], capture_output=True,
+                                check=False, timeout=15)
+        self.refuse(result)
+        self.assertFalse(stage.exists())
+
+
 if __name__ == "__main__":
     BUILT_HOST = Path(sys.argv.pop(1)).resolve(strict=True)
     unittest.main()

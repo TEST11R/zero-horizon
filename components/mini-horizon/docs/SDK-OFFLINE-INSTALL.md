@@ -168,3 +168,22 @@ release host binary, library and provider example byte for byte. Both host ELF
 headers must match the native Rust target. The output records the target and
 input/artifact digests. It does not execute the host or example, sign anything,
 attest a source revision, or establish cross-toolchain or service readiness.
+
+To also validate the exact pinned non-secret configuration with the native
+parser, pipe the verified snapshot into a **separately trusted local** host
+preflight binary, not the candidate you are inspecting. For example, in Bash:
+
+```sh
+set -o pipefail
+python3 -B tools/check_host_candidate.py "$ABSOLUTE_CANDIDATE_DIR" \
+  --target x86_64-linux --host-sha256 "$HOST_SHA256" \
+  --config-sha256 "$HOST_CONFIG_SHA256" --pipe-verified-config |
+  "$TRUSTED_LOCAL_HOST_PREFLIGHT" check-config-pinned "$HOST_CONFIG_SHA256"
+```
+
+This special pipe mode does not stage files or emit a JSON receipt; it sends
+only the verified configuration bytes to the pipe. The trusted parser
+independently verifies those bytes against the approved config digest before
+applying the native syntax rules. Do not use candidate-provided executables
+as the parser. This does not test resource availability, authority, recovery,
+or service readiness, and it does not start the candidate.
