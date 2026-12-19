@@ -1,15 +1,16 @@
-//! Input-only fixture boundary on a fresh stream supplied by a supervisor.
+//! Local arithmetic pilot boundary on a fresh stream supplied by a supervisor.
 //! Connection custody and valid bytes do not authorize an app or operation.
 
-use super::{CHECKED_ADD_REQUEST_BYTES, CheckedAddRequest, HostRequestError};
+use super::{CHECKED_ADD_REQUEST_BYTES, CheckedAddReply, CheckedAddRequest, HostRequestError};
 use crate::{
     bindings::ResourceScope,
     host_startup::RecoveredAppInput,
     local_runtime::LocalRuntime,
     native_host::connected_peer::{ExpectedPeer, PeerError, verify_connected_peer},
-    tasks::{TaskError, Ticket},
+    tasks::{TaskError, TaskState, Ticket},
 };
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
@@ -34,13 +35,21 @@ pub fn receive_pilot_request(
     peer: ExpectedPeer,
     deadline: Instant,
 ) -> Result<CheckedAddRequest, PilotReceiveError> {
+    receive(&mut stream, peer, deadline)
+}
+
+fn receive(
+    stream: &mut UnixStream,
+    peer: ExpectedPeer,
+    deadline: Instant,
+) -> Result<CheckedAddRequest, PilotReceiveError> {
     let now = Instant::now();
     let end = deadline.min(
         now.checked_add(MAX_RECEIVE)
             .ok_or(PilotReceiveError::Deadline)?,
     );
     remaining(end)?;
-    verify_connected_peer(&stream, peer).map_err(PilotReceiveError::Peer)?;
+    verify_connected_peer(stream, peer).map_err(PilotReceiveError::Peer)?;
     stream.set_nonblocking(false).map_err(io_error)?;
 
     // One extra byte distinguishes exactly one request from a valid prefix.
@@ -101,6 +110,107 @@ pub fn submit_pilot_request(
             request.with_host_scope(target.resource, target.deadline),
         )
         .map_err(PilotSubmissionError::Task)
+}
+
+/// Host-held pending response. The exact stream and target are bound at
+/// admission, so the caller cannot substitute a destination at completion.
+/// The supervisor must supply an exclusive stream already tied to this
+/// installed app; operating-system peer credentials alone do not do that.
+pub struct PendingPilotReply<'a> {
+    stream: UnixStream,
+    target: RecoveredPilotTarget<'a>,
+    ticket: Ticket,
+    request_id: NonZeroU64,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PilotDeliveryError {
+    Task(TaskError),
+    NoCompletedResult,
+    Deadline,
+    Io(io::ErrorKind),
+}
+
+pub fn admit_pilot_reply<'a>(
+    runtime: &mut LocalRuntime<'_>,
+    mut stream: UnixStream,
+    peer: ExpectedPeer,
+    target: RecoveredPilotTarget<'a>,
+) -> Result<PendingPilotReply<'a>, PilotSubmissionError> {
+    let request =
+        receive(&mut stream, peer, target.deadline).map_err(PilotSubmissionError::Receive)?;
+    let ticket = runtime
+        .submit_recovered_checked_add(
+            target.app.manifest,
+            target.app.evidence,
+            target.app.expected,
+            request.with_host_scope(target.resource, target.deadline),
+        )
+        .map_err(PilotSubmissionError::Task)?;
+    Ok(PendingPilotReply {
+        stream,
+        target,
+        ticket,
+        request_id: request.request_id,
+    })
+}
+
+impl PendingPilotReply<'_> {
+    /// Finish only through the existing journal and fresh exact authority
+    /// checks, then send only to the originating stream. The caller ends its
+    /// request with a write-half close; dropping this handle ends the reply.
+    /// Failure to send is not a cancellation, a retry, or durable replay.
+    pub fn complete_and_reply(
+        mut self,
+        runtime: &mut LocalRuntime<'_>,
+    ) -> Result<(), PilotDeliveryError> {
+        remaining(self.target.deadline).map_err(|_| PilotDeliveryError::Deadline)?;
+        let app = self.target.app;
+        let snapshot = runtime
+            .drive_recovered_installed_task(
+                app.manifest,
+                app.evidence,
+                app.expected,
+                self.target.resource,
+                &self.ticket,
+            )
+            .map_err(PilotDeliveryError::Task)?;
+        let (TaskState::Completed, Some(value)) = (snapshot.state, snapshot.result) else {
+            return Err(PilotDeliveryError::NoCompletedResult);
+        };
+        let bytes = CheckedAddReply {
+            request_id: self.request_id,
+            value,
+        }
+        .encode();
+        let end = self.target.deadline.min(
+            Instant::now()
+                .checked_add(MAX_RECEIVE)
+                .ok_or(PilotDeliveryError::Deadline)?,
+        );
+        let mut pending = bytes.as_slice();
+        while !pending.is_empty() {
+            let timeout = remaining(end).map_err(|_| PilotDeliveryError::Deadline)?;
+            self.stream
+                .set_write_timeout(Some(timeout))
+                .map_err(|e| PilotDeliveryError::Io(e.kind()))?;
+            match self.stream.write(pending) {
+                Ok(0) => return Err(PilotDeliveryError::Io(io::ErrorKind::WriteZero)),
+                Ok(n) => pending = &pending[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(PilotDeliveryError::Deadline);
+                }
+                Err(e) => return Err(PilotDeliveryError::Io(e.kind())),
+            }
+        }
+        Ok(())
+    }
 }
 
 fn remaining(end: Instant) -> Result<Duration, PilotReceiveError> {

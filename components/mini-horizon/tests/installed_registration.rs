@@ -682,6 +682,105 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         let b = decode(second_child);
         assert_eq!(a.request_id, b.request_id);
         let deadline = Instant::now() + Duration::from_secs(10);
+        #[cfg(target_os = "linux")]
+        {
+            use mini_horizon_v2::{
+                host_request::{
+                    CHECKED_ADD_REPLY_BYTES, CheckedAddReply,
+                    linux_peer::{RecoveredPilotTarget, admit_pilot_reply},
+                },
+                native_host::connected_peer::ExpectedPeer,
+            };
+            use rustix::process::{getegid, geteuid};
+            use std::{
+                io::{Read, Write},
+                net::Shutdown,
+                os::unix::net::UnixStream,
+            };
+
+            if let (Some(uid), Some(gid)) = (
+                NonZeroU32::new(geteuid().as_raw()),
+                NonZeroU32::new(getegid().as_raw()),
+            ) {
+                let duplex_journal = TestJournal::default();
+                let mut duplex = prepare_recovered_host_for_apps(
+                    config,
+                    RecoveredHostInputs {
+                        journal: &duplex_journal,
+                        ..input()
+                    },
+                    [history(&first), history(&second)],
+                    &[first_app(), second_app()],
+                )
+                .unwrap();
+                configure_native(&mut duplex, &first_manifest, &first.identity.tenant);
+                duplex
+                    .configure()
+                    .1
+                    .require_resource(
+                        &first.identity.tenant,
+                        &requirement.capability,
+                        requirement.operations.first().unwrap(),
+                    )
+                    .unwrap();
+                let setup = |request: CheckedAddRequest| {
+                    let (server, mut caller) = UnixStream::pair().unwrap();
+                    caller
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    caller.write_all(&request.encode()).unwrap();
+                    caller.shutdown(Shutdown::Write).unwrap();
+                    (server, caller)
+                };
+                let peer = || ExpectedPeer {
+                    pid: NonZeroU32::new(std::process::id()).unwrap(),
+                    uid,
+                    gid,
+                };
+                let (server_a, mut caller_a) = setup(a);
+                let (server_b, mut caller_b) = setup(b);
+                let pending_a = admit_pilot_reply(
+                    &mut duplex,
+                    server_a,
+                    peer(),
+                    RecoveredPilotTarget {
+                        app: first_app(),
+                        resource: &first_resource,
+                        deadline,
+                    },
+                )
+                .unwrap();
+                let pending_b = admit_pilot_reply(
+                    &mut duplex,
+                    server_b,
+                    peer(),
+                    RecoveredPilotTarget {
+                        app: second_app(),
+                        resource: &second_resource,
+                        deadline,
+                    },
+                )
+                .unwrap();
+                assert!(duplex_journal.started.borrow().is_empty());
+                pending_b.complete_and_reply(&mut duplex).unwrap();
+                pending_a.complete_and_reply(&mut duplex).unwrap();
+                let receive = |caller: &mut UnixStream, request: CheckedAddRequest| {
+                    let mut frame = [0; CHECKED_ADD_REPLY_BYTES];
+                    caller.read_exact(&mut frame).unwrap();
+                    assert_eq!(caller.read(&mut [0]).unwrap(), 0);
+                    CheckedAddReply::decode(&frame, request.request_id)
+                        .unwrap()
+                        .value
+                };
+                assert_eq!(receive(&mut caller_a, a), 46);
+                assert_eq!(receive(&mut caller_b, b), 49);
+                let events = duplex_journal.finished.borrow();
+                assert_eq!(events.len(), 2);
+                assert_eq!(events[0].client, second.identity.client);
+                assert_eq!(events[1].client, first.identity.client);
+                assert_eq!(events[0].request, events[1].request);
+            }
+        }
         let submit = |host: &mut LocalRuntime<'_>,
                       app: RecoveredAppInput<'_>,
                       resource: &ResourceScope,
