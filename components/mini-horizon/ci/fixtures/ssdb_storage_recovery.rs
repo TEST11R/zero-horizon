@@ -930,3 +930,89 @@ fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
         end
     );
 }
+
+#[test]
+fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
+    use recovery::plan_scope_with_dispatch_witnesses;
+
+    let lab = TempDir::new().unwrap();
+    let path = lab.path().join("orphan-witness");
+    let identity = Identity {
+        building: [101; 16],
+        flat: [102; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    provision(&path, identity, &key).unwrap();
+
+    let orphan = DispatchIdentity {
+        scope: TaskKey {
+            tenant: TenantId::new("fixture.tenant").unwrap(),
+            client: ClientId::new("fixture.app").unwrap(),
+            task: number(7),
+        },
+        attempt: number(2),
+        dispatch_digest: [103; 32],
+    };
+    let never_started = RecoveredRow {
+        key: TaskKey {
+            task: number(8),
+            ..orphan.scope.clone()
+        },
+        row_revision: number(1),
+        last_attempt: number(1),
+        state: RecordedState::Queued,
+    };
+    let absent_task = b"fixture/task/7";
+    let never_written = b"fixture/task/8";
+    let witness_key = b"fixture/dispatch/7/2";
+    // Model an independent persisted witness, not a product wire format,
+    // a terminal receipt, or proof of any external operation.
+    let version = commit_once(
+        &path,
+        scope,
+        &key,
+        RequestId([104; 16]),
+        &[Mutation::Put {
+            key: witness_key,
+            value: &orphan.dispatch_digest,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        ssdb_storage::recover_scoped(&path, scope, &key).unwrap(),
+        version
+    );
+
+    let reopened = Flat::open_scoped(&path, scope, &key).unwrap();
+    assert!(reopened.get(absent_task).unwrap().is_none());
+    assert!(reopened.get(never_written).unwrap().is_none());
+    let persisted = reopened.get(witness_key).unwrap().unwrap();
+    assert_eq!(persisted.version(), version);
+    assert_eq!(persisted.value(), orphan.dispatch_digest);
+    let observed = DispatchIdentity {
+        dispatch_digest: persisted.value().try_into().unwrap(),
+        ..orphan.clone()
+    };
+    reopened.abort();
+
+    let plan = plan_scope_with_dispatch_witnesses(
+        &orphan.scope.tenant,
+        &orphan.scope.client,
+        scope.epoch,
+        scope.epoch,
+        [],
+        Ok([observed]),
+    )
+    .unwrap();
+    assert!(plan.rows().is_empty());
+    assert_eq!(
+        plan.unresolved_without_rows(),
+        &[orphan.scope.clone()].into()
+    );
+    assert!(!plan.unresolved_without_rows().contains(&never_started.key));
+    assert_eq!(
+        plan.guard_queued_fence(scope.epoch, &never_started),
+        Err(QueuedFenceError::Missing)
+    );
+}
