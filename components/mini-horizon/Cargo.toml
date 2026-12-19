@@ -14,3 +14,7 @@ unsafe_code = "forbid"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.6", features = ["event", "fs", "net", "process"] }
+
+[[bin]]
+name = "mini-horizon-host"
+path = "src/bin/mini_horizon_host.rs"
