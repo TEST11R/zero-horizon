@@ -275,3 +275,14 @@ test: all
 
 clean:
 	rm -rf $(BIN)
+
+# fs-verity-backed executable measurement substrate. Kernel bprm admission
+# wiring remains a separate production integration gate.
+$(BIN)/arcum-measured-exec-test: tests/measured-exec-test.c src/measured_exec.c src/measured_exec.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/measured-exec-test.c src/measured_exec.c
+
+.PHONY: test-measured-exec
+all: $(BIN)/arcum-measured-exec-test
+test-portable: test-measured-exec
+test-measured-exec: $(BIN)/arcum-measured-exec-test
+	$(BIN)/arcum-measured-exec-test
