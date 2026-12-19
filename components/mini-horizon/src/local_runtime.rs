@@ -747,6 +747,28 @@ impl LocalClient<'_, '_, '_> {
         )
     }
 
+    /// Take a prepared handle only after revalidating the exact resource and
+    /// current app/provider/operation scope. Intended for embeddings taking
+    /// a prepared handle across a lifecycle boundary; task admission still
+    /// revalidates on use. A matching handle is consumed even on denial so
+    /// this prepared set cannot later revive it. Wrong resource coordinates
+    /// and missing operations never select another handle.
+    pub fn take_current_resource_binding(
+        &self,
+        prepared: &mut PreparedResourceBindings,
+        resource: &ResourceScope,
+        request: BindRequest<'_>,
+    ) -> Result<Binding, BindingError> {
+        if prepared.resource() != resource {
+            return Err(BindingError::Denied);
+        }
+        let binding = prepared
+            .take(request.capability, request.operation)
+            .ok_or(BindingError::Denied)?;
+        self.verify_resource_binding(&binding, resource)?;
+        Ok(binding)
+    }
+
     /// Resolve exactly the explicitly requested operations on one resource.
     /// A denial or stale grant returns no handles, even if other operations
     /// in the same batch passed. Each operation still revalidates on use.

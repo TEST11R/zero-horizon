@@ -791,3 +791,121 @@ fn fresh_adapter_binds_source_time_scope_and_uncached_per_app_readback() {
     );
     assert_eq!(auth.checks.get(), 0); // old verifier's installation path is never used
 }
+
+#[test]
+fn checked_prepared_resource_handoff_denies_scope_drift_and_never_revives_consumed_handles() {
+    use mini_horizon_v2::{bindings::ResourceScope, contracts::AppResourceId};
+
+    struct Grants<'a> {
+        exact: &'a ResourceScope,
+        current: Cell<NonZeroU64>,
+        available: Cell<bool>,
+    }
+    impl OperationAuthority for Grants<'_> {
+        fn grant_revision(&self, _: &Scope) -> Result<NonZeroU64, BindingError> {
+            panic!("resource handoff may not consult an app-wide grant")
+        }
+
+        fn resource_grant_revision(&self, scope: &Scope) -> Result<NonZeroU64, BindingError> {
+            assert_eq!(scope.resource.as_ref(), Some(self.exact));
+            if self.available.get() {
+                Ok(self.current.get())
+            } else {
+                Err(BindingError::AuthorityUnavailable)
+            }
+        }
+    }
+
+    let (authority, manifest, installed) = fixture();
+    let tenant = &installed.identity.tenant;
+    let capability = &manifest.requirements[0].capability;
+    let operation = manifest.requirements[0].operations.first().unwrap();
+    let request = || BindRequest {
+        capability,
+        operation,
+    };
+    let resource = ResourceScope {
+        id: AppResourceId::new("lab.pinned-resource").unwrap(),
+        generation: NonZeroU64::MIN,
+    };
+    let grants = Grants {
+        exact: &resource,
+        current: Cell::new(NonZeroU64::MIN),
+        available: Cell::new(true),
+    };
+    let mut runtime = LocalRuntime::new(&authority, &grants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    configure_native(&mut runtime, &manifest, tenant);
+    runtime
+        .configure()
+        .1
+        .require_resource(tenant, capability, operation)
+        .unwrap();
+    runtime
+        .attach_installed_client(EVIDENCE, manifest.clone(), &installed)
+        .unwrap();
+    let before = runtime.native_usage();
+    let client = runtime
+        .client_for_pinned_deployment(&manifest, EVIDENCE, &installed)
+        .unwrap();
+    let prepare = || {
+        client
+            .prepare_resource_bindings(resource.clone(), &[request()])
+            .unwrap()
+    };
+    let take = |batch: &mut _, expected: &ResourceScope| {
+        client.take_current_resource_binding(batch, expected, request())
+    };
+
+    let mut batch = prepare();
+    let replaced_resource = ResourceScope {
+        generation: NonZeroU64::new(2).unwrap(),
+        ..resource.clone()
+    };
+    assert!(matches!(
+        take(&mut batch, &replaced_resource),
+        Err(BindingError::Denied)
+    ));
+    assert!(take(&mut batch, &resource).is_ok());
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::Denied)
+    ));
+
+    let mut batch = prepare();
+    grants.current.set(NonZeroU64::new(2).unwrap());
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::Stale)
+    ));
+    grants.current.set(NonZeroU64::MIN);
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::Denied)
+    ));
+
+    let mut batch = prepare();
+    *authority.current.borrow_mut() = None;
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::Client(BootstrapError::Denied))
+    ));
+    *authority.current.borrow_mut() = Some(installed.clone());
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::Denied)
+    ));
+
+    let mut batch = prepare();
+    grants.available.set(false);
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::AuthorityUnavailable)
+    ));
+    grants.available.set(true);
+    assert!(matches!(
+        take(&mut batch, &resource),
+        Err(BindingError::Denied)
+    ));
+    assert!(take(&mut prepare(), &resource).is_ok());
+    assert_eq!(runtime.native_usage(), before);
+}
