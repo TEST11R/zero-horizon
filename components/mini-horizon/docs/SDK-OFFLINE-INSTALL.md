@@ -84,3 +84,26 @@ installation or signing keys. It does not prove that the copies were stored
 off-host, that the products can reconnect, or that SSDB data or authority can
 be recovered. It does not start services, restore data, authorize cutover, or
 change SSDB's generation check. Qualify those separately in the isolated pilot.
+
+## Native-host configuration check
+
+The source checkout's `mini-horizon-host` binary can check a native-host
+configuration before any service has been installed:
+
+```text
+mini-horizon-host/1
+cpu_slots=1
+memory_bytes=1048576
+storage_bytes=16777216
+```
+
+Run `mini-horizon-host check-config < host.conf` with the intended service
+account and CPU restrictions. The small, versioned configuration accepts only
+the three explicit nonzero budgets above. CPU slots must fit this process's
+detected parallelism. Memory and storage values are operator-assigned admission
+budgets, not measured free resources or OS-enforced quotas.
+
+A successful check assembles the native reservation host and reports
+`service_started=false`. It does not enroll an application, check persistence,
+start a service, or qualify a release artifact. The binary does not accept a
+serve mode until real application authority and durable startup are composed.
