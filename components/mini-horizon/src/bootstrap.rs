@@ -556,7 +556,7 @@ impl ApplicationClients {
                 catalogues,
                 tenant: &app.tenant,
                 active: BTreeSet::new(),
-                visited: BTreeSet::new(),
+                subtree_heights: BTreeMap::new(),
                 order: Vec::new(),
             };
             let selection = walk.visit(&requirement.capability, requirement.versions, 0);
@@ -585,7 +585,7 @@ struct DependencyWalk<'a> {
     catalogues: &'a Catalogues,
     tenant: &'a TenantId,
     active: BTreeSet<CapabilityId>,
-    visited: BTreeSet<CapabilityId>,
+    subtree_heights: BTreeMap<CapabilityId, usize>,
     order: Vec<CapabilityId>,
 }
 
@@ -613,18 +613,26 @@ impl DependencyWalk<'_> {
             return Selection::MissingProvider;
         };
         let selected = Selection::Candidate { provider, contract };
-        // A shared dependency may be visited via another version constraint;
-        // compatibility above must be checked for every incoming edge.
-        if self.visited.contains(id) {
-            return selected;
+        // Check compatibility above for every incoming edge. A cached
+        // subtree still has to fit beneath this path's remaining depth.
+        if let Some(height) = self.subtree_heights.get(id) {
+            return if *height <= MAX_DEPENDENCY_DEPTH - depth {
+                selected
+            } else {
+                Selection::DependencyLimit
+            };
         }
-        if self.visited.len() + self.active.len() >= MAX_DEPENDENCY_NODES {
+        if self.subtree_heights.len() + self.active.len() >= MAX_DEPENDENCY_NODES {
             return Selection::DependencyLimit;
         }
         self.active.insert(id.clone());
+        let mut height = 1;
         for (dependency, constraint) in &row.descriptor.dependencies {
             match self.visit(dependency, *constraint, depth + 1) {
-                Selection::Candidate { .. } => {}
+                Selection::Candidate { .. } => {
+                    // A successful visit always saves the child's height.
+                    height = height.max(1 + self.subtree_heights[dependency]);
+                }
                 Selection::MissingCapability
                 | Selection::IncompatibleVersion
                 | Selection::MissingProvider => {
@@ -634,7 +642,7 @@ impl DependencyWalk<'_> {
             }
         }
         self.active.remove(id);
-        self.visited.insert(id.clone());
+        self.subtree_heights.insert(id.clone(), height);
         self.order.push(id.clone());
         selected
     }
