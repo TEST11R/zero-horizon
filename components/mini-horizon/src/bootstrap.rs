@@ -9,6 +9,7 @@ use crate::registry::{Catalogues, INITIAL_CATALOGUE_REVISION, RegistryError, pre
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
 
 /// Maximum opaque app proof size accepted before calling the configured verifier.
 /// Embeddings must also enforce a request-size bound before buffering a proof.
@@ -25,7 +26,7 @@ pub struct VerifiedApp {
 }
 
 /// The embedding must verify the exact manifest and authenticated identity
-/// through its trusted adapter. This crate does not supply that adapter.
+/// through its trusted authority. This crate does not supply that authority.
 pub trait AppVerifier {
     fn verify(&self, evidence: &[u8], manifest: &Manifest) -> Result<VerifiedApp, BootstrapError>;
 
@@ -38,6 +39,98 @@ pub trait AppVerifier {
         _manifest: &Manifest,
     ) -> Result<RegistrationView, BootstrapError> {
         Err(BootstrapError::AuthorityUnavailable)
+    }
+}
+
+/// Exact lookup scope, already authenticated by the proof verifier.
+/// A provider cannot choose or widen the app, tenant or accepted manifest.
+pub struct InstalledReadScope<'a> {
+    pub identity: &'a VerifiedApp,
+    pub manifest_version: Version,
+    pub manifest_fingerprint: ManifestFingerprint,
+    /// Latest permitted completion. The source must bound any I/O itself.
+    pub deadline: Instant,
+}
+
+/// A current active authority read. The timestamps are local monotonic
+/// witnesses from the trusted source, not serialized or caller input.
+/// Use the earliest authority/evidence cutoff for `valid_until`.
+pub struct ActiveInstalledRead {
+    pub registration: RegistrationView,
+    pub checked_at: Instant,
+    pub valid_until: Instant,
+}
+
+/// Trusted embedding boundary. Perform a fresh authenticated, per-app
+/// lookup on every call. Verify the exact native publication, state and
+/// response before stamping checked_at. Do not restamp cached, unknown,
+/// retired or global installation metadata as a fresh per-app result.
+/// Respect the supplied deadline even if the authority is unavailable.
+pub trait InstalledRegistrationSource {
+    fn read_active(
+        &self,
+        scope: InstalledReadScope<'_>,
+    ) -> Result<ActiveInstalledRead, BootstrapError>;
+}
+
+/// Optional fail-closed adapter for installed applications. The embedding
+/// remains responsible for authenticating both sources and keeping them
+/// inside the authority boundary. This adapter supplies no Auth or SSDB
+/// connection and does not make two independent reads atomic.
+pub struct FreshInstalledAppVerifier<'a> {
+    proof: &'a dyn AppVerifier,
+    installed: &'a dyn InstalledRegistrationSource,
+}
+
+impl<'a> FreshInstalledAppVerifier<'a> {
+    pub fn new(proof: &'a dyn AppVerifier, installed: &'a dyn InstalledRegistrationSource) -> Self {
+        Self { proof, installed }
+    }
+}
+
+impl AppVerifier for FreshInstalledAppVerifier<'_> {
+    fn verify(&self, evidence: &[u8], manifest: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+        authenticate(Some(self.proof), evidence, manifest)
+    }
+
+    fn installed_registration(
+        &self,
+        identity: &VerifiedApp,
+        manifest: &Manifest,
+    ) -> Result<RegistrationView, BootstrapError> {
+        const MAX_READ: Duration = Duration::from_secs(5);
+        if identity.client != manifest.client.id || identity.publisher != manifest.client.publisher
+        {
+            return Err(BootstrapError::Denied);
+        }
+        let fingerprint = manifest.fingerprint()?;
+        let started = Instant::now();
+        let deadline = started
+            .checked_add(MAX_READ)
+            .ok_or(BootstrapError::AuthorityUnavailable)?;
+        let observed = self.installed.read_active(InstalledReadScope {
+            identity,
+            manifest_version: manifest.client.manifest_version,
+            manifest_fingerprint: fingerprint,
+            deadline,
+        })?;
+        let finished = Instant::now();
+        let registration = observed.registration;
+        if finished >= deadline
+            || observed.checked_at < started
+            || observed.checked_at > finished
+            || observed.valid_until <= finished
+            || observed
+                .valid_until
+                .saturating_duration_since(observed.checked_at)
+                > MAX_READ
+            || &registration.identity != identity
+            || registration.manifest_version != manifest.client.manifest_version
+            || registration.manifest_fingerprint != fingerprint
+        {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(registration)
     }
 }
 

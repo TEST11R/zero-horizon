@@ -663,3 +663,131 @@ fn installed_epoch_advance_during_resource_grant_denies_bind_and_native_admissio
         assert_eq!(runtime.native_usage(), before);
     }
 }
+
+#[test]
+fn fresh_adapter_binds_source_time_scope_and_uncached_per_app_readback() {
+    use mini_horizon_v2::bootstrap::{
+        ActiveInstalledRead, FreshInstalledAppVerifier, InstalledReadScope,
+        InstalledRegistrationSource, ManifestFingerprint,
+    };
+    use mini_horizon_v2::contracts::TenantId;
+
+    #[derive(Clone, Copy)]
+    enum Read {
+        Current,
+        Unavailable,
+        Retired,
+        Stale,
+        Future,
+        Expired,
+        ExcessiveLifetime,
+        WrongTenant,
+        WrongManifest,
+        WrongFingerprint,
+        OldRevision,
+    }
+    struct Source {
+        current: RegistrationView,
+        other_fingerprint: ManifestFingerprint,
+        behavior: Cell<Read>,
+        queries: Cell<usize>,
+    }
+    impl InstalledRegistrationSource for Source {
+        fn read_active(
+            &self,
+            scope: InstalledReadScope<'_>,
+        ) -> Result<ActiveInstalledRead, BootstrapError> {
+            self.queries.set(self.queries.get() + 1);
+            assert_eq!(scope.identity, &self.current.identity);
+            assert_eq!(scope.manifest_version, self.current.manifest_version);
+            assert_eq!(
+                scope.manifest_fingerprint,
+                self.current.manifest_fingerprint
+            );
+            let mut registration = self.current.clone();
+            let mut checked_at = Instant::now();
+            assert!(checked_at < scope.deadline);
+            let mut valid_until = checked_at + Duration::from_secs(2);
+            match self.behavior.get() {
+                Read::Current => {}
+                Read::Unavailable => return Err(BootstrapError::AuthorityUnavailable),
+                Read::Retired => return Err(BootstrapError::Denied),
+                Read::Stale => checked_at -= Duration::from_secs(1),
+                Read::Future => checked_at += Duration::from_secs(1),
+                Read::Expired => valid_until = checked_at,
+                Read::ExcessiveLifetime => valid_until += Duration::from_secs(5),
+                Read::WrongTenant => {
+                    registration.identity.tenant = TenantId::new("lab.unrelated").unwrap();
+                }
+                Read::WrongManifest => registration.manifest_version.patch += 1,
+                Read::WrongFingerprint => {
+                    registration.manifest_fingerprint = self.other_fingerprint
+                }
+                Read::OldRevision => registration.deployment_revision = NonZeroU64::MIN,
+            }
+            Ok(ActiveInstalledRead {
+                registration,
+                checked_at,
+                valid_until,
+            })
+        }
+    }
+
+    let (auth, manifest, pin) = fixture();
+    let mut other_manifest = manifest.clone();
+    other_manifest.requirements.clear();
+    let source = Source {
+        current: pin.clone(),
+        other_fingerprint: other_manifest.fingerprint().unwrap(),
+        behavior: Cell::new(Read::Current),
+        queries: Cell::new(0),
+    };
+    let adapter = FreshInstalledAppVerifier::new(&auth, &source);
+    let mut runtime = LocalRuntime::new(&adapter, &NoGrants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    assert!(
+        runtime
+            .attach_installed_client(OTHER_EVIDENCE, manifest.clone(), &pin)
+            .is_err()
+    );
+    assert_eq!(source.queries.get(), 0);
+    assert_eq!(
+        runtime
+            .attach_installed_client(EVIDENCE, manifest.clone(), &pin)
+            .unwrap(),
+        pin,
+    );
+    assert_eq!(source.queries.get(), 1);
+    for (index, behavior) in [
+        Read::Unavailable,
+        Read::Retired,
+        Read::Stale,
+        Read::Future,
+        Read::Expired,
+        Read::ExcessiveLifetime,
+        Read::WrongTenant,
+        Read::WrongManifest,
+        Read::WrongFingerprint,
+        Read::OldRevision,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        source.behavior.set(behavior);
+        assert!(
+            runtime
+                .client_for_pinned_deployment(&manifest, EVIDENCE, &pin)
+                .is_err()
+        );
+        assert_eq!(source.queries.get(), index + 2);
+    }
+    source.behavior.set(Read::Current);
+    assert_eq!(
+        runtime
+            .client_for_pinned_deployment(&manifest, EVIDENCE, &pin)
+            .unwrap()
+            .registration()
+            .unwrap(),
+        pin
+    );
+    assert_eq!(auth.checks.get(), 0); // old verifier's installation path is never used
+}
