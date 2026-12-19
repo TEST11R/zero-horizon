@@ -240,6 +240,117 @@ fn installed_only_check_requires_current_authority_on_every_request() {
 }
 
 #[test]
+fn recovered_installation_requires_one_exact_history_and_a_journal() {
+    use mini_horizon_v2::native_host::{HostCapacity, NativeHost};
+    use mini_horizon_v2::recovery::RecoveryPublication;
+    use mini_horizon_v2::tasks::{
+        NativeTaskJournal, NativeTerminalOutcome, RestoredRequestKey, TaskJournalError,
+        confirm_request_history,
+    };
+
+    struct UnavailableJournal;
+    impl NativeTaskJournal for UnavailableJournal {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            Err(TaskJournalError::Unconfirmed)
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            Err(TaskJournalError::Unconfirmed)
+        }
+    }
+
+    let (authority, manifest, pin) = fixture();
+    let host = || NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN);
+    let at = RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let history = |revision| {
+        confirm_request_history(
+            (&pin.identity.tenant, &pin.identity.client, revision),
+            at,
+            at,
+            at,
+            Ok([]),
+        )
+        .unwrap()
+    };
+    let mut memory = LocalRuntime::with_restored_requests(
+        &authority,
+        &NoGrants,
+        host(),
+        NonZeroUsize::MIN,
+        [history(pin.deployment_revision)],
+    )
+    .unwrap();
+    memory
+        .attach_installed_client(EVIDENCE, manifest.clone(), &pin)
+        .unwrap();
+    assert!(matches!(
+        memory.client_for_recovered_installation(&manifest, EVIDENCE, &pin),
+        Err(BootstrapError::AuthorityUnavailable)
+    ));
+
+    let mut previous = pin.clone();
+    previous.deployment_revision = NonZeroU64::new(6).unwrap();
+    for histories in [
+        vec![],
+        vec![history(previous.deployment_revision)],
+        vec![
+            history(pin.deployment_revision),
+            history(pin.deployment_revision),
+        ],
+    ] {
+        let mut runtime = LocalRuntime::with_recovered_task_journal(
+            &authority,
+            &NoGrants,
+            host(),
+            NonZeroUsize::MIN,
+            histories,
+            &UnavailableJournal,
+        )
+        .unwrap();
+        runtime
+            .attach_installed_client(EVIDENCE, manifest.clone(), &pin)
+            .unwrap();
+        assert!(matches!(
+            runtime.client_for_recovered_installation(&manifest, EVIDENCE, &pin),
+            Err(BootstrapError::AuthorityUnavailable)
+        ));
+    }
+
+    let mut runtime = LocalRuntime::with_recovered_task_journal(
+        &authority,
+        &NoGrants,
+        host(),
+        NonZeroUsize::MIN,
+        [history(pin.deployment_revision)],
+        &UnavailableJournal,
+    )
+    .unwrap();
+    runtime
+        .attach_installed_client(EVIDENCE, manifest.clone(), &pin)
+        .unwrap();
+    let client = runtime
+        .client_for_recovered_installation(&manifest, EVIDENCE, &pin)
+        .unwrap();
+    assert_eq!(client.registration(), Ok(pin.clone()));
+}
+
+#[test]
 fn installed_request_client_rechecks_the_bound_deployment_when_used() {
     let (authority, manifest, current) = fixture();
     let grants = ConfiguredGrants(Cell::new(true));

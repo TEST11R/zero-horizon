@@ -884,7 +884,9 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
     for request in [4, 5] {
-        let mut client = restarted.client(&other_manifest, OTHER_MARKER).unwrap();
+        let mut client = restarted
+            .client_for_recovered_installation(&other_manifest, OTHER_MARKER, &other_pin)
+            .unwrap();
         let handle = client
             .bind_resource(
                 BindRequest {

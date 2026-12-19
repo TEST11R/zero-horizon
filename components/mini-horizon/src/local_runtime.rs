@@ -537,6 +537,30 @@ impl<'trust> LocalRuntime<'trust> {
         })
     }
 
+    /// Open an installed app on the recovered host path. The trusted
+    /// embedding must have supplied a complete history for this exact
+    /// deployment and a journal adapter. A confirmed empty history is distinct
+    /// from a missing or ambiguous one. This checks construction inputs,
+    /// not current storage service availability, and grants no operations.
+    pub fn client_for_recovered_installation<'run, 'app>(
+        &'run mut self,
+        manifest: &'app Manifest,
+        evidence: &'app [u8],
+        expected: &'app RegistrationView,
+    ) -> Result<LocalClient<'run, 'trust, 'app>, BootstrapError> {
+        let client = self.client_for_installed_deployment(manifest, evidence, expected)?;
+        let backed = client.runtime.task_journal.is_some()
+            && client.runtime.tasks.has_unique_recovered_history(
+                &expected.identity.tenant,
+                &expected.identity.client,
+                expected.deployment_revision,
+            );
+        if !backed {
+            return Err(BootstrapError::AuthorityUnavailable);
+        }
+        Ok(client)
+    }
+
     /// Open a local client only for this independently authenticated
     /// deployment pin. An identical manifest reinstalled at a new revision
     /// does not match. This does not grant any operation or resource access.

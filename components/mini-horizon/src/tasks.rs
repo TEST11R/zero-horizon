@@ -346,8 +346,11 @@ pub struct RequestHistoryReadUnavailable;
 
 /// A read-only history input frozen for one exact app deployment and native
 /// publication. It suppresses requests only; it never grants readiness.
+type RecoveredDeployment = (TenantId, ClientId, NonZeroU64);
+
 pub struct ConfirmedRequestHistory {
     publication: RecoveryPublication,
+    deployment: RecoveredDeployment,
     keys: BTreeSet<RestoredRequestKey>,
 }
 
@@ -390,6 +393,7 @@ pub fn confirm_request_history(
     }
     Ok(ConfirmedRequestHistory {
         publication: history_at,
+        deployment: (app.0.clone(), app.1.clone(), app.2),
         keys,
     })
 }
@@ -440,6 +444,7 @@ pub struct NativeQueue {
     capacity: usize,
     ids: BTreeMap<RestoredRequestKey, u64>,
     restored: BTreeSet<RestoredRequestKey>,
+    recovered_deployments: BTreeMap<RecoveredDeployment, bool>,
     tasks: BTreeMap<u64, Task>,
 }
 
@@ -452,6 +457,7 @@ impl NativeQueue {
             capacity: capacity.get().min(1024),
             ids: BTreeMap::new(),
             restored: BTreeSet::new(),
+            recovered_deployments: BTreeMap::new(),
             tasks: BTreeMap::new(),
         }
     }
@@ -469,6 +475,11 @@ impl NativeQueue {
             if index >= MAX_RESTORED_REQUESTS {
                 return Err(RequestHistoryError::LimitReached);
             }
+            queue
+                .recovered_deployments
+                .entry(history.deployment)
+                .and_modify(|unique| *unique = false)
+                .or_insert(true);
             for key in history.keys {
                 if queue.restored.len() >= MAX_RESTORED_REQUESTS {
                     return Err(RequestHistoryError::LimitReached);
@@ -479,6 +490,21 @@ impl NativeQueue {
             }
         }
         Ok(queue)
+    }
+
+    /// Required for an installed runtime that promises to start recovered.
+    /// Duplicate snapshots remain useful only as denial keys, not as one
+    /// unambiguous observed history for admission.
+    pub(crate) fn has_unique_recovered_history(
+        &self,
+        tenant: &TenantId,
+        client: &ClientId,
+        deployment_revision: NonZeroU64,
+    ) -> bool {
+        self.recovered_deployments
+            .get(&(tenant.clone(), client.clone(), deployment_revision))
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn host_usage(&self) -> HostUsage {
