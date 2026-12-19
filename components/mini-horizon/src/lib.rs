@@ -24,6 +24,7 @@ pub mod bootstrap;
 pub mod contracts;
 pub mod host_request;
 pub mod host_startup;
+pub mod install_approval;
 pub mod local_runtime;
 pub mod native_host;
 pub mod provider_package;
