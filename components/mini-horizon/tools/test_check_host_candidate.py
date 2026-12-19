@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise inactive checking using the real built host, not a stub ELF."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -11,6 +12,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import check_host_candidate
 
 
 CHECK = Path(__file__).with_name("check_host_candidate.py")
@@ -260,6 +264,58 @@ class HostCandidateTests(unittest.TestCase):
                                 check=False, timeout=15)
         self.refuse(result)
         self.assertFalse(stage.exists())
+
+
+    def stage_args(self, destination):
+        return argparse.Namespace(
+            directory=self.candidate, stage_to=destination,
+            target=f"{platform.machine()}-linux", host_sha256=self.host_digest,
+            config_sha256=hashlib.sha256(BODY).hexdigest(),
+            current_reference=None, current_host_sha256=None,
+            current_config_sha256=None, pipe_verified_config=False,
+        )
+
+    def test_staging_refuses_source_name_replacement_after_verified_read(self):
+        parent = self.candidate.parent
+        destination = parent / "fresh"
+        moved = parent / "moved-source"
+        inspect_layout = check_host_candidate.inspect_layout
+
+        def relocate_after_copy(directory, args, destination=None, **kwargs):
+            result = inspect_layout(directory, args, destination, **kwargs)
+            if destination is not None:
+                self.candidate.rename(moved)
+                self.candidate.mkdir(mode=0o700)
+            return result
+
+        with patch.object(check_host_candidate, "inspect_layout", relocate_after_copy):
+            with self.assertRaisesRegex(check_host_candidate.Refusal, "directory name changed"):
+                check_host_candidate.inspect(self.stage_args(destination))
+        self.assertFalse(destination.exists())
+        self.assertEqual({path.name for path in parent.iterdir()}, {"candidate", "moved-source"})
+        self.assertEqual(self.check(directory=moved).returncode, 0)
+
+    def test_published_copy_at_relocated_parent_is_uncertain_not_removed(self):
+        outer = self.candidate.parent
+        parent = outer / "stage-parent"
+        parent.mkdir(mode=0o700)
+        destination = parent / "fresh"
+        moved = outer / "moved-parent"
+        expected_parent = parent.stat()
+        fsync = os.fsync
+
+        def relocate_after_parent_sync(fd):
+            fsync(fd)
+            if os.path.samestat(os.fstat(fd), expected_parent):
+                parent.rename(moved)
+                parent.mkdir(mode=0o700)
+
+        with patch.object(check_host_candidate.os, "fsync", relocate_after_parent_sync):
+            with self.assertRaisesRegex(check_host_candidate.Refusal, "publication durability is uncertain"):
+                check_host_candidate.inspect(self.stage_args(destination))
+        self.assertFalse(destination.exists())
+        self.assertEqual(self.check(directory=moved / "fresh").returncode, 0)
+        self.assertEqual(self.check().returncode, 0)
 
 
 if __name__ == "__main__":

@@ -187,3 +187,10 @@ independently verifies those bytes against the approved config digest before
 applying the native syntax rules. Do not use candidate-provided executables
 as the parser. This does not test resource availability, authority, recovery,
 or service readiness, and it does not start the candidate.
+
+The checker also reopens the named directories without following links at
+the relevant completion or publication boundary. It refuses a replaced
+source, current reference, or destination parent before publication. If
+the named destination cannot be confirmed afterward, it reports an
+uncertain outcome and retains the verified copy for inspection. This is
+still a point-in-time check; keep custody under exclusive operator control.
