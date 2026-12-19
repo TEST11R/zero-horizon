@@ -9,6 +9,7 @@
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -283,6 +284,146 @@ static int zh_load_minimal_int_btf(void)
         fprintf(stderr, "BPF_BTF_LOAD(minimal int BTF) failed: %s\nBTF log:\n%s\n",
                 strerror(errno), log);
     return fd;
+}
+
+struct zh_task_record {
+    uint64_t group_id;
+    uint64_t generation;
+    uint32_t role;
+    uint32_t lifecycle_state;
+    uint32_t spawn_permit;
+    uint32_t policy_id;
+};
+
+_Static_assert(sizeof(struct zh_task_record) == 32, "task record ABI must be 32 bytes");
+_Static_assert(offsetof(struct zh_task_record, spawn_permit) == 24,
+               "spawn_permit BTF offset must remain 24 bytes");
+
+struct zh_btf_member {
+    uint32_t name_off;
+    uint32_t type;
+    uint32_t offset;
+};
+
+static int zh_load_task_record_btf(void)
+{
+    static const char strings[] =
+        "\0u32\0u64\0zh_task_record\0group_id\0generation\0"
+        "role\0lifecycle_state\0spawn_permit\0policy_id\0";
+    enum { N_U32 = 1, N_U64 = 5, N_RECORD = 9, N_GROUP = 24,
+           N_GENERATION = 33, N_ROLE = 44, N_STATE = 49,
+           N_PERMIT = 65, N_POLICY = 78 };
+    struct {
+        struct zh_btf_header header;
+        struct zh_btf_type u32_type;
+        uint32_t u32_data;
+        struct zh_btf_type u64_type;
+        uint32_t u64_data;
+        struct zh_btf_type record_type;
+        struct zh_btf_member members[6];
+        char strings[sizeof(strings)];
+    } __attribute__((packed)) btf = {
+        .header = {
+            .magic = 0xeb9f, .version = 1,
+            .hdr_len = sizeof(struct zh_btf_header), .type_off = 0,
+            .type_len = 3 * sizeof(struct zh_btf_type) +
+                        2 * sizeof(uint32_t) + sizeof(struct zh_btf_member) * 6,
+            .str_off = 3 * sizeof(struct zh_btf_type) +
+                       2 * sizeof(uint32_t) + sizeof(struct zh_btf_member) * 6,
+            .str_len = sizeof(strings),
+        },
+        .u32_type = { .name_off = N_U32, .info = (1U << 24), .size_or_type = 4 },
+        .u32_data = (1U << 24) | 32U,
+        .u64_type = { .name_off = N_U64, .info = (1U << 24), .size_or_type = 8 },
+        .u64_data = 64U,
+        .record_type = { .name_off = N_RECORD, .info = (4U << 24) | 6U,
+                         .size_or_type = sizeof(struct zh_task_record) },
+        .members = {
+            { N_GROUP, 2U, 0 },
+            { N_GENERATION, 2U, 64 },
+            { N_ROLE, 1U, 128 },
+            { N_STATE, 1U, 160 },
+            { N_PERMIT, 1U, 192 },
+            { N_POLICY, 1U, 224 },
+        },
+        .strings = "\0u32\0u64\0zh_task_record\0group_id\0generation\0"
+                   "role\0lifecycle_state\0spawn_permit\0policy_id\0",
+    };
+    static char log[65536];
+    union bpf_attr attr = {};
+    attr.btf = (uint64_t)(uintptr_t)&btf;
+    attr.btf_size = sizeof(btf);
+    attr.btf_log_buf = (uint64_t)(uintptr_t)log;
+    attr.btf_log_size = sizeof(log);
+    attr.btf_log_level = 1;
+    int fd = zh_bpf(BPF_BTF_LOAD, &attr);
+    if (fd < 0)
+        fprintf(stderr, "BPF_BTF_LOAD(task record BTF) failed: %s\nBTF log:\n%s\n",
+                strerror(errno), log);
+    return fd;
+}
+
+static int zh_create_typed_task_storage_map(int btf_fd)
+{
+    union bpf_attr attr = {};
+    attr.map_type = BPF_MAP_TYPE_TASK_STORAGE;
+    attr.key_size = sizeof(int);
+    attr.value_size = sizeof(struct zh_task_record);
+    attr.max_entries = 0;
+    attr.map_flags = BPF_F_NO_PREALLOC;
+    memcpy(attr.map_name, "zh015_typed", sizeof("zh015_typed"));
+    attr.btf_fd = (uint32_t)btf_fd;
+    attr.btf_key_type_id = 1;
+    attr.btf_value_type_id = 3;
+    return zh_bpf(BPF_MAP_CREATE, &attr);
+}
+
+static int zh_test_typed_task_record(int pidfd)
+{
+    int btf_fd = zh_load_task_record_btf();
+    if (btf_fd < 0)
+        return -1;
+    int map_fd = zh_create_typed_task_storage_map(btf_fd);
+    close(btf_fd);
+    if (map_fd < 0) {
+        fprintf(stderr, "BPF_MAP_CREATE(typed TASK_STORAGE): %s\n", strerror(errno));
+        return -1;
+    }
+    struct zh_task_record expected = {
+        .group_id = UINT64_C(0x1122334455667788),
+        .generation = 7,
+        .role = 2,
+        .lifecycle_state = 1,
+        .spawn_permit = ZH_PERMIT_AVAILABLE,
+        .policy_id = 9,
+    };
+    struct zh_task_record actual = {};
+    union bpf_attr update = {};
+    update.map_fd = (uint32_t)map_fd;
+    update.key = (uint64_t)(uintptr_t)&pidfd;
+    update.value = (uint64_t)(uintptr_t)&expected;
+    update.flags = BPF_ANY;
+    int rc = zh_bpf(BPF_MAP_UPDATE_ELEM, &update);
+    if (rc == 0) {
+        union bpf_attr lookup = {};
+        lookup.map_fd = (uint32_t)map_fd;
+        lookup.key = (uint64_t)(uintptr_t)&pidfd;
+        lookup.value = (uint64_t)(uintptr_t)&actual;
+        rc = zh_bpf(BPF_MAP_LOOKUP_ELEM, &lookup);
+    }
+    int saved = errno;
+    close(map_fd);
+    if (rc != 0) {
+        errno = saved;
+        fprintf(stderr, "typed TASK_STORAGE update/lookup: %s\n", strerror(errno));
+        return -1;
+    }
+    if (memcmp(&expected, &actual, sizeof(expected)) != 0) {
+        fprintf(stderr, "typed TASK_STORAGE record round-trip mismatch\n");
+        return -1;
+    }
+    puts("PASS: BTF-typed 32-byte task record map create and pidfd update/lookup");
+    return 0;
 }
 
 static int zh_create_plain_array_map(void)
@@ -1427,6 +1568,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "pidfd_open(self): %s\n", strerror(errno));
         goto out;
     }
+
+    if (zh_test_typed_task_record(self_pidfd) != 0)
+        goto out;
 
     int permit = ZH_PERMIT_AVAILABLE;
     if (zh_update_pidfd(map_fd, self_pidfd, permit) != 0) {

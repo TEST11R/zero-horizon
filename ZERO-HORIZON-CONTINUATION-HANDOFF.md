@@ -452,3 +452,19 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Safety: all BPF runtime work remained inside disposable QEMU guests. No production Zero arming, host policy changes, service install, Mini Horizon launch or deployment.
 - Git: CP-009 is uncommitted; CP-008 commit remains b58e11bd5b1a519ca511f203014d022a8dcee41a. No push attempted. Shared checkout remains untouched.
 - Next gate: review and commit CP-009 after final checks. Then move to a versioned BTF task record (group ID, generation, role, lifecycle state and permit) without claiming authenticated supervisor custody or production integration.
+
+
+---
+
+## 16. ZH-CP-010 — BTF-typed task record schema (2026-12-19)
+
+- Worktree: `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`
+- Branch: `work/zero-lifecycle-b5a2fe6`
+- Base checkpoint commit: CP-009 `3425a72a79cbdb3edc7024ead9089eaeed3ff000`.
+- Added a BTF-described 32-byte record with group ID, generation, role, lifecycle state, spawn permit and policy ID; verified TASK_STORAGE map creation and PIDFD update/lookup round-trip.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed typed-map test and full prior matrix; 600,000 concurrent lookup/exit calls yielded 220 marker hits, 599,780 absent results, zero wrong values/errors.
+- Probe binary SHA256 `1fa135d34861aa603c4a76f25a5d69eb99151f96f1386dc82ee51fdacd9db463`; initramfs SHA256 `954f5ba35593ab85f3a507711db49f39b0b6fa94864e5cf2faeff776739f79fd`. Captures: ZH-T032 in `checkpoints/TRYOUTS.md`.
+- Strict build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: typed map is separate from the active hook; active hook still uses the u32 demo value. No inherited group identity, authority custody, group seal/commit, production integration or Mini Horizon protection claim. ZH-015 remains PARTIAL.
+- Next: convert the disposable hook/harness to typed records and verify inheritance/state transitions, while preserving the u32 test baseline. Then separately design authenticated supervisor and map-FD custody.
+- Safety: all BPF runtime activity stayed in disposable QEMU; ordinary host untouched by BPF. Shared checkout untouched; no push, deployment or production arming.

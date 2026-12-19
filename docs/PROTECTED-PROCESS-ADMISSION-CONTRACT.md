@@ -705,3 +705,23 @@ checkpoints/TRYOUTS.md.
 This is selected flag coverage only. It does not establish denial for every
 clone3 flag, namespace/credential combination, clone failure path or other
 kernel task-creation entry point. ZH-015 remains PARTIAL.
+
+
+## 16. BTF-typed task-record schema prototype — ZH-T032
+
+The disposable probe now defines a 32-byte `zh_task_record` BTF struct with
+`group_id` u64, `generation` u64, `role` u32, `lifecycle_state` u32,
+`spawn_permit` u32 and `policy_id` u32. The expected offsets are 0, 8, 16,
+20, 24 and 28 bytes respectively. Compile-time assertions pin the record
+size and permit offset. A separately created TASK_STORAGE map uses the
+struct as its BTF value type; the guest successfully performs PIDFD-keyed
+update and lookup and verifies all 32 bytes. Three fresh exact Oracle 1017
+QEMU boots passed this check along with the prior admission and lifetime tests.
+
+This does not yet change the active task_alloc hook. That hook still uses a
+32-bit demonstration value and does not copy group ID, generation, policy ID
+or role/state into child records. The typed-map experiment is not a production
+ABI, not an authenticated authority mechanism, and not evidence of group-wide
+seal/commit. The next prototype step is to convert the hook and userspace
+harness together, then test inheritance and state transitions. ZH-015 remains
+PARTIAL.

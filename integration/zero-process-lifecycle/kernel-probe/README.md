@@ -4,9 +4,15 @@ This executable is a disposable-guest experiment. It is not a production
 loader, is not linked to zero-core/src/seal.c, and must never be run against
 the ordinary host kernel.
 
-It creates a BPF_MAP_TYPE_TASK_STORAGE map using a small userspace BTF object
-containing a signed 32-bit int, loads a sleepable BPF LSM program for
-bpf_lsm_task_alloc, and attaches that hook inside the guest. The hook reads
+The admission hook currently uses a BPF_MAP_TYPE_TASK_STORAGE map whose value
+is a signed 32-bit demonstration integer. A separate ZH-T032 typed-record
+probe now also builds a userspace BTF object describing a 32-byte
+`zh_task_record` (group ID, generation, role, lifecycle state, spawn permit
+and policy ID), creates a second TASK_STORAGE map with that struct as its
+value type, and verifies PIDFD-keyed update/lookup round-tripping. This typed
+map is not yet wired into the admission hook; the live hook still consumes
+the legacy integer value. The harness then loads a sleepable BPF LSM program
+for bpf_lsm_task_alloc and attaches that hook inside the guest. The hook reads
 the current task's storage record and implements a deliberately scoped policy:
 
 1. A task with no Zero task-storage record is outside this prototype's
@@ -17,14 +23,15 @@ the current task's storage record and implements a deliberately scoped policy:
 4. Before security_task_alloc() returns, it attaches a child task-storage
    record containing the marker 0x5a17.
 5. A tagged child, or a supervisor whose permit was consumed, cannot create
-   further tasks until a trusted supervisor re-arms its own permit through a
-   PIDFD-keyed task-storage update.
+   further tasks until the test harness re-arms its permit through a PIDFD-keyed
+   task-storage update (this prototype does not authenticate that authority).
 6. If child storage allocation fails, the hook returns -ENOMEM and fails
    closed.
 
 The userspace harness checks:
 - opening kernel vmlinux BTF and locating bpf_lsm_task_alloc;
-- loading a minimal userspace BTF int type and creating the task-storage map;
+- loading a minimal userspace BTF int type and creating the legacy task-storage map;
+- loading a separate BTF struct type for the 32-byte task record and creating a typed TASK_STORAGE map;
 - PIDFD-keyed storage update and lookup;
 - sleepable BPF LSM verifier acceptance and hook attachment;
 - an untracked pre-existing task can still fork after hook attachment;
@@ -73,6 +80,14 @@ The ZH-T031 clone3 matrix probe binary SHA256 is
 The corresponding ZH-T031 initramfs SHA256 is
 f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
 
+The ZH-T032 typed-record probe binary SHA256 is
+1fa135d34861aa603c4a76f25a5d69eb99151f96f1386dc82ee51fdacd9db463.
+The corresponding initramfs SHA256 is
+954f5ba35593ab85f3a507711db49f39b0b6fa94864e5cf2faeff776739f79fd.
+Three fresh guest boots passed the typed map create/update/lookup test and
+all prior probe checks. The exact compressed serial captures and hashes are
+recorded under ZH-T032 in checkpoints/TRYOUTS.md.
+
 Build on an AArch64 host with a static libc toolchain:
 
     make clean && make
@@ -96,8 +111,11 @@ PID allocator namespace. The concurrent lookup/exit stress covers a bounded
 lookup pattern only and does not prove every task_free/exit interleaving or
 exact backing-memory reclamation timing.
 
-The prototype uses only a 32-bit demonstration value, not a production group
-identifier, generation, member role, app scope or policy epoch. Untracked
+The live admission hook still uses only a 32-bit demonstration value, not a
+production group identifier, generation, member role, app scope or policy
+epoch. ZH-T032 proves only that a separate BTF-typed 32-byte task record map
+can be created and round-tripped by PIDFD; it does not yet prove that the
+BPF hook reads, inherits or enforces those fields. Untracked
 tasks are allowed, so production must ensure protected code and secrets are
 never released to an unregistered task. Permit issuance and BPF map FD custody
 also require a separately authenticated Zero authority design.

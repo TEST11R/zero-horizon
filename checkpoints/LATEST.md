@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-009
+# Zero-Horizon Checkpoint — ZH-CP-010
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** extend disposable Oracle 1017 task_alloc denial coverage across selected clone3 flag combinations while retaining PID-reuse and concurrent lookup/exit checks.
-**Stage:** **PARTIAL — selected clone3 flag combinations, numeric PID 300 reuse and bounded concurrent lookup/exit stress passed in three fresh exact Oracle 1017 QEMU boots; production group admission, measured exec and recovery remain open.**
+**Scope:** validate a BTF-typed 32-byte task record TASK_STORAGE map schema and PIDFD round-trip in a disposable Oracle 1017 guest, retaining the full prior admission/clone/lifetime matrix.
+**Stage:** **PARTIAL — separate BTF-typed task-record map creation and PIDFD round-trip passed in three fresh exact Oracle 1017 QEMU boots; the live task_alloc hook still uses the legacy u32 value, and production group admission, authority custody, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -402,3 +402,40 @@ This is selected clone3 coverage only. It does not exhaust all clone flags,
 namespace/credential combinations, task-creation entry points or allocation
 failure paths. ZH-015 remains PARTIAL; the probe remains separate from
 zero-core/src/seal.c.
+
+
+## 16. ZH-CP-010 — BTF-typed task-record schema and map round-trip
+
+A separate typed TASK_STORAGE map prototype now uses a 32-byte BTF struct:
+`group_id` u64 at byte 0, `generation` u64 at byte 8, `role` u32 at byte 16,
+`lifecycle_state` u32 at byte 20, `spawn_permit` u32 at byte 24, and
+`policy_id` u32 at byte 28. Compile-time ABI assertions and a userspace BTF
+object define the schema. The guest creates the typed TASK_STORAGE map,
+updates it through a PIDFD key and reads back all 32 bytes exactly.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this typed-map
+round-trip and the complete prior probe matrix. The three boots also performed
+600,000 concurrent lookup/exit observations: 220 marker hits, 599,780 absent
+results, zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `1fa135d34861aa603c4a76f25a5d69eb99151f96f1386dc82ee51fdacd9db463`.
+- Initramfs SHA256: `954f5ba35593ab85f3a507711db49f39b0b6fa94864e5cf2faeff776739f79fd`.
+- Serial capture hashes and paths are recorded under ZH-T032 in
+  `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+**Critical limit:** this is a separate map schema and userspace PIDFD round-trip
+only. The attached task_alloc BPF program still reads and writes the legacy
+32-bit demo value; it does not yet inherit or enforce the typed group ID,
+generation, role, lifecycle state or policy ID. Supervisor authentication,
+map-FD custody, group-wide atomic admission, measured exec and recovery remain
+open. ZH-015 remains PARTIAL. All BPF runtime activity remained inside the
+disposable QEMU guest. The shared checkout is unchanged; no push or deployment
+was attempted.
+
+Next: convert the disposable hook and its harness to the typed record in a
+separate checkpoint, preserving the legacy probe as a regression baseline;
+then test inherited identity and role/state transitions. Do not wire it into
+production `zero-core/src/seal.c` until authority custody and group semantics
+are independently designed and reviewed.

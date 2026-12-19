@@ -346,3 +346,19 @@ A test execution and a security result are different claims. A missing prerequis
 - **Static checks:** strict static AArch64 build, GCC -fanalyzer, x86-64 -Werror compile-only, ASan/UBSan BTF inspect-only, inspect-only BTF mode and git diff --check passed.
 - **Verdict:** PASS for the selected clone3 flag combinations on this exact kernel and test path. This does not exhaust every clone3 flag, namespace/credential combination or kernel task-creation path. ZH-015 remains PARTIAL.
 - **Safety boundary:** all BPF map creation, verifier execution, LSM attachment and process tests occurred in disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.
+
+
+## ZH-T032 — BTF-typed task-record map schema and PIDFD round-trip
+
+- Added a 32-byte `struct zh_task_record`: `group_id` (u64, offset 0), `generation` (u64, offset 8), `role` (u32, offset 16), `lifecycle_state` (u32, offset 20), `spawn_permit` (u32, offset 24), and `policy_id` (u32, offset 28). Compile-time size/offset assertions pin this initial ABI.
+- Built a userspace BTF object containing u32, u64 and the six-member struct; created a second `BPF_MAP_TYPE_TASK_STORAGE` map with key type u32 and value type `zh_task_record`; performed PIDFD-keyed update and lookup and compared all 32 bytes.
+- Three consecutive fresh QEMU TCG boots of the exact Canonical Oracle 7.0.0-1017.21~24.04.1 AArch64 kernel passed the typed map round-trip and the complete prior task_alloc admission, selected clone3, PID300 reuse and concurrent lookup/exit matrix.
+- Per-guest concurrent lookup/exit counts: run 1 — 80 marker / 199,920 absent; run 2 — 66 marker / 199,934 absent; run 3 — 74 marker / 199,926 absent. Aggregate: 220 marker, 599,780 absent, zero wrong values, zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `1fa135d34861aa603c4a76f25a5d69eb99151f96f1386dc82ee51fdacd9db463`.
+- Initramfs SHA256: `954f5ba35593ab85f3a507711db49f39b0b6fa94864e5cf2faeff776739f79fd`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-record-run-1.serial.log.gz` — SHA256 `ec461f8943298f328baae8cddb61f618811e8414657a595d57f712e389020b63`.
+  - run 2 `oracle-1017-qemu-tcg-typed-record-run-2.serial.log.gz` — SHA256 `495ffd57b77ed9b62f5e648f18ccffa9d9443118234c903cb1d796b29da279d2`.
+  - run 3 `oracle-1017-qemu-tcg-typed-record-run-3.serial.log.gz` — SHA256 `84f067bce7783c1974e936a57addcc8e70334929fbbd1dc66697b7c90fa06c7e`.
+- Static checks: strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection mode passed. No BPF map/program/hook was created on the ordinary host.
+- Limit: the typed map is a separate schema/round-trip proof. The attached task_alloc hook still uses the legacy u32 value and does not yet read/inherit group ID, generation, role, lifecycle state or policy ID. No authenticated supervisor authority, map-FD custody, whole-group seal/commit or production integration is established. ZH-015 remains PARTIAL.
