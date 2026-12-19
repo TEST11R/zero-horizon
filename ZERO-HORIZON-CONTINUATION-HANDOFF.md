@@ -6,9 +6,9 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-023; implementation and evidence are on `work/zero-lifecycle-b5a2fe6` (local only; not pushed)
+**Latest local lifecycle checkpoint:** ZH-CP-023; implementation/evidence commit `f1b01b17dcba01ea91faa3e70c3e6f8988ef311e` on `work/zero-lifecycle-b5a2fe6` (local only; not pushed)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-023 multi-group budget isolation and zero-budget non-borrowing; three fresh Oracle 1017 QEMU boots passed; local only; not pushed
+**Current lifecycle work:** ZH-CP-023 multi-group budget isolation and zero-budget non-borrowing; implementation/evidence commit `f1b01b17dcba01ea91faa3e70c3e6f8988ef311e`; three fresh Oracle 1017 QEMU boots passed; local only; not pushed
 
 **Latest checkpoint:** ZH-CP-023 in `checkpoints/LATEST.md`
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
