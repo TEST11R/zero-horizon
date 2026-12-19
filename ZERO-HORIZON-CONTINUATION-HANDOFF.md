@@ -592,3 +592,15 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Probe SHA256 `d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454`; initramfs SHA256 `9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac`. Captures: ZH-T042 in `checkpoints/TRYOUTS.md`.
 - Strict build, GCC analyzer, x86-64 compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
 - Limits: `/proc/<pid>/fd`, `pidfd_getfd`, pre-pinned objects, all FD duplication paths, owner TGID/thread compromise and supported-link detach remain open; production `build_bpf_cmd_deny()` command gaps remain. No production source changed. ZH-015 remains PARTIAL.
+
+
+---
+
+## 27. ZH-CP-021 — eight-supervisor/four-token group contention (2026-12-19)
+
+- Increased group-budget cmpxchg attempts to eight statically unrolled retries (bounded, verifier-approved, fail-closed on retry exhaustion).
+- Added eight independent supervisors, all seeded with same group/generation/policy and released from one shared atomic barrier against budget four. Exactly four admitted, four denied, counter zero, no overspend.
+- Three fresh exact Oracle 1017 QEMU boots passed, including two-supervisor race, identity denials, pre-existing FD/SCM_RIGHTS custody and full prior matrix. 600,000 lookup/exit calls: 236 marker, 599,764 absent, zero wrong values/errors.
+- Probe SHA256 `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`; initramfs SHA256 `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`. Captures: ZH-T043 in `checkpoints/TRYOUTS.md`.
+- Strict build, GCC analyzer, x86 compile-only and ASan/UBSan BTF inspection passed.
+- Limit: bounded 8-supervisor/4-token test only, not an N-way soak. Higher contention may fail closed after retry exhaustion; lifecycle/revocation, multiple groups, authenticated authority and production integration remain open. ZH-015 remains PARTIAL.

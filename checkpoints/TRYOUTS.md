@@ -529,3 +529,20 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-3.serial.log.gz` — SHA256 `db8757100732099dae1c3107cacc1973e3abafe656be3e4a27073e8dedae3061`.
 - Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF-inspection and all 12 native lifecycle tests passed.
 - Limit: `/proc/<pid>/fd`, `pidfd_getfd`, pinned-object discovery, all FD duplication/transfer routes, owner TGID/thread compromise, successful supported-link detach and production command-table gaps remain open. This remains a candidate guard, not production parity. ZH-015 remains PARTIAL.
+
+
+## ZH-T043 — eight-supervisor shared-budget contention with four available tokens
+
+- Expanded the group-aware `task_alloc` BPF hook's bounded cmpxchg loop from 3 to 8 statically unrolled attempts. It remains verifier-bounded and fails closed if contention exceeds the retry budget.
+- Added an eight-supervisor test. Eight independent processes are forked before hook attach, each receives the same pre-seeded task record (same group ID, generation and policy ID), and all wait on one shared-memory atomic start barrier. The frozen group HASH record begins with `remaining=4`.
+- After simultaneous release, each supervisor attempts one child creation. Exactly four children are admitted and four supervisors are denied. The final group counter is zero; user-space budget replenish remains EPERM. No overspend occurred.
+- The same guest run still executes the two-supervisor/one-token race, identity mismatch denials, pre-existing BPF FD holder + post-attach SCM_RIGHTS custody test, and full legacy/typed admission matrix. Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 AArch64 QEMU TCG boots passed; no workqueue warnings.
+- Concurrent task-storage lookup/exit totals across the three boots: 236 marker hits, 599,764 absent results, zero wrong values and zero unexpected errors across 600,000 observations.
+- Probe binary SHA256: `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`.
+- Initramfs SHA256: `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-1.serial.log.gz` — SHA256 `6752ad671e578f232ecf4eac7117bb34fb1f58aa9f2be9fd6d946372437b1fa2`.
+  - run 2 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-2.serial.log.gz` — SHA256 `3907ad81246235aab6a328d74d5400d266350e2af54389c9b50a9eac8d37fb36`.
+  - run 3 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-3.serial.log.gz` — SHA256 `119e84a769fa1335b72c8bda7089b3b5e1782ed15ee2c48748e969feb73a4285`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this is a bounded eight-supervisor/four-token contention test, not an unbounded N-way soak or production qualification. The eight-attempt loop can fail closed under heavier contention; larger fan-in, mixed budgets, many groups, group lifecycle/revoke/restart, supervisor authentication and production authority remain open. ZH-015 remains PARTIAL.

@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-020
+# Zero-Horizon Checkpoint — ZH-CP-021
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** test a non-owner process that already holds BPF map FDs before candidate guard attachment, then receive guard program/link FDs by SCM_RIGHTS after attachment and exercise the non-owner BPF command matrix.
-**Stage:** **PARTIAL — the candidate `bpf_lsm_bpf` guard denied all tested BPF commands from a process forked before guard attachment that already held map FDs; the guard program/link FDs were then transferred with SCM_RIGHTS after attach and remained unusable by the non-owner. Three fresh exact Oracle 1017 QEMU boots passed. Production command-table gaps and `/proc`/pidfd FD paths remain open.**
+**Scope:** qualify the shared group-budget cmpxchg loop under eight independent supervisors released concurrently against four pre-seeded group tokens.
+**Stage:** **PARTIAL — the group-aware task_alloc hook now passes an eight-supervisor/four-token concurrent admission test: exactly four admitted and four denied in three fresh exact Oracle 1017 QEMU boots. The same runs re-pass two-supervisor/one-token contention and pre-existing BPF FD/SCM_RIGHTS custody. Larger fan-in/soak and production authority remain open.**
 
 ## 1. Repository and isolation state
 
@@ -795,3 +795,36 @@ objects, compromised owner TGID/threads, or successful detach on a link type
 that supports it. Production `build_bpf_cmd_deny()` still has the unlisted
 command fall-through documented in `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
 No production source changed; ZH-015 remains PARTIAL.
+
+
+## 27. ZH-CP-021 — eight-supervisor/four-token group contention
+
+The group-aware `task_alloc` BPF program now has eight statically unrolled
+compare/exchange attempts for its shared group counter, remaining verifier
+bounded and fail-closed when contention exceeds its retry budget. The guest
+harness starts eight independent supervisor processes with identical
+group/generation/policy records, freezes task and group maps, and releases all
+eight through one shared-memory atomic barrier against a group budget of four.
+
+Exactly four children are admitted and four supervisors are denied. The
+group counter ends at zero, user-space replenish remains EPERM, and no
+overspend occurs. The same runs also retain the two-supervisor/one-token
+race, identity mismatch denials, pre-existing map-FD holder/SCM_RIGHTS custody
+and the full typed/legacy regression matrix.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed. The runs
+also performed 600,000 concurrent lookup/exit observations: 236 marker hits,
+599,764 absent results, zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`.
+- Initramfs SHA256: `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`.
+- Capture hashes/paths are recorded under ZH-T043 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection passed.
+
+This is bounded contention evidence for eight supervisors and four tokens,
+not an N-way soak or production qualification. The eight-attempt cmpxchg
+loop may fail closed at higher contention. Larger fan-in, multi-group isolation,
+group lifecycle/revoke/restart, authenticated supervisors, production BPF
+command custody and whole-group seal/commit remain open. ZH-015 remains
+PARTIAL.

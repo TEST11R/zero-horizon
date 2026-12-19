@@ -241,3 +241,18 @@ d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454.
 The corresponding initramfs SHA256 is
 9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac.
 Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T042).
+
+
+### ZH-T043 — eight-supervisor/four-token race
+
+The group-budget hook now performs up to eight statically unrolled cmpxchg
+attempts. The new fixture seeds eight independent supervisors and one shared
+group record with four tokens, freezes both maps, and releases all eight from
+a shared start barrier. Three fresh exact Oracle 1017 guest boots admitted
+exactly four children and denied four with no budget overspend. The loop is
+bounded and fails closed under higher contention; this is not an unbounded
+concurrency/soak claim.
+
+Probe binary SHA256: `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`
+Initramfs SHA256: `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`
+Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T043).

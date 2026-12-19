@@ -210,3 +210,20 @@ process that existed and held FDs before the guard was installed. It does not
 cover procfs FD access, pidfd_getfd, pre-pinned objects, every duplication
 path, or compromised owner TGID/thread authority. Production command-table
 gaps identified in ZH-T041 remain unmodified.
+
+
+## 13. ZH-T043 eight-supervisor contention and bounded retry qualification
+
+The group-aware task_alloc program now makes eight statically unrolled
+cmpxchg attempts to decrement the frozen group counter. An eight-supervisor
+harness seeds all task records and one group record with budget four, then
+releases eight processes concurrently through a shared-memory atomic start
+barrier. Exactly four children are admitted, four are denied, and the counter
+ends at zero. This passed in three fresh exact Oracle 1017 QEMU boots. The
+same runs re-passed the two-supervisor race, pre-existing FD/SCM_RIGHTS
+custody and prior tests.
+
+This is a bounded eight-supervisor/four-token contention sample, not a soak
+or proof for arbitrary fan-in. The bounded loop can fail closed if all eight
+compare/exchange attempts lose contention. Larger N, different budgets, many
+groups and restart/revocation semantics remain unqualified.

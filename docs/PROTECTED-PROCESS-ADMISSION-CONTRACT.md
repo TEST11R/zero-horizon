@@ -884,3 +884,17 @@ This does not cover `/proc/<pid>/fd`, `pidfd_getfd`, all FD duplication paths,
 pinned-object discovery, owner TGID/thread compromise or every supported
 link type. It remains a candidate guard, not production parity. The production
 command-table gap remains open. ZH-015 remains PARTIAL.
+
+
+## 26. Eight-supervisor shared-budget contention — ZH-T043
+
+The disposable group-aware task_alloc program uses eight bounded cmpxchg
+attempts to spend one shared group token. Eight supervisor processes released
+concurrently against a pre-seeded budget of four admitted exactly four
+children and denied four; no overspend occurred in three fresh exact Oracle
+1017 QEMU boots. The same runs re-passed the two-supervisor/one-token test
+and pre-existing FD custody.
+
+This is bounded eight-supervisor/four-token evidence, not arbitrary N-way
+contention or production qualification. The retry loop can deny closed when
+heavier contention exhausts its eight attempts. ZH-015 remains PARTIAL.
