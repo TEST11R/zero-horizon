@@ -915,3 +915,21 @@ This is not authenticated Zero identity. The production guard still uses
 TGID-level owner identity and has not been changed. Single-thread owner
 lifecycle/delegation, all FD recovery routes, pinned-object access and
 production command-table gaps remain open. ZH-015 remains PARTIAL.
+
+
+
+## 28. Cross-group budget isolation and zero-budget non-borrowing — ZH-T045
+
+The disposable group-aware admission prototype now runs three supervisors in
+separate groups concurrently. Two groups with one token each independently
+admit one child; both are then denied a second spawn. A zero-budget third
+group is denied while a fourth unused group retains three tokens. Final
+remaining counts and group generation/policy metadata are checked, and the
+frozen group map rejects user-space replenish attempts. The worker IPC result
+includes a worker index and rejects duplicate/missing result identities.
+
+Three fresh exact Oracle 1017 QEMU TCG boots passed. This tests group-keyed
+budget isolation in the disposable hook only. It does not provide
+cryptographic supervisor identity, safe group lifecycle/revocation/restart,
+production command mediation, whole-group atomic seal/commit, measured exec
+or crash/reboot recovery. ZH-015 remains PARTIAL and ADR-0001 remains PROPOSED.

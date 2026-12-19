@@ -1,16 +1,16 @@
 # ZERO-HORIZON — CONTINUATION HANDOFF
 
-**Prepared:** 2026-12-18
+**Prepared:** 2026-12-19
 **Shared workspace:** `/data/zero-horizon` (read-only during this lifecycle slice)
 **Isolated lifecycle worktree:** `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-006, implementation fb7f75805e1e7c959c32cfbc267a77b230cded96; build-artifact cleanup 7460f5d182d23fdfd1bebcd3198301edca1f058b (both local only; not pushed)
+**Latest local lifecycle checkpoint:** ZH-CP-023; implementation and evidence are on `work/zero-lifecycle-b5a2fe6` (local only; not pushed)
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
-**Current lifecycle work:** ZH-CP-006 commits fb7f75805e1e7c959c32cfbc267a77b230cded96 and 7460f5d182d23fdfd1bebcd3198301edca1f058b on work/zero-lifecycle-b5a2fe6; local and not pushed
+**Current lifecycle work:** ZH-CP-023 multi-group budget isolation and zero-budget non-borrowing; three fresh Oracle 1017 QEMU boots passed; local only; not pushed
 
-**Latest checkpoint:** ZH-CP-006 in checkpoints/LATEST.md
+**Latest checkpoint:** ZH-CP-023 in `checkpoints/LATEST.md`
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -616,3 +616,31 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Probe SHA256 `e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b`; initramfs SHA256 `9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a`. Captures: ZH-T044 in `checkpoints/TRYOUTS.md`.
 - Strict AArch64 static build, GCC analyzer, x86 pthread compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
 - Limit: pid_tgid is not an authenticated principal. Single-thread owner death/restart/delegation, full descriptor paths, production TGID guard and command-table gaps remain open. ZH-015 remains PARTIAL.
+
+
+---
+
+## 29. ZH-CP-023 — multi-group budget isolation (2026-12-19)
+
+The isolated lifecycle branch now includes a stronger cross-group test:
+two independently funded groups each spend one token; a third zero-budget
+group is denied even while an unused fourth group retains three tokens. The
+probe validates each group's remaining count and generation/policy metadata,
+and verifies the frozen map still rejects user-space replenish. Worker results
+carry explicit identities so the parent does not infer worker identity from
+nondeterministic completion order.
+
+Three fresh exact Oracle 1017 QEMU boots passed; all reached the final probe
+PASS marker. Concurrent lookup/exit observations total 600,000, with zero
+wrong values and zero unexpected errors. Captures/hashes are in ZH-T045 and
+`checkpoints/history/ZH-CP-023-2026-12-19.md`.
+
+**Next engineering gates:** (1) exhaustive BPF command allow/deny coverage
+against every `enum bpf_cmd` value and resolve production default-allow gaps;
+(2) select and implement authenticated supervisor authority and map-FD
+custody; (3) group create/membership/revoke/restart and stale-record cleanup;
+(4) task_free/exit/clone/namespace lifecycle qualification; (5) measured
+immutable exec and whole-group seal/commit; (6) crash/reboot fail-closed
+recovery. Only after those gates may real Zero/Mini Horizon composition be
+considered. No production source was modified, no upstream push occurred,
+and Mini Horizon is not yet launched or protected by this prototype.

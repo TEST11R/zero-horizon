@@ -564,3 +564,19 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-3.serial.log.gz` — SHA256 `a4bbc4e5160af04061c9dfa1f0c91dd9a9f1edd589b47b0a6ff98de0b64f63c5`.
 - Strict AArch64 static build, GCC `-fanalyzer`, x86-64 pthread compile-only, ASan/UBSan BTF-inspection and all 12 native lifecycle tests passed.
 - Limits: this is a candidate single-thread owner identity, not an authenticated Zero principal. Production still uses TGID-level ownership in the audited command hook; it has not been changed. TID lifecycle, owner-thread death/restart, thread delegation, `/proc` metadata paths other than the tested link FD, pinned object access, and other descriptor interfaces remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T045 — multi-group budget isolation and zero-budget non-borrowing
+
+- **Environment:** exact Canonical Oracle `7.0.0-1017.21~24.04.1` AArch64 kernel, disposable QEMU TCG guest, three fresh boots.
+- **Fixture:** three supervisors in separate groups released from a shared barrier; group A budget=1, group B budget=1, group C budget=0; fourth group D seeded with budget=3 and left unused. Both funded supervisors each admitted one child and were then denied a second spawn. The zero-budget supervisor was denied with EPERM while group D still retained its three tokens. All group generation/policy metadata remained correct, and D's budget remained 3. User-space replenish against the frozen map returned EPERM.
+- **Result:** three runs reached `ZH015_TASK_STORAGE_SPAWN_PROBE_PASS`; no workqueue warnings, kernel panic or BUG matches. Worker result records include an explicit worker index and the parent validates no missing/duplicate index (completion order is not assumed).
+- **Concurrent lookup/exit stress:** run1 86 marker / 199,914 absent; run2 71 / 199,929; run3 59 / 199,941. Aggregate 216 marker, 599,784 absent, zero wrong values/errors across 600,000 observations.
+- **Probe binary:** SHA256 `e90c946e275950caccd80d68d793af3cf7fefeacf84dda7b7e20841017dd24ee`.
+- **Initramfs:** SHA256 `02646bda85fcf8a12467e50860c54070abf69cf28a77bd0fa44484c941fde6ed`.
+- **Serial captures** (`gzip -n -9`):
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-1.serial.log.gz` — SHA256 `2dda0622ad699ce951e7031d6e4f331324c9adf6e241bf34512518968048d9ed`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-2.serial.log.gz` — SHA256 `38e38eaf5378315bff7d43707e741178d68f4407fa386993adb0c778cbd4e45c`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-3.serial.log.gz` — SHA256 `845ead41f3f8cd20e97e6304c04e8bd2244b518916d10c10d0321f8b82e6d8f1`.
+- **Static/regression checks:** strict AArch64 static probe build, GCC `-fanalyzer -fsyntax-only`, x86-64 pthread compile-only, ASan/UBSan BTF inspection, 12 native lifecycle tests, 12 ASan/UBSan lifecycle tests, lifecycle GCC analyzer and `git diff --check` passed.
+- **Limit:** this is a disposable group-budget experiment, not authenticated authority or production security qualification. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED.

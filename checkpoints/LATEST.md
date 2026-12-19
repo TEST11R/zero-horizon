@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-022
+# Zero-Horizon Checkpoint — ZH-CP-023
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** tighten candidate BPF command owner identity to full pid_tgid, verify sibling-thread denial, and test pidfd_getfd/procfs discovery of BPF descriptors held by a pre-existing non-owner.
-**Stage:** **PARTIAL — the candidate BPF command guard now binds the owner to full pid_tgid, denies a sibling thread sharing the same TGID, and continues to deny BPF operations after a pre-existing non-owner duplicates map/link/program FDs with pidfd_getfd. `/proc` reveals the link as anon_inode:bpf_link; direct open returns ENXIO. Three fresh exact Oracle 1017 boots passed. Production authority and TGID/thread policy remain open.**
+**Scope:** qualify concurrent multi-group budget isolation, zero-budget non-borrowing, and preservation of unused group capacity in the disposable typed task_alloc hook.
+**Stage:** **PARTIAL — CP-023 adds a three-supervisor/four-group isolation test: two funded groups spend only their own one-token budgets, a zero-budget group is denied despite another group retaining three tokens, and the unused group's budget/identity remains unchanged. Three fresh exact Oracle 1017 QEMU boots passed, with zero lookup/exit stress errors. Authenticated authority, full group lifecycle and production policy remain open.**
 
 ## 1. Repository and isolation state
 
@@ -866,3 +866,38 @@ Owner thread death/restart, delegation and TID lifecycle need a designed
 protocol; procfs/pidfd FD duplication is possible and must remain safe through
 command mediation. Other pin, mount, BPF object and descriptor paths remain
 open. ZH-015 remains PARTIAL.
+
+
+## 29. ZH-CP-023 — multi-group budget isolation and non-borrowing
+
+Added a three-worker concurrent group-isolation fixture. Groups A and B each
+start with one token and independently admit exactly one child, then deny a
+second spawn. Group C starts with zero and is denied immediately even while
+Group D retains three tokens. Group D is not used and retains all three tokens;
+all four generation/policy tuples are checked after the run. The frozen group
+map rejects a user-space replenish attempt with EPERM.
+
+The result pipe now carries each worker's index, and the parent rejects
+missing/duplicate indices rather than assuming result arrival order equals
+worker creation order. This was found while extending the fixture and is now
+part of the test's correctness checks.
+
+Three fresh exact Oracle 7.0.0-1017.21~24.04.1 AArch64 QEMU TCG boots passed.
+Each reached `ZH015_TASK_STORAGE_SPAWN_PROBE_PASS`; no workqueue warnings,
+panic or BUG matches. Concurrent lookup/exit totals: 216 marker hits,
+599,784 absent results, zero wrong values and zero unexpected errors across
+600,000 observations.
+
+- Probe SHA256: `e90c946e275950caccd80d68d793af3cf7fefeacf84dda7b7e20841017dd24ee`.
+- Initramfs SHA256: `02646bda85fcf8a12467e50860c54070abf69cf28a77bd0fa44484c941fde6ed`.
+- Three compressed serial captures and hashes: ZH-T045 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 static build, probe GCC analyzer, x86-64 pthread compile-only,
+  ASan/UBSan BTF inspection, all 12 native lifecycle tests, the same 12 under
+  ASan/UBSan, lifecycle GCC analyzer and `git diff --check` passed.
+
+This closes only the cross-group isolation/non-borrowing experiment. It does
+not authenticate supervisor identity or qualify group lifecycle, revoke or
+restart, production BPF command policy, FD/pin custody, complete task/clone
+lifecycle, measured exec, whole-group seal/commit, crash/reboot or Mini Horizon
+protected launch. No production source changed. ADR-0001 remains PROPOSED and
+ZH-015 remains PARTIAL.

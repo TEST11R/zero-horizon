@@ -247,3 +247,24 @@ Exact pid_tgid binding is still not authenticated principal identity. It
 creates an owner-thread lifecycle problem: what happens if that TID exits,
 restarts, delegates or is replaced? Production still has TGID-level owner
 checks; no production change was made.
+
+
+
+## 28. Cross-group isolation and non-borrowing — ZH-T045
+
+The disposable group-aware task_alloc probe now runs three supervisors in
+separate groups concurrently. Two groups each have one token and each admit
+one child, after which a second spawn from either supervisor is denied. A
+third group has a zero-token budget and is denied even though a fourth,
+otherwise unused group retains three tokens. The test verifies all four
+remaining counts and generation/policy tuples, and confirms frozen-map
+user-space replenishment remains EPERM. Worker results carry their own index
+so concurrent completion order cannot be mistaken for creation order.
+
+Three fresh exact Oracle 1017 QEMU TCG boots passed, with zero wrong values or
+unexpected errors in 600,000 concurrent lookup/exit observations. This
+strengthens evidence that the disposable group map separates accounting by
+group ID. It does not make those IDs cryptographic identities or prove a
+trusted supervisor. Group creation/membership/revoke/restart, authenticated
+authority, task_free/exit lifetime, production BPF command policy and
+whole-group seal/commit remain open. ZH-015 remains PARTIAL.

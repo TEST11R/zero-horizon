@@ -275,3 +275,27 @@ e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b.
 The corresponding initramfs SHA256 is
 9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a.
 Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T044).
+
+
+
+### ZH-T045 — multi-group isolation and zero-budget non-borrowing
+
+The group-budget probe now releases three supervisors in distinct groups from
+one barrier. Groups A and B each start with one token and independently admit
+one child, then deny a second spawn. Group C starts at zero and is denied
+immediately, while group D retains an unused three-token budget. The test
+checks all four groups' generation/policy metadata, confirms D remains at
+three, and verifies that user-space cannot replenish the frozen map. Worker
+results carry their worker index so concurrent completion order cannot
+misattribute one group's result to another.
+
+Three fresh exact Oracle 1017 QEMU TCG boots passed. Each completed the full
+probe and 600,000 lookup/exit observations across the three runs had zero
+wrong values or unexpected errors. Probe binary SHA256:
+`e90c946e275950caccd80d68d793af3cf7fefeacf84dda7b7e20841017dd24ee`.
+Initramfs SHA256:
+`02646bda85fcf8a12467e50860c54070abf69cf28a77bd0fa44484c941fde6ed`.
+Serial capture hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T045).
+This is a disposable isolation proof; it does not authenticate supervisors
+or close production authority, group lifecycle/revoke/restart, whole-group
+seal/commit or reboot/crash requirements.
