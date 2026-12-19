@@ -1,6 +1,7 @@
 //! Native-host startup budgets. Checking a configuration does not establish
 //! an authority, recover durable state, or authorize application operations.
 
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -14,6 +15,8 @@ pub enum HostStartupError {
     ConfigRead,
     ConfigTooLarge,
     InvalidConfig,
+    InvalidConfigDigest,
+    ConfigDigestMismatch,
     UnknownCpuAvailability,
     InsufficientCpuAvailability,
 }
@@ -29,6 +32,27 @@ impl HostStartupConfig {
     /// Read the small, closed `mini-horizon-host/1` configuration. A trusted
     /// operator chooses the budgets; these are not inferred from host totals.
     pub fn read(input: impl Read) -> Result<Self, HostStartupError> {
+        Self::parse(&Self::read_bytes(input)?)
+    }
+
+    /// Validate the independent digest before parsing the exact bytes.
+    /// The digest is an integrity pin, not approval or a trust decision.
+    pub fn read_pinned(input: impl Read, sha256: &str) -> Result<Self, HostStartupError> {
+        if sha256.len() != 64
+            || !sha256
+                .bytes()
+                .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value))
+        {
+            return Err(HostStartupError::InvalidConfigDigest);
+        }
+        let bytes = Self::read_bytes(input)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(HostStartupError::ConfigDigestMismatch);
+        }
+        Self::parse(&bytes)
+    }
+
+    fn read_bytes(input: impl Read) -> Result<Vec<u8>, HostStartupError> {
         let mut bytes = Vec::new();
         input
             .take((MAX_HOST_CONFIG_BYTES + 1) as u64)
@@ -37,7 +61,11 @@ impl HostStartupConfig {
         if bytes.len() > MAX_HOST_CONFIG_BYTES {
             return Err(HostStartupError::ConfigTooLarge);
         }
-        let config = std::str::from_utf8(&bytes).map_err(|_| HostStartupError::InvalidConfig)?;
+        Ok(bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self, HostStartupError> {
+        let config = std::str::from_utf8(bytes).map_err(|_| HostStartupError::InvalidConfig)?;
         let mut lines = config.split_terminator('\n');
         if lines.next() != Some("mini-horizon-host/1") {
             return Err(HostStartupError::InvalidConfig);
