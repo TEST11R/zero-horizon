@@ -59,6 +59,16 @@ def open_candidate(path, cleanup):
     return directory
 
 
+def confirm_named_directory(path, opened):
+    # A valid open descriptor can remain attached to a directory no longer
+    # reachable under the name given by the operator. Re-resolve without
+    # symlinks before making a result about that named candidate.
+    with ExitStack() as cleanup:
+        current = open_candidate(path, cleanup)
+        require(os.path.samestat(os.fstat(current), os.fstat(opened)),
+                "candidate directory name changed during inspection")
+
+
 def check_inventory(directory):
     scanner = os.open(".", DIRECTORY_FLAGS, dir_fd=directory)
     try:
@@ -195,13 +205,18 @@ def stage_layout(source, args, cleanup, reference=None):
             current, pins, prior_check = reference
             require(inspect_layout(current, pins) == prior_check,
                     "current reference changed during staging")
+        confirm_named_directory(args.directory, source)
+        if reference is not None:
+            confirm_named_directory(args.current_reference, reference[0])
+        confirm_named_directory(destination.parent, parent)
         # Linux RENAME_NOREPLACE. Never fall back to rename or replace.
         if publish(parent, os.fsencode(temporary), parent, os.fsencode(destination.name), 1):
             raise Refusal("atomic stage publication refused")
         published = True
         try:
             os.fsync(parent)
-        except OSError:
+            confirm_named_directory(destination, staging)
+        except (OSError, Refusal):
             raise Refusal("stage publication durability is uncertain; inspect before retrying") from None
         return expected
     finally:
@@ -249,10 +264,12 @@ def inspect(args):
             )), "config piping is read-only")
             snapshot = bytearray()
             inspect_layout(source, args, config_snapshot=snapshot)
+            confirm_named_directory(args.directory, source)
             return bytes(snapshot)
         reference = inspect_current_reference(source, args, cleanup)
         if args.stage_to is None:
             artifacts = inspect_layout(source, args)
+            confirm_named_directory(args.directory, source)
             scope = "inactive-host-candidate-bytes-only"
         else:
             artifacts = stage_layout(source, args, cleanup, reference)
