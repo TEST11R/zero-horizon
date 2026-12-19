@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/sched.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -15,6 +16,9 @@
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifndef SYS_clone3
+#define SYS_clone3 435
+#endif
 
 int arcum_seal_test_init_command_guard(void);
 int arcum_seal_test_activate_command_guard(void);
@@ -36,6 +40,9 @@ struct task_spawn_result {
     int supervisor_sigterm_denied;
     int supervisor_sigkill_denied;
     int pending_spawn_denied;
+    int spawn_fork_count;
+    int spawn_vfork_count;
+    int spawn_clone3_count;
 };
 
 static int descendant_fork_is_denied(void) {
@@ -48,7 +55,32 @@ static int descendant_fork_is_denied(void) {
     return -1;
 }
 
-static void task_storage_supervisor_loop(int request_fd, int result_fd) {
+static pid_t task_storage_spawn_variant(int variant) {
+    switch (variant % 3) {
+    case 0:
+        return fork();
+    case 1: {
+        pid_t child = vfork();
+        /* A vfork child shares the parent's stack. Make a raw clone syscall
+         * (no libc fork frames), and _exit immediately. The task_alloc hook
+         * has already attached the workload record before this child runs. */
+        if (child == 0) {
+            long nested = syscall(SYS_clone, (unsigned long)SIGCHLD,
+                                  (void *)0, (void *)0, (void *)0, (void *)0);
+            _exit(nested == -1 && errno == EPERM ? 0 : 1);
+        }
+        return child;
+    }
+    default: {
+        struct clone_args args;
+        memset(&args, 0, sizeof args);
+        args.exit_signal = SIGCHLD;
+        return (pid_t)syscall(SYS_clone3, &args, sizeof args);
+    }
+    }
+}
+
+static void task_storage_supervisor_loop(int request_fd, int result_fd, int barrier_fd) {
     signal(SIGPIPE, SIG_IGN);
     char request;
     for (;;) {
@@ -135,6 +167,68 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd) {
                 (void)kill(extra, SIGKILL);
                 (void)waitpid(extra, NULL, 0);
             }
+        } else if (request == 'H' || request == 'h') {
+            const int keep_first = request == 'H';
+            char start_byte = 0;
+            ssize_t barrier_read;
+            do { barrier_read = read(barrier_fd, &start_byte, 1); }
+            while (barrier_read < 0 && errno == EINTR);
+            if (barrier_read != 1 || start_byte != 's') _exit(96);
+            for (int i = 0; i < 32; i++) {
+                int gate[2] = {-1, -1};
+                if (keep_first && i == 0 && pipe(gate) != 0) {
+                    result.saved_errno = errno;
+                    break;
+                }
+                pid_t child = task_storage_spawn_variant(i);
+                if (child < 0) {
+                    result.saved_errno = errno;
+                    if (keep_first && i == 0) {
+                        close(gate[0]);
+                        close(gate[1]);
+                    }
+                    break;
+                }
+                if (child == 0) {
+                    if (keep_first && i == 0) close(gate[1]);
+                    int nested_ok = descendant_fork_is_denied() == 0;
+                    if (keep_first && i == 0) {
+                        char release;
+                        ssize_t gate_read;
+                        do { gate_read = read(gate[0], &release, 1); }
+                        while (gate_read < 0 && errno == EINTR);
+                    }
+                    _exit(nested_ok ? 0 : 1);
+                }
+                if (keep_first && i == 0) {
+                    close(gate[0]);
+                    held_gate[1] = gate[1];
+                    held_child = child;
+                    result.first_child_pid = (int)child;
+                    errno = 0;
+                    int term_rc = kill(child, SIGTERM);
+                    result.supervisor_sigterm_denied = term_rc == -1 && errno == EPERM;
+                    errno = 0;
+                    int kill_rc = kill(child, SIGKILL);
+                    result.supervisor_sigkill_denied = kill_rc == -1 && errno == EPERM;
+                    result.children_created++;
+                    result.child_fork_denied++;
+                } else {
+                    int status = 0;
+                    if (waitpid(child, &status, 0) != child ||
+                        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                        result.unexpected_child++;
+                        (void)kill(child, SIGKILL);
+                        (void)waitpid(child, NULL, 0);
+                        break;
+                    }
+                    result.children_created++;
+                    result.child_fork_denied++;
+                }
+                if (i % 3 == 0) result.spawn_fork_count++;
+                else if (i % 3 == 1) result.spawn_vfork_count++;
+                else result.spawn_clone3_count++;
+            }
         } else if (request == 'b') {
             errno = 0;
             pid_t extra = fork();
@@ -152,7 +246,7 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd) {
         do { wrote = write(result_fd, &result, sizeof result); }
         while (wrote < 0 && errno == EINTR);
         if (wrote != (ssize_t)sizeof result) _exit(94);
-        if (request == 'g' && held_child > 0) {
+        if ((request == 'g' || request == 'H') && held_child > 0) {
             int status = 0;
             if (waitpid(held_child, &status, 0) != held_child ||
                 !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)
@@ -402,10 +496,10 @@ int main(int argc, char **argv) {
         if (call_bpf(BPF_OBJ_PIN, &map_attr) != 0) { perror("pre-arm data map pin"); return 1; }
         int nlinks = arcum_seal_test_copy_owned_link_fds(link_fds, 32);
         if (nlinks <= 0 || nlinks > 32) { perror("copy owned link FDs"); return 1; }
-        int protected_result[2], second_result[2];
+        int protected_result[2], second_result[2], spawn_barrier[2];
         if (pipe(protected_gate) != 0 || pipe(foreign_gate) != 0 ||
             pipe(foreign_result) != 0 || pipe(protected_result) != 0 ||
-            pipe(second_result) != 0) {
+            pipe(second_result) != 0 || pipe(spawn_barrier) != 0) {
             perror("pipe setup"); return 1;
         }
         pid_t protected = fork();
@@ -417,7 +511,7 @@ int main(int argc, char **argv) {
             close(foreign_result[0]); close(foreign_result[1]);
             close(foreign_gate[0]); close(foreign_gate[1]);
             signal(SIGTERM, SIG_IGN);
-            task_storage_supervisor_loop(protected_gate[0], protected_result[1]);
+            task_storage_supervisor_loop(protected_gate[0], protected_result[1], spawn_barrier[0]);
         }
         int protected_remote_fd = protected_gate[0];
         close(protected_gate[0]);
@@ -521,6 +615,7 @@ int main(int argc, char **argv) {
         if (protected2 == 0) {
             close(second_gate[1]);
             close(second_result[0]);
+            close(spawn_barrier[1]);
             /* protected_result[1], protected_gate[0], foreign_result[1],
              * and foreign_gate[0] were closed by the parent and their
              * descriptor numbers may now belong to second_gate. Do not
@@ -530,10 +625,11 @@ int main(int argc, char **argv) {
             close(foreign_result[0]);
             close(foreign_gate[1]);
             signal(SIGTERM, SIG_IGN);
-            task_storage_supervisor_loop(second_gate[0], second_result[1]);
+            task_storage_supervisor_loop(second_gate[0], second_result[1], spawn_barrier[0]);
         }
         close(second_gate[0]);
         close(second_result[1]);
+        close(spawn_barrier[0]);
         int protected2_pidfd = (int)syscall(SYS_pidfd_open, protected2, 0);
         if (protected2_pidfd < 0) { perror("second protected pidfd"); return 1; }
         if (arcum_seal_add_pid(protected) != 0 ||
@@ -579,23 +675,50 @@ int main(int argc, char **argv) {
         if (arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 1) {
             fprintf(stderr, "FAIL arm did not publish sealed=1 (sealed=%u)\n", sealed); return 1;
         }
-        if (write(protected_gate[1], "g", 1) != 1) {
-            perror("trigger TASK_STORAGE descendant test"); return 1;
+        if (write(protected_gate[1], "H", 1) != 1 ||
+            write(second_gate[1], "h", 1) != 1 ||
+            write(spawn_barrier[1], "ss", 2) != 2) {
+            perror("trigger synchronized concurrent TASK_STORAGE admission"); return 1;
         }
-        struct task_spawn_result spawn_result;
+        close(spawn_barrier[1]);
+        struct task_spawn_result spawn_result, second_spawn_batch;
         memset(&spawn_result, 0, sizeof spawn_result);
+        memset(&second_spawn_batch, 0, sizeof second_spawn_batch);
         if (read(protected_result[0], &spawn_result, sizeof spawn_result) != sizeof spawn_result ||
-            spawn_result.children_created != 64 || spawn_result.child_fork_denied != 64 ||
-            !spawn_result.budget_exhausted || spawn_result.unexpected_child != 0 ||
+            read(second_result[0], &second_spawn_batch, sizeof second_spawn_batch) != sizeof second_spawn_batch ||
+            spawn_result.children_created != 32 || spawn_result.child_fork_denied != 32 ||
+            second_spawn_batch.children_created != 32 ||
+            second_spawn_batch.child_fork_denied != 32 ||
+            spawn_result.spawn_fork_count == 0 || spawn_result.spawn_vfork_count == 0 ||
+            spawn_result.spawn_clone3_count == 0 ||
+            second_spawn_batch.spawn_fork_count == 0 ||
+            second_spawn_batch.spawn_vfork_count == 0 ||
+            second_spawn_batch.spawn_clone3_count == 0 ||
+            spawn_result.unexpected_child != 0 ||
+            second_spawn_batch.unexpected_child != 0 ||
             spawn_result.first_child_pid <= 0 ||
             !spawn_result.supervisor_sigterm_denied ||
             !spawn_result.supervisor_sigkill_denied) {
-            fprintf(stderr, "FAIL TASK_STORAGE group budget: children=%d denied=%d exhausted=%d unexpected=%d errno=%d\n",
+            fprintf(stderr, "FAIL concurrent TASK_STORAGE admission: A=%d/%d fork-vfork-clone3=%d/%d/%d; B=%d/%d fork-vfork-clone3=%d/%d/%d; unexpected=%d/%d errno=%d/%d\\n",
                     spawn_result.children_created, spawn_result.child_fork_denied,
-                    spawn_result.budget_exhausted, spawn_result.unexpected_child,
-                    spawn_result.saved_errno);
+                    spawn_result.spawn_fork_count, spawn_result.spawn_vfork_count,
+                    spawn_result.spawn_clone3_count,
+                    second_spawn_batch.children_created,
+                    second_spawn_batch.child_fork_denied,
+                    second_spawn_batch.spawn_fork_count,
+                    second_spawn_batch.spawn_vfork_count,
+                    second_spawn_batch.spawn_clone3_count,
+                    spawn_result.unexpected_child,
+                    second_spawn_batch.unexpected_child,
+                    spawn_result.saved_errno, second_spawn_batch.saved_errno);
             return 1;
         }
+        printf("TASK_STORAGE concurrent spawn counts: supervisor-A fork/vfork/clone3=%d/%d/%d; supervisor-B=%d/%d/%d\\n",
+               spawn_result.spawn_fork_count, spawn_result.spawn_vfork_count,
+               spawn_result.spawn_clone3_count, second_spawn_batch.spawn_fork_count,
+               second_spawn_batch.spawn_vfork_count, second_spawn_batch.spawn_clone3_count);
+        puts("PASS concurrent TASK_STORAGE admission: two supervisors concurrently consumed 64 shared permits using fork/vfork/clone3; every child including vfork/clone3 child rejected nested clone; no CAS admission loss");
+
         errno = 0;
         if (getpgid((pid_t)spawn_result.first_child_pid) != -1 || errno != ESRCH) {
             fprintf(stderr, "FAIL TASK_STORAGE descendant getpgid was not hidden errno=%d\\n", errno);
@@ -618,19 +741,23 @@ int main(int argc, char **argv) {
         }
         puts("PASS production TASK_STORAGE task guards: descendant getpgid/ptrace hidden; supervisor signals denied; exact owner SIGKILL allowed");
 
-        if (write(second_gate[1], "b", 1) != 1) {
-            perror("trigger shared TASK_STORAGE group budget check"); return 1;
+        if (write(protected_gate[1], "b", 1) != 1 ||
+            write(second_gate[1], "b", 1) != 1) {
+            perror("trigger exhausted concurrent group budget check"); return 1;
         }
-        struct task_spawn_result second_spawn;
-        memset(&second_spawn, 0, sizeof second_spawn);
-        if (read(second_result[0], &second_spawn, sizeof second_spawn) != sizeof second_spawn ||
-            !second_spawn.budget_exhausted || second_spawn.unexpected_child != 0) {
-            fprintf(stderr, "FAIL second supervisor did not observe shared budget exhaustion: exhausted=%d unexpected=%d errno=%d\n",
-                    second_spawn.budget_exhausted, second_spawn.unexpected_child,
-                    second_spawn.saved_errno);
+        struct task_spawn_result budget_a, budget_b;
+        memset(&budget_a, 0, sizeof budget_a);
+        memset(&budget_b, 0, sizeof budget_b);
+        if (read(protected_result[0], &budget_a, sizeof budget_a) != sizeof budget_a ||
+            read(second_result[0], &budget_b, sizeof budget_b) != sizeof budget_b ||
+            !budget_a.budget_exhausted || !budget_b.budget_exhausted ||
+            budget_a.unexpected_child != 0 || budget_b.unexpected_child != 0) {
+            fprintf(stderr, "FAIL shared budget not exhausted for both supervisors: a=%d b=%d unexpected=%d/%d\\n",
+                    budget_a.budget_exhausted, budget_b.budget_exhausted,
+                    budget_a.unexpected_child, budget_b.unexpected_child);
             return 1;
         }
-        puts("PASS production TASK_STORAGE task_alloc: 64 atomic shared permits consumed; every child received workload policy and could not fork; second supervisor observed exhausted group budget");
+        puts("PASS shared TASK_STORAGE budget exhaustion: both supervisors see zero permits after 64 concurrent admissions");
         errno = 0;
         long pfd = syscall(SYS_pidfd_open, protected, 0);
         if (pfd >= 0) { close((int)pfd); fprintf(stderr, "FAIL pidfd_open escaped blindfold\n"); return 1; }
@@ -717,7 +844,7 @@ int main(int argc, char **argv) {
         close(protected_gate[1]); close(protected_result[0]); close(second_result[0]);
         close(foreign_gate[1]); close(foreign_result[0]);
         puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 14-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
-        puts("ZH035_OWNER_LEASE_TASK_STORAGE_PASS");
+        puts("ZH036_CONCURRENT_TASK_LIFECYCLE_PASS");
         return 0;
     }
 

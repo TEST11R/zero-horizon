@@ -1117,3 +1117,27 @@ together; that full end-to-end daemon integration remains to be exercised. The
 kernel cookie is a nonzero 64-bit discriminator, not the full signature digest.
 Broker authority generation is process-local, and lease expiry, revocation,
 owner death/restart and durable generation persistence remain open.
+
+## 36. Concurrent supervisor and clone-family admission — ZH-CP-036
+
+The production TASK_STORAGE task_alloc hook is now stress-tested with two
+authorized supervisors released from a common barrier. Each attempts 32 child
+allocations concurrently against the same group budget, cycling through
+fork, vfork and clone3. Each supervisor is expected to admit 11 fork, 11 vfork
+and 10 clone3 children. Fork/clone3 children attempt a further fork; the vfork
+child makes a raw clone syscall and exits immediately without returning
+through user-space frames that share the parent's vfork stack. Every nested
+attempt must fail with EPERM.
+
+Three fresh Oracle 7.0.0-1017 AArch64 QEMU arm boots passed this scenario.
+All 64 admissions succeeded without CAS admission loss, each child was denied
+further task creation, and both supervisors observed the shared budget
+exhausted after their concurrent batches. Existing pending-record denial,
+descendant getpgid/ptrace and signal controls, owner termination, stale-pidfd,
+14-link revocation and blindfold checks remain passing.
+
+This is a bounded two-supervisor stress pilot. It does not prove arbitrary
+high-fan-in lock-free progress, every clone flag/combination, pthread or
+namespace paths, all task_free/exit races, or restart/revoke/rollover
+semantics. The eight-retry CAS remains fail-closed but can deny under extreme
+contention. ZH-015 remains PARTIAL.

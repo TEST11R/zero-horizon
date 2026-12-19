@@ -255,4 +255,30 @@ if "arcum_seal_arm()" in prod_startup or "arcum_apparmor_apply(" in prod_startup
     raise SystemExit("FAIL production broker must not arm before signed owner lease")
 if "g_supervisor_authority.highest_generation + 1" not in broker:
     raise SystemExit("FAIL broker lease generation is not monotonic")
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner-signed lease ordering, BTF, task_kill and AArch64 blindfold checks pass")
+# CP036: verify concurrent shared-budget coverage across fork/vfork/clone3.
+guest = (Path(__file__).resolve().parents[1] / "tests" / "guest-bpf-command-policy.c").read_text(encoding="utf-8")
+for required in (
+    "#include <linux/sched.h>",
+    "#define SYS_clone3 435",
+    "static pid_t task_storage_spawn_variant(int variant)",
+    "return fork();",
+    "pid_t child = vfork();",
+    "syscall(SYS_clone3, &args, sizeof args)",
+    "syscall(SYS_clone, (unsigned long)SIGCHLD",
+    "request == 'H' || request == 'h'",
+    "spawn_barrier",
+    "spawn_result.children_created != 32",
+    "second_spawn_batch.children_created != 32",
+    "spawn_result.spawn_fork_count == 0",
+    "spawn_result.spawn_vfork_count == 0",
+    "spawn_result.spawn_clone3_count == 0",
+    "second_spawn_batch.spawn_fork_count == 0",
+    "second_spawn_batch.spawn_vfork_count == 0",
+    "second_spawn_batch.spawn_clone3_count == 0",
+    "budget_a.budget_exhausted",
+    "budget_b.budget_exhausted",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP036 concurrent task lifecycle test missing {required}")
+
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease ordering, concurrent fork/vfork/clone3 budget tests, BTF, task_kill and AArch64 blindfold checks pass")

@@ -1,50 +1,39 @@
-# Zero-Horizon Checkpoint — ZH-CP-035 (owner-signed supervisor lease gate)
+# Zero-Horizon Checkpoint — ZH-CP-036 (concurrent TASK_STORAGE lifecycle)
 
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
-Branch: work/zh035-supervisor-broker-integration
-Parent: ZH-CP-034 (0e9bd6b)
+Branch: work/zh036-concurrent-task-lifecycle
+Parent: ZH-CP-035 (5dd176e)
 
-CP-035 connects the owner-signed supervisor lease to the production
-owner/broker session and the TASK_STORAGE admission boundary.
+CP-036 stress-tests the existing production TASK_STORAGE group admission
+logic with two authorized supervisors released through a common start barrier.
+Each supervisor attempts 32 child task allocations using fork, vfork and
+clone3. Every run produces 11 fork, 11 vfork and 10 clone3 admissions per
+supervisor, for all 64 shared permits. Children are tested for nested spawn
+denial; vfork uses a raw clone syscall and immediate exit to avoid unsafe
+use of the shared vfork stack. Both supervisors must observe the shared
+budget exhausted after their concurrent batches.
 
-The normal mutual authenticated handshake now completes first. The broker
-then sends an encrypted lease request containing its exact pid_tgid and a
-monotonic session generation. The owner signs a domain-separated transcript
-bound to both pinned identities, measured image and the original
-handshake-transcript hash. The broker verifies the signature and replay
-window before returning a positive encrypted acknowledgement. Both production
-owner connection paths use the lease-aware handshake.
+The exact Oracle 7.0.0-1017 AArch64 QEMU runner passed three fresh full-init
+boots and three fresh full-arm boots. Every arm boot proved both pending
+supervisors were denied spawn before test authorization, both supervisor
+batches started through the common barrier, all 64 child admissions succeeded
+without CAS admission loss, and both supervisors observed zero permits
+afterward. Existing descendant getpgid/ptrace hiding, supervisor signal
+denial, exact-owner SIGKILL, stale-pidfd rejection, 14-link foreign revocation,
+blindfold and BPF command custody checks remained passing.
 
-Production broker startup attaches BPF and pre-enrols its own TASK_STORAGE
-record as PENDING, with zero spawn permits and no lease cookie. It does not
-arm or enter AppArmor, Landlock or seccomp before owner authorization. Once
-the owner-signed lease verifies, the broker promotes the pending record,
-calls BPF arm, then applies AppArmor, Landlock and seccomp. Arm refuses unless
-every enrolled supervisor record has been authorized. TASK_STORAGE records
-are 40 bytes and pass the nonzero lease cookie into workload descendants.
+Regression: native AArch64 make clean all and make test-portable passed.
+The x86-64 make clean all CC=x86_64-linux-gnu-gcc cross-build passed
+(compile-only); a final native AArch64 rebuild also passed. The CP036-aware
+source custody checker, Python compile, runner shell syntax and git diff
+--check passed.
 
-Regression passed: native AArch64 make clean all; native AArch64
-make test-portable, including the AF_UNIX lease handshake test; x86-64
-make clean all CC=x86_64-linux-gnu-gcc (compile-only); CP-035-aware custody
-checker; runner syntax and git diff --check. The real owner/broker lease
-functions passed their separate AF_UNIX socketpair test for valid proof,
-exact subject, transcript binding, tampered-signature rejection, replay
-denial and higher generation. The exact Oracle 7.0.0-1017 AArch64 QEMU
-runner passed three full-init and three arm boots. Each arm boot proves
-PENDING supervisors cannot fork before authorization and revalidates the
-64-child group budget and descendant guards.
-
-Limits: the QEMU runs use the direct production seal guest harness, not the
-complete production broker daemon and remote owner together. The socketpair
-test separately exercises the real lease-exchange functions. The TASK_STORAGE
-cookie is a nonzero 64-bit discriminator derived from the verified proof
-digest, and broker generation is process-local. Lease expiry/revocation,
-durable generation, owner death/restart, high-contention CAS, full group
-restart lifecycle, bprm measured-exec enforcement, broker/key-release
-recovery, complete clone/task_free/namespace coverage, native x86-64 runtime
-and independent kernel/BPF review remain open.
-
-ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED; protected Mini Horizon
-launch remains blocked. The shared integration checkout was not changed.
-No ordinary-host arming, production deployment or push was performed.
+Limits: this is a controlled two-supervisor CAS contention pilot, not a proof
+of arbitrary high fan-in progress or fairness. Full group restart/revoke/
+rollover, all clone flags, pthread/namespace/task_free/exit race coverage,
+durable supervisor lease lifecycle, full daemon/remote owner QEMU integration,
+measured-exec bprm enforcement, broker/key-release recovery, native x86-64
+runtime and independent kernel/BPF review remain open. ZH-015 remains PARTIAL.
+ADR-0001 remains PROPOSED; protected Mini Horizon launch remains blocked.
+No shared checkout modification, host arming, deployment or push.

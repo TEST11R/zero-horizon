@@ -25,7 +25,7 @@ sha256sum "$kernel_image" "$zero_core/bin/arcum-bpf-command-policy-guest" > "$ou
 for mode in full-seal-init arm-success; do
     case "$mode" in
         full-seal-init) marker=ZH029_PRODUCTION_BPF_COMMAND_POLICY_PASS ;;
-        arm-success) marker=ZH035_OWNER_LEASE_TASK_STORAGE_PASS ;;
+        arm-success) marker=ZH036_CONCURRENT_TASK_LIFECYCLE_PASS ;;
     esac
     for run in 1 2 3; do
         work="$out/$mode-run-$run"
