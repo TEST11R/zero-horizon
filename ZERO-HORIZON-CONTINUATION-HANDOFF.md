@@ -6,11 +6,11 @@
 **Repository:** `TEST11R/zero-horizon`
 **Shared branch:** `integration/mini-horizon-v2-import` at `b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21`
 **Lifecycle branch:** `work/zero-lifecycle-b5a2fe6`
-**Latest local lifecycle checkpoint:** ZH-CP-024; implementation/evidence commit `bac617150178fa7c6fe48ed0d5376551bc372f64`; 36-command candidate matrix and enum drift checker passed three fresh Oracle 1017 QEMU boots; local only, not pushed
+**Latest local lifecycle checkpoint:** ZH-CP-025; CP-024 implementation/evidence commit `bac617150178fa7c6fe48ed0d5376551bc372f64` plus CP-025 production command disposition source matrix; local only, not pushed
 **ZH-CP-002 source import commit:** `bf267593eb4e1981089db4d71082cbfa296fd362`
 **Current lifecycle work:** ZH-CP-024 implementation/evidence commit `bac617150178fa7c6fe48ed0d5376551bc372f64` tests all 36 distinct UAPI `bpf_cmd` values against the disposable non-owner candidate guard; three fresh Oracle 1017 QEMU boots and final static/regression checks passed; production policy unchanged; local only, not pushed
 
-**Latest checkpoint:** ZH-CP-024 in `checkpoints/LATEST.md`
+**Latest checkpoint:** ZH-CP-025 in `checkpoints/LATEST.md`
 **Zero Core source:** imported under zero-core/ (383 upstream files; original commit ancestry preserved)
 **Known validation limit:** development host is AArch64; x86-64 cross-build passed for 53 targets, but x86 C test binaries could not be executed here.
 
@@ -672,3 +672,21 @@ then measured immutable exec and whole-group seal/commit; finally crash/reboot
 fail-closed recovery. Only after these gates may Zero/Mini Horizon composition
 be reconsidered. No production source was changed, no upstream push occurred,
 and Mini Horizon is not protected by this prototype.
+
+
+---
+
+## 31. ZH-CP-025 — production BPF command source matrix (2026-12-19)
+
+The complete 36-command source disposition matrix is now documented in
+section 10 of `docs/BPF-COMMAND-CUSTODY-REVIEW.md`: production currently has
+8 explicit deny-all commands, 12 owner-TGID-only commands, and 16 unmatched
+commands that reach default allow after sealing. This is a source audit only;
+it does not prove each default-allow command is exploitable and is not a final
+policy recommendation. `zero-core/src/seal.c` remains unchanged.
+
+The next gate is an accepted authenticated authority model plus a reviewed
+per-command production policy. The implementation must use valid command-
+specific attributes and separately test legitimate owner operations,
+non-owner denials, unsupported operations, link custody and FD/pin paths.
+ZH-015 remains PARTIAL; Mini Horizon is not yet protected by the prototype.

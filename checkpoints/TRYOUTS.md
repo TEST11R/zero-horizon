@@ -596,3 +596,11 @@ A test execution and a security result are different claims. A missing prerequis
   - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-2.serial.log.gz` — SHA256 `33346c93c5ed15735769d6405eefefa87a150374422982af01fe2f6c4191f231`.
   - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-3.serial.log.gz` — SHA256 `4865e23cbccc210b00b0e96069f68e29a8ca91ef7bb96f710cc2d3ab81f4c4d7`.
 - **Limit:** all-command test is for disposable deny-all non-owner behavior only. Production `build_bpf_cmd_deny()` remains unchanged and has source-level default-allow gaps; ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.
+
+
+## ZH-T047 — complete production BPF command disposition source matrix
+
+- **Source:** read-only inspection of `zero-core/src/seal.c::build_bpf_cmd_deny()` after the sealed-state gate, cross-referenced with the selected `/usr/include/linux/bpf.h` UAPI enum.
+- **Inventory:** 36 distinct numeric command values; 8 explicit deny-all branches, 12 selected owner-TGID-only branches, and 16 unmatched commands that reach the default-allow return. `BPF_PROG_RUN` aliases `BPF_PROG_TEST_RUN` and is counted once.
+- **Artifact:** complete command/value/disposition table and interpretation are in section 10 of `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+- **Limit:** source-level control-flow audit, not runtime exploit proof and not a final policy decision. Every default-allow command still needs a threat/semantics review and valid-attribute owner/non-owner tests. Production source was not changed; no host BPF runtime action occurred.

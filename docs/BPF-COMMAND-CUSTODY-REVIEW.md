@@ -162,3 +162,75 @@ commands, including the known MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE
 gaps. The candidate's all-command deny behavior is not copied into production;
 production still requires an approved authority model and command-by-command
 owner/non-owner policy and valid-operation testing. ZH-015 remains PARTIAL.
+
+
+## 10. Complete current production command disposition matrix — ZH-T047
+
+This table records the source-level control-flow disposition in
+`zero-core/src/seal.c::build_bpf_cmd_deny()` **after the sealed-state check**.
+It is not a proposed final policy. "Owner-TGID only" means the command is
+routed through the existing `g_owner_fd` lookup and denied when the current
+TGID does not match. "Deny all" means the current bytecode's explicit command
+branch returns `-EPERM` without an owner exception. "Default allow" means the
+command is not matched by either set and reaches the bytecode's allow return.
+
+| UAPI value | Command | Current production disposition after seal |
+|---:|---|---|
+| 0 | `BPF_MAP_CREATE` | **Default allow** |
+| 1 | `BPF_MAP_LOOKUP_ELEM` | Owner-TGID only |
+| 2 | `BPF_MAP_UPDATE_ELEM` | **Deny all** |
+| 3 | `BPF_MAP_DELETE_ELEM` | **Deny all** |
+| 4 | `BPF_MAP_GET_NEXT_KEY` | Owner-TGID only |
+| 5 | `BPF_PROG_LOAD` | **Deny all** |
+| 6 | `BPF_OBJ_PIN` | **Default allow** |
+| 7 | `BPF_OBJ_GET` | Owner-TGID only |
+| 8 | `BPF_PROG_ATTACH` | **Deny all** |
+| 9 | `BPF_PROG_DETACH` | **Deny all** |
+| 10 | `BPF_PROG_TEST_RUN` (`BPF_PROG_RUN` alias) | **Default allow** |
+| 11 | `BPF_PROG_GET_NEXT_ID` | Owner-TGID only |
+| 12 | `BPF_MAP_GET_NEXT_ID` | Owner-TGID only |
+| 13 | `BPF_PROG_GET_FD_BY_ID` | Owner-TGID only |
+| 14 | `BPF_MAP_GET_FD_BY_ID` | Owner-TGID only |
+| 15 | `BPF_OBJ_GET_INFO_BY_FD` | Owner-TGID only |
+| 16 | `BPF_PROG_QUERY` | **Default allow** |
+| 17 | `BPF_RAW_TRACEPOINT_OPEN` | **Default allow** |
+| 18 | `BPF_BTF_LOAD` | **Default allow** |
+| 19 | `BPF_BTF_GET_FD_BY_ID` | Owner-TGID only |
+| 20 | `BPF_TASK_FD_QUERY` | **Default allow** |
+| 21 | `BPF_MAP_LOOKUP_AND_DELETE_ELEM` | **Default allow** |
+| 22 | `BPF_MAP_FREEZE` | **Default allow** |
+| 23 | `BPF_BTF_GET_NEXT_ID` | Owner-TGID only |
+| 24 | `BPF_MAP_LOOKUP_BATCH` | **Default allow** |
+| 25 | `BPF_MAP_LOOKUP_AND_DELETE_BATCH` | **Default allow** |
+| 26 | `BPF_MAP_UPDATE_BATCH` | **Default allow** |
+| 27 | `BPF_MAP_DELETE_BATCH` | **Default allow** |
+| 28 | `BPF_LINK_CREATE` | **Deny all** |
+| 29 | `BPF_LINK_UPDATE` | **Deny all** |
+| 30 | `BPF_LINK_GET_FD_BY_ID` | Owner-TGID only |
+| 31 | `BPF_LINK_GET_NEXT_ID` | Owner-TGID only |
+| 32 | `BPF_ENABLE_STATS` | **Default allow** |
+| 33 | `BPF_ITER_CREATE` | **Default allow** |
+| 34 | `BPF_LINK_DETACH` | **Deny all** |
+| 35 | `BPF_PROG_BIND_MAP` | **Default allow** |
+
+**Source inventory:** 8 explicit deny-all commands, 12 owner-TGID-only
+commands, and 16 default-allow commands across the 36 distinct numeric
+commands in the selected UAPI header. `BPF_PROG_RUN` is an alias of
+`BPF_PROG_TEST_RUN` and is not counted separately.
+
+The bold default-allow entries are not proof that each operation is an
+exploitable bypass; each command has its own kernel validation and object
+semantics. They are proof that the current `bpf_lsm_bpf` command bytecode does
+not apply an explicit command-specific non-owner deny or owner check to those
+IDs. In particular, map creation, object pinning, BTF loading, map freeze,
+batch mutation, raw tracepoint open, iterator creation and program binding
+must receive an explicit reviewed policy decision rather than silently
+inheriting the allow branch.
+
+ZH-T046 proves only that the separate disposable deny-all candidate denies
+all 36 command IDs to a non-owner using zeroed attributes. It does not test
+this production bytecode, does not select legitimate owner exceptions and
+does not establish that every command is supported by the running kernel.
+A production rewrite must include a decision for all commands and valid,
+command-specific owner/non-owner test attributes; unsupported operations
+must be distinguished from policy denials.

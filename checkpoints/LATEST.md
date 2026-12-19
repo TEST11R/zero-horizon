@@ -1,4 +1,4 @@
-# Zero-Horizon Checkpoint — ZH-CP-024
+# Zero-Horizon Checkpoint — ZH-CP-025
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
@@ -6,8 +6,8 @@
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
 **CP-024 implementation/evidence commit:** `bac617150178fa7c6fe48ed0d5376551bc372f64` (local only; not pushed)
-**Scope:** test every distinct UAPI `enum bpf_cmd` value against the disposable deny-all non-owner BPF LSM candidate guard, with build-time enum/table drift checking.
-**Stage:** **PARTIAL — CP-024 extends the disposable pre-existing-holder test to all 36 distinct command values in the selected UAPI `enum bpf_cmd`; every non-owner call returned EPERM in three fresh exact Oracle 1017 QEMU boots. A Makefile-integrated parser now checks the test table against `linux/bpf.h`. CP-023 multi-group non-borrowing remains in the regression. Production `build_bpf_cmd_deny()` is unchanged and still has default-allow gaps; authenticated authority and production parity remain open.**
+**Scope:** maintain complete candidate BPF command coverage and record the current production command disposition for all 36 distinct UAPI values.
+**Stage:** **PARTIAL — CP-024's disposable candidate guard denies all 36 distinct UAPI `bpf_cmd` values to a pre-existing non-owner across three fresh exact Oracle 1017 QEMU boots, with a build-time enum/table drift checker. CP-025 documents production source control flow: 8 explicit deny-all commands, 12 owner-TGID-only commands, and 16 default-allow commands. Production policy is unchanged; authenticated authority, valid owner/non-owner operation coverage and group lifecycle remain open.**
 
 ## 1. Repository and isolation state
 
@@ -930,3 +930,17 @@ including MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE gaps. Owner success for
 every command, authenticated supervisor authority, complete descriptor/pin
 custody and safe group lifecycle are not closed. ZH-015 remains PARTIAL and
 ADR-0001 remains PROPOSED.
+
+
+## 31. ZH-CP-025 — complete production BPF command disposition matrix
+
+Added a full source-level table for the 36 distinct UAPI BPF command values
+in `docs/BPF-COMMAND-CUSTODY-REVIEW.md`, based on the actual production
+`build_bpf_cmd_deny()` bytecode after its sealed-state check. The current
+source has 8 explicit deny-all commands, 12 commands routed through its
+owner-TGID lookup, and 16 commands that reach the default-allow return.
+
+This matrix is a source review, not runtime exploit proof or a final policy
+recommendation. It makes explicit that the production hook has not adopted
+the separate candidate's all-command deny behavior. No production code was
+changed. ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.
