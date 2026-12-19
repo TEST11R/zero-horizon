@@ -170,7 +170,7 @@ pub fn prepare_recovered_host<'trust>(
     )
     .map_err(RecoveredHostError::History)?;
     runtime
-        .attach_installed_client(evidence, manifest.clone(), expected)
+        .attach_recovered_installation(evidence, manifest.clone(), expected)
         .map_err(RecoveredHostError::Installation)?;
     runtime
         .client_for_recovered_installation(manifest, evidence, expected)

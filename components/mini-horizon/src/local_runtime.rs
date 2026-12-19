@@ -434,6 +434,31 @@ impl<'trust> LocalRuntime<'trust> {
         )
     }
 
+    /// Attach another independently verified installed app to this shared
+    /// recovered runtime. A missing or ambiguous history is rejected before
+    /// changing its catalogue; histories for other apps cannot satisfy it.
+    /// No operation grant or production readiness follows from attachment.
+    pub fn attach_recovered_installation(
+        &mut self,
+        evidence: &[u8],
+        manifest: Manifest,
+        expected: &RegistrationView,
+    ) -> Result<RegistrationView, BootstrapError> {
+        if !self.has_recovered_installation(expected) {
+            return Err(BootstrapError::AuthorityUnavailable);
+        }
+        self.attach_installed_client(evidence, manifest, expected)
+    }
+
+    fn has_recovered_installation(&self, expected: &RegistrationView) -> bool {
+        self.task_journal.is_some()
+            && self.tasks.has_unique_recovered_history(
+                &expected.identity.tenant,
+                &expected.identity.client,
+                expected.deployment_revision,
+            )
+    }
+
     /// Switch to a newer exact registration verified by the existing install
     /// authority, without restarting this runtime or affecting other apps.
     /// A transition grants no operation and closes no external dispatch.
@@ -558,13 +583,7 @@ impl<'trust> LocalRuntime<'trust> {
         expected: &'app RegistrationView,
     ) -> Result<LocalClient<'run, 'trust, 'app>, BootstrapError> {
         let client = self.client_for_installed_deployment(manifest, evidence, expected)?;
-        let backed = client.runtime.task_journal.is_some()
-            && client.runtime.tasks.has_unique_recovered_history(
-                &expected.identity.tenant,
-                &expected.identity.client,
-                expected.deployment_revision,
-            );
-        if !backed {
+        if !client.runtime.has_recovered_installation(expected) {
             return Err(BootstrapError::AuthorityUnavailable);
         }
         Ok(client)

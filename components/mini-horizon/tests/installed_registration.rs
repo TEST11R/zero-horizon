@@ -372,7 +372,7 @@ fn recovered_installation_requires_one_exact_history_and_a_journal() {
         prepare_recovered_host(
             config,
             inputs(),
-            [history(pin.deployment_revision)],
+            [history(previous.deployment_revision)],
             &manifest,
             EVIDENCE,
             &previous,
@@ -400,6 +400,176 @@ fn recovered_installation_requires_one_exact_history_and_a_journal() {
             .registration(),
         Ok(pin)
     );
+}
+
+#[test]
+fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
+    use mini_horizon_v2::host_startup::{
+        HostStartupConfig, RecoveredHostInputs, prepare_recovered_host,
+    };
+    use mini_horizon_v2::recovery::RecoveryPublication;
+    use mini_horizon_v2::tasks::{
+        NativeTaskJournal, NativeTerminalOutcome, RestoredRequestKey, TaskJournalError,
+        confirm_request_history,
+    };
+
+    struct SharedAuthority {
+        first: RefCell<Option<RegistrationView>>,
+        second: RegistrationView,
+    }
+    impl AppVerifier for SharedAuthority {
+        fn verify(&self, evidence: &[u8], _: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+            match evidence {
+                EVIDENCE => self
+                    .first
+                    .borrow()
+                    .as_ref()
+                    .map(|record| record.identity.clone()),
+                OTHER_EVIDENCE => Some(self.second.identity.clone()),
+                _ => None,
+            }
+            .ok_or(BootstrapError::Denied)
+        }
+
+        fn installed_registration(
+            &self,
+            identity: &VerifiedApp,
+            _: &Manifest,
+        ) -> Result<RegistrationView, BootstrapError> {
+            if identity == &self.second.identity {
+                return Ok(self.second.clone());
+            }
+            self.first
+                .borrow()
+                .as_ref()
+                .filter(|record| &record.identity == identity)
+                .cloned()
+                .ok_or(BootstrapError::Denied)
+        }
+    }
+    struct UnusedJournal;
+    impl NativeTaskJournal for UnusedJournal {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("app recovery attempted to start a task");
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("app recovery attempted to finish a task");
+        }
+    }
+    let (_, first_manifest, first) = fixture();
+    let mut second_manifest = first_manifest.clone();
+    second_manifest.client.id = ClientId::new("lab.other").unwrap();
+    let mut second = first.clone();
+    second.identity.client = second_manifest.client.id.clone();
+    second.manifest_fingerprint = second_manifest.fingerprint().unwrap();
+    let authority = SharedAuthority {
+        first: RefCell::new(Some(first.clone())),
+        second: second.clone(),
+    };
+    let journal = UnusedJournal;
+    let config = HostStartupConfig::read(
+        &b"mini-horizon-host/1\ncpu_slots=1\nmemory_bytes=4096\nstorage_bytes=8192\n"[..],
+    )
+    .unwrap();
+    let at = RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    };
+    let history = |pin: &RegistrationView| {
+        let key = RestoredRequestKey {
+            tenant: pin.identity.tenant.clone(),
+            client: pin.identity.client.clone(),
+            deployment_revision: pin.deployment_revision,
+            request: NonZeroU64::MIN,
+        };
+        confirm_request_history(
+            (
+                &pin.identity.tenant,
+                &pin.identity.client,
+                pin.deployment_revision,
+            ),
+            at,
+            at,
+            at,
+            Ok([key]),
+        )
+        .unwrap()
+    };
+    let input = || RecoveredHostInputs {
+        verifier: &authority,
+        authority: &NoGrants,
+        journal: &journal,
+        task_limit: NonZeroUsize::MIN,
+    };
+    let mut missing = prepare_recovered_host(
+        config,
+        input(),
+        [history(&first)],
+        &first_manifest,
+        EVIDENCE,
+        &first,
+    )
+    .unwrap();
+    assert_eq!(
+        missing.attach_recovered_installation(OTHER_EVIDENCE, second_manifest.clone(), &second),
+        Err(BootstrapError::AuthorityUnavailable),
+    );
+    assert!(
+        missing
+            .client_for_recovered_installation(&first_manifest, EVIDENCE, &first)
+            .is_ok()
+    );
+
+    assert!(
+        missing
+            .client_for_installed_deployment(&second_manifest, OTHER_EVIDENCE, &second)
+            .is_err(),
+        "failed recovery must not create a local installed client"
+    );
+
+    let mut host = prepare_recovered_host(
+        config,
+        input(),
+        [history(&first), history(&second)],
+        &first_manifest,
+        EVIDENCE,
+        &first,
+    )
+    .unwrap();
+    assert_eq!(
+        host.attach_recovered_installation(EVIDENCE, second_manifest.clone(), &second),
+        Err(BootstrapError::Denied),
+    );
+    assert_eq!(
+        host.attach_recovered_installation(OTHER_EVIDENCE, second_manifest.clone(), &second),
+        Ok(second.clone()),
+    );
+    authority.first.replace(None);
+    assert!(matches!(
+        host.client_for_recovered_installation(&first_manifest, EVIDENCE, &first),
+        Err(BootstrapError::Denied)
+    ));
+    assert_eq!(
+        host.client_for_recovered_installation(&second_manifest, OTHER_EVIDENCE, &second)
+            .unwrap()
+            .registration(),
+        Ok(second),
+    );
+    assert_eq!(host.native_usage().active_reservations, 0);
 }
 
 #[test]
