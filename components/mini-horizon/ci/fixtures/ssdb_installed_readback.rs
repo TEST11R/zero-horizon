@@ -940,9 +940,12 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     restarted
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
-    let typed_request = |request: u64| {
-        // The harness chooses the fixture executable independently of
-        // its stdout. App bytes don't convey identity or installed authority.
+    let submit = |runtime: &mut LocalRuntime<'_>,
+                  expected: &RegistrationView,
+                  request: u64|
+     -> Result<Ticket, TaskError> {
+        // The harness chooses the fixture executable independently of its
+        // stdout. The command output supplies request data, not identity.
         let binary = std::env::var_os("V2_CHECKED_ADD_CLIENT_FIXTURE")
             .expect("runner must provide the compiled client fixture");
         let output = std::process::Command::new(binary)
@@ -952,35 +955,81 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             .expect("start separate SDK fixture process");
         assert!(output.status.success());
         assert!(output.stderr.is_empty());
-        CheckedAddRequest::decode(&output.stdout)
-            .unwrap()
-            .with_host_scope(&target, Instant::now() + Duration::from_secs(30))
+        let deadline = Instant::now() + Duration::from_secs(30);
+        #[cfg(target_os = "linux")]
+        {
+            use mini_horizon_v2::{
+                host_request::linux_peer::{
+                    submit_pilot_request, PilotSubmissionError, RecoveredPilotTarget,
+                },
+                host_startup::RecoveredAppInput,
+                native_host::connected_peer::ExpectedPeer,
+            };
+            use std::{io::Write, net::Shutdown, num::NonZeroU32, os::unix::net::UnixStream};
+            let nonzero_id = |name| {
+                std::env::var(name)
+                    .expect("file fixture runner supplies effective relay identity")
+                    .parse::<u32>()
+                    .map(NonZeroU32::new)
+                    .unwrap()
+            };
+            if let (Some(uid), Some(gid)) = (
+                nonzero_id("V2_FILE_FIXTURE_UID"),
+                nonzero_id("V2_FILE_FIXTURE_GID"),
+            ) {
+                // Exercise the bounded socket input without a listener. The
+                // peer is this trusted relay, not the child who produced bytes.
+                let (receive, mut relay) = UnixStream::pair().unwrap();
+                relay.write_all(&output.stdout).unwrap();
+                relay.shutdown(Shutdown::Write).unwrap();
+                let peer = ExpectedPeer {
+                    pid: NonZeroU32::new(std::process::id()).unwrap(),
+                    uid,
+                    gid,
+                };
+                let outcome = submit_pilot_request(
+                    runtime,
+                    receive,
+                    peer,
+                    RecoveredPilotTarget {
+                        app: RecoveredAppInput {
+                            manifest: &other_manifest,
+                            evidence: OTHER_MARKER,
+                            expected,
+                        },
+                        resource: &target,
+                        deadline,
+                    },
+                );
+                return match outcome {
+                    Ok(ticket) => Ok(ticket),
+                    Err(PilotSubmissionError::Task(error)) => Err(error),
+                    Err(error) => panic!("unexpected local relay refusal: {error:?}"),
+                };
+            }
+        }
+        runtime.submit_recovered_checked_add(
+            &other_manifest,
+            OTHER_MARKER,
+            expected,
+            CheckedAddRequest::decode(&output.stdout)
+                .unwrap()
+                .with_host_scope(&target, deadline),
+        )
     };
     for request in [4, 5] {
         assert!(matches!(
-            restarted.submit_recovered_checked_add(
-                &other_manifest,
-                OTHER_MARKER,
-                &other_pin,
-                typed_request(request),
-            ),
+            submit(&mut restarted, &other_pin, request),
             Err(TaskError::Conflict)
         ));
     }
     assert!(matches!(
-        restarted.submit_recovered_checked_add(
-            &other_manifest,
-            OTHER_MARKER,
-            &pin,
-            typed_request(6),
-        ),
+        submit(&mut restarted, &pin, 6),
         Err(TaskError::Binding(BindingError::Client(
             BootstrapError::Denied
         )))
     ));
-    let fresh = restarted
-        .submit_recovered_checked_add(&other_manifest, OTHER_MARKER, &other_pin, typed_request(6))
-        .unwrap();
+    let fresh = submit(&mut restarted, &other_pin, 6).unwrap();
     assert_eq!(journal.writes.get(), 3);
     assert_eq!(journal.completed.get(), 2);
     let result = restarted
@@ -994,7 +1043,24 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(repeated.result, Some(46));
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
-    let current = publication(recheck(&path, scope, &key));
+    drop(restarted);
+    let current = {
+        let flat = Flat::open_scoped(&path, scope, &key).unwrap();
+        for (request, marker) in [
+            (5, b"fixture-start-intent".as_slice()),
+            (6, b"fixture-terminal-marker".as_slice()),
+        ] {
+            let key = format!(
+                "fixture/start/{}/{}/{}/{}",
+                other_pin.identity.tenant.as_str(),
+                other_pin.identity.client.as_str(),
+                other_pin.deployment_revision,
+                request,
+            );
+            assert_eq!(flat.get(key.as_bytes()).unwrap().unwrap().value(), marker);
+        }
+        publication(stamp(scope, flat.generation()))
+    };
     assert!(current.generation > observed.generation);
     assert_eq!(
         inspect_joined_startup_recovery(&other_pin, Some(&plan), Some(&history), Some(current)),

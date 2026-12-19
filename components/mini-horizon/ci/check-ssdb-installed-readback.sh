@@ -51,6 +51,7 @@ for name in \
     native_installed_readback_public_adapter_denies_after_real_retirement \
     controller_withdrawal_survives_file_reopen_without_accepting_old_approval
 do
+    V2_FILE_FIXTURE_UID="$(id -u)" V2_FILE_FIXTURE_GID="$(id -g)" \
     V2_CHECKED_ADD_CLIENT_FIXTURE="$lab/horizon-target/debug/examples/checked_add_client_fixture" \
         "$binary" "$name" --exact > "$lab/test.log" 2>&1 || {
         cat "$lab/test.log" >&2
