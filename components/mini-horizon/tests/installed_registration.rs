@@ -240,6 +240,46 @@ fn installed_only_check_requires_current_authority_on_every_request() {
 }
 
 #[test]
+fn installed_request_client_rechecks_the_bound_deployment_when_used() {
+    let (authority, manifest, current) = fixture();
+    let grants = ConfiguredGrants(Cell::new(true));
+    let mut runtime = LocalRuntime::new(&authority, &grants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    configure_native(&mut runtime, &manifest, &current.identity.tenant);
+    runtime
+        .attach_installed_client(EVIDENCE, manifest.clone(), &current)
+        .unwrap();
+    let mut client = runtime
+        .client_for_installed_deployment(&manifest, EVIDENCE, &current)
+        .unwrap();
+    let requirement = &manifest.requirements[0];
+    let bind = || BindRequest {
+        capability: &requirement.capability,
+        operation: requirement.operations.first().unwrap(),
+    };
+    let binding = client.bind(bind()).unwrap();
+    let ticket = client
+        .submit(
+            binding,
+            NonZeroU64::MIN,
+            CheckedAdd { left: 1, right: 2 },
+            Instant::now() + Duration::from_secs(30),
+        )
+        .unwrap();
+    assert_eq!(client.snapshot(&ticket).unwrap().state, TaskState::Queued);
+    let mut replacement = current.clone();
+    replacement.deployment_revision = NonZeroU64::new(8).unwrap();
+    authority.current.replace(Some(replacement));
+    assert_eq!(client.registration(), Err(BootstrapError::Denied));
+    assert!(matches!(
+        client.bind(bind()),
+        Err(BindingError::Client(BootstrapError::Denied))
+    ));
+    let denied = TaskError::Binding(BindingError::Client(BootstrapError::Denied));
+    assert_eq!(client.snapshot(&ticket), Err(denied));
+    assert_eq!(client.cancel(&ticket), Err(denied));
+}
+
+#[test]
 fn installed_registration_does_not_grant_operations() {
     let (authority, manifest, current) = fixture();
     let mut runtime =

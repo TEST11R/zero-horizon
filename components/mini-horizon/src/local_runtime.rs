@@ -8,7 +8,7 @@ use crate::bindings::{
 };
 use crate::bootstrap::{
     AppVerifier, ApplicationClients, BootstrapError, ClientState, DeploymentView, Manifest, Plan,
-    PlanState, RegistrationView, RetirementReceipt,
+    PlanState, RegistrationView, RetirementReceipt, VerifiedApp,
 };
 use crate::contracts::{CapabilityId, OperationId, ProviderDescriptor, ProviderId, TenantId};
 use crate::native_host::{HostCapacity, HostUsage, NativeHost};
@@ -155,10 +155,41 @@ impl PreparedResourceBindings {
     }
 }
 
+struct InstalledProof<'trust, 'app> {
+    verifier: &'trust dyn AppVerifier,
+    expected: &'app RegistrationView,
+}
+
+impl AppVerifier for InstalledProof<'_, '_> {
+    fn verify(&self, evidence: &[u8], manifest: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+        let verified = self.verifier.verify(evidence, manifest)?;
+        if verified != self.expected.identity {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(verified)
+    }
+
+    fn installed_registration(
+        &self,
+        identity: &VerifiedApp,
+        manifest: &Manifest,
+    ) -> Result<RegistrationView, BootstrapError> {
+        if identity != &self.expected.identity {
+            return Err(BootstrapError::Denied);
+        }
+        let installed = self.verifier.installed_registration(identity, manifest)?;
+        if &installed != self.expected {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(installed)
+    }
+}
+
 pub struct LocalClient<'run, 'trust, 'app> {
     runtime: &'run mut LocalRuntime<'trust>,
     manifest: &'app Manifest,
     evidence: &'app [u8],
+    installed: Option<InstalledProof<'trust, 'app>>,
 }
 
 impl<'trust> LocalRuntime<'trust> {
@@ -459,6 +490,7 @@ impl<'trust> LocalRuntime<'trust> {
             runtime: self,
             manifest,
             evidence,
+            installed: None,
         })
     }
 
@@ -483,6 +515,28 @@ impl<'trust> LocalRuntime<'trust> {
         Ok(())
     }
 
+    /// Pin an authenticated request to an independently sourced installed
+    /// deployment. Every client operation still checks app proof, installed
+    /// revision, and applicable grants. This is not an authenticated transport.
+    pub fn client_for_installed_deployment<'run, 'app>(
+        &'run mut self,
+        manifest: &'app Manifest,
+        evidence: &'app [u8],
+        expected: &'app RegistrationView,
+    ) -> Result<LocalClient<'run, 'trust, 'app>, BootstrapError> {
+        self.check_installed_deployment(manifest, evidence, expected)?;
+        let installed = InstalledProof {
+            verifier: self.verifier,
+            expected,
+        };
+        Ok(LocalClient {
+            runtime: self,
+            manifest,
+            evidence,
+            installed: Some(installed),
+        })
+    }
+
     /// Open a local client only for this independently authenticated
     /// deployment pin. An identical manifest reinstalled at a new revision
     /// does not match. This does not grant any operation or resource access.
@@ -502,6 +556,7 @@ impl<'trust> LocalRuntime<'trust> {
             runtime: self,
             manifest,
             evidence,
+            installed: None,
         })
     }
 
@@ -750,15 +805,28 @@ impl<'trust> LocalRuntime<'trust> {
         resource: Option<&ResourceScope>,
         call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R,
     ) -> R {
-        let access = Access {
-            bindings: &self.bindings,
-            clients: &self.clients,
-            catalogues: &self.catalogues,
-            app: AppContext {
+        self.with_task_context(
+            AppContext {
                 manifest,
                 evidence,
                 verifier: Some(self.verifier),
             },
+            resource,
+            call,
+        )
+    }
+
+    fn with_task_context<R>(
+        &mut self,
+        app: AppContext<'_>,
+        resource: Option<&ResourceScope>,
+        call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R,
+    ) -> R {
+        let access = Access {
+            bindings: &self.bindings,
+            clients: &self.clients,
+            catalogues: &self.catalogues,
+            app,
             authority: Some(self.authority),
             resource,
         };
@@ -767,11 +835,19 @@ impl<'trust> LocalRuntime<'trust> {
 }
 
 impl LocalClient<'_, '_, '_> {
+    fn verifier(&self) -> &dyn AppVerifier {
+        if let Some(verifier) = &self.installed {
+            verifier
+        } else {
+            self.runtime.verifier
+        }
+    }
+
     fn context(&self) -> AppContext<'_> {
         AppContext {
             manifest: self.manifest,
             evidence: self.evidence,
-            verifier: Some(self.runtime.verifier),
+            verifier: Some(self.verifier()),
         }
     }
 
@@ -779,7 +855,7 @@ impl LocalClient<'_, '_, '_> {
     pub fn registration(&self) -> Result<RegistrationView, BootstrapError> {
         self.runtime.clients.registration(
             &self.runtime.catalogues,
-            Some(self.runtime.verifier),
+            Some(self.verifier()),
             self.evidence,
             self.manifest,
         )
@@ -788,7 +864,7 @@ impl LocalClient<'_, '_, '_> {
     pub fn plan(&self) -> Result<Plan, BootstrapError> {
         self.runtime.clients.plan(
             &self.runtime.catalogues,
-            Some(self.runtime.verifier),
+            Some(self.verifier()),
             self.evidence,
             self.manifest,
         )
@@ -953,8 +1029,27 @@ impl LocalClient<'_, '_, '_> {
     }
 
     fn with_queue<R>(&mut self, call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R) -> R {
-        self.runtime
-            .with_task_access(self.manifest, self.evidence, None, call)
+        self.with_queue_for(None, call)
+    }
+
+    fn with_queue_for<R>(
+        &mut self,
+        resource: Option<&ResourceScope>,
+        call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R,
+    ) -> R {
+        let verifier: &dyn AppVerifier = match &self.installed {
+            Some(verifier) => verifier,
+            None => self.runtime.verifier,
+        };
+        self.runtime.with_task_context(
+            AppContext {
+                manifest: self.manifest,
+                evidence: self.evidence,
+                verifier: Some(verifier),
+            },
+            resource,
+            call,
+        )
     }
 
     pub fn submit(
@@ -999,12 +1094,9 @@ impl LocalClient<'_, '_, '_> {
         input: CheckedAdd,
         deadline: Instant,
     ) -> Result<Ticket, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.submit(access, binding, idempotency, input, deadline),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.submit(access, binding, idempotency, input, deadline)
+        })
     }
 
     /// Obtain only a finished scoped read through fresh app and grant checks.
@@ -1024,12 +1116,9 @@ impl LocalClient<'_, '_, '_> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<Option<NativeSnapshotResult>, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.snapshot_output(access, ticket),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.snapshot_output(access, ticket)
+        })
     }
 
     pub fn snapshot_for_resource(
@@ -1037,12 +1126,9 @@ impl LocalClient<'_, '_, '_> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<TaskSnapshot, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.snapshot(access, ticket),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.snapshot(access, ticket)
+        })
     }
 
     pub fn progress_since_for_resource(
@@ -1051,12 +1137,9 @@ impl LocalClient<'_, '_, '_> {
         ticket: &Ticket,
         after_revision: u64,
     ) -> Result<TaskProgress, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.progress_since(access, ticket, after_revision),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.progress_since(access, ticket, after_revision)
+        })
     }
 
     pub fn cancel_for_resource(
@@ -1064,12 +1147,7 @@ impl LocalClient<'_, '_, '_> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<(), TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.cancel(access, ticket),
-        )
+        self.with_queue_for(Some(resource), |queue, access| queue.cancel(access, ticket))
     }
 
     pub fn cancel(&mut self, ticket: &Ticket) -> Result<(), TaskError> {
