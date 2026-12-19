@@ -107,3 +107,10 @@ A successful check assembles the native reservation host and reports
 `service_started=false`. It does not enroll an application, check persistence,
 start a service, or qualify a release artifact. The binary does not accept a
 serve mode until real application authority and durable startup are composed.
+
+Trusted embeddings can separately use `inspect_startup_recovery` to report
+custody work visible in a recovery plan. A missing read and a plan with no
+visible records are distinct. Orphaned dispatches, uncertain outcomes, queued
+rows without a new fence, and terminal rows that must be retained are all
+reported separately. This diagnostic does not authenticate a snapshot,
+restore a queue, or permit a service to accept work.
