@@ -1293,17 +1293,81 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
 
     // The reconstructed runtime has durable completion markers, not result
     // bytes from the old process. A genuinely new request can still run.
-    let new_request = submit(&mut reopened, &other_pin, 7).unwrap();
-    let new_result = reopened
-        .drive_recovered_installed_task(
-            &other_manifest,
-            OTHER_MARKER,
-            &other_pin,
-            &target,
-            &new_request,
-        )
-        .unwrap();
-    assert_eq!(new_result.result, Some(47));
+    #[cfg(target_os = "linux")]
+    let connected_result = {
+        use mini_horizon_v2::{
+            host_request::{
+                linux_client::send_checked_add,
+                linux_peer::{admit_pilot_reply, RecoveredPilotTarget},
+            },
+            host_startup::RecoveredAppInput,
+            native_host::connected_peer::ExpectedPeer,
+        };
+        use std::{num::NonZeroU32, os::unix::net::UnixStream};
+        let nonroot_id = |name| NonZeroU32::new(std::env::var(name).unwrap().parse().unwrap());
+        if let (Some(uid), Some(gid)) = (
+            nonroot_id("V2_FILE_FIXTURE_UID"),
+            nonroot_id("V2_FILE_FIXTURE_GID"),
+        ) {
+            let peer = || ExpectedPeer {
+                pid: NonZeroU32::new(std::process::id()).unwrap(),
+                uid,
+                gid,
+            };
+            let (server, sdk) = UnixStream::pair().unwrap();
+            let request = CheckedAddRequest {
+                request_id: nz(7),
+                operands: CheckedAdd { left: 7, right: 40 },
+            };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let caller = send_checked_add(sdk, peer(), request, deadline).unwrap();
+            let pending = admit_pilot_reply(
+                &mut reopened,
+                server,
+                peer(),
+                RecoveredPilotTarget {
+                    app: RecoveredAppInput {
+                        manifest: &other_manifest,
+                        evidence: OTHER_MARKER,
+                        expected: &other_pin,
+                    },
+                    resource: &target,
+                    deadline,
+                },
+            )
+            .unwrap();
+            assert_eq!(journal.writes.get(), 4);
+            assert_eq!(journal.completed.get(), 3);
+            pending.complete_and_reply(&mut reopened).unwrap();
+            let flat = Flat::open_scoped(&path, scope, &key).unwrap();
+            assert_eq!(
+                flat.get(row_key(7).as_bytes()).unwrap().unwrap().value(),
+                b"fixture-terminal-marker"
+            );
+            assert!(publication(stamp(scope, flat.generation())).generation > current.generation);
+            drop(flat);
+            Some(caller.receive().unwrap().value)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let connected_result: Option<u64> = None;
+    let new_result = connected_result.unwrap_or_else(|| {
+        let new_request = submit(&mut reopened, &other_pin, 7).unwrap();
+        reopened
+            .drive_recovered_installed_task(
+                &other_manifest,
+                OTHER_MARKER,
+                &other_pin,
+                &target,
+                &new_request,
+            )
+            .unwrap()
+            .result
+            .unwrap()
+    });
+    assert_eq!(new_result, 47);
     let after_new = publication(recheck(&path, scope, &key));
     // Even with a fresh completed task in the same app and resource,
     // the old ticket may not resolve against this runtime's task table.
