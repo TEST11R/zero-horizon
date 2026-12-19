@@ -909,3 +909,146 @@ fn checked_prepared_resource_handoff_denies_scope_drift_and_never_revives_consum
     assert!(take(&mut prepare(), &resource).is_ok());
     assert_eq!(runtime.native_usage(), before);
 }
+
+#[test]
+fn typed_provider_status_can_deny_but_cannot_restore_or_qualify_an_installed_route() {
+    use mini_horizon_v2::{
+        bindings::{ResourceScope, Scope},
+        contracts::AppResourceId,
+        provider_wire::Health,
+    };
+
+    struct ScopedGrant(ResourceScope);
+    impl OperationAuthority for ScopedGrant {
+        fn grant_revision(&self, _: &Scope) -> Result<NonZeroU64, BindingError> {
+            panic!("resource authority must not fall back to an app-wide grant")
+        }
+        fn resource_grant_revision(&self, scope: &Scope) -> Result<NonZeroU64, BindingError> {
+            if scope.resource.as_ref() == Some(&self.0)
+                && scope.tenant.as_str() == "lab.tenant"
+                && scope.client.as_str() == "lab.terminal"
+                && scope.provider.as_str() == "arcum.host.native"
+                && scope.capability.as_str() == "arcum.host.arithmetic"
+                && scope.operation.as_str() == "checked-add"
+                && scope.provider_generation == NonZeroU64::new(2).unwrap()
+            {
+                Ok(NonZeroU64::MIN)
+            } else {
+                Err(BindingError::Denied)
+            }
+        }
+    }
+
+    let (authority, manifest, pin) = fixture();
+    let tenant = &pin.identity.tenant;
+    let provider = ProviderId::new("arcum.host.native").unwrap();
+    let enabled = NonZeroU64::new(2).unwrap();
+    let requirement = &manifest.requirements[0];
+    let operation = requirement.operations.first().unwrap();
+    let request = || BindRequest {
+        capability: &requirement.capability,
+        operation,
+    };
+    let resource = ResourceScope {
+        id: AppResourceId::new("lab.fixture-counter").unwrap(),
+        generation: NonZeroU64::MIN,
+    };
+    let grants = ScopedGrant(resource.clone());
+    let mut runtime = LocalRuntime::new(&authority, &grants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    configure_native(&mut runtime, &manifest, tenant);
+    runtime
+        .configure()
+        .1
+        .require_resource(tenant, &requirement.capability, operation)
+        .unwrap();
+    runtime
+        .attach_installed_client(EVIDENCE, manifest.clone(), &pin)
+        .unwrap();
+    let queued = {
+        let mut client = runtime
+            .client_for_pinned_deployment(&manifest, EVIDENCE, &pin)
+            .unwrap();
+        let handle = client.bind_resource(request(), resource.clone()).unwrap();
+        client
+            .submit_for_resource(
+                &resource,
+                handle,
+                NonZeroU64::MIN,
+                CheckedAdd { left: 40, right: 2 },
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        runtime.observe_reported_provider_status(tenant, &provider, enabled, Health::Unhealthy),
+        Ok(true)
+    );
+    assert_eq!(
+        runtime.observe_reported_provider_status(tenant, &provider, enabled, Health::Healthy),
+        Ok(false)
+    );
+    let client = runtime
+        .client_for_pinned_deployment(&manifest, EVIDENCE, &pin)
+        .unwrap();
+    assert_eq!(client.registration().unwrap(), pin);
+    assert!(matches!(
+        client.bind_resource(request(), resource.clone()),
+        Err(BindingError::Denied)
+    ));
+    assert!(matches!(
+        runtime.start_native_for_resource(&manifest, EVIDENCE, &resource, &queued),
+        Err(TaskError::Binding(BindingError::Unqualified))
+    ));
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+
+    // Separate trusted observation, not a package self-report, restores
+    // current transient health without minting another binding or grant.
+    let restored = runtime
+        .observe_provider_health(tenant, &provider, enabled, true, true)
+        .unwrap();
+    assert!(!restored.disabled_by_observation);
+    let Start::Started(attempt) = runtime
+        .start_native_for_resource(&manifest, EVIDENCE, &resource, &queued)
+        .unwrap()
+    else {
+        panic!("a separately host-qualified current provider may serve");
+    };
+    assert_eq!(
+        runtime.finish_native_for_resource(&manifest, EVIDENCE, &resource, &attempt),
+        Ok(TaskState::Completed)
+    );
+
+    // The independent qualification decision fences the generation. Both
+    // old positive reports and new-generation self-reports cannot enable it.
+    let revoked = runtime
+        .observe_provider_health(tenant, &provider, enabled, true, false)
+        .unwrap();
+    assert!(revoked.disabled_by_observation);
+    assert_eq!(
+        runtime.observe_reported_provider_status(tenant, &provider, enabled, Health::Healthy),
+        Err(BindingError::Stale)
+    );
+    assert_eq!(
+        runtime.observe_reported_provider_status(
+            tenant,
+            &provider,
+            revoked.provider_generation,
+            Health::Healthy
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        runtime.configure().1.transition(
+            tenant,
+            &provider,
+            revoked.provider_generation,
+            ProviderState::Enabled
+        ),
+        Err(BindingError::Unqualified)
+    );
+    let client = runtime
+        .client_for_pinned_deployment(&manifest, EVIDENCE, &pin)
+        .unwrap();
+    assert_eq!(client.registration().unwrap(), pin);
+    assert!(client.bind_resource(request(), resource).is_err());
+}

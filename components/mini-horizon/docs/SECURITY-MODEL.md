@@ -49,6 +49,16 @@ Store references to secrets, not plaintext values, in descriptors/manifests. Res
 
 Deny execution if identity is invalid, grant expired/revoked, binding generation stale, provider unqualified/unhealthy, policy stale, resource quota exceeded, required dependency unavailable, destination authorization missing, transport profile downgraded, or audit durability required but unavailable.
 
+A provider health reply is only a status report. Only the trusted host
+embedding may map an authenticated, still-current supervised peer and stage
+to that provider's exact runtime generation before calling
+`LocalRuntime::observe_reported_provider_status`. Do not expose this method as
+an app endpoint or accept app-supplied provider coordinates. An unhealthy
+report can withdraw availability; a healthy report cannot restore it,
+qualify, enable, or grant any operation. Restoration or qualification is a
+separate trusted policy observation. Neither observation proves process
+termination or external closure.
+
 Control-plane outage policy must be explicit per operation. Cached metadata may support read-only discovery, but must not silently extend an expired grant or freshness window.
 
 ## 7. Workforce trust boundary

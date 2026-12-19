@@ -199,6 +199,24 @@ impl<'trust> LocalRuntime<'trust> {
         (&mut self.catalogues, &mut self.bindings)
     }
 
+    /// Apply availability withdrawal only, after the trusted embedding
+    /// authenticated the peer and mapped its report to the exact current
+    /// staged provider/generation. No app, socket peer, or raw health frame
+    /// can select these coordinates. Healthy reports are no-ops, even
+    /// after a transient failure; only separate trusted observations may
+    /// restore availability. The boolean reports a change to availability,
+    /// not activation, qualification, or external process shutdown.
+    pub fn observe_reported_provider_status(
+        &mut self,
+        tenant: &TenantId,
+        provider: &ProviderId,
+        expected_generation: NonZeroU64,
+        health: crate::provider_wire::Health,
+    ) -> Result<bool, BindingError> {
+        self.bindings
+            .observe_reported_status(tenant, provider, expected_generation, health)
+    }
+
     /// Record a trusted health/qualification observation for this exact
     /// generation. Losing qualification while enabled or draining disables
     /// the provider and cleans up local work in the same call. A positive
