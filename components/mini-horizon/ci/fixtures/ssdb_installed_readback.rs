@@ -942,11 +942,78 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
 
 #[test]
 fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
+    use mini_horizon_v2::bootstrap::{
+        InstalledRegistrationSource, NativeInstalledObservation, NativeInstalledReader,
+        NativeInstalledRegistrationSource, ProtectedInstalledPin, ProtectedInstalledPins,
+    };
     use mini_horizon_v2::{
         bootstrap::{BootstrapError, InstalledReadScope},
         install_approval::{InstallApproval, InstallApprovalError},
     };
-    use std::time::{Duration, Instant};
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+
+    type Storage<'a> = (&'a Path, Scope, &'a FlatKey);
+
+    struct ControllerSource<'a> {
+        store: Storage<'a>,
+        record_key: &'a [u8],
+        registration: &'a RegistrationView,
+        floor: InstalledPublication,
+        current_revision: Cell<NonZeroU64>,
+    }
+
+    impl ProtectedInstalledPins for ControllerSource<'_> {
+        fn lookup(
+            &self,
+            scope: &InstalledReadScope<'_>,
+        ) -> Result<ProtectedInstalledPin, BootstrapError> {
+            let (path, storage_scope, key) = self.store;
+            let flat = Flat::open_scoped(path, storage_scope, key)
+                .map_err(|_| BootstrapError::AuthorityUnavailable)?;
+            let row = flat
+                .get(self.record_key)
+                .map_err(|_| BootstrapError::AuthorityUnavailable)?
+                .ok_or(BootstrapError::Denied)?;
+            InstallApproval::reopen_record(
+                row.value(),
+                self.current_revision.get(),
+                self.registration.clone(),
+                self.floor,
+            )
+            .map_err(|_| BootstrapError::Denied)?
+            .pin(scope, scope.deadline)
+        }
+    }
+
+    struct NativeSource<'a>(Storage<'a>);
+
+    impl NativeInstalledReader for NativeSource<'_> {
+        fn read(
+            &self,
+            scope: &InstalledReadScope<'_>,
+            pin: &ProtectedInstalledPin,
+        ) -> Result<NativeInstalledObservation, BootstrapError> {
+            let (path, storage_scope, key) = self.0;
+            let active =
+                read(path, storage_scope, key, &pin.registration).ok_or(BootstrapError::Denied)?;
+            Ok(NativeInstalledObservation {
+                row: active,
+                valid_until: scope.deadline,
+            })
+        }
+
+        fn recheck(
+            &self,
+            _: &InstalledReadScope<'_>,
+            _: &ProtectedInstalledPin,
+        ) -> Result<InstalledPublication, BootstrapError> {
+            let (path, storage_scope, key) = self.0;
+            Ok(recheck(path, storage_scope, key))
+        }
+    }
 
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("controller-approvals");
@@ -958,14 +1025,32 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     let key = FlatKey::generate().unwrap();
     provision(&path, identity, &key).unwrap();
     let registration = registration();
-    // Distinct fixture application store coordinates. A controller row
-    // cannot provide its own approval floor just by being read.
-    let floor = InstalledPublication {
+    let app_path = temp.path().join("installed-apps");
+    let app_identity = Identity {
         building: [61; 16],
-        rack: [62; 16],
-        epoch: nz(1),
-        generation: nz(4),
+        flat: [62; 16],
     };
+    let app_scope = Scope::initial(app_identity);
+    let app_key = FlatKey::generate().unwrap();
+    provision(&app_path, app_identity, &app_key).unwrap();
+    assert_eq!(
+        commit_once(
+            &app_path,
+            app_scope,
+            &app_key,
+            RequestId([11; 16]),
+            &[Mutation::CompareAndSet {
+                key: KEY,
+                expected_version: None,
+                value: &fixture_body(&registration, 1),
+            }]
+        )
+        .unwrap(),
+        1,
+    );
+    // Dedicated controller and app stores have separate paths, identities
+    // and keys. The fixture independently fixes their approved checkpoints.
+    let floor = recheck(&app_path, app_scope, &app_key);
     let approval = InstallApproval::initial(registration.clone(), floor).unwrap();
     let active = approval.encode_record();
     let row = b"controller/fixture.tenant/fixture.app";
@@ -984,6 +1069,26 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         .unwrap(),
         1,
     );
+    let controller = ControllerSource {
+        store: (&path, scope, &key),
+        record_key: row,
+        registration: &registration,
+        floor,
+        current_revision: Cell::new(nz(1)),
+    };
+    let native = NativeSource((&app_path, app_scope, &app_key));
+    let combined = NativeInstalledRegistrationSource::new(&controller, &native);
+    let read_scope = || InstalledReadScope {
+        identity: &registration.identity,
+        manifest_version: registration.manifest_version,
+        manifest_fingerprint: registration.manifest_fingerprint,
+        deadline: Instant::now() + Duration::from_secs(2),
+    };
+    assert_eq!(
+        combined.read_active(read_scope()).unwrap().registration,
+        registration
+    );
+
     let withdrawn = approval.withdraw(nz(1)).unwrap();
     let retired = withdrawn.encode_record();
     assert_eq!(
@@ -1013,6 +1118,19 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         }]
     )
     .is_err());
+    controller.current_revision.set(nz(2));
+    assert_eq!(
+        read(&app_path, app_scope, &app_key, &registration)
+            .unwrap()
+            .state,
+        InstalledRowState::Active,
+    );
+    assert_eq!(recheck(&app_path, app_scope, &app_key), floor);
+    assert!(matches!(
+        combined.read_active(read_scope()),
+        Err(BootstrapError::Denied)
+    ));
+
     let disk = {
         let file = Flat::open_scoped(&path, scope, &key).unwrap();
         assert_eq!(file.generation(), 2);
