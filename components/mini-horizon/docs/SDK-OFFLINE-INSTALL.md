@@ -159,3 +159,12 @@ pinned bytes; a config-only difference is allowed. The tool verifies both
 and rechecks the current reference before publishing the inactive copy.
 The receipt records this explicit preparation intent, not a rollback
 decision, evidence of what is actively serving, or release approval.
+
+For local host-binary reproducibility evidence, run
+`sh ci/check-reproducible.sh` with the pinned Rust 1.85 toolchain and populated
+offline Cargo cache on supported Linux. In two fresh source/build directories
+it checks the copied input inventory before and after building and compares the
+release host binary, library and provider example byte for byte. Both host ELF
+headers must match the native Rust target. The output records the target and
+input/artifact digests. It does not execute the host or example, sign anything,
+attest a source revision, or establish cross-toolchain or service readiness.
