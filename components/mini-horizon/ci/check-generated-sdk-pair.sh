@@ -1,5 +1,5 @@
 #!/bin/sh
-# In-process fixture only. Use the exact disposable SDK installed by its qualification runner.
+# Use the exact disposable SDK installed by its qualification runner.
 set -eu
 [ "$#" -eq 1 ] || { echo 'Usage: check-generated-sdk-pair.sh INSTALLED_SDK' >&2; exit 2; }
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -10,7 +10,12 @@ for app in first second; do
     python3 "$root/tools/create_client_app.py" --name "$app app" --slug "$app-app" \
         --publisher fixture.publisher --app-id "fixture.$app" --version 1.0.0 \
         --output "$lab/$app" --sdk-path "$sdk"
+    cp "$root/ci/fixtures/generated_sdk_local_call.rs" "$lab/$app/src/fixture_local_call.rs"
+    printf '\n#[cfg(target_os = "linux")]\npub mod fixture_local_call;\n' >> "$lab/$app/src/lib.rs"
 done
+V2_GENERATED_FIXTURE_UID=$(id -u)
+V2_GENERATED_FIXTURE_GID=$(id -g)
+export V2_GENERATED_FIXTURE_UID V2_GENERATED_FIXTURE_GID
 export V2_PAIR_SDK="$sdk"
 (cd "$lab" && python3 - <<'PY'
 import json

@@ -220,3 +220,75 @@ fn generated_apps_use_one_installed_sdk_without_sharing_authority() {
         Ok((TaskState::Completed, Some(42)))
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn generated_apps_call_through_the_installed_linux_sdk() {
+    use mini_horizon_v2::{
+        host_request::{CheckedAddReply, CheckedAddRequest, CHECKED_ADD_REQUEST_BYTES},
+        native_host::connected_peer::ExpectedPeer,
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+
+    let nonroot_id = |name| NonZeroU32::new(std::env::var(name).unwrap().parse().unwrap());
+    let (Some(uid), Some(gid)) = (
+        nonroot_id("V2_GENERATED_FIXTURE_UID"),
+        nonroot_id("V2_GENERATED_FIXTURE_GID"),
+    ) else {
+        eprintln!("connected SDK test requires an unprivileged fixture owner");
+        return;
+    };
+    let peer = || ExpectedPeer {
+        pid: NonZeroU32::new(std::process::id()).unwrap(),
+        uid,
+        gid,
+    };
+    let (first_server, first_stream) = UnixStream::pair().unwrap();
+    let (second_server, second_stream) = UnixStream::pair().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let id = NonZeroU64::MIN;
+    let first = first_app::fixture_local_call::submit(
+        first_stream,
+        peer(),
+        id,
+        CheckedAdd { left: 6, right: 7 },
+        deadline,
+    )
+    .unwrap();
+    let second = second_app::fixture_local_call::submit(
+        second_stream,
+        peer(),
+        id,
+        CheckedAdd {
+            left: 20,
+            right: 22,
+        },
+        deadline,
+    )
+    .unwrap();
+    // The host runtime and journal are qualified separately. Here an
+    // in-process fixture verifies the installed wire API in both directions.
+    for mut server in [second_server, first_server] {
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut bytes = [0; CHECKED_ADD_REQUEST_BYTES];
+        server.read_exact(&mut bytes).unwrap();
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        let request = CheckedAddRequest::decode(&bytes).unwrap();
+        let reply = CheckedAddReply {
+            request_id: request.request_id,
+            value: request
+                .operands
+                .left
+                .checked_add(request.operands.right)
+                .unwrap(),
+        };
+        server.write_all(&reply.encode()).unwrap();
+    }
+    assert_eq!(first.receive().unwrap().value, 13);
+    assert_eq!(second.receive().unwrap().value, 42);
+}
