@@ -56,3 +56,19 @@ and installed seccomp. The guest-only broker test waives only the outer
 nested-hypervisor availability gate; the in-guest security primitives remain
 required. Durable lease expiry/revocation, generation persistence, owner
 death/restart and outer-host attestation remain open.
+
+## CP-038 durable seal-generation gate
+
+The broker now seeds the supervisor-lease authority's highest generation from
+the local seal-recovery journal before listening. It requires a fresh signed
+lease for the next generation when a prior PREPARING/ARMING/ARMED record is
+found. That proof is required to mark the previous generation RECOVERED,
+start the next generation and authorize the pending TASK_STORAGE supervisor.
+The BPF group-budget generation is synchronized before enrolment and arm.
+
+This persists seal generations across broker process restart as long as the
+local journal is preserved and trusted. The file is not a hardware monotonic
+counter or cryptographically authenticated against host root; rollback or
+replacement by a sufficiently privileged operator remains possible. Durable
+per-reconnect lease generation, expiry/revocation and owner-death cleanup
+remain open.

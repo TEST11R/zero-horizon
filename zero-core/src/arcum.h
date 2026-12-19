@@ -297,6 +297,9 @@ int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 /* Retains a duplicate pidfd and binds the protected TGID to that stable task identity. */
 int arcum_seal_add_pidfd(int pidfd);
+/* Synchronize the single pre-enrollment BPF group budget to the durable
+ * broker-session generation. Owner thread only; must precede add_pidfd/arm. */
+int arcum_seal_set_group_generation(uint64_t generation);
 /* Promote a pending pre-enrolled task to supervisor only after the broker
  * verifies the owner's signed session lease. Caller is the original seal
  * owner thread; subject must resolve to the retained pidfd identity. */

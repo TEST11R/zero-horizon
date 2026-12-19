@@ -332,7 +332,8 @@ for required in (
     "--e2e-production-test daemon",
     "--e2e-roundtrip",
     "auth-unlock",
-    "ZH037_OWNER_BROKER_FULL_E2E_PASS",
+    "ZH038_OWNER_BROKER_RECOVERY_E2E_PASS",
+    "ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS",
     "BPF LSM hooks loaded and pinned (14 links)",
     "enforcing profile verified",
     "filesystem restricted",
@@ -341,4 +342,106 @@ for required in (
     if required not in runner:
         raise SystemExit(f"FAIL CP037 e2e runner missing {required}")
 
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, full broker-owner E2E source/runner, BTF, task_kill and AArch64 blindfold checks pass")
+# CP038: recovery journal is a pre-listen, owner-proof-gated broker state
+# machine and the selected durable generation is shared with BPF TASK_STORAGE.
+recovery_header = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.h").read_text(encoding="utf-8")
+recovery_source = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.c").read_text(encoding="utf-8")
+seal_header = (Path(__file__).resolve().parents[1] / "src" / "arcum.h").read_text(encoding="utf-8")
+for required in (
+    "ARCUM_RECOVERY_PREPARING",
+    "ARCUM_RECOVERY_ARMING",
+    "ARCUM_RECOVERY_ARMED",
+    "ARCUM_RECOVERY_RECOVERED",
+    "arcum_seal_recovery_read",
+    "arcum_seal_recovery_complete",
+    "arcum_seal_recovery_mark_arming",
+    "arcum_seal_recovery_mark_armed",
+):
+    if required not in recovery_header:
+        raise SystemExit(f"FAIL CP038 recovery journal API missing {required}")
+for required in (
+    "arcum_seal_recovery_read(",
+    "arcum_seal_recovery_begin(",
+    "arcum_seal_recovery_complete(",
+    "arcum_seal_recovery_mark_arming(",
+    "arcum_seal_recovery_mark_armed(",
+    "ch->supervisor_lease_verified",
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP038 broker recovery integration missing {required}")
+recovery_helper_start = broker.find("static int production_recovery_prepare(")
+recovery_helper_end = broker.find("static int production_arm_after_owner_lease(", recovery_helper_start)
+recovery_helper = broker[recovery_helper_start:recovery_helper_end]
+if not (0 <= recovery_helper.find("arcum_seal_recovery_read(") <
+        recovery_helper.find("arcum_seal_recovery_begin(")):
+    raise SystemExit("FAIL clean/recovered broker boot must begin a durable recovery generation")
+if "g_recovery_owner_proof_required = 1" not in recovery_helper:
+    raise SystemExit("FAIL interrupted PREPARING/ARMING/ARMED states must require owner proof")
+arm_start = broker.find("static int production_arm_after_owner_lease(")
+arm_end = broker.find("/* One accepted production connection.", arm_start)
+arm = broker[arm_start:arm_end]
+for required in (
+    "ch->supervisor_generation != g_recovery_generation",
+    "arcum_seal_recovery_complete(g_runtime",
+    "arcum_seal_recovery_begin(g_runtime, g_recovery_generation)",
+    "arcum_seal_recovery_mark_arming(g_runtime",
+    "arcum_seal_authorize_supervisor(",
+    "arcum_seal_arm()",
+    "arcum_seal_recovery_mark_armed(g_runtime",
+):
+    if required not in arm:
+        raise SystemExit(f"FAIL CP038 recovery transition missing {required}")
+if not (0 <= arm.find("arcum_seal_recovery_complete(") <
+        arm.find("arcum_seal_recovery_begin(") <
+        arm.find("arcum_seal_recovery_mark_arming(") <
+        arm.find("arcum_seal_authorize_supervisor(") <
+        arm.find("arcum_seal_arm()") <
+        arm.find("arcum_seal_recovery_mark_armed(")):
+    raise SystemExit("FAIL recovery owner-proof / generation / arm transition order")
+if not (0 <= startup.find("production_recovery_prepare()") <
+        startup.find("int srv = socket(")):
+    raise SystemExit("FAIL recovery journal must be validated before broker listener creation")
+for required in (
+    "int arcum_seal_set_group_generation(uint64_t generation)",
+    "g_task_group_generation = generation",
+):
+    if required not in seal_header + seal:
+        raise SystemExit(f"FAIL CP038 BPF group-generation synchronization API missing {required}")
+set_gen_start = seal.find("int arcum_seal_set_group_generation(")
+set_gen_end = seal.find("int arcum_seal_add_pidfd(", set_gen_start)
+set_gen = seal[set_gen_start:set_gen_end]
+for required in (
+    "caller != g_owner_pid_tgid",
+    "g_protected_count != 0",
+    "g_supervisor_authorized_count != 0",
+    "bpf_map_update(g_group_budget_fd",
+    "g_task_group_generation = generation",
+):
+    if required not in set_gen:
+        raise SystemExit(f"FAIL group generation synchronization not owner/pre-enrollment guarded: {required}")
+daemon_prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
+daemon_prod_end = startup.find("} else {", daemon_prod_start)
+daemon_prod = startup[daemon_prod_start:daemon_prod_end]
+if not (0 <= daemon_prod.find("arcum_seal_init()") <
+        daemon_prod.find("arcum_seal_set_group_generation(") <
+        daemon_prod.find("arcum_seal_add_pid(getpid())")):
+    raise SystemExit("FAIL recovery-selected generation must be applied before supervisor enrollment")
+if "src/seal_recovery.c" not in (Path(__file__).resolve().parents[1] / "Makefile").read_text(encoding="utf-8"):
+    raise SystemExit("FAIL broker build must link recovery journal implementation")
+apparmor_profile = (Path(__file__).resolve().parents[1] / "enforcement" / "apparmor" / "arcum-broker").read_text(encoding="utf-8")
+if "/run/** rwk," not in apparmor_profile:
+    raise SystemExit("FAIL broker AppArmor profile must allow journal file locking only under /run")
+for required in (
+    'recovery_seed=fresh',
+    'recovery_seed=$(printenv E2E_RECOVERY_SEED)',
+    'recovery-corrupt-marker',
+    'interrupted recovery state=3 generation=1',
+    'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared',
+    'recovery journal ARMED generation=2',
+    'recovery journal ARMED generation=1',
+    'ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP038 recovery e2e runner missing {required}")
+
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, broker-owner e2e, durable recovery owner-proof gate, generation synchronization, BTF and task_kill and AArch64 blindfold checks pass")

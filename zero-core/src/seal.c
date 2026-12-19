@@ -1738,6 +1738,43 @@ int arcum_seal_init(void) {
     return 0;
 }
 
+int arcum_seal_set_group_generation(uint64_t generation) {
+    uint64_t caller = 0;
+    if (generation == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_sealed_fd < 0 || g_group_budget_fd < 0 ||
+        g_protected_count != 0 || g_supervisor_authorized_count != 0) {
+        errno = EBUSY;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 ||
+        sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    struct seal_group_budget_record budget;
+    if (bpf_map_lookup(g_group_budget_fd, &g_task_group_id, &budget) != 0)
+        return -1;
+    if (budget.generation != g_task_group_generation ||
+        budget.policy_id != g_task_policy_id ||
+        generation < g_task_group_generation) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    budget.generation = generation;
+    if (bpf_map_update(g_group_budget_fd, &g_task_group_id, &budget, 0) != 0)
+        return -1;
+    g_task_group_generation = generation;
+    fprintf(stderr,
+            "arcum-seal: group generation synchronized before enrollment: %llu\n",
+            (unsigned long long)generation);
+    return 0;
+}
+
 int arcum_seal_add_pidfd(int pidfd) {
     uint64_t caller = 0;
     if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||

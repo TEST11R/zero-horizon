@@ -15,7 +15,7 @@ profile arcum-broker flags=(attach_disconnected) {
   /usr/lib/** r,
   /usr/lib64/** r,
   /run/ rw,
-  /run/** rw,
+  /run/** rwk,
   /vol/** rw,
   /dev/null rw,
   /dev/urandom r,

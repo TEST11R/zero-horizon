@@ -1,6 +1,7 @@
 #include "arcum.h"
 #include "nonce_journal.h"
 #include "supervisor_lease.h"
+#include "seal_recovery.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -52,6 +53,12 @@ static struct arcum_broker_identity g_broker_id;
  * generations are monotonic across authenticated channel reconnects. */
 static struct arcum_supervisor_authority g_supervisor_authority;
 static uint64_t g_supervisor_subject_pid_tgid;
+/* Durable session generation and interrupted-arm recovery state. The local
+ * journal is evidence against accidental crash/restart, not a trusted
+ * anti-rollback root against host root or the provider hypervisor. */
+static uint64_t g_recovery_generation;
+static uint64_t g_recovery_previous_generation;
+static int g_recovery_owner_proof_required;
 #ifdef ARCUM_TEST_HOOKS
 /* Only the disposable QEMU e2e binary may waive KVM/Firecracker/jailer
  * availability. All in-guest security primitives remain hard requirements. */
@@ -577,6 +584,59 @@ static void handle_authenticated_status_test(int cfd) {
 }
 #endif
 
+/* Read and advance the durable broker-session journal before attaching BPF.
+ * An interrupted PREPARING/ARMING/ARMED record cannot be discarded during
+ * startup: a fresh channel-bound owner lease must close it before a new
+ * generation is started or any supervisor is promoted. */
+static int production_recovery_prepare(void) {
+    struct arcum_seal_recovery_status status;
+    if (arcum_seal_recovery_read(g_runtime, &status) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal invalid or unsafe: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (status.generation == UINT64_MAX) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    g_recovery_previous_generation = status.generation;
+    g_recovery_generation = status.generation + 1;
+    g_recovery_owner_proof_required = 0;
+    switch (status.state) {
+    case ARCUM_RECOVERY_IDLE:
+    case ARCUM_RECOVERY_RECOVERED:
+        if (arcum_seal_recovery_begin(g_runtime, g_recovery_generation) != 0) {
+            fprintf(stderr, "arcum-broker: cannot begin recovery generation %llu: %s\n",
+                    (unsigned long long)g_recovery_generation, strerror(errno));
+            return -1;
+        }
+        break;
+    case ARCUM_RECOVERY_PREPARING:
+    case ARCUM_RECOVERY_ARMING:
+    case ARCUM_RECOVERY_ARMED:
+        g_recovery_owner_proof_required = 1;
+        fprintf(stderr,
+                "arcum-broker: interrupted recovery state=%u generation=%llu; fresh owner proof required for generation=%llu\n",
+                status.state, (unsigned long long)status.generation,
+                (unsigned long long)g_recovery_generation);
+        break;
+    default:
+        errno = EBADMSG;
+        return -1;
+    }
+    /* The lease verifier's in-process replay window starts from the last
+     * durable generation. This prevents an older owner lease being accepted
+     * merely because the broker process restarted. */
+    g_supervisor_authority.highest_generation = status.generation;
+    fprintf(stderr,
+            "arcum-broker: recovery journal state=%u generation=%llu sequence=%llu; session generation=%llu%s\n",
+            status.state, (unsigned long long)status.generation,
+            (unsigned long long)status.sequence,
+            (unsigned long long)g_recovery_generation,
+            g_recovery_owner_proof_required ? " owner-proof-required" : "");
+    return 0;
+}
+
 /* Seal only after the remote owner has signed a session-bound supervisor
  * lease. The local BPF task record is pending until this transition succeeds. */
 static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
@@ -591,6 +651,38 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
             return -1;
         }
         return 0;
+    }
+    if (ch->supervisor_generation != g_recovery_generation) {
+        errno = EKEYREJECTED;
+        fprintf(stderr, "arcum-broker: owner lease generation %llu does not match recovery generation %llu\n",
+                (unsigned long long)ch->supervisor_generation,
+                (unsigned long long)g_recovery_generation);
+        return -1;
+    }
+    if (g_recovery_owner_proof_required) {
+        if (!ch->supervisor_lease_verified ||
+            arcum_seal_recovery_complete(g_runtime,
+                g_recovery_previous_generation, 1) != 0) {
+            fprintf(stderr, "arcum-broker: owner proof could not close interrupted recovery generation %llu: %s\n",
+                    (unsigned long long)g_recovery_previous_generation,
+                    strerror(errno));
+            return -1;
+        }
+        g_recovery_owner_proof_required = 0;
+        if (arcum_seal_recovery_begin(g_runtime, g_recovery_generation) != 0) {
+            fprintf(stderr, "arcum-broker: cannot begin recovered session generation %llu: %s\n",
+                    (unsigned long long)g_recovery_generation, strerror(errno));
+            return -1;
+        }
+        fprintf(stderr, "arcum-broker: owner proof accepted; interrupted generation %llu closed, next generation %llu prepared\n",
+                (unsigned long long)g_recovery_previous_generation,
+                (unsigned long long)g_recovery_generation);
+    }
+    if (arcum_seal_recovery_mark_arming(g_runtime,
+            g_recovery_generation) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal ARMING transition failed: %s\n",
+                strerror(errno));
+        return -1;
     }
     if (arcum_seal_authorize_supervisor(ch->supervisor_pid_tgid,
             ch->supervisor_generation, ch->supervisor_lease_digest) != 0) {
@@ -621,6 +713,14 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
                 strerror(errno));
         return -1;
     }
+    if (arcum_seal_recovery_mark_armed(g_runtime,
+            g_recovery_generation) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal ARMED transition failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    fprintf(stderr, "arcum-broker: recovery journal ARMED generation=%llu\n",
+            (unsigned long long)g_recovery_generation);
     g_supervisor_subject_pid_tgid = ch->supervisor_pid_tgid;
     g_sealed = 1;
     g_seccomp = 1;
@@ -793,6 +893,16 @@ static int daemon_main(void) {
     int lfd = open(lockp, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
     if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) < 0) arcum_die("broker already running or lock failed");
 
+    /* Validate and prepare the durable recovery generation before creating
+     * the listener. A corrupt/interrupted journal must never expose a broker
+     * socket before its owner-proof recovery gate is established. */
+    if (strcmp(g_profile, "production") == 0) {
+        arcum_supervisor_authority_init(&g_supervisor_authority);
+        if (production_recovery_prepare() != 0)
+            arcum_die("production recovery journal preparation failed: %s",
+                      strerror(errno));
+    }
+
 #ifdef ARCUM_TEST_HOOKS
     if (g_auth_test) {
         if (strcmp(g_profile, "lab") != 0)
@@ -843,7 +953,6 @@ static int daemon_main(void) {
      * lease may promote the record and trigger final arm. This keeps
      * unauthenticated connections from opening spawn authority or sealing. */
     if (strcmp(g_profile, "production") == 0) {
-        arcum_supervisor_authority_init(&g_supervisor_authority);
         /* Load policy while still unconfined and before BPF task_alloc/getattr
          * guards are attached. The broker does not enter the profile until a
          * verified owner lease has promoted TASK_STORAGE and BPF arm passes. */
@@ -854,6 +963,9 @@ static int daemon_main(void) {
             arcum_apparmor_load(aa_profile) != 0)
             arcum_die("production requires a loadable AppArmor broker policy");
         if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
+        if (arcum_seal_set_group_generation(g_recovery_generation) != 0)
+            arcum_die("cannot synchronize BPF group generation to recovery journal: %s",
+                      strerror(errno));
         if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
         g_sealed = 0;
         g_seccomp = 0;

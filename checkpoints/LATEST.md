@@ -1,52 +1,52 @@
-# Zero-Horizon Checkpoint — ZH-CP-037 (real broker-owner QEMU e2e pilot)
+# Zero-Horizon Checkpoint — ZH-CP-038 (broker recovery journal gate)
 
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
-Branch: work/zh037-broker-owner-e2e
-Parent: ZH-CP-036 (81ed750)
+Branch: work/zh038-broker-recovery-gate
+Parent: ZH-CP-037 (e115d88)
 
-CP-037 exercises the actual broker daemon and owner code together in a
-disposable AArch64 QEMU guest across three fresh boots. The real owner
-generates its keys and encrypted volume, completes the pinned mutual
-owner/broker handshake and signs the second-phase supervisor lease. The
-broker authorizes the pending TASK_STORAGE record, loads/pins 14 BPF LSM
-links, arms and publishes SEALED, verifies the enforcing AppArmor profile,
-applies Landlock and seccomp, then accepts the owner's key-release command.
-The owner reaches KEY_HELD and completes authenticated PUT/GET on the same
-still-open channel after the seal is active.
+CP-038 integrates the existing seal-recovery journal into the production
+broker's startup and key-release path. After acquiring its singleton lock,
+the broker reads and validates the journal before creating the listener.
+A clean state durably begins PREPARING at the next generation. An interrupted
+PREPARING/ARMING/ARMED state remains pending and requires a fresh channel-bound
+owner-signed lease before the old generation can be closed and the next one
+armed. Corrupt or unsafe journal state and generation overflow stop startup
+before the broker socket exists.
 
-AppArmor policy loading is now done during broker startup before BPF hooks
-are attached, because the parser's dynamic loader needs getattr on trusted
-libraries. The broker does not enter the AppArmor profile at that time;
-transition remains after the signed owner lease and successful BPF arm.
-Landlock and seccomp follow. Failure at any stage remains fail-closed.
+A new exact-owner, pre-enrollment API synchronizes the journal-selected
+generation into the BPF group-budget record and in-memory TASK_STORAGE
+generation before the broker is enrolled. The owner lease generation, pending
+supervisor record and atomic child-spawn budget therefore share the same
+generation. The broker records ARMING before promotion/arm and writes ARMED
+only after BPF, AppArmor, Landlock and seccomp succeed. A failed journal write
+blocks commands/key release.
 
-Three fresh Oracle 7.0.0-1017 AArch64 QEMU TCG boots passed. Each log records
-the 14 BPF links, owner lease promotion, SEALED, AppArmor enforce label,
-Landlock restriction, seccomp state, KEY_HELD and same-session authenticated
-PUT/GET marker. There were no kernel panic, BUG or workqueue warnings.
+AppArmor now permits file locking only under /run/** so flock/fsync of the
+private journal functions in the broker profile.
 
-Regression passed: native AArch64 make clean all, native AArch64
-make test-portable, x86-64 make clean all CC=x86_64-linux-gnu-gcc
-(compile-only), final native AArch64 rebuild, test-only broker/owner builds,
-the CP037-aware source custody checker, shell syntax, Python checker
-compilation and git diff --check.
+Seven final QEMU runs passed on the exact Oracle 7.0.0-1017 AArch64 kernel:
+three clean IDLE->PREPARING->ARMED generation-1 sessions; three seeded
+interrupted ARMED generation-1 sessions that required owner proof and
+advanced to ARMED generation 2; one corrupt-journal session rejected before
+socket creation. All successful owner sessions reached KEY_HELD and completed
+same-channel authenticated PUT/GET. No kernel panic, BUG or workqueue warning
+was detected.
 
-Important limit: the e2e broker is compiled from the real broker source with
-ARCUM_TEST_HOOKS. Its test-only option bypasses only the outer nested
-KVM/Firecracker/jailer capability gate; secretmem, BPF LSM, BTF, AppArmor
-and Landlock are still checked and required. The owner e2e binary contains
-the actual owner protocol plus a test-only same-channel PUT/GET switch. This
-is a QEMU integration pilot, not a normal production-capable/hardware-attested
-runtime and not proof against provider/hypervisor root.
+Final build and regression: native AArch64 clean all and portable tests pass;
+x86-64 cross-build passes compile-only; final native AArch64 rebuild passes;
+recovery-aware custody checker, AppArmor parser, shell syntax, Python checker
+compilation and git diff --check pass.
 
-Still open: normal production broker on KVM/Firecracker/jailer-qualified
-environment; independent hardware attestation and host-confidential key
-release; durable lease expiry/revocation/credential/owner-death/restart
-lifecycle; high-fan-in CAS and full group/task/namespace lifecycle; measured
-exec bprm enforcement; broker/key-release recovery journal and reboot test;
-native x86-64 runtime; independent kernel/BPF security review.
+Limits: this local journal is not a trusted anti-rollback root against host
+root/provider hypervisor. The interrupted test seeds a prior ARMED journal
+rather than performing a real power cut between journal states. Durable
+reconnect lease generation/expiry/revocation, owner-death/restart cleanup,
+actual crash/power-loss testing, measured-exec bprm enforcement, broad task
+lifecycle, KVM/Firecracker/jailer production qualification, hardware
+attestation, native x86-64 runtime and independent kernel/BPF review remain
+open. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED and protected
+Mini Horizon composition remains blocked.
 
-ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED and protected Mini Horizon
-composition stays blocked. Shared integration checkout remains untouched.
-No ordinary-host arming, production deployment or push was performed.
+No shared checkout modification, ordinary-host arming, production deployment
+or push.

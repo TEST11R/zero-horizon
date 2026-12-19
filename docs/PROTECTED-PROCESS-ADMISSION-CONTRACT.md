@@ -1169,3 +1169,40 @@ compares returned plaintext without starting a new post-arm process.
 
 This is a QEMU integration pilot, not a production runtime or host-confidential
 attestation qualification. ZH-015 remains PARTIAL.
+
+## 38. Broker recovery journal gates BPF generation and key release — ZH-CP-038
+
+The production broker validates the durable seal-recovery journal after
+acquiring its singleton lock but before creating/listening on the broker
+socket. A clean/RECOVERED state starts the next PREPARING generation.
+An interrupted PREPARING/ARMING/ARMED state is retained and requires a new
+channel-bound owner-signed lease before the prior generation can be closed or
+a new one armed. Corrupt, unsafe, truncated or aliased journal data and
+generation overflow stop startup before listener creation.
+
+A new owner-only arcum_seal_set_group_generation() API synchronizes the
+journal-selected generation into both the BPF shared group-budget map and
+in-memory TASK_STORAGE generation. It is restricted to the exact seal-owner
+thread and must execute before any member enrollment, authorization or arm.
+The broker calls it after arcum_seal_init() and before enrolling its pending
+supervisor. This prevents a restored journal generation from disagreeing with
+the BPF parent/child admission records.
+
+After a verified new owner lease, the broker closes the interrupted journal
+generation through the owner-proof gate, begins the next generation, persists
+ARMING, promotes the pending TASK_STORAGE supervisor, arms BPF and applies
+AppArmor, Landlock and seccomp. It persists ARMED only after all confinement
+steps succeed; the broker accepts owner commands and releases a key only
+after the ARMED transition succeeds.
+
+The AppArmor profile permits file locking only under /run/** so the broker
+can lock and fsync the private recovery journal. Three fresh QEMU boots
+passed from IDLE generation 0 to ARMED generation 1; three seeded interrupted
+ARMED generation-1 boots required owner proof and passed recovery to ARMED
+generation 2; one corrupt-journal boot failed closed before socket creation.
+
+This is local crash-state handling, not a trusted anti-rollback root against
+host root/provider hypervisor. The test seeds a prior journal fixture rather
+than physically crashing and rebooting a running VM. Durable reconnect lease
+generation, lease revocation/expiry, owner-death cleanup and a real power-loss
+matrix remain open. ZH-015 remains PARTIAL.
