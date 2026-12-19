@@ -223,7 +223,7 @@ class HostCandidateTests(unittest.TestCase):
             "--pipe-verified-config",
         ]
 
-    def verify_with_trusted_parser(self, checker_pin, parser_pin):
+    def verify_with_trusted_parser(self, checker_pin, parser_pin, command="check-config-pinned"):
         # Only the independently built tool is executed, never the candidate.
         self.assertNotEqual(BUILT_HOST.stat().st_ino, self.host.stat().st_ino)
         with subprocess.Popen(
@@ -231,11 +231,21 @@ class HostCandidateTests(unittest.TestCase):
             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
         ) as producer:
             checked = subprocess.run(
-                [str(BUILT_HOST), "check-config-pinned", parser_pin],
+                [str(BUILT_HOST), command, parser_pin],
                 stdin=producer.stdout, capture_output=True, check=False, timeout=15,
             )
             producer.stdout.close()
             return producer.wait(timeout=15), checked
+
+    def test_verified_snapshot_reaches_native_capacity_preflight(self):
+        pin = hashlib.sha256(BODY).hexdigest()
+        producer_status, native = self.verify_with_trusted_parser(
+            pin, pin, "check-native-pinned"
+        )
+        self.assertEqual(producer_status, 0)
+        self.assertEqual(native.returncode, 0, native.stderr)
+        self.assertIn(b"mode=native cpu_slots=1 ", native.stdout)
+        self.assertTrue(native.stdout.endswith(b"service_started=false\n"))
 
     def test_exact_pinned_config_reaches_native_parser_but_never_runs_candidate(self):
         pin = hashlib.sha256(BODY).hexdigest()

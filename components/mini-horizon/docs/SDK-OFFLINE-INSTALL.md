@@ -188,6 +188,12 @@ applying the native syntax rules. Do not use candidate-provided executables
 as the parser. This does not test resource availability, authority, recovery,
 or service readiness, and it does not start the candidate.
 
+For an additional check on the intended native host, use the same pipeline
+with `check-native-pinned` instead. The trusted preflight verifies the same
+configuration bytes before checking whether the configured CPU slots fit the
+current process environment. This is not a reservation or validation of
+physical memory, disk capacity, durable recovery, authority, or service readiness.
+
 The checker also reopens the named directories without following links at
 the relevant completion or publication boundary. It refuses a replaced
 source, current reference, or destination parent before publication. If

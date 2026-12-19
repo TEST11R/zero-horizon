@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use mini_horizon_v2::host_startup::{HostStartupConfig, HostStartupError};
 
 fn usage() -> ExitCode {
-    eprintln!("usage: mini-horizon-host check-config | check-config-pinned SHA256");
+    eprintln!(
+        "usage: mini-horizon-host check-config | check-config-pinned SHA256 | check-native-pinned SHA256"
+    );
     ExitCode::from(2)
 }
 
@@ -27,28 +29,38 @@ fn config_error(error: HostStartupError) -> ExitCode {
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("check-config-pinned") => {
+    let command = args.next();
+    let command = command.as_deref().and_then(std::ffi::OsStr::to_str);
+    let config = match command {
+        Some("check-config-pinned" | "check-native-pinned") => {
             let Some(pin) = args.next() else {
                 return usage();
             };
             let Some(pin) = pin.to_str().filter(|_| args.next().is_none()) else {
                 return usage();
             };
-            return match HostStartupConfig::read_pinned(io::stdin().lock(), pin) {
-                Ok(_) => {
-                    println!("configuration-syntax-valid digest_match=true service_started=false");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => config_error(error),
-            };
+            let config = HostStartupConfig::read_pinned(io::stdin().lock(), pin);
+            if command == Some("check-native-pinned") {
+                config
+            } else {
+                return match config {
+                    Ok(_) => {
+                        println!(
+                            "configuration-syntax-valid digest_match=true service_started=false"
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => config_error(error),
+                };
+            }
         }
-        Some("check-config") if args.next().is_none() => {}
+        Some("check-config") if args.next().is_none() => {
+            HostStartupConfig::read(io::stdin().lock())
+        }
         _ => return usage(),
-    }
+    };
 
-    let result = HostStartupConfig::read(io::stdin().lock()).and_then(HostStartupConfig::prepare);
-    match result {
+    match config.and_then(HostStartupConfig::prepare) {
         Ok(host) => {
             let usage = host.usage();
             println!(
