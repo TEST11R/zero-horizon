@@ -2,12 +2,14 @@
 """Inspect independently pinned inactive host candidate bytes; never execute them."""
 
 import argparse
+import ctypes
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import struct
 import sys
@@ -78,7 +80,7 @@ def check_elf(header, target):
             and header_size == 64, "ELF header does not match the target")
 
 
-def inspect_file(directory, name, mode, digest, cleanup, target):
+def inspect_file(directory, name, mode, digest, cleanup, target, destination):
     initial = os.stat(name, dir_fd=directory, follow_symlinks=False)
     require(stat.S_ISREG(initial.st_mode), "expected a regular candidate file")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -90,6 +92,13 @@ def inspect_file(directory, name, mode, digest, cleanup, target):
             "expected a private regular single-link candidate file")
     limit = FILE_LIMITS[name]
     require(0 < before.st_size <= limit, "invalid candidate file size")
+    output = None
+    if destination is not None:
+        create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        output = cleanup.enter_context(os.fdopen(
+            os.open(name, create, mode, dir_fd=destination), "wb"
+        ))
+        os.fchmod(output.fileno(), mode)
     sha = hashlib.sha256()
     header = b""
     size = 0
@@ -99,27 +108,37 @@ def inspect_file(directory, name, mode, digest, cleanup, target):
         if name == HOST and len(header) < 64:
             header += data[: 64 - len(header)]
         sha.update(data)
+        if output is not None:
+            output.write(data)
     require(size == before.st_size and metadata(os.fstat(fd)) == metadata(before),
             "candidate file changed during inspection")
     actual = sha.hexdigest()
     require(hmac.compare_digest(actual, digest), "candidate digest mismatch")
     if name == HOST:
         check_elf(header, target)
+    if output is not None:
+        output.flush()
+        os.fsync(output.fileno())
+        output.close()
     return fd, metadata(before), {"bytes": size, "sha256": actual}
 
 
-def inspect(args):
+def check_inputs(args):
     require(sys.platform.startswith("linux"), "candidate inspection requires Linux")
     require(re.fullmatch(r"[0-9a-f]{64}", args.host_sha256)
             and re.fullmatch(r"[0-9a-f]{64}", args.config_sha256), "invalid digest pin")
+
+
+def inspect_layout(directory, args, destination=None):
     with ExitStack() as cleanup:
-        directory = open_candidate(args.directory, cleanup)
         original = metadata(os.fstat(directory))
         check_inventory(directory)
         artifacts = {}
         for name, mode, digest in (
                 (HOST, 0o500, args.host_sha256), (CONFIG, 0o400, args.config_sha256)):
-            artifacts[name] = inspect_file(directory, name, mode, digest, cleanup, args.target)
+            artifacts[name] = inspect_file(
+                directory, name, mode, digest, cleanup, args.target, destination
+            )
         check_inventory(directory)
         for name, (fd, expected, _) in artifacts.items():
             require(metadata(os.fstat(fd)) == expected
@@ -127,10 +146,82 @@ def inspect(args):
                     "candidate file changed during inspection")
         require(metadata(os.fstat(directory)) == original,
                 "candidate directory changed during inspection")
+        return {name: artifact[2] for name, artifact in artifacts.items()}
+
+
+def publish_noreplace():
+    try:
+        publish = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        raise Refusal("atomic no-replace publication is unavailable") from None
+    publish.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                        ctypes.c_uint]
+    publish.restype = ctypes.c_int
+    return publish
+
+
+def stage_layout(source, args, cleanup):
+    require(os.geteuid() != 0, "staging requires an unprivileged candidate owner")
+    destination = args.stage_to
+    require(destination.is_absolute() and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", destination.name
+    ), "expected an absolute named stage prefix")
+    parent = open_candidate(destination.parent, cleanup)
+    source_stat, parent_stat = os.fstat(source), os.fstat(parent)
+    require(not os.path.samestat(source_stat, parent_stat),
+            "stage parent must be separate from the source")
+    publish = publish_noreplace()
+    temporary = ".host-stage-" + secrets.token_hex(12)
+    os.mkdir(temporary, 0o700, dir_fd=parent)
+    staging = None
+    published = False
+    try:
+        staging = os.open(temporary, DIRECTORY_FLAGS, dir_fd=parent)
+        os.fchmod(staging, 0o700)
+        expected = inspect_layout(source, args, staging)
+        require(inspect_layout(staging, args) == expected, "staged inventory mismatch")
+        os.fsync(staging)
+        require(os.path.samestat(os.fstat(staging), os.stat(
+            temporary, dir_fd=parent, follow_symlinks=False
+        )), "stage directory changed during inspection")
+        # Linux RENAME_NOREPLACE. Never fall back to rename or replace.
+        if publish(parent, os.fsencode(temporary), parent, os.fsencode(destination.name), 1):
+            raise Refusal("atomic stage publication refused")
+        published = True
+        try:
+            os.fsync(parent)
+        except OSError:
+            raise Refusal("stage publication durability is uncertain; inspect before retrying") from None
+        return expected
+    finally:
+        if staging is not None:
+            try:
+                if not published:
+                    for name in FILE_LIMITS:
+                        try:
+                            os.unlink(name, dir_fd=staging)
+                        except FileNotFoundError:
+                            pass
+            finally:
+                os.close(staging)
+        if not published:
+            os.rmdir(temporary, dir_fd=parent)
+
+
+def inspect(args):
+    check_inputs(args)
+    with ExitStack() as cleanup:
+        source = open_candidate(args.directory, cleanup)
+        if args.stage_to is None:
+            artifacts = inspect_layout(source, args)
+            scope = "inactive-host-candidate-bytes-only"
+        else:
+            artifacts = stage_layout(source, args, cleanup)
+            scope = "inactive-host-candidate-copy-only"
         return {
-            "scope": "inactive-host-candidate-bytes-only",
+            "scope": scope,
             "elf_target": args.target,
-            "files": {name: artifact[2] for name, artifact in artifacts.items()},
+            "files": artifacts,
             "signature_verified": False,
             "service_started": False,
         }
@@ -142,6 +233,7 @@ def main():
     cli.add_argument("--target", required=True, choices=sorted(MACHINES))
     cli.add_argument("--host-sha256", required=True)
     cli.add_argument("--config-sha256", required=True)
+    cli.add_argument("--stage-to", type=Path, help="copy to a fresh inactive prefix only")
     args = cli.parse_args()
     try:
         print(json.dumps(inspect(args), sort_keys=True, separators=(",", ":")))

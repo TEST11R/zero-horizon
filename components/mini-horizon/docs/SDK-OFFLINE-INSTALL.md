@@ -135,3 +135,16 @@ signatures or ELF behavior, prove provenance or ABI compatibility, or
 authorize installation. The owner must exclude concurrent writers. The SDK
 is not this candidate, and no standalone host-service packaging support is
 enabled by this check.
+
+An unprivileged owner can add `--stage-to "$FRESH_ABSOLUTE_PREFIX"` to
+copy a candidate into a new inactive directory. The prefix's existing
+parent must be a separate mode-0700 directory under exclusive operator
+control. The tool checks the same bytes it copies, independently verifies
+the new layout and pins, syncs the staged files and publishes only by
+atomic no-replace rename. Unsupported or refused publication does not
+overwrite an existing prefix. Treat an uncertain durability message as a
+reason to recheck the reported destination, not to retry blindly.
+
+An older independently pinned candidate can still be inspected at its
+own path. No active pointer is created or moved, no service or state is
+restored, and no signature or approval is inferred.
