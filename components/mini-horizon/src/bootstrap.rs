@@ -218,6 +218,61 @@ pub struct RegistrationView {
     pub deployment_revision: NonZeroU64,
 }
 
+/// Physical publication stamp from a trusted native storage read. Neither
+/// the requested deployment revision nor transport response metadata can
+/// substitute for this stamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstalledPublication {
+    pub building: [u8; 16],
+    pub rack: [u8; 16],
+    pub epoch: NonZeroU64,
+    pub generation: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstalledRowState {
+    Active,
+    Retired,
+}
+
+/// Exact installed row observed in the same native snapshot as publication.
+/// This is typed metadata supplied by a trusted storage adapter, not proof
+/// from the app. It never authorizes an operation.
+pub struct InstalledRowRead {
+    pub publication: InstalledPublication,
+    pub row_revision: NonZeroU64,
+    pub state: InstalledRowState,
+    pub registration: RegistrationView,
+}
+
+/// Join an independently approved app pin and protected publication floor
+/// with a current exact ACTIVE row and a freshly re-read native fence.
+/// A recreated/restored RACK or stale/mixed snapshot must be reviewed, not
+/// silently re-pinned. The adapter must establish provenance of all reads;
+/// this consistency check does not supply authentication or lock a grant.
+pub fn confirm_installed_row(
+    expected: &RegistrationView,
+    protected_floor: InstalledPublication,
+    row: InstalledRowRead,
+    rechecked: InstalledPublication,
+) -> Result<RegistrationView, BootstrapError> {
+    let read = row.publication;
+    if protected_floor.building == [0; 16]
+        || protected_floor.rack == [0; 16]
+        || read != rechecked
+        || read.building != protected_floor.building
+        || read.rack != protected_floor.rack
+        || read.epoch != protected_floor.epoch
+        || read.generation < protected_floor.generation
+        || row.row_revision > read.generation
+        || row.state != InstalledRowState::Active
+        || &row.registration != expected
+    {
+        return Err(BootstrapError::Denied);
+    }
+    Ok(row.registration)
+}
+
 /// One authenticated catalogue snapshot. The plan lists compatible
 /// candidates and never asserts provider readiness or grants an operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
