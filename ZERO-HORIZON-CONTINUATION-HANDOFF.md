@@ -520,3 +520,14 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Added `docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` with candidate authority models, map flag/FD transfer/BPF syscall experiments and production hard gates.
 - No production code, BPF runtime, arming or deployment changed. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
 - Next: disposable `BPF_F_RDONLY_USER`/map-freeze/FD-custody experiments, then human review of authority model.
+
+
+---
+
+## 21. ZH-CP-015 — frozen TASK_STORAGE BPF writer experiment (2026-12-19)
+
+- `BPF_F_RDONLY` is rejected for TASK_STORAGE on the tested Oracle 1017 kernel (EINVAL).
+- A normal typed TASK_STORAGE map frozen with `BPF_MAP_FREEZE` denies user-space updates (EPERM), while a sleepable BPF LSM `task_alloc` helper still creates a child record. PIDFD lookup succeeds; post-reap lookup returns ENOENT.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed; 600,000 concurrent lookup/exit calls: 237 marker, 599,763 absent, zero wrong values/errors.
+- Probe SHA256 `5822b0f1f28fa2937c0744f8b3db8e33a7f8f35c1f4d75f78c9fcade1d88e6a3`; initramfs SHA256 `21a6676cf48bbb88981b18ae9ccb7b4d7eef078c8ec0305d1a60f6fd8a170792`. Captures: ZH-T037 in `checkpoints/TRYOUTS.md`.
+- Limit: the writer is deliberately permissive; no authenticated supervisor, group budget, BPF program-load restriction or link custody is proved. No production source changed. ZH-015 remains PARTIAL.

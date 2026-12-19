@@ -780,3 +780,19 @@ These checks only reject empty fields. They do not authenticate the values,
 prove ownership or prevent a process holding the map FD from rewriting them.
 Trusted supervisor identity, map-FD custody, group-wide atomic seal/commit,
 measured exec and reboot recovery remain open. ZH-015 remains PARTIAL.
+
+
+## 20. Frozen TASK_STORAGE writer behavior — ZH-T037
+
+On the exact tested Oracle 1017 kernel, TASK_STORAGE rejects `BPF_F_RDONLY`
+with EINVAL. A normal typed TASK_STORAGE map can instead be frozen with
+`BPF_MAP_FREEZE`: user-space map updates then return EPERM, while a sleepable
+BPF LSM `task_alloc` program can still create a child record with
+`bpf_task_storage_get(..., BPF_LOCAL_STORAGE_GET_F_CREATE)`. PIDFD lookup
+observes the record; user-space mutation remains denied; post-reap lookup
+returns ENOENT. Three fresh QEMU boots passed.
+
+This demonstrates map-writer separation for the tested map/kernel, not
+authenticated authority. The BPF writer used in this test is intentionally
+permissive. A production hook still needs a seeded/authorized group budget,
+restricted program loading and immutable link custody. ZH-015 remains PARTIAL.

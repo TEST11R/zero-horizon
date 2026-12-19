@@ -420,3 +420,20 @@ A test execution and a security result are different claims. A missing prerequis
 - Finding: production freeze semantics and probe re-arm semantics are incompatible. Do not copy the probe into production `seal.c` without an authority redesign.
 - Added `docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` with candidate designs and required experiments. No production source or runtime state changed.
 - This is a source/design audit, not a runtime security test. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
+
+
+## ZH-T037 — frozen TASK_STORAGE remains BPF-writable while user updates are denied
+
+- Tested `BPF_F_RDONLY` (the UAPI user-read-only flag) on `BPF_MAP_TYPE_TASK_STORAGE`; this exact Oracle 7.0.0-1017.21~24.04.1 kernel rejects map creation with `EINVAL`. Do not advertise `BPF_F_RDONLY` support for TASK_STORAGE on this kernel.
+- Fallback: create a normal BTF-typed TASK_STORAGE map, apply `BPF_MAP_FREEZE`, and verify a user-space `BPF_MAP_UPDATE_ELEM` returns `EPERM`.
+- Attached a sleepable BPF LSM `task_alloc` writer program after freeze. Its `bpf_task_storage_get(..., BPF_LOCAL_STORAGE_GET_F_CREATE)` successfully created a typed child record before child execution. PIDFD lookup read the record; a subsequent user-space update of that child record still returned `EPERM`; after child exit/reaping, the retained PIDFD lookup returned `ENOENT`.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this map-freeze/BPF-writer check and the full prior typed/legacy admission matrix. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 237 marker hits, 599,763 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `5822b0f1f28fa2937c0744f8b3db8e33a7f8f35c1f4d75f78c9fcade1d88e6a3`.
+- Initramfs SHA256: `21a6676cf48bbb88981b18ae9ccb7b4d7eef078c8ec0305d1a60f6fd8a170792`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-1.serial.log.gz` — SHA256 `523b6647966994f4ba68d09bc01893ae4227b29ed9cc39982d4ff45982e9b9db`.
+  - run 2 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-2.serial.log.gz` — SHA256 `96d296a024b0c635459356ff28f86ec9758294d3b4bf7a14a88f1118f6ad1eb3`.
+  - run 3 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-3.serial.log.gz` — SHA256 `080765db681fda2c650285d4d1d25f8ab754ed3b249c43970d46cb3278cfe99a`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this proves BPF helper writes survive `BPF_MAP_FREEZE` for this TASK_STORAGE map on this exact kernel. The writer test is deliberately permissive and does not prove the production typed policy, authenticated supervisor, group budget, BPF program-load restrictions, link custody or hostile-root resistance. ZH-015 remains PARTIAL.

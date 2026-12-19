@@ -72,3 +72,27 @@ No option is accepted by this document. The choice must be reviewed against the 
 - No Mini Horizon protected-execution claim until group admission, measured exec, descendant policy, recovery and hostile-root acceptance tests pass.
 
 **Current result:** ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. The next implementation slice is a disposable map-writer/FD-custody experiment, not production integration.
+
+
+## 7. ZH-T037 map-freeze writer experiment
+
+On the exact Oracle 1017 kernel, `BPF_F_RDONLY` is rejected with EINVAL for
+`BPF_MAP_TYPE_TASK_STORAGE`. However, a normal BTF-typed TASK_STORAGE map can
+be frozen with `BPF_MAP_FREEZE`: subsequent user-space map updates return
+EPERM, while a sleepable BPF LSM `task_alloc` program can still create child
+storage using `bpf_task_storage_get(..., BPF_LOCAL_STORAGE_GET_F_CREATE)`.
+The child record remains visible through PIDFD lookup; a later user-space
+update is still denied; after reaping, lookup returns ENOENT. This passed in
+three fresh exact Oracle 1017 QEMU boots.
+
+This makes a frozen, BPF-writable TASK_STORAGE map a promising candidate for
+production task records on this kernel. It does not by itself authenticate
+the BPF program or supervisor, define a group budget, stop an unauthorized
+BPF program from being loaded, or protect link custody. The writer test was
+intentionally permissive and must not be treated as policy enforcement.
+
+Next experiment: seed a typed supervisor record and bounded group budget
+before freezing; attach the actual typed admission program; verify it consumes
+the budget and creates inherited child records after freeze while all
+user-space updates remain EPERM. Separately verify that production BPF LSM
+policy prevents unauthorized program load/link manipulation after arm.

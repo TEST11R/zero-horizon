@@ -366,19 +366,24 @@ static int zh_load_task_record_btf(void)
     return fd;
 }
 
-static int zh_create_typed_task_storage_map(int btf_fd)
+static int zh_create_typed_task_storage_map_flags(int btf_fd, uint32_t flags)
 {
     union bpf_attr attr = {};
     attr.map_type = BPF_MAP_TYPE_TASK_STORAGE;
     attr.key_size = sizeof(int);
     attr.value_size = sizeof(struct zh_task_record);
     attr.max_entries = 0;
-    attr.map_flags = BPF_F_NO_PREALLOC;
+    attr.map_flags = BPF_F_NO_PREALLOC | flags;
     memcpy(attr.map_name, "zh015_typed", sizeof("zh015_typed"));
     attr.btf_fd = (uint32_t)btf_fd;
     attr.btf_key_type_id = 1;
     attr.btf_value_type_id = 3;
     return zh_bpf(BPF_MAP_CREATE, &attr);
+}
+
+static int zh_create_typed_task_storage_map(int btf_fd)
+{
+    return zh_create_typed_task_storage_map_flags(btf_fd, 0);
 }
 
 static int zh_test_typed_task_record(int pidfd, int *map_fd_out)
@@ -967,6 +972,175 @@ static void zh_untracked_worker_cleanup(struct zh_untracked_worker *worker)
     worker->result_fd = -1;
 }
 
+
+static int zh_load_readonly_storage_writer(int map_fd, uint32_t hook_btf_id)
+{
+    struct bpf_insn insns[] = {
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_8,
+          .src_reg = BPF_REG_1 },
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_7,
+          .src_reg = BPF_REG_8, .off = 0 },
+        { .code = BPF_LD | BPF_DW | BPF_IMM, .dst_reg = BPF_REG_1,
+          .src_reg = BPF_PSEUDO_MAP_FD, .imm = map_fd },
+        { .code = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_2,
+          .src_reg = BPF_REG_7 },
+        { .code = BPF_ST | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_10,
+          .off = -32, .imm = 0 },
+        { .code = BPF_ST | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_10,
+          .off = -24, .imm = 0 },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -16, .imm = ZH_ROLE_WORKLOAD },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -12, .imm = ZH_LIFECYCLE_ACTIVE },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -8, .imm = ZH_PERMIT_CONSUMED },
+        { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
+          .off = -4, .imm = 123 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_3,
+          .src_reg = BPF_REG_10 },
+        { .code = BPF_ALU64 | BPF_ADD | BPF_K, .dst_reg = BPF_REG_3,
+          .imm = -32 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_4,
+          .imm = BPF_LOCAL_STORAGE_GET_F_CREATE },
+        { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 2, .imm = 0 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = 0 },
+        { .code = BPF_JMP | BPF_EXIT },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
+          .imm = -ENOMEM },
+        { .code = BPF_JMP | BPF_EXIT },
+    };
+    static char log[ZH_BPF_LOG_SIZE];
+    static const char license[] = "GPL";
+    union bpf_attr attr = {};
+    attr.prog_type = BPF_PROG_TYPE_LSM;
+    attr.insn_cnt = (uint32_t)(sizeof(insns) / sizeof(insns[0]));
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    attr.log_size = sizeof(log);
+    attr.log_level = 1;
+    memcpy(attr.prog_name, "zh015_ro_user", sizeof("zh015_ro_user"));
+    attr.expected_attach_type = BPF_LSM_MAC;
+    attr.prog_flags = BPF_F_SLEEPABLE;
+    attr.attach_btf_id = hook_btf_id;
+    int fd = zh_bpf(BPF_PROG_LOAD, &attr);
+    if (fd < 0)
+        fprintf(stderr, "readonly-user writer BPF_PROG_LOAD failed: %s\\n%s\\n",
+                strerror(errno), log);
+    return fd;
+}
+
+static int zh_test_readonly_user_task_storage(uint32_t hook_btf_id)
+{
+    int btf_fd = zh_load_task_record_btf();
+    if (btf_fd < 0)
+        return -1;
+    int map_fd = zh_create_typed_task_storage_map_flags(btf_fd, BPF_F_RDONLY);
+    int readonly_user_supported = map_fd >= 0;
+    if (map_fd < 0 && errno == EINVAL) {
+        puts("EXPECTED: TASK_STORAGE rejects BPF_F_RDONLY on this kernel (EINVAL); testing map freeze instead");
+        map_fd = zh_create_typed_task_storage_map_flags(btf_fd, 0);
+    }
+    close(btf_fd);
+    if (map_fd < 0) {
+        fprintf(stderr, "TASK_STORAGE map create for writer/freeze test: %s\\n", strerror(errno));
+        return -1;
+    }
+    if (zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)map_fd}) != 0) {
+        fprintf(stderr, "TASK_STORAGE BPF_MAP_FREEZE: %s\\n", strerror(errno));
+        close(map_fd);
+        return -1;
+    }
+    int self_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    if (self_pidfd < 0) { close(map_fd); return -1; }
+    struct zh_task_record forbidden_update = {
+        .group_id = UINT64_C(0xabcdef), .generation = 1,
+        .role = ZH_ROLE_SUPERVISOR, .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
+        .spawn_permit = ZH_PERMIT_AVAILABLE, .policy_id = 5,
+    };
+    errno = 0;
+    int update_rc = zh_update_typed_pidfd(map_fd, self_pidfd, &forbidden_update);
+    int update_errno = errno;
+    if (update_rc == 0 || update_errno != EPERM) {
+        fprintf(stderr, "frozen TASK_STORAGE unexpectedly allowed user update: rc=%d errno=%d\\n",
+                update_rc, update_errno);
+        close(self_pidfd); close(map_fd); return -1;
+    }
+    int prog_fd = zh_load_readonly_storage_writer(map_fd, hook_btf_id);
+    if (prog_fd < 0) { close(self_pidfd); close(map_fd); return -1; }
+    int link_fd = zh_attach_lsm(prog_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "frozen TASK_STORAGE writer attach: %s\\n", strerror(errno));
+        close(prog_fd); close(self_pidfd); close(map_fd); return -1;
+    }
+    int gate[2];
+    if (pipe(gate) != 0) {
+        close(link_fd); close(prog_fd); close(self_pidfd); close(map_fd); return -1;
+    }
+    pid_t child = fork();
+    if (child < 0) {
+        close(gate[0]); close(gate[1]); close(link_fd); close(prog_fd);
+        close(self_pidfd); close(map_fd); return -1;
+    }
+    if (child == 0) {
+        close(gate[1]); char token;
+        while (read(gate[0], &token, 1) < 0 && errno == EINTR) {}
+        close(gate[0]); _exit(0);
+    }
+    close(gate[0]);
+    int pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+    struct zh_task_record actual = {};
+    int lookup_rc = pidfd >= 0 ? zh_lookup_typed_pidfd(map_fd, pidfd, &actual) : -1;
+    int ok = lookup_rc == 0 &&
+             actual.group_id == 0 && actual.generation == 0 &&
+             actual.role == ZH_ROLE_WORKLOAD &&
+             actual.lifecycle_state == ZH_LIFECYCLE_ACTIVE &&
+             actual.spawn_permit == ZH_PERMIT_CONSUMED && actual.policy_id == 123;
+    if (!ok) {
+        fprintf(stderr, "BPF helper did not write typed record to frozen TASK_STORAGE: %s\\n",
+                strerror(errno));
+        kill(child, SIGKILL); waitpid(child, NULL, 0);
+        if (pidfd >= 0) close(pidfd);
+        close(gate[1]); close(link_fd); close(prog_fd); close(self_pidfd); close(map_fd);
+        return -1;
+    }
+    /* User-space writes remain denied after BPF successfully created storage. */
+    errno = 0;
+    update_rc = zh_update_typed_pidfd(map_fd, pidfd, &forbidden_update);
+    update_errno = errno;
+    if (update_rc == 0 || update_errno != EPERM) {
+        fprintf(stderr, "frozen TASK_STORAGE user update after BPF write was not denied\\n");
+        kill(child, SIGKILL); waitpid(child, NULL, 0); close(pidfd); close(gate[1]);
+        close(link_fd); close(prog_fd); close(self_pidfd); close(map_fd); return -1;
+    }
+    char token = 'G';
+    ssize_t gate_write = write(gate[1], &token, 1);
+    close(gate[1]);
+    if (gate_write != 1) {
+        kill(child, SIGKILL); waitpid(child, NULL, 0);
+        close(pidfd); close(link_fd); close(prog_fd); close(self_pidfd); close(map_fd);
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    struct zh_task_record stale = {};
+    errno = 0;
+    lookup_rc = zh_lookup_typed_pidfd(map_fd, pidfd, &stale);
+    int lookup_errno = errno;
+    close(pidfd);
+    close(link_fd); close(prog_fd); close(self_pidfd); close(map_fd);
+    if (lookup_rc == 0 || lookup_errno != ENOENT) {
+        fprintf(stderr, "frozen TASK_STORAGE post-reap lookup expected ENOENT\\n");
+        return -1;
+    }
+    printf("PASS: BPF helper wrote TASK_STORAGE after BPF_MAP_FREEZE; user updates stayed EPERM (BPF_F_RDONLY supported=%s)\\n",
+           readonly_user_supported ? "yes" : "no");
+    return 0;
+}
 
 static int zh_typed_expect_fork_denied(const char *label)
 {
@@ -2021,6 +2195,8 @@ int main(int argc, char **argv)
     close(program_fd); program_fd = -1;
     if (zh_test_typed_task_alloc_hook(typed_map_fd, self_pidfd,
                                       btf.task_alloc_type_id) != 0)
+        goto out;
+    if (zh_test_readonly_user_task_storage(btf.task_alloc_type_id) != 0)
         goto out;
 
     puts("ZH015_TASK_STORAGE_SPAWN_PROBE_PASS");

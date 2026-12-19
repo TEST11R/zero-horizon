@@ -106,6 +106,14 @@ a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998.
 Three fresh boots also passed zero group ID, zero generation and zero policy
 ID denial cases, as recorded under ZH-T035 in checkpoints/TRYOUTS.md.
 
+The ZH-T037 freeze-writer probe binary SHA256 is
+5822b0f1f28fa2937c0744f8b3db8e33a7f8f35c1f4d75f78c9fcade1d88e6a3.
+The corresponding initramfs SHA256 is
+21a6676cf48bbb88981b18ae9ccb7b4d7eef078c8ec0305d1a60f6fd8a170792.
+Three fresh boots confirmed TASK_STORAGE rejects BPF_F_RDONLY but permits
+BPF-side child-record creation after BPF_MAP_FREEZE while user-space updates
+remain EPERM; details are in ZH-T037 in checkpoints/TRYOUTS.md.
+
 Build on an AArch64 host with a static libc toolchain:
 
     make clean && make

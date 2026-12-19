@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-014
+# Zero-Horizon Checkpoint — ZH-CP-015
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** reconcile disposable typed task-storage re-arm behavior with production `seal.c` map freeze and owner authority; document the map-FD custody gap and required next experiments.
-**Stage:** **DESIGN REVIEW — production `seal.c` freezes its PID/owner maps at arm and remains single-target; the disposable typed probe's user-space re-arm is unauthenticated because map-FD possession permits updates. No production change made; authority model remains unselected.**
+**Scope:** test TASK_STORAGE map freeze as a writer boundary: user-space updates denied while a sleepable BPF LSM task_alloc helper can still create child storage.
+**Stage:** **PARTIAL — on exact Oracle 1017, BPF_F_RDONLY is rejected for TASK_STORAGE, but BPF_MAP_FREEZE blocks user-space updates while BPF task_storage_get can still create child records. This is a promising writer boundary, not a complete authority model.**
 
 ## 1. Repository and isolation state
 
@@ -573,3 +573,35 @@ option is selected. No production source or runtime state was changed.
 ADR-0001 remains PROPOSED. ZH-015 remains PARTIAL. Next: run the disposable
 map writer/FD custody experiments and review the authority model before any
 production integration.
+
+
+## 21. ZH-CP-015 — frozen TASK_STORAGE remains BPF-writable
+
+On the exact Oracle 7.0.0-1017.21~24.04.1 guest, creating a TASK_STORAGE
+map with `BPF_F_RDONLY` returns EINVAL. The probe therefore creates a normal
+BTF-typed TASK_STORAGE map and freezes it with `BPF_MAP_FREEZE`. User-space
+`BPF_MAP_UPDATE_ELEM` returns EPERM after freeze.
+
+A sleepable BPF LSM `task_alloc` program attached after freeze successfully
+uses `bpf_task_storage_get(..., BPF_LOCAL_STORAGE_GET_F_CREATE)` to create a
+typed child record before child execution. PIDFD lookup sees the record; a
+subsequent user-space update remains EPERM; after exit/reaping, retained PIDFD
+lookup returns ENOENT.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this test and
+the full previous typed/legacy matrix. The runs also performed 600,000
+concurrent lookup/exit observations: 237 marker hits, 599,763 absent results,
+zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `5822b0f1f28fa2937c0744f8b3db8e33a7f8f35c1f4d75f78c9fcade1d88e6a3`.
+- Initramfs SHA256: `21a6676cf48bbb88981b18ae9ccb7b4d7eef078c8ec0305d1a60f6fd8a170792`.
+- Capture hashes/paths are recorded under ZH-T037 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+This is a promising map-writer boundary for the exact tested kernel, not a
+complete authority solution. The writer test deliberately admits an arbitrary
+child record. It does not yet prove that the production typed policy can be
+seeded before freeze, consume a bounded group budget, prevent unauthorized
+BPF program loading, protect link custody or authenticate the supervisor.
+No production source was changed; ZH-015 remains PARTIAL.
