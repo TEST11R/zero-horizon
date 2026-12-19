@@ -173,6 +173,32 @@ def publish_noreplace():
     return publish
 
 
+def same_named_directory(parent, name, directory):
+    try:
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        return os.path.samestat(os.fstat(directory), named)
+    except FileNotFoundError:
+        return False
+
+
+def discard_own_stage(parent, name, staging):
+    # No receipt was issued. Preserve uncertain scratch for inspection rather
+    # than removing bytes from a directory no longer attached at this name.
+    try:
+        if not same_named_directory(parent, name, staging):
+            return
+        for member in FILE_LIMITS:
+            try:
+                os.unlink(member, dir_fd=staging)
+            except FileNotFoundError:
+                pass
+        if same_named_directory(parent, name, staging):
+            os.rmdir(name, dir_fd=parent)
+    except OSError:
+        # Best effort only: keep the original staging failure authoritative.
+        pass
+
+
 def stage_layout(source, args, cleanup, reference=None):
     require(os.geteuid() != 0, "staging requires an unprivileged candidate owner")
     destination = args.stage_to
@@ -198,9 +224,8 @@ def stage_layout(source, args, cleanup, reference=None):
         expected = inspect_layout(source, args, staging)
         require(inspect_layout(staging, args) == expected, "staged inventory mismatch")
         os.fsync(staging)
-        require(os.path.samestat(os.fstat(staging), os.stat(
-            temporary, dir_fd=parent, follow_symlinks=False
-        )), "stage directory changed during inspection")
+        require(same_named_directory(parent, temporary, staging),
+                "stage directory changed during inspection")
         if reference is not None:
             current, pins, prior_check = reference
             require(inspect_layout(current, pins) == prior_check,
@@ -223,15 +248,9 @@ def stage_layout(source, args, cleanup, reference=None):
         if staging is not None:
             try:
                 if not published:
-                    for name in FILE_LIMITS:
-                        try:
-                            os.unlink(name, dir_fd=staging)
-                        except FileNotFoundError:
-                            pass
+                    discard_own_stage(parent, temporary, staging)
             finally:
                 os.close(staging)
-        if not published:
-            os.rmdir(temporary, dir_fd=parent)
 
 
 def inspect_current_reference(source, args, cleanup):

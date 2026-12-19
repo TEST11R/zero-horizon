@@ -134,6 +134,19 @@ class HostCandidateTests(unittest.TestCase):
         self.assertEqual({path.name for path in parent.iterdir()},
                          {"candidate", "candidate-release-v1", "previous"})
 
+    def test_directory_identity_requires_an_existing_matching_entry(self):
+        parent = self.candidate.parent
+        different = parent / "different"
+        different.mkdir(mode=0o700)
+        parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, parent_fd)
+        candidate_fd = os.open(self.candidate, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, candidate_fd)
+        matches = check_host_candidate.same_named_directory
+        self.assertTrue(matches(parent_fd, self.candidate.name, candidate_fd))
+        self.assertFalse(matches(parent_fd, different.name, candidate_fd))
+        self.assertFalse(matches(parent_fd, "absent", candidate_fd))
+
     def test_stage_refusal_with_wrong_pin_cleans_only_temporary_copy(self):
         parent = self.candidate.parent
         stage = parent / "candidate-release-v1"
