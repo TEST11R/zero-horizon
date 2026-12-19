@@ -60,7 +60,7 @@ The userspace harness checks:
   absence, with no wrong values or unexpected errors;
 - re-arming the legacy and typed supervisors permits exactly one more child;
 - typed child records inherit group ID/generation/policy ID, receive workload role and cannot create descendants; post-reap PIDFD lookup returns ENOENT;
-- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid, then accepts a restored active supervisor with a fresh permit.
+- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid; it also rejects zero group ID, generation and policy ID. Restoring a valid active supervisor record with nonzero identity and a fresh permit succeeds.
 
 ## Recorded disposable guest result
 
@@ -98,6 +98,13 @@ e73dc95f54c18961e9992497781fed3768a977e36f64e8fc8de9f304d7f8694e.
 Three fresh guest boots passed typed map creation, typed-hook verifier/load,
 record inheritance, workload-role denial, permit consumption/re-arm and all
 prior checks. Exact compressed captures are recorded under ZH-T033.
+
+The ZH-T035 identity-validation probe binary SHA256 is
+2bdce5c46516d626d780b83601d6a626d7b3e47ffc1b8d8019a363eb0664b1f5.
+The corresponding initramfs SHA256 is
+a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998.
+Three fresh boots also passed zero group ID, zero generation and zero policy
+ID denial cases, as recorded under ZH-T035 in checkpoints/TRYOUTS.md.
 
 Build on an AArch64 host with a static libc toolchain:
 

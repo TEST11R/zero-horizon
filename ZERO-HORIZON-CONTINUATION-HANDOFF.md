@@ -496,3 +496,16 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limits remain: unauthenticated map-FD updates, no trusted supervisor custody, no cross-task group permit serialization, no group seal/commit, measured exec, production integration or reboot recovery. ZH-015 remains PARTIAL.
 - Next: design authority/map-FD custody and multi-task group semantics before production integration.
+
+
+---
+
+## 19. ZH-CP-013 — nonzero typed identity validation (2026-12-19)
+
+- Worktree: `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`; branch `work/zero-lifecycle-b5a2fe6`.
+- Base checkpoint commit: CP-012 `299d6b06568afee41406e0be82318177ed60ced8`.
+- Typed task_alloc now rejects zero group ID, generation and policy ID before role/state/permit evaluation. Each field was tested independently; restoring valid identity preserved child inheritance and permit behavior.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed expanded identity/role/state/permit denials and full typed/legacy matrix. 600,000 concurrent lookup/exit calls: 240 marker, 599,760 absent, zero wrong values/errors.
+- Probe SHA256 `2bdce5c46516d626d780b83601d6a626d7b3e47ffc1b8d8019a363eb0664b1f5`; initramfs SHA256 `a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998`. Captures: ZH-T035 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: nonzero identity is not authenticated; map-FD holders can rewrite records. No supervisor custody, group-wide seal/commit, cross-task issuance serialization, measured exec, production integration or reboot recovery. ZH-015 remains PARTIAL.

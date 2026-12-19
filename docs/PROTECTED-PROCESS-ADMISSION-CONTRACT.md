@@ -766,3 +766,17 @@ can update the supervisor's record in this prototype. There is no
 authenticated supervisor identity, map-FD custody, cross-task group permit
 serialization, atomic group seal/commit, measured exec or reboot recovery.
 ZH-015 remains PARTIAL.
+
+
+## 19. Nonzero typed identity validation — ZH-T035
+
+The typed task_alloc hook now requires nonzero group ID, generation and
+policy ID before considering role, lifecycle state or spawn permit. Each
+zero-valued field was tested independently and denied with EPERM; restoring
+the valid nonzero identity preserved the tested child inheritance and
+one-shot admission path. Three fresh exact Oracle 1017 QEMU TCG boots passed.
+
+These checks only reject empty fields. They do not authenticate the values,
+prove ownership or prevent a process holding the map FD from rewriting them.
+Trusted supervisor identity, map-FD custody, group-wide atomic seal/commit,
+measured exec and reboot recovery remain open. ZH-015 remains PARTIAL.

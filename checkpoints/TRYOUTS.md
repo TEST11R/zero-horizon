@@ -395,3 +395,19 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-typed-negative-run-3.serial.log.gz` — SHA256 `838386604424f40115308ed0a290d38a1358da6ef8a6ff54b68adf0338e24cc3`.
 - Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: this does not authenticate the supervisor or restrict who may update the map FD. It does not serialize a group-wide permit across multiple task records, seal a group atomically, measure exec bytes or prove hostile-root/reboot resistance. ZH-015 remains PARTIAL.
+
+
+## ZH-T035 — reject zero-valued typed task identity fields
+
+- Extended the typed task_alloc hook to reject records with zero `group_id` (u64 offset 0), zero `generation` (u64 offset 8), or zero `policy_id` (u32 offset 28), before role/state/permit evaluation. Each invalid record must fail fork with EPERM.
+- The harness separately tests each zero field while all other supervisor fields remain valid, then restores the nonzero group/generation/policy identity and confirms child admission, identity inheritance, workload descendant denial, one-shot permit consumption/re-arm and post-reap PIDFD ENOENT.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the expanded identity/role/state/permit matrix and full legacy regression. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 240 marker hits, 599,760 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `2bdce5c46516d626d780b83601d6a626d7b3e47ffc1b8d8019a363eb0664b1f5`.
+- Initramfs SHA256: `a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-identity-run-1.serial.log.gz` — SHA256 `71cc794d7064c93328b35da8f5faac0edc328e7fc1946bb71559a83c225d5d8b`.
+  - run 2 `oracle-1017-qemu-tcg-typed-identity-run-2.serial.log.gz` — SHA256 `def3aff42adc10b8e4fccb5d86c6bdf7784bd548d70bd20fe541b56b745cb7bc`.
+  - run 3 `oracle-1017-qemu-tcg-typed-identity-run-3.serial.log.gz` — SHA256 `0a7b0b59a91d39d0b3d809fe3cebd62d3d9abaa68a7fc2793bb9fb318b5f6b84`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: nonzero identity fields are now required by this prototype but are not cryptographically authenticated or bound to a trusted owner. Map-FD holders can still rewrite them. No group-wide atomic seal/commit, cross-task issuance serialization, measured exec or production authority. ZH-015 remains PARTIAL.

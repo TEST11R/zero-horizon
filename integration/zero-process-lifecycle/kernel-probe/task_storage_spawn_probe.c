@@ -622,9 +622,22 @@ static int zh_load_typed_task_alloc_program(int map_fd, uint32_t hook_btf_id)
           .imm = 0 },
         { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_task_storage_get },
         { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
-          .off = 34, .imm = 0 }, /* no record -> allow */
+          .off = 40, .imm = 0 }, /* no record -> allow */
         { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6,
           .src_reg = BPF_REG_0 },
+        /* Reject missing identity before interpreting role or permit. */
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 0 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 35, .imm = 0 },
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 8 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 33, .imm = 0 },
+        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_6, .off = 28 },
+        { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
+          .off = 31, .imm = 0 },
         /* Only an active supervisor may consume a spawn permit. */
         { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_6, .off = 16 },
@@ -1023,6 +1036,25 @@ static int zh_test_typed_task_alloc_hook(int map_fd, int self_pidfd,
     if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0)
         goto out;
     puts("PASS: typed supervisor record restored after negative role/state/permit cases");
+
+    supervisor.group_id = 0;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_expect_fork_denied("zero group ID") != 0)
+        goto out;
+    supervisor.group_id = UINT64_C(0x9a7b6c5d4e3f2101);
+    supervisor.generation = 0;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_expect_fork_denied("zero generation") != 0)
+        goto out;
+    supervisor.generation = 42;
+    supervisor.policy_id = 0;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_expect_fork_denied("zero policy ID") != 0)
+        goto out;
+    supervisor.policy_id = 77;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0)
+        goto out;
+    puts("PASS: typed supervisor record restored after zero-identity cases");
 
     if (zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
         goto out;

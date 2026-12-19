@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-012
+# Zero-Horizon Checkpoint — ZH-CP-013
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** extend typed-record `task_alloc` negative tests for workload role, inactive lifecycle state and consumed permit, then verify valid supervisor admission still succeeds in disposable Oracle 1017 guests.
-**Stage:** **PARTIAL — typed-record `task_alloc` now denies workload-role, inactive-supervisor and consumed-permit cases while preserving valid supervisor admission; three fresh exact Oracle 1017 QEMU boots passed. Authenticated authority, whole-group seal/commit, measured exec and recovery remain open.**
+**Scope:** require nonzero group ID, generation and policy ID in typed task records and verify each zero-field record is denied in disposable Oracle 1017 guests.
+**Stage:** **PARTIAL — typed `task_alloc` rejects zero group ID, generation and policy ID in addition to invalid role/state/permit records; valid inherited child admission passed in three fresh exact Oracle 1017 QEMU boots. Identity authenticity, authority custody, whole-group seal/commit, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -516,3 +516,33 @@ reboot recovery. ZH-015 remains PARTIAL.
 Next: design and test authority/map-FD custody and multi-task group semantics
 before connecting this policy to production Zero. Do not start Mini Horizon
 under this prototype or claim protected execution is complete.
+
+
+## 19. ZH-CP-013 — nonzero typed task identity validation
+
+The typed task_alloc hook now rejects a task record if `group_id` (u64 at
+byte offset 0), `generation` (u64 at offset 8) or `policy_id` (u32 at offset
+28) is zero. The harness tests each field independently while the remaining
+supervisor role/state/permit values are valid, then restores the valid
+nonzero identity and confirms the normal child admission path still succeeds.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the expanded
+identity, role, lifecycle-state and permit denial matrix, child identity
+inheritance, workload descendant denial, post-reap PIDFD ENOENT, permit
+consumption/re-arm and all legacy regression tests. Across these boots,
+600,000 concurrent lookup/exit observations yielded 240 marker hits, 599,760
+absent results, zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `2bdce5c46516d626d780b83601d6a626d7b3e47ffc1b8d8019a363eb0664b1f5`.
+- Initramfs SHA256: `a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998`.
+- Compressed capture hashes/paths are recorded under ZH-T035 in
+  `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+Nonzero fields are structural checks only. They are not cryptographically
+authenticated or bound to a trusted owner; any holder of the map FD can still
+rewrite them in this prototype. Group-wide atomic seal/commit, cross-task
+permit serialization, measured immutable exec, authenticated supervisor
+custody, production integration and reboot recovery remain open. ZH-015
+remains PARTIAL.
