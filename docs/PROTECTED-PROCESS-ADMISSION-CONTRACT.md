@@ -1079,3 +1079,41 @@ high-contention concurrent stress test; complete group transaction/restart
 semantics, signed supervisor lease integration, clone/task_free/exit/namespace
 coverage, measured-exec enforcement, recovery wiring, x86-64 runtime and
 independent security review remain open.
+
+## 35. Owner-signed broker lease gates TASK_STORAGE supervisor promotion — ZH-CP-035
+
+Production TASK_STORAGE enrollment now creates a PENDING record with zero
+spawn permits and no lease cookie. The sleepable task_alloc program refuses
+to create children for a tracked task unless its record is an active
+SUPERVISOR, has a nonzero lease cookie, and its group generation/policy match
+the shared budget. Successful children inherit the cookie in their 40-byte
+workload record and remain unable to spawn further descendants.
+
+The broker's production handshake now performs the normal pinned mutual
+owner/broker authentication first, then a second encrypted lease exchange.
+The broker names its exact local pid_tgid and monotonic session generation.
+The remote owner signs the domain-separated session transcript including the
+hash of the first handshake transcript. The broker verifies the pinned
+owner signature and generation before returning AZLA1. A replay or invalid
+signature does not authorize the kernel record.
+
+At startup the production broker initializes BPF and enrols itself as PENDING,
+but deliberately does not arm, enter AppArmor, apply Landlock or install
+seccomp. After the signed session lease verifies, the broker promotes its
+pending TASK_STORAGE record, then arms BPF and applies AppArmor, Landlock and
+seccomp. The owner client uses the lease-aware handshake for both production
+connection operations. The arm API additionally refuses unless every
+pre-enrolled group member has been authorized.
+
+The channel-level integration test covers a valid signed session, exact
+broker-thread pid_tgid, handshake-hash binding, tampered signature rejection
+without authority mutation, replayed generation rejection and higher
+generation renewal. The AArch64 QEMU task admission test separately proves
+both pending supervisors are denied spawn before test-only proof promotion,
+then revalidates the production descendant controls.
+
+Limits: the QEMU test does not run the full production daemon and remote owner
+together; that full end-to-end daemon integration remains to be exercised. The
+kernel cookie is a nonzero 64-bit discriminator, not the full signature digest.
+Broker authority generation is process-local, and lease expiry, revocation,
+owner death/restart and durable generation persistence remain open.

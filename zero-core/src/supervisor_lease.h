@@ -30,4 +30,18 @@ int arcum_supervisor_lease_check(const struct arcum_supervisor_authority *author
     uint64_t observed_pid_tgid, uint64_t generation);
 int arcum_supervisor_lease_revoke(struct arcum_supervisor_authority *authority,
     uint64_t subject_pid_tgid, uint64_t generation);
+/* Session-bound lease transcript uses the SHA-256 of the already verified
+ * owner/broker handshake transcript, so no unauthenticated handshake fields
+ * are reintroduced on the second exchange. */
+int arcum_supervisor_session_lease_transcript(char *out, size_t cap,
+    const uint8_t owner_ed_pub[32], const uint8_t broker_ed_pub[32],
+    const char *measurement, const uint8_t handshake_hash[32],
+    uint64_t subject_pid_tgid, uint64_t generation);
+int arcum_supervisor_session_lease_grant(
+    struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation,
+    const uint8_t owner_ed_pub[32], const uint8_t broker_ed_pub[32],
+    const char *measurement, const uint8_t handshake_hash[32],
+    const uint8_t signature[64]);
+
 #endif

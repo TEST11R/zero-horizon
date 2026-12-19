@@ -134,7 +134,7 @@ for required in (
     'seed_seal_task_storage(pidfd)',
     'I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12)',
     'SEAL_TASK_ROLE_WORKLOAD',
-    'I_ST_W(R10, -8, 0)',
+    'I_ST_W(R10, -16, 0)',
     'bpf_map_freeze(g_task_storage_fd)',
     'bpf_map_freeze(g_group_budget_fd)',
 ):
@@ -172,4 +172,87 @@ arm64 = seal[seal.find("#elif defined(__aarch64__)"):seal.find("#else\n/* Unsupp
 for required in ("0xc00000b7u", "434", "438", "129", "130", "131", "424", "PR_SET_NO_NEW_PRIVS", "PTRACE_GETREGSET"):
     if required not in arm64:
         raise SystemExit(f"FAIL: AArch64 blindfold/revocation path missing {required}")
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE group admission/descendant guards, getattr/BTF, task_kill, and AArch64 blindfold checks pass")
+
+# CP035: production supervisor records must remain PENDING until a fresh,
+# channel-bound owner signature authorizes the exact broker pid_tgid.
+root = Path(__file__).resolve().parents[1] / "src"
+broker = (root / "broker.c").read_text(encoding="utf-8")
+owner = (root / "owner.c").read_text(encoding="utf-8")
+handshake = (root / "secure_handshake.c").read_text(encoding="utf-8")
+lease = (root / "supervisor_lease.c").read_text(encoding="utf-8")
+
+for required in (
+    "SEAL_TASK_ROLE_PENDING",
+    "int arcum_seal_authorize_supervisor(",
+    "record.role = SEAL_TASK_ROLE_SUPERVISOR",
+    "record.spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET",
+    "record.lease_cookie = cookie",
+    "g_supervisor_authorized_count != g_protected_count",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL owner lease authorization missing from seal: {required}")
+
+for required in (
+    "arcum_supervisor_session_lease_transcript",
+    "arcum_supervisor_session_lease_grant",
+    "arcum_ed25519_verify",
+    "handshake_sha256=%s",
+    "subject_pid_tgid=%llu",
+    "generation=%llu",
+):
+    if required not in lease:
+        raise SystemExit(f"FAIL session lease verifier missing {required}")
+
+for required in (
+    "arcum_handshake_owner_lease(",
+    "arcum_handshake_broker_lease(",
+    "AZLQ1",
+    "AZLP1",
+    "AZLA1",
+    "supervisor_lease_verified",
+):
+    if required not in handshake:
+        raise SystemExit(f"FAIL encrypted supervisor lease exchange missing {required}")
+
+for required in (
+    "arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch)",
+    "arcum_handshake_owner_lease(fd,ed_priv,ed_pub,pin,expect,&ch)",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL production owner path does not request a supervisor lease: {required}")
+
+serve_start = broker.find("static void serve_production(int cfd)")
+serve_end = broker.find("static int daemon_main(void)", serve_start)
+serve = broker[serve_start:serve_end]
+if serve_start < 0 or serve_end < 0:
+    raise SystemExit("FAIL production serve path missing")
+handshake_at = serve.find("arcum_handshake_broker_lease(")
+arm_at = serve.find("production_arm_after_owner_lease(cfd, ch)")
+command_at = serve.find("arcum_channel_socket_recv(cfd, ch")
+if handshake_at < 0 or arm_at < 0 or command_at < 0 or not handshake_at < arm_at < command_at:
+    raise SystemExit("FAIL production broker must verify owner lease and arm before accepting encrypted commands")
+
+arm_helper_start = broker.find("static int production_arm_after_owner_lease(")
+arm_helper_end = broker.find("/* One accepted production connection.", arm_helper_start)
+arm_helper = broker[arm_helper_start:arm_helper_end]
+authorize_at = arm_helper.find("arcum_seal_authorize_supervisor(")
+seal_arm_at = arm_helper.find("arcum_seal_arm()")
+apparmor_at = arm_helper.find("arcum_apparmor_load(")
+landlock_at = arm_helper.find("arcum_landlock_restrict(")
+seccomp_at = arm_helper.find("arcum_seccomp_deny_dangerous(")
+if not (0 <= authorize_at < seal_arm_at < apparmor_at < landlock_at < seccomp_at):
+    raise SystemExit("FAIL broker owner-lease authorization / arm / AppArmor / Landlock / seccomp order")
+
+daemon_start = broker.find("static int daemon_main(void)")
+accept_loop = broker.find("for (;;) {\n        int cfd = accept", daemon_start)
+startup = broker[daemon_start:accept_loop]
+if startup.find("arcum_seal_init()") < 0 or startup.find("arcum_seal_add_pid(getpid())") < 0:
+    raise SystemExit("FAIL production broker must prepare BPF links and pending supervisor before listen")
+prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
+lab_start = startup.find("} else {", prod_start)
+prod_startup = startup[prod_start:lab_start]
+if "arcum_seal_arm()" in prod_startup or "arcum_apparmor_apply(" in prod_startup or "arcum_seccomp_deny_dangerous()" in prod_startup:
+    raise SystemExit("FAIL production broker must not arm before signed owner lease")
+if "g_supervisor_authority.highest_generation + 1" not in broker:
+    raise SystemExit("FAIL broker lease generation is not monotonic")
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner-signed lease ordering, BTF, task_kill and AArch64 blindfold checks pass")

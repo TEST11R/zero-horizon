@@ -1,45 +1,50 @@
-# Zero-Horizon Checkpoint — ZH-CP-034 (production TASK_STORAGE descendant admission)
+# Zero-Horizon Checkpoint — ZH-CP-035 (owner-signed supervisor lease gate)
 
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
-Branch: work/zh034-task-storage
-Parent: ZH-CP-033 (bulk integration), commit 68e5c69
+Branch: work/zh035-supervisor-broker-integration
+Parent: ZH-CP-034 (0e9bd6b)
 
-CP-034 integrates the first production TASK_STORAGE descendant-admission path.
+CP-035 connects the owner-signed supervisor lease to the production
+owner/broker session and the TASK_STORAGE admission boundary.
 
-Production group admission uses a BTF-typed TASK_STORAGE map, a shared
-generation/policy-bound budget map and the sleepable bpf_lsm_task_alloc hook
-as the 14th owned BPF LSM link. Enrolled supervisors receive typed records.
-Each admitted child atomically consumes one of 64 shared permits and receives
-an active workload record with zero spawn authority. Workload descendants
-cannot create further tasks.
+The normal mutual authenticated handshake now completes first. The broker
+then sends an encrypted lease request containing its exact pid_tgid and a
+monotonic session generation. The owner signs a domain-separated transcript
+bound to both pinned identities, measured image and the original
+handshake-transcript hash. The broker verifies the signature and replay
+window before returning a positive encrypted acknowledgement. Both production
+owner connection paths use the lease-aware handshake.
 
-Ptrace, getpgid, getscheduler and task_kill guards consult TASK_STORAGE, so
-descendants are protected without separate userspace PID enrolment. The exact
-owner thread can terminate a tagged descendant; a non-owner supervisor cannot.
+Production broker startup attaches BPF and pre-enrols its own TASK_STORAGE
+record as PENDING, with zero spawn permits and no lease cookie. It does not
+arm or enter AppArmor, Landlock or seccomp before owner authorization. Once
+the owner-signed lease verifies, the broker promotes the pending record,
+calls BPF arm, then applies AppArmor, Landlock and seccomp. Arm refuses unless
+every enrolled supervisor record has been authorized. TASK_STORAGE records
+are 40 bytes and pass the nonzero lease cookie into workload descendants.
 
-The exact Oracle 7.0.0-1017 AArch64 QEMU runner passed three fresh full-init
-boots and three fresh full-arm boots. The arm test verified two supervisor
-records, all 64 child permits consumed, child re-spawn denied, shared budget
-exhaustion visible to the second supervisor, descendant getpgid/ptrace hiding,
-supervisor signal denial and exact-owner descendant SIGKILL. It also retained
-the previous stale-pidfd, 14-link foreign revocation, BPF command custody,
-map freeze, blindfold and owner shutdown checks. Evidence and all hashes are
-in the CP-034 history file and the six compressed serial logs under
-zero-core/tests/results/oracle-1017-production-task-storage-*.
+Regression passed: native AArch64 make clean all; native AArch64
+make test-portable, including the AF_UNIX lease handshake test; x86-64
+make clean all CC=x86_64-linux-gnu-gcc (compile-only); CP-035-aware custody
+checker; runner syntax and git diff --check. The real owner/broker lease
+functions passed their separate AF_UNIX socketpair test for valid proof,
+exact subject, transcript binding, tampered-signature rejection, replay
+denial and higher generation. The exact Oracle 7.0.0-1017 AArch64 QEMU
+runner passed three full-init and three arm boots. Each arm boot proves
+PENDING supervisors cannot fork before authorization and revalidates the
+64-child group budget and descendant guards.
 
-Regression: native AArch64 make clean all and make test-portable pass. The
-x86_64-linux-gnu-gcc full cross-build passes (compile-only). The TASK_STORAGE-
-aware BPF custody checker, guest-runner shell syntax and git diff --check pass.
-The broader make test was attempted earlier but stops at the host BPF LSM
-self-test with EPERM in this unprivileged SentinelX context; it is not claimed
-as a pass.
+Limits: the QEMU runs use the direct production seal guest harness, not the
+complete production broker daemon and remote owner together. The socketpair
+test separately exercises the real lease-exchange functions. The TASK_STORAGE
+cookie is a nonzero 64-bit discriminator derived from the verified proof
+digest, and broker generation is process-local. Lease expiry/revocation,
+durable generation, owner death/restart, high-contention CAS, full group
+restart lifecycle, bprm measured-exec enforcement, broker/key-release
+recovery, complete clone/task_free/namespace coverage, native x86-64 runtime
+and independent kernel/BPF review remain open.
 
-Remaining: high-contention CAS stress and full group
-prepare/freeze/commit/revoke/restart; broker/BPF integration of signed
-supervisor leases; kernel-enforced measured exec; broker/key-release
-integration of recovery; complete clone/fork/vfork/clone3/task_free/exit/
-namespace coverage; native x86-64 runtime; independent security review.
-ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED and protected Mini Horizon
+ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED; protected Mini Horizon
 launch remains blocked. The shared integration checkout was not changed.
 No ordinary-host arming, production deployment or push was performed.

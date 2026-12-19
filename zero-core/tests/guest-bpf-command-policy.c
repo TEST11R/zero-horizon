@@ -35,6 +35,7 @@ struct task_spawn_result {
     int first_child_pid;
     int supervisor_sigterm_denied;
     int supervisor_sigkill_denied;
+    int pending_spawn_denied;
 };
 
 static int descendant_fork_is_denied(void) {
@@ -58,7 +59,20 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd) {
         int held_gate[2] = {-1, -1};
         pid_t held_child = -1;
         memset(&result, 0, sizeof result);
-        if (request == 'g') {
+        if (request == 'p') {
+            errno = 0;
+            pid_t pending_child = fork();
+            if (pending_child < 0) {
+                result.pending_spawn_denied = errno == EPERM;
+                result.saved_errno = errno;
+            } else if (pending_child == 0) {
+                _exit(95);
+            } else {
+                result.unexpected_child++;
+                (void)kill(pending_child, SIGKILL);
+                (void)waitpid(pending_child, NULL, 0);
+            }
+        } else if (request == 'g') {
             for (int i = 0; i < 64; i++) {
                 int gate[2] = {-1, -1};
                 if (i == 0 && pipe(gate) != 0) {
@@ -527,6 +541,39 @@ int main(int argc, char **argv) {
             perror("register protected group members"); return 1;
         }
         close(protected2_pidfd);
+        /* TASK_STORAGE registration is only pending until owner proof.
+         * Both pre-enrolled workers must fail closed before lease grant. */
+        if (write(protected_gate[1], "p", 1) != 1 ||
+            write(second_gate[1], "p", 1) != 1) {
+            perror("trigger pending-supervisor admission checks"); return 1;
+        }
+        struct task_spawn_result pending1, pending2;
+        memset(&pending1, 0, sizeof pending1);
+        memset(&pending2, 0, sizeof pending2);
+        if (read(protected_result[0], &pending1, sizeof pending1) != sizeof pending1 ||
+            read(second_result[0], &pending2, sizeof pending2) != sizeof pending2 ||
+            !pending1.pending_spawn_denied || !pending2.pending_spawn_denied ||
+            pending1.unexpected_child != 0 || pending2.unexpected_child != 0) {
+            fprintf(stderr, "FAIL pending supervisors spawned before owner lease: p1=%d p2=%d unexpected=%d/%d errno=%d/%d\\n",
+                    pending1.pending_spawn_denied, pending2.pending_spawn_denied,
+                    pending1.unexpected_child, pending2.unexpected_child,
+                    pending1.saved_errno, pending2.saved_errno);
+            return 1;
+        }
+        puts("PASS production TASK_STORAGE admission: both pending supervisor records denied spawn before owner-signed lease");
+        uint8_t test_lease_digest[32];
+        memset(test_lease_digest, 0xa5, sizeof test_lease_digest);
+        uint64_t protected_lease = ((uint64_t)(uint32_t)protected << 32) |
+                                   (uint32_t)protected;
+        uint64_t protected2_lease = ((uint64_t)(uint32_t)protected2 << 32) |
+                                    (uint32_t)protected2;
+        if (arcum_seal_authorize_supervisor(protected_lease, 1,
+                                            test_lease_digest) != 0 ||
+            arcum_seal_authorize_supervisor(protected2_lease, 1,
+                                            test_lease_digest) != 0) {
+            perror("authorize protected group supervisors"); return 1;
+        }
+        memset(test_lease_digest, 0, sizeof test_lease_digest);
         if (arcum_seal_arm() != 0) { perror("arcum_seal_arm AArch64"); return 1; }
         uint32_t sealed = 0;
         if (arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 1) {
@@ -670,7 +717,7 @@ int main(int argc, char **argv) {
         close(protected_gate[1]); close(protected_result[0]); close(second_result[0]);
         close(foreign_gate[1]); close(foreign_result[0]);
         puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 14-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
-        puts("ZH034_TASK_STORAGE_GROUP_PASS");
+        puts("ZH035_OWNER_LEASE_TASK_STORAGE_PASS");
         return 0;
     }
 

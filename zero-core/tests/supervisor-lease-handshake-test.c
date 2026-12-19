@@ -1,0 +1,129 @@
+#include "arcum.h"
+#include "supervisor_lease.h"
+
+#include <pthread.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define CHECK(x,m) do { if (!(x)) { fprintf(stderr,"FAIL supervisor lease handshake: %s line=%d\n",m,__LINE__); return 1; } } while (0)
+
+struct broker_args {
+    int fd;
+    const uint8_t *broker_priv;
+    const uint8_t *broker_pub;
+    const uint8_t *owner_pub;
+    const char *measurement;
+    struct arcum_supervisor_authority *authority;
+    uint64_t generation;
+    int rc;
+    uint64_t subject;
+    uint8_t digest[32];
+};
+
+static void *broker_thread(void *opaque) {
+    struct broker_args *a=(struct broker_args *)opaque;
+    struct arcum_channel ch;
+    memset(&ch,0,sizeof ch);
+    a->rc=arcum_handshake_broker_lease(a->fd,a->broker_priv,a->broker_pub,
+        a->owner_pub,a->measurement,a->authority,a->generation,&ch);
+    if(a->rc==0) {
+        a->subject=ch.supervisor_pid_tgid;
+        memcpy(a->digest,ch.supervisor_lease_digest,32);
+        if(!ch.supervisor_lease_verified) a->rc=-2;
+    }
+    arcum_channel_clear(&ch);
+    close(a->fd);
+    return NULL;
+}
+
+static int run_exchange(const uint8_t owner_priv[32],const uint8_t owner_pub[32],
+                        const uint8_t broker_priv[32],const uint8_t broker_pub[32],
+                        const char *measurement,
+                        struct arcum_supervisor_authority *authority,
+                        uint64_t generation,int expect_success) {
+    uint64_t previous_generation=authority->highest_generation;
+    int sv[2];
+    if(socketpair(AF_UNIX,SOCK_STREAM,0,sv)!=0)return -1;
+    struct broker_args args={
+        .fd=sv[0],.broker_priv=broker_priv,.broker_pub=broker_pub,
+        .owner_pub=owner_pub,.measurement=measurement,
+        .authority=authority,.generation=generation,.rc=-99
+    };
+    pthread_t thread;
+    if(pthread_create(&thread,NULL,broker_thread,&args)!=0){
+        close(sv[0]);close(sv[1]);return -1;
+    }
+    struct arcum_channel owner_channel;
+    memset(&owner_channel,0,sizeof owner_channel);
+    int owner_rc=arcum_handshake_owner_lease(sv[1],owner_priv,owner_pub,
+        broker_pub,measurement,&owner_channel);
+    int owner_verified=owner_channel.supervisor_lease_verified;
+    uint64_t owner_subject=owner_channel.supervisor_pid_tgid;
+    uint64_t owner_generation=owner_channel.supervisor_generation;
+    uint8_t owner_digest[32];
+    memcpy(owner_digest,owner_channel.supervisor_lease_digest,32);
+    arcum_channel_clear(&owner_channel);
+    close(sv[1]);
+    pthread_join(thread,NULL);
+    int ok;
+    if(expect_success) {
+        ok=owner_rc==0&&owner_verified&&args.rc==0&&args.subject==owner_subject&&
+           owner_generation==generation&&
+           memcmp(owner_digest,args.digest,32)==0&&
+           authority->current.active&&
+           authority->current.generation==generation&&
+           authority->current.subject_pid_tgid==args.subject&&
+           memcmp(authority->current.proof_digest,args.digest,32)==0;
+    } else {
+        ok=owner_rc!=0&&args.rc!=0&&
+           authority->highest_generation==previous_generation;
+    }
+    arcum_cleanse(owner_digest,sizeof owner_digest);
+    return ok?0:-1;
+}
+
+int main(void) {
+    CHECK(arcum_crypto_init()==0,"crypto init");
+    uint8_t owner_pub[32],owner_priv[32],broker_pub[32],broker_priv[32];
+    CHECK(arcum_ed25519_keygen(owner_pub,owner_priv)==0,"owner keygen");
+    CHECK(arcum_ed25519_keygen(broker_pub,broker_priv)==0,"broker keygen");
+    char measurement[65];
+    memset(measurement,'a',64);measurement[64]=0;
+    struct arcum_supervisor_authority authority;
+    arcum_supervisor_authority_init(&authority);
+    uint8_t handshake_hash[32], bad_signature[64];
+    memset(handshake_hash, 0x5a, sizeof handshake_hash);
+    uint64_t test_subject=((uint64_t)(uint32_t)getpid()<<32)|(uint32_t)getpid();
+    char lease_transcript[1024];
+    int lease_len=arcum_supervisor_session_lease_transcript(
+        lease_transcript,sizeof lease_transcript,owner_pub,broker_pub,
+        measurement,handshake_hash,test_subject,1);
+    CHECK(lease_len>0,"session lease transcript");
+    CHECK(arcum_ed25519_sign(owner_priv,(const uint8_t*)lease_transcript,
+        (size_t)lease_len,bad_signature)==0,"session lease test signature");
+    bad_signature[7]^=0x80;
+    errno=0;
+    CHECK(arcum_supervisor_session_lease_grant(&authority,test_subject,1,
+        owner_pub,broker_pub,measurement,handshake_hash,bad_signature)==-1 &&
+        errno==EKEYREJECTED,"tampered session signature rejected");
+    CHECK(authority.highest_generation==0&&!authority.current.active,
+          "invalid session signature does not mutate authority");
+    arcum_cleanse(lease_transcript,sizeof lease_transcript);
+    arcum_cleanse(bad_signature,sizeof bad_signature);
+    arcum_cleanse(handshake_hash,sizeof handshake_hash);
+    CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
+                       &authority,1,1)==0,"first signed lease exchange");
+    CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
+                       &authority,1,0)==0,"replayed generation denied");
+    CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
+                       &authority,2,1)==0,"higher generation rotates");
+    CHECK(authority.highest_generation==2&&authority.current.active,
+          "authority retains monotonic active generation");
+    arcum_cleanse(owner_priv,sizeof owner_priv);
+    arcum_cleanse(broker_priv,sizeof broker_priv);
+    puts("PASS supervisor lease handshake: channel-bound owner signature, exact broker pid_tgid, replay denial and generation rotation");
+    return 0;
+}

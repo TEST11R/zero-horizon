@@ -145,6 +145,11 @@ struct arcum_channel {
     uint64_t recv_seq;
     uint8_t role;
     uint8_t initialized;
+    uint8_t supervisor_lease_verified;
+    uint8_t reserved_lease[7];
+    uint64_t supervisor_pid_tgid;
+    uint64_t supervisor_generation;
+    uint8_t supervisor_lease_digest[32];
 };
 int arcum_channel_init(struct arcum_channel *s, const uint8_t shared[32],
                        const uint8_t *verified_transcript, size_t transcript_len,
@@ -194,6 +199,22 @@ int arcum_handshake_broker(int fd, const uint8_t broker_priv[32],
                            const uint8_t pinned_owner_pub[32],
                            const char *local_measurement,
                            struct arcum_channel *out);
+/* Production variant: the ordinary mutual handshake is followed by an
+ * owner-signed lease bound to the verified channel transcript, exact local
+ * pid_tgid and monotonic generation. */
+struct arcum_supervisor_authority;
+int arcum_handshake_owner_lease(int fd, const uint8_t owner_priv[32],
+                                const uint8_t owner_pub[32],
+                                const uint8_t pinned_broker_pub[32],
+                                const char *expected_measurement,
+                                struct arcum_channel *out);
+int arcum_handshake_broker_lease(int fd, const uint8_t broker_priv[32],
+                                 const uint8_t broker_pub[32],
+                                 const uint8_t pinned_owner_pub[32],
+                                 const char *local_measurement,
+                                 struct arcum_supervisor_authority *authority,
+                                 uint64_t generation,
+                                 struct arcum_channel *out);
 
 /* Authenticated binary AF_UNIX framing; production uses this after signed handshake. */
 int arcum_channel_socket_send(int fd, struct arcum_channel *s,
@@ -276,6 +297,12 @@ int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 /* Retains a duplicate pidfd and binds the protected TGID to that stable task identity. */
 int arcum_seal_add_pidfd(int pidfd);
+/* Promote a pending pre-enrolled task to supervisor only after the broker
+ * verifies the owner's signed session lease. Caller is the original seal
+ * owner thread; subject must resolve to the retained pidfd identity. */
+int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
+                                    uint64_t generation,
+                                    const uint8_t proof_digest[32]);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);
 #ifdef ARCUM_LINK_TESTING

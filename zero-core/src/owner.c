@@ -236,7 +236,7 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     if (volume_owner_unwrap(volume, x_priv, dek) != AR_OK) goto done;
     fd = owner_connect(runtime);
     if (fd < 0) goto done;
-    if (arcum_handshake_owner(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
+    if (arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
     size_t sess_len = 0, reply_len = 0;
     if (channel_exchange(fd, &ch, "SESSION", sess, sizeof sess, &sess_len) != 0)
         goto done;
@@ -366,7 +366,7 @@ static int do_auth_object(const char *runtime,const char *owner,
     }
     fd=owner_connect(runtime);
     if (fd<0 ||
-        arcum_handshake_owner(fd,ed_priv,ed_pub,pin,expect,&ch)!=0 ||
+        arcum_handshake_owner_lease(fd,ed_priv,ed_pub,pin,expect,&ch)!=0 ||
         arcum_channel_socket_send(fd,&ch,(uint8_t *)request,strlen(request))!=0 ||
         arcum_channel_socket_recv(fd,&ch,(uint8_t *)response,
                                   ARCUM_CHANNEL_MAX_PLAIN,&response_len)!=0 ||

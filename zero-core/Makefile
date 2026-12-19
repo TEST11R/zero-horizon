@@ -97,20 +97,20 @@ $(BIN)/arcum-owner-object-reply-test: tests/owner-object-reply-test.c src/owner_
 $(BIN)/arcum-owner-reply-test: tests/owner-reply-test.c src/owner_reply.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-reply-test.c src/owner_reply.c
 
-$(BIN)/arcum-owner-auth-cli-test: tests/owner-auth-cli-test.c src/owner_auth_client.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-auth-cli-test.c src/owner_auth_client.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+$(BIN)/arcum-owner-auth-cli-test: tests/owner-auth-cli-test.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/owner-auth-cli-test.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
-$(BIN)/arcum-handshake-mitm-test: tests/handshake-mitm-test.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/handshake-mitm-test.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+$(BIN)/arcum-handshake-mitm-test: tests/handshake-mitm-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/handshake-mitm-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
-$(BIN)/arcum-enrolled-handshake-test: tests/enrolled-handshake-test.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/enrolled-handshake-test.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+$(BIN)/arcum-enrolled-handshake-test: tests/enrolled-handshake-test.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/enrolled-handshake-test.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 $(BIN)/arcum-broker-identity-test: tests/broker-identity-test.c src/broker_identity.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/broker-identity-test.c src/broker_identity.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
-$(BIN)/arcum-secure-handshake-test: tests/secure-handshake-test.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/secure-handshake-test.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+$(BIN)/arcum-secure-handshake-test: tests/secure-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/secure-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 $(BIN)/arcum-channel-socket-test: tests/channel-socket-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/channel-socket-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
@@ -182,14 +182,14 @@ $(BIN):
 $(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c src/seal.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c src/seal.c
 
-$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
 $(BIN)/arcum-redteam: src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
@@ -303,3 +303,12 @@ all: $(BIN)/arcum-seal-recovery-test
 test-portable: test-seal-recovery
 test-seal-recovery: $(BIN)/arcum-seal-recovery-test
 	$(BIN)/arcum-seal-recovery-test
+
+$(BIN)/arcum-supervisor-lease-handshake-test: tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -pthread -o $@ tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+
+.PHONY: test-supervisor-lease-handshake
+all: $(BIN)/arcum-supervisor-lease-handshake-test
+test-portable: test-supervisor-lease-handshake
+test-supervisor-lease-handshake: $(BIN)/arcum-supervisor-lease-handshake-test
+	$(BIN)/arcum-supervisor-lease-handshake-test

@@ -7,10 +7,41 @@ generation. Checks require the exact thread identity and generation. Higher
 signed generations rotate the lease; an active subject can revoke its own
 lease. Replayed generations and mismatched threads fail closed.
 
-The module is deliberately not described as production supervisor authority.
-It is not yet connected to the broker's owner-auth session, the BPF owner map,
-kernel task storage, credential persistence, owner-driven revocation, thread
-death cleanup, pidfd lifecycle, restart recovery, or cross-process delegation.
-The current production BPF owner remains the exact pid_tgid captured by
-arcum_seal_init(). Wire-up requires a reviewed enrollment and boot-order
-contract before the kernel is armed.
+At the CP-033 primitive checkpoint this module was not yet connected to
+broker authentication or kernel TASK_STORAGE. CP-035 adds an encrypted
+owner-signed session lease to the production owner/broker channel and uses
+successful verification to promote a pending TASK_STORAGE supervisor record
+before arm. The current production BPF command owner remains the exact
+pid_tgid captured by arcum_seal_init(). Credential persistence, lease expiry,
+active revocation, owner-thread death cleanup, durable generation, restart
+recovery and cross-process delegation remain open.
+
+## CP-035 broker/session integration
+
+The lease primitive is now connected to the production owner/broker handshake.
+After the pinned mutual handshake, the broker sends an encrypted request that
+names its exact local pid_tgid and a monotonic session generation. The owner
+signs a domain-separated transcript bound to the original handshake hash,
+owner and broker identities, measurement, subject and generation. The broker
+verifies the signature and replay window before returning the positive lease
+acknowledgement.
+
+Production broker startup now leaves its seeded TASK_STORAGE supervisor
+record in PENDING state. It promotes the record and calls arcum_seal_arm()
+only after the signed lease is verified. The BPF task_alloc policy rejects
+spawns from pending records. AppArmor, Landlock and seccomp are applied only
+after the lease-authorized arm. Both production owner connection paths use
+the lease-aware owner handshake.
+
+The socketpair integration test exercises the real encrypted handshake
+functions and verifies tampered-signature rejection, replay rejection and
+higher-generation renewal. The QEMU guest proves pending records cannot spawn
+before the test-only lease promotion and re-runs the production TASK_STORAGE
+descendant policy tests.
+
+This is not a complete supervisor lifecycle: the kernel record stores a
+nonzero 64-bit cookie derived from the verified proof digest rather than the
+full proof, and the broker's session generation is not persisted across daemon
+restart. Lease expiry, remote revocation, owner-thread death cleanup, durable
+credential rotation, full daemon/remote-owner QEMU integration and restart
+recovery remain open.

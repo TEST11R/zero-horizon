@@ -1,5 +1,6 @@
 #include "arcum.h"
 #include "nonce_journal.h"
+#include "supervisor_lease.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -47,6 +48,11 @@ static volatile pid_t g_watch_target;
 /* Production signing identity. Private half is one closed-fd secretmem page.
  * Never written to disk. Lab --auth-test keeps its own identity. */
 static struct arcum_broker_identity g_broker_id;
+/* Remote owner-signed supervisor lease authority. It is initialized once and
+ * generations are monotonic across authenticated channel reconnects. */
+static struct arcum_supervisor_authority g_supervisor_authority;
+static uint64_t g_supervisor_subject_pid_tgid;
+
 /* Non-NULL only while an authenticated production command is in flight.
  * Replies then go out as channel frames, not plaintext. */
 static struct arcum_channel *g_reply_channel;
@@ -565,6 +571,63 @@ static void handle_authenticated_status_test(int cfd) {
 }
 #endif
 
+/* Seal only after the remote owner has signed a session-bound supervisor
+ * lease. The local BPF task record is pending until this transition succeeds. */
+static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
+    if (!ch || !ch->initialized || !ch->supervisor_lease_verified ||
+        ch->supervisor_pid_tgid == 0 || ch->supervisor_generation == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (g_sealed) {
+        if (ch->supervisor_pid_tgid != g_supervisor_subject_pid_tgid) {
+            errno = EPERM;
+            return -1;
+        }
+        return 0;
+    }
+    if (arcum_seal_authorize_supervisor(ch->supervisor_pid_tgid,
+            ch->supervisor_generation, ch->supervisor_lease_digest) != 0) {
+        fprintf(stderr, "arcum-broker: owner lease did not authorize TASK_STORAGE supervisor: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (arcum_seal_arm() != 0) {
+        fprintf(stderr, "arcum-broker: BPF seal arm failed after owner lease: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    const char *aa_profile = "enforcement/apparmor/arcum-broker";
+    if (access(aa_profile, R_OK) != 0)
+        aa_profile = "/arcum/apparmor/arcum-broker";
+    if (!arcum_apparmor_available() ||
+        arcum_apparmor_load(aa_profile) != 0 ||
+        arcum_apparmor_apply("arcum-broker") != 0) {
+        fprintf(stderr, "arcum-broker: production requires an enforcing AppArmor broker profile\n");
+        return -1;
+    }
+    if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
+        fprintf(stderr, "arcum-broker: landlock restriction failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (arcum_seccomp_deny_dangerous() != 0) {
+        fprintf(stderr, "arcum-broker: seccomp install failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    g_supervisor_subject_pid_tgid = ch->supervisor_pid_tgid;
+    g_sealed = 1;
+    g_seccomp = 1;
+    write_state("GATED");
+    fprintf(stderr,
+            "arcum-broker: owner lease accepted pid_tgid=%llu generation=%llu; BPF/AppArmor/Landlock/seccomp armed\n",
+            (unsigned long long)ch->supervisor_pid_tgid,
+            (unsigned long long)ch->supervisor_generation);
+    (void)cfd;
+    return 0;
+}
+
 /* One accepted production connection. Plaintext is a fixed refusal.
  * Magic 'A' continues into the pinned handshake, then one or more
  * encrypted commands on the same socket (SESSION then UNLOCK). */
@@ -598,13 +661,22 @@ static void serve_production(int cfd) {
         return;
     }
     struct arcum_channel *ch = (struct arcum_channel *)(g_secret + 256);
-    if (arcum_handshake_broker(cfd, (const uint8_t *)g_broker_id.private_page,
-                               g_broker_id.public_key, owner, measurement, ch) != 0) {
+    if (g_supervisor_authority.highest_generation == UINT64_MAX) {
+        arcum_cleanse(owner, sizeof owner);
+        return;
+    }
+    uint64_t next_generation = g_supervisor_authority.highest_generation + 1;
+    if (arcum_handshake_broker_lease(cfd,
+            (const uint8_t *)g_broker_id.private_page,
+            g_broker_id.public_key, owner, measurement,
+            &g_supervisor_authority, next_generation, ch) != 0) {
         arcum_channel_clear(ch);
         arcum_cleanse(owner, sizeof owner);
         return;
     }
     arcum_cleanse(owner, sizeof owner);
+    if (production_arm_after_owner_lease(cfd, ch) != 0)
+        halt_now(cfd, "owner-supervisor-lease-arm");
     g_reply_channel = ch;
     /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
      * stack array silently capped production PUTs to about 4 KiB of
@@ -743,39 +815,24 @@ static int daemon_main(void) {
     snprintf(pidb, sizeof pidb, "%d\n", (int)getpid());
     arcum_write_file_mode(pidp, pidb, strlen(pidb), 0600);
 
-    /* Enforce outward protections: BPF LSM, AppArmor, Landlock */
+    /* Attach BPF LSM links and pre-enrol the broker task, but keep its
+     * TASK_STORAGE record pending. Only a verified owner-signed session
+     * lease may promote the record and trigger final arm. This keeps
+     * unauthenticated connections from opening spawn authority or sealing. */
     if (strcmp(g_profile, "production") == 0) {
+        arcum_supervisor_authority_init(&g_supervisor_authority);
         if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
         if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
-        /* Freeze the policy maps before the AppArmor transition. The
-         * enforcing profile denies a later bpf(2), which would make
-         * BPF_MAP_FREEZE fail closed for the wrong reason. Links are
-         * already attached; arm only publishes sealed=1 and freezes. */
-        if (arcum_seal_arm() != 0) arcum_die("bpf lsm seal arm failed");
-        const char *aa_profile = "enforcement/apparmor/arcum-broker";
-        if (access(aa_profile, R_OK) != 0)
-            aa_profile = "/arcum/apparmor/arcum-broker";
-        /* Presence of AppArmor is not proof of enforcement. T-025 only
-         * observed a securityfs directory, not an active broker profile.
-         * Refuse key release unless loading AND entering the profile work. */
-        if (!arcum_apparmor_available() ||
-            arcum_apparmor_load(aa_profile) != 0 ||
-            arcum_apparmor_apply("arcum-broker") != 0) {
-            arcum_die("production requires an enforcing AppArmor broker profile");
-        }
-        if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
-            arcum_die("landlock restriction failed");
-        }
-        g_sealed = 1;
-    } else {
-        if (arcum_landlock_available() > 0) {
-            arcum_landlock_restrict(g_runtime, g_volume, g_policy);
-        }
         g_sealed = 0;
+        g_seccomp = 0;
+    } else {
+        if (arcum_landlock_available() > 0)
+            arcum_landlock_restrict(g_runtime, g_volume, g_policy);
+        if (arcum_seccomp_deny_dangerous() != 0)
+            arcum_die("seccomp install failed: %s", strerror(errno));
+        g_sealed = 0;
+        g_seccomp = 1;
     }
-
-    if (arcum_seccomp_deny_dangerous() != 0) arcum_die("seccomp install failed: %s", strerror(errno));
-    g_seccomp = 1;
     write_state("GATED");
     fprintf(stderr, "arcum-broker: listening %s profile=%s seal=%s\n", g_sock, g_profile, g_sealed ? "sealed" : "unsealed");
 

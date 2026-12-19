@@ -274,9 +274,11 @@ static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
 static pid_t g_protected_pids[SEAL_GROUP_MAX];
 static int g_protected_pidfds[SEAL_GROUP_MAX];
 static size_t g_protected_count;
+static size_t g_supervisor_authorized_count;
 
 #define SEAL_TASK_ROLE_SUPERVISOR 1U
 #define SEAL_TASK_ROLE_WORKLOAD 2U
+#define SEAL_TASK_ROLE_PENDING 3U
 #define SEAL_TASK_LIFECYCLE_ACTIVE 1U
 #define SEAL_TASK_GROUP_DEFAULT_BUDGET 64U
 struct seal_task_record {
@@ -286,14 +288,16 @@ struct seal_task_record {
     uint32_t lifecycle_state;
     uint32_t spawn_permit;
     uint32_t policy_id;
+    uint64_t lease_cookie;
 };
 struct seal_group_budget_record {
     uint64_t generation;
     uint32_t policy_id;
     uint32_t remaining;
 };
-_Static_assert(sizeof(struct seal_task_record) == 32, "task storage record ABI");
+_Static_assert(sizeof(struct seal_task_record) == 40, "task storage record ABI");
 _Static_assert(offsetof(struct seal_task_record, spawn_permit) == 24, "spawn permit BTF offset");
+_Static_assert(offsetof(struct seal_task_record, lease_cookie) == 32, "lease cookie BTF offset");
 _Static_assert(sizeof(struct seal_group_budget_record) == 16, "group budget ABI");
 static int protected_pid_index(pid_t pid) {
     for (size_t i = 0; i < g_protected_count; i++)
@@ -404,9 +408,10 @@ static int bpf_map_delete(int fd, const void *key);
 static int load_seal_task_record_btf(void) {
     static const char strings[] =
         "\0u32\0u64\0seal_task_record\0group_id\0generation\0"
-        "role\0lifecycle_state\0spawn_permit\0policy_id\0";
-    enum { N_U32=1, N_U64=5, N_RECORD=9, N_GROUP=24,
-           N_GENERATION=33, N_ROLE=44, N_STATE=49, N_PERMIT=65, N_POLICY=78 };
+        "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0";
+    enum { N_U32=1, N_U64=5, N_RECORD=9, N_GROUP=26,
+           N_GENERATION=35, N_ROLE=46, N_STATE=51, N_PERMIT=67,
+           N_POLICY=80, N_LEASE=90 };
     struct {
         struct btf_header header;
         struct btf_type_s u32_type;
@@ -414,28 +419,29 @@ static int load_seal_task_record_btf(void) {
         struct btf_type_s u64_type;
         uint32_t u64_data;
         struct btf_type_s record_type;
-        struct btf_member_s members[6];
+        struct btf_member_s members[7];
         char strings[sizeof(strings)];
     } __attribute__((packed)) btf = {
         .header = {
             .magic=BTF_MAGIC, .version=1, .hdr_len=sizeof(struct btf_header),
             .type_off=0,
-            .type_len=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+6*sizeof(struct btf_member_s),
-            .str_off=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+6*sizeof(struct btf_member_s),
+            .type_len=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+7*sizeof(struct btf_member_s),
+            .str_off=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+7*sizeof(struct btf_member_s),
             .str_len=sizeof(strings),
         },
         .u32_type={.name_off=N_U32,.info=(1U<<24),.size=4},
         .u32_data=(1U<<24)|32U,
         .u64_type={.name_off=N_U64,.info=(1U<<24),.size=8},
         .u64_data=64U,
-        .record_type={.name_off=N_RECORD,.info=(4U<<24)|6U,.size=sizeof(struct seal_task_record)},
+        .record_type={.name_off=N_RECORD,.info=(4U<<24)|7U,.size=sizeof(struct seal_task_record)},
         .members={
             {N_GROUP,2U,0},{N_GENERATION,2U,64},
             {N_ROLE,1U,128},{N_STATE,1U,160},
             {N_PERMIT,1U,192},{N_POLICY,1U,224},
+            {N_LEASE,2U,256},
         },
         .strings="\0u32\0u64\0seal_task_record\0group_id\0generation\0"
-                 "role\0lifecycle_state\0spawn_permit\0policy_id\0",
+                 "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0",
     };
     static char log[65536];
     struct {
@@ -554,10 +560,11 @@ static int seed_seal_task_storage(int pidfd) {
     struct seal_task_record record = {
         .group_id = g_task_group_id,
         .generation = g_task_group_generation,
-        .role = SEAL_TASK_ROLE_SUPERVISOR,
+        .role = SEAL_TASK_ROLE_PENDING,
         .lifecycle_state = SEAL_TASK_LIFECYCLE_ACTIVE,
-        .spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET,
+        .spawn_permit = 0,
         .policy_id = g_task_policy_id,
+        .lease_cookie = 0,
     };
     return bpf_map_update(g_task_storage_fd, &pidfd, &record, 0);
 }
@@ -885,6 +892,8 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     EMIT(I_LDX_W(R0, R6, 28));
     EMIT(I_LDX_W(R1, R5, 8));
     DENY_JUMP(I_JNE_REG(R0, R1, 0));                   /* policy match */
+    EMIT(I_LDX_DW(R0, R6, 32));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* verified owner lease */
 
     /* Spend one shared permit using bounded compare/exchange retries. */
     for (int attempt = 0; attempt < 8; attempt++) {
@@ -899,21 +908,23 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     retry_jump = n;
     EMIT(I_JA(0));                                     /* retry exhaustion -> deny */
     int child_label = n;
-    /* Build every byte of the typed child record on stack. */
+    /* Build every byte of the typed 40-byte child record on stack. */
     EMIT(I_LDX_DW(R0, R6, 0));
-    EMIT(I_STX_DW(R10, R0, -32));
+    EMIT(I_STX_DW(R10, R0, -40));                     /* group_id */
     EMIT(I_LDX_DW(R0, R6, 8));
-    EMIT(I_STX_DW(R10, R0, -24));
-    EMIT(I_ST_W(R10, -16, SEAL_TASK_ROLE_WORKLOAD));
-    EMIT(I_ST_W(R10, -12, SEAL_TASK_LIFECYCLE_ACTIVE));
-    EMIT(I_ST_W(R10, -8, 0));                          /* descendants cannot spawn */
+    EMIT(I_STX_DW(R10, R0, -32));                     /* generation */
+    EMIT(I_ST_W(R10, -24, SEAL_TASK_ROLE_WORKLOAD));
+    EMIT(I_ST_W(R10, -20, SEAL_TASK_LIFECYCLE_ACTIVE));
+    EMIT(I_ST_W(R10, -16, 0));                        /* descendants cannot spawn */
     EMIT(I_LDX_W(R0, R6, 28));
-    EMIT(I_STX_W(R10, R0, -4));
+    EMIT(I_STX_W(R10, R0, -12));                      /* policy_id */
+    EMIT(I_LDX_DW(R0, R6, 32));
+    EMIT(I_STX_DW(R10, R0, -8));                      /* inherited owner lease */
     EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
     EMIT(I_LD_MAP_FD_HI());
-    EMIT(I_MOV64_REG(R2, R7));                         /* child task */
+    EMIT(I_MOV64_REG(R2, R7));                        /* child task */
     EMIT(I_MOV64_REG(R3, R10));
-    EMIT(I_ADD64_IMM(R3, -32));
+    EMIT(I_ADD64_IMM(R3, -40));
     EMIT(I_MOV64_IMM(R4, BPF_LOCAL_STORAGE_GET_F_CREATE));
     EMIT(I_CALL(BPF_FUNC_task_storage_get));
     alloc_fail_jump = n;
@@ -1809,6 +1820,74 @@ int arcum_seal_add_pid(pid_t pid) {
     return rc;
 }
 
+int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
+                                    uint64_t generation,
+                                    const uint8_t proof_digest[32]) {
+    uint64_t caller = 0;
+    if (!proof_digest || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    pid_t pid = (pid_t)(uint32_t)(subject_pid_tgid >> 32);
+    pid_t tid = (pid_t)(uint32_t)subject_pid_tgid;
+    if (pid <= 0 || tid != pid || generation == 0 ||
+        generation != g_task_group_generation || g_sealed_fd < 0 ||
+        g_task_storage_fd < 0 || g_group_budget_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t nonzero = 0;
+    for (size_t i = 0; i < 32; i++) nonzero |= proof_digest[i];
+    if (nonzero == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 || sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    int index = protected_pid_index(pid);
+    if (index < 0 || pidfd_alive(g_protected_pidfds[index]) != 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    int pidfd_key = g_protected_pidfds[index];
+    struct seal_task_record record;
+    if (bpf_map_lookup(g_task_storage_fd, &pidfd_key, &record) != 0)
+        return -1;
+    uint64_t cookie = 0;
+    memcpy(&cookie, proof_digest, sizeof cookie);
+    if (cookie == 0) cookie = UINT64_C(1);
+    if (record.group_id != g_task_group_id ||
+        record.generation != g_task_group_generation ||
+        record.policy_id != g_task_policy_id ||
+        record.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (record.role == SEAL_TASK_ROLE_SUPERVISOR) {
+        if (record.lease_cookie == cookie) return 0;
+        errno = EALREADY;
+        return -1;
+    }
+    if (record.role != SEAL_TASK_ROLE_PENDING || record.spawn_permit != 0 ||
+        record.lease_cookie != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    record.role = SEAL_TASK_ROLE_SUPERVISOR;
+    record.spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET;
+    record.lease_cookie = cookie;
+    if (bpf_map_update(g_task_storage_fd, &pidfd_key, &record, 0) != 0)
+        return -1;
+    g_supervisor_authorized_count++;
+    fprintf(stderr, "arcum-seal: owner lease authorized supervisor pid=%d generation=%llu\n",
+            (int)pid, (unsigned long long)generation);
+    return 0;
+}
+
 /* Classic seccomp encodings. Do not use the eBPF BPF_* macros above.
  * Local layout matches struct sock_filter / sock_fprog.
  * kill(pid, 0) must be rejected here: the 6.1 kill_pid_info loop retries
@@ -2537,7 +2616,8 @@ int arcum_seal_arm(void) {
     uint64_t current_owner;
     if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_owner_tid_fd < 0 ||
         g_nowned != SEAL_LINK_COUNT ||
-        g_ptrace_link < 0 || g_kill_link < 0 || g_protected_count == 0) {
+        g_ptrace_link < 0 || g_kill_link < 0 || g_protected_count == 0 ||
+        g_supervisor_authorized_count != g_protected_count) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
         return -1;
     }
@@ -2599,6 +2679,7 @@ int arcum_seal_arm(void) {
             .lifecycle_state = SEAL_TASK_LIFECYCLE_ACTIVE,
             .spawn_permit = 1,
             .policy_id = g_task_policy_id,
+            .lease_cookie = UINT64_C(1),
         };
         int pidfd_key = g_protected_pidfds[0];
         errno = 0;
