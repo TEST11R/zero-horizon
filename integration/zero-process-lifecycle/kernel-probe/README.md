@@ -59,7 +59,8 @@ The userspace harness checks:
   is reaped; every round must observe both the live marker and post-reap
   absence, with no wrong values or unexpected errors;
 - re-arming the legacy and typed supervisors permits exactly one more child;
-- typed child records inherit group ID/generation/policy ID, receive workload role and cannot create descendants; post-reap PIDFD lookup returns ENOENT.
+- typed child records inherit group ID/generation/policy ID, receive workload role and cannot create descendants; post-reap PIDFD lookup returns ENOENT;
+- typed policy denies workload-role, inactive-supervisor and consumed-permit parents even when other record fields are valid, then accepts a restored active supervisor with a fresh permit.
 
 ## Recorded disposable guest result
 

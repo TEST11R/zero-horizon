@@ -749,3 +749,20 @@ supervisor identity, map-FD custody or issuance serialization. This does not
 provide whole-group atomic seal/commit, measured immutable exec, production
 Zero integration, hostile-root resistance or reboot recovery. ZH-015 remains
 PARTIAL.
+
+
+## 18. Typed admission negative matrix — ZH-T034
+
+The disposable typed task_alloc harness now verifies explicit EPERM denials
+for workload role with permit=1, supervisor role with inactive lifecycle
+state, and active supervisor role with consumed permit. It restores the valid
+supervisor role/state/permit tuple and confirms that valid child admission,
+record inheritance, workload descendant denial, permit consumption and
+re-arm continue to pass. Three fresh exact Oracle 1017 QEMU TCG boots passed
+the negative matrix and the full typed/legacy regression.
+
+This does not solve authority: any process holding the TASK_STORAGE map FD
+can update the supervisor's record in this prototype. There is no
+authenticated supervisor identity, map-FD custody, cross-task group permit
+serialization, atomic group seal/commit, measured exec or reboot recovery.
+ZH-015 remains PARTIAL.

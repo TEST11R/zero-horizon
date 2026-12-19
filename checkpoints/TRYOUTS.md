@@ -379,3 +379,19 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-typed-hook-run-3.serial.log.gz` — SHA256 `7add8fae255d19add7081d41b6bf02985cdb527bf5fca2b06bddaaf86acdda21`.
 - Static checks: strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection mode passed.
 - Limits: this remains an isolated task_alloc prototype. Untracked tasks are allowed; map-FD holders can update records without an authenticated supervisor model; there is no concurrent supervisor issuance serialization, whole-group atomic seal/commit, immutable measured exec, production integration, hostile-root proof or reboot recovery. ZH-015 remains PARTIAL. No host BPF runtime or production arming occurred.
+
+
+## ZH-T034 — typed admission negative role/state/permit matrix
+
+- Extended the typed task_alloc guest harness with three explicit denial cases while the typed hook is attached: (1) workload role with permit=1; (2) supervisor role with inactive lifecycle state; (3) active supervisor role with consumed permit. Each fork attempt must fail with EPERM.
+- After the negative cases, the harness restores supervisor role + active state + available permit and confirms valid admission still works. The existing child-record inheritance, workload descendant denial, parent one-shot consumption, second-spawn denial, re-arm and post-reap PIDFD ENOENT checks remain enabled.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed all negative cases and the complete typed/legacy probe. No workqueue warnings.
+- Concurrent lookup/exit totals across the three boots: 229 marker hits, 599,771 absent results, zero wrong values, zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `b445b5ec2e04325c0753a5ded370a642b72fdfcbeb4893113f8f285ae528b8bd`.
+- Initramfs SHA256: `50aab78475afc01786e4ed5579049cde6ba0afbbdda3f2c62e926e6b725e8ed2`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-negative-run-1.serial.log.gz` — SHA256 `30296e3909bfe986d03584f8f89c9aec912d2ff5bd00c2572b0ec1eaa31b638a`.
+  - run 2 `oracle-1017-qemu-tcg-typed-negative-run-2.serial.log.gz` — SHA256 `e7a33c0ceb5e6dc1dbcff43d601c8ead702d1604c3e7187ed5b1b0ba049bb724`.
+  - run 3 `oracle-1017-qemu-tcg-typed-negative-run-3.serial.log.gz` — SHA256 `838386604424f40115308ed0a290d38a1358da6ef8a6ff54b68adf0338e24cc3`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this does not authenticate the supervisor or restrict who may update the map FD. It does not serialize a group-wide permit across multiple task records, seal a group atomically, measure exec bytes or prove hostile-root/reboot resistance. ZH-015 remains PARTIAL.

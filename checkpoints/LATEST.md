@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-011
+# Zero-Horizon Checkpoint — ZH-CP-012
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** attach a separate typed-record `task_alloc` BPF LSM program in a disposable Oracle 1017 guest and verify permit consumption, inherited child identity/role/state and workload descendant denial, retaining the legacy-u32 regression matrix.
-**Stage:** **PARTIAL — typed-record task_alloc verifier/load/attach, one-shot permit consumption, inherited child record, workload descendant denial and re-arm passed in three fresh exact Oracle 1017 QEMU boots; authenticated authority, whole-group seal/commit, measured exec and recovery remain open.**
+**Scope:** extend typed-record `task_alloc` negative tests for workload role, inactive lifecycle state and consumed permit, then verify valid supervisor admission still succeeds in disposable Oracle 1017 guests.
+**Stage:** **PARTIAL — typed-record `task_alloc` now denies workload-role, inactive-supervisor and consumed-permit cases while preserving valid supervisor admission; three fresh exact Oracle 1017 QEMU boots passed. Authenticated authority, whole-group seal/commit, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -482,3 +482,37 @@ Next: add negative state/role/identity tests and test simultaneous permit
 consumption from multiple threads; separately design authenticated supervisor
 identity and map-FD custody. Do not connect this program to production
 `zero-core/src/seal.c` or claim Mini Horizon is protected.
+
+
+## 18. ZH-CP-012 — typed admission negative role/state/permit matrix
+
+The typed task_alloc test now explicitly rejects three invalid parent-record
+states: workload role with an available permit, supervisor role with an
+inactive lifecycle state, and active supervisor role with a consumed permit.
+Each attempted fork must return EPERM. The harness then restores the valid
+supervisor role, active state and available permit and confirms the successful
+admission path still works, including child-record inheritance, workload
+descendant denial, post-reap PIDFD ENOENT, one-shot permit consumption and
+re-arm.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the negative
+matrix and the complete typed/legacy probe. The runs also performed 600,000
+concurrent lookup/exit observations: 229 marker hits, 599,771 absent results,
+zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `b445b5ec2e04325c0753a5ded370a642b72fdfcbeb4893113f8f285ae528b8bd`.
+- Initramfs SHA256: `50aab78475afc01786e4ed5579049cde6ba0afbbdda3f2c62e926e6b725e8ed2`.
+- Compressed serial capture hashes/paths are recorded under ZH-T034 in
+  `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+This remains a disposable guest policy prototype. Untracked tasks are allowed;
+map-FD holders can update records; no authenticated supervisor or map-FD
+custody exists. There is no cross-task group permit serialization, atomic
+whole-group seal/commit, immutable measured exec, production integration or
+reboot recovery. ZH-015 remains PARTIAL.
+
+Next: design and test authority/map-FD custody and multi-task group semantics
+before connecting this policy to production Zero. Do not start Mini Horizon
+under this prototype or claim protected execution is complete.

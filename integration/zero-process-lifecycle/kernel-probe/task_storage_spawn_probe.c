@@ -955,6 +955,25 @@ static void zh_untracked_worker_cleanup(struct zh_untracked_worker *worker)
 }
 
 
+static int zh_typed_expect_fork_denied(const char *label)
+{
+    errno = 0;
+    pid_t child = fork();
+    if (child == 0)
+        _exit(94);
+    if (child > 0) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+    }
+    if (child < 0 && errno == EPERM) {
+        printf("PASS: typed task_alloc denied spawn for %s\n", label);
+        return 0;
+    }
+    fprintf(stderr, "typed task_alloc expected EPERM for %s; pid=%ld errno=%d (%s)\n",
+            label, (long)child, errno, strerror(errno));
+    return -1;
+}
+
 static int zh_test_typed_task_alloc_hook(int map_fd, int self_pidfd,
                                          uint32_t hook_btf_id)
 {
@@ -985,6 +1004,26 @@ static int zh_test_typed_task_alloc_hook(int map_fd, int self_pidfd,
     int rc = -1;
     if (zh_untracked_worker_run(&untracked) != 0)
         goto out;
+
+    supervisor.role = ZH_ROLE_WORKLOAD;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_expect_fork_denied("workload role with an available permit") != 0)
+        goto out;
+    supervisor.role = ZH_ROLE_SUPERVISOR;
+    supervisor.lifecycle_state = 0;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_expect_fork_denied("inactive supervisor state") != 0)
+        goto out;
+    supervisor.lifecycle_state = ZH_LIFECYCLE_ACTIVE;
+    supervisor.spawn_permit = ZH_PERMIT_CONSUMED;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0 ||
+        zh_typed_expect_fork_denied("active supervisor with consumed permit") != 0)
+        goto out;
+    supervisor.spawn_permit = ZH_PERMIT_AVAILABLE;
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0)
+        goto out;
+    puts("PASS: typed supervisor record restored after negative role/state/permit cases");
+
     if (zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
         goto out;
     struct zh_task_record current = {};

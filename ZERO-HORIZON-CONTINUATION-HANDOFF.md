@@ -482,3 +482,17 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limits: untracked tasks allowed; map-FD holder can modify records; no authenticated supervisor, map-FD custody, concurrent permit serialization, whole-group seal/commit, measured exec, production integration or reboot recovery. ZH-015 remains PARTIAL.
 - Next: test negative role/state/identity cases and concurrent permit races; design authority custody separately. No host BPF, production arming, Mini Horizon launch, push or deployment.
+
+
+---
+
+## 18. ZH-CP-012 — typed admission negative role/state/permit matrix (2026-12-19)
+
+- Worktree: `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`; branch `work/zero-lifecycle-b5a2fe6`.
+- Base checkpoint commit: CP-011 `39b42f5f4f0b30ede9d4dd080569e60710e946c7`.
+- Added explicit EPERM checks for workload role despite permit=1, inactive supervisor state, and active supervisor with consumed permit. Then restored valid supervisor role/state/permit and confirmed child admission still succeeds.
+- Three fresh exact Oracle 1017 QEMU TCG boots passed the negative matrix and complete typed/legacy regression. 600,000 concurrent lookup/exit calls: 229 marker, 599,771 absent, zero wrong values/errors.
+- Probe SHA256 `b445b5ec2e04325c0753a5ded370a642b72fdfcbeb4893113f8f285ae528b8bd`; initramfs SHA256 `50aab78475afc01786e4ed5579049cde6ba0afbbdda3f2c62e926e6b725e8ed2`. Captures: ZH-T034 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limits remain: unauthenticated map-FD updates, no trusted supervisor custody, no cross-task group permit serialization, no group seal/commit, measured exec, production integration or reboot recovery. ZH-015 remains PARTIAL.
+- Next: design authority/map-FD custody and multi-task group semantics before production integration.
