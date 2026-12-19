@@ -5,6 +5,7 @@
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
+**CP-024 implementation/evidence commit:** `bac617150178fa7c6fe48ed0d5376551bc372f64` (local only; not pushed)
 **Scope:** test every distinct UAPI `enum bpf_cmd` value against the disposable deny-all non-owner BPF LSM candidate guard, with build-time enum/table drift checking.
 **Stage:** **PARTIAL — CP-024 extends the disposable pre-existing-holder test to all 36 distinct command values in the selected UAPI `enum bpf_cmd`; every non-owner call returned EPERM in three fresh exact Oracle 1017 QEMU boots. A Makefile-integrated parser now checks the test table against `linux/bpf.h`. CP-023 multi-group non-borrowing remains in the regression. Production `build_bpf_cmd_deny()` is unchanged and still has default-allow gaps; authenticated authority and production parity remain open.**
 
