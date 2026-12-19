@@ -63,15 +63,31 @@ pub enum RecoveryError {
     DispatchWitnessUnavailable,
 }
 
+/// Identity and epochs of the observation used to construct an inert plan.
+/// Even an empty plan carries these fields. They do not certify that the
+/// snapshot was complete, authenticated, or current when later consumed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryScope {
+    pub tenant: TenantId,
+    pub client: ClientId,
+    pub recovered_epoch: NonZeroU64,
+    pub current_epoch: NonZeroU64,
+}
+
 /// An inert scoped plan. The map is inspectable but cannot be rewritten
 /// before checking an authenticated observation against its source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryPlan {
+    scope: RecoveryScope,
     rows: BTreeMap<TaskKey, PlannedRow>,
     unresolved_without_rows: BTreeSet<TaskKey>,
 }
 
 impl RecoveryPlan {
+    pub fn scope(&self) -> &RecoveryScope {
+        &self.scope
+    }
+
     pub fn rows(&self) -> &BTreeMap<TaskKey, PlannedRow> {
         &self.rows
     }
@@ -409,6 +425,12 @@ pub fn plan_scope_with_dispatch_witnesses(
         .filter(|key| !plan.contains_key(key))
         .collect();
     Ok(RecoveryPlan {
+        scope: RecoveryScope {
+            tenant: tenant.clone(),
+            client: client.clone(),
+            recovered_epoch,
+            current_epoch,
+        },
         rows: plan,
         unresolved_without_rows,
     })

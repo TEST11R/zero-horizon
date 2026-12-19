@@ -1005,6 +1005,10 @@ fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
         Ok([observed]),
     )
     .unwrap();
+    assert_eq!(plan.scope().tenant, orphan.scope.tenant);
+    assert_eq!(plan.scope().client, orphan.scope.client);
+    assert_eq!(plan.scope().recovered_epoch, scope.epoch);
+    assert_eq!(plan.scope().current_epoch, scope.epoch);
     assert!(plan.rows().is_empty());
     assert_eq!(
         plan.unresolved_without_rows(),

@@ -883,3 +883,35 @@ fn recovery_keeps_orphan_dispatch_distinct_from_an_unobserved_task() {
         );
     }
 }
+
+#[test]
+fn empty_recovery_plans_preserve_exact_client_and_epoch_scope() {
+    use mini_horizon_v2::recovery::RecoveryScope;
+
+    let task = sample(91, RecordedState::Queued).key;
+    let other = ClientId::new("app.other").unwrap();
+    let plan = plan_scope(&task.tenant, &task.client, n(3), n(4), []).unwrap();
+    assert!(plan.rows().is_empty());
+    assert!(plan.unresolved_without_rows().is_empty());
+    assert_eq!(
+        plan.scope(),
+        &RecoveryScope {
+            tenant: task.tenant.clone(),
+            client: task.client.clone(),
+            recovered_epoch: n(3),
+            current_epoch: n(4),
+        }
+    );
+    assert_ne!(
+        plan,
+        plan_scope(&task.tenant, &other, n(3), n(4), []).unwrap()
+    );
+    assert_ne!(
+        plan,
+        plan_scope(&task.tenant, &task.client, n(3), n(5), []).unwrap()
+    );
+    assert_ne!(
+        plan,
+        plan_scope(&task.tenant, &task.client, n(4), n(4), []).unwrap()
+    );
+}
