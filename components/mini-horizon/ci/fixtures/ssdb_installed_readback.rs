@@ -84,7 +84,12 @@ fn read(
     pin: &RegistrationView,
 ) -> Option<InstalledRowRead> {
     let flat = Flat::open_scoped(path, scope, key).unwrap();
-    let row = flat.get(KEY).unwrap()?;
+    let app_key = format!(
+        "fixture/installed/{}/{}",
+        pin.identity.tenant.as_str(),
+        pin.identity.client.as_str()
+    );
+    let row = flat.get(app_key.as_bytes()).unwrap()?;
     // Decode only the fixture's exact preapproved active/retired alternatives.
     let state = if row.value() == fixture_body(pin, 1) {
         InstalledRowState::Active
@@ -240,13 +245,21 @@ fn native_installed_readback_joins_exact_active_row_and_rejects_retirement_race(
 #[test]
 fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     use mini_horizon_v2::{
-        bindings::{BindingError, OperationAuthority},
+        bindings::{
+            BindRequest, BindingError, OperationAuthority, ProviderState, ResourceScope,
+            Scope as GrantScope,
+        },
         bootstrap::{
             AppVerifier, BootstrapError, FreshInstalledAppVerifier, InstalledReadScope,
             NativeInstalledObservation, NativeInstalledReader, NativeInstalledRegistrationSource,
-            ProtectedInstalledPin, ProtectedInstalledPins,
+            ProtectedInstalledPin, ProtectedInstalledPins, Requirement,
+        },
+        contracts::{
+            AppResourceId, CapabilityDescriptor, CapabilityId, OperationId, ProviderDescriptor,
+            ProviderId, SupportedVersions,
         },
         local_runtime::LocalRuntime,
+        tasks::{CheckedAdd, Start, TaskError, TaskState, Ticket},
     };
     use std::{
         cell::Cell,
@@ -255,17 +268,22 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     };
 
     struct FixturePins {
-        expected: RegistrationView,
+        expected: [RegistrationView; 2],
         floor: InstalledPublication,
         cutoff: Cell<Instant>,
     }
     impl ProtectedInstalledPins for FixturePins {
         fn lookup(
             &self,
-            _: &InstalledReadScope<'_>,
+            requested: &InstalledReadScope<'_>,
         ) -> Result<ProtectedInstalledPin, BootstrapError> {
             Ok(ProtectedInstalledPin {
-                registration: self.expected.clone(),
+                registration: self
+                    .expected
+                    .iter()
+                    .find(|pin| &pin.identity == requested.identity)
+                    .cloned()
+                    .ok_or(BootstrapError::Denied)?,
                 floor: self.floor,
                 valid_until: self.cutoff.get(),
             })
@@ -303,13 +321,14 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             Ok(recheck(self.path, self.scope, self.key))
         }
     }
-    struct FixtureProof(VerifiedApp);
+    struct FixtureProof([VerifiedApp; 2]);
     impl AppVerifier for FixtureProof {
         fn verify(&self, evidence: &[u8], _: &Manifest) -> Result<VerifiedApp, BootstrapError> {
-            if evidence != b"fixed fixture marker" {
-                return Err(BootstrapError::Denied);
+            match evidence {
+                MARKER => Ok(self.0[0].clone()),
+                OTHER_MARKER => Ok(self.0[1].clone()),
+                _ => Err(BootstrapError::Denied),
             }
-            Ok(self.0.clone())
         }
         fn installed_registration(
             &self,
@@ -319,16 +338,29 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             panic!("the independent native source must be used")
         }
     }
-    struct NoGrants;
-    impl OperationAuthority for NoGrants {
-        fn grant_revision(
+    struct ScopedGrant {
+        scope: [GrantScope; 2],
+        uses: Cell<usize>,
+    }
+    impl OperationAuthority for ScopedGrant {
+        fn grant_revision(&self, _: &GrantScope) -> Result<NonZeroU64, BindingError> {
+            panic!("a scoped fixture must not use app-wide authority")
+        }
+
+        fn resource_grant_revision(
             &self,
-            _: &mini_horizon_v2::bindings::Scope,
+            requested: &GrantScope,
         ) -> Result<NonZeroU64, BindingError> {
-            panic!("an installed registration is not a grant")
+            if !self.scope.contains(requested) {
+                return Err(BindingError::Denied);
+            }
+            self.uses.set(self.uses.get() + 1);
+            Ok(nz(5))
         }
     }
     const MARKER: &[u8] = b"fixed fixture marker";
+    const OTHER_MARKER: &[u8] = b"independent fixture marker";
+    const OTHER_KEY: &[u8] = b"fixture/installed/fixture.tenant/fixture.other";
 
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("installed-adapter");
@@ -339,34 +371,59 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     let scope = Scope::initial(identity);
     let key = FlatKey::generate().unwrap();
     provision(&path, identity, &key).unwrap();
-    let pin = registration();
+    let mut pin = registration();
+    let capability = CapabilityId::new("arcum.host.arithmetic").unwrap();
+    let operation = OperationId::new("checked-add").unwrap();
+    let provider = ProviderId::new("arcum.host.native").unwrap();
+    let versions = SupportedVersions::new(NonZeroU32::MIN, 0, 0).unwrap();
+    let target = ResourceScope {
+        id: AppResourceId::new("fixture.counter").unwrap(),
+        generation: nz(3),
+    };
     let manifest = Manifest {
         client: ClientDescriptor {
             id: pin.identity.client.clone(),
             publisher: pin.identity.publisher.clone(),
             manifest_version: pin.manifest_version,
         },
-        requirements: Vec::new(),
+        requirements: vec![Requirement {
+            capability: capability.clone(),
+            versions,
+            required: true,
+            operations: [operation.clone()].into(),
+        }],
     };
-    assert_eq!(manifest.fingerprint().unwrap(), pin.manifest_fingerprint);
+    pin.manifest_fingerprint = manifest.fingerprint().unwrap();
+    let mut other_manifest = manifest.clone();
+    other_manifest.client.id = ClientId::new("fixture.other").unwrap();
+    let mut other_pin = pin.clone();
+    other_pin.identity.client = other_manifest.client.id.clone();
+    other_pin.manifest_fingerprint = other_manifest.fingerprint().unwrap();
     assert_eq!(
         commit_once(
             &path,
             scope,
             &key,
             RequestId([11; 16]),
-            &[Mutation::CompareAndSet {
-                key: KEY,
-                expected_version: None,
-                value: &fixture_body(&pin, 1)
-            }],
+            &[
+                Mutation::CompareAndSet {
+                    key: KEY,
+                    expected_version: None,
+                    value: &fixture_body(&pin, 1),
+                },
+                Mutation::CompareAndSet {
+                    key: OTHER_KEY,
+                    expected_version: None,
+                    value: &fixture_body(&other_pin, 1),
+                },
+            ],
         )
         .unwrap(),
         1
     );
     let future = || Instant::now() + Duration::from_secs(60);
     let pins = FixturePins {
-        expected: pin.clone(),
+        expected: [pin.clone(), other_pin.clone()],
         floor: recheck(&path, scope, &key),
         cutoff: Cell::new(future()),
     };
@@ -378,10 +435,69 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         fences: Cell::new(0),
         cutoff: Cell::new(future()),
     };
-    let proof = FixtureProof(pin.identity.clone());
+    let proof = FixtureProof([pin.identity.clone(), other_pin.identity.clone()]);
     let installed = NativeInstalledRegistrationSource::new(&pins, &reader);
     let verifier = FreshInstalledAppVerifier::new(&proof, &installed);
-    let mut runtime = LocalRuntime::new(&verifier, &NoGrants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    let planned_scope = |pin: &RegistrationView| GrantScope {
+        tenant: pin.identity.tenant.clone(),
+        client: pin.identity.client.clone(),
+        capability: capability.clone(),
+        provider: provider.clone(),
+        contract: manifest.client.manifest_version,
+        operation: operation.clone(),
+        provider_generation: nz(2),
+        resource: Some(target.clone()),
+    };
+    let grants = ScopedGrant {
+        scope: [planned_scope(&pin), planned_scope(&other_pin)],
+        uses: Cell::new(0),
+    };
+    let mut runtime = LocalRuntime::new(
+        &verifier,
+        &grants,
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(8).unwrap(),
+    );
+    let tenant = &pin.identity.tenant;
+    {
+        let (catalogue, bindings) = runtime.configure();
+        catalogue
+            .register_capability(
+                tenant,
+                CapabilityDescriptor {
+                    id: capability.clone(),
+                    contract_version: manifest.client.manifest_version,
+                    dependencies: Default::default(),
+                },
+            )
+            .unwrap();
+        catalogue
+            .register_provider(
+                tenant,
+                ProviderDescriptor {
+                    id: provider.clone(),
+                    implementation_version: manifest.client.manifest_version,
+                    capability: capability.clone(),
+                    supports: versions,
+                },
+            )
+            .unwrap();
+        bindings
+            .register(tenant, &provider, [operation.clone()].into())
+            .unwrap();
+        bindings
+            .observe(tenant, &provider, NonZeroU64::MIN, true, true)
+            .unwrap();
+        assert_eq!(
+            bindings
+                .transition(tenant, &provider, NonZeroU64::MIN, ProviderState::Enabled)
+                .unwrap(),
+            nz(2)
+        );
+        bindings
+            .require_resource(tenant, &capability, &operation)
+            .unwrap();
+    }
     assert_eq!(
         runtime
             .attach_installed_client(MARKER, manifest.clone(), &pin)
@@ -411,25 +527,127 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     );
     assert_eq!((reader.reads.get(), reader.fences.get()), (3, 2));
 
+    assert_eq!(grants.uses.get(), 0, "registration is not a grant");
+    runtime
+        .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
+        .unwrap();
+    let submit =
+        |runtime: &mut LocalRuntime<'_>, manifest: &Manifest, marker: &[u8], request| -> Ticket {
+            let mut client = runtime.client(manifest, marker).unwrap();
+            let handle = client
+                .bind_resource(
+                    BindRequest {
+                        capability: &capability,
+                        operation: &operation,
+                    },
+                    target.clone(),
+                )
+                .unwrap();
+            client
+                .submit_for_resource(
+                    &target,
+                    handle,
+                    nz(request),
+                    CheckedAdd {
+                        left: request,
+                        right: 40,
+                    },
+                    Instant::now() + Duration::from_secs(30),
+                )
+                .unwrap()
+        };
+    let complete =
+        |runtime: &mut LocalRuntime<'_>, manifest: &Manifest, marker: &[u8], ticket: &Ticket| {
+            let Start::Started(attempt) = runtime
+                .start_native_for_resource(manifest, marker, &target, ticket)
+                .unwrap()
+            else {
+                panic!("expected exactly one in-process attempt");
+            };
+            assert_eq!(
+                runtime.finish_native_for_resource(manifest, marker, &target, &attempt),
+                Ok(TaskState::Completed)
+            );
+            let result = runtime
+                .client(manifest, marker)
+                .unwrap()
+                .snapshot_for_resource(&target, ticket)
+                .unwrap();
+            assert_eq!(result.state, TaskState::Completed);
+            assert!(matches!(
+                runtime.start_native_for_resource(manifest, marker, &target, ticket),
+                Ok(Start::Unchanged(TaskState::Completed))
+            ));
+            result.result
+        };
+    let first = submit(&mut runtime, &manifest, MARKER, 2);
+    assert_eq!(complete(&mut runtime, &manifest, MARKER, &first), Some(42));
+    let queued = submit(&mut runtime, &manifest, MARKER, 3);
+    let independent = submit(&mut runtime, &other_manifest, OTHER_MARKER, 4);
+    // A handle may already exist when the native record is retired. Drop
+    // the borrow only after proving this caller's queued state before it.
     assert_eq!(
-        commit_once(
-            &path,
-            scope,
-            &key,
-            RequestId([12; 16]),
-            &[Mutation::CompareAndSet {
-                key: KEY,
-                expected_version: Some(1),
-                value: &fixture_body(&pin, 2)
-            }],
-        )
-        .unwrap(),
-        2
+        runtime
+            .client(&manifest, MARKER)
+            .unwrap()
+            .snapshot_for_resource(&target, &queued)
+            .unwrap()
+            .state,
+        TaskState::Queued
     );
+    let denied = TaskError::Binding(BindingError::Client(BootstrapError::Denied));
+    let (reads_before, fences_before, grants_before) = {
+        let mut stale_client = runtime.client(&manifest, MARKER).unwrap();
+        let before = (reader.reads.get(), reader.fences.get(), grants.uses.get());
+        assert_eq!(
+            commit_once(
+                &path,
+                scope,
+                &key,
+                RequestId([12; 16]),
+                &[Mutation::CompareAndSet {
+                    key: KEY,
+                    expected_version: Some(1),
+                    value: &fixture_body(&pin, 2)
+                }],
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            stale_client.snapshot_for_resource(&target, &first),
+            Err(denied)
+        );
+        assert_eq!(
+            stale_client.snapshot_for_resource(&target, &queued),
+            Err(denied)
+        );
+        before
+    };
     assert!(matches!(
         runtime.client_for_pinned_deployment(&manifest, MARKER, &pin),
         Err(BootstrapError::Denied)
     ));
-    assert_eq!((reader.reads.get(), reader.fences.get()), (4, 3));
+    assert!(matches!(
+        runtime.start_native_for_resource(&manifest, MARKER, &target, &queued),
+        Err(err) if err == denied
+    ));
+    assert!(matches!(
+        runtime.start_native_for_resource(&manifest, MARKER, &target, &first),
+        Err(err) if err == denied
+    ));
+    assert_eq!(reader.reads.get() - reads_before, 5);
+    assert_eq!(reader.fences.get() - fences_before, 5);
+    assert_eq!(
+        grants.uses.get(),
+        grants_before,
+        "retired app cannot reach its grant"
+    );
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+
+    assert_eq!(
+        complete(&mut runtime, &other_manifest, OTHER_MARKER, &independent),
+        Some(44)
+    );
     assert_eq!(runtime.native_usage().active_reservations, 0);
 }
