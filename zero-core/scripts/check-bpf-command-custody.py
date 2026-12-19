@@ -120,7 +120,7 @@ if seal.count('strstr(target, "bpf_link")') != 2 or seal.count('strstr(target, "
 # the disposable prototype. Check the BTF map, hook, owner record, shared
 # atomic budget and descendant-aware guards together.
 for required in (
-    "#define SEAL_LINK_COUNT 14",
+    "#define SEAL_LINK_COUNT 15",
     "static int load_seal_task_record_btf(void)",
     "static int create_seal_task_storage_map(int btf_fd)",
     "BPF_MAP_TYPE_TASK_STORAGE",
@@ -334,7 +334,7 @@ for required in (
     "auth-unlock",
     "ZH038_OWNER_BROKER_RECOVERY_E2E_PASS",
     "ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS",
-    "BPF LSM hooks loaded and pinned (14 links)",
+    "BPF LSM hooks loaded and pinned (15 links)",
     "enforcing profile verified",
     "filesystem restricted",
     "E2E_RUNS",
@@ -444,4 +444,85 @@ for required in (
     if required not in runner:
         raise SystemExit(f"FAIL CP038 recovery e2e runner missing {required}")
 
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, broker-owner e2e, durable recovery owner-proof gate, generation synchronization, BTF and task_kill and AArch64 blindfold checks pass")
+# CP039: fs-verity measurements are enrolled from retained read-only file
+# descriptors and enforced on the actual bprm LSM hook for TASK_STORAGE tasks.
+for required in (
+    '#include "measured_exec.h"',
+    "#define SEAL_LINK_COUNT 15",
+    "static int create_seal_exec_allow_map(void)",
+    "BPF_MAP_TYPE_HASH",
+    "static int build_bprm_exec_deny(",
+    'btf_find_func(&btf, "bpf_lsm_bprm_check_security")',
+    'btf_struct_member_offset(&btf, "linux_binprm", "file")',
+    'btf_struct_member_offset(&btf, "inode", "i_flags")',
+    'btf_struct_member_offset(&btf, "inode", "i_ino")',
+    'btf_struct_member_offset(&btf, "inode", "i_size")',
+    'btf_struct_member_offset(&btf, "inode", "i_mode")',
+    'btf_struct_member_offset(&btf, "inode", "i_uid")',
+    'btf_struct_member_offset(&btf, "super_block", "s_dev")',
+    "I_AND64_IMM(R0, 1 << 16)",
+    "ARCUM_EXEC_MEASURE_SHA256",
+    "SEAL_TASK_ROLE_SUPERVISOR",
+    "SEAL_TASK_ROLE_WORKLOAD",
+    "BPF_FUNC_task_storage_get",
+    "BPF_FUNC_get_current_task_btf",
+    "arcum_exec_measure_fd(fd, &measurement)",
+    "F_DUPFD_CLOEXEC",
+    "g_exec_file_fd[g_exec_file_count++] = retained",
+    'bpf_obj_pin(g_exec_allow_fd, "/sys/fs/bpf/arcum/measured-exec")',
+    "bpf_map_freeze(g_exec_allow_fd)",
+    "bprm_exec_jumps_valid(ins, nb)",
+    "EMIT(I_JEQ_IMM(R0, SEAL_TASK_ROLE_SUPERVISOR, 2))",
+    "EMIT(I_LDX_DW(R0, R7, inode_size_off))",
+    "EMIT(I_LDX_H(R0, R7, inode_mode_off))",
+    "EMIT(I_LDX_W(R0, R7, inode_uid_off))",
+    "_Static_assert(offsetof(struct arcum_exec_measurement, size) == 24",
+    "_Static_assert(offsetof(struct arcum_exec_measurement, mode) == 32",
+    "_Static_assert(offsetof(struct arcum_exec_measurement, uid) == 36",
+    "target == i + 3)",
+    "I_AND64_IMM(R2, 0x000fff00)",
+    "I_LSH64_IMM(R2, 12)",
+    "I_RSH64_IMM(R0, 20)",
+    "I_LSH64_IMM(R0, 8)",
+    "I_OR64_REG(R0, R1)",
+    "I_STX_DW(R10, R0, -32)",
+    "kernel dev_t: major<<20 | minor",
+    "userspace new_encode_dev()",
+    "bprm_insns[192]",
+    "bprm_insns, 192,",
+    "n > 192",
+    "struct seal_exec_diag_record",
+    "sizeof(struct seal_exec_diag_record)",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP039 measured-exec production enforcement missing {required}")
+# Validate the encoding conversion against Linux new_encode_dev() vectors.
+# Kernel dev_t is major<<20 | minor; userspace stat.st_dev uses the split
+# major/minor layout returned by new_encode_dev().
+def userspace_new_encode_dev(kernel_dev):
+    major = kernel_dev >> 20
+    minor = kernel_dev & ((1 << 20) - 1)
+    return (minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)
+
+if userspace_new_encode_dev(0x0fd00000) != 0x0000fd00:
+    raise SystemExit("FAIL CP039 kernel->userspace device encoding vector (253:0)")
+if userspace_new_encode_dev(0x12345678) != 0x45612378:
+    raise SystemExit("FAIL CP039 kernel->userspace device encoding extended-minor vector")
+
+if "arcum_seal_add_measured_exec_fd" not in (Path(__file__).resolve().parents[1] / "src" / "arcum.h").read_text(encoding="utf-8"):
+    raise SystemExit("FAIL measured-exec FD enrollment API missing from public kernel interface")
+measured = (Path(__file__).resolve().parents[1] / "src" / "measured_exec.c").read_text(encoding="utf-8")
+for required in (
+    "FS_IOC_MEASURE_VERITY",
+    "FS_VERITY_HASH_ALG_SHA256",
+    "same_stat_identity",
+):
+    if required not in measured:
+        raise SystemExit(f"FAIL fs-verity SHA-256 measurement primitive missing {required}")
+if 'remember_link(g_bprm_link, "bprm-measured-exec-link")' not in seal:
+    raise SystemExit("FAIL bprm LSM link is not retained as an owned link")
+if "BPF LSM hooks loaded and pinned (%d links)" not in seal:
+    raise SystemExit("FAIL broker has not adopted 15-link production seal")
+if "arcum-bpf-command-policy-guest" in runner and "15-link" not in guest:
+    raise SystemExit("FAIL guest runner/test does not assert the 15-link seal inventory")
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, broker-owner e2e, durable recovery owner-proof gate, measured-exec bprm fs-verity enforcement, generation synchronization, BTF and task_kill and AArch64 blindfold checks pass")

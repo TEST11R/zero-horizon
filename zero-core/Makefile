@@ -139,30 +139,36 @@ $(BIN)/arcum-bpf-freeze: tests/bpf-map-freeze.c | $(BIN)
 # T-099 DESTRUCTIVE: pin exact test-owned BPF LSM links, close owner FDs,
 # then remove pins from a separate guest-root process. Build-only; NEVER
 # execute this target from make test or make test-portable on a real host.
-$(BIN)/arcum-link-pin-unpin-guest: tests/guest-bpf-link-pin-unpin.c src/seal.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-pin-unpin.c src/seal.c src/util.c
+$(BIN)/arcum-link-pin-unpin-guest: tests/guest-bpf-link-pin-unpin.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-pin-unpin.c src/seal.c src/measured_exec.c src/util.c
 
 # T-098 DESTRUCTIVE: test own LSM link lifetime only as PID 1 of a
 # throwaway guest booted with arcum.link_lifetime_disposable=1.
 # NEVER execute as part of make test/test-portable on a real host.
-$(BIN)/arcum-link-lifetime-guest: tests/guest-bpf-link-lifetime.c src/seal.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-lifetime.c src/seal.c src/util.c
+$(BIN)/arcum-link-lifetime-guest: tests/guest-bpf-link-lifetime.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-lifetime.c src/seal.c src/measured_exec.c src/util.c
 
 # T-112 DESTRUCTIVE: unlink, mount-over, umount and BPF_LINK_DETACH against
 # pins this process just created. PID 1 of a disposable guest only.
-$(BIN)/arcum-link-retain-guest: tests/guest-bpf-link-retain.c src/seal.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-retain.c src/seal.c src/util.c
+$(BIN)/arcum-link-retain-guest: tests/guest-bpf-link-retain.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-retain.c src/seal.c src/measured_exec.c src/util.c
 
-$(BIN)/arcum-bpf-command-policy-guest: tests/guest-bpf-command-policy.c src/seal.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -pthread -o $@ tests/guest-bpf-command-policy.c src/seal.c src/util.c
+$(BIN)/arcum-measured-exec-guest: tests/guest-measured-exec.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -pthread -Isrc -o $@ tests/guest-measured-exec.c src/seal.c src/measured_exec.c src/util.c
+
+$(BIN)/exec-verity-target: tests/exec-verity-target.S | $(BIN)
+	$(CC) -nostdlib -static -Wl,-e,_start -Wl,--build-id=none -o $@ $<
+
+$(BIN)/arcum-bpf-command-policy-guest: tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -pthread -o $@ tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/util.c
 
 # DESTRUCTIVE: execution only as PID 1 of a disposable separate guest.
 # Do not add to make test or portable suite; building it is harmless.
-$(BIN)/arcum-link-detach-guest: tests/guest-bpf-link-detach.c src/seal.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-detach.c src/seal.c src/util.c
+$(BIN)/arcum-link-detach-guest: tests/guest-bpf-link-detach.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-detach.c src/seal.c src/measured_exec.c src/util.c
 
-$(BIN)/arcum-seal-try: src/seal_try.c src/seal.c src/util.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -o $@ src/seal_try.c src/seal.c src/util.c
+$(BIN)/arcum-seal-try: src/seal_try.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -o $@ src/seal_try.c src/seal.c src/measured_exec.c src/util.c
 
 # T-107: source-linked read-only /proc visibility helpers, never invoke PID-1 boot.
 # T-119: safe native real-process close_range + clean exec positive/negative controls.
@@ -179,20 +185,20 @@ $(BIN)/arcum-guest-boot: src/guest_boot.c | $(BIN)
 $(BIN):
 	mkdir -p $(BIN)
 
-$(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c src/seal.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c src/seal.c
+$(BIN)/arcum-gate: src/gate_main.c src/probe.c src/util.c src/seal.c src/measured_exec.c src/measured_exec.h | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/gate_main.c src/probe.c src/util.c src/seal.c src/measured_exec.c
 
-$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/seal_recovery.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/seal_recovery.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/seal_recovery.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/seal_recovery.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/measured_exec.h src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-owner-e2e-test: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-owner-e2e-test: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/measured_exec.h src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
 $(BIN)/arcum-redteam: src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)

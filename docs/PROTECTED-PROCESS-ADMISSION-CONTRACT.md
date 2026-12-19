@@ -1206,3 +1206,53 @@ host root/provider hypervisor. The test seeds a prior journal fixture rather
 than physically crashing and rebooting a running VM. Durable reconnect lease
 generation, lease revocation/expiry, owner-death cleanup and a real power-loss
 matrix remain open. ZH-015 remains PARTIAL.
+
+
+## 39. fs-verity measured executable admission at bprm — ZH-CP-039
+
+The production seal now attaches and retains a fifteenth BPF LSM link at
+`bpf_lsm_bprm_check_security`. For protected TASK_STORAGE tasks, the hook
+preserves the existing role, lifecycle, policy, generation and owner-lease
+checks, then requires an fs-verity inode and a match in the frozen measured
+executable allow map. The map key is the userspace device number plus inode;
+the kernel's internal `dev_t` is converted from its 20-bit-minor encoding to
+Linux `new_encode_dev()` before lookup. Size, mode and UID are compared with
+the enrolled measurement record. Any missing or mismatched entry fails
+closed with `-EPERM`.
+
+The seal owner can enroll an already-open read-only executable through
+`arcum_seal_add_measured_exec_fd()`. Enrollment requires a regular executable,
+no set-ID bits, and an fs-verity SHA-256 measurement; it retains a duplicate
+descriptor, checks the map round-trip and freezes the map at arm. The BPF
+hook does not recompute SHA-256 at each exec: the digest is captured at
+enrollment and fs-verity protects the referenced inode contents.
+
+The supervisor-role branch was corrected to skip the complete two-instruction
+deny macro. The generated bprm program now uses a 192-instruction construction
+buffer; the current builder emits 131 instructions. The static custody checker
+also verifies the exact device-number conversion sequence and vectors.
+
+Three fresh Oracle 7.0.0-1017 AArch64 QEMU boots passed the complete fixture:
+the registered fs-verity executable ran and exited 42; an unregistered
+fs-verity executable and a non-verity executable were each denied with
+`EPERM`. Each boot emitted `ZH039_MEASURED_EXEC_POSITIVE_NEGATIVE_PASS`
+with 15 BPF LSM links active. No kernel panic, BUG or workqueue warning
+appeared.
+
+A further seven QEMU boots verified the adjacent production broker/owner path
+with the 15-link seal: three clean starts reached KEY_HELD and completed
+same-channel authenticated PUT/GET; three interrupted-ARMED starts required
+fresh owner proof, advanced to generation 2 and completed the same
+round-trip; one corrupt journal failed closed before listener creation.
+No kernel fault signature appeared.
+
+Limits remain: the guest qualification covers ext4 fs-verity on this Oracle
+AArch64 kernel and the initial user namespace only. Other filesystems,
+kernels, architectures and user-namespace UID mappings need separate tests.
+The guest fixture explicitly enrolls its approved executable; the production
+broker does not yet populate the allow map from a signed application
+manifest/runtime policy. That owner-approved executable-selection and
+broker/runtime enrollment wiring remains open. BPF relies on fs-verity for
+content immutability rather than recomputing the digest during exec. ZH-015
+remains PARTIAL; hardware attestation, hostile-hypervisor resistance and
+independent kernel/BPF review are not established.

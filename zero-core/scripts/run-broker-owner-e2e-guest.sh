@@ -146,7 +146,7 @@ echo '[ZH037] owner auth-unlock returned'
 }
 echo '[ZH037] same owner process completed post-unlock channel test'
 /bin/busybox grep -q 'profile loaded via apparmor_parser' /run/arcum/daemon.log || { echo 'FAIL AppArmor policy load'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
-/bin/busybox grep -q 'BPF LSM hooks loaded and pinned (14 links)' /run/arcum/daemon.log || { echo 'FAIL 14 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'BPF LSM hooks loaded and pinned (15 links)' /run/arcum/daemon.log || { echo 'FAIL 15 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL TASK_STORAGE supervisor promotion'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'SEALED' /run/arcum/daemon.log || { echo 'FAIL BPF arm'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || { echo 'FAIL lease acceptance'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }

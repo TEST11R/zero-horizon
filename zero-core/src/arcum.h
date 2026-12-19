@@ -300,6 +300,9 @@ int arcum_seal_add_pidfd(int pidfd);
 /* Synchronize the single pre-enrollment BPF group budget to the durable
  * broker-session generation. Owner thread only; must precede add_pidfd/arm. */
 int arcum_seal_set_group_generation(uint64_t generation);
+/* Enrol an already-open, read-only fs-verity SHA-256 executable descriptor.
+ * The exact descriptor is retained until process exit; must precede arm. */
+int arcum_seal_add_measured_exec_fd(int fd);
 /* Promote a pending pre-enrolled task to supervisor only after the broker
  * verifies the owner's signed session lease. Caller is the original seal
  * owner thread; subject must resolve to the retained pidfd identity. */

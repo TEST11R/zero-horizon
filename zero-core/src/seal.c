@@ -24,6 +24,7 @@
  * because their S_PRIVATE inode never calls security_inode_getattr.
  */
 #include "arcum.h"
+#include "measured_exec.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -223,6 +224,8 @@ struct bpf_raw_insn {
 #define I_STX_ATOMIC_CMPXCHG_W(d, s, o) INSN(0xc3, (d), (s), (o), 0xf1)
 /* LDX r = *(u32*)(src + off) */
 #define I_LDX_W(d, s, o)   INSN(0x61, (d), (s), (o), 0)
+#define I_LDX_H(d, s, o)   INSN(0x69, (d), (s), (o), 0)
+#define I_AND64_IMM(d, i)  INSN(0x57, (d), 0, 0, (i))
 /* LDX r = *(u64*)(src + off). LSM/tracing passes a ctx pointer in r1;
  * argument 0 is an 8-byte slot at offset 0, not the pointer itself. */
 #define I_LDX_DW(d, s, o)  INSN(0x79, (d), (s), (o), 0)
@@ -237,6 +240,8 @@ struct bpf_raw_insn {
 #define I_JEQ_REG(d, s, o) INSN(0x1d, (d), (s), (o), 0)
 #define I_JNE_REG(d, s, o) INSN(0x5d, (d), (s), (o), 0)
 #define I_RSH64_IMM(d, i)  INSN(0x77, (d), 0, 0, (i))
+#define I_LSH64_IMM(d, i)  INSN(0x67, (d), 0, 0, (i))
+#define I_OR64_REG(d, s)   INSN(0x4f, (d), (s), 0, 0)
 #define I_JA(o)            INSN(0x05, 0, 0, (o), 0)
 /* CALL helper */
 #define I_CALL(h)           INSN(0x85, 0, 0, 0, (h))
@@ -253,6 +258,11 @@ static int g_owner_fd  = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: owner tgid */
 static int g_owner_tid_fd = -1; /* BPF_MAP_TYPE_ARRAY, 1 entry: exact owner pid_tgid for bpf(2) */
 static int g_task_storage_fd = -1; /* typed BPF_MAP_TYPE_TASK_STORAGE for enrolled tasks and descendants */
 static int g_group_budget_fd = -1; /* HASH map: group ID -> generation/policy/remaining spawn budget */
+static int g_exec_allow_fd = -1; /* HASH map: fs-verity device/inode -> measured executable record */
+static int g_exec_diag_fd = -1; /* one-element denial-stage map for guest diagnostics */
+static int g_bprm_link = -1;
+static int g_exec_file_fd[64];
+static size_t g_exec_file_count;
 static int g_task_alloc_link = -1;
 static uint64_t g_task_group_id;
 static uint64_t g_task_group_generation = 1;
@@ -264,7 +274,7 @@ static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
  * unless that same link is pinned; T-098 showed that. Pins are removable
  * unless a sealed hook denies unlink; T-099 showed that. Both are held. */
 #define SEAL_LINK_MAX 16
-#define SEAL_LINK_COUNT 14
+#define SEAL_LINK_COUNT 15
 static int g_owned_links[SEAL_LINK_MAX];
 static const char *g_owned_pin[SEAL_LINK_MAX];
 static int g_nowned = 0;
@@ -295,6 +305,27 @@ struct seal_group_budget_record {
     uint32_t policy_id;
     uint32_t remaining;
 };
+struct seal_exec_key {
+    uint64_t device;
+    uint64_t inode;
+};
+struct seal_exec_diag_record {
+    uint32_t stage;
+    uint32_t reserved;
+    uint64_t actual;
+    uint64_t expected;
+};
+_Static_assert(sizeof(struct seal_exec_key) == 16, "measured exec key ABI");
+_Static_assert(sizeof(struct seal_exec_diag_record) == 24, "measured exec diagnostic ABI");
+_Static_assert(sizeof(struct arcum_exec_measurement) == 72, "measured exec value ABI");
+_Static_assert(offsetof(struct arcum_exec_measurement, size) == 24,
+               "measured exec size offset");
+_Static_assert(offsetof(struct arcum_exec_measurement, mode) == 32,
+               "measured exec mode offset");
+_Static_assert(offsetof(struct arcum_exec_measurement, uid) == 36,
+               "measured exec uid offset");
+#define SEAL_EXEC_MAX 64
+
 _Static_assert(sizeof(struct seal_task_record) == 40, "task storage record ABI");
 _Static_assert(offsetof(struct seal_task_record, spawn_permit) == 24, "spawn permit BTF offset");
 _Static_assert(offsetof(struct seal_task_record, lease_cookie) == 32, "lease cookie BTF offset");
@@ -485,6 +516,18 @@ static int create_seal_task_storage_map(int btf_fd) {
 
 static int create_seal_group_budget_map(void) {
     return bpf_map_create(BPF_MAP_TYPE_HASH,8,sizeof(struct seal_group_budget_record),16,0);
+}
+
+static int create_seal_exec_allow_map(void) {
+    return bpf_map_create(BPF_MAP_TYPE_HASH,
+                          sizeof(struct seal_exec_key),
+                          sizeof(struct arcum_exec_measurement),
+                          SEAL_EXEC_MAX, BPF_F_RDONLY_PROG);
+}
+
+static int create_seal_exec_diag_map(void) {
+    return bpf_map_create(BPF_MAP_TYPE_ARRAY, sizeof(uint32_t),
+                          sizeof(struct seal_exec_diag_record), 1, 0);
 }
 
 static int initialize_seal_group_budget(void) {
@@ -953,6 +996,166 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
         out[child_jumps[i]].off = (int16_t)(child_label - child_jumps[i] - 1);
     out[retry_jump].off = (int16_t)(deny_label - retry_jump - 1);
     out[alloc_fail_jump].off = (int16_t)(alloc_fail_label - alloc_fail_jump - 1);
+    return n;
+}
+
+/* Enforce fs-verity-measured executables for tasks that carry Zero
+ * TASK_STORAGE. The allow map is populated only by measured read-only FDs,
+ * retains those FDs in userspace, and is frozen before sealed=1. At exec time
+ * BPF additionally requires the kernel S_VERITY inode flag and exact
+ * superblock device, inode, size, mode and uid metadata. */
+static int build_bprm_exec_deny(struct bpf_raw_insn *out, int max,
+                                int sealed_fd, int task_storage_fd,
+                                int group_budget_fd, int exec_allow_fd, int exec_diag_fd,
+                                int bprm_file_off, int file_inode_off,
+                                int inode_sb_off, int sb_dev_off,
+                                int inode_ino_off, int inode_size_off,
+                                int inode_mode_off, int inode_uid_off,
+                                int inode_flags_off) {
+    int n = 0;
+    int allow_jumps[8], allow_n = 0;
+    int deny_jumps[24], deny_n = 0;
+    int deny_stage = 1;
+#define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
+#define ALLOW_JUMP(x) do { if (allow_n >= 8) { errno=E2BIG; return -1; } allow_jumps[allow_n++]=n; EMIT(x); } while (0)
+#define DENY_JUMP(x) do { if (deny_n >= 24) { errno=E2BIG; return -1; } EMIT(I_ST_W(R10, -104, deny_stage++)); deny_jumps[deny_n++]=n; EMIT(x); } while (0)
+    EMIT(I_MOV64_IMM(R0, 0));
+    EMIT(I_ST_W(R10, -100, 0));                  /* diagnostic reserved */
+    EMIT(I_STX_DW(R10, R0, -96));                 /* diagnostic actual */
+    EMIT(I_STX_DW(R10, R0, -88));                 /* diagnostic expected */
+    EMIT(I_MOV64_REG(R8, R1));                         /* LSM ctx */
+    EMIT(I_LDX_DW(R6, R8, 0));                        /* linux_binprm */
+    DENY_JUMP(I_JEQ_IMM(R6, 0, 0));
+
+    /* Before the global seal is published, preserve ordinary startup execs. */
+    EMIT(I_MOV32_IMM(R0, 0));
+    EMIT(I_STX_W(R10, R0, -4));
+    EMIT(I_LD_MAP_FD_LO(R1, sealed_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -4));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    ALLOW_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_LDX_W(R0, R0, 0));
+    ALLOW_JUMP(I_JNE_IMM(R0, 1, 0));
+
+    /* Only tasks already enrolled in the protected TASK_STORAGE domain are
+     * subject to measured-executable admission. */
+    EMIT(I_CALL(BPF_FUNC_get_current_task_btf));
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_LD_MAP_FD_LO(R1, task_storage_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_IMM(R3, 0));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(BPF_FUNC_task_storage_get));
+    ALLOW_JUMP(I_JEQ_IMM(R0, 0, 0));                   /* untracked task */
+    EMIT(I_MOV64_REG(R9, R0));                         /* task record */
+
+    /* A protected supervisor/workload record must be fully live and bound
+     * to the current group budget and verified lease cookie. */
+    DENY_JUMP(I_JEQ_IMM(R9, 0, 0));
+    EMIT(I_LDX_DW(R0, R9, 0));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* group id */
+    EMIT(I_STX_DW(R10, R0, -48));
+    EMIT(I_LD_MAP_FD_LO(R1, group_budget_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -48));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_MOV64_REG(R5, R0));                         /* group budget */
+    EMIT(I_LDX_DW(R0, R9, 8));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* generation */
+    EMIT(I_LDX_DW(R1, R5, 0));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));
+    EMIT(I_LDX_W(R0, R9, 28));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* policy */
+    EMIT(I_LDX_W(R1, R5, 8));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));
+    EMIT(I_LDX_W(R0, R9, 16));
+    EMIT(I_JEQ_IMM(R0, SEAL_TASK_ROLE_SUPERVISOR, 2));
+    DENY_JUMP(I_JNE_IMM(R0, SEAL_TASK_ROLE_WORKLOAD, 0));
+    EMIT(I_LDX_W(R0, R9, 20));
+    DENY_JUMP(I_JNE_IMM(R0, SEAL_TASK_LIFECYCLE_ACTIVE, 0));
+    EMIT(I_LDX_DW(R0, R9, 32));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* owner lease cookie */
+
+    /* Resolve bprm->file->f_inode and require a live fs-verity inode. */
+    EMIT(I_LDX_DW(R7, R6, bprm_file_off));
+    DENY_JUMP(I_JEQ_IMM(R7, 0, 0));
+    EMIT(I_LDX_DW(R7, R7, file_inode_off));
+    DENY_JUMP(I_JEQ_IMM(R7, 0, 0));                    /* inode */
+    EMIT(I_LDX_W(R0, R7, inode_flags_off));
+    EMIT(I_AND64_IMM(R0, 1 << 16));                     /* S_VERITY */
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_LDX_DW(R8, R7, inode_sb_off));
+    DENY_JUMP(I_JEQ_IMM(R8, 0, 0));                    /* super_block */
+    EMIT(I_LDX_W(R0, R8, sb_dev_off));              /* kernel dev_t: major<<20 | minor */
+    EMIT(I_MOV64_REG(R1, R0));                        /* userspace new_encode_dev() */
+    EMIT(I_AND64_IMM(R1, 0xff));                       /* minor[7:0] */
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_AND64_IMM(R2, 0x000fff00));                 /* minor[19:8] */
+    EMIT(I_LSH64_IMM(R2, 12));                        /* minor[19:8] -> [31:20] */
+    EMIT(I_OR64_REG(R1, R2));
+    EMIT(I_RSH64_IMM(R0, 20));                         /* major */
+    EMIT(I_LSH64_IMM(R0, 8));                         /* major -> [19:8] */
+    EMIT(I_OR64_REG(R0, R1));                         /* new_encode_dev */
+    EMIT(I_STX_DW(R10, R0, -32));                     /* userspace u64 device key */
+    EMIT(I_STX_DW(R10, R0, -96));                     /* diagnostic encoded device */
+    EMIT(I_LDX_DW(R0, R7, inode_ino_off));
+    EMIT(I_STX_DW(R10, R0, -24));                      /* u64 inode key */
+    EMIT(I_STX_DW(R10, R0, -88));                      /* diagnostic inode ino */
+    EMIT(I_LD_MAP_FD_LO(R1, exec_allow_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -32));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* not enrolled */
+    /* Keep the map-value pointer in a callee-saved register. The frozen
+     * measurement ABI is: size@24, mode@32, uid@36. i_uid is kuid_t, whose
+     * first field is its 32-bit val. These checks bind the BPF decision to
+     * the same stat identity that was measured from the retained read-only
+     * descriptor; fs-verity keeps the file contents immutable. */
+    EMIT(I_MOV64_REG(R5, R0));                     /* measured value */
+    EMIT(I_LDX_DW(R0, R7, inode_size_off));
+    EMIT(I_LDX_DW(R1, R5, 24));
+    EMIT(I_STX_DW(R10, R0, -96));
+    EMIT(I_STX_DW(R10, R1, -88));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));               /* size */
+    EMIT(I_LDX_H(R0, R7, inode_mode_off));
+    EMIT(I_LDX_W(R1, R5, 32));
+    EMIT(I_STX_DW(R10, R0, -96));
+    EMIT(I_STX_DW(R10, R1, -88));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));               /* mode */
+    EMIT(I_LDX_W(R0, R7, inode_uid_off));
+    EMIT(I_LDX_W(R1, R5, 36));
+    EMIT(I_STX_DW(R10, R0, -96));
+    EMIT(I_STX_DW(R10, R1, -88));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));               /* uid */
+    int allow_label = n;
+    EMIT(I_MOV64_IMM(R0, 0));
+    EMIT(I_EXIT());
+    int deny_label = n;
+    /* Record the last failing condition for disposable-guest diagnosis. */
+    EMIT(I_MOV32_IMM(R0, 0));
+    EMIT(I_STX_W(R10, R0, -4));
+    EMIT(I_LD_MAP_FD_LO(R1, exec_diag_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -4));
+    EMIT(I_MOV64_REG(R3, R10));
+    EMIT(I_ADD64_IMM(R3, -104));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(2)); /* BPF_FUNC_map_update_elem */
+    EMIT(I_MOV64_IMM(R0, -EPERM));
+    EMIT(I_EXIT());
+#undef DENY_JUMP
+#undef ALLOW_JUMP
+#undef EMIT
+    for (int i = 0; i < allow_n; i++)
+        out[allow_jumps[i]].off = (int16_t)(allow_label - allow_jumps[i] - 1);
+    for (int i = 0; i < deny_n; i++)
+        out[deny_jumps[i]].off = (int16_t)(deny_label - deny_jumps[i] - 1);
     return n;
 }
 
@@ -1470,6 +1673,14 @@ int arcum_seal_init(void) {
     int getattr_btf = btf_find_func(&btf, "bpf_lsm_inode_getattr");
     int getpgid_btf = btf_find_func(&btf, "bpf_lsm_task_getpgid");
     int getsched_btf = btf_find_func(&btf, "bpf_lsm_task_getscheduler");
+    int bprm_btf = btf_find_func(&btf, "bpf_lsm_bprm_check_security");
+    int bprm_file_off = btf_struct_member_offset(&btf, "linux_binprm", "file");
+    int inode_flags_off = btf_struct_member_offset(&btf, "inode", "i_flags");
+    int inode_ino_off = btf_struct_member_offset(&btf, "inode", "i_ino");
+    int inode_size_off = btf_struct_member_offset(&btf, "inode", "i_size");
+    int inode_mode_off = btf_struct_member_offset(&btf, "inode", "i_mode");
+    int inode_uid_off = btf_struct_member_offset(&btf, "inode", "i_uid");
+    int sb_dev_off = btf_struct_member_offset(&btf, "super_block", "s_dev");
     int sb_off = btf_struct_member_offset(&btf, "inode", "i_sb");
     int magic_off = btf_struct_member_offset(&btf, "super_block", "s_magic");
     int file_inode_off = btf_struct_member_offset(&btf, "file", "f_inode");
@@ -1480,16 +1691,25 @@ int arcum_seal_init(void) {
     int dentry_off = path_off >= 0 && path_dentry_off >= 0 ? path_off + path_dentry_off : -1;
     int name_off = dname_off >= 0 && qstr_name_off >= 0 ? dname_off + qstr_name_off : -1;
     if (task_alloc_btf < 0 || inode_btf < 0 || file_btf < 0 || getattr_btf < 0 || getpgid_btf < 0 ||
-        getsched_btf < 0 || sb_off < 0 || magic_off < 0 || file_inode_off < 0 ||
-        dentry_off < 0 || name_off < 0 || dentry_off > 32767 || name_off > 32767) {
+        getsched_btf < 0 || bprm_btf < 0 || bprm_file_off < 0 ||
+        inode_flags_off < 0 || inode_ino_off < 0 || inode_size_off < 0 ||
+        inode_mode_off < 0 || inode_uid_off < 0 || sb_dev_off < 0 ||
+        sb_off < 0 || magic_off < 0 || file_inode_off < 0 ||
+        dentry_off < 0 || name_off < 0 || dentry_off > 32767 || name_off > 32767 ||
+        bprm_file_off > 32767 || inode_flags_off > 32767 || inode_ino_off > 32767 ||
+        inode_size_off > 32767 || inode_mode_off > 32767 || inode_uid_off > 32767 ||
+        sb_dev_off > 32767) {
         fprintf(stderr,
                 "arcum-seal: required BTF inventory missing: inode_permission=%d file_permission=%d "
                 "inode_getattr=%d task_getpgid=%d task_getscheduler=%d inode.i_sb=%d "
                 "super_block.s_magic=%d file.f_inode=%d file.f_path=%d path.dentry=%d "
-                "dentry.d_name=%d qstr.name=%d\n",
+                "dentry.d_name=%d qstr.name=%d bprm=%d bprm.file=%d "
+                "inode.flags=%d ino=%d size=%d mode=%d uid=%d sb.dev=%d\n",
                 inode_btf, file_btf, getattr_btf, getpgid_btf, getsched_btf,
                 sb_off, magic_off, file_inode_off, path_off, path_dentry_off,
-                dname_off, qstr_name_off);
+                dname_off, qstr_name_off, bprm_btf, bprm_file_off,
+                inode_flags_off, inode_ino_off, inode_size_off,
+                inode_mode_off, inode_uid_off, sb_dev_off);
         btf_free(&btf);
         errno = ENOENT;
         return -1;
@@ -1511,6 +1731,19 @@ int arcum_seal_init(void) {
         fprintf(stderr, "arcum-seal: group budget initialization: %s\\n", strerror(errno));
         return -1;
     }
+    g_exec_allow_fd = create_seal_exec_allow_map();
+    if (g_exec_allow_fd < 0) {
+        fprintf(stderr, "arcum-seal: measured-exec allow map create: %s\\n",
+                strerror(errno));
+        return -1;
+    }
+    g_exec_diag_fd = create_seal_exec_diag_map();
+    if (g_exec_diag_fd < 0) {
+        fprintf(stderr, "arcum-seal: measured-exec diagnostic map create: %s\\n",
+                strerror(errno));
+        return -1;
+    }
+    for (size_t i = 0; i < SEAL_EXEC_MAX; i++) g_exec_file_fd[i] = -1;
 
     /* BPF_F_RDONLY_PROG prevents any eBPF program (including a malicious
      * BPF program loaded by host root) from writing map state. The broker
@@ -1580,6 +1813,31 @@ int arcum_seal_init(void) {
             return -1;
         }
         if (remember_link(g_task_alloc_link, "task-alloc-link") != 0) return -1;
+    }
+
+    /* Enforce the fs-verity measured-executable map for protected tasks. */
+    {
+        struct bpf_raw_insn bprm_insns[192];
+        int bprm_n = build_bprm_exec_deny(
+            bprm_insns, 192, g_sealed_fd, g_task_storage_fd,
+            g_group_budget_fd, g_exec_allow_fd, g_exec_diag_fd, bprm_file_off,
+            file_inode_off, sb_off, sb_dev_off, inode_ino_off,
+            inode_size_off, inode_mode_off, inode_uid_off, inode_flags_off);
+        if (bprm_n < 0) return -1;
+        int bprm_prog = bpf_prog_load_lsm(bprm_insns, bprm_n,
+                                          bprm_btf, "arcum_bprm", 1);
+        if (bprm_prog < 0) return -1;
+        g_bprm_link = bpf_link_create(bprm_prog, 0, BPF_LSM_MAC);
+        int bprm_errno = errno;
+        close(bprm_prog);
+        if (g_bprm_link < 0) {
+            errno = bprm_errno;
+            fprintf(stderr, "arcum-seal: bprm measured-exec link: %s\\n",
+                    strerror(errno));
+            return -1;
+        }
+        if (remember_link(g_bprm_link, "bprm-measured-exec-link") != 0)
+            return -1;
     }
 
     /* Build and load ptrace hook. */
@@ -1728,7 +1986,8 @@ int arcum_seal_init(void) {
     if (bpf_obj_pin(g_sealed_fd, "/sys/fs/bpf/arcum/sealed") != 0 ||
         bpf_obj_pin(g_pids_fd, "/sys/fs/bpf/arcum/pids") != 0 ||
         bpf_obj_pin(g_task_storage_fd, "/sys/fs/bpf/arcum/task-storage") != 0 ||
-        bpf_obj_pin(g_group_budget_fd, "/sys/fs/bpf/arcum/group-budget") != 0) {
+        bpf_obj_pin(g_group_budget_fd, "/sys/fs/bpf/arcum/group-budget") != 0 ||
+        bpf_obj_pin(g_exec_allow_fd, "/sys/fs/bpf/arcum/measured-exec") != 0) {
         fprintf(stderr, "arcum-seal: pin maps: %s\n", strerror(errno));
         return -1;
     }
@@ -1772,6 +2031,117 @@ int arcum_seal_set_group_generation(uint64_t generation) {
     fprintf(stderr,
             "arcum-seal: group generation synchronized before enrollment: %llu\n",
             (unsigned long long)generation);
+    return 0;
+}
+
+int arcum_seal_add_measured_exec_fd(int fd) {
+    uint64_t caller = 0;
+    struct arcum_exec_measurement measurement;
+    struct seal_exec_key key;
+    struct stat st;
+    int retained = -1;
+    if (fd < 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_exec_allow_fd < 0 || g_sealed_fd < 0 ||
+        g_exec_file_count >= SEAL_EXEC_MAX ||
+        g_protected_count != 0 || g_supervisor_authorized_count != 0) {
+        errno = EBUSY;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 ||
+        sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -1;
+    if ((flags & O_ACCMODE) != O_RDONLY) {
+        errno = EACCES;
+        return -1;
+    }
+    memset(&measurement, 0, sizeof measurement);
+    if (arcum_exec_measure_fd(fd, &measurement) != 0)
+        return -1;
+    if (measurement.version != 1 ||
+        measurement.algorithm != ARCUM_EXEC_MEASURE_SHA256 ||
+        !S_ISREG((mode_t)measurement.mode) ||
+        !(measurement.mode & 0111) ||
+        (measurement.mode & (S_ISUID | S_ISGID)) != 0) {
+        memset(&measurement, 0, sizeof measurement);
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    retained = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (retained < 0) {
+        memset(&measurement, 0, sizeof measurement);
+        return -1;
+    }
+    if (fstat(retained, &st) != 0 ||
+        (uint64_t)st.st_dev != measurement.device ||
+        (uint64_t)st.st_ino != measurement.inode ||
+        (uint64_t)st.st_size != measurement.size ||
+        (uint32_t)st.st_mode != measurement.mode ||
+        (uint32_t)st.st_uid != measurement.uid ||
+        !S_ISREG(st.st_mode) || !(st.st_mode & 0111) ||
+        (st.st_mode & (S_ISUID | S_ISGID)) != 0) {
+        int saved = errno ? errno : EKEYREJECTED;
+        close(retained);
+        memset(&measurement, 0, sizeof measurement);
+        errno = saved;
+        return -1;
+    }
+    key.device = measurement.device;
+    key.inode = measurement.inode;
+    struct arcum_exec_measurement existing;
+    if (bpf_map_lookup(g_exec_allow_fd, &key, &existing) == 0) {
+        int same = memcmp(&existing, &measurement, sizeof measurement) == 0;
+        memset(&existing, 0, sizeof existing);
+        memset(&measurement, 0, sizeof measurement);
+        close(retained);
+        if (same) return 0;
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT) {
+        int saved = errno;
+        close(retained);
+        memset(&measurement, 0, sizeof measurement);
+        errno = saved;
+        return -1;
+    }
+    if (bpf_map_update(g_exec_allow_fd, &key, &measurement, 1 /* BPF_NOEXIST */) != 0) {
+        int saved = errno;
+        close(retained);
+        memset(&measurement, 0, sizeof measurement);
+        errno = saved;
+        return -1;
+    }
+    g_exec_file_fd[g_exec_file_count++] = retained;
+    struct arcum_exec_measurement verify_value;
+    memset(&verify_value, 0, sizeof verify_value);
+    if (bpf_map_lookup(g_exec_allow_fd, &key, &verify_value) != 0 ||
+        verify_value.version != measurement.version ||
+        verify_value.algorithm != measurement.algorithm) {
+        fprintf(stderr, "arcum-seal: measured-exec map roundtrip mismatch errno=%d version=%u/%u algorithm=%u/%u\\n",
+                errno, verify_value.version, measurement.version,
+                verify_value.algorithm, measurement.algorithm);
+        memset(&verify_value, 0, sizeof verify_value);
+        memset(&measurement, 0, sizeof measurement);
+        errno = EIO;
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-seal: fs-verity executable enrolled device=%llu inode=%llu size=%llu version=%u algorithm=%u mapoff(version=0,algorithm=4)\\n",
+            (unsigned long long)measurement.device,
+            (unsigned long long)measurement.inode,
+            (unsigned long long)measurement.size,
+            measurement.version, measurement.algorithm);
+    memset(&verify_value, 0, sizeof verify_value);
+    memset(&measurement, 0, sizeof measurement);
     return 0;
 }
 
@@ -2693,7 +3063,8 @@ int arcum_seal_arm(void) {
         return -1;
     }
     if (bpf_map_freeze(g_task_storage_fd) != 0 ||
-        bpf_map_freeze(g_group_budget_fd) != 0) {
+        bpf_map_freeze(g_group_budget_fd) != 0 ||
+        bpf_map_freeze(g_exec_allow_fd) != 0) {
         fprintf(stderr, "arcum-seal: freeze TASK_STORAGE/group budget: %s\\n",
                 strerror(errno));
         return -1;
@@ -2704,6 +3075,18 @@ int arcum_seal_arm(void) {
         if (bpf_map_update(g_pids_fd, &probe_key, &probe_value, 0) == 0 ||
             errno != EPERM) {
             fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
+            return -1;
+        }
+    }
+
+    {
+        struct seal_exec_key forbidden_key = { .device = UINT64_MAX, .inode = UINT64_MAX };
+        struct arcum_exec_measurement forbidden_measurement;
+        memset(&forbidden_measurement, 0, sizeof forbidden_measurement);
+        errno = 0;
+        if (bpf_map_update(g_exec_allow_fd, &forbidden_key,
+                           &forbidden_measurement, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "arcum-seal: measured-exec map accepted user update after freeze\\n");
             return -1;
         }
     }
@@ -3169,17 +3552,77 @@ static int build_sealed_socket(struct bpf_raw_insn *out, int map_fd) {
     return n;
 }
 
+static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
+    int allow = -1, deny = -1, storage_helper = 0, current_helper = 0;
+    int map_lookup = 0, conditional = 0, exits = 0, verity_mask = 0;
+    int role_branch = 0;
+    if (!ins || n < 40 || n > 192) return -1;
+
+    /* First discover terminal return labels and helper inventory. */
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
+            ins[i].imm == 0) allow = i;
+        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
+            ins[i].imm == -EPERM) deny = i;
+        if (ins[i].code == 0x85) {
+            if (ins[i].imm == BPF_FUNC_task_storage_get) storage_helper++;
+            if (ins[i].imm == BPF_FUNC_get_current_task_btf) current_helper++;
+            if (ins[i].imm == BPF_FUNC_map_lookup_elem) map_lookup++;
+        }
+        if (ins[i].code == 0x95) exits++;
+        if (ins[i].code == 0x57 && ins[i].imm == (1 << 16)) verity_mask++;
+        if (ins[i].code == 0x15 || ins[i].code == 0x55 ||
+            ins[i].code == 0x1d || ins[i].code == 0x5d)
+            conditional++;
+    }
+    if (allow < 0 || deny < 0 || allow + 1 >= n || deny + 1 >= n ||
+        ins[allow + 1].code != 0x95 || ins[deny + 1].code != 0x95 ||
+        storage_helper != 1 || current_helper != 1 || map_lookup != 3 ||
+        exits != 2 || verity_mask != 1 || conditional < 18) {
+        fprintf(stderr,
+                "bprm selfcheck shape allow=%d deny=%d storage=%d current=%d map=%d exits=%d verity=%d conditional=%d n=%d\n",
+                allow, deny, storage_helper, current_helper, map_lookup,
+                exits, verity_mask, conditional, n);
+        return -1;
+    }
+
+    /* Then validate all conditional edges against the now-known labels. */
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code != 0x15 && ins[i].code != 0x55 &&
+            ins[i].code != 0x1d && ins[i].code != 0x5d)
+            continue;
+        int target = i + 1 + ins[i].off;
+        if (target == allow || target == deny) continue;
+        if (ins[i].code == 0x15 &&
+            ins[i].imm == SEAL_TASK_ROLE_SUPERVISOR &&
+            target == i + 3) {
+            role_branch++;
+            continue;
+        }
+        fprintf(stderr,
+                "bprm selfcheck unexpected branch i=%d code=0x%x dst=%d imm=%d off=%d target=%d allow=%d deny=%d\n",
+                i, ins[i].code, ins[i].regs & 0x0f, ins[i].imm,
+                ins[i].off, target, allow, deny);
+        return -1;
+    }
+    return role_branch == 1 ? 0 : -1;
+}
+
 int arcum_seal_selfcheck(void) {
-    struct bpf_raw_insn ins[128];
+    struct bpf_raw_insn ins[192];
     int np = build_ptrace_prog(ins, 48, 3, 4, 5, 7, 64);
     int jumps_ptrace = np > 0 && task_guard_jumps_valid(ins, np) == 0;
     int task_alloc_n = build_task_alloc_prog(ins, 128, 7, 8);
     int task_alloc_ok = task_alloc_n > 0;
     int nk = build_kill_prog(ins, 80, 3, 4, 5, 7, 6, 64);
     int jumps_kill = nk > 0 && kill_jumps_valid(ins, nk) == 0;
-    int jumps_ok = jumps_ptrace && jumps_kill && task_alloc_ok;
-    fprintf(stderr, "arcum-seal: flow selfcheck taskguard=%d n=%d taskalloc=%d n=%d kill=%d n=%d\\n",
-            jumps_ptrace, np, task_alloc_ok, task_alloc_n, jumps_kill, nk);
+    int nb = build_bprm_exec_deny(ins, 192, 3, 7, 8, 9, 10,
+                                  64, 32, 40, 16, 64, 80, 0, 24, 4);
+    int jumps_bprm = nb > 0 && bprm_exec_jumps_valid(ins, nb) == 0;
+    int jumps_ok = jumps_ptrace && jumps_kill && task_alloc_ok && jumps_bprm;
+    fprintf(stderr, "arcum-seal: flow selfcheck taskguard=%d n=%d taskalloc=%d n=%d kill=%d n=%d bprm=%d n=%d\\n",
+            jumps_ptrace, np, task_alloc_ok, task_alloc_n, jumps_kill, nk,
+            jumps_bprm, nb);
 
     int tgid_off = -1, ptrace_id = -1, kill_id = -1, kflag_off = -1;
     int btf_ok = selfcheck_btf(&tgid_off, &ptrace_id, &kill_id, &kflag_off) == 0;
@@ -3288,6 +3731,22 @@ int arcum_seal_test_copy_owned_link_fds(int *out, int max) {
     if (!out || max < g_nowned) { errno = EINVAL; return -1; }
     for (int i = 0; i < g_nowned; i++) out[i] = g_owned_links[i];
     return g_nowned;
+}
+
+int arcum_seal_test_exec_denial_stage(uint32_t *stage) {
+    const uint32_t key = 0;
+    struct seal_exec_diag_record diagnostic;
+    if (!stage || g_exec_diag_fd < 0) { errno = EINVAL; return -1; }
+    memset(&diagnostic, 0, sizeof diagnostic);
+    if (bpf_map_lookup(g_exec_diag_fd, &key, &diagnostic) != 0)
+        return -1;
+    *stage = diagnostic.stage;
+    fprintf(stderr,
+            "arcum-seal: measured-exec deny diagnostic stage=%u actual=%llu expected=%llu\\n",
+            diagnostic.stage, (unsigned long long)diagnostic.actual,
+            (unsigned long long)diagnostic.expected);
+    memset(&diagnostic, 0, sizeof diagnostic);
+    return 0;
 }
 
 int arcum_seal_test_read_sealed(uint32_t *value) {
