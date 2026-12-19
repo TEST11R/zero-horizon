@@ -24,7 +24,7 @@ mkdir -p "$lab/crates/ssdb-storage/tests"
 cp -- "$here/fixtures/ssdb_installed_readback.rs" "$lab/crates/ssdb-storage/tests/v2_installed_readback.rs"
 cd "$lab"
 
-cargo +1.89.0 build --locked --offline --lib \
+cargo +1.89.0 build --locked --offline --lib --example checked_add_client_fixture \
     --manifest-path "$here/../Cargo.toml" --target-dir "$lab/horizon-target"
 cargo +1.89.0 rustc --locked --offline --message-format=json-render-diagnostics \
     -p ssdb-storage --test v2_installed_readback -- \
@@ -50,7 +50,8 @@ for name in \
     native_installed_readback_joins_exact_active_row_and_rejects_retirement_race \
     native_installed_readback_public_adapter_denies_after_real_retirement
 do
-    "$binary" "$name" --exact > "$lab/test.log" 2>&1 || {
+    V2_CHECKED_ADD_CLIENT_FIXTURE="$lab/horizon-target/debug/examples/checked_add_client_fixture" \
+        "$binary" "$name" --exact > "$lab/test.log" 2>&1 || {
         cat "$lab/test.log" >&2
         exit 1
     }

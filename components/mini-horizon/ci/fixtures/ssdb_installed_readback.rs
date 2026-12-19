@@ -884,16 +884,19 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     restarted
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
-    let typed_request = |request| {
-        let payload = CheckedAddRequest {
-            request_id: nz(request),
-            operands: CheckedAdd {
-                left: request,
-                right: 40,
-            },
-        }
-        .encode();
-        CheckedAddRequest::decode(&payload)
+    let typed_request = |request: u64| {
+        // The harness chooses the fixture executable independently of
+        // its stdout. App bytes don't convey identity or installed authority.
+        let binary = std::env::var_os("V2_CHECKED_ADD_CLIENT_FIXTURE")
+            .expect("runner must provide the compiled client fixture");
+        let output = std::process::Command::new(binary)
+            .env_clear()
+            .args([request.to_string(), request.to_string(), "40".into()])
+            .output()
+            .expect("start separate SDK fixture process");
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        CheckedAddRequest::decode(&output.stdout)
             .unwrap()
             .with_host_scope(&target, Instant::now() + Duration::from_secs(30))
     };
