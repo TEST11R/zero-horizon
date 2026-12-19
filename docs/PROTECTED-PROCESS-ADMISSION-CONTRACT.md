@@ -988,3 +988,58 @@ exec, full task/clone/namespace coverage, crash/reboot recovery, all possible
 FD/mount/proc attack paths or independent security review. It does not prove
 resistance to a malicious provider hypervisor or kernel exploit. Mini Horizon
 protected launch remains blocked; ADR-0001 remains PROPOSED.
+
+## 32. Bounded production pre-enrolled group membership — ZH-CP-032
+
+The production singleton g_last_protected_pid has been replaced by a bounded
+64-member set. Each entry keeps the numeric TGID and a retained pidfd. The
+new arcum_seal_add_pidfd() validates the kernel-reported pidfd target,
+requires it to be live, duplicates the descriptor and records the TGID.
+arcum_seal_add_pid() remains as a compatibility wrapper that opens a pidfd.
+Registration requires the exact owner thread captured by arcum_seal_init()
+and is refused after sealing.
+
+Both foreign BPF-link revocation and existing-task blindfolding now exclude
+all still-live enrolled members. The code checks each retained pidfd before
+treating a numeric PID as protected, so if an enrolled task exits and its PID
+is reused, the new process does not inherit the old member's exemption. Arm
+preflight checks every member's pidfd and PID-map entry, and rechecks liveness
+after the remote revocation/blindfold work and before installing the local
+pidfd seccomp filter.
+
+Three fresh exact Oracle 7.0.0-1017 AArch64 QEMU TCG boots passed full
+production arm with two protected members. The test also passes a stale
+reaped pidfd to the new API and requires rejection. All 13 production BPF
+LSM links are still revoked from the foreign holder; group map state is frozen
+before sealed=1.
+
+This is a bounded pre-enrolled set. It does not propagate membership to
+fork/clone descendants and is not a replacement for the disposable
+bpf_lsm_task_alloc + typed TASK_STORAGE group-admission prototype. Production
+TASK_STORAGE, one-shot spawn permits, complete group transaction semantics
+and recovery remain separate ZH-015 gates.
+
+## 33. Parallel ZH-032 primitives — supervisor lease, measured exec and recovery
+
+The CP-032 parallel workstreams add three independently tested primitives:
+
+- Supervisor lease: owner-signed, domain-separated lease transcript binds the
+  existing handshake context to an exact 64-bit pid_tgid and monotonic
+  generation. Exact identity/generation checks, replay rejection, rotation and
+  subject revocation are tested. It is not wired into broker authentication or
+  the production BPF owner map; no persisted credential/death/restart lifecycle
+  is claimed.
+- Measured executable: an fd-bound API requires an fs-verity SHA-256
+  digest, records inode/device/size/metadata and checks the same descriptor.
+  The host fixture tested fail-closed behavior for a normal non-verity file,
+  invalid fd and directory. A verity-enabled positive test was not available,
+  and no bprm LSM authorization is wired.
+- Recovery journal: checksummed fixed-size PREPARING/ARMING/ARMED/RECOVERED
+  records, generation/sequence monotonicity, private no-follow directory/file,
+  single-link file, flock serialization and fsync. Corruption and unsafe-path
+  tests pass. It is not connected to broker startup, owner key release or
+  restoring workload/kernel state; the owner-proof gate currently accepts a
+  caller-provided boolean and must be wired to actual cryptographic proof.
+
+All three are included in the bulk integration branch and make test-portable.
+They are building blocks, not completed production controls.

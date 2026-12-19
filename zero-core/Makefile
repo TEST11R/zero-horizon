@@ -275,3 +275,31 @@ test: all
 
 clean:
 	rm -rf $(BIN)
+
+# Parallel ZH-032 bulk primitives (CP032 feature branches, integrated here).
+$(BIN)/arcum-supervisor-lease-test: tests/supervisor-lease-test.c src/supervisor_lease.c src/supervisor_lease.h src/owner_auth.c src/crypto.c src/aead.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/supervisor-lease-test.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+
+.PHONY: test-supervisor-lease
+all: $(BIN)/arcum-supervisor-lease-test
+test-portable: test-supervisor-lease
+test-supervisor-lease: $(BIN)/arcum-supervisor-lease-test
+	$(BIN)/arcum-supervisor-lease-test
+
+$(BIN)/arcum-measured-exec-test: tests/measured-exec-test.c src/measured_exec.c src/measured_exec.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/measured-exec-test.c src/measured_exec.c
+
+.PHONY: test-measured-exec
+all: $(BIN)/arcum-measured-exec-test
+test-portable: test-measured-exec
+test-measured-exec: $(BIN)/arcum-measured-exec-test
+	$(BIN)/arcum-measured-exec-test
+
+$(BIN)/arcum-seal-recovery-test: tests/seal-recovery-test.c src/seal_recovery.c src/seal_recovery.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/seal-recovery-test.c src/seal_recovery.c
+
+.PHONY: test-seal-recovery
+all: $(BIN)/arcum-seal-recovery-test
+test-portable: test-seal-recovery
+test-seal-recovery: $(BIN)/arcum-seal-recovery-test
+	$(BIN)/arcum-seal-recovery-test

@@ -274,6 +274,8 @@ int arcum_seal_available(void);
 int arcum_seal_probe(int *err_out);
 int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
+/* Retains a duplicate pidfd and binds the protected TGID to that stable task identity. */
+int arcum_seal_add_pidfd(int pidfd);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);
 #ifdef ARCUM_LINK_TESTING

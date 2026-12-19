@@ -678,3 +678,51 @@ A test execution and a security result are different claims. A missing prerequis
 - **Evidence files:** `zero-core/tests/results/oracle-1017-aarch64-full-arm-run-{1,2,3}.serial.log.gz`.
 - **Reproducibility:** `zero-core/scripts/run-production-bpf-guest.sh` runs both three-boot suites from a supplied kernel image and unpacked initramfs template.
 - **Limit:** this is a disposable guest pilot, not proof against provider hypervisor/root, kernel exploits or every in-guest root attack. Authenticated supervisor authority, full group lifecycle, measured immutable exec, remaining task/clone paths, crash/reboot recovery and independent review remain open.
+
+## ZH-T053 — bounded production protected group with pidfd identity — 2026-12-19
+
+- Replaced the singleton last-protected-PID variable with a bounded 64-member protected set. The production BPF PID map is populated only by the captured exact owner pid_tgid; arcum_seal_add_pidfd() additionally validates the pidfd target via /proc/self/fdinfo, verifies liveness with pidfd_send_signal(0), and retains a duplicate pidfd for the full sealed lifetime.
+- The compatibility arcum_seal_add_pid() now opens a pidfd and delegates to the new API. Registration rejects calls from any thread other than the captured owner and rejects registration after the sealed flag is set.
+- Foreign-link revocation and existing-task blindfolding exclude every still-live enrolled group member rather than only the last registered PID. A retained pidfd is checked before treating a numeric PID as protected, so a newly reused PID is not mistakenly exempted. Arm preflight validates all map entries and pidfd identities, then rechecks member liveness after remote revocation/blindfold and before installing the local pidfd seccomp filter.
+- The AArch64 guest arm test now enrolls two workers using both API entry points and attempts to enroll a pidfd after its child has exited/reaped; stale pidfd admission is rejected. All three fresh exact Oracle 7.0.0-1017 AArch64 QEMU TCG boots passed the two-member full-arm marker. The runner also repeated all three production full-seal-init boots.
+- Evidence: zero-core/tests/results/oracle-1017-aarch64-two-member-group-arm-run-{1,2,3}.serial.log.gz. Exact kernel image, guest binary, each arm initramfs and compressed serial SHA-256 values are recorded in the CP-032 handoff.
+- Build/regression: native AArch64 make clean all, make test-portable, source custody checker and git diff --check passed.
+- Limit: this is a bounded pre-enrolled multi-process set, not automatic descendant admission. Production bpf_lsm_task_alloc / typed TASK_STORAGE group inheritance, atomic spawn permit consumption, complete clone/fork/task_free/exit/namespace lifecycle, authenticated remote supervisor enrollment, group restart/recovery and independent hostile-root review remain open. ZH-015 stays PARTIAL.
+
+## ZH-T054 — signed supervisor lease primitive (2026-12-19)
+
+- Added a domain-separated owner-signed lease transcript that binds the existing owner/broker public keys, measurement, challenge and ephemeral keys to a precise 64-bit pid_tgid and monotonically increasing generation.
+- Added exact-thread/generation validation, monotonic rotation, replay rejection and subject self-revocation. Ed25519 signatures are verified and proof transcript/digest buffers are cleared.
+- Targeted test passed: exact principal accepted; different thread, wrong generation, replayed generation, tampered signature and foreign revoke denied; revoke invalidates the old lease; higher signed generation rotates.
+- Full native AArch64 make clean all and make test-portable passed.
+- Limit: primitive only; not wired to broker handshake/session, production BPF owner map, TASK_STORAGE, pidfd/owner death, persistence, remote revoke, or delegation. The live production BPF owner remains the exact thread captured at seal init.
+
+## ZH-T055 — fs-verity executable measurement substrate (2026-12-19)
+
+- Added an fd-bound executable measurement record requiring a regular non-empty non-setid executable and FS_IOC_MEASURE_VERITY SHA-256 digest. The API compares the same open fd's identity/metadata and digest, and fails closed on a different digest. Documentation requires execution from that same descriptor using execveat(AT_EMPTY_PATH).
+- Targeted test passed on host: an ordinary executable without fs-verity was rejected; invalid FDs and directories were rejected. The positive fs-verity-enabled file path was not available on this fixture.
+- Full native AArch64 make clean all and make test-portable passed.
+- Limit: not wired to bpf_lsm_bprm_check_security or an authorization map; does not yet enforce immutable executable policy. Filesystem trust and positive-path kernel qualification remain open.
+
+## ZH-T056 — durable fail-closed seal recovery journal primitive (2026-12-19)
+
+- Added fixed-size checksummed append-only records for PREPARING, ARMING, ARMED and RECOVERED states with monotonic generation and sequence validation.
+- Runtime directory/journal ownership and modes, symlink/hardlink rejection, bounded file size, alignment, transition order and CRC are checked. Writes are flock-serialized and fsynced; initial append fsyncs the containing directory.
+- Owner-proof completion gate rejects an unverified caller flag. Tests cover initial IDLE, normal transitions, generation replay, skipped transitions, partial record, hardlink, unsafe mode and symlink rejection.
+- Targeted recovery test and full native AArch64 make clean all / make test-portable passed.
+- Limit: local journal is not an anti-rollback root; it is not connected to broker startup, key-release control, sealed-state restoration or real restart/reboot recovery. The owner-proof boolean must be wired to actual cryptographic verification before production use.
+
+## ZH-T057 — consolidated CP033 integration regression (2026-12-19)
+
+- Integrated CP032 group work plus supervisor lease, fs-verity measurement and recovery journal into work/zh032-bulk-integration, based on CP031. Separate feature branches remain available for review.
+- Native AArch64 make clean all: PASS; native AArch64 make test-portable: PASS, including all three new dedicated tests and the existing portable regression set.
+- Production guest runner after the conservative pidfd error-handling hardening: three full production arcum_seal_init() boots and three two-member full-arm boots passed on exact Oracle 7.0.0-1017 AArch64 under QEMU TCG.
+- Shell syntax, BPF command custody checker and git diff --check: PASS.
+- No ordinary host arm, deployment or push was performed.
+
+## ZH-T058 — x86-64 cross-build and full-test host privilege boundary (2026-12-19)
+
+- Full x86-64 cross-build after CP033 source integration: make clean all CC=x86_64-linux-gnu-gcc PASS. This is compile-only; no x86-64 runtime was available.
+- Full make test was attempted after a native AArch64 clean build. The preceding host-side tests passed through the owner-key, RPC, authenticated transport and adversarial BPF evidence-classifier groups. The target then stopped at the host seal self-test: seal-selfcheck reported control-flow/BTF checks okay but socket=BAD, run=-1/-1/-1, frozen=-1, freeze_ok=0 and lsm_errno=1 (EPERM).
+- The host tool execution had no sudo privilege; no host BPF LSM program was loaded or armed. This is an environment permission boundary, not a passing result. The full make test target is therefore NOT PASS.
+- The complete make test-portable suite, including all three new ZH-032 primitive tests, passed. The exact Oracle 1017 AArch64 guest runner separately passed three production initialization and three two-member full-arm boots.

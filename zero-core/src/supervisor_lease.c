@@ -1,0 +1,109 @@
+#include "supervisor_lease.h"
+#include "arcum.h"
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+
+void arcum_supervisor_authority_init(struct arcum_supervisor_authority *authority) {
+    if (authority) memset(authority, 0, sizeof *authority);
+}
+
+int arcum_supervisor_lease_transcript(char *out, size_t cap,
+    const uint8_t owner_ed_pub[32], const uint8_t broker_ed_pub[32],
+    const char *measurement, const char *challenge,
+    const char *owner_ephemeral, const char *broker_ephemeral,
+    uint64_t subject_pid_tgid, uint64_t generation) {
+    if (!out || cap == 0 || !owner_ed_pub || !broker_ed_pub ||
+        !measurement || !challenge || !owner_ephemeral || !broker_ephemeral ||
+        subject_pid_tgid == 0 || (uint32_t)(subject_pid_tgid >> 32) == 0 ||
+        (uint32_t)subject_pid_tgid == 0 || generation == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    char base[768], owner_hex[65], broker_hex[65];
+    if (arcum_hex_encode(owner_ed_pub, 32, owner_hex, sizeof owner_hex) != 0 ||
+        arcum_hex_encode(broker_ed_pub, 32, broker_hex, sizeof broker_hex) != 0)
+        return -1;
+    int n = arcum_owner_auth_transcript(base, sizeof base, owner_hex, broker_hex,
+        measurement, challenge, owner_ephemeral, broker_ephemeral);
+    if (n <= 0) { errno = EINVAL; return -1; }
+    int written = snprintf(out, cap,
+        "arcum-zero-supervisor-lease-v1\n"
+        "subject_pid_tgid=%llu\n"
+        "generation=%llu\n"
+        "%s",
+        (unsigned long long)subject_pid_tgid,
+        (unsigned long long)generation, base);
+    memset(base, 0, sizeof base);
+    if (written < 0 || (size_t)written >= cap) {
+        out[0] = 0;
+        errno = ENOSPC;
+        return -1;
+    }
+    return written;
+}
+
+int arcum_supervisor_lease_grant(struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation,
+    const uint8_t owner_ed_pub[32], const uint8_t broker_ed_pub[32],
+    const char *measurement, const char *challenge,
+    const char *owner_ephemeral, const char *broker_ephemeral,
+    const uint8_t signature[64]) {
+    if (!authority || !signature || generation == 0 ||
+        generation <= authority->highest_generation) {
+        errno = EALREADY;
+        return -1;
+    }
+    char transcript[1024];
+    int n = arcum_supervisor_lease_transcript(transcript, sizeof transcript,
+        owner_ed_pub, broker_ed_pub, measurement, challenge,
+        owner_ephemeral, broker_ephemeral, subject_pid_tgid, generation);
+    if (n <= 0) return -1;
+    if (arcum_crypto_init() != 0 ||
+        arcum_ed25519_verify(owner_ed_pub, (const uint8_t *)transcript,
+                             (size_t)n, signature) != 0) {
+        memset(transcript, 0, sizeof transcript);
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    uint8_t digest[32];
+    if (arcum_sha256(transcript, (size_t)n, digest) != 0) {
+        memset(transcript, 0, sizeof transcript);
+        return -1;
+    }
+    memset(transcript, 0, sizeof transcript);
+    memset(&authority->current, 0, sizeof authority->current);
+    authority->current.subject_pid_tgid = subject_pid_tgid;
+    authority->current.generation = generation;
+    memcpy(authority->current.proof_digest, digest, sizeof digest);
+    authority->current.active = 1;
+    authority->highest_generation = generation;
+    memset(digest, 0, sizeof digest);
+    return 0;
+}
+
+int arcum_supervisor_lease_check(const struct arcum_supervisor_authority *authority,
+    uint64_t observed_pid_tgid, uint64_t generation) {
+    if (!authority || !authority->current.active ||
+        observed_pid_tgid == 0 ||
+        authority->current.subject_pid_tgid != observed_pid_tgid ||
+        authority->current.generation != generation ||
+        authority->highest_generation != generation) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+int arcum_supervisor_lease_revoke(struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation) {
+    if (!authority || !authority->current.active ||
+        authority->current.subject_pid_tgid != subject_pid_tgid ||
+        authority->current.generation != generation ||
+        authority->highest_generation != generation) {
+        errno = EPERM;
+        return -1;
+    }
+    memset(&authority->current, 0, sizeof authority->current);
+    return 0;
+}
