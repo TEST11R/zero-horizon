@@ -273,6 +273,102 @@ pub fn confirm_installed_row(
     Ok(row.registration)
 }
 
+/// Independently provisioned per-app expectation and minimum publication.
+/// This is protected embedding configuration, never a caller or row echo.
+pub struct ProtectedInstalledPin {
+    pub registration: RegistrationView,
+    pub floor: InstalledPublication,
+    pub valid_until: Instant,
+}
+
+pub trait ProtectedInstalledPins {
+    fn lookup(
+        &self,
+        scope: &InstalledReadScope<'_>,
+    ) -> Result<ProtectedInstalledPin, BootstrapError>;
+}
+
+/// A fenced native row and the earliest verified expiry of its native
+/// evidence. Sources must not extend expiry on cache hits or retries.
+pub struct NativeInstalledObservation {
+    pub row: InstalledRowRead,
+    pub valid_until: Instant,
+}
+
+/// Trusted storage interface, not a transport or authority implementation.
+/// Enforce the supplied time bounds and obtain both observations directly
+/// from the same independently configured authority route. In particular,
+/// recheck must not return the requested stamp or a previous reader's cache.
+pub trait NativeInstalledReader {
+    fn read(
+        &self,
+        scope: &InstalledReadScope<'_>,
+        pin: &ProtectedInstalledPin,
+    ) -> Result<NativeInstalledObservation, BootstrapError>;
+
+    fn recheck(
+        &self,
+        scope: &InstalledReadScope<'_>,
+        pin: &ProtectedInstalledPin,
+    ) -> Result<InstalledPublication, BootstrapError>;
+}
+
+/// Connect the existing installed-source interface to the native publication
+/// guard. The trusted embedding still owns the pin lookup, the actual native
+/// reader and the separate proof/grant verifiers.
+pub struct NativeInstalledRegistrationSource<'a> {
+    pins: &'a dyn ProtectedInstalledPins,
+    reader: &'a dyn NativeInstalledReader,
+}
+
+impl<'a> NativeInstalledRegistrationSource<'a> {
+    pub fn new(
+        pins: &'a dyn ProtectedInstalledPins,
+        reader: &'a dyn NativeInstalledReader,
+    ) -> Self {
+        Self { pins, reader }
+    }
+}
+
+impl InstalledRegistrationSource for NativeInstalledRegistrationSource<'_> {
+    fn read_active(
+        &self,
+        mut scope: InstalledReadScope<'_>,
+    ) -> Result<ActiveInstalledRead, BootstrapError> {
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let pin = self.pins.lookup(&scope)?;
+        if &pin.registration.identity != scope.identity
+            || pin.registration.manifest_version != scope.manifest_version
+            || pin.registration.manifest_fingerprint != scope.manifest_fingerprint
+        {
+            return Err(BootstrapError::Denied);
+        }
+        scope.deadline = scope.deadline.min(pin.valid_until);
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let observation = self.reader.read(&scope, &pin)?;
+        scope.deadline = scope.deadline.min(observation.valid_until);
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let fence = self.reader.recheck(&scope, &pin)?;
+        let registration =
+            confirm_installed_row(&pin.registration, pin.floor, observation.row, fence)?;
+        let checked_at = Instant::now();
+        if checked_at >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(ActiveInstalledRead {
+            registration,
+            checked_at,
+            valid_until: scope.deadline,
+        })
+    }
+}
+
 /// One authenticated catalogue snapshot. The plan lists compatible
 /// candidates and never asserts provider readiness or grants an operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
