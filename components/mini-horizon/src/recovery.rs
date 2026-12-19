@@ -362,6 +362,69 @@ pub fn confirm_queued_fence_with_dispatch_witnesses(
     Ok(confirmed)
 }
 
+/// Native receipt with the exact base and committed publications. As with the
+/// inner receipt, the embedding must validate it from the storage authority.
+pub struct PublishedQueuedFenceReceipt {
+    pub base: RecoveryPublication,
+    pub committed: RecoveryPublication,
+    pub receipt: QueuedFenceReceipt,
+}
+
+/// The row and dispatch inventory are separately read, then the native
+/// publication is rechecked. A mixed-generation read cannot confirm a fence.
+pub struct PublishedQueuedFenceObservation<'a, Witnesses> {
+    pub row_at: RecoveryPublication,
+    pub witnesses_at: RecoveryPublication,
+    pub checked_at: RecoveryPublication,
+    pub row: &'a RecoveredRow,
+    pub read_request_id: [u8; 16],
+    pub unresolved: Result<Witnesses, WitnessReadUnavailable>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishedFenceConfirmationError {
+    MissingReceipt,
+    WrongPublication,
+    Fence(FenceConfirmationError),
+}
+
+/// Confirm custody for the exact conditional write and a fresh observation
+/// pinned to its current committed publication. No dispatch is authorized.
+pub fn confirm_published_queued_fence(
+    proposal: &PublicationQueuedFence,
+    request_id: [u8; 16],
+    receipt: Option<&PublishedQueuedFenceReceipt>,
+    observed: PublishedQueuedFenceObservation<'_, impl IntoIterator<Item = DispatchIdentity>>,
+) -> Result<ConfirmedQueuedFence, PublishedFenceConfirmationError> {
+    let receipt = receipt.ok_or(PublishedFenceConfirmationError::MissingReceipt)?;
+    let base = proposal.current;
+    let committed = receipt.committed;
+    if receipt.base != base
+        || committed != observed.row_at
+        || committed != observed.witnesses_at
+        || committed != observed.checked_at
+        || committed.building != base.building
+        || committed.flat != base.flat
+        || committed.epoch != base.epoch
+        || committed.generation <= base.generation
+    {
+        return Err(PublishedFenceConfirmationError::WrongPublication);
+    }
+    let write = QueuedFenceWrite {
+        proposal: proposal.fence.clone(),
+        request_id,
+    };
+    confirm_queued_fence_with_dispatch_witnesses(
+        &write,
+        Some(&receipt.receipt),
+        committed.epoch,
+        observed.row,
+        observed.read_request_id,
+        observed.unresolved,
+    )
+    .map_err(PublishedFenceConfirmationError::Fence)
+}
+
 /// The trusted adapter could not complete a fresh authenticated witness read.
 /// Permission loss, timeouts and unreadable evidence are not an empty success.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

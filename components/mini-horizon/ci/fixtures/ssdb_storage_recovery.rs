@@ -1069,7 +1069,11 @@ fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
 
 #[test]
 fn recovery_publication_fence_is_enforced_by_the_native_queued_write() {
-    use recovery::{RecoveryPublication, ScopedRecoveryRead, plan_current_publication};
+    use recovery::{
+        PublishedFenceConfirmationError, PublishedQueuedFenceObservation,
+        PublishedQueuedFenceReceipt, RecoveryPublication, ScopedRecoveryRead,
+        confirm_published_queued_fence, plan_current_publication,
+    };
     use ssdb_storage::commit_once_at_generation;
 
     let lab = TempDir::new().unwrap();
@@ -1144,9 +1148,8 @@ fn recovery_publication_fence_is_enforced_by_the_native_queued_write() {
         .unwrap();
         plan.guard_queued_fence_at_publication(observe(), &snapshot, Ok([]))
             .unwrap()
-            .into_condition()
     };
-    let (stale_publication, stale_fence) = proposal();
+    let (stale_publication, stale_fence) = proposal().into_condition();
     put(b"fixture/unrelated", b"interleaved", 126);
     let write = |publication: RecoveryPublication, fence: &recovery::QueuedFence, id| {
         let (_, epoch, exact_row_revision, _) = fence.condition();
@@ -1171,10 +1174,51 @@ fn recovery_publication_fence_is_enforced_by_the_native_queued_write() {
     ));
     assert_eq!(row().last_attempt, number(9));
     assert_eq!(row().row_revision, number(initial));
-    let (fresh_publication, fresh_fence) = proposal();
+    let fresh = proposal();
+    let (fresh_publication, fresh_fence) = fresh.clone().into_condition();
     assert!(fresh_publication.generation > stale_publication.generation);
     let committed = write(fresh_publication, &fresh_fence, 128).unwrap();
     assert_eq!(row().row_revision, number(committed));
     assert_eq!(row().last_attempt, number(10));
     assert_eq!(row().state, RecordedState::Queued);
+
+    let published = observe();
+    assert_eq!(published.generation, number(committed));
+    let receipt = PublishedQueuedFenceReceipt {
+        base: fresh_publication,
+        committed: published,
+        receipt: QueuedFenceReceipt {
+            write: QueuedFenceWrite {
+                proposal: fresh_fence,
+                request_id: [128; 16],
+            },
+            written_revision: number(committed),
+        },
+    };
+    let stored = row();
+    let confirm = || {
+        confirm_published_queued_fence(
+            &fresh,
+            [128; 16],
+            Some(&receipt),
+            PublishedQueuedFenceObservation {
+                row_at: published,
+                witnesses_at: published,
+                checked_at: observe(),
+                row: &stored,
+                read_request_id: [130; 16],
+                unresolved: Ok([]),
+            },
+        )
+    };
+    assert_eq!(
+        confirm().unwrap().current_condition(),
+        (&task, scope.epoch, number(committed), number(10))
+    );
+    put(b"fixture/later-publication", b"not a task write", 129);
+    assert_eq!(row(), stored);
+    assert_eq!(
+        confirm(),
+        Err(PublishedFenceConfirmationError::WrongPublication)
+    );
 }
