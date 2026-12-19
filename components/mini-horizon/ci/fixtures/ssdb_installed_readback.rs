@@ -1052,12 +1052,44 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         .unwrap();
     assert_eq!(result.state, TaskState::Completed);
     assert_eq!(result.result, Some(46));
-    let repeated = restarted
-        .drive_recovered_installed_task(&other_manifest, OTHER_MARKER, &other_pin, &target, &fresh)
-        .unwrap();
-    assert_eq!(repeated.result, Some(46));
+    let durable_at = publication(recheck(&path, scope, &key));
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
+    // This is a fixture delivery attempt, not a new product response format.
+    // The client has gone away after completion but before receiving its reply.
+    #[cfg(unix)]
+    {
+        use std::io::{ErrorKind, Write};
+        use std::os::unix::net::UnixStream;
+        let (mut delivery, disconnected_client) = UnixStream::pair().unwrap();
+        drop(disconnected_client);
+        let error = delivery
+            .write_all(&result.result.unwrap().to_be_bytes())
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
+
+    // A still-authorized app can read its held ticket in this same runtime
+    // without re-dispatch. A foreign app cannot use that ticket. Expiry must
+    // also block the original app until the authority issues a fresh scope.
+    let status = restarted
+        .client_for_recovered_installation(&other_manifest, OTHER_MARKER, &other_pin)
+        .unwrap()
+        .snapshot_for_resource(&target, &fresh)
+        .unwrap();
+    assert_eq!(status.state, TaskState::Completed);
+    assert_eq!(status.result, Some(46));
+    assert!(restarted
+        .client_for_recovered_installation(&manifest, MARKER, &pin)
+        .is_err());
+    pins.cutoff.set(Instant::now());
+    assert!(restarted
+        .client_for_recovered_installation(&other_manifest, OTHER_MARKER, &other_pin)
+        .is_err());
+    pins.cutoff.set(future());
+    assert_eq!(journal.writes.get(), 4);
+    assert_eq!(journal.completed.get(), 3);
+    assert_eq!(publication(recheck(&path, scope, &key)), durable_at);
     drop(restarted);
     let row_key = |request: u64| {
         format!(
@@ -1183,6 +1215,22 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     ));
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
+
+    // The reconstructed runtime has durable completion markers, not result
+    // bytes from the old process. A genuinely new request can still run.
+    let new_request = submit(&mut reopened, &other_pin, 7).unwrap();
+    let new_result = reopened
+        .drive_recovered_installed_task(
+            &other_manifest,
+            OTHER_MARKER,
+            &other_pin,
+            &target,
+            &new_request,
+        )
+        .unwrap();
+    assert_eq!(new_result.result, Some(47));
+    assert_eq!(journal.writes.get(), 5);
+    assert_eq!(journal.completed.get(), 4);
 }
 
 #[test]
