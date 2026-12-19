@@ -682,22 +682,63 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         let b = decode(second_child);
         assert_eq!(a.request_id, b.request_id);
         let deadline = Instant::now() + Duration::from_secs(10);
-        let one = host
-            .submit_recovered_checked_add(
-                &first_manifest,
-                EVIDENCE,
-                &first,
-                a.with_host_scope(&first_resource, deadline),
+        let submit = |host: &mut LocalRuntime<'_>,
+                      app: RecoveredAppInput<'_>,
+                      resource: &ResourceScope,
+                      request: CheckedAddRequest|
+         -> Result<Ticket, TaskError> {
+            #[cfg(target_os = "linux")]
+            {
+                use mini_horizon_v2::{
+                    host_request::linux_peer::{
+                        PilotSubmissionError, RecoveredPilotTarget, submit_pilot_request,
+                    },
+                    native_host::connected_peer::ExpectedPeer,
+                };
+                use rustix::process::{getegid, geteuid};
+                use std::{io::Write, net::Shutdown, os::unix::net::UnixStream};
+                if let (Some(uid), Some(gid)) = (
+                    NonZeroU32::new(geteuid().as_raw()),
+                    NonZeroU32::new(getegid().as_raw()),
+                ) {
+                    // The fixture relays child output over its own socketpair.
+                    // Only the relay peer is checked; this proves no child identity.
+                    let (receive, mut send) = UnixStream::pair().unwrap();
+                    send.write_all(&request.encode()).unwrap();
+                    send.shutdown(Shutdown::Write).unwrap();
+                    let peer = ExpectedPeer {
+                        pid: NonZeroU32::new(std::process::id()).unwrap(),
+                        uid,
+                        gid,
+                    };
+                    return match submit_pilot_request(
+                        host,
+                        receive,
+                        peer,
+                        RecoveredPilotTarget {
+                            app,
+                            resource,
+                            deadline,
+                        },
+                    ) {
+                        Ok(ticket) => Ok(ticket),
+                        Err(PilotSubmissionError::Task(error)) => Err(error),
+                        Err(error) => panic!("unexpected fixture transport refusal: {error:?}"),
+                    };
+                }
+            }
+            host.submit_recovered_checked_add(
+                app.manifest,
+                app.evidence,
+                app.expected,
+                request.with_host_scope(resource, deadline),
             )
-            .unwrap();
-        let two = host
-            .submit_recovered_checked_add(
-                &second_manifest,
-                OTHER_EVIDENCE,
-                &second,
-                b.with_host_scope(&second_resource, deadline),
-            )
-            .unwrap();
+        };
+        assert!(submit(&mut host, first_app(), &second_resource, a).is_err());
+        assert_eq!(host.native_usage().active_reservations, 0);
+        assert!(journal.started.borrow().is_empty());
+        let one = submit(&mut host, first_app(), &first_resource, a).unwrap();
+        let two = submit(&mut host, second_app(), &second_resource, b).unwrap();
         let one_result = host
             .drive_recovered_installed_task(
                 &first_manifest,
@@ -709,6 +750,12 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
             .unwrap();
         assert_eq!(one_result.result, Some(46));
         authority.first.replace(None);
+        assert!(matches!(
+            submit(&mut host, first_app(), &first_resource, a),
+            Err(TaskError::Binding(BindingError::Client(
+                BootstrapError::Denied
+            )))
+        ));
         assert!(
             host.drive_recovered_installed_task(
                 &first_manifest,

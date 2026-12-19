@@ -2,7 +2,13 @@
 //! Connection custody and valid bytes do not authorize an app or operation.
 
 use super::{CHECKED_ADD_REQUEST_BYTES, CheckedAddRequest, HostRequestError};
-use crate::native_host::connected_peer::{ExpectedPeer, PeerError, verify_connected_peer};
+use crate::{
+    bindings::ResourceScope,
+    host_startup::RecoveredAppInput,
+    local_runtime::LocalRuntime,
+    native_host::connected_peer::{ExpectedPeer, PeerError, verify_connected_peer},
+    tasks::{TaskError, Ticket},
+};
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -60,6 +66,41 @@ pub fn receive_pilot_request(
             Err(error) => return Err(io_error(error)),
         }
     }
+}
+
+/// The host, not the connected peer, supplies the installed app proof and
+/// exact allowed resource target. A peer pin never authenticates the app.
+pub struct RecoveredPilotTarget<'a> {
+    pub app: RecoveredAppInput<'a>,
+    pub resource: &'a ResourceScope,
+    pub deadline: Instant,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PilotSubmissionError {
+    Receive(PilotReceiveError),
+    Task(TaskError),
+}
+
+/// Hand a bounded request to the existing recovered-runtime admission checks.
+/// Return only a host-held ticket. Starting, observing, and returning results
+/// require their own checks and are not done here.
+pub fn submit_pilot_request(
+    runtime: &mut LocalRuntime<'_>,
+    stream: UnixStream,
+    peer: ExpectedPeer,
+    target: RecoveredPilotTarget<'_>,
+) -> Result<Ticket, PilotSubmissionError> {
+    let request = receive_pilot_request(stream, peer, target.deadline)
+        .map_err(PilotSubmissionError::Receive)?;
+    runtime
+        .submit_recovered_checked_add(
+            target.app.manifest,
+            target.app.evidence,
+            target.app.expected,
+            request.with_host_scope(target.resource, target.deadline),
+        )
+        .map_err(PilotSubmissionError::Task)
 }
 
 fn remaining(end: Instant) -> Result<Duration, PilotReceiveError> {
