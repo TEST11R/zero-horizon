@@ -91,3 +91,6 @@ Threat model must separately consider malicious app, compromised provider, cross
 ## 11. Security qualification gates
 
 Test tenant isolation, confused deputy, stale/replayed grants, revocation during execution, provider spoofing, IPC framing, path traversal, secret leakage, quota bypass, cancellation races, stale lease completion, event subscription leakage, process escape assumptions and recovery after crash. Two-host tests must use independently configured hosts and authenticated canonical ANP.
+
+The proposed [standalone installed-app authority boundary](adr/0002-installed-app-authority.md)
+defines the separate deployment approval, native readback and operation checks.
