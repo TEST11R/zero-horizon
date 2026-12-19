@@ -96,3 +96,28 @@ before freezing; attach the actual typed admission program; verify it consumes
 the budget and creates inherited child records after freeze while all
 user-space updates remain EPERM. Separately verify that production BPF LSM
 policy prevents unauthorized program load/link manipulation after arm.
+
+
+## 8. ZH-T038 frozen typed-admission experiment
+
+The actual typed task_alloc policy—not merely a permissive writer—was tested
+against a frozen TASK_STORAGE map. The harness seeds the supervisor record
+before `BPF_MAP_FREEZE`, attaches the typed hook after freeze, then creates a
+child. The hook reads the pre-seeded supervisor record, atomically consumes
+the permit, and creates the inherited child record. Parent PIDFD lookup
+confirms permit consumption; child PIDFD lookup confirms group/generation/
+policy inheritance and workload role. The child cannot spawn descendants.
+User-space re-arm returns EPERM and a subsequent parent fork is denied. This
+passed in three fresh exact Oracle 1017 QEMU boots.
+
+This is a strong candidate for the per-task record writer boundary: seed before
+arm, freeze user-space updates, and let the preloaded BPF policy consume a
+pre-authorized permit and write child records. It only proves one pre-seeded
+child permit. It does not provide a multi-child group budget, dynamic trusted
+re-arm, authenticated supervisor identity, BPF program-load/link custody or
+production hostile-root guarantees.
+
+Next: prototype a bounded group spawn budget that is seeded before freeze and
+consumed atomically by the BPF hook, while keeping user-space writes denied.
+Separately verify that the production `bpf_lsm_bpf` policy prevents
+unauthorized program load, map/FD discovery and link update/detach after arm.

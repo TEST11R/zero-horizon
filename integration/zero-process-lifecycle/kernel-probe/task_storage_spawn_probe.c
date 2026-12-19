@@ -1262,6 +1262,74 @@ out:
 
 
 
+static int zh_test_frozen_typed_admission(uint32_t hook_btf_id)
+{
+    int btf_fd = zh_load_task_record_btf();
+    if (btf_fd < 0)
+        return -1;
+    int map_fd = zh_create_typed_task_storage_map(btf_fd);
+    close(btf_fd);
+    if (map_fd < 0) {
+        fprintf(stderr, "frozen typed TASK_STORAGE map create: %s\\n", strerror(errno));
+        return -1;
+    }
+    int self_pidfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    if (self_pidfd < 0) { close(map_fd); return -1; }
+    struct zh_task_record supervisor = {
+        .group_id = UINT64_C(0x8877665544332211),
+        .generation = 91,
+        .role = ZH_ROLE_SUPERVISOR,
+        .lifecycle_state = ZH_LIFECYCLE_ACTIVE,
+        .spawn_permit = ZH_PERMIT_AVAILABLE,
+        .policy_id = 1234,
+    };
+    if (zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor) != 0) {
+        fprintf(stderr, "seed frozen typed supervisor: %s\\n", strerror(errno));
+        close(self_pidfd); close(map_fd); return -1;
+    }
+    if (zh_bpf(BPF_MAP_FREEZE, &(union bpf_attr){.map_fd = (uint32_t)map_fd}) != 0) {
+        fprintf(stderr, "freeze typed admission map: %s\\n", strerror(errno));
+        close(self_pidfd); close(map_fd); return -1;
+    }
+    int prog_fd = zh_load_typed_task_alloc_program(map_fd, hook_btf_id);
+    if (prog_fd < 0) { close(self_pidfd); close(map_fd); return -1; }
+    int link_fd = zh_attach_lsm(prog_fd);
+    if (link_fd < 0) {
+        fprintf(stderr, "attach frozen typed task_alloc: %s\\n", strerror(errno));
+        close(prog_fd); close(self_pidfd); close(map_fd); return -1;
+    }
+    int rc = -1;
+    if (zh_typed_spawn_child_and_verify(map_fd, self_pidfd, &supervisor) != 0)
+        goto out;
+    struct zh_task_record current = {};
+    if (zh_lookup_typed_pidfd(map_fd, self_pidfd, &current) != 0 ||
+        current.spawn_permit != ZH_PERMIT_CONSUMED ||
+        current.group_id != supervisor.group_id ||
+        current.generation != supervisor.generation ||
+        current.policy_id != supervisor.policy_id) {
+        fprintf(stderr, "frozen typed supervisor permit/identity mismatch\\n");
+        goto out;
+    }
+    errno = 0;
+    int update_rc = zh_update_typed_pidfd(map_fd, self_pidfd, &supervisor);
+    if (update_rc == 0 || errno != EPERM) {
+        fprintf(stderr, "frozen typed supervisor re-arm was not denied: rc=%d errno=%d\\n",
+                update_rc, errno);
+        goto out;
+    }
+    if (zh_typed_expect_fork_denied("frozen supervisor after its pre-seeded permit was consumed") != 0)
+        goto out;
+    puts("PASS: frozen typed admission consumed pre-seeded permit, wrote child record, and denied user-space re-arm");
+    rc = 0;
+out:
+    close(link_fd);
+    close(prog_fd);
+    close(self_pidfd);
+    close(map_fd);
+    return rc;
+}
+
+
 struct zh_lookup_race_request { uint32_t iterations; };
 struct zh_lookup_race_stats {
     uint32_t marker_hits, absent_hits, wrong_value_hits, unexpected_errors;
@@ -2197,6 +2265,8 @@ int main(int argc, char **argv)
                                       btf.task_alloc_type_id) != 0)
         goto out;
     if (zh_test_readonly_user_task_storage(btf.task_alloc_type_id) != 0)
+        goto out;
+    if (zh_test_frozen_typed_admission(btf.task_alloc_type_id) != 0)
         goto out;
 
     puts("ZH015_TASK_STORAGE_SPAWN_PROBE_PASS");

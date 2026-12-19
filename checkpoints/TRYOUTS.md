@@ -437,3 +437,21 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-3.serial.log.gz` — SHA256 `080765db681fda2c650285d4d1d25f8ab754ed3b249c43970d46cb3278cfe99a`.
 - Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: this proves BPF helper writes survive `BPF_MAP_FREEZE` for this TASK_STORAGE map on this exact kernel. The writer test is deliberately permissive and does not prove the production typed policy, authenticated supervisor, group budget, BPF program-load restrictions, link custody or hostile-root resistance. ZH-015 remains PARTIAL.
+
+
+## ZH-T038 — frozen typed supervisor admission with pre-seeded permit
+
+- Created a BTF-typed TASK_STORAGE map without `BPF_F_RDONLY_PROG`, seeded the current supervisor's complete typed record before arm/freeze, then applied `BPF_MAP_FREEZE`.
+- Attached the actual typed `task_alloc` admission program after freeze. The hook read the pre-seeded supervisor record, atomically consumed its permit at offset 24, and used `task_storage_get(..., CREATE)` to attach the inherited child record while the map remained frozen.
+- Parent PIDFD lookup confirmed the supervisor permit had been consumed and its group ID/generation/policy ID were unchanged. Child PIDFD lookup confirmed inherited identity, workload role, active state and no permit; workload descendant creation was denied.
+- A user-space attempt to re-arm the frozen supervisor record returned EPERM. A subsequent parent fork was denied. Post-reap child PIDFD lookup returned ENOENT.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed frozen typed admission plus all prior legacy/typed/negative/map-freeze tests. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 242 marker hits, 599,758 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `0c0ed286637adc6e245ed1c3c98e332a72f5b72dd8a771a194a68ca0745fdc3b`.
+- Initramfs SHA256: `c77b4bd46408b54a172a8803a155809177104bdd6268f2b92af1f1b9f99350ef`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-frozen-typed-admission-run-1.serial.log.gz` — SHA256 `752d6361fccee8cb61fde443d40c1afd11d889ef1b7454389200f20a20704f13`.
+  - run 2 `oracle-1017-qemu-tcg-frozen-typed-admission-run-2.serial.log.gz` — SHA256 `2a7d6e18014837992870d9d0186a2508457d3ccda791b78e074f14fe198d58d7`.
+  - run 3 `oracle-1017-qemu-tcg-frozen-typed-admission-run-3.serial.log.gz` — SHA256 `24b588c0504f1d5c719e149f083c7ae5ab05b2d43ffaf56cd07b3622638d4fa1`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this proves a pre-seeded one-child permit only. It does not establish a group-wide multi-child budget, dynamic trusted re-arm, authenticated supervisor identity, BPF program-load/link custody, production integration or hostile-root resistance. ZH-015 remains PARTIAL.

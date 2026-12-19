@@ -114,6 +114,14 @@ Three fresh boots confirmed TASK_STORAGE rejects BPF_F_RDONLY but permits
 BPF-side child-record creation after BPF_MAP_FREEZE while user-space updates
 remain EPERM; details are in ZH-T037 in checkpoints/TRYOUTS.md.
 
+The ZH-T038 frozen typed-admission probe binary SHA256 is
+0c0ed286637adc6e245ed1c3c98e332a72f5b72dd8a771a194a68ca0745fdc3b.
+The corresponding initramfs SHA256 is
+c77b4bd46408b54a172a8803a155809177104bdd6268f2b92af1f1b9f99350ef.
+Three fresh boots confirmed the actual typed task_alloc hook can consume a
+pre-seeded permit and create inherited child storage after freeze, while
+user-space re-arm remains denied; details are in ZH-T038.
+
 Build on an AArch64 host with a static libc toolchain:
 
     make clean && make

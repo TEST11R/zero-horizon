@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-015
+# Zero-Horizon Checkpoint — ZH-CP-016
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** test TASK_STORAGE map freeze as a writer boundary: user-space updates denied while a sleepable BPF LSM task_alloc helper can still create child storage.
-**Stage:** **PARTIAL — on exact Oracle 1017, BPF_F_RDONLY is rejected for TASK_STORAGE, but BPF_MAP_FREEZE blocks user-space updates while BPF task_storage_get can still create child records. This is a promising writer boundary, not a complete authority model.**
+**Scope:** seed a complete typed supervisor record before TASK_STORAGE freeze, then run the actual typed task_alloc policy after freeze and verify permit consumption, child inheritance and denied user-space re-arm.
+**Stage:** **PARTIAL — the actual typed task_alloc policy consumes a pre-seeded supervisor permit and creates inherited child records after TASK_STORAGE freeze; user-space re-arm remains EPERM. Three fresh exact Oracle 1017 boots passed. Group budget, authenticated authority and BPF program/link custody remain open.**
 
 ## 1. Repository and isolation state
 
@@ -605,3 +605,37 @@ child record. It does not yet prove that the production typed policy can be
 seeded before freeze, consume a bounded group budget, prevent unauthorized
 BPF program loading, protect link custody or authenticate the supervisor.
 No production source was changed; ZH-015 remains PARTIAL.
+
+
+## 22. ZH-CP-016 — frozen typed supervisor admission
+
+The typed supervisor record is now seeded through user space before
+`BPF_MAP_FREEZE`. The actual typed task_alloc program is attached only after
+freeze. It successfully reads the pre-seeded record, atomically consumes the
+spawn permit at offset 24 and creates the child's inherited typed record
+through the BPF task-storage helper while user-space map updates remain
+blocked.
+
+The supervisor's PIDFD lookup confirms permit consumption and stable
+group/generation/policy identity. The child record carries inherited identity,
+workload role, active lifecycle state and no permit. The workload cannot
+create a descendant. A user-space re-arm attempt on the frozen supervisor
+returns EPERM; a subsequent parent fork is denied. The child PIDFD lookup
+returns ENOENT after exit/reaping.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this frozen
+typed-admission path and the complete previous typed/legacy matrix. The runs
+also performed 600,000 concurrent lookup/exit observations: 242 marker hits,
+599,758 absent results, zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256: `0c0ed286637adc6e245ed1c3c98e332a72f5b72dd8a771a194a68ca0745fdc3b`.
+- Initramfs SHA256: `c77b4bd46408b54a172a8803a155809177104bdd6268f2b92af1f1b9f99350ef`.
+- Capture hashes/paths are recorded under ZH-T038 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan
+  BTF-inspection mode passed.
+
+This demonstrates one pre-seeded child permit, not a complete group budget.
+Dynamic trusted re-arm is intentionally denied after freeze. Multiple-child
+capacity, cross-task group budget semantics, authenticated supervisor
+identity, BPF program-load/link custody, production integration and
+hostile-root/reboot qualification remain open. ZH-015 remains PARTIAL.

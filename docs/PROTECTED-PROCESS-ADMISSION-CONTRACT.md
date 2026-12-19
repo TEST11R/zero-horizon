@@ -796,3 +796,19 @@ This demonstrates map-writer separation for the tested map/kernel, not
 authenticated authority. The BPF writer used in this test is intentionally
 permissive. A production hook still needs a seeded/authorized group budget,
 restricted program loading and immutable link custody. ZH-015 remains PARTIAL.
+
+
+## 21. Frozen typed supervisor admission — ZH-T038
+
+The actual typed task_alloc program now passes a pre-seeded supervisor record
+through `BPF_MAP_FREEZE`: after freeze, it atomically consumes the supervisor
+permit and creates an inherited child record with BPF task-storage helpers.
+User-space updates/re-arm remain EPERM. PIDFD lookup verifies parent permit
+consumption and child identity/role/state; workload descendant creation is
+denied; post-reap child lookup returns ENOENT. Three fresh exact Oracle 1017
+QEMU boots passed.
+
+This proves one pre-seeded child permit only. A bounded multi-child group
+budget, authenticated supervisor, program-load/link custody, production
+integration and hostile-root/reboot qualification remain open. ZH-015
+remains PARTIAL.
