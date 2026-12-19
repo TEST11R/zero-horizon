@@ -2,6 +2,7 @@
 //! an authority, recover durable state, or authorize application operations.
 
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -142,6 +143,8 @@ pub struct RecoveredHostInputs<'trust> {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum RecoveredHostError {
+    EmptyInstallations,
+    DuplicateInstallation,
     Config(HostStartupError),
     History(RequestHistoryError),
     Installation(BootstrapError),
@@ -159,6 +162,46 @@ pub fn prepare_recovered_host<'trust>(
     evidence: &[u8],
     expected: &RegistrationView,
 ) -> Result<LocalRuntime<'trust>, RecoveredHostError> {
+    prepare_recovered_host_for_apps(
+        config,
+        trusted,
+        histories,
+        &[RecoveredAppInput {
+            manifest,
+            evidence,
+            expected,
+        }],
+    )
+}
+
+/// One app selected by the trusted embedding, not by an incoming request.
+pub struct RecoveredAppInput<'a> {
+    pub manifest: &'a Manifest,
+    pub evidence: &'a [u8],
+    pub expected: &'a RegistrationView,
+}
+
+/// Prepare a shared host for an entire configured app set rather than
+/// exposing a partially attached runtime. A trusted embedding must provide
+/// all chosen apps and their individually verified request-history inputs.
+/// Final authority checks occur after attachment, but cannot make
+/// independent sources atomic. This starts no listener and grants no work.
+pub fn prepare_recovered_host_for_apps<'trust>(
+    config: HostStartupConfig,
+    trusted: RecoveredHostInputs<'trust>,
+    histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+    apps: &[RecoveredAppInput<'_>],
+) -> Result<LocalRuntime<'trust>, RecoveredHostError> {
+    if apps.is_empty() {
+        return Err(RecoveredHostError::EmptyInstallations);
+    }
+    let mut unique = BTreeSet::new();
+    for app in apps {
+        let identity = &app.expected.identity;
+        if !unique.insert((&identity.tenant, &identity.client)) {
+            return Err(RecoveredHostError::DuplicateInstallation);
+        }
+    }
     let host = config.prepare().map_err(RecoveredHostError::Config)?;
     let mut runtime = LocalRuntime::with_recovered_task_journal(
         trusted.verifier,
@@ -169,12 +212,16 @@ pub fn prepare_recovered_host<'trust>(
         trusted.journal,
     )
     .map_err(RecoveredHostError::History)?;
-    runtime
-        .attach_recovered_installation(evidence, manifest.clone(), expected)
-        .map_err(RecoveredHostError::Installation)?;
-    runtime
-        .client_for_recovered_installation(manifest, evidence, expected)
-        .map_err(RecoveredHostError::Installation)?;
+    for app in apps {
+        runtime
+            .attach_recovered_installation(app.evidence, app.manifest.clone(), app.expected)
+            .map_err(RecoveredHostError::Installation)?;
+    }
+    for app in apps {
+        runtime
+            .client_for_recovered_installation(app.manifest, app.evidence, app.expected)
+            .map_err(RecoveredHostError::Installation)?;
+    }
     Ok(runtime)
 }
 

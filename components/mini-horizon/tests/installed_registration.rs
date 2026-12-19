@@ -417,7 +417,8 @@ fn separate_sdk_processes_share_one_recovered_host() {
 fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
     use mini_horizon_v2::host_request::CheckedAddRequest;
     use mini_horizon_v2::host_startup::{
-        HostStartupConfig, RecoveredHostInputs, prepare_recovered_host,
+        HostStartupConfig, RecoveredAppInput, RecoveredHostError, RecoveredHostInputs,
+        prepare_recovered_host, prepare_recovered_host_for_apps,
     };
     use mini_horizon_v2::recovery::RecoveryPublication;
     use mini_horizon_v2::tasks::{
@@ -595,23 +596,57 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         "failed recovery must not create a local installed client"
     );
 
-    let mut host = prepare_recovered_host(
+    let first_app = || RecoveredAppInput {
+        manifest: &first_manifest,
+        evidence: EVIDENCE,
+        expected: &first,
+    };
+    let second_app = || RecoveredAppInput {
+        manifest: &second_manifest,
+        evidence: OTHER_EVIDENCE,
+        expected: &second,
+    };
+    assert!(matches!(
+        prepare_recovered_host_for_apps(config, input(), [], &[]),
+        Err(RecoveredHostError::EmptyInstallations)
+    ));
+    assert!(matches!(
+        prepare_recovered_host_for_apps(config, input(), [], &[first_app(), first_app()]),
+        Err(RecoveredHostError::DuplicateInstallation)
+    ));
+    assert!(matches!(
+        prepare_recovered_host_for_apps(
+            config,
+            input(),
+            [history(&first)],
+            &[first_app(), second_app()],
+        ),
+        Err(RecoveredHostError::Installation(
+            BootstrapError::AuthorityUnavailable
+        ))
+    ));
+    assert!(matches!(
+        prepare_recovered_host_for_apps(
+            config,
+            input(),
+            [history(&first), history(&second)],
+            &[
+                first_app(),
+                RecoveredAppInput {
+                    evidence: EVIDENCE,
+                    ..second_app()
+                }
+            ],
+        ),
+        Err(RecoveredHostError::Installation(BootstrapError::Denied))
+    ));
+    let mut host = prepare_recovered_host_for_apps(
         config,
         input(),
         [history(&first), history(&second)],
-        &first_manifest,
-        EVIDENCE,
-        &first,
+        &[first_app(), second_app()],
     )
     .unwrap();
-    assert_eq!(
-        host.attach_recovered_installation(EVIDENCE, second_manifest.clone(), &second),
-        Err(BootstrapError::Denied),
-    );
-    assert_eq!(
-        host.attach_recovered_installation(OTHER_EVIDENCE, second_manifest.clone(), &second),
-        Ok(second.clone()),
-    );
     if let Some(executable) = executable {
         configure_native(&mut host, &first_manifest, &first.identity.tenant);
         let requirement = &first_manifest.requirements[0];
