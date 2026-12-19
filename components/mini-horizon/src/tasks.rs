@@ -530,24 +530,19 @@ impl NativeQueue {
         if deadline <= now || deadline.duration_since(now) > MAX_LIFETIME {
             return Err(TaskError::Deadline);
         }
-        if self.tasks.len() >= self.capacity
-            || self
-                .tasks
-                .values()
-                .filter(|task| task.binding.scope().tenant == scope.tenant)
-                .count()
-                >= PER_TENANT_LIMIT
-            || self
-                .tasks
-                .values()
-                .filter(|task| {
-                    let old = task.binding.scope();
-                    old.tenant == scope.tenant && old.client == scope.client
-                })
-                .count()
-                >= PER_CLIENT_LIMIT
-        {
-            return Err(TaskError::Full);
+        if self.at_task_limit(&scope.tenant, &scope.client) {
+            // Admission can reclaim inactive expired records, but never
+            // touches an in-flight reservation or reopens a live request.
+            self.tasks
+                .retain(|_, task| retained(task.deadline, now) || task.reservation.is_some());
+            self.ids.retain(|_, id| self.tasks.contains_key(id));
+            if self.at_task_limit(&scope.tenant, &scope.client) {
+                return Err(TaskError::Full);
+            }
+            access.check(&binding)?;
+            if !retained(deadline, Instant::now()) {
+                return Err(TaskError::Deadline);
+            }
         }
         let bytes = input.retained_bytes();
         if bytes != 0 {
@@ -599,6 +594,25 @@ impl NativeQueue {
             id,
             runtime: Arc::clone(&self.runtime),
         })
+    }
+
+    fn at_task_limit(&self, tenant: &TenantId, client: &ClientId) -> bool {
+        self.tasks.len() >= self.capacity
+            || self
+                .tasks
+                .values()
+                .filter(|task| task.binding.scope().tenant == *tenant)
+                .count()
+                >= PER_TENANT_LIMIT
+            || self
+                .tasks
+                .values()
+                .filter(|task| {
+                    let old = task.binding.scope();
+                    old.tenant == *tenant && old.client == *client
+                })
+                .count()
+                >= PER_CLIENT_LIMIT
     }
 
     fn snapshot_bytes_fit(&self, extra: usize, budget: u64) -> bool {

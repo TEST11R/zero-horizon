@@ -2913,3 +2913,65 @@ fn qualification_loss_while_draining_cleans_up_without_reopening_ids() {
     ));
     let _ = submit(&mut runtime, &app, b"app-one", 2, 8);
 }
+
+#[test]
+fn saturated_queue_reclaims_only_expired_records_without_a_reservation() {
+    let authority = FixtureAuthority::enabled();
+    let (mut runtime, one, two) = setup(&authority);
+    let requirement = &one.requirements[0];
+    let request = || BindRequest {
+        capability: &requirement.capability,
+        operation: requirement.operations.first().unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let work = CheckedAdd { left: 5, right: 7 };
+    let mut client = runtime.client(&one, b"app-one").unwrap();
+    let expired_active = client
+        .submit(
+            client.bind(request()).unwrap(),
+            NonZeroU64::MIN,
+            work,
+            deadline,
+        )
+        .unwrap();
+    let short_key = NonZeroU64::new(2).unwrap();
+    let expired_queued = client
+        .submit(client.bind(request()).unwrap(), short_key, work, deadline)
+        .unwrap();
+    let Start::Started(active) = runtime
+        .start_native(&one, b"app-one", &expired_active)
+        .unwrap()
+    else {
+        panic!("fixture must hold its native reservation");
+    };
+    let live: Vec<_> = (1..=6)
+        .map(|key| submit(&mut runtime, &two, b"app-two", key, key))
+        .collect();
+    let mut client = runtime.client(&one, b"app-one").unwrap();
+    let new_key = NonZeroU64::new(3).unwrap();
+    let new_deadline = Instant::now() + Duration::from_secs(15);
+    assert!(matches!(
+        client.submit(client.bind(request()).unwrap(), new_key, work, new_deadline),
+        Err(TaskError::Full)
+    ));
+
+    let new_binding = client.bind(request()).unwrap();
+    authority.on_check.set(Some((1, deadline)));
+    let next = client
+        .submit(new_binding, new_key, work, new_deadline)
+        .unwrap();
+    assert_eq!(runtime.native_usage().active_reservations, 1);
+    let mut client = runtime.client(&one, b"app-one").unwrap();
+    assert_eq!(client.observe(&expired_queued), Err(TaskError::Missing));
+    assert!(matches!(
+        client.submit(client.bind(request()).unwrap(), short_key, work, deadline),
+        Err(TaskError::Deadline)
+    ));
+    assert_eq!(client.observe(&next), Ok((TaskState::Queued, None)));
+    let mut peer = runtime.client(&two, b"app-two").unwrap();
+    for handle in live {
+        assert_eq!(peer.observe(&handle), Ok((TaskState::Queued, None)));
+    }
+    runtime.abandon_native(&active).unwrap();
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+}
