@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,17 +25,40 @@ def fail(message: str) -> None:
 
 
 def current_revision() -> str:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+    def git(*arguments: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(ROOT), *arguments],
             text=True, capture_output=True, check=True,
-        )
-    except (OSError, subprocess.CalledProcessError) as exc:
-        fail(f"cannot determine V2 Git revision; pass --v2-rev explicitly ({exc})")
-    revision = result.stdout.strip()
+        ).stdout.strip()
+
+    hint = "pass --sdk-path for local work or --v2-rev with a published Mini Horizon V2 SHA"
+    try:
+        top = Path(git("rev-parse", "--show-toplevel")).resolve()
+        if top != ROOT:
+            fail(f"cannot use the enclosing repository as Mini Horizon V2; {hint}")
+        origin = git("remote", "get-url", "origin").removesuffix(".git")
+        if origin.lower() not in {
+            "https://github.com/test11r/mini-horizon-v2",
+            "git@github.com:test11r/mini-horizon-v2",
+            "ssh://git@github.com/test11r/mini-horizon-v2",
+        }:
+            fail(f"the checkout is not the standalone Mini Horizon V2 origin; {hint}")
+        revision = git("rev-parse", "HEAD")
+    except (OSError, subprocess.CalledProcessError):
+        fail(f"cannot identify the standalone Mini Horizon V2 revision; {hint}")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         fail("the V2 HEAD is not a full 40-character commit SHA")
     return revision
+
+
+def validate_sdk_path(sdk: Path) -> None:
+    try:
+        with (sdk / "Cargo.toml").open("rb") as manifest:
+            package = tomllib.load(manifest).get("package", {})
+    except (OSError, ValueError):
+        fail("--sdk-path must contain a readable Mini Horizon V2 Cargo manifest")
+    if not isinstance(package, dict) or package.get("name") != "mini-horizon-v2":
+        fail("--sdk-path must point to the mini-horizon-v2 Rust package")
 
 
 def safe_destination(raw: Path) -> Path:
@@ -85,8 +109,7 @@ def main() -> int:
         fail("--sdk-path and --v2-rev apply only to the Rust runtime; Python transport is not yet qualified")
     if args.runtime == "rust" and args.sdk_path:
         sdk = args.sdk_path.expanduser().resolve()
-        if not (sdk / "Cargo.toml").is_file():
-            fail(f"--sdk-path is not a V2 Rust crate: {sdk}")
+        validate_sdk_path(sdk)
         dependency = f'mini-horizon-v2 = {{ path = {json.dumps(str(sdk))} }}'
     elif args.runtime == "rust":
         revision = args.v2_rev or current_revision()
