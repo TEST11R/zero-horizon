@@ -160,18 +160,31 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
         }
     }
 
-    struct Recovery(InstalledPublication);
+    struct Recovery {
+        publication: InstalledPublication,
+        calls: Cell<usize>,
+        unavailable: bool,
+        shorten: bool,
+    }
     impl ControllerRecoveryFloorSource for Recovery {
         fn read_current_floor(
             &self,
             scope: &InstalledReadScope<'_>,
         ) -> Result<ControllerRecoveryFloor, BootstrapError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.unavailable {
+                return Err(BootstrapError::AuthorityUnavailable);
+            }
             Ok(ControllerRecoveryFloor {
                 identity: scope.identity.clone(),
-                publication: self.0,
+                publication: self.publication,
                 minimum_revision: n(1),
                 observed_at: Instant::now(),
-                valid_until: scope.deadline,
+                valid_until: if self.shorten {
+                    scope.deadline - Duration::from_secs(1)
+                } else {
+                    scope.deadline
+                },
             })
         }
     }
@@ -192,7 +205,9 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
         .unwrap()
         .encode_record();
 
-    for case in 0..8 {
+    let withdrawn = approval.withdraw(n(1)).unwrap().encode_record();
+
+    for case in 0..12 {
         let readback = Readback {
             calls: Cell::new(0),
             response: || {
@@ -218,27 +233,42 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
                     }
                     6 => result.expected_revision = n(2),
                     7 => return Err(BootstrapError::AuthorityUnavailable),
+                    8 => {
+                        result.bytes = withdrawn.clone();
+                        result.expected_revision = n(2);
+                    }
+                    9 => result.bytes.truncate(9),
                     _ => {}
                 }
                 Ok(result)
             },
         };
-        let recovery = Recovery(floor);
+        let recovery = Recovery {
+            publication: floor,
+            calls: Cell::new(0),
+            unavailable: case == 10,
+            shorten: case == 11,
+        };
         let pins = ControllerInstalledPins::new(&readback, &recovery);
         let response = pins.lookup(&lookup);
         match case {
-            0 => {
+            0 | 11 => {
                 let pin = response.unwrap();
                 assert_eq!(pin.registration, installed);
-                assert_eq!(pin.valid_until, deadline);
+                assert_eq!(
+                    pin.valid_until,
+                    deadline - Duration::from_secs(u64::from(case == 11))
+                );
             }
-            7 => assert!(matches!(
+            7 | 10 => assert!(matches!(
                 response,
                 Err(BootstrapError::AuthorityUnavailable)
             )),
             _ => assert!(matches!(response, Err(BootstrapError::Denied))),
         }
         assert_eq!(readback.calls.get(), 1);
+        let floor_calls = usize::from(matches!(case, 0 | 10 | 11));
+        assert_eq!(recovery.calls.get(), floor_calls, "case {case}");
 
         let expired = InstalledReadScope {
             deadline: Instant::now(),
@@ -250,5 +280,6 @@ fn controller_readback_denies_bad_scope_stale_observation_and_oversize() {
             1,
             "expired input must not contact the controller"
         );
+        assert_eq!(recovery.calls.get(), floor_calls);
     }
 }

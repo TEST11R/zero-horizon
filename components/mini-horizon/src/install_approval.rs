@@ -94,8 +94,19 @@ impl ProtectedInstalledPins for ControllerInstalledPins<'_> {
         {
             return Err(BootstrapError::Denied);
         }
+        // Only an exact, active candidate can reach the independent
+        // recovery authority. This intermediate pin never escapes without
+        // the floor check below.
+        let mut pin = InstallApproval::reopen_record(
+            &observed.bytes,
+            observed.expected_revision,
+            observed.registration,
+            observed.floor,
+        )
+        .map_err(|_| BootstrapError::Denied)?
+        .pin(scope, observed.valid_until)?;
         let floor_started = Instant::now();
-        let floor_cutoff = scope.deadline.min(observed.valid_until);
+        let floor_cutoff = pin.valid_until;
         if floor_started >= floor_cutoff {
             return Err(BootstrapError::Denied);
         }
@@ -120,14 +131,8 @@ impl ProtectedInstalledPins for ControllerInstalledPins<'_> {
         {
             return Err(BootstrapError::Denied);
         }
-        InstallApproval::reopen_record(
-            &observed.bytes,
-            observed.expected_revision,
-            observed.registration,
-            observed.floor,
-        )
-        .map_err(|_| BootstrapError::Denied)?
-        .pin(scope, floor_cutoff.min(recovery.valid_until))
+        pin.valid_until = floor_cutoff.min(recovery.valid_until);
+        Ok(pin)
     }
 }
 
