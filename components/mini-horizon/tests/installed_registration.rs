@@ -404,6 +404,18 @@ fn recovered_installation_requires_one_exact_history_and_a_journal() {
 
 #[test]
 fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
+    check_shared_recovered_host(None);
+}
+
+#[test]
+#[ignore = "run ci/check-recovered-client-processes.sh with the pinned SDK fixture"]
+fn separate_sdk_processes_share_one_recovered_host() {
+    let executable = std::env::var_os("V2_CHECKED_ADD_CLIENT_FIXTURE").unwrap();
+    check_shared_recovered_host(Some(&executable));
+}
+
+fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
+    use mini_horizon_v2::host_request::CheckedAddRequest;
     use mini_horizon_v2::host_startup::{
         HostStartupConfig, RecoveredHostInputs, prepare_recovered_host,
     };
@@ -412,6 +424,8 @@ fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
         NativeTaskJournal, NativeTerminalOutcome, RestoredRequestKey, TaskJournalError,
         confirm_request_history,
     };
+    use mini_horizon_v2::{bindings::ResourceScope, contracts::AppResourceId};
+    use std::process::{Command, Stdio};
 
     struct SharedAuthority {
         first: RefCell<Option<RegistrationView>>,
@@ -447,25 +461,34 @@ fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
                 .ok_or(BootstrapError::Denied)
         }
     }
-    struct UnusedJournal;
-    impl NativeTaskJournal for UnusedJournal {
+    #[derive(Default)]
+    struct TestJournal {
+        started: RefCell<Vec<RestoredRequestKey>>,
+        finished: RefCell<Vec<RestoredRequestKey>>,
+    }
+    impl NativeTaskJournal for TestJournal {
         fn record_start(
             &self,
-            _: &RestoredRequestKey,
+            key: &RestoredRequestKey,
             _: &Scope,
             _: Instant,
         ) -> Result<(), TaskJournalError> {
-            panic!("app recovery attempted to start a task");
+            assert!(!self.started.borrow().contains(key));
+            self.started.borrow_mut().push(key.clone());
+            Ok(())
         }
 
         fn record_terminal(
             &self,
-            _: &RestoredRequestKey,
+            key: &RestoredRequestKey,
             _: &Scope,
             _: NativeTerminalOutcome,
             _: Instant,
         ) -> Result<(), TaskJournalError> {
-            panic!("app recovery attempted to finish a task");
+            assert!(self.started.borrow().contains(key));
+            assert!(!self.finished.borrow().contains(key));
+            self.finished.borrow_mut().push(key.clone());
+            Ok(())
         }
     }
     let (_, first_manifest, first) = fixture();
@@ -478,7 +501,38 @@ fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
         first: RefCell::new(Some(first.clone())),
         second: second.clone(),
     };
-    let journal = UnusedJournal;
+    struct PilotGrants([(ClientId, ResourceScope); 2]);
+    impl OperationAuthority for PilotGrants {
+        fn grant_revision(&self, _: &Scope) -> Result<NonZeroU64, BindingError> {
+            Err(BindingError::Denied)
+        }
+        fn resource_grant_revision(&self, scope: &Scope) -> Result<NonZeroU64, BindingError> {
+            if scope.tenant.as_str() == "lab.tenant"
+                && scope.operation.as_str() == "checked-add"
+                && scope.provider.as_str() == "arcum.host.native"
+                && scope.capability.as_str() == "arcum.host.arithmetic"
+                && scope.provider_generation.get() == 2
+                && self.0.iter().any(|(client, resource)| {
+                    &scope.client == client && scope.resource.as_ref() == Some(resource)
+                })
+            {
+                Ok(NonZeroU64::MIN)
+            } else {
+                Err(BindingError::Denied)
+            }
+        }
+    }
+    let resource = |name| ResourceScope {
+        id: AppResourceId::new(name).unwrap(),
+        generation: NonZeroU64::MIN,
+    };
+    let first_resource = resource("lab.counter-one");
+    let second_resource = resource("lab.counter-two");
+    let grants = PilotGrants([
+        (first.identity.client.clone(), first_resource.clone()),
+        (second.identity.client.clone(), second_resource.clone()),
+    ]);
+    let journal = TestJournal::default();
     let config = HostStartupConfig::read(
         &b"mini-horizon-host/1\ncpu_slots=1\nmemory_bytes=4096\nstorage_bytes=8192\n"[..],
     )
@@ -511,9 +565,9 @@ fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
     };
     let input = || RecoveredHostInputs {
         verifier: &authority,
-        authority: &NoGrants,
+        authority: &grants,
         journal: &journal,
-        task_limit: NonZeroUsize::MIN,
+        task_limit: NonZeroUsize::new(2).unwrap(),
     };
     let mut missing = prepare_recovered_host(
         config,
@@ -558,7 +612,107 @@ fn shared_recovered_host_checks_each_apps_history_and_current_installation() {
         host.attach_recovered_installation(OTHER_EVIDENCE, second_manifest.clone(), &second),
         Ok(second.clone()),
     );
-    authority.first.replace(None);
+    if let Some(executable) = executable {
+        configure_native(&mut host, &first_manifest, &first.identity.tenant);
+        let requirement = &first_manifest.requirements[0];
+        host.configure()
+            .1
+            .require_resource(
+                &first.identity.tenant,
+                &requirement.capability,
+                requirement.operations.first().unwrap(),
+            )
+            .unwrap();
+        // Choose both local test processes independently. Request bytes
+        // contain no client identity, grant, resource or provider choice.
+        let launch = |left| {
+            Command::new(executable)
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .args(["2", left, "40"])
+                .spawn()
+                .unwrap()
+        };
+        let first_child = launch("6");
+        let second_child = launch("9");
+        let decode = |child: std::process::Child| {
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            CheckedAddRequest::decode(&output.stdout).unwrap()
+        };
+        let a = decode(first_child);
+        let b = decode(second_child);
+        assert_eq!(a.request_id, b.request_id);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let one = host
+            .submit_recovered_checked_add(
+                &first_manifest,
+                EVIDENCE,
+                &first,
+                a.with_host_scope(&first_resource, deadline),
+            )
+            .unwrap();
+        let two = host
+            .submit_recovered_checked_add(
+                &second_manifest,
+                OTHER_EVIDENCE,
+                &second,
+                b.with_host_scope(&second_resource, deadline),
+            )
+            .unwrap();
+        let one_result = host
+            .drive_recovered_installed_task(
+                &first_manifest,
+                EVIDENCE,
+                &first,
+                &first_resource,
+                &one,
+            )
+            .unwrap();
+        assert_eq!(one_result.result, Some(46));
+        authority.first.replace(None);
+        assert!(
+            host.drive_recovered_installed_task(
+                &first_manifest,
+                EVIDENCE,
+                &first,
+                &first_resource,
+                &one,
+            )
+            .is_err()
+        );
+        assert!(
+            host.drive_recovered_installed_task(
+                &second_manifest,
+                OTHER_EVIDENCE,
+                &second,
+                &second_resource,
+                &one,
+            )
+            .is_err()
+        );
+        let two_result = host
+            .drive_recovered_installed_task(
+                &second_manifest,
+                OTHER_EVIDENCE,
+                &second,
+                &second_resource,
+                &two,
+            )
+            .unwrap();
+        assert_eq!(two_result.result, Some(49));
+        let events = journal.finished.borrow();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].request, events[1].request);
+        assert_ne!(events[0].client, events[1].client);
+    } else {
+        assert!(journal.started.borrow().is_empty());
+        assert!(journal.finished.borrow().is_empty());
+        authority.first.replace(None);
+    }
     assert!(matches!(
         host.client_for_recovered_installation(&first_manifest, EVIDENCE, &first),
         Err(BootstrapError::Denied)
