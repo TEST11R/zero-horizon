@@ -5,6 +5,7 @@
 #include <linux/bpf.h>
 #include <linux/bpf_common.h>
 #include <linux/sched.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -653,14 +654,14 @@ static int zh_lookup_group_budget(int map_fd, uint64_t group_id,
 static int zh_attach_lsm(int program_fd);
 static int zh_read_exact(int fd, void *buffer, size_t length);
 
-static int zh_create_owner_tgid_map(void)
+static int zh_create_owner_pid_tgid_map(void)
 {
     union bpf_attr attr = {};
     attr.map_type = BPF_MAP_TYPE_ARRAY;
     attr.key_size = sizeof(uint32_t);
-    attr.value_size = sizeof(uint32_t);
+    attr.value_size = sizeof(uint64_t);
     attr.max_entries = 1;
-    memcpy(attr.map_name, "zh015_owner", sizeof("zh015_owner"));
+    memcpy(attr.map_name, "zh015_owner_tid", sizeof("zh015_owner_tid"));
     return zh_bpf(BPF_MAP_CREATE, &attr);
 }
 
@@ -681,8 +682,8 @@ static int zh_load_bpf_command_guard(int owner_map_fd, uint32_t hook_btf_id)
         { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_6,
           .src_reg = BPF_REG_1, .off = 0 }, /* requested BPF command */
         { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_get_current_pid_tgid },
-        { .code = BPF_ALU64 | BPF_RSH | BPF_K, .dst_reg = BPF_REG_0,
-          .imm = 32 },
+        { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_0,
+          .src_reg = BPF_REG_0 }, /* retain full pid_tgid, including TID */
         { .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_7,
           .src_reg = BPF_REG_0 },
         { .code = BPF_ST | BPF_MEM | BPF_W, .dst_reg = BPF_REG_10,
@@ -697,10 +698,10 @@ static int zh_load_bpf_command_guard(int owner_map_fd, uint32_t hook_btf_id)
         { .code = BPF_JMP | BPF_CALL, .imm = BPF_FUNC_map_lookup_elem },
         { .code = BPF_JMP | BPF_JEQ | BPF_K, .dst_reg = BPF_REG_0,
           .off = 3, .imm = 0 }, /* absent owner record -> deny */
-        { .code = BPF_LDX | BPF_MEM | BPF_W, .dst_reg = BPF_REG_0,
+        { .code = BPF_LDX | BPF_MEM | BPF_DW, .dst_reg = BPF_REG_0,
           .src_reg = BPF_REG_0, .off = 0 },
         { .code = BPF_JMP | BPF_JEQ | BPF_X, .dst_reg = BPF_REG_0,
-          .src_reg = BPF_REG_7, .off = 3 }, /* owner TGID -> allow */
+          .src_reg = BPF_REG_7, .off = 3 }, /* exact owner pid_tgid -> allow */
         { .code = BPF_JMP | BPF_JA, .off = 0 }, /* all non-owner commands deny */
         { .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0,
           .imm = -EPERM },
@@ -727,7 +728,7 @@ static int zh_load_bpf_command_guard(int owner_map_fd, uint32_t hook_btf_id)
         fprintf(stderr, "BPF command-guard program load failed: %s\\nVerifier log:\\n%s\\n",
                 strerror(errno), log);
     else
-        puts("PASS: owner-TGID BPF command guard passed verifier");
+        puts("PASS: exact-owner-pid_tgid BPF command guard passed verifier");
     return fd;
 }
 
@@ -759,6 +760,19 @@ struct zh_bpf_custody_child_result {
     int map_next_key_errno;
     int map_get_fd_by_id_rc;
     int map_get_fd_by_id_errno;
+    int owner_pidfd_rc;
+    int owner_pidfd_errno;
+    int pidfd_getfd_map_rc;
+    int pidfd_getfd_map_errno;
+    int pidfd_getfd_link_rc;
+    int pidfd_getfd_link_errno;
+    int pidfd_getfd_prog_rc;
+    int pidfd_getfd_prog_errno;
+    int proc_link_readlink_rc;
+    int proc_link_readlink_errno;
+    int proc_link_open_rc;
+    int proc_link_open_errno;
+    char proc_link_target[80];
 };
 
 static int zh_load_allow_bpf_lsm_program(uint32_t hook_btf_id)
@@ -778,16 +792,27 @@ static int zh_load_allow_bpf_lsm_program(uint32_t hook_btf_id)
     return zh_bpf(BPF_PROG_LOAD, &attr);
 }
 
-static int zh_send_bpf_custody_fds(int socket_fd, int link_fd, int prog_fd)
+struct zh_bpf_fd_transfer {
+    char token;
+    pid_t owner_pid;
+    int owner_link_fd;
+    int owner_prog_fd;
+    int owner_data_map_fd;
+};
+
+static int zh_send_bpf_custody_fds(int socket_fd, pid_t owner_pid,
+                                   int link_fd, int prog_fd, int data_map_fd)
 {
-    char token = 'G';
+    struct zh_bpf_fd_transfer transfer = {
+        .token = 'G', .owner_pid = owner_pid,
+        .owner_link_fd = link_fd, .owner_prog_fd = prog_fd,
+        .owner_data_map_fd = data_map_fd,
+    };
     char control[CMSG_SPACE(2 * sizeof(int))] = {};
-    struct iovec iov = {.iov_base = &token, .iov_len = sizeof(token)};
+    struct iovec iov = {.iov_base = &transfer, .iov_len = sizeof(transfer)};
     struct msghdr msg = {
-        .msg_iov = &iov,
-        .msg_iovlen = 1,
-        .msg_control = control,
-        .msg_controllen = sizeof(control),
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control),
     };
     struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
     if (!cmsg) { errno = EINVAL; return -1; }
@@ -799,24 +824,23 @@ static int zh_send_bpf_custody_fds(int socket_fd, int link_fd, int prog_fd)
     ssize_t n;
     do { n = sendmsg(socket_fd, &msg, MSG_NOSIGNAL); }
     while (n < 0 && errno == EINTR);
-    return n == (ssize_t)sizeof(token) ? 0 : -1;
+    return n == (ssize_t)sizeof(transfer) ? 0 : -1;
 }
 
-static int zh_recv_bpf_custody_fds(int socket_fd, int *link_fd, int *prog_fd)
+static int zh_recv_bpf_custody_fds(int socket_fd,
+                                   struct zh_bpf_fd_transfer *transfer,
+                                   int *link_fd, int *prog_fd)
 {
-    char token = 0;
     char control[CMSG_SPACE(2 * sizeof(int))] = {};
-    struct iovec iov = {.iov_base = &token, .iov_len = sizeof(token)};
+    struct iovec iov = {.iov_base = transfer, .iov_len = sizeof(*transfer)};
     struct msghdr msg = {
-        .msg_iov = &iov,
-        .msg_iovlen = 1,
-        .msg_control = control,
-        .msg_controllen = sizeof(control),
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control, .msg_controllen = sizeof(control),
     };
     ssize_t n;
     do { n = recvmsg(socket_fd, &msg, 0); }
     while (n < 0 && errno == EINTR);
-    if (n != (ssize_t)sizeof(token) || token != 'G' ||
+    if (n != (ssize_t)sizeof(*transfer) || transfer->token != 'G' ||
         (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) {
         errno = EPROTO;
         return -1;
@@ -836,9 +860,30 @@ static int zh_recv_bpf_custody_fds(int socket_fd, int *link_fd, int *prog_fd)
     return -1;
 }
 
+struct zh_bpf_thread_attempt {
+    int map_create_rc;
+    int map_create_errno;
+};
+
+static void *zh_nonowner_thread_attempt(void *opaque)
+{
+    struct zh_bpf_thread_attempt *result = opaque;
+    union bpf_attr create = {};
+    create.map_type = BPF_MAP_TYPE_HASH;
+    create.key_size = sizeof(uint32_t);
+    create.value_size = sizeof(uint32_t);
+    create.max_entries = 2;
+    errno = 0;
+    result->map_create_rc = zh_bpf(BPF_MAP_CREATE, &create);
+    result->map_create_errno = errno;
+    if (result->map_create_rc >= 0)
+        close(result->map_create_rc);
+    return NULL;
+}
+
 static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
 {
-    int owner_map_fd = zh_create_owner_tgid_map();
+    int owner_map_fd = zh_create_owner_pid_tgid_map();
     int data_map_fd = zh_create_bpf_custody_data_map();
     if (owner_map_fd < 0 || data_map_fd < 0) {
         fprintf(stderr, "create BPF custody fixture maps: %s\\n", strerror(errno));
@@ -847,16 +892,17 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
         return -1;
     }
     uint32_t key = 0;
-    uint32_t owner_tgid = (uint32_t)getpid();
+    uint64_t owner_pid_tgid = ((uint64_t)(uint32_t)getpid() << 32) |
+                              (uint32_t)syscall(SYS_gettid);
     uint32_t data_key = 7;
     uint32_t data_value = UINT32_C(0x51a7c0de);
     union bpf_attr update = {};
     update.map_fd = (uint32_t)owner_map_fd;
     update.key = (uint64_t)(uintptr_t)&key;
-    update.value = (uint64_t)(uintptr_t)&owner_tgid;
+    update.value = (uint64_t)(uintptr_t)&owner_pid_tgid;
     update.flags = BPF_ANY;
     if (zh_bpf(BPF_MAP_UPDATE_ELEM, &update) != 0) {
-        fprintf(stderr, "seed BPF custody owner TGID: %s\\n", strerror(errno));
+        fprintf(stderr, "seed BPF custody owner pid_tgid: %s\\n", strerror(errno));
         close(owner_map_fd); close(data_map_fd); return -1;
     }
     update.map_fd = (uint32_t)data_map_fd;
@@ -896,14 +942,57 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
         close(result_pipe[0]);
         int inherited_link_fd = -1;
         int inherited_prog_fd = -1;
+        int pidfd_map_copy = -1;
+        int pidfd_link_copy = -1;
+        int pidfd_prog_copy = -1;
+        struct zh_bpf_fd_transfer transfer = {};
         struct zh_bpf_custody_child_result result = {};
-        if (zh_recv_bpf_custody_fds(sockets[1], &inherited_link_fd,
+        if (zh_recv_bpf_custody_fds(sockets[1], &transfer, &inherited_link_fd,
                                     &inherited_prog_fd) != 0) {
             result.lookup_rc = -1; result.lookup_errno = errno;
         } else {
+            int owner_pidfd = (int)syscall(SYS_pidfd_open, transfer.owner_pid, 0);
+            result.owner_pidfd_rc = owner_pidfd;
+            result.owner_pidfd_errno = errno;
+            if (owner_pidfd >= 0) {
+                errno = 0;
+                pidfd_map_copy = (int)syscall(SYS_pidfd_getfd, owner_pidfd,
+                                              transfer.owner_data_map_fd, 0);
+                result.pidfd_getfd_map_rc = pidfd_map_copy;
+                result.pidfd_getfd_map_errno = errno;
+                errno = 0;
+                pidfd_link_copy = (int)syscall(SYS_pidfd_getfd, owner_pidfd,
+                                               transfer.owner_link_fd, 0);
+                result.pidfd_getfd_link_rc = pidfd_link_copy;
+                result.pidfd_getfd_link_errno = errno;
+                errno = 0;
+                pidfd_prog_copy = (int)syscall(SYS_pidfd_getfd, owner_pidfd,
+                                               transfer.owner_prog_fd, 0);
+                result.pidfd_getfd_prog_rc = pidfd_prog_copy;
+                result.pidfd_getfd_prog_errno = errno;
+            }
+            char proc_path[128];
+            snprintf(proc_path, sizeof(proc_path), "/proc/%ld/fd/%d",
+                     (long)transfer.owner_pid, transfer.owner_link_fd);
+            errno = 0;
+            ssize_t proc_read = readlink(proc_path, result.proc_link_target,
+                                         sizeof(result.proc_link_target) - 1);
+            result.proc_link_readlink_rc = (int)proc_read;
+            result.proc_link_readlink_errno = errno;
+            if (proc_read >= 0)
+                result.proc_link_target[proc_read] = '\0';
+            errno = 0;
+            result.proc_link_open_rc = open(proc_path, O_RDONLY | O_CLOEXEC);
+            result.proc_link_open_errno = errno;
+            if (result.proc_link_open_rc >= 0) {
+                close(result.proc_link_open_rc);
+                result.proc_link_open_rc = 0;
+            }
+            if (owner_pidfd >= 0) close(owner_pidfd);
+
             uint32_t looked_up = 0;
             union bpf_attr lookup = {};
-            lookup.map_fd = (uint32_t)data_map_fd;
+            lookup.map_fd = (uint32_t)(pidfd_map_copy >= 0 ? pidfd_map_copy : data_map_fd);
             lookup.key = (uint64_t)(uintptr_t)&data_key;
             lookup.value = (uint64_t)(uintptr_t)&looked_up;
             errno = 0;
@@ -913,7 +1002,7 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
 
             uint32_t forbidden_value = UINT32_C(0xdeadbeef);
             union bpf_attr child_update = {};
-            child_update.map_fd = (uint32_t)data_map_fd;
+            child_update.map_fd = (uint32_t)(pidfd_map_copy >= 0 ? pidfd_map_copy : data_map_fd);
             child_update.key = (uint64_t)(uintptr_t)&data_key;
             child_update.value = (uint64_t)(uintptr_t)&forbidden_value;
             child_update.flags = BPF_ANY;
@@ -922,7 +1011,7 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
             result.update_errno = errno;
 
             union bpf_attr child_delete = {};
-            child_delete.map_fd = (uint32_t)data_map_fd;
+            child_delete.map_fd = (uint32_t)(pidfd_map_copy >= 0 ? pidfd_map_copy : data_map_fd);
             child_delete.key = (uint64_t)(uintptr_t)&data_key;
             errno = 0;
             result.delete_rc = zh_bpf(BPF_MAP_DELETE_ELEM, &child_delete);
@@ -954,7 +1043,7 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
             if (result.prog_load_rc >= 0) close(result.prog_load_rc);
 
             union bpf_attr child_link_create = {};
-            child_link_create.link_create.prog_fd = (uint32_t)inherited_prog_fd;
+            child_link_create.link_create.prog_fd = (uint32_t)(pidfd_prog_copy >= 0 ? pidfd_prog_copy : inherited_prog_fd);
             child_link_create.link_create.target_fd = 0;
             child_link_create.link_create.attach_type = BPF_LSM_MAC;
             child_link_create.link_create.target_btf_id = bpf_hook_btf_id;
@@ -964,14 +1053,14 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
             if (result.link_create_rc >= 0) close(result.link_create_rc);
 
             union bpf_attr child_link_update = {};
-            child_link_update.link_update.link_fd = (uint32_t)inherited_link_fd;
-            child_link_update.link_update.new_prog_fd = (uint32_t)inherited_prog_fd;
+            child_link_update.link_update.link_fd = (uint32_t)(pidfd_link_copy >= 0 ? pidfd_link_copy : inherited_link_fd);
+            child_link_update.link_update.new_prog_fd = (uint32_t)(pidfd_prog_copy >= 0 ? pidfd_prog_copy : inherited_prog_fd);
             errno = 0;
             result.link_update_rc = zh_bpf(BPF_LINK_UPDATE, &child_link_update);
             result.link_update_errno = errno;
 
             union bpf_attr child_link_detach = {};
-            child_link_detach.link_detach.link_fd = (uint32_t)inherited_link_fd;
+            child_link_detach.link_detach.link_fd = (uint32_t)(pidfd_link_copy >= 0 ? pidfd_link_copy : inherited_link_fd);
             errno = 0;
             result.link_detach_rc = zh_bpf(BPF_LINK_DETACH, &child_link_detach);
             result.link_detach_errno = errno;
@@ -1016,6 +1105,9 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
         }
         if (inherited_link_fd >= 0) close(inherited_link_fd);
         if (inherited_prog_fd >= 0) close(inherited_prog_fd);
+        if (pidfd_map_copy >= 0) close(pidfd_map_copy);
+        if (pidfd_link_copy >= 0) close(pidfd_link_copy);
+        if (pidfd_prog_copy >= 0) close(pidfd_prog_copy);
         ssize_t wrote = write(result_pipe[1], &result, sizeof(result));
         close(result_pipe[1]); close(sockets[1]);
         close(owner_map_fd); close(data_map_fd);
@@ -1080,9 +1172,26 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
     }
     puts("PASS: owner positive controls created a map, loaded a program, updated map state and created a link while guard was attached");
     close(owner_link); close(owner_link_prog);
+    struct zh_bpf_thread_attempt thread_attempt = {};
+    pthread_t nonowner_thread;
+    int thread_rc = pthread_create(&nonowner_thread, NULL,
+                                   zh_nonowner_thread_attempt, &thread_attempt);
+    if (thread_rc != 0) {
+        fprintf(stderr, "create sibling thread for BPF custody test: %s\n", strerror(thread_rc));
+        goto fail;
+    }
+    int thread_join_rc = pthread_join(nonowner_thread, NULL);
+    if (thread_join_rc != 0 || thread_attempt.map_create_rc >= 0 ||
+        thread_attempt.map_create_errno != EPERM) {
+        fprintf(stderr, "sibling thread did not have separate BPF authority: join=%d create=%d errno=%d\n",
+                thread_join_rc, thread_attempt.map_create_rc,
+                thread_attempt.map_create_errno);
+        goto fail;
+    }
+    puts("PASS: sibling thread sharing owner TGID was denied BPF_MAP_CREATE by exact pid_tgid binding");
 
-    if (zh_send_bpf_custody_fds(sockets[0], guard_link_fd,
-                                guard_prog_fd) != 0) {
+    if (zh_send_bpf_custody_fds(sockets[0], getpid(), guard_link_fd,
+                                guard_prog_fd, data_map_fd) != 0) {
         fprintf(stderr, "transfer guard FDs to pre-existing holder: %s\\n", strerror(errno));
         goto fail;
     }
@@ -1094,6 +1203,11 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
     while (waitpid(preexisting, &status, 0) < 0 && errno == EINTR) {}
     preexisting = -1;
     int ok = read_rc == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+        child_result.owner_pidfd_rc >= 0 &&
+        (child_result.pidfd_getfd_map_rc >= 0 || child_result.pidfd_getfd_map_errno == EPERM) &&
+        (child_result.pidfd_getfd_link_rc >= 0 || child_result.pidfd_getfd_link_errno == EPERM) &&
+        (child_result.pidfd_getfd_prog_rc >= 0 || child_result.pidfd_getfd_prog_errno == EPERM) &&
+        child_result.proc_link_readlink_rc >= 0 &&
         child_result.lookup_rc < 0 && child_result.lookup_errno == EPERM &&
         child_result.update_rc < 0 && child_result.update_errno == EPERM &&
         child_result.delete_rc < 0 && child_result.delete_errno == EPERM &&
@@ -1135,6 +1249,12 @@ static int zh_test_bpf_command_custody(uint32_t bpf_hook_btf_id)
         fprintf(stderr, "pre-existing non-owner changed owner-updated map despite guard\\n");
         goto fail;
     }
+    printf("BPF FD discovery: pidfd_getfd(map/link/prog)=%d/%d/%d errno=%d/%d/%d; proc readlink=%d target=%s; proc open=%d errno=%d\n",
+           child_result.pidfd_getfd_map_rc, child_result.pidfd_getfd_link_rc,
+           child_result.pidfd_getfd_prog_rc, child_result.pidfd_getfd_map_errno,
+           child_result.pidfd_getfd_link_errno, child_result.pidfd_getfd_prog_errno,
+           child_result.proc_link_readlink_rc, child_result.proc_link_target,
+           child_result.proc_link_open_rc, child_result.proc_link_open_errno);
     puts("PASS: process holding map FDs before guard attach remained denied after arm; guard link/program FDs transferred with SCM_RIGHTS were also denied");
     puts("PASS: pre-existing holder could not change the owner-updated map value");
     close(guard_link_fd); close(guard_prog_fd);

@@ -111,3 +111,26 @@ transfer of the program/link descriptors. It still does not cover
 `/proc/<pid>/fd`, `pidfd_getfd`, all duplication routes, bpffs pin paths, or a
 compromised owner TGID/thread. The production denylist gap in section 2 remains
 open; no production source was changed.
+
+
+## 8. ZH-T044 exact pid_tgid binding and descriptor discovery
+
+The disposable guard's owner map now stores the complete 64-bit
+`bpf_get_current_pid_tgid()` value. Owner positive controls from the creating
+thread pass. A sibling pthread in the same TGID is denied BPF_MAP_CREATE,
+proving TGID membership alone is not the candidate's authority criterion.
+This is a single-thread owner identity, not an authenticated principal;
+thread death/restart and authority delegation are not yet designed.
+
+The pre-existing non-owner holder successfully used `pidfd_getfd` to
+duplicate the owner's data-map, guard-link and guard-program descriptors.
+`readlink` of `/proc/<owner>/fd/<link>` revealed `anon_inode:bpf_link`;
+opening that procfs link returned ENXIO. Using the duplicated FDs did not
+bypass the `bpf_lsm_bpf` command guard: all tested commands still returned
+EPERM, and the owner data-map value remained unchanged. This demonstrates
+that FD secrecy cannot be the relied-upon boundary; command authorization
+must mediate use of recovered descriptors.
+
+Three fresh exact Oracle 1017 QEMU boots passed. Production `seal.c` remains
+unchanged and still has the TGID-level command-owner check and the unlisted
+command fall-through recorded above.

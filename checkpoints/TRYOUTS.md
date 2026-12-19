@@ -546,3 +546,21 @@ A test execution and a security result are different claims. A missing prerequis
   - run 3 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-3.serial.log.gz` — SHA256 `119e84a769fa1335b72c8bda7089b3b5e1782ed15ee2c48748e969feb73a4285`.
 - Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
 - Limit: this is a bounded eight-supervisor/four-token contention test, not an unbounded N-way soak or production qualification. The eight-attempt loop can fail closed under heavier contention; larger fan-in, mixed budgets, many groups, group lifecycle/revoke/restart, supervisor authentication and production authority remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T044 — exact pid_tgid owner binding, pidfd_getfd and procfs FD discovery
+
+- Tightened the disposable candidate `bpf_lsm_bpf` owner map from a 32-bit TGID value to the full 64-bit `pid_tgid` value returned by `bpf_get_current_pid_tgid()` (TGID in the high 32 bits, TID in the low 32 bits). The hook compares the complete identity, so a sibling thread sharing the process TGID does not inherit BPF command authority.
+- Owner positive controls from the attaching thread still create a map, load a program, update map state and create an LSM link. A `pthread_create()` sibling thread in the same process attempts `BPF_MAP_CREATE`; the candidate denies it with EPERM. The probe Makefile now includes `-pthread`.
+- The pre-existing non-owner process is forked before guard attach and already holds map FDs. After attach, the owner sends guard link/program FDs with SCM_RIGHTS. The holder then opens a pidfd for the owner and successfully duplicates the owner's map, link and program FDs using `pidfd_getfd` (all three succeeded). It also resolves `/proc/<owner>/fd/<link_fd>` with `readlink`, which exposes `anon_inode:bpf_link`; opening that procfs symlink as an ordinary file returns `ENXIO`.
+- The holder uses the pidfd-duplicated map/link/program FDs for subsequent BPF commands. The candidate still denies all tested non-owner BPF commands with EPERM, and the owner verifies its map value remains unchanged. Thus FD secrecy is not assumed: even duplicated FDs remain subject to command mediation.
+- Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 AArch64 QEMU TCG boots passed the exact-identity guard, sibling-thread denial, pidfd_getfd duplication, procfs discovery, post-attach SCM_RIGHTS custody and full prior admission/group-budget matrix. No workqueue warnings.
+- Concurrent TASK_STORAGE lookup/exit totals: run1 81 marker/199,919 absent; run2 92/199,908; run3 77/199,923. Aggregate 250 marker hits, 599,750 absent results, zero wrong values and zero unexpected errors across 600,000 observations.
+- Probe binary SHA256: `e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b`.
+- Initramfs SHA256: `9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-1.serial.log.gz` — SHA256 `3c0a7dcb7550f869648d479dcd75924c57967b0c9acb09ea7850a125a75f706f`.
+  - run 2 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-2.serial.log.gz` — SHA256 `78a176da08a6057a2dcc3af8afa45a12b22245a8f86309666cdc473f4e05ca44`.
+  - run 3 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-3.serial.log.gz` — SHA256 `a4bbc4e5160af04061c9dfa1f0c91dd9a9f1edd589b47b0a6ff98de0b64f63c5`.
+- Strict AArch64 static build, GCC `-fanalyzer`, x86-64 pthread compile-only, ASan/UBSan BTF-inspection and all 12 native lifecycle tests passed.
+- Limits: this is a candidate single-thread owner identity, not an authenticated Zero principal. Production still uses TGID-level ownership in the audited command hook; it has not been changed. TID lifecycle, owner-thread death/restart, thread delegation, `/proc` metadata paths other than the tested link FD, pinned object access, and other descriptor interfaces remain open. ZH-015 remains PARTIAL.

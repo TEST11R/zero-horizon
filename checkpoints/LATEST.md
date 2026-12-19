@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-021
+# Zero-Horizon Checkpoint — ZH-CP-022
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** qualify the shared group-budget cmpxchg loop under eight independent supervisors released concurrently against four pre-seeded group tokens.
-**Stage:** **PARTIAL — the group-aware task_alloc hook now passes an eight-supervisor/four-token concurrent admission test: exactly four admitted and four denied in three fresh exact Oracle 1017 QEMU boots. The same runs re-pass two-supervisor/one-token contention and pre-existing BPF FD/SCM_RIGHTS custody. Larger fan-in/soak and production authority remain open.**
+**Scope:** tighten candidate BPF command owner identity to full pid_tgid, verify sibling-thread denial, and test pidfd_getfd/procfs discovery of BPF descriptors held by a pre-existing non-owner.
+**Stage:** **PARTIAL — the candidate BPF command guard now binds the owner to full pid_tgid, denies a sibling thread sharing the same TGID, and continues to deny BPF operations after a pre-existing non-owner duplicates map/link/program FDs with pidfd_getfd. `/proc` reveals the link as anon_inode:bpf_link; direct open returns ENXIO. Three fresh exact Oracle 1017 boots passed. Production authority and TGID/thread policy remain open.**
 
 ## 1. Repository and isolation state
 
@@ -828,3 +828,41 @@ loop may fail closed at higher contention. Larger fan-in, multi-group isolation,
 group lifecycle/revoke/restart, authenticated supervisors, production BPF
 command custody and whole-group seal/commit remain open. ZH-015 remains
 PARTIAL.
+
+
+## 28. ZH-CP-022 — exact pid_tgid owner binding and FD discovery/duplication
+
+The disposable `bpf_lsm_bpf` candidate guard now stores and compares the full
+64-bit pid_tgid (TGID + TID) instead of TGID alone. Owner-thread positive
+controls continue to create maps, load programs, update maps and create links.
+A pthread sibling sharing the same process TGID is denied `BPF_MAP_CREATE`,
+showing it does not inherit authority merely by belonging to that process.
+The probe build now links with `-pthread`.
+
+The pre-existing non-owner holder already has map FDs before guard attach.
+After attach, it receives guard program/link FDs via SCM_RIGHTS, opens a
+pidfd for the owner and successfully duplicates the owner's data map, link
+and program FDs using pidfd_getfd. It also reads `/proc/<owner>/fd/<link_fd>`
+and sees `anon_inode:bpf_link`; opening that procfs symlink as a file returns
+ENXIO. The holder then uses the pidfd-duplicated descriptors for BPF command
+attempts, all of which remain denied with EPERM. The owner confirms the map
+value remains unchanged.
+
+Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this identity
+and descriptor-discovery matrix plus all prior typed/group-budget/legacy
+tests. The runs performed 600,000 concurrent task-storage lookup/exit
+observations: 250 marker hits, 599,750 absent results, zero wrong values and
+zero unexpected errors.
+
+- Probe binary SHA256: `e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b`.
+- Initramfs SHA256: `9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a`.
+- Capture hashes/paths are recorded under ZH-T044 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 static build, GCC analyzer, x86-64 pthread compile-only,
+  ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
+
+This remains a candidate single-thread owner identity, not authenticated Zero
+authority. Production command custody still compares TGID and was not changed.
+Owner thread death/restart, delegation and TID lifecycle need a designed
+protocol; procfs/pidfd FD duplication is possible and must remain safe through
+command mediation. Other pin, mount, BPF object and descriptor paths remain
+open. ZH-015 remains PARTIAL.

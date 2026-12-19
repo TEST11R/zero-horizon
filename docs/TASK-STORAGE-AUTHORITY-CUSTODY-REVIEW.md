@@ -227,3 +227,23 @@ This is a bounded eight-supervisor/four-token contention sample, not a soak
 or proof for arbitrary fan-in. The bounded loop can fail closed if all eight
 compare/exchange attempts lose contention. Larger N, different budgets, many
 groups and restart/revocation semantics remain unqualified.
+
+
+## 14. ZH-T044 pidfd_getfd, procfs discovery and exact thread identity
+
+The candidate owner identity has been tightened from TGID to the complete
+64-bit pid_tgid. This rejects a sibling pthread in the same TGID while
+retaining owner-thread positive controls. The owner map is a frozen array with
+a u64 value; the candidate BPF hook compares it with the full helper result.
+
+The pre-existing non-owner holder successfully duplicates the owner's data
+map, guard link and guard program FDs using pidfd_getfd. It can read the
+`/proc/<owner>/fd/<link>` symlink (`anon_inode:bpf_link`), but a direct open
+returns ENXIO. BPF commands through pidfd-duplicated descriptors remain
+EPERM. The owner map value is unchanged. This confirms command mediation, not
+FD secrecy, must carry the control boundary.
+
+Exact pid_tgid binding is still not authenticated principal identity. It
+creates an owner-thread lifecycle problem: what happens if that TID exits,
+restarts, delegates or is replaced? Production still has TGID-level owner
+checks; no production change was made.

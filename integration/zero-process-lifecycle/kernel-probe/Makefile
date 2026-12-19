@@ -1,5 +1,5 @@
 CC ?= cc
-CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -pthread
 LDFLAGS ?= -static
 OUT := build/task-storage-spawn-probe
 

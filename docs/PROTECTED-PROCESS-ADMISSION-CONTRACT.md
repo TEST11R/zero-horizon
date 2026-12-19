@@ -898,3 +898,20 @@ and pre-existing FD custody.
 This is bounded eight-supervisor/four-token evidence, not arbitrary N-way
 contention or production qualification. The retry loop can deny closed when
 heavier contention exhausts its eight attempts. ZH-015 remains PARTIAL.
+
+
+## 27. Exact owner pid_tgid and FD discovery/duplication — ZH-T044
+
+The disposable command guard now binds its owner record to the complete
+64-bit pid_tgid rather than TGID alone. Owner-thread map/program/link positive
+controls pass, while a sibling pthread sharing the TGID is denied
+BPF_MAP_CREATE. The non-owner pre-existing holder successfully duplicates
+the owner's map/link/program FDs with pidfd_getfd and can read the procfs
+link target `anon_inode:bpf_link`; opening that link path returns ENXIO.
+BPF commands through recovered FDs remain EPERM, and the owner map state is
+unchanged. Three fresh exact Oracle 1017 QEMU boots passed.
+
+This is not authenticated Zero identity. The production guard still uses
+TGID-level owner identity and has not been changed. Single-thread owner
+lifecycle/delegation, all FD recovery routes, pinned-object access and
+production command-table gaps remain open. ZH-015 remains PARTIAL.

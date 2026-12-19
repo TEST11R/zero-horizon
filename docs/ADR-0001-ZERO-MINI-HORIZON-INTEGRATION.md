@@ -295,3 +295,16 @@ remains unchanged. Three fresh exact Oracle 1017 QEMU boots passed. This is
 not production policy parity; `/proc/<pid>/fd`, `pidfd_getfd`, pinned objects
 and the production BPF command-table gap remain open. ADR-0001 stays PROPOSED;
 ZH-015 remains PARTIAL.
+
+
+## ZH-CP-022 — exact pid_tgid owner binding and descriptor discovery (2026-12-19)
+
+The disposable BPF command guard now compares the full pid_tgid rather than
+TGID alone and rejects a sibling pthread within the same process. A pre-existing
+non-owner can successfully recover owner map/link/program FDs through
+pidfd_getfd and discover `anon_inode:bpf_link` through procfs, but BPF commands
+through the recovered FDs remain EPERM. This confirms command mediation is
+required; FD secrecy is not a valid boundary. Production remains unchanged and
+still has TGID-based ownership. Single-thread owner lifecycle/delegation and
+all other fd/pin paths remain open. ADR-0001 stays PROPOSED; ZH-015 remains
+PARTIAL.

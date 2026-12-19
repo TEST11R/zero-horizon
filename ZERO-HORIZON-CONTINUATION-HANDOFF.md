@@ -604,3 +604,15 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Probe SHA256 `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`; initramfs SHA256 `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`. Captures: ZH-T043 in `checkpoints/TRYOUTS.md`.
 - Strict build, GCC analyzer, x86 compile-only and ASan/UBSan BTF inspection passed.
 - Limit: bounded 8-supervisor/4-token test only, not an N-way soak. Higher contention may fail closed after retry exhaustion; lifecycle/revocation, multiple groups, authenticated authority and production integration remain open. ZH-015 remains PARTIAL.
+
+
+---
+
+## 28. ZH-CP-022 — exact pid_tgid binding and FD discovery/duplication (2026-12-19)
+
+- Candidate owner map now stores complete 64-bit pid_tgid rather than TGID. Owner thread map/program/link positive controls pass; sibling pthread with same TGID is denied BPF_MAP_CREATE. Probe Makefile adds `-pthread`.
+- Pre-existing non-owner successfully duplicates owner data-map, guard-link and guard-program FDs via pidfd_getfd (FDs 15/16/17 in the guest). `/proc/<owner>/fd/<link>` readlink reveals `anon_inode:bpf_link`; opening the proc path returns ENXIO. Commands through recovered FDs remain EPERM; owner map value unchanged.
+- Three fresh exact Oracle 1017 QEMU boots passed plus full prior group-budget/FD-custody/lifecycle tests. 600,000 lookup/exit calls: 250 marker, 599,750 absent, zero wrong values/errors.
+- Probe SHA256 `e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b`; initramfs SHA256 `9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a`. Captures: ZH-T044 in `checkpoints/TRYOUTS.md`.
+- Strict AArch64 static build, GCC analyzer, x86 pthread compile-only, ASan/UBSan BTF inspection and all 12 lifecycle tests passed.
+- Limit: pid_tgid is not an authenticated principal. Single-thread owner death/restart/delegation, full descriptor paths, production TGID guard and command-table gaps remain open. ZH-015 remains PARTIAL.

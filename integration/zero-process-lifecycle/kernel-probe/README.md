@@ -256,3 +256,22 @@ concurrency/soak claim.
 Probe binary SHA256: `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`
 Initramfs SHA256: `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`
 Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T043).
+
+
+### ZH-T044 — exact pid_tgid owner + pidfd_getfd/procfs discovery
+
+The candidate BPF command guard stores and compares the full 64-bit
+`pid_tgid` value. The owning thread's positive controls pass while a sibling
+pthread in the same TGID is denied BPF_MAP_CREATE. The non-owner pre-existing
+holder successfully obtains duplicate map/link/program FDs from the owner via
+`pidfd_getfd`; `/proc/<owner>/fd/<link>` reveals `anon_inode:bpf_link`, while
+opening that path returns ENXIO. BPF commands through the recovered FDs remain
+EPERM, and the owner's map value remains unchanged. Three fresh guest boots
+passed. This demonstrates command mediation, not descriptor secrecy, is the
+required boundary. Production guard remains unchanged and still uses TGID.
+
+The ZH-T044 probe binary SHA256 is
+e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b.
+The corresponding initramfs SHA256 is
+9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a.
+Serial hashes are recorded in `checkpoints/TRYOUTS.md` (ZH-T044).
