@@ -1092,9 +1092,11 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         use std::os::unix::net::UnixStream;
         let (mut delivery, disconnected_client) = UnixStream::pair().unwrap();
         drop(disconnected_client);
-        let error = delivery
-            .write_all(&result.result.unwrap().to_be_bytes())
-            .unwrap_err();
+        let reply = mini_horizon_v2::host_request::CheckedAddReply {
+            request_id: nz(6),
+            value: result.result.unwrap(),
+        };
+        let error = delivery.write_all(&reply.encode()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::BrokenPipe);
     }
 
@@ -1108,6 +1110,30 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         .unwrap();
     assert_eq!(status.state, TaskState::Completed);
     assert_eq!(status.result, Some(46));
+    #[cfg(unix)]
+    {
+        use mini_horizon_v2::host_request::{
+            CheckedAddReply, HostReplyError, CHECKED_ADD_REPLY_BYTES,
+        };
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        let reply = CheckedAddReply {
+            request_id: nz(6),
+            value: status.result.unwrap(),
+        };
+        let (mut delivery, mut caller) = UnixStream::pair().unwrap();
+        delivery.write_all(&reply.encode()).unwrap();
+        drop(delivery);
+        let mut bytes = [0u8; CHECKED_ADD_REPLY_BYTES];
+        caller.read_exact(&mut bytes).unwrap();
+        assert_eq!(caller.read(&mut [0]).unwrap(), 0);
+        assert_eq!(CheckedAddReply::decode(&bytes, nz(6)), Ok(reply));
+        assert_eq!(
+            CheckedAddReply::decode(&bytes, nz(7)),
+            Err(HostReplyError::WrongRequest)
+        );
+    }
+
     assert!(restarted
         .client_for_recovered_installation(&manifest, MARKER, &pin)
         .is_err());
