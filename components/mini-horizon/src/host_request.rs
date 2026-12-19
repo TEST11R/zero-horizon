@@ -7,6 +7,9 @@ use crate::local_runtime::RecoveredCheckedAdd;
 use crate::tasks::CheckedAdd;
 use std::{num::NonZeroU64, time::Instant};
 
+#[cfg(target_os = "linux")]
+pub mod linux_peer;
+
 pub const CHECKED_ADD_REQUEST_BYTES: usize = 32;
 const CHECKED_ADD_PILOT: [u8; 8] = *b"MHADD001";
 
