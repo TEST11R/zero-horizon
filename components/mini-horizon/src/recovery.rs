@@ -348,6 +348,73 @@ fn unresolved_dispatch_tasks(
     Ok(witnessed)
 }
 
+/// Native SSDB scope and publication generation. The trusted embedding must
+/// read these with the same authenticated scope as the record inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryPublication {
+    pub building: [u8; 16],
+    pub flat: [u8; 16],
+    pub epoch: NonZeroU64,
+    pub generation: NonZeroU64,
+}
+
+/// Separately observed task and witness inventories. A successful empty
+/// iterator is different from an unavailable read. The embedding must
+/// validate completeness before constructing either observation.
+pub struct ScopedRecoveryRead<Rows, Witnesses> {
+    pub rows_at: RecoveryPublication,
+    pub rows: Rows,
+    pub witnesses_at: RecoveryPublication,
+    pub unresolved: Result<Witnesses, WitnessReadUnavailable>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryPublicationError {
+    ScopeMismatch,
+    BelowTrustedFloor,
+    PublicationChanged,
+    Planning(RecoveryError),
+}
+
+/// Join an exact currently authenticated snapshot. Values alone are not
+/// authority: the embedding must obtain an independent protected floor and
+/// re-read the current publication after reading both complete inventories.
+/// An accepted plan remains inert and cannot authorize a queued retry.
+pub fn plan_current_publication(
+    tenant: &TenantId,
+    client: &ClientId,
+    protected_floor: RecoveryPublication,
+    read: ScopedRecoveryRead<
+        impl IntoIterator<Item = RecoveredRow>,
+        impl IntoIterator<Item = DispatchIdentity>,
+    >,
+    current: RecoveryPublication,
+) -> Result<RecoveryPlan, RecoveryPublicationError> {
+    for publication in [read.rows_at, read.witnesses_at, current] {
+        if publication.building != protected_floor.building
+            || publication.flat != protected_floor.flat
+            || publication.epoch != protected_floor.epoch
+        {
+            return Err(RecoveryPublicationError::ScopeMismatch);
+        }
+        if publication.generation < protected_floor.generation {
+            return Err(RecoveryPublicationError::BelowTrustedFloor);
+        }
+    }
+    if read.rows_at != current || read.witnesses_at != current {
+        return Err(RecoveryPublicationError::PublicationChanged);
+    }
+    plan_scope_with_dispatch_witnesses(
+        tenant,
+        client,
+        current.epoch,
+        current.epoch,
+        read.rows,
+        read.unresolved,
+    )
+    .map_err(RecoveryPublicationError::Planning)
+}
+
 pub fn plan_scope(
     tenant: &TenantId,
     client: &ClientId,

@@ -915,3 +915,83 @@ fn empty_recovery_plans_preserve_exact_client_and_epoch_scope() {
         plan_scope(&task.tenant, &task.client, n(4), n(4), []).unwrap()
     );
 }
+
+#[test]
+fn current_recovery_requires_one_exact_native_publication_even_for_empty_rows() {
+    use mini_horizon_v2::recovery::{
+        DispatchIdentity, RecoveryPublication, RecoveryPublicationError, ScopedRecoveryRead,
+        WitnessReadUnavailable, plan_current_publication,
+    };
+
+    let scope = sample(1, RecordedState::Queued).key;
+    let floor = RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch: n(3),
+        generation: n(4),
+    };
+    let fresh = RecoveryPublication {
+        generation: n(5),
+        ..floor
+    };
+    let next = RecoveryPublication {
+        generation: n(6),
+        ..floor
+    };
+    let plan = |rows_at,
+                witnesses_at,
+                current,
+                unresolved: Result<[DispatchIdentity; 0], WitnessReadUnavailable>| {
+        plan_current_publication(
+            &scope.tenant,
+            &scope.client,
+            floor,
+            ScopedRecoveryRead {
+                rows_at,
+                rows: [],
+                witnesses_at,
+                unresolved,
+            },
+            current,
+        )
+    };
+    assert!(plan(fresh, fresh, fresh, Ok([])).unwrap().rows().is_empty());
+    assert_eq!(
+        plan(fresh, next, next, Ok([])),
+        Err(RecoveryPublicationError::PublicationChanged)
+    );
+    assert_eq!(
+        plan(fresh, fresh, next, Ok([])),
+        Err(RecoveryPublicationError::PublicationChanged)
+    );
+    let old = RecoveryPublication {
+        generation: n(3),
+        ..floor
+    };
+    assert_eq!(
+        plan(old, old, old, Ok([])),
+        Err(RecoveryPublicationError::BelowTrustedFloor)
+    );
+    let other = RecoveryPublication {
+        flat: [3; 16],
+        ..fresh
+    };
+    assert_eq!(
+        plan(other, other, other, Ok([])),
+        Err(RecoveryPublicationError::ScopeMismatch)
+    );
+    let restored = RecoveryPublication {
+        epoch: n(4),
+        ..fresh
+    };
+    assert_eq!(
+        plan(restored, restored, restored, Ok([])),
+        Err(RecoveryPublicationError::ScopeMismatch)
+    );
+    assert_eq!(
+        plan(fresh, fresh, fresh, Err(WitnessReadUnavailable)),
+        Err(RecoveryPublicationError::Planning(
+            RecoveryError::DispatchWitnessUnavailable
+        ))
+    );
+}

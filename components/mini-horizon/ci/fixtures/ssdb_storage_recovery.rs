@@ -933,7 +933,9 @@ fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
 
 #[test]
 fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
-    use recovery::plan_scope_with_dispatch_witnesses;
+    use recovery::{
+        RecoveryPublication, RecoveryPublicationError, ScopedRecoveryRead, plan_current_publication,
+    };
 
     let lab = TempDir::new().unwrap();
     let path = lab.path().join("orphan-witness");
@@ -996,13 +998,32 @@ fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
     };
     reopened.abort();
 
-    let plan = plan_scope_with_dispatch_witnesses(
+    let at = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: number(version),
+    };
+    let floor = RecoveryPublication {
+        generation: number(1),
+        ..at
+    };
+    let read = || ScopedRecoveryRead {
+        rows_at: at,
+        rows: [],
+        witnesses_at: at,
+        unresolved: Ok([observed.clone()]),
+    };
+    let observe_publication = || RecoveryPublication {
+        generation: number(ssdb_storage::recover_scoped(&path, scope, &key).unwrap()),
+        ..at
+    };
+    let plan = plan_current_publication(
         &orphan.scope.tenant,
         &orphan.scope.client,
-        scope.epoch,
-        scope.epoch,
-        [],
-        Ok([observed]),
+        floor,
+        read(),
+        observe_publication(),
     )
     .unwrap();
     assert_eq!(plan.scope().tenant, orphan.scope.tenant);
@@ -1018,5 +1039,30 @@ fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
     assert_eq!(
         plan.guard_queued_fence(scope.epoch, &never_started),
         Err(QueuedFenceError::Missing)
+    );
+
+    // A logically unrelated publication between reading and rechecking
+    // invalidates this observation; nothing is re-admitted on stale data.
+    let changed = commit_once(
+        &path,
+        scope,
+        &key,
+        RequestId([105; 16]),
+        &[Mutation::Put {
+            key: b"fixture/unrelated",
+            value: b"new publication",
+        }],
+    )
+    .unwrap();
+    assert!(changed > version);
+    assert_eq!(
+        plan_current_publication(
+            &orphan.scope.tenant,
+            &orphan.scope.client,
+            floor,
+            read(),
+            observe_publication(),
+        ),
+        Err(RecoveryPublicationError::PublicationChanged)
     );
 }
