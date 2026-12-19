@@ -10,7 +10,7 @@ use mini_horizon_v2::local_runtime::{LocalRuntime, PrepareError};
 use mini_horizon_v2::native_host::{HostCapacity, NativeHost};
 use mini_horizon_v2::tasks::{
     CheckedAdd, NativeCleanup, RequestHistoryError, RestoredRequestKey, Start, TaskError,
-    TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
+    TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket, confirm_request_history,
 };
 use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -2990,6 +2990,31 @@ fn restored_request(revision: u64, request: u64) -> RestoredRequestKey {
     }
 }
 
+fn history_publication() -> mini_horizon_v2::recovery::RecoveryPublication {
+    use mini_horizon_v2::recovery::RecoveryPublication;
+    RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    }
+}
+
+fn confirm_fixture_history(
+    revision: u64,
+    keys: impl IntoIterator<Item = RestoredRequestKey>,
+) -> Result<mini_horizon_v2::tasks::ConfirmedRequestHistory, RequestHistoryError> {
+    let exact = restored_request(revision, 1);
+    let publication = history_publication();
+    confirm_request_history(
+        (&exact.tenant, &exact.client, exact.deployment_revision),
+        publication,
+        publication,
+        publication,
+        Ok(keys),
+    )
+}
+
 #[test]
 fn recovered_request_keys_deny_replay_without_recreating_tasks_or_blocking_other_apps() {
     let auth = FixtureAuthority::enabled();
@@ -3005,7 +3030,10 @@ fn recovered_request_keys_deny_replay_without_recreating_tasks_or_blocking_other
             NonZeroUsize::MIN,
         ),
         NonZeroUsize::new(8).unwrap(),
-        [restored_request(1, 7), restored_request(2, 8)],
+        [
+            confirm_fixture_history(1, [restored_request(1, 7)]).unwrap(),
+            confirm_fixture_history(2, [restored_request(2, 8)]).unwrap(),
+        ],
     )
     .unwrap();
     let (mut runtime, first, second) = register_fixture_clients(runtime);
@@ -3050,25 +3078,57 @@ fn recovered_request_keys_deny_replay_without_recreating_tasks_or_blocking_other
 
 #[test]
 fn restored_request_history_never_truncates_or_silently_accepts_duplicates() {
-    let auth = FixtureAuthority::enabled();
-    let host = || NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN);
     assert!(matches!(
-        LocalRuntime::with_restored_requests(
-            &auth,
-            &auth,
-            host(),
-            NonZeroUsize::MIN,
-            [restored_request(1, 7), restored_request(1, 7)]
-        ),
+        confirm_fixture_history(1, [restored_request(1, 7), restored_request(1, 7)]),
         Err(RequestHistoryError::Duplicate)
     ));
     assert!(matches!(
+        confirm_fixture_history(1, (1..=1025).map(|key| restored_request(1, key))),
+        Err(RequestHistoryError::LimitReached)
+    ));
+    assert!(matches!(
+        confirm_fixture_history(1, [restored_request(2, 7)]),
+        Err(RequestHistoryError::ScopeMismatch)
+    ));
+}
+
+#[test]
+fn unavailable_or_mixed_publication_history_is_not_an_empty_success() {
+    use mini_horizon_v2::tasks::RequestHistoryReadUnavailable;
+    let record = restored_request(1, 9);
+    let scope = (&record.tenant, &record.client, record.deployment_revision);
+    let at = history_publication();
+    let advanced = mini_horizon_v2::recovery::RecoveryPublication {
+        generation: NonZeroU64::new(2).unwrap(),
+        ..at
+    };
+    assert!(matches!(
+        confirm_request_history(
+            scope,
+            at,
+            at,
+            at,
+            Err::<[RestoredRequestKey; 0], _>(RequestHistoryReadUnavailable)
+        ),
+        Err(RequestHistoryError::Unavailable)
+    ));
+    assert!(matches!(
+        confirm_request_history(scope, at, at, advanced, Ok([])),
+        Err(RequestHistoryError::PublicationChanged)
+    ));
+}
+
+#[test]
+fn recovered_empty_histories_are_bounded_without_admitting_work() {
+    let auth = FixtureAuthority::enabled();
+    let histories = (0..1025).map(|_| confirm_fixture_history(1, []).unwrap());
+    assert!(matches!(
         LocalRuntime::with_restored_requests(
             &auth,
             &auth,
-            host(),
+            NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
             NonZeroUsize::MIN,
-            (1..=1025).map(|key| restored_request(1, key))
+            histories,
         ),
         Err(RequestHistoryError::LimitReached)
     ));

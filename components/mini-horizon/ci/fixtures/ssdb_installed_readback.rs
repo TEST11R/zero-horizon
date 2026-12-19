@@ -260,7 +260,11 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         },
         local_runtime::LocalRuntime,
         native_host::{HostCapacity, NativeHost},
-        tasks::{CheckedAdd, RestoredRequestKey, Start, TaskError, TaskState, Ticket},
+        recovery::RecoveryPublication,
+        tasks::{
+            CheckedAdd, RestoredRequestKey, Start, TaskError, TaskState, Ticket,
+            confirm_request_history,
+        },
     };
     use std::{
         cell::Cell,
@@ -464,26 +468,48 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         scope: [planned_scope(&pin), planned_scope(&other_pin)],
         uses: Cell::new(0),
     };
-    let saved_request = {
+    let publication = |read: InstalledPublication| RecoveryPublication {
+        building: read.building,
+        flat: read.rack,
+        epoch: read.epoch,
+        generation: read.generation,
+    };
+    let (history_at, saved_request) = {
         let storage = Flat::open_scoped(&path, scope, &key).unwrap();
+        let history_at = publication(stamp(scope, storage.generation()));
         let saved = storage.get(history_key).unwrap().unwrap();
         assert_eq!(saved.version(), 1);
         let bytes: [u8; 16] = saved.value().try_into().unwrap();
-        RestoredRequestKey {
-            tenant: pin.identity.tenant.clone(),
-            client: pin.identity.client.clone(),
-            deployment_revision: nz(u64::from_be_bytes(bytes[..8].try_into().unwrap())),
-            request: nz(u64::from_be_bytes(bytes[8..].try_into().unwrap())),
-        }
+        (
+            history_at,
+            RestoredRequestKey {
+                tenant: pin.identity.tenant.clone(),
+                client: pin.identity.client.clone(),
+                deployment_revision: nz(u64::from_be_bytes(bytes[..8].try_into().unwrap())),
+                request: nz(u64::from_be_bytes(bytes[8..].try_into().unwrap())),
+            },
+        )
     };
     assert_eq!(saved_request.deployment_revision, pin.deployment_revision);
     let old_request = saved_request.request;
+    let checked_history = confirm_request_history(
+        (
+            &pin.identity.tenant,
+            &pin.identity.client,
+            pin.deployment_revision,
+        ),
+        publication(pins.floor),
+        history_at,
+        publication(recheck(&path, scope, &key)),
+        Ok([saved_request]),
+    )
+    .unwrap();
     let mut runtime = LocalRuntime::with_restored_requests(
         &verifier,
         &grants,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
         NonZeroUsize::new(8).unwrap(),
-        [saved_request],
+        [checked_history],
     )
     .unwrap();
     let tenant = &pin.identity.tenant;

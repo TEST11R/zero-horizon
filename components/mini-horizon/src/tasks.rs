@@ -7,6 +7,7 @@ use crate::bindings::{
 use crate::bootstrap::{ApplicationClients, VerifiedApp};
 use crate::contracts::{ClientId, ProviderId, TenantId};
 use crate::native_host::{HostUsage, NativeHost, Reservation, ReservationError, ResourceRequest};
+use crate::recovery::RecoveryPublication;
 use crate::registry::Catalogues;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -333,6 +334,62 @@ pub struct RestoredRequestKey {
 pub enum RequestHistoryError {
     LimitReached,
     Duplicate,
+    Unavailable,
+    ScopeMismatch,
+    PublicationChanged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestHistoryReadUnavailable;
+
+/// A read-only history input frozen for one exact app deployment and native
+/// publication. It suppresses requests only; it never grants readiness.
+pub struct ConfirmedRequestHistory {
+    publication: RecoveryPublication,
+    keys: BTreeSet<RestoredRequestKey>,
+}
+
+impl ConfirmedRequestHistory {
+    pub fn publication(&self) -> RecoveryPublication {
+        self.publication
+    }
+}
+
+/// Confirm the exact snapshot and native publication of an independently
+/// authenticated, complete history read. The embedding owns proof and
+/// completeness; a failed read must never be converted to an empty iterator.
+pub fn confirm_request_history(
+    app: (&TenantId, &ClientId, NonZeroU64),
+    floor: RecoveryPublication,
+    history_at: RecoveryPublication,
+    checked_at: RecoveryPublication,
+    history: Result<impl IntoIterator<Item = RestoredRequestKey>, RequestHistoryReadUnavailable>,
+) -> Result<ConfirmedRequestHistory, RequestHistoryError> {
+    if history_at.building != floor.building
+        || history_at.flat != floor.flat
+        || history_at.epoch != floor.epoch
+    {
+        return Err(RequestHistoryError::ScopeMismatch);
+    }
+    if history_at != checked_at || history_at.generation < floor.generation {
+        return Err(RequestHistoryError::PublicationChanged);
+    }
+    let mut keys = BTreeSet::new();
+    for key in history.map_err(|_| RequestHistoryError::Unavailable)? {
+        if (&key.tenant, &key.client, key.deployment_revision) != app {
+            return Err(RequestHistoryError::ScopeMismatch);
+        }
+        if keys.len() >= MAX_RESTORED_REQUESTS {
+            return Err(RequestHistoryError::LimitReached);
+        }
+        if !keys.insert(key) {
+            return Err(RequestHistoryError::Duplicate);
+        }
+    }
+    Ok(ConfirmedRequestHistory {
+        publication: history_at,
+        keys,
+    })
 }
 
 pub struct NativeQueue {
@@ -364,15 +421,20 @@ impl NativeQueue {
     pub(crate) fn with_restored_requests(
         host: NativeHost,
         capacity: NonZeroUsize,
-        restored: impl IntoIterator<Item = RestoredRequestKey>,
+        histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
     ) -> Result<Self, RequestHistoryError> {
         let mut queue = Self::new(host, capacity);
-        for key in restored {
-            if queue.restored.len() >= MAX_RESTORED_REQUESTS {
+        for (index, history) in histories.into_iter().enumerate() {
+            if index >= MAX_RESTORED_REQUESTS {
                 return Err(RequestHistoryError::LimitReached);
             }
-            if !queue.restored.insert(key) {
-                return Err(RequestHistoryError::Duplicate);
+            for key in history.keys {
+                if queue.restored.len() >= MAX_RESTORED_REQUESTS {
+                    return Err(RequestHistoryError::LimitReached);
+                }
+                if !queue.restored.insert(key) {
+                    return Err(RequestHistoryError::Duplicate);
+                }
             }
         }
         Ok(queue)

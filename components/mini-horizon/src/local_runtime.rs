@@ -14,8 +14,8 @@ use crate::contracts::{CapabilityId, OperationId, ProviderDescriptor, ProviderId
 use crate::native_host::{HostCapacity, HostUsage, NativeHost};
 use crate::registry::{Catalogues, RegistryError};
 use crate::tasks::{
-    Access, CapturedWindow, CheckedAdd, NativeCleanup, NativeQueue, NativeSnapshotResult,
-    RequestHistoryError, RestoredRequestKey, SnapshotRead, Start, TaskAttempt, TaskError,
+    Access, CapturedWindow, CheckedAdd, ConfirmedRequestHistory, NativeCleanup, NativeQueue,
+    NativeSnapshotResult, RequestHistoryError, SnapshotRead, Start, TaskAttempt, TaskError,
     TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -203,13 +203,13 @@ impl<'trust> LocalRuntime<'trust> {
         authority: &'trust dyn OperationAuthority,
         host: NativeHost,
         task_limit: NonZeroUsize,
-        restored: impl IntoIterator<Item = RestoredRequestKey>,
+        histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
     ) -> Result<Self, RequestHistoryError> {
         Ok(Self {
             catalogues: Catalogues::default(),
             clients: ApplicationClients::default(),
             bindings: BindingManager::default(),
-            tasks: NativeQueue::with_restored_requests(host, task_limit, restored)?,
+            tasks: NativeQueue::with_restored_requests(host, task_limit, histories)?,
             verifier,
             authority,
         })
