@@ -744,3 +744,32 @@ dumps route through Apport. Exact details and release restrictions are in
 AArch64 protected execution remains unsupported. ZH-013 and ZH-015 remain
 PARTIAL; ADR-0001 remains PROPOSED. No production BPF was attached and no
 workload was armed or deployed.
+
+
+---
+
+## 33. ZH-CP-028 — BPF command default-deny mediation and active-group revocation (2026-12-19)
+
+Production `build_bpf_cmd_deny()` no longer lets unmatched commands fall
+through to unconditional allow. Eight commands remain explicitly deny-all;
+the other 28 distinct command IDs route through the existing owner-TGID map
+lookup. The 49-instruction bytecode retains a reachable allow return for
+unsealed operations and owner matches. A static instruction-flow checker now
+computes branch targets and is run by both `make all` and `make test-portable`.
+
+The non-production lifecycle prototype now has 13 scenarios. The new case
+activates a two-member group, aborts it, verifies SIGKILL revocation and PIDFD
+reaping, confirms FAILED_CLOSED, destroys it, starts a new generation, and
+rejects stale references from the old generation. Native, ASan/UBSan and GCC
+`-fanalyzer` runs all passed.
+
+Full AArch64 `make all`, AArch64 `make test-portable`, strict `seal.c` compile,
+and full x86-64 cross-build passed. The x86 build was compile-only.
+
+Important: the static checker is not the kernel verifier. Production BPF
+bytecode has not yet been loaded/attached in a disposable guest after CP-028;
+valid-attribute owner/non-owner command tests remain required. The owner is
+still identified by broker TGID, not authenticated kernel authority. The new
+revocation scenario is userspace prototype evidence only. ZH-015 remains
+PARTIAL; Mini Horizon protected execution remains blocked; AArch64 production
+sealing remains unsupported and fail-closed. See CP-028 and ZH-T050/T051.

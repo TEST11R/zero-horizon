@@ -600,15 +600,14 @@ static int build_sealed_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
     return n;
 }
 
-/* Mutation commands are denied for every task once sealed.
- * Discovery commands (object get, id walks, info) are denied for every
- * task except the tgid stored in the owner map. Other commands stay
- * allowed. Allow is insn 31. Owner check starts at insn 33. Deny is
- * insn 46. Do not insert instructions without recomputing the jumps. */
+/* Eight explicitly forbidden mutation/link commands are denied for every
+ * task once sealed. Every other BPF command must pass the owner-TGID check;
+ * there is no default-allow command path. The owner check starts at insn 34
+ * and deny is insn 47. Do not insert instructions without recomputing jumps. */
 static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
                               int sealed_fd, int owner_fd) {
     int n = 0;
-    if (max < 48) return -1;
+    if (max < 49) return -1;
     out[n++] = I_LDX_W(R6, R1, 0);
     out[n++] = I_MOV32_IMM(R0, 0);
     out[n++] = I_STX_W(R10, R0, -4);
@@ -617,32 +616,33 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 22);             /* 8 → 31 */
+    out[n++] = I_JEQ_IMM(R0, 0, 23);             /* 8 → 32 (unsealed allow) */
     out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 20);             /* 10 → 31 */
-    out[n++] = I_JEQ_IMM(R6, 34, 34);            /* BPF_LINK_DETACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 29, 33);            /* BPF_LINK_UPDATE */
-    out[n++] = I_JEQ_IMM(R6, 28, 32);            /* BPF_LINK_CREATE */
-    out[n++] = I_JEQ_IMM(R6, 9, 31);             /* BPF_PROG_DETACH */
-    out[n++] = I_JEQ_IMM(R6, 5, 30);             /* BPF_PROG_LOAD */
-    out[n++] = I_JEQ_IMM(R6, 2, 29);             /* BPF_MAP_UPDATE_ELEM */
-    out[n++] = I_JEQ_IMM(R6, 3, 28);             /* BPF_MAP_DELETE_ELEM */
-    out[n++] = I_JEQ_IMM(R6, 8, 27);             /* BPF_PROG_ATTACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 1, 13);             /* BPF_MAP_LOOKUP_ELEM → 33 */
-    out[n++] = I_JEQ_IMM(R6, 4, 12);             /* BPF_MAP_GET_NEXT_KEY */
-    out[n++] = I_JEQ_IMM(R6, 7, 11);             /* BPF_OBJ_GET */
-    out[n++] = I_JEQ_IMM(R6, 11, 10);            /* BPF_PROG_GET_NEXT_ID */
-    out[n++] = I_JEQ_IMM(R6, 12, 9);             /* BPF_MAP_GET_NEXT_ID */
-    out[n++] = I_JEQ_IMM(R6, 13, 8);             /* BPF_PROG_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 14, 7);             /* BPF_MAP_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 15, 6);             /* BPF_OBJ_GET_INFO_BY_FD */
-    out[n++] = I_JEQ_IMM(R6, 19, 5);             /* BPF_BTF_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 23, 4);             /* BPF_BTF_GET_NEXT_ID */
-    out[n++] = I_JEQ_IMM(R6, 30, 3);             /* BPF_LINK_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 31, 2);             /* BPF_LINK_GET_NEXT_ID → 33 */
-    out[n++] = I_MOV64_IMM(R0, 0);               /* 31 allow */
-    out[n++] = I_EXIT();
-    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 33 */
+    out[n++] = I_JNE_IMM(R0, 1, 21);            /* 10 → 32 (unsealed allow) */
+    out[n++] = I_JEQ_IMM(R6, 34, 35);            /* BPF_LINK_DETACH → 47 */
+    out[n++] = I_JEQ_IMM(R6, 29, 34);            /* BPF_LINK_UPDATE → 47 */
+    out[n++] = I_JEQ_IMM(R6, 28, 33);            /* BPF_LINK_CREATE → 47 */
+    out[n++] = I_JEQ_IMM(R6, 9, 32);             /* BPF_PROG_DETACH → 47 */
+    out[n++] = I_JEQ_IMM(R6, 5, 31);             /* BPF_PROG_LOAD → 47 */
+    out[n++] = I_JEQ_IMM(R6, 2, 30);             /* BPF_MAP_UPDATE_ELEM → 47 */
+    out[n++] = I_JEQ_IMM(R6, 3, 29);             /* BPF_MAP_DELETE_ELEM → 47 */
+    out[n++] = I_JEQ_IMM(R6, 8, 28);             /* BPF_PROG_ATTACH → 47 */
+    out[n++] = I_JEQ_IMM(R6, 1, 14);             /* BPF_MAP_LOOKUP_ELEM → 34 */
+    out[n++] = I_JEQ_IMM(R6, 4, 13);             /* BPF_MAP_GET_NEXT_KEY → 34 */
+    out[n++] = I_JEQ_IMM(R6, 7, 12);             /* BPF_OBJ_GET → 34 */
+    out[n++] = I_JEQ_IMM(R6, 11, 11);            /* BPF_PROG_GET_NEXT_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 12, 10);            /* BPF_MAP_GET_NEXT_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 13, 9);             /* BPF_PROG_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 14, 8);             /* BPF_MAP_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 15, 7);             /* BPF_OBJ_GET_INFO_BY_FD → 34 */
+    out[n++] = I_JEQ_IMM(R6, 19, 6);             /* BPF_BTF_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 23, 5);             /* BPF_BTF_GET_NEXT_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 30, 4);             /* BPF_LINK_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 31, 3);             /* BPF_LINK_GET_NEXT_ID → 34 */
+    out[n++] = I_JA(2);                          /* 31 unmatched → owner check at 34 */
+    out[n++] = I_MOV64_IMM(R0, 0);               /* 32 unsealed/owner allow */
+    out[n++] = I_EXIT();                         /* 33 allow */
+    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 34 */
     out[n++] = I_RSH64_IMM(R0, 32);
     out[n++] = I_MOV64_REG(R7, R0);
     out[n++] = I_MOV32_IMM(R0, 0);
@@ -652,10 +652,10 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 43 → 46 */
+    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 44 → 47 */
     out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JEQ_REG(R0, R7, -15);           /* 45 → 31 */
-    out[n++] = I_MOV64_IMM(R0, -1);              /* 46 */
+    out[n++] = I_JEQ_REG(R0, R7, -15);           /* 46 → 32: set allow return */
+    out[n++] = I_MOV64_IMM(R0, -1);              /* 47 */
     out[n++] = I_EXIT();
     return n;
 }

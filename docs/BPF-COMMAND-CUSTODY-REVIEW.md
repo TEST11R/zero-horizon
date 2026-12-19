@@ -63,7 +63,7 @@ The non-owner command guard denied `BPF_LINK_DETACH` with `EPERM` at the `bpf_ls
 
 - The test owner identity is a TGID stored in a frozen map. It is not a cryptographic credential, per-thread identity or proof of an authenticated Zero supervisor.
 - The child inherited BPF FDs across `fork()` after the candidate guard was attached. This covers inherited descriptors for a forked non-owner, but does not yet cover pre-existing processes holding FDs before arm, `SCM_RIGHTS` transfer, `/proc/<pid>/fd`, `pidfd_getfd`, pinned-object discovery, or every bpffs path.
-- The candidate denies all non-owner commands, while current production bytecode is a denylist with default allow for unlisted commands. Do not import the candidate into production without a full command-policy review and owner positive/negative acceptance matrix.
+- The disposable candidate denies all non-owner commands. CP-028 separately changed production's unmatched-command path to require the existing owner-TGID lookup; this is source-level hardening, not runtime qualification of the production bytecode.
 - Existing BPF programs/links created before arm, FD aliases, owner TGID threads and same-UID/root processes remain part of the outstanding threat analysis.
 - No production `seal.c` source was modified. No production program was loaded or armed. No Mini Horizon workload was launched.
 
@@ -157,61 +157,61 @@ extra or duplicate entries. `BPF_PROG_RUN` is an alias for
 
 This closes the candidate non-owner command-ID coverage gap for the selected
 UAPI header. It does **not** close the production gap in section 2: production
-`build_bpf_cmd_deny()` is still a denylist with default allow for unmatched
-commands, including the known MAP_CREATE, OBJ_PIN, BTF_LOAD and MAP_FREEZE
-gaps. The candidate's all-command deny behavior is not copied into production;
-production still requires an approved authority model and command-by-command
-owner/non-owner policy and valid-operation testing. ZH-015 remains PARTIAL.
+ZH-CP-028 changes the unmatched-command path from default allow to the
+existing owner-TGID mediation block. This closes the source-level unrestricted
+BPF command path for non-owner tasks: the eight explicit deny-all commands
+remain denied to everyone, and the other 28 distinct UAPI command values now
+require the stored owner TGID. The owner identity is still a broker-process
+TGID rather than an authenticated kernel principal; this is a containment
+improvement, not completion of BPF authority or FD custody. ZH-015 remains
+PARTIAL.
 
 
-## 10. Complete current production command disposition matrix — ZH-T047
+## 10. Production command disposition before CP-028 — ZH-T047 (historical)
 
-This table records the source-level control-flow disposition in
-`zero-core/src/seal.c::build_bpf_cmd_deny()` **after the sealed-state check**.
-It is not a proposed final policy. "Owner-TGID only" means the command is
-routed through the existing `g_owner_fd` lookup and denied when the current
-TGID does not match. "Deny all" means the current bytecode's explicit command
-branch returns `-EPERM` without an owner exception. "Default allow" means the
-command is not matched by either set and reaches the bytecode's allow return.
+This table preserves the source-level control-flow disposition before
+ZH-CP-028 changed the unmatched-command path. It is retained as historical
+CP-025 evidence; it is no longer the current production disposition. The
+current policy is recorded in section 11 below.
 
 | UAPI value | Command | Current production disposition after seal |
 |---:|---|---|
-| 0 | `BPF_MAP_CREATE` | **Default allow** |
+| 0 | `BPF_MAP_CREATE` | **Default allow (historical)** |
 | 1 | `BPF_MAP_LOOKUP_ELEM` | Owner-TGID only |
 | 2 | `BPF_MAP_UPDATE_ELEM` | **Deny all** |
 | 3 | `BPF_MAP_DELETE_ELEM` | **Deny all** |
 | 4 | `BPF_MAP_GET_NEXT_KEY` | Owner-TGID only |
 | 5 | `BPF_PROG_LOAD` | **Deny all** |
-| 6 | `BPF_OBJ_PIN` | **Default allow** |
+| 6 | `BPF_OBJ_PIN` | **Default allow (historical)** |
 | 7 | `BPF_OBJ_GET` | Owner-TGID only |
 | 8 | `BPF_PROG_ATTACH` | **Deny all** |
 | 9 | `BPF_PROG_DETACH` | **Deny all** |
-| 10 | `BPF_PROG_TEST_RUN` (`BPF_PROG_RUN` alias) | **Default allow** |
+| 10 | `BPF_PROG_TEST_RUN` (`BPF_PROG_RUN` alias) | **Default allow (historical)** |
 | 11 | `BPF_PROG_GET_NEXT_ID` | Owner-TGID only |
 | 12 | `BPF_MAP_GET_NEXT_ID` | Owner-TGID only |
 | 13 | `BPF_PROG_GET_FD_BY_ID` | Owner-TGID only |
 | 14 | `BPF_MAP_GET_FD_BY_ID` | Owner-TGID only |
 | 15 | `BPF_OBJ_GET_INFO_BY_FD` | Owner-TGID only |
-| 16 | `BPF_PROG_QUERY` | **Default allow** |
-| 17 | `BPF_RAW_TRACEPOINT_OPEN` | **Default allow** |
-| 18 | `BPF_BTF_LOAD` | **Default allow** |
+| 16 | `BPF_PROG_QUERY` | **Default allow (historical)** |
+| 17 | `BPF_RAW_TRACEPOINT_OPEN` | **Default allow (historical)** |
+| 18 | `BPF_BTF_LOAD` | **Default allow (historical)** |
 | 19 | `BPF_BTF_GET_FD_BY_ID` | Owner-TGID only |
-| 20 | `BPF_TASK_FD_QUERY` | **Default allow** |
-| 21 | `BPF_MAP_LOOKUP_AND_DELETE_ELEM` | **Default allow** |
-| 22 | `BPF_MAP_FREEZE` | **Default allow** |
+| 20 | `BPF_TASK_FD_QUERY` | **Default allow (historical)** |
+| 21 | `BPF_MAP_LOOKUP_AND_DELETE_ELEM` | **Default allow (historical)** |
+| 22 | `BPF_MAP_FREEZE` | **Default allow (historical)** |
 | 23 | `BPF_BTF_GET_NEXT_ID` | Owner-TGID only |
-| 24 | `BPF_MAP_LOOKUP_BATCH` | **Default allow** |
-| 25 | `BPF_MAP_LOOKUP_AND_DELETE_BATCH` | **Default allow** |
-| 26 | `BPF_MAP_UPDATE_BATCH` | **Default allow** |
-| 27 | `BPF_MAP_DELETE_BATCH` | **Default allow** |
+| 24 | `BPF_MAP_LOOKUP_BATCH` | **Default allow (historical)** |
+| 25 | `BPF_MAP_LOOKUP_AND_DELETE_BATCH` | **Default allow (historical)** |
+| 26 | `BPF_MAP_UPDATE_BATCH` | **Default allow (historical)** |
+| 27 | `BPF_MAP_DELETE_BATCH` | **Default allow (historical)** |
 | 28 | `BPF_LINK_CREATE` | **Deny all** |
 | 29 | `BPF_LINK_UPDATE` | **Deny all** |
 | 30 | `BPF_LINK_GET_FD_BY_ID` | Owner-TGID only |
 | 31 | `BPF_LINK_GET_NEXT_ID` | Owner-TGID only |
-| 32 | `BPF_ENABLE_STATS` | **Default allow** |
-| 33 | `BPF_ITER_CREATE` | **Default allow** |
+| 32 | `BPF_ENABLE_STATS` | **Default allow (historical)** |
+| 33 | `BPF_ITER_CREATE` | **Default allow (historical)** |
 | 34 | `BPF_LINK_DETACH` | **Deny all** |
-| 35 | `BPF_PROG_BIND_MAP` | **Default allow** |
+| 35 | `BPF_PROG_BIND_MAP` | **Default allow (historical)** |
 
 **Source inventory:** 8 explicit deny-all commands, 12 owner-TGID-only
 commands, and 16 default-allow commands across the 36 distinct numeric
@@ -234,3 +234,36 @@ does not establish that every command is supported by the running kernel.
 A production rewrite must include a decision for all commands and valid,
 command-specific owner/non-owner test attributes; unsupported operations
 must be distinguished from policy denials.
+
+## 11. CP-028 — unmatched BPF commands now require owner mediation
+
+The production `build_bpf_cmd_deny()` bytecode previously fell through to an
+unconditional allow at instruction 31 for 16 of the 36 distinct UAPI command
+values. CP-028 replaces that fall-through with a forward jump into the same
+owner-TGID lookup used by the 12 inventory/discovery commands. The 8 explicit
+deny-all commands remain denied for both owner and non-owner tasks.
+
+| Current disposition after seal | Count | Commands |
+|---|---:|---|
+| Explicit deny-all | 8 | MAP_UPDATE_ELEM, MAP_DELETE_ELEM, PROG_LOAD, PROG_ATTACH, PROG_DETACH, LINK_CREATE, LINK_UPDATE, LINK_DETACH |
+| Owner-TGID only | 28 | Every other distinct UAPI `enum bpf_cmd` value in the reviewed 36-command header |
+| Unrestricted default allow | **0** | None |
+
+The new default path is `I_JA(1)` at instruction 31, targeting the existing
+owner check at instruction 33. Instruction 32 is an unreachable exit guard.
+Existing explicit command branches retain their original jump targets. The
+policy remains TGID-based and the owner TGID is still initialized from the
+broker process PID. This does not authenticate the owner against a hostile
+host root, prove safe owner thread lifecycle, or revoke pre-existing object
+FDs. It also does not establish that all 28 owner-mediated commands have safe
+command-specific attributes or that the owner should retain all of them.
+
+The disposable CP-024/T-046 candidate continues to provide runtime evidence
+that all 36 command IDs are denied to a non-owner on three fresh Oracle 1017
+QEMU boots. That candidate uses exact `pid_tgid` binding and is not the
+production bytecode. CP-028 itself is a production source change, but it has
+not been attached or executed on the host; no production BPF attachment or
+arming was performed. Before treating this policy as qualified, add a
+production-bytecode verifier/guest test and valid-attribute owner/non-owner
+cases, including MAP_CREATE, OBJ_PIN, BTF_LOAD, MAP_FREEZE, batch operations,
+PROG_TEST_RUN, ITER_CREATE and PROG_BIND_MAP. ZH-015 remains PARTIAL.

@@ -566,6 +566,57 @@ static int orphan_manager_mode(const char *pidfile, const char *marker) {
     _exit(0);
 }
 
+static int test_active_group_abort_and_generation_restart(void) {
+    struct zp_group group;
+    struct cb_state first_cb = {0}, second_cb = {0};
+    struct zp_process_ref old_a, old_b, fresh;
+    char marker_a[256], marker_b[256], marker_fresh[256];
+
+    CHECK(make_path(marker_a, sizeof(marker_a), "active-abort-a.marker") == 0, "first marker path");
+    CHECK(make_path(marker_b, sizeof(marker_b), "active-abort-b.marker") == 0, "second marker path");
+    CHECK(make_path(marker_fresh, sizeof(marker_fresh), "restart-fresh.marker") == 0, "restart marker path");
+    CHECK(zp_group_init(&group, 2020) == 0, "initialize first generation");
+    CHECK(spawn_worker(&group, 1, marker_a, ZP_ROLE_MINI_HORIZON, &old_a) == 0,
+          "spawn first long-lived member");
+    CHECK(spawn_worker(&group, 1, marker_b, ZP_ROLE_PROVIDER, &old_b) == 0,
+          "spawn second long-lived member");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &first_cb) == 0,
+          "freeze first generation");
+    CHECK(zp_group_release_all(&group) == 0, "activate first generation");
+    CHECK(wait_marker(marker_a, 2000) == 0 && wait_marker(marker_b, 2000) == 0,
+          "both members reached workload execution");
+    CHECK(zp_group_abort(&group) == 0, "revoke active group fail-closed");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED, "abort latches failed-closed state");
+    CHECK(group.members[0].reaped && group.members[1].reaped,
+          "abort reaps every group member through retained pidfds");
+    CHECK(WIFSIGNALED(group.members[0].wait_status) &&
+          WTERMSIG(group.members[0].wait_status) == SIGKILL &&
+          WIFSIGNALED(group.members[1].wait_status) &&
+          WTERMSIG(group.members[1].wait_status) == SIGKILL,
+          "active members are forcibly revoked");
+    CHECK(zp_group_shutdown(&group, 0) == -1 && errno == ECANCELED,
+          "failed-closed group cannot be gracefully restarted in place");
+    CHECK(zp_group_destroy(&group) == 0, "destroy revoked generation");
+
+    CHECK(zp_group_init(&group, 2021) == 0, "initialize new generation after teardown");
+    CHECK(spawn_worker(&group, 0, marker_fresh, ZP_ROLE_MINI_HORIZON, &fresh) == 0,
+          "spawn member in new generation");
+    CHECK(zp_group_validate_ref(&group, &old_a) == -1 && errno == ESTALE,
+          "reject old-generation reference after restart");
+    CHECK(zp_group_validate_ref(&group, &old_b) == -1 && errno == ESTALE,
+          "reject second old-generation reference after restart");
+    CHECK(zp_group_validate_ref(&group, &fresh) == 0,
+          "accept new-generation process reference");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &second_cb) == 0,
+          "freeze restarted generation");
+    CHECK(zp_group_release_all(&group) == 0, "commit restarted generation");
+    CHECK(wait_marker(marker_fresh, 2000) == 0, "new-generation workload executes");
+    CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown restarted generation");
+    CHECK(zp_group_destroy(&group) == 0, "destroy restarted generation");
+    puts("PASS active-group revocation, pidfd reaping and stale-generation rejection after restart");
+    return 0;
+}
+
 static int test_supervisor_death_kills_held_child(void) {
     char pidfile[256], marker[256], text[64];
     pid_t manager;
@@ -632,6 +683,7 @@ int main(int argc, char **argv) {
         test_child_exec_context_is_sanitized() != 0 ||
         test_group_capacity_is_bounded() != 0 ||
         test_shutdown_before_release_aborts_gate() != 0 ||
+        test_active_group_abort_and_generation_restart() != 0 ||
         test_supervisor_death_kills_held_child() != 0)
         return 1;
     puts("PASS all zero-process-lifecycle prototype tests");

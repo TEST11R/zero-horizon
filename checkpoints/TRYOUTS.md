@@ -626,3 +626,19 @@ A test execution and a security result are different claims. A missing prerequis
 - **x86-64 cross-build:** complete `make CC=x86_64-linux-gnu-gcc all` passed; no x86 runtime was executed.
 - **Full test status:** `make test` is not claimed PASS. Unprivileged execution stops at BPF self-check permission; root execution passes through the platform gate but stops at the core-dump positive control, inconclusive because core dumps are routed to Apport on this host.
 - **Limits:** AArch64 protected execution remains unsupported. Native ARM64 syscall/ptrace injection, seccomp policy, BPF-link FD revocation and KVM guest qualification are open. ZH-013 and ZH-015 remain PARTIAL.
+
+
+## ZH-T050 — production BPF command default-deny mediation (2026-12-19)
+
+- **Change:** the unmatched branch in `zero-core/src/seal.c::build_bpf_cmd_deny()` now jumps to the existing owner-TGID lookup. The eight explicit deny-all commands still return EPERM to all callers. The other 28 distinct UAPI command IDs are owner-mediated; no command reaches an unrestricted default-allow return after sealing.
+- **Control flow:** expanded the bytecode to 49 instructions. Unsealed operations branch to a reachable `R0=0` allow block. Explicit owner branches and the unmatched path converge on the owner check. A matching owner TGID branches to the explicit allow return; missing/mismatched owner returns EPERM.
+- **Drift guard:** added `zero-core/scripts/check-bpf-command-custody.py` to `make all` and `make test-portable`. It computes instruction indexes and jump destinations, verifies all 20 explicit command branches, the eight deny-all targets, the default owner path and the owner-match allow target.
+- **Results:** checker PASS; strict AArch64 `seal.c` compile PASS; full AArch64 `make all` PASS; `make test-portable` PASS; full x86-64 cross-build PASS (compile-only).
+- **Limit:** this is source/instruction-flow qualification only. The production bytecode was not loaded/attached after the change; valid-attribute owner/non-owner tests and exact-kernel verifier evidence remain required. Owner is still TGID-based, not authenticated principal authority.
+
+## ZH-T051 — active-group revocation and generation restart (2026-12-19)
+
+- Added a 13th lifecycle prototype scenario: two long-lived members are launched, enrolled, armed and committed; `zp_group_abort()` then revokes both with SIGKILL, waits/reaps through retained PIDFDs and latches FAILED_CLOSED. Graceful shutdown cannot restart the failed generation in place.
+- After teardown, a new generation starts successfully. References from both prior-generation members are rejected with ESTALE while the new member reference validates and its workload executes after a fresh group commit.
+- Native strict lifecycle suite: all 13 scenarios PASS. ASan/UBSan: all 13 PASS. GCC `-fanalyzer`: all 13 PASS.
+- **Limit:** userspace lifecycle prototype only; no kernel TASK_STORAGE record revocation, authenticated supervisor, production group API or hostile-root qualification.
