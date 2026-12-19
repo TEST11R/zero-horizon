@@ -236,3 +236,200 @@ fn native_installed_readback_joins_exact_active_row_and_rejects_retirement_race(
     assert_eq!(current.row_revision, nz(3));
     assert!(confirm_installed_row(&pin, floor, current, latest).is_err());
 }
+
+#[test]
+fn native_installed_readback_public_adapter_denies_after_real_retirement() {
+    use mini_horizon_v2::{
+        bindings::{BindingError, OperationAuthority},
+        bootstrap::{
+            AppVerifier, BootstrapError, FreshInstalledAppVerifier, InstalledReadScope,
+            NativeInstalledObservation, NativeInstalledReader, NativeInstalledRegistrationSource,
+            ProtectedInstalledPin, ProtectedInstalledPins,
+        },
+        local_runtime::LocalRuntime,
+    };
+    use std::{
+        cell::Cell,
+        num::NonZeroUsize,
+        time::{Duration, Instant},
+    };
+
+    struct FixturePins {
+        expected: RegistrationView,
+        floor: InstalledPublication,
+        cutoff: Cell<Instant>,
+    }
+    impl ProtectedInstalledPins for FixturePins {
+        fn lookup(
+            &self,
+            _: &InstalledReadScope<'_>,
+        ) -> Result<ProtectedInstalledPin, BootstrapError> {
+            Ok(ProtectedInstalledPin {
+                registration: self.expected.clone(),
+                floor: self.floor,
+                valid_until: self.cutoff.get(),
+            })
+        }
+    }
+
+    struct FileReader<'a> {
+        path: &'a Path,
+        scope: Scope,
+        key: &'a FlatKey,
+        reads: Cell<usize>,
+        fences: Cell<usize>,
+        cutoff: Cell<Instant>,
+    }
+    impl NativeInstalledReader for FileReader<'_> {
+        fn read(
+            &self,
+            _: &InstalledReadScope<'_>,
+            pin: &ProtectedInstalledPin,
+        ) -> Result<NativeInstalledObservation, BootstrapError> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(NativeInstalledObservation {
+                row: read(self.path, self.scope, self.key, &pin.registration)
+                    .ok_or(BootstrapError::Denied)?,
+                valid_until: self.cutoff.get(),
+            })
+        }
+
+        fn recheck(
+            &self,
+            _: &InstalledReadScope<'_>,
+            _: &ProtectedInstalledPin,
+        ) -> Result<InstalledPublication, BootstrapError> {
+            self.fences.set(self.fences.get() + 1);
+            Ok(recheck(self.path, self.scope, self.key))
+        }
+    }
+    struct FixtureProof(VerifiedApp);
+    impl AppVerifier for FixtureProof {
+        fn verify(&self, evidence: &[u8], _: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+            if evidence != b"fixed fixture marker" {
+                return Err(BootstrapError::Denied);
+            }
+            Ok(self.0.clone())
+        }
+        fn installed_registration(
+            &self,
+            _: &VerifiedApp,
+            _: &Manifest,
+        ) -> Result<RegistrationView, BootstrapError> {
+            panic!("the independent native source must be used")
+        }
+    }
+    struct NoGrants;
+    impl OperationAuthority for NoGrants {
+        fn grant_revision(
+            &self,
+            _: &mini_horizon_v2::bindings::Scope,
+        ) -> Result<NonZeroU64, BindingError> {
+            panic!("an installed registration is not a grant")
+        }
+    }
+    const MARKER: &[u8] = b"fixed fixture marker";
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("installed-adapter");
+    let identity = Identity {
+        building: [71; 16],
+        flat: [72; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    provision(&path, identity, &key).unwrap();
+    let pin = registration();
+    let manifest = Manifest {
+        client: ClientDescriptor {
+            id: pin.identity.client.clone(),
+            publisher: pin.identity.publisher.clone(),
+            manifest_version: pin.manifest_version,
+        },
+        requirements: Vec::new(),
+    };
+    assert_eq!(manifest.fingerprint().unwrap(), pin.manifest_fingerprint);
+    assert_eq!(
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([11; 16]),
+            &[Mutation::CompareAndSet {
+                key: KEY,
+                expected_version: None,
+                value: &fixture_body(&pin, 1)
+            }],
+        )
+        .unwrap(),
+        1
+    );
+    let future = || Instant::now() + Duration::from_secs(60);
+    let pins = FixturePins {
+        expected: pin.clone(),
+        floor: recheck(&path, scope, &key),
+        cutoff: Cell::new(future()),
+    };
+    let reader = FileReader {
+        path: &path,
+        scope,
+        key: &key,
+        reads: Cell::new(0),
+        fences: Cell::new(0),
+        cutoff: Cell::new(future()),
+    };
+    let proof = FixtureProof(pin.identity.clone());
+    let installed = NativeInstalledRegistrationSource::new(&pins, &reader);
+    let verifier = FreshInstalledAppVerifier::new(&proof, &installed);
+    let mut runtime = LocalRuntime::new(&verifier, &NoGrants, NonZeroUsize::MIN, NonZeroUsize::MIN);
+    assert_eq!(
+        runtime
+            .attach_installed_client(MARKER, manifest.clone(), &pin)
+            .unwrap(),
+        pin
+    );
+    assert_eq!((reader.reads.get(), reader.fences.get()), (1, 1));
+
+    pins.cutoff.set(Instant::now());
+    assert!(matches!(
+        runtime.client_for_pinned_deployment(&manifest, MARKER, &pin),
+        Err(BootstrapError::Denied)
+    ));
+    assert_eq!((reader.reads.get(), reader.fences.get()), (1, 1));
+    pins.cutoff.set(future());
+    reader.cutoff.set(Instant::now());
+    assert!(matches!(
+        runtime.client_for_pinned_deployment(&manifest, MARKER, &pin),
+        Err(BootstrapError::Denied)
+    ));
+    assert_eq!((reader.reads.get(), reader.fences.get()), (2, 1));
+    reader.cutoff.set(future());
+    assert!(
+        runtime
+            .client_for_pinned_deployment(&manifest, MARKER, &pin)
+            .is_ok()
+    );
+    assert_eq!((reader.reads.get(), reader.fences.get()), (3, 2));
+
+    assert_eq!(
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([12; 16]),
+            &[Mutation::CompareAndSet {
+                key: KEY,
+                expected_version: Some(1),
+                value: &fixture_body(&pin, 2)
+            }],
+        )
+        .unwrap(),
+        2
+    );
+    assert!(matches!(
+        runtime.client_for_pinned_deployment(&manifest, MARKER, &pin),
+        Err(BootstrapError::Denied)
+    ));
+    assert_eq!((reader.reads.get(), reader.fences.get()), (4, 3));
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+}

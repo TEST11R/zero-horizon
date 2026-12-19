@@ -46,10 +46,14 @@ with open(sys.argv[1]) as output:
 print(executable)
 PYTEST
 )
-name=native_installed_readback_joins_exact_active_row_and_rejects_retirement_race
-"$binary" "$name" --exact > "$lab/test.log" 2>&1 || {
-    cat "$lab/test.log" >&2
-    exit 1
-}
-cat "$lab/test.log"
-grep -F "test $name ... ok" "$lab/test.log" >/dev/null
+for name in \
+    native_installed_readback_joins_exact_active_row_and_rejects_retirement_race \
+    native_installed_readback_public_adapter_denies_after_real_retirement
+do
+    "$binary" "$name" --exact > "$lab/test.log" 2>&1 || {
+        cat "$lab/test.log" >&2
+        exit 1
+    }
+    cat "$lab/test.log"
+    grep -F "test $name ... ok" "$lab/test.log" >/dev/null
+done
