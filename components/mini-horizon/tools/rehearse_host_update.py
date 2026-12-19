@@ -111,6 +111,34 @@ def rehearse(prior, prior_pin, update, update_pin, target):
         checked(new_stage, update_pin, target, update_config_pin)
         require(data_snapshot() == original_data, "test upgrade changed state")
 
+        uncertain = root / "rollback-unconfirmed"
+        root_stat = root.stat()
+        real_sync = os.fsync
+        failed_parent_syncs = []
+
+        def fail_published_parent_sync(fd):
+            if os.path.samestat(os.fstat(fd), root_stat) and uncertain.is_dir():
+                failed_parent_syncs.append(True)
+                raise OSError("injected failure confirming directory durability")
+            return real_sync(fd)
+
+        with patch.object(verifier.os, "fsync", fail_published_parent_sync):
+            try:
+                checked(old_stage, prior_pin, target, prior_config_pin, destination=uncertain,
+                        reference=new_stage, reference_pin=update_pin,
+                        reference_config_pin=update_config_pin)
+            except verifier.Refusal as error:
+                require("publication durability is uncertain" in str(error),
+                        "unexpected post-publication refusal")
+            else:
+                raise ValueError("stage reported success without confirming parent sync")
+        require(len(failed_parent_syncs) == 1, "expected one post-publication sync failure")
+        require(selection.read_text() == new_stage.name + "\n", "uncertain stage changed selection")
+        require(data_snapshot() == original_data, "uncertain stage changed state")
+        # Inspect and retain published bytes, but never select this path or
+        # mistake a digest match for proof of durability after a crash.
+        checked(uncertain, prior_pin, target, prior_config_pin)
+
         prepared_prior = root / "rollback-verified"
         try:
             checked(old_stage, prior_pin, target, prior_config_pin, destination=prepared_prior,
@@ -156,6 +184,7 @@ def rehearse(prior, prior_pin, update, update_pin, target):
                     update_sha256=update_pin, prior_config_sha256=prior_config_pin,
                     update_config_sha256=update_config_pin, prior_and_update_retained=True,
                     mismatched_config_refused=True, repeat_rollback_stage_refused=True,
+                    uncertain_rollback_not_selected=True,
                     rejected_update_preserved_selection=True, rehearsal_rollback_preserved_state=True,
                     host_executed=False, service_started=False, signature_verified=False)
 
