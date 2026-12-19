@@ -68,11 +68,19 @@ pub enum RecoveryError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryPlan {
     rows: BTreeMap<TaskKey, PlannedRow>,
+    unresolved_without_rows: BTreeSet<TaskKey>,
 }
 
 impl RecoveryPlan {
     pub fn rows(&self) -> &BTreeMap<TaskKey, PlannedRow> {
         &self.rows
+    }
+
+    /// Task keys with an unresolved dispatch witness but no task row in
+    /// this recovery snapshot. Keep them visible for custody reconciliation.
+    /// These keys are not rows, receipts, or authority to retry an operation.
+    pub fn unresolved_without_rows(&self) -> &BTreeSet<TaskKey> {
+        &self.unresolved_without_rows
     }
 
     /// Produce only a comparison and a new fence value for a still-queued
@@ -396,7 +404,14 @@ pub fn plan_scope_with_dispatch_witnesses(
             }
         }
     }
-    Ok(RecoveryPlan { rows: plan })
+    let unresolved_without_rows = witnessed
+        .into_iter()
+        .filter(|key| !plan.contains_key(key))
+        .collect();
+    Ok(RecoveryPlan {
+        rows: plan,
+        unresolved_without_rows,
+    })
 }
 
 /// Identifies one exact dispatch, not just the logical task or its latest ID.

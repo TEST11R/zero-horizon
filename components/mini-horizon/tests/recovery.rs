@@ -838,3 +838,48 @@ fn matching_zero_digests_cannot_authorize_a_terminal_update() {
         Err(TerminalGuardError::Evidence(EvidenceMismatch::Dispatch))
     );
 }
+
+#[test]
+fn recovery_keeps_orphan_dispatch_distinct_from_an_unobserved_task() {
+    use mini_horizon_v2::recovery::{
+        DispatchIdentity, QueuedFenceError, plan_scope_with_dispatch_witnesses,
+    };
+    let present = sample(91, RecordedState::Queued);
+    let absent = sample(92, RecordedState::Queued);
+    let never_seen = sample(93, RecordedState::Queued);
+    let witness = |row: &RecoveredRow, attempt| DispatchIdentity {
+        scope: row.key.clone(),
+        attempt: n(attempt),
+        dispatch_digest: [7; 32],
+    };
+    for current_epoch in [3, 4] {
+        let plan = plan_scope_with_dispatch_witnesses(
+            &present.key.tenant,
+            &present.key.client,
+            n(3),
+            n(current_epoch),
+            [present.clone()],
+            Ok([
+                witness(&present, 10),
+                witness(&absent, 7),
+                witness(&absent, 8),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.rows()[&present.key].action,
+            RecoveryAction::ReconcileUnknownOutcome
+        );
+        assert_eq!(plan.unresolved_without_rows(), &[absent.key.clone()].into());
+        assert!(!plan.unresolved_without_rows().contains(&never_seen.key));
+        assert_eq!(plan.rows().len(), 1);
+        assert_eq!(
+            plan.guard_queued_fence(n(current_epoch), &absent),
+            Err(QueuedFenceError::Missing)
+        );
+        assert_eq!(
+            plan.guard_queued_fence(n(current_epoch), &never_seen),
+            Err(QueuedFenceError::Missing)
+        );
+    }
+}
