@@ -686,7 +686,8 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         {
             use mini_horizon_v2::{
                 host_request::{
-                    CHECKED_ADD_REPLY_BYTES, CheckedAddReply,
+                    HostReplyError,
+                    linux_client::{PilotClientError, send_checked_add},
                     linux_peer::{
                         PilotDeliveryError, PilotSubmissionError, RecoveredPilotTarget,
                         admit_pilot_reply,
@@ -695,11 +696,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                 native_host::connected_peer::ExpectedPeer,
             };
             use rustix::process::{getegid, geteuid};
-            use std::{
-                io::{Read, Write},
-                net::Shutdown,
-                os::unix::net::UnixStream,
-            };
+            use std::os::unix::net::UnixStream;
 
             if let (Some(uid), Some(gid)) = (
                 NonZeroU32::new(geteuid().as_raw()),
@@ -727,22 +724,20 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             requirement.operations.first().unwrap(),
                         )
                         .unwrap();
-                    let setup = |request: CheckedAddRequest| {
-                        let (server, mut caller) = UnixStream::pair().unwrap();
-                        caller
-                            .set_read_timeout(Some(Duration::from_secs(2)))
-                            .unwrap();
-                        caller.write_all(&request.encode()).unwrap();
-                        caller.shutdown(Shutdown::Write).unwrap();
-                        (server, caller)
-                    };
                     let peer = || ExpectedPeer {
                         pid: NonZeroU32::new(std::process::id()).unwrap(),
                         uid,
                         gid,
                     };
-                    let (server_a, mut caller_a) = setup(a);
-                    let (server_b, mut caller_b) = setup(b);
+                    let setup = |request: CheckedAddRequest| {
+                        let (server, caller) = UnixStream::pair().unwrap();
+                        (
+                            server,
+                            send_checked_add(caller, peer(), request, deadline).unwrap(),
+                        )
+                    };
+                    let (server_a, caller_a) = setup(a);
+                    let (server_b, caller_b) = setup(b);
                     let pending_a = admit_pilot_reply(
                         &mut duplex,
                         server_a,
@@ -765,20 +760,12 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         },
                     )
                     .unwrap();
-                    let receive = |caller: &mut UnixStream, request: CheckedAddRequest| {
-                        let mut frame = [0; CHECKED_ADD_REPLY_BYTES];
-                        caller.read_exact(&mut frame).unwrap();
-                        assert_eq!(caller.read(&mut [0]).unwrap(), 0);
-                        CheckedAddReply::decode(&frame, request.request_id)
-                            .unwrap()
-                            .value
-                    };
                     assert!(duplex_journal.started.borrow().is_empty());
                     match scenario {
                         "reverse" => {
                             pending_b.complete_and_reply(&mut duplex).unwrap();
                             pending_a.complete_and_reply(&mut duplex).unwrap();
-                            assert_eq!(receive(&mut caller_a, a), 46);
+                            assert_eq!(caller_a.receive().unwrap().value, 46);
                         }
                         "revoked" => {
                             let installed = authority.first.replace(None);
@@ -788,7 +775,10 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                                     BindingError::Client(BootstrapError::Denied)
                                 )))
                             ));
-                            assert_eq!(caller_a.read(&mut [0]).unwrap(), 0);
+                            assert_eq!(
+                                caller_a.receive(),
+                                Err(PilotClientError::Reply(HostReplyError::Length))
+                            );
                             assert!(duplex_journal.started.borrow().is_empty());
                             assert!(duplex_journal.finished.borrow().is_empty());
                             pending_b.complete_and_reply(&mut duplex).unwrap();
@@ -803,7 +793,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             pending_b.complete_and_reply(&mut duplex).unwrap();
                             // Same-runtime recovery returns the retained
                             // result, without another journal transition.
-                            let (server, mut caller) = setup(a);
+                            let (server, caller) = setup(a);
                             admit_pilot_reply(
                                 &mut duplex,
                                 server,
@@ -817,7 +807,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             .unwrap()
                             .complete_and_reply(&mut duplex)
                             .unwrap();
-                            assert_eq!(receive(&mut caller, a), 46);
+                            assert_eq!(caller.receive().unwrap().value, 46);
 
                             // Reusing the ID with different operands is not
                             // a retry of this request.
@@ -838,7 +828,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         }
                         _ => unreachable!(),
                     }
-                    assert_eq!(receive(&mut caller_b, b), 49);
+                    assert_eq!(caller_b.receive().unwrap().value, 49);
                     let events = duplex_journal.finished.borrow();
                     assert_eq!(events.len(), if scenario == "revoked" { 1 } else { 2 });
                     assert_eq!(duplex_journal.started.borrow().len(), events.len());
