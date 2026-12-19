@@ -5,6 +5,7 @@ use std::io::Read;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use crate::native_host::{HostCapacity, NativeHost};
+use crate::recovery::{RecoveryAction, RecoveryPlan};
 
 pub const MAX_HOST_CONFIG_BYTES: usize = 256;
 
@@ -98,6 +99,50 @@ impl HostStartupConfig {
     }
 }
 
+/// What an embedding observed during startup inspection. A plan is scoped
+/// input to recovery; none of these outcomes proves a complete durable read,
+/// reconstructs the queue, or permits a host to start accepting work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupRecoveryObservation {
+    Unavailable,
+    NoRecordsInObservation,
+    CustodyPending {
+        orphaned_tasks: usize,
+        uncertain_rows: usize,
+        queued_without_fence: usize,
+        terminal_rows_to_retain: usize,
+    },
+}
+
+/// Summarize the custody work visible in an inert task recovery plan. Keep
+/// missing observations distinct from rowless observations, and retain all
+/// classes of work to avoid losing newer fences or terminal idempotency.
+pub fn inspect_startup_recovery(plan: Option<&RecoveryPlan>) -> StartupRecoveryObservation {
+    let Some(plan) = plan else {
+        return StartupRecoveryObservation::Unavailable;
+    };
+    let orphaned_tasks = plan.unresolved_without_rows().len();
+    if orphaned_tasks == 0 && plan.rows().is_empty() {
+        return StartupRecoveryObservation::NoRecordsInObservation;
+    }
+
+    let (mut uncertain_rows, mut queued_without_fence, mut terminal_rows_to_retain) = (0, 0, 0);
+    for row in plan.rows().values() {
+        match row.action {
+            RecoveryAction::ReconcileUnknownOutcome => uncertain_rows += 1,
+            RecoveryAction::FenceBeforeRequeue { .. } => queued_without_fence += 1,
+            RecoveryAction::RetainTerminal => terminal_rows_to_retain += 1,
+        }
+    }
+
+    StartupRecoveryObservation::CustodyPending {
+        orphaned_tasks,
+        uncertain_rows,
+        queued_without_fence,
+        terminal_rows_to_retain,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +166,81 @@ mod tests {
         assert_eq!(host.usage().memory_limit_bytes, Some(4096));
         assert_eq!(host.usage().storage_limit_bytes, Some(1024));
         assert_eq!(host.usage().active_reservations, 0);
+    }
+
+    #[test]
+    fn startup_inspection_never_conflates_missing_empty_and_incomplete_custody() {
+        use crate::contracts::{ClientId, TenantId};
+        use crate::recovery::{
+            DispatchIdentity, RecordedState, RecoveredRow, TaskKey,
+            plan_scope_with_dispatch_witnesses,
+        };
+
+        let tenant = TenantId::new("fixture.tenant").unwrap();
+        let client = ClientId::new("fixture.client").unwrap();
+        let epoch = NonZeroU64::MIN;
+        let key = |task| TaskKey {
+            tenant: tenant.clone(),
+            client: client.clone(),
+            task: NonZeroU64::new(task).unwrap(),
+        };
+        let row = |task, state| RecoveredRow {
+            key: key(task),
+            row_revision: NonZeroU64::MIN,
+            last_attempt: NonZeroU64::MIN,
+            state,
+        };
+        let orphan = DispatchIdentity {
+            scope: key(9),
+            attempt: NonZeroU64::MIN,
+            dispatch_digest: [7; 32],
+        };
+        let empty =
+            plan_scope_with_dispatch_witnesses(&tenant, &client, epoch, epoch, [], Ok([])).unwrap();
+        assert_eq!(
+            inspect_startup_recovery(None),
+            StartupRecoveryObservation::Unavailable
+        );
+        assert_eq!(
+            inspect_startup_recovery(Some(&empty)),
+            StartupRecoveryObservation::NoRecordsInObservation
+        );
+
+        let orphan_only = plan_scope_with_dispatch_witnesses(
+            &tenant,
+            &client,
+            epoch,
+            epoch,
+            [],
+            Ok([orphan.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_startup_recovery(Some(&orphan_only)),
+            StartupRecoveryObservation::CustodyPending {
+                orphaned_tasks: 1,
+                uncertain_rows: 0,
+                queued_without_fence: 0,
+                terminal_rows_to_retain: 0,
+            }
+        );
+
+        let rows = [
+            row(1, RecordedState::Queued),
+            row(2, RecordedState::Dispatched),
+            row(3, RecordedState::Terminal),
+        ];
+        let mixed =
+            plan_scope_with_dispatch_witnesses(&tenant, &client, epoch, epoch, rows, Ok([orphan]))
+                .unwrap();
+        assert_eq!(
+            inspect_startup_recovery(Some(&mixed)),
+            StartupRecoveryObservation::CustodyPending {
+                orphaned_tasks: 1,
+                uncertain_rows: 1,
+                queued_without_fence: 1,
+                terminal_rows_to_retain: 1,
+            }
+        );
     }
 }
