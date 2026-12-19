@@ -130,6 +130,23 @@ def rehearse(prior, prior_pin, update, update_pin, target):
         require(not rollback["active_pointer_changed"], "staging changed selection")
         require(selection.read_text() == new_stage.name + "\n", "prior staging changed selection")
         checked(prepared_prior, prior_pin, target, prior_config_pin)
+        retained = [prepared_prior, prepared_prior / "mini-horizon-host",
+                    prepared_prior / "host.conf"]
+        original_inodes = [(entry.stat().st_dev, entry.stat().st_ino) for entry in retained]
+        try:
+            checked(old_stage, prior_pin, target, prior_config_pin,
+                    destination=prepared_prior, reference=new_stage,
+                    reference_pin=update_pin, reference_config_pin=update_config_pin)
+        except verifier.Refusal as error:
+            require(str(error) == "atomic stage publication refused", "unexpected repeat-stage refusal")
+        else:
+            raise ValueError("repeat rollback staging overwrote the prior copy")
+        require([(entry.stat().st_dev, entry.stat().st_ino) for entry in retained] == original_inodes,
+                "repeat rollback staging replaced verified inodes")
+        require(not list(root.glob(".host-stage-*")), "repeat rollback staging left temporary files")
+        require(selection.read_text() == new_stage.name + "\n", "repeat staging changed selection")
+        require(data_snapshot() == original_data, "repeat rollback staging changed state")
+        checked(prepared_prior, prior_pin, target, prior_config_pin)
         select_for_rehearsal(selection, prepared_prior.name)
         require(selection.read_text() == prepared_prior.name + "\n", "test rollback not selected")
         require(data_snapshot() == original_data, "test rollback changed state")
@@ -138,7 +155,7 @@ def rehearse(prior, prior_pin, update, update_pin, target):
         return dict(scope="inactive-host-update-rehearsal-only", prior_sha256=prior_pin,
                     update_sha256=update_pin, prior_config_sha256=prior_config_pin,
                     update_config_sha256=update_config_pin, prior_and_update_retained=True,
-                    mismatched_config_refused=True,
+                    mismatched_config_refused=True, repeat_rollback_stage_refused=True,
                     rejected_update_preserved_selection=True, rehearsal_rollback_preserved_state=True,
                     host_executed=False, service_started=False, signature_verified=False)
 
