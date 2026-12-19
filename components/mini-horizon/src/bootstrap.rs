@@ -281,6 +281,9 @@ pub struct ProtectedInstalledPin {
     pub valid_until: Instant,
 }
 
+/// Obtain the current independently approved expectation on each call.
+/// This may fail or change across the native read; do not return a cached
+/// expectation as a fresh decision. Honor the supplied deadline.
 pub trait ProtectedInstalledPins {
     fn lookup(
         &self,
@@ -357,6 +360,16 @@ impl InstalledRegistrationSource for NativeInstalledRegistrationSource<'_> {
         let fence = self.reader.recheck(&scope, &pin)?;
         let registration =
             confirm_installed_row(&pin.registration, pin.floor, observation.row, fence)?;
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        // A fresh and internally consistent native row cannot carry a pin
+        // that the independent authority has since withdrawn or replaced.
+        let current = self.pins.lookup(&scope)?;
+        if current.registration != pin.registration || current.floor != pin.floor {
+            return Err(BootstrapError::Denied);
+        }
+        scope.deadline = scope.deadline.min(current.valid_until);
         let checked_at = Instant::now();
         if checked_at >= scope.deadline {
             return Err(BootstrapError::Denied);
