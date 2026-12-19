@@ -79,6 +79,7 @@ pub struct RecoveryScope {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryPlan {
     scope: RecoveryScope,
+    publication: Option<RecoveryPublication>,
     rows: BTreeMap<TaskKey, PlannedRow>,
     unresolved_without_rows: BTreeSet<TaskKey>,
 }
@@ -160,6 +161,48 @@ impl RecoveryPlan {
             return Err(WitnessFenceGuardError::UnresolvedDispatch);
         }
         Ok(proposal)
+    }
+
+    /// Produce a compare-only proposal bound to the exact current native
+    /// publication and task row. The storage adapter must include both in
+    /// one native conditional write; this does not admit the task.
+    pub fn guard_queued_fence_at_publication(
+        &self,
+        current: RecoveryPublication,
+        row: &RecoveredRow,
+        unresolved: Result<impl IntoIterator<Item = DispatchIdentity>, WitnessReadUnavailable>,
+    ) -> Result<PublicationQueuedFence, PublicationFenceError> {
+        let planned = self
+            .publication
+            .ok_or(PublicationFenceError::NoPublication)?;
+        if current != planned {
+            return Err(PublicationFenceError::PublicationChanged);
+        }
+        let fence = self
+            .guard_queued_fence_with_dispatch_witnesses(current.epoch, row, unresolved)
+            .map_err(PublicationFenceError::Fence)?;
+        Ok(PublicationQueuedFence { current, fence })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicationFenceError {
+    NoPublication,
+    PublicationChanged,
+    Fence(WitnessFenceGuardError),
+}
+
+/// Exact native publication plus the existing compare-only row proposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicationQueuedFence {
+    current: RecoveryPublication,
+    fence: QueuedFence,
+}
+
+impl PublicationQueuedFence {
+    /// Consume together when making the atomic native compare.
+    pub fn into_condition(self) -> (RecoveryPublication, QueuedFence) {
+        (self.current, self.fence)
     }
 }
 
@@ -404,7 +447,7 @@ pub fn plan_current_publication(
     if read.rows_at != current || read.witnesses_at != current {
         return Err(RecoveryPublicationError::PublicationChanged);
     }
-    plan_scope_with_dispatch_witnesses(
+    let mut plan = plan_scope_with_dispatch_witnesses(
         tenant,
         client,
         current.epoch,
@@ -412,7 +455,9 @@ pub fn plan_current_publication(
         read.rows,
         read.unresolved,
     )
-    .map_err(RecoveryPublicationError::Planning)
+    .map_err(RecoveryPublicationError::Planning)?;
+    plan.publication = Some(current);
+    Ok(plan)
 }
 
 pub fn plan_scope(
@@ -492,6 +537,7 @@ pub fn plan_scope_with_dispatch_witnesses(
         .filter(|key| !plan.contains_key(key))
         .collect();
     Ok(RecoveryPlan {
+        publication: None,
         scope: RecoveryScope {
             tenant: tenant.clone(),
             client: client.clone(),

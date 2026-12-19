@@ -1066,3 +1066,115 @@ fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
         Err(RecoveryPublicationError::PublicationChanged)
     );
 }
+
+#[test]
+fn recovery_publication_fence_is_enforced_by_the_native_queued_write() {
+    use recovery::{RecoveryPublication, ScopedRecoveryRead, plan_current_publication};
+    use ssdb_storage::commit_once_at_generation;
+
+    let lab = TempDir::new().unwrap();
+    let path = lab.path().join("published-queued");
+    let identity = Identity {
+        building: [126; 16],
+        flat: [127; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    let row_key = b"fixture/queue/1";
+    let dispatch_key = b"fixture/dispatch/1";
+    provision(&path, identity, &key).unwrap();
+    let put = |name: &[u8], bytes: &[u8], id| {
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([id; 16]),
+            &[Mutation::Put {
+                key: name,
+                value: bytes,
+            }],
+        )
+        .unwrap()
+    };
+    let initial = put(row_key, &[b'Q', 9], 125);
+    let floor = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: number(initial),
+    };
+    let task = TaskKey {
+        tenant: TenantId::new("fixture.tenant").unwrap(),
+        client: ClientId::new("fixture.app").unwrap(),
+        task: number(1),
+    };
+    let observe = || RecoveryPublication {
+        generation: number(ssdb_storage::recover_scoped(&path, scope, &key).unwrap()),
+        ..floor
+    };
+    let row = || {
+        let native = Flat::open_scoped(&path, scope, &key).unwrap();
+        assert!(native.get(dispatch_key).unwrap().is_none());
+        let stored = native.get(row_key).unwrap().unwrap();
+        let [b'Q', attempt] = stored.value() else {
+            panic!("expected queued fixture row");
+        };
+        RecoveredRow {
+            key: task.clone(),
+            row_revision: number(stored.version()),
+            state: RecordedState::Queued,
+            last_attempt: number(u64::from(*attempt)),
+        }
+    };
+    let proposal = || {
+        let read_at = observe();
+        let snapshot = row();
+        let plan = plan_current_publication(
+            &task.tenant,
+            &task.client,
+            floor,
+            ScopedRecoveryRead {
+                rows_at: read_at,
+                rows: [snapshot.clone()],
+                witnesses_at: read_at,
+                unresolved: Ok([]),
+            },
+            observe(),
+        )
+        .unwrap();
+        plan.guard_queued_fence_at_publication(observe(), &snapshot, Ok([]))
+            .unwrap()
+            .into_condition()
+    };
+    let (stale_publication, stale_fence) = proposal();
+    put(b"fixture/unrelated", b"interleaved", 126);
+    let write = |publication: RecoveryPublication, fence: &recovery::QueuedFence, id| {
+        let (_, epoch, exact_row_revision, _) = fence.condition();
+        assert_eq!(epoch, publication.epoch);
+        let value = [b'Q', u8::try_from(fence.fence().get()).unwrap()];
+        commit_once_at_generation(
+            &path,
+            scope.into(),
+            &key,
+            RequestId([id; 16]),
+            publication.generation.get(),
+            &[Mutation::CompareAndSet {
+                key: row_key,
+                expected_version: Some(exact_row_revision.get()),
+                value: &value,
+            }],
+        )
+    };
+    assert!(matches!(
+        write(stale_publication, &stale_fence, 127),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(row().last_attempt, number(9));
+    assert_eq!(row().row_revision, number(initial));
+    let (fresh_publication, fresh_fence) = proposal();
+    assert!(fresh_publication.generation > stale_publication.generation);
+    let committed = write(fresh_publication, &fresh_fence, 128).unwrap();
+    assert_eq!(row().row_revision, number(committed));
+    assert_eq!(row().last_attempt, number(10));
+    assert_eq!(row().state, RecordedState::Queued);
+}

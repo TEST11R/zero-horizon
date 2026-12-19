@@ -995,3 +995,69 @@ fn current_recovery_requires_one_exact_native_publication_even_for_empty_rows() 
         ))
     );
 }
+
+#[test]
+fn queued_fence_requires_the_same_publication_and_a_fresh_witness_read() {
+    use mini_horizon_v2::recovery::{
+        PublicationFenceError, RecoveryPublication, ScopedRecoveryRead, WitnessFenceGuardError,
+        WitnessReadUnavailable, plan_current_publication,
+    };
+
+    let row = sample(108, RecordedState::Queued);
+    let plan = plan_scope(&row.key.tenant, &row.key.client, n(2), n(2), [row.clone()]).unwrap();
+    let publication = RecoveryPublication {
+        building: [3; 16],
+        flat: [4; 16],
+        epoch: n(2),
+        generation: n(10),
+    };
+    assert_eq!(
+        plan.guard_queued_fence_at_publication(publication, &row, Ok([])),
+        Err(PublicationFenceError::NoPublication)
+    );
+    let plan = plan_current_publication(
+        &row.key.tenant,
+        &row.key.client,
+        publication,
+        ScopedRecoveryRead {
+            rows_at: publication,
+            rows: [row.clone()],
+            witnesses_at: publication,
+            unresolved: Ok([]),
+        },
+        publication,
+    )
+    .unwrap();
+    let next = RecoveryPublication {
+        generation: n(11),
+        ..publication
+    };
+    assert_eq!(
+        plan.guard_queued_fence_at_publication(next, &row, Ok([])),
+        Err(PublicationFenceError::PublicationChanged)
+    );
+    assert_eq!(
+        plan.guard_queued_fence_at_publication(
+            publication,
+            &row,
+            Err::<[mini_horizon_v2::recovery::DispatchIdentity; 0], _>(WitnessReadUnavailable),
+        ),
+        Err(PublicationFenceError::Fence(
+            WitnessFenceGuardError::DispatchWitnessUnavailable
+        ))
+    );
+    let (actual, fence) = plan
+        .guard_queued_fence_at_publication(publication, &row, Ok([]))
+        .unwrap()
+        .into_condition();
+    assert_eq!(actual, publication);
+    assert_eq!(
+        fence.condition(),
+        (
+            &row.key,
+            publication.epoch,
+            row.row_revision,
+            row.last_attempt
+        )
+    );
+}
