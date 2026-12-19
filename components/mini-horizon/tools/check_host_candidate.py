@@ -160,7 +160,7 @@ def publish_noreplace():
     return publish
 
 
-def stage_layout(source, args, cleanup):
+def stage_layout(source, args, cleanup, reference=None):
     require(os.geteuid() != 0, "staging requires an unprivileged candidate owner")
     destination = args.stage_to
     require(destination.is_absolute() and re.fullmatch(
@@ -170,6 +170,10 @@ def stage_layout(source, args, cleanup):
     source_stat, parent_stat = os.fstat(source), os.fstat(parent)
     require(not os.path.samestat(source_stat, parent_stat),
             "stage parent must be separate from the source")
+    if reference is not None:
+        current, _, _ = reference
+        require(not os.path.samestat(os.fstat(current), parent_stat),
+                "stage parent must be separate from the current reference")
     publish = publish_noreplace()
     temporary = ".host-stage-" + secrets.token_hex(12)
     os.mkdir(temporary, 0o700, dir_fd=parent)
@@ -184,6 +188,10 @@ def stage_layout(source, args, cleanup):
         require(os.path.samestat(os.fstat(staging), os.stat(
             temporary, dir_fd=parent, follow_symlinks=False
         )), "stage directory changed during inspection")
+        if reference is not None:
+            current, pins, prior_check = reference
+            require(inspect_layout(current, pins) == prior_check,
+                    "current reference changed during staging")
         # Linux RENAME_NOREPLACE. Never fall back to rename or replace.
         if publish(parent, os.fsencode(temporary), parent, os.fsencode(destination.name), 1):
             raise Refusal("atomic stage publication refused")
@@ -208,23 +216,52 @@ def stage_layout(source, args, cleanup):
             os.rmdir(temporary, dir_fd=parent)
 
 
+def inspect_current_reference(source, args, cleanup):
+    fields = (args.current_reference, args.current_host_sha256, args.current_config_sha256)
+    if all(field is None for field in fields):
+        return None
+    require(all(field is not None for field in fields) and args.stage_to is not None,
+            "previous-candidate staging needs all current reference pins and a stage prefix")
+    pins = argparse.Namespace(
+        target=args.target,
+        host_sha256=args.current_host_sha256,
+        config_sha256=args.current_config_sha256,
+    )
+    check_inputs(pins)
+    require((pins.host_sha256, pins.config_sha256) != (args.host_sha256, args.config_sha256),
+            "previous and current reference must have different pinned bytes")
+    current = open_candidate(args.current_reference, cleanup)
+    require(not os.path.samestat(os.fstat(source), os.fstat(current)),
+            "previous and current reference directories must be distinct")
+    return current, pins, inspect_layout(current, pins)
+
+
 def inspect(args):
     check_inputs(args)
     with ExitStack() as cleanup:
         source = open_candidate(args.directory, cleanup)
+        reference = inspect_current_reference(source, args, cleanup)
         if args.stage_to is None:
             artifacts = inspect_layout(source, args)
             scope = "inactive-host-candidate-bytes-only"
         else:
-            artifacts = stage_layout(source, args, cleanup)
+            artifacts = stage_layout(source, args, cleanup, reference)
             scope = "inactive-host-candidate-copy-only"
-        return {
+        receipt = {
             "scope": scope,
             "elf_target": args.target,
             "files": artifacts,
             "signature_verified": False,
             "service_started": False,
         }
+        if reference is not None:
+            receipt.update({
+                "scope": "inactive-host-previous-candidate-copy-only",
+                "intent": "stage-explicit-previous-candidate",
+                "current_reference_files": reference[2],
+                "active_pointer_changed": False,
+            })
+        return receipt
 
 
 def main():
@@ -234,6 +271,10 @@ def main():
     cli.add_argument("--host-sha256", required=True)
     cli.add_argument("--config-sha256", required=True)
     cli.add_argument("--stage-to", type=Path, help="copy to a fresh inactive prefix only")
+    cli.add_argument("--current-reference", type=Path,
+                     help="separate inactive reference when staging an explicit previous candidate")
+    cli.add_argument("--current-host-sha256")
+    cli.add_argument("--current-config-sha256")
     args = cli.parse_args()
     try:
         print(json.dumps(inspect(args), sort_keys=True, separators=(",", ":")))

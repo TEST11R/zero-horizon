@@ -30,13 +30,14 @@ class HostCandidateTests(unittest.TestCase):
         self.config.write_bytes(BODY)
         self.config.chmod(0o400)
 
-    def check(self, directory=None, target=None, digest=None, stage_to=None, config_digest=None):
+    def check(self, directory=None, target=None, digest=None, stage_to=None,
+              config_digest=None, reference=()):
         return subprocess.run(
             [sys.executable, "-B", str(CHECK), str(directory or self.candidate),
              "--target", target or f"{platform.machine()}-linux",
              "--host-sha256", digest or self.host_digest,
              "--config-sha256", config_digest or hashlib.sha256(BODY).hexdigest(),
-             *(["--stage-to", str(stage_to)] if stage_to is not None else [])],
+             *(["--stage-to", str(stage_to)] if stage_to is not None else []), *reference],
             stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=15,
         )
 
@@ -136,6 +137,65 @@ class HostCandidateTests(unittest.TestCase):
         self.assertFalse(stage.exists())
         self.assertEqual({path.name for path in parent.iterdir()}, {"candidate"})
         self.assertEqual(self.check(directory=self.candidate).returncode, 0)
+
+
+    def test_explicit_previous_is_staged_after_current_reference_verification(self):
+        parent = self.candidate.parent
+        current = parent / "current-candidate"
+        current.mkdir(mode=0o700)
+        live_pointer = parent / "active"
+        live_pointer.symlink_to(current)
+        current_bytes = BODY.replace(b"storage_bytes=8192", b"storage_bytes=12288")
+        current_pin = hashlib.sha256(current_bytes).hexdigest()
+        current_config = current / "host.conf"
+        current_config.write_bytes(current_bytes)
+        current_config.chmod(0o400)
+        current_executable = current / "mini-horizon-host"
+        shutil.copyfile(BUILT_HOST, current_executable)
+        current_executable.chmod(0o500)
+        reference = [
+            "--current-reference", str(current),
+            "--current-host-sha256", self.host_digest,
+            "--current-config-sha256", current_pin,
+        ]
+        destination = parent / "chosen-prior"
+        current_inode = current_executable.stat().st_ino
+        self.refuse(self.check(stage_to=destination, reference=reference[:-2]))
+        self.refuse(self.check(stage_to=destination, reference=[*reference[:-1], "f" * 64]))
+        self.refuse(self.check(reference=reference))
+        self.assertFalse(destination.exists())
+
+        result = self.check(stage_to=destination, reference=reference)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["scope"], "inactive-host-previous-candidate-copy-only")
+        self.assertEqual(receipt["intent"], "stage-explicit-previous-candidate")
+        self.assertFalse(receipt["active_pointer_changed"])
+        self.assertFalse(receipt["service_started"])
+        self.assertFalse(receipt["signature_verified"])
+        self.assertEqual(receipt["current_reference_files"]["host.conf"]["sha256"], current_pin)
+        self.assertEqual(receipt["files"]["host.conf"]["sha256"],
+                         hashlib.sha256(BODY).hexdigest())
+        self.assertEqual((destination / "host.conf").read_bytes(), BODY)
+        self.assertEqual(current_config.read_bytes(), current_bytes)
+        self.assertEqual(current_executable.stat().st_ino, current_inode)
+        self.assertEqual(live_pointer.readlink(), current)
+        self.assertEqual(self.config.read_bytes(), BODY)
+        self.assertEqual(self.check(directory=destination).returncode, 0)
+        self.assertEqual({path.name for path in parent.iterdir()},
+                         {"candidate", "current-candidate", "active", "chosen-prior"})
+
+    def test_refuses_selecting_the_current_reference_as_previous(self):
+        parent = self.candidate.parent
+        destination = parent / "chosen-prior"
+        reference = [
+            "--current-reference", str(self.candidate),
+            "--current-host-sha256", self.host_digest,
+            "--current-config-sha256", hashlib.sha256(BODY).hexdigest(),
+        ]
+        self.refuse(self.check(stage_to=destination, reference=reference))
+        self.assertFalse(destination.exists())
+        self.assertEqual(self.check().returncode, 0)
 
 
 if __name__ == "__main__":

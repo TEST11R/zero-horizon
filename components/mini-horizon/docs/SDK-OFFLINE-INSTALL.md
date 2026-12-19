@@ -148,3 +148,14 @@ reason to recheck the reported destination, not to retry blindly.
 An older independently pinned candidate can still be inspected at its
 own path. No active pointer is created or moved, no service or state is
 restored, and no signature or approval is inferred.
+
+To prepare an explicitly chosen previous candidate beside the current
+reference, pass the previous candidate as the positional directory and its
+pins as `--host-sha256` and `--config-sha256`. Add `--stage-to` with a fresh
+prefix, and supply the separate inactive `--current-reference`,
+`--current-host-sha256`, and `--current-config-sha256` from the custody
+record. Both candidates must have the selected ELF target and different
+pinned bytes; a config-only difference is allowed. The tool verifies both
+and rechecks the current reference before publishing the inactive copy.
+The receipt records this explicit preparation intent, not a rollback
+decision, evidence of what is actively serving, or release approval.
