@@ -275,3 +275,12 @@ test: all
 
 clean:
 	rm -rf $(BIN)
+
+$(BIN)/arcum-supervisor-lease-test: tests/supervisor-lease-test.c src/supervisor_lease.c src/supervisor_lease.h src/owner_auth.c src/crypto.c src/aead.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/supervisor-lease-test.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+
+.PHONY: test-supervisor-lease
+all: $(BIN)/arcum-supervisor-lease-test
+test-portable: test-supervisor-lease
+test-supervisor-lease: $(BIN)/arcum-supervisor-lease-test
+	$(BIN)/arcum-supervisor-lease-test
