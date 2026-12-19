@@ -253,9 +253,15 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             ProviderId, SupportedVersions,
         },
         host_request::CheckedAddRequest,
+        host_startup::{
+            inspect_joined_startup_recovery, StartupRecoveryJoinError, StartupRecoveryObservation,
+        },
         local_runtime::LocalRuntime,
         native_host::{HostCapacity, NativeHost},
-        recovery::RecoveryPublication,
+        recovery::{
+            plan_current_publication, RecordedState, RecoveredRow, RecoveryPublication,
+            ScopedRecoveryRead, TaskKey,
+        },
         tasks::{
             confirm_request_history, CheckedAdd, NativeTaskJournal, NativeTerminalOutcome,
             RestoredRequestKey, Start, TaskError, TaskJournalError, TaskState, Ticket,
@@ -841,12 +847,23 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         deployment_revision: other_pin.deployment_revision,
         request: nz(request),
     });
-    let history_at = {
+    let (history_at, rows) = {
         let flat = Flat::open_scoped(&path, scope, &key).unwrap();
-        for (request, stage) in requests.iter().zip([
-            b"fixture-terminal-marker".as_slice(),
-            b"fixture-start-intent".as_slice(),
-        ]) {
+        let mut rows = Vec::new();
+        for (request, stage, state) in [
+            (
+                &requests[0],
+                b"fixture-terminal-marker".as_slice(),
+                RecordedState::Terminal,
+            ),
+            // A start intent cannot distinguish a still-reserved attempt from
+            // one that went further. Retain it as an uncertain outcome.
+            (
+                &requests[1],
+                b"fixture-start-intent".as_slice(),
+                RecordedState::Reserved,
+            ),
+        ] {
             let row = format!(
                 "fixture/start/{}/{}/{}/{}",
                 request.tenant.as_str(),
@@ -856,27 +873,66 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             );
             let saved = flat.get(row.as_bytes()).unwrap().unwrap();
             assert_eq!(saved.value(), stage);
+            rows.push(RecoveredRow {
+                key: TaskKey {
+                    tenant: request.tenant.clone(),
+                    client: request.client.clone(),
+                    task: request.request,
+                },
+                row_revision: nz(saved.version()),
+                // This disposable fixture only creates first attempts; it
+                // is not an adapter for a production task/attempt schema.
+                last_attempt: NonZeroU64::MIN,
+                state,
+            });
         }
-        publication(stamp(scope, flat.generation()))
+        (publication(stamp(scope, flat.generation())), rows)
     };
-    let history = confirm_request_history(
-        (
-            &other_pin.identity.tenant,
-            &other_pin.identity.client,
-            other_pin.deployment_revision,
-        ),
+    let observed = publication(recheck(&path, scope, &key));
+    let confirm_history = || {
+        confirm_request_history(
+            (
+                &other_pin.identity.tenant,
+                &other_pin.identity.client,
+                other_pin.deployment_revision,
+            ),
+            publication(pins.floor),
+            history_at,
+            observed,
+            Ok(requests.clone()),
+        )
+        .unwrap()
+    };
+    let history = confirm_history();
+    let plan = plan_current_publication(
+        &other_pin.identity.tenant,
+        &other_pin.identity.client,
         publication(pins.floor),
-        history_at,
-        publication(recheck(&path, scope, &key)),
-        Ok(requests),
+        ScopedRecoveryRead {
+            rows_at: history_at,
+            rows,
+            witnesses_at: history_at,
+            // This fixture uses only the local native journal.
+            unresolved: Ok([]),
+        },
+        observed,
     )
     .unwrap();
+    assert_eq!(
+        inspect_joined_startup_recovery(&other_pin, Some(&plan), Some(&history), Some(observed)),
+        Ok(StartupRecoveryObservation::CustodyPending {
+            orphaned_tasks: 0,
+            uncertain_rows: 1,
+            queued_without_fence: 0,
+            terminal_rows_to_retain: 1,
+        })
+    );
     let mut restarted = LocalRuntime::with_recovered_task_journal(
         &verifier,
         &grants,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
         NonZeroUsize::new(8).unwrap(),
-        [history],
+        [confirm_history()],
         &journal,
     )
     .unwrap();
@@ -938,6 +994,12 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(repeated.result, Some(46));
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
+    let current = publication(recheck(&path, scope, &key));
+    assert!(current.generation > observed.generation);
+    assert_eq!(
+        inspect_joined_startup_recovery(&other_pin, Some(&plan), Some(&history), Some(current)),
+        Err(StartupRecoveryJoinError::PublicationChanged)
+    );
 }
 
 #[test]
