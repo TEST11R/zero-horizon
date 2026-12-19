@@ -1787,3 +1787,195 @@ fn startup_recovery_keeps_task_custody_and_request_history_on_one_publication() 
         Err(StartupRecoveryJoinError::Unavailable)
     );
 }
+
+#[test]
+fn recovered_host_is_not_returned_while_one_app_approval_is_pending() {
+    use mini_horizon_v2::{
+        host_startup::{
+            HostStartupConfig, RecoveredAppInput, RecoveredHostError, RecoveredHostInputs,
+            prepare_recovered_host_for_apps,
+        },
+        recovery::RecoveryPublication,
+        tasks::{
+            NativeTaskJournal, NativeTerminalOutcome, RestoredRequestKey, TaskJournalError,
+            confirm_request_history,
+        },
+    };
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        BothCurrent,
+        SecondUnavailable,
+        FirstWithdrawn,
+    }
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    struct HeldVerifier {
+        first: RegistrationView,
+        second: RegistrationView,
+        second_entered: Sender<()>,
+        release_second: Receiver<Outcome>,
+        outcome: Cell<Option<Outcome>>,
+    }
+
+    impl AppVerifier for HeldVerifier {
+        fn verify(&self, evidence: &[u8], _: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+            match evidence {
+                EVIDENCE => Ok(self.first.identity.clone()),
+                OTHER_EVIDENCE => Ok(self.second.identity.clone()),
+                _ => Err(BootstrapError::Denied),
+            }
+        }
+
+        fn installed_registration(
+            &self,
+            identity: &VerifiedApp,
+            _: &Manifest,
+        ) -> Result<RegistrationView, BootstrapError> {
+            if identity == &self.first.identity {
+                if matches!(self.outcome.get(), Some(Outcome::FirstWithdrawn)) {
+                    return Err(BootstrapError::Denied);
+                }
+                return Ok(self.first.clone());
+            }
+            assert_eq!(identity, &self.second.identity);
+            if self.outcome.get().is_none() {
+                self.second_entered.send(()).unwrap();
+                self.outcome
+                    .set(Some(self.release_second.recv_timeout(TIMEOUT).unwrap()));
+            }
+            if matches!(self.outcome.get(), Some(Outcome::SecondUnavailable)) {
+                return Err(BootstrapError::AuthorityUnavailable);
+            }
+            Ok(self.second.clone())
+        }
+    }
+
+    struct NoJournalWrites;
+    impl NativeTaskJournal for NoJournalWrites {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("preparation must not start work")
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("preparation must not complete work")
+        }
+    }
+
+    for outcome in [
+        Outcome::BothCurrent,
+        Outcome::SecondUnavailable,
+        Outcome::FirstWithdrawn,
+    ] {
+        let (second_entered, entered) = channel();
+        let (resume, release_second) = channel();
+        let (complete, completed) = channel();
+        let worker = std::thread::spawn(move || {
+            let (_, first_manifest, first) = fixture();
+            let mut second_manifest = first_manifest.clone();
+            second_manifest.client.id = ClientId::new("lab.delayed-second").unwrap();
+            let mut second = first.clone();
+            second.identity.client = second_manifest.client.id.clone();
+            second.manifest_fingerprint = second_manifest.fingerprint().unwrap();
+            let verifier = HeldVerifier {
+                first,
+                second,
+                second_entered,
+                release_second,
+                outcome: Cell::new(None),
+            };
+            let at = RecoveryPublication {
+                building: [1; 16],
+                flat: [2; 16],
+                epoch: NonZeroU64::MIN,
+                generation: NonZeroU64::MIN,
+            };
+            let history = |pin: &RegistrationView| {
+                confirm_request_history(
+                    (
+                        &pin.identity.tenant,
+                        &pin.identity.client,
+                        pin.deployment_revision,
+                    ),
+                    at,
+                    at,
+                    at,
+                    Ok([]),
+                )
+                .unwrap()
+            };
+            let apps = [
+                RecoveredAppInput {
+                    manifest: &first_manifest,
+                    evidence: EVIDENCE,
+                    expected: &verifier.first,
+                },
+                RecoveredAppInput {
+                    manifest: &second_manifest,
+                    evidence: OTHER_EVIDENCE,
+                    expected: &verifier.second,
+                },
+            ];
+            let config = HostStartupConfig::read(
+                &b"mini-horizon-host/1\ncpu_slots=1\nmemory_bytes=4096\nstorage_bytes=8192\n"[..],
+            )
+            .unwrap();
+            let result = prepare_recovered_host_for_apps(
+                config,
+                RecoveredHostInputs {
+                    verifier: &verifier,
+                    authority: &NoGrants,
+                    journal: &NoJournalWrites,
+                    task_limit: NonZeroUsize::MIN,
+                },
+                [history(&verifier.first), history(&verifier.second)],
+                &apps,
+            );
+            // Report only actual return of the embedding API, never daemon readiness.
+            let observation = result.map(|mut runtime| {
+                for app in apps {
+                    assert_eq!(
+                        runtime
+                            .client_for_recovered_installation(
+                                app.manifest,
+                                app.evidence,
+                                app.expected
+                            )
+                            .unwrap()
+                            .registration(),
+                        Ok(app.expected.clone())
+                    );
+                }
+                assert_eq!(runtime.native_usage().active_reservations, 0);
+            });
+            complete.send(observation).unwrap();
+        });
+        entered.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(completed.try_recv(), Err(TryRecvError::Empty));
+        resume.send(outcome).unwrap();
+        let expected = match outcome {
+            Outcome::BothCurrent => Ok(()),
+            Outcome::SecondUnavailable => Err(RecoveredHostError::Installation(
+                BootstrapError::AuthorityUnavailable,
+            )),
+            Outcome::FirstWithdrawn => {
+                Err(RecoveredHostError::Installation(BootstrapError::Denied))
+            }
+        };
+        assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), expected);
+        worker.join().unwrap();
+        assert_eq!(completed.try_recv(), Err(TryRecvError::Disconnected));
+    }
+}
