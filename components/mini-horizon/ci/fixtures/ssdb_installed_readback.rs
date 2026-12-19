@@ -1216,6 +1216,21 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(journal.writes.get(), 4);
     assert_eq!(journal.completed.get(), 3);
 
+    let assert_old_ticket_missing = |runtime: &mut LocalRuntime<'_>| {
+        let mut client = runtime
+            .client_for_recovered_installation(&other_manifest, OTHER_MARKER, &other_pin)
+            .unwrap();
+        assert_eq!(
+            client.snapshot_for_resource(&target, &fresh),
+            Err(TaskError::Missing)
+        );
+        assert!(client
+            .progress_since_for_resource(&target, &fresh, 0)
+            .is_err());
+    };
+    assert_old_ticket_missing(&mut reopened);
+    assert_eq!(publication(recheck(&path, scope, &key)), current);
+
     // The reconstructed runtime has durable completion markers, not result
     // bytes from the old process. A genuinely new request can still run.
     let new_request = submit(&mut reopened, &other_pin, 7).unwrap();
@@ -1229,6 +1244,11 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         )
         .unwrap();
     assert_eq!(new_result.result, Some(47));
+    let after_new = publication(recheck(&path, scope, &key));
+    // Even with a fresh completed task in the same app and resource,
+    // the old ticket may not resolve against this runtime's task table.
+    assert_old_ticket_missing(&mut reopened);
+    assert_eq!(publication(recheck(&path, scope, &key)), after_new);
     assert_eq!(journal.writes.get(), 5);
     assert_eq!(journal.completed.get(), 4);
 }

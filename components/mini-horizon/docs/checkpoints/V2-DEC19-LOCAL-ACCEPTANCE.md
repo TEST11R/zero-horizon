@@ -41,3 +41,24 @@ DESK dependency, or its Rust 1.89 consumer acceptance.
    a signed release in an isolated install, start it and rehearse restore using
    disposable persistent data. Preserve credentials, current approval floors
    and durable task history across binary rollback.
+
+### Lost replies and result recovery
+
+A completed native request has two distinct lifetimes: the in-process result
+behind its ticket, and the durable request record that prevents a second
+execution. A disconnected caller can retrieve the first only from the same
+runtime with fresh authority. After reconstruction, the old ticket must be
+missing and the same request must still conflict, even when a new request in
+that app succeeds. The file-backed SSDB fixture checks both sides; it does not
+start the SSDB service.
+
+If result retrieval across restarts is required, add it as a separate,
+read-only contract. The current `NativeTaskJournal` stores an outcome class,
+not a payload, and must not turn a completion marker into a result or dispatch
+permission. For the bounded native arithmetic pilot, a future result record
+would have to publish the typed result and terminal state atomically, bound to
+the exact deployment, request, resource, operation, and attempt. A reader
+would need a current app and operation grant, a fresh publication and protected
+recovery floor, and a recheck before releasing bytes. A missing or uncertain
+record returns no result, never a recomputation. Do not extend this to file
+contents or provider effects without their own custody and retention contract.
