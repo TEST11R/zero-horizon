@@ -355,6 +355,15 @@ pub struct ConfirmedRequestHistory {
 }
 
 impl ConfirmedRequestHistory {
+    pub(crate) fn matches_deployment(
+        &self,
+        tenant: &TenantId,
+        client: &ClientId,
+        revision: NonZeroU64,
+    ) -> bool {
+        (&self.deployment.0, &self.deployment.1, self.deployment.2) == (tenant, client, revision)
+    }
+
     pub fn publication(&self) -> RecoveryPublication {
         self.publication
     }

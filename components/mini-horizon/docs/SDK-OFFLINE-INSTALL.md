@@ -115,6 +115,12 @@ rows without a new fence, and terminal rows that must be retained are all
 reported separately. This diagnostic does not authenticate a snapshot,
 restore a queue, or permit a service to accept work.
 
+When both durable reads are available, `inspect_joined_startup_recovery`
+also checks that the tenant/client task plan and the exact deployment's
+request history match a fresh authenticated native publication supplied
+by the embedding. Missing, mismatched or superseded evidence is refused;
+an accepted inspection still reports custody, not readiness.
+
 ### Inspect an inactive native-host candidate
 
 A separately built host candidate can be checked before release work. Put

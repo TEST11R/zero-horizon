@@ -85,6 +85,10 @@ pub struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
+    pub(crate) fn publication(&self) -> Option<RecoveryPublication> {
+        self.publication
+    }
+
     pub fn scope(&self) -> &RecoveryScope {
         &self.scope
     }

@@ -1629,3 +1629,126 @@ fn typed_provider_status_can_deny_but_cannot_restore_or_qualify_an_installed_rou
     assert_eq!(client.registration().unwrap(), pin);
     assert!(client.bind_resource(request(), resource).is_err());
 }
+
+#[test]
+fn startup_recovery_keeps_task_custody_and_request_history_on_one_publication() {
+    use mini_horizon_v2::host_startup::{
+        StartupRecoveryJoinError, StartupRecoveryObservation, inspect_joined_startup_recovery,
+    };
+    use mini_horizon_v2::recovery::{
+        DispatchIdentity, RecoveryPublication, ScopedRecoveryRead, TaskKey,
+        plan_current_publication, plan_scope_with_dispatch_witnesses,
+    };
+    use mini_horizon_v2::tasks::confirm_request_history;
+
+    let (_, _, expected) = fixture();
+    let tenant = &expected.identity.tenant;
+    let client = &expected.identity.client;
+    let epoch = NonZeroU64::MIN;
+    let at = RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch,
+        generation: epoch,
+    };
+    let newer = RecoveryPublication {
+        generation: NonZeroU64::new(2).unwrap(),
+        ..at
+    };
+    let history = |revision, stamp| {
+        confirm_request_history((tenant, client, revision), at, stamp, stamp, Ok([])).unwrap()
+    };
+    let witness = DispatchIdentity {
+        scope: TaskKey {
+            tenant: tenant.clone(),
+            client: client.clone(),
+            task: epoch,
+        },
+        attempt: epoch,
+        dispatch_digest: [3; 32],
+    };
+    let plan = plan_current_publication(
+        tenant,
+        client,
+        at,
+        ScopedRecoveryRead {
+            rows_at: at,
+            witnesses_at: at,
+            rows: [],
+            unresolved: Ok([witness]),
+        },
+        at,
+    )
+    .unwrap();
+    let current_history = history(expected.deployment_revision, at);
+    assert_eq!(
+        inspect_joined_startup_recovery(&expected, Some(&plan), Some(&current_history), Some(at)),
+        Ok(StartupRecoveryObservation::CustodyPending {
+            orphaned_tasks: 1,
+            uncertain_rows: 0,
+            queued_without_fence: 0,
+            terminal_rows_to_retain: 0,
+        })
+    );
+    assert_eq!(
+        inspect_joined_startup_recovery(&expected, Some(&plan), None, Some(at)),
+        Err(StartupRecoveryJoinError::Unavailable)
+    );
+    assert_eq!(
+        inspect_joined_startup_recovery(&expected, Some(&plan), Some(&current_history), None),
+        Err(StartupRecoveryJoinError::Unavailable)
+    );
+    assert_eq!(
+        inspect_joined_startup_recovery(
+            &expected,
+            Some(&plan),
+            Some(&current_history),
+            Some(newer)
+        ),
+        Err(StartupRecoveryJoinError::PublicationChanged)
+    );
+    let moved_history = history(expected.deployment_revision, newer);
+    assert_eq!(
+        inspect_joined_startup_recovery(&expected, Some(&plan), Some(&moved_history), Some(at)),
+        Err(StartupRecoveryJoinError::PublicationChanged)
+    );
+    let older_history = history(epoch, at);
+    assert_eq!(
+        inspect_joined_startup_recovery(&expected, Some(&plan), Some(&older_history), Some(at)),
+        Err(StartupRecoveryJoinError::ScopeMismatch)
+    );
+    let foreign = ClientId::new("lab.foreign").unwrap();
+    let foreign_plan = plan_current_publication(
+        tenant,
+        &foreign,
+        at,
+        ScopedRecoveryRead {
+            rows_at: at,
+            witnesses_at: at,
+            rows: [],
+            unresolved: Ok([]),
+        },
+        at,
+    )
+    .unwrap();
+    assert_eq!(
+        inspect_joined_startup_recovery(
+            &expected,
+            Some(&foreign_plan),
+            Some(&current_history),
+            Some(at)
+        ),
+        Err(StartupRecoveryJoinError::ScopeMismatch)
+    );
+    let unbound =
+        plan_scope_with_dispatch_witnesses(tenant, client, epoch, epoch, [], Ok([])).unwrap();
+    assert_eq!(
+        inspect_joined_startup_recovery(
+            &expected,
+            Some(&unbound),
+            Some(&current_history),
+            Some(at)
+        ),
+        Err(StartupRecoveryJoinError::Unavailable)
+    );
+}

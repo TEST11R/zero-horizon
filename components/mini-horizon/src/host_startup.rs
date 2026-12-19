@@ -9,7 +9,7 @@ use crate::bindings::OperationAuthority;
 use crate::bootstrap::{AppVerifier, BootstrapError, Manifest, RegistrationView};
 use crate::local_runtime::LocalRuntime;
 use crate::native_host::{HostCapacity, NativeHost};
-use crate::recovery::{RecoveryAction, RecoveryPlan};
+use crate::recovery::{RecoveryAction, RecoveryPlan, RecoveryPublication};
 use crate::tasks::{ConfirmedRequestHistory, NativeTaskJournal, RequestHistoryError};
 
 pub const MAX_HOST_CONFIG_BYTES: usize = 256;
@@ -220,6 +220,42 @@ pub fn inspect_startup_recovery(plan: Option<&RecoveryPlan>) -> StartupRecoveryO
         queued_without_fence,
         terminal_rows_to_retain,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupRecoveryJoinError {
+    Unavailable,
+    ScopeMismatch,
+    PublicationChanged,
+}
+
+/// Inspect custody for an installed app only when its deployment-specific
+/// request history and its tenant/client-wide task plan came from the same
+/// native publication. A trusted embedding supplies a fresh authenticated
+/// publication observed after both reads. This is a point-in-time diagnostic,
+/// not installation verification, operation admission, or queue restoration.
+pub fn inspect_joined_startup_recovery(
+    expected: &RegistrationView,
+    plan: Option<&RecoveryPlan>,
+    history: Option<&ConfirmedRequestHistory>,
+    current: Option<RecoveryPublication>,
+) -> Result<StartupRecoveryObservation, StartupRecoveryJoinError> {
+    let (Some(plan), Some(history), Some(current)) = (plan, history, current) else {
+        return Err(StartupRecoveryJoinError::Unavailable);
+    };
+    let publication = plan
+        .publication()
+        .ok_or(StartupRecoveryJoinError::Unavailable)?;
+    let (tenant, client) = (&expected.identity.tenant, &expected.identity.client);
+    if (&plan.scope().tenant, &plan.scope().client) != (tenant, client)
+        || !history.matches_deployment(tenant, client, expected.deployment_revision)
+    {
+        return Err(StartupRecoveryJoinError::ScopeMismatch);
+    }
+    if publication != current || history.publication() != current {
+        return Err(StartupRecoveryJoinError::PublicationChanged);
+    }
+    Ok(inspect_startup_recovery(Some(plan)))
 }
 
 #[cfg(test)]
