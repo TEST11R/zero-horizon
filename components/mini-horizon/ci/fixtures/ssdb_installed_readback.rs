@@ -252,7 +252,8 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             AppResourceId, CapabilityDescriptor, CapabilityId, OperationId, ProviderDescriptor,
             ProviderId, SupportedVersions,
         },
-        local_runtime::{LocalRuntime, RecoveredCheckedAdd},
+        host_request::CheckedAddRequest,
+        local_runtime::LocalRuntime,
         native_host::{HostCapacity, NativeHost},
         recovery::RecoveryPublication,
         tasks::{
@@ -883,14 +884,18 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     restarted
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
-    let typed_request = |request, resource| RecoveredCheckedAdd {
-        resource,
-        idempotency: nz(request),
-        operands: CheckedAdd {
-            left: request,
-            right: 40,
-        },
-        deadline: Instant::now() + Duration::from_secs(30),
+    let typed_request = |request| {
+        let payload = CheckedAddRequest {
+            request_id: nz(request),
+            operands: CheckedAdd {
+                left: request,
+                right: 40,
+            },
+        }
+        .encode();
+        CheckedAddRequest::decode(&payload)
+            .unwrap()
+            .with_host_scope(&target, Instant::now() + Duration::from_secs(30))
     };
     for request in [4, 5] {
         assert!(matches!(
@@ -898,7 +903,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
                 &other_manifest,
                 OTHER_MARKER,
                 &other_pin,
-                typed_request(request, &target),
+                typed_request(request),
             ),
             Err(TaskError::Conflict)
         ));
@@ -908,19 +913,14 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             &other_manifest,
             OTHER_MARKER,
             &pin,
-            typed_request(6, &target),
+            typed_request(6),
         ),
         Err(TaskError::Binding(BindingError::Client(
             BootstrapError::Denied
         )))
     ));
     let fresh = restarted
-        .submit_recovered_checked_add(
-            &other_manifest,
-            OTHER_MARKER,
-            &other_pin,
-            typed_request(6, &target),
-        )
+        .submit_recovered_checked_add(&other_manifest, OTHER_MARKER, &other_pin, typed_request(6))
         .unwrap();
     assert_eq!(journal.writes.get(), 3);
     assert_eq!(journal.completed.get(), 2);
