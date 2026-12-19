@@ -38,7 +38,10 @@ The userspace harness checks:
   pidfd_send_signal(0) returns ESRCH, while the fresh PIDFD resolves the new
   task-storage marker and passes its liveness check;
 - the consumed supervisor cannot fork, use legacy clone with or without
-  CLONE_PARENT, use clone3, call vfork, or create a CLONE_THREAD thread;
+  CLONE_PARENT, use clone3 with no flags or selected CLONE_VM, CLONE_FS,
+  CLONE_FILES, CLONE_SIGHAND|CLONE_VM and CLONE_SYSVSEM combinations, call
+  vfork, or create a CLONE_THREAD thread; clone3 CLONE_PARENT is separately
+  observed to fail syscall validation with EINVAL before task_alloc;
 - a pre-existing untracked worker receives child PIDFDs over SCM_RIGHTS and
   performs 50,000 TASK_STORAGE lookups while each protected child exits and
   is reaped; every round must observe both the live marker and post-reap
@@ -65,8 +68,10 @@ The ZH-T029 probe binary SHA256 is
 2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
 The ZH-T030 race-stress probe binary SHA256 is
 3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
-The corresponding ZH-T030 initramfs SHA256 is
-72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
+The ZH-T031 clone3 matrix probe binary SHA256 is
+4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
+The corresponding ZH-T031 initramfs SHA256 is
+f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
 
 Build on an AArch64 host with a static libc toolchain:
 

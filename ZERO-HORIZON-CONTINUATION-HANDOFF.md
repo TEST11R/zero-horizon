@@ -434,3 +434,21 @@ Protected Mini Horizon composition remains gated until those criteria pass.
 - Safety: all BPF runtime work remained inside disposable QEMU guests. No production Zero arming, host policy changes, service install, Mini Horizon launch or deployment.
 - Git: CP-008 is uncommitted; CP-007 commit remains 1280130ef0c9781280be008498c05aaf4b70a4df. No push attempted. Shared checkout remains untouched.
 - Next gate: review the complete CP-008 diff, rerun strict/static checks and three fresh guest boots if any source changes, then commit. Afterward proceed to a versioned BTF task record with group ID, generation, role, lifecycle state and permit field; keep supervisor authentication and map-FD custody as separate unclosed requirements.
+
+
+---
+
+## 15. ZH-CP-009 — selected clone3 flag-combination denial matrix (2026-12-19)
+
+- Worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
+- Branch: work/zero-lifecycle-b5a2fe6
+- Base checkpoint commit: b58e11bd5b1a519ca511f203014d022a8dcee41a (ZH-CP-008, local).
+- Test change: clone3 no-flags, CLONE_VM, CLONE_FS, CLONE_FILES, CLONE_SIGHAND|CLONE_VM and CLONE_SYSVSEM variants must each be denied with EPERM by task_alloc. clone3 CLONE_PARENT must return EINVAL before the hook and is not counted as a denial.
+- Result: all six hook-relevant variants and the separate CLONE_PARENT prevalidation result passed in three fresh exact Oracle 1017 QEMU TCG boots. PID 300 reuse and 600,000 concurrent lookup/exit stress calls also passed in those boots.
+- Probe binary SHA256: 4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
+- Initramfs SHA256: f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
+- Evidence: checkpoints/TRYOUTS.md (ZH-T031), checkpoints/LATEST.md (ZH-CP-009), docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md section 15, kernel-probe/README.md.
+- Limit: selected flags only; remaining clone flags, namespace/credential combinations, other task-creation entry points and allocation failure paths remain open. ZH-015 remains PARTIAL.
+- Safety: all BPF runtime work remained inside disposable QEMU guests. No production Zero arming, host policy changes, service install, Mini Horizon launch or deployment.
+- Git: CP-009 is uncommitted; CP-008 commit remains b58e11bd5b1a519ca511f203014d022a8dcee41a. No push attempted. Shared checkout remains untouched.
+- Next gate: review and commit CP-009 after final checks. Then move to a versioned BTF task record (group ID, generation, role, lifecycle state and permit) without claiming authenticated supervisor custody or production integration.

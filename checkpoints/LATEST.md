@@ -1,12 +1,12 @@
-# Zero-Horizon Checkpoint — ZH-CP-008
+# Zero-Horizon Checkpoint — ZH-CP-009
 
 **Date:** 2026-12-19
 **Repository:** TEST11R/zero-horizon
 **Shared integration branch base:** integration/mini-horizon-v2-import at b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21 (verified through GitHub API)
 **Isolated worktree:** /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
 **Isolated branch:** work/zero-lifecycle-b5a2fe6
-**Scope:** extend the disposable Oracle 1017 task-storage admission proof with concurrent PIDFD/TASK_STORAGE lookup during child exit and reaping.
-**Stage:** **PARTIAL — task_alloc one-shot permit, post-reap lookup, numeric PID 300 reuse and bounded concurrent lookup/exit stress passed in three fresh exact Oracle 1017 QEMU boots; production group admission, measured exec and recovery remain open.**
+**Scope:** extend disposable Oracle 1017 task_alloc denial coverage across selected clone3 flag combinations while retaining PID-reuse and concurrent lookup/exit checks.
+**Stage:** **PARTIAL — selected clone3 flag combinations, numeric PID 300 reuse and bounded concurrent lookup/exit stress passed in three fresh exact Oracle 1017 QEMU boots; production group admission, measured exec and recovery remain open.**
 
 ## 1. Repository and isolation state
 
@@ -128,9 +128,9 @@ The first task_alloc/TASK_STORAGE runtime proof has passed in a disposable
 guest. Continue on that evidence without connecting the experimental probe to
 production Zero Core.
 
-1. Extend kernel-path coverage: remaining relevant clone flags, clone
-   failure paths and any task creation path not yet shown to invoke the
-   tested LSM hook before user code.
+1. Continue kernel-path coverage beyond ZH-T031's selected clone3 flags:
+   remaining clone flag/namespace combinations, clone failure paths and any
+   task-creation path not yet shown to invoke the tested LSM hook.
 2. Continue task-storage cleanup qualification beyond the bounded ZH-T030
    concurrent lookup/exit stress: exact task_free/exit interleavings, broader
    PID namespace variants and fork allocation failure remain open. ZH-T029
@@ -364,3 +364,41 @@ measured exec or reboot recovery.
 ZH-015 remains PARTIAL. The BPF probe remains isolated from
 zero-core/src/seal.c; no production Zero arming, host BPF attachment or
 protected Mini Horizon launch occurred.
+
+
+## 14. ZH-CP-009 — selected clone3 flag-combination denial matrix
+
+The disposable task_alloc probe now tests clone3 with these valid flag
+combinations while the supervisor's one-shot permit is consumed:
+
+- no flags;
+- CLONE_VM;
+- CLONE_FS;
+- CLONE_FILES;
+- CLONE_SIGHAND | CLONE_VM;
+- CLONE_SYSVSEM.
+
+All six variants returned EPERM from the attached task_alloc hook in three
+consecutive fresh QEMU boots. A separate clone3 CLONE_PARENT call returned
+EINVAL during syscall validation before task_alloc; it is recorded as a
+pre-hook validation result and is not counted as a hook denial. Legacy clone
+with CLONE_PARENT remains a separate EPERM denial.
+
+The same three boots also passed numeric PID 300 reuse and the concurrent
+lookup/exit stress matrix (four rounds of 50,000 lookups per guest). Across
+these runs the concurrent observer recorded 3,187 marker hits, 596,813
+absent results, zero wrong values and zero unexpected errors.
+
+- Probe binary SHA256:
+  4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
+- Initramfs SHA256:
+  f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
+- Kernel Image SHA256 remains
+  1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- Exact serial captures and hashes are recorded under ZH-T031 in
+  checkpoints/TRYOUTS.md.
+
+This is selected clone3 coverage only. It does not exhaust all clone flags,
+namespace/credential combinations, task-creation entry points or allocation
+failure paths. ZH-015 remains PARTIAL; the probe remains separate from
+zero-core/src/seal.c.

@@ -328,3 +328,21 @@ A test execution and a security result are different claims. A missing prerequis
 - **Static checks:** strict static AArch64 build, GCC -fanalyzer, x86-64 -Werror compile-only, ASan/UBSan BTF inspect-only, inspect-only BTF mode and git diff --check passed.
 - **Verdict:** PASS for the bounded concurrent PIDFD/TASK_STORAGE lookup pattern during child exit/reaping on this exact kernel and guest setup. This does not establish exact task-storage memory reclamation timing or all task_free/exit interleavings. ZH-015 remains PARTIAL.
 - **Safety boundary:** all BPF map creation, verifier execution, LSM attachment and process tests occurred in disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.
+
+
+## ZH-T031 — clone3 flag-combination denial coverage (2026-12-19)
+
+- **Type:** disposable-kernel task_alloc hook coverage; not production integration.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, Canonical package 7.0.0-1017.21~24.04.1; QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Added valid clone3 variants:** no flags; CLONE_VM; CLONE_FS; CLONE_FILES; CLONE_SIGHAND|CLONE_VM; CLONE_SYSVSEM. Every variant was rejected with EPERM by the task_alloc hook when the supervisor had no available permit.
+- **Pre-hook validation case:** clone3 CLONE_PARENT returned EINVAL during syscall validation before task_alloc. It is explicitly recorded as a validation result, not a hook denial. Legacy clone CLONE_PARENT remains separately denied with EPERM.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed all six hook-relevant clone3 variants, the CLONE_PARENT prevalidation check, numeric PID 300 reuse, four concurrent lookup/exit stress rounds (50,000 lookups each), and the prior task_alloc/TASK_STORAGE matrix. No workqueue worker-creation warning was observed.
+- **Concurrent lookup totals across these three boots:** 3,187 marker hits, 596,813 absent results, zero wrong values and zero unexpected errors (600,000 lookups total).
+- **Probe binary SHA256:** 4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 c34b1586f0a9ac9e195e46eca984f9b51f09753ef77351fa4e2badb38bac6e8f; run 2 7e8bd31f19e62dd203a51487ee85e8d352f4c71c040ad108939b3200c8d84cd9; run 3 f285f49635f77238c0992b6b3e1ea3838fc005252f56de39fbe8fb1568c42563. Compressed with gzip -n -9: run 1 3148d506bd14875089edbcfe2f714d641e2bd19aaab9825e80fb10dde1ecca7f; run 2 7121fe32ce30543b78db0eec88e83be37afff16d1265ee3ba65e67b9dd7e482d; run 3 0bf52f1dcc740b78c6e8c83e4792d7e96f589528ce4dc489fb8de15a39e7fdd5.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-clone3-flags-run-{1,2,3}.serial.log.gz.
+- **Static checks:** strict static AArch64 build, GCC -fanalyzer, x86-64 -Werror compile-only, ASan/UBSan BTF inspect-only, inspect-only BTF mode and git diff --check passed.
+- **Verdict:** PASS for the selected clone3 flag combinations on this exact kernel and test path. This does not exhaust every clone3 flag, namespace/credential combination or kernel task-creation path. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier execution, LSM attachment and process tests occurred in disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.

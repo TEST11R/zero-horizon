@@ -1190,20 +1190,28 @@ static int zh_expect_clone3_denied(void)
 #ifdef SYS_clone3
     struct {
         uint64_t flags;
+        uint64_t exit_signal;
         const char *label;
     } variants[] = {
-        {0, "clone3"},
+        {0, SIGCHLD, "clone3"},
+        {CLONE_VM, SIGCHLD, "clone3 CLONE_VM"},
+        {CLONE_FS, SIGCHLD, "clone3 CLONE_FS"},
+        {CLONE_FILES, SIGCHLD, "clone3 CLONE_FILES"},
+        {CLONE_SIGHAND | CLONE_VM, SIGCHLD,
+         "clone3 CLONE_SIGHAND|CLONE_VM"},
+        {CLONE_SYSVSEM, SIGCHLD, "clone3 CLONE_SYSVSEM"},
     };
     for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
         struct clone_args args = {};
         args.flags = variants[i].flags;
-        args.exit_signal = SIGCHLD;
+        args.exit_signal = variants[i].exit_signal;
         errno = 0;
         long result = syscall(SYS_clone3, &args, sizeof(args));
         if (result == 0)
             _exit(91);
         if (result < 0 && errno == EPERM) {
-            printf("PASS: task_alloc denied %s without a permit\n", variants[i].label);
+            printf("PASS: task_alloc denied %s without a permit\n",
+                   variants[i].label);
             continue;
         }
         if (result > 0)
@@ -1212,7 +1220,24 @@ static int zh_expect_clone3_denied(void)
                 variants[i].label, result, errno, strerror(errno));
         return -1;
     }
-    return 0;
+
+    /* CLONE_PARENT is rejected by clone3 validation before task_alloc. */
+    struct clone_args parent_args = {};
+    parent_args.flags = CLONE_PARENT;
+    parent_args.exit_signal = SIGCHLD;
+    errno = 0;
+    long parent_result = syscall(SYS_clone3, &parent_args, sizeof(parent_args));
+    if (parent_result == 0)
+        _exit(92);
+    if (parent_result > 0)
+        waitpid((pid_t)parent_result, NULL, 0);
+    if (parent_result < 0 && errno == EINVAL) {
+        puts("PASS: clone3 CLONE_PARENT rejected by syscall validation before task_alloc (not counted as hook denial)");
+        return 0;
+    }
+    fprintf(stderr, "clone3 CLONE_PARENT expected pre-hook EINVAL, result=%ld errno=%d (%s)\n",
+            parent_result, errno, strerror(errno));
+    return -1;
 #else
     fprintf(stderr, "clone3 syscall number is unavailable in build headers\n");
     return -1;

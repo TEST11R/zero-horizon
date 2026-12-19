@@ -675,3 +675,33 @@ task_free/exit interleavings, exact backing-memory reclamation timing,
 failed-fork cleanup, every PID namespace variant or production lifecycle
 safety. The observer is a test process and does not establish authenticated
 production supervisor authority. ZH-015 remains PARTIAL.
+
+
+## 15. Selected clone3 flag-combination coverage — ZH-T031
+
+The task_alloc probe now exercises clone3 with no flags and with the following
+valid combinations: CLONE_VM, CLONE_FS, CLONE_FILES,
+CLONE_SIGHAND | CLONE_VM, and CLONE_SYSVSEM. With the supervisor's one-shot
+permit consumed, all six requests are denied with EPERM by the attached
+task_alloc hook.
+
+A separate clone3 CLONE_PARENT request returns EINVAL during syscall
+validation before task_alloc. This is a pre-hook validation result, not a
+hook denial. Legacy clone with CLONE_PARENT remains separately denied by the
+hook with EPERM.
+
+The selected matrix passed in three consecutive fresh QEMU TCG boots of the
+exact Oracle 7.0.0-1017.21~24.04.1 AArch64 kernel. The same runs also passed
+numeric PID 300 reuse and four concurrent lookup/exit stress rounds per
+guest. Across the three guests, the observer recorded 3,187 marker hits,
+596,813 absent results, zero wrong values and zero unexpected errors.
+Probe binary SHA256:
+4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
+Initramfs SHA256:
+f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
+Capture hashes and paths are recorded under ZH-T031 in
+checkpoints/TRYOUTS.md.
+
+This is selected flag coverage only. It does not establish denial for every
+clone3 flag, namespace/credential combination, clone failure path or other
+kernel task-creation entry point. ZH-015 remains PARTIAL.
