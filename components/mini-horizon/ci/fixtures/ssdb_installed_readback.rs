@@ -252,7 +252,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             AppResourceId, CapabilityDescriptor, CapabilityId, OperationId, ProviderDescriptor,
             ProviderId, SupportedVersions,
         },
-        local_runtime::LocalRuntime,
+        local_runtime::{LocalRuntime, RecoveredCheckedAdd},
         native_host::{HostCapacity, NativeHost},
         recovery::RecoveryPublication,
         tasks::{
@@ -883,36 +883,47 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     restarted
         .attach_installed_client(OTHER_MARKER, other_manifest.clone(), &other_pin)
         .unwrap();
+    let typed_request = |request, resource| RecoveredCheckedAdd {
+        resource,
+        idempotency: nz(request),
+        operands: CheckedAdd {
+            left: request,
+            right: 40,
+        },
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
     for request in [4, 5] {
-        let mut client = restarted
-            .client_for_recovered_installation(&other_manifest, OTHER_MARKER, &other_pin)
-            .unwrap();
-        let handle = client
-            .bind_resource(
-                BindRequest {
-                    capability: &capability,
-                    operation: &operation,
-                },
-                target.clone(),
-            )
-            .unwrap();
         assert!(matches!(
-            client.submit_for_resource(
-                &target,
-                handle,
-                nz(request),
-                CheckedAdd {
-                    left: request,
-                    right: 40
-                },
-                Instant::now() + Duration::from_secs(30),
+            restarted.submit_recovered_checked_add(
+                &other_manifest,
+                OTHER_MARKER,
+                &other_pin,
+                typed_request(request, &target),
             ),
             Err(TaskError::Conflict)
         ));
     }
+    assert!(matches!(
+        restarted.submit_recovered_checked_add(
+            &other_manifest,
+            OTHER_MARKER,
+            &pin,
+            typed_request(6, &target),
+        ),
+        Err(TaskError::Binding(BindingError::Client(
+            BootstrapError::Denied
+        )))
+    ));
+    let fresh = restarted
+        .submit_recovered_checked_add(
+            &other_manifest,
+            OTHER_MARKER,
+            &other_pin,
+            typed_request(6, &target),
+        )
+        .unwrap();
     assert_eq!(journal.writes.get(), 3);
     assert_eq!(journal.completed.get(), 2);
-    let fresh = submit(&mut restarted, &other_manifest, OTHER_MARKER, 6);
     let result = restarted
         .drive_recovered_installed_task(&other_manifest, OTHER_MARKER, &other_pin, &target, &fresh)
         .unwrap();

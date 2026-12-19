@@ -60,6 +60,15 @@ pub struct NativeCapturedExactSubmission<'a> {
     pub verified_file_identity: [u8; 32],
 }
 
+/// Typed checked addition for an installed app. The host resolves the
+/// resource and bounds the deadline before passing them to this interface.
+pub struct RecoveredCheckedAdd<'a> {
+    pub resource: &'a ResourceScope,
+    pub idempotency: NonZeroU64,
+    pub operands: CheckedAdd,
+    pub deadline: Instant,
+}
+
 pub struct LocalRuntime<'trust> {
     catalogues: Catalogues,
     clients: ApplicationClients,
@@ -747,6 +756,40 @@ impl<'trust> LocalRuntime<'trust> {
                     window.deadline,
                 )
             },
+        )
+    }
+
+    /// Admit only checked addition for a recovered installation. The app
+    /// cannot select a provider, binding, or a different operation here.
+    /// The returned ticket is queued; only the trusted host drives it.
+    pub fn submit_recovered_checked_add(
+        &mut self,
+        manifest: &Manifest,
+        evidence: &[u8],
+        expected: &RegistrationView,
+        request: RecoveredCheckedAdd<'_>,
+    ) -> Result<Ticket, TaskError> {
+        let mut client = self
+            .client_for_recovered_installation(manifest, evidence, expected)
+            .map_err(|error| TaskError::Binding(BindingError::Client(error)))?;
+        let capability =
+            CapabilityId::new("arcum.host.arithmetic").expect("valid built-in capability ID");
+        let operation = OperationId::new("checked-add").expect("valid built-in operation ID");
+        let binding = client
+            .bind_resource(
+                BindRequest {
+                    capability: &capability,
+                    operation: &operation,
+                },
+                request.resource.clone(),
+            )
+            .map_err(TaskError::Binding)?;
+        client.submit_for_resource(
+            request.resource,
+            binding,
+            request.idempotency,
+            request.operands,
+            request.deadline,
         )
     }
 
