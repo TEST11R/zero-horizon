@@ -1043,3 +1043,39 @@ The CP-032 parallel workstreams add three independently tested primitives:
 
 All three are included in the bulk integration branch and make test-portable.
 They are building blocks, not completed production controls.
+
+## 34. Production descendant admission through TASK_STORAGE — ZH-CP-034
+
+The production seal now creates a BTF-typed BPF_MAP_TYPE_TASK_STORAGE map
+and a shared generation/policy-bound group budget map. A sleepable
+bpf_lsm_task_alloc LSM program is loaded and attached as the 14th owned link.
+An enrolled active supervisor may create child tasks only while a shared
+64-token budget remains. The hook consumes each permit using bounded atomic
+compare/exchange and attaches a complete 32-byte workload record to the child
+before task allocation completes. Workload records carry zero spawn permits,
+so a child cannot create another task. Missing/inactive/invalid parent
+records, group mismatch, zero budget or storage failure deny the allocation.
+
+arcum_seal_add_pidfd() seeds an enrolled supervisor task record. The
+TASK_STORAGE and group budget maps are pinned and frozen against userspace
+updates during arm before sealed=1. Kernel BPF helpers continue writing
+child task-storage records after map freeze.
+
+The production ptrace, task_getpgid, task_getscheduler and task_kill guards
+now consult TASK_STORAGE, protecting descendants without a separate userspace
+PID registration call. The exact owner thread can terminate a tagged
+descendant with SIGTERM/SIGKILL, but a non-owner supervisor cannot. This
+closes the earlier gap where only processes enumerated in the initial PID map
+were subject to task protection.
+
+Three full-init and three full-arm fresh QEMU boots on exact Oracle
+7.0.0-1017 AArch64 passed. Each arm boot loaded/pinned 14 links, enrolled two
+supervisors, consumed the 64 shared permits, proved all 64 children could not
+fork, proved a second supervisor saw the same exhausted budget, hid descendant
+getpgid/ptrace and enforced owner-only descendant signals.
+
+Limitations remain: the CAS uses eight bounded retries and has not had a
+high-contention concurrent stress test; complete group transaction/restart
+semantics, signed supervisor lease integration, clone/task_free/exit/namespace
+coverage, measured-exec enforcement, recovery wiring, x86-64 runtime and
+independent security review remain open.

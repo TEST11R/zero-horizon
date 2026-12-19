@@ -116,8 +116,60 @@ if "kill_jumps_valid(ins, nk)" not in seal:
     raise SystemExit("FAIL: task_kill branch-target selfcheck missing")
 if seal.count('strstr(target, "bpf_link")') != 2 or seal.count('strstr(target, "bpf-link")') != 2:
     raise SystemExit("FAIL: x86/AArch64 foreign BPF-link FD discovery must accept both kernel spellings")
+# TASK_STORAGE group admission must be production-wired, not merely present in
+# the disposable prototype. Check the BTF map, hook, owner record, shared
+# atomic budget and descendant-aware guards together.
+for required in (
+    "#define SEAL_LINK_COUNT 14",
+    "static int load_seal_task_record_btf(void)",
+    "static int create_seal_task_storage_map(int btf_fd)",
+    "BPF_MAP_TYPE_TASK_STORAGE",
+    "static int create_seal_group_budget_map(void)",
+    "static int initialize_seal_group_budget(void)",
+    "static int build_task_alloc_prog(",
+    "btf_find_func(&btf, \"bpf_lsm_task_alloc\")",
+    'bpf_prog_load_lsm_flags(task_alloc_insns',
+    '"arcum_taskalloc", 1, BPF_F_SLEEPABLE',
+    'remember_link(g_task_alloc_link, "task-alloc-link")',
+    'seed_seal_task_storage(pidfd)',
+    'I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12)',
+    'SEAL_TASK_ROLE_WORKLOAD',
+    'I_ST_W(R10, -8, 0)',
+    'bpf_map_freeze(g_task_storage_fd)',
+    'bpf_map_freeze(g_group_budget_fd)',
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL TASK_STORAGE production integration missing {required}")
+guard_start = seal.find("static int build_task_guard(")
+guard_end = seal.find("static int build_ptrace_prog(", guard_start)
+kill_start = seal.find("static int build_kill_prog(")
+kill_end = seal.find("/* Return -EPERM once the sealed flag", kill_start)
+if guard_start < 0 or guard_end < 0 or kill_start < 0 or kill_end < 0:
+    raise SystemExit("FAIL TASK_STORAGE-aware task guards not found")
+if "BPF_FUNC_task_storage_get" not in seal[guard_start:guard_end]:
+    raise SystemExit("FAIL ptrace/task_getpgid guards do not consult TASK_STORAGE")
+if "BPF_FUNC_task_storage_get" not in seal[kill_start:kill_end]:
+    raise SystemExit("FAIL task_kill does not consult TASK_STORAGE descendants")
+init_start = seal.find("int arcum_seal_init(void)")
+arm_start = seal.find("int arcum_seal_arm(void)")
+if init_start < 0 or arm_start < 0:
+    raise SystemExit("FAIL production seal init/arm missing")
+init = seal[init_start:arm_start]
+if 'remember_link(g_task_alloc_link, "task-alloc-link")' not in init:
+    raise SystemExit("FAIL task_alloc link is not in owned-link revocation set")
+if 'bpf_obj_pin(g_task_storage_fd, "/sys/fs/bpf/arcum/task-storage")' not in init:
+    raise SystemExit("FAIL TASK_STORAGE map not pinned")
+if 'bpf_obj_pin(g_group_budget_fd, "/sys/fs/bpf/arcum/group-budget")' not in init:
+    raise SystemExit("FAIL group budget map not pinned")
+arm = seal[arm_start:]
+for map_name in ("g_task_storage_fd", "g_group_budget_fd"):
+    freeze = arm.find(f"bpf_map_freeze({map_name})")
+    publish = arm.find("bpf_map_update(g_sealed_fd, &sealed_key, &one, 0)")
+    if freeze < 0 or publish < 0 or freeze > publish:
+        raise SystemExit(f"FAIL {map_name} must be frozen before sealed=1")
+
 arm64 = seal[seal.find("#elif defined(__aarch64__)"):seal.find("#else\n/* Unsupported architectures")]
 for required in ("0xc00000b7u", "434", "438", "129", "130", "131", "424", "PR_SET_NO_NEW_PRIVS", "PTRACE_GETREGSET"):
     if required not in arm64:
         raise SystemExit(f"FAIL: AArch64 blindfold/revocation path missing {required}")
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; getattr/BTF, task_kill, and AArch64 blindfold checks pass")
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE group admission/descendant guards, getattr/BTF, task_kill, and AArch64 blindfold checks pass")
