@@ -18,6 +18,32 @@ pub enum Kind {
     HealthReply = 2,
 }
 
+/// A provider's claimed health only. Even Healthy is not qualification,
+/// package admission or permission to activate a provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Health {
+    Unhealthy,
+    Healthy,
+}
+
+impl Health {
+    fn from_body(body: &[u8]) -> Result<Self, WireError> {
+        match body {
+            [0] => Ok(Self::Unhealthy),
+            [1] => Ok(Self::Healthy),
+            _ => Err(WireError::Malformed),
+        }
+    }
+
+    pub fn encode_reply(self, request_id: NonZeroU64) -> Result<Vec<u8>, WireError> {
+        let status = match self {
+            Self::Unhealthy => 0,
+            Self::Healthy => 1,
+        };
+        encode(Kind::HealthReply, request_id, &[status])
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WireError {
     Malformed,
@@ -76,10 +102,10 @@ fn validate_body(kind: Kind, len: usize) -> Result<(), WireError> {
     if len > MAX_BODY_BYTES {
         return Err(WireError::TooLarge);
     }
-    if kind == Kind::HealthRequest && len != 0 {
-        return Err(WireError::Malformed);
+    match (kind, len) {
+        (Kind::HealthRequest, 0) | (Kind::HealthReply, 1) => Ok(()),
+        _ => Err(WireError::Malformed),
     }
-    Ok(())
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Frame<'_>, WireError> {
@@ -93,11 +119,17 @@ pub fn decode(bytes: &[u8]) -> Result<Frame<'_>, WireError> {
     if body.len() != header.body_bytes {
         return Err(WireError::Malformed);
     }
+    if header.kind == Kind::HealthReply {
+        Health::from_body(body)?;
+    }
     Ok(Frame { header, body })
 }
 
 pub fn encode(kind: Kind, request_id: NonZeroU64, body: &[u8]) -> Result<Vec<u8>, WireError> {
     validate_body(kind, body.len())?;
+    if kind == Kind::HealthReply {
+        Health::from_body(body)?;
+    }
     let mut out = Vec::with_capacity(HEADER_BYTES + body.len());
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&[VERSION, kind as u8, 0, 0]);
@@ -134,6 +166,12 @@ impl ReplyFence {
     }
 
     pub fn accept(&mut self, bytes: &[u8], now: Instant) -> Result<(), WireError> {
+        self.accept_health(bytes, now).map(|_| ())
+    }
+
+    /// Accept only a current, exact health reply, never an opaque status
+    /// string. The accepted observation still conveys no authority.
+    pub fn accept_health(&mut self, bytes: &[u8], now: Instant) -> Result<Health, WireError> {
         let (expected, deadline) = self.pending.ok_or(WireError::Unexpected)?;
         if now >= deadline {
             self.pending = None;
@@ -143,8 +181,9 @@ impl ReplyFence {
         if frame.header.kind != Kind::HealthReply || frame.header.request_id != expected {
             return Err(WireError::Unexpected);
         }
+        let health = Health::from_body(frame.body)?;
         self.pending = None;
-        Ok(())
+        Ok(health)
     }
 }
 
