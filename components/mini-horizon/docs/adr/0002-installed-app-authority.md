@@ -81,3 +81,37 @@ administrator status.
   disposable runner; record exact revision, binary digest, native epoch and
   each result. Do not substitute a file-only check or a second host
   instance for the required service restart or shared-host case.
+
+## Reuse decision for the standalone host connection
+
+- Arcum Auth at `92272950898602ae463ea1f7c25468e409ca6694`
+  provides the resource-audience check documented in its checkpoint 019.
+  It is useful for authenticating a correctly scoped app session. It is not
+  a per-app installation authority and does not supply recovery floors.
+- The [Terminal Bridge embedding](https://github.com/TEST11R/arcum-terminal-v4/blob/b45995463ec17f567d68cd4d84aff2538804fd4d/crates/arcum-control/src/native_v2_installed.rs)
+  and its [operator-installed application link](https://github.com/TEST11R/arcum-terminal-v4/blob/b45995463ec17f567d68cd4d84aff2538804fd4d/crates/arcum-store/src/ship_authority/v2_application_link.rs)
+  are useful references for exact installation readback. They are scoped
+  to Terminal's Ship authority and an in-process Bridge embedding, not a
+  standalone, app-neutral controller endpoint. Do not make Terminal or an
+  internal Bridge proof a required V2 dependency.
+- Keep [the shared local peer check](../../src/native_host/connected_peer.rs)
+  supplementary. If the controller is local, use it only on the fresh
+  connection handed to the host by the trusted supervisor, paired with the
+  controller service identity provisioned by the install owner. No app-supplied
+  path, provider health frame, or inherited group membership can select
+  or authenticate that controller.
+- Reuse the host's [readback contracts](../../src/install_approval.rs):
+  `InstallationApprovalReadback` for the current controller record and
+  `ControllerRecoveryFloorSource` for the independently protected recovery
+  floor. Produce fresh monotonic observations locally after authenticating
+  each response; never accept timestamps from request bytes or restamp a
+  cached record. The host limits record size, scope and time even after peer
+  verification. An expired or malformed response closes the failed attempt
+  rather than triggering a fallback service or alternate protocol.
+- Before wiring automatic startup: agree the install owner's controller
+  endpoint and credential custody, show that the host has read-only access
+  to only its approved scopes, prove restored controller state cannot
+  supply its own recovery floor, and run the positive and denial pilot cases.
+  No app-neutral controller service meeting those conditions was verified
+  in the pinned sources above; do not build a second authority simply to
+  make a health check pass.
