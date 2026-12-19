@@ -234,7 +234,77 @@ static const char *g_owned_pin[SEAL_LINK_MAX];
 static int g_nowned = 0;
 static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) */
 static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
-static pid_t g_last_protected_pid = -1;  /* also supports test harness protecting a child */
+#define SEAL_GROUP_MAX 64
+static pid_t g_protected_pids[SEAL_GROUP_MAX];
+static int g_protected_pidfds[SEAL_GROUP_MAX];
+static size_t g_protected_count;
+static int protected_pid_index(pid_t pid) {
+    for (size_t i = 0; i < g_protected_count; i++)
+        if (g_protected_pids[i] == pid) return (int)i;
+    return -1;
+}
+static int pidfd_alive(int pidfd);
+static int is_protected_pid(pid_t pid) {
+    int index = protected_pid_index(pid);
+    if (index < 0) return 0;
+    /* A dead pidfd must not exempt a newly reused numeric PID from revocation. */
+    if (pidfd_alive(g_protected_pidfds[index]) == 0) return 1;
+    return 0;
+}
+static int pidfd_read_target(int pidfd, pid_t *pid_out) {
+    if (pidfd < 0 || !pid_out || fcntl(pidfd, F_GETFD) < 0) return -1;
+    char path[96], buf[4096];
+    int n = snprintf(path, sizeof path, "/proc/self/fdinfo/%d", pidfd);
+    if (n <= 0 || (size_t)n >= sizeof path) { errno = EINVAL; return -1; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    ssize_t got;
+    do { got = read(fd, buf, sizeof buf - 1); } while (got < 0 && errno == EINTR);
+    int saved = errno;
+    if (close(fd) != 0) return -1;
+    if (got <= 0) { errno = got == 0 ? EINVAL : saved; return -1; }
+    buf[got] = 0;
+    char *line = buf;
+    while (line < buf + got) {
+        char *endline = strchr(line, '\n');
+        if (!endline) endline = buf + got;
+        if ((size_t)(endline - line) >= 4 && memcmp(line, "Pid:", 4) == 0) {
+            char *q = line + 4;
+            while (q < endline && (*q == ' ' || *q == '\t')) q++;
+            errno = 0;
+            char *end = NULL;
+            long value = strtol(q, &end, 10);
+            while (end && end < endline && (*end == ' ' || *end == '\t')) end++;
+            if (errno || !end || end != endline || value <= 0 || value > INT_MAX) {
+                errno = EINVAL;
+                return -1;
+            }
+            *pid_out = (pid_t)value;
+            return 0;
+        }
+        line = endline + (endline < buf + got);
+    }
+    errno = EINVAL;
+    return -1;
+}
+static int pidfd_alive(int pidfd) {
+#if defined(SYS_pidfd_send_signal)
+    return syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 ? 0 : -1;
+#elif defined(__NR_pidfd_send_signal)
+    return syscall(__NR_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 ? 0 : -1;
+#else
+    (void)pidfd; errno = ENOSYS; return -1;
+#endif
+}
+static int pidfd_open_target(pid_t pid) {
+#if defined(SYS_pidfd_open)
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#elif defined(__NR_pidfd_open)
+    return (int)syscall(__NR_pidfd_open, pid, 0);
+#else
+    (void)pid; errno = ENOSYS; return -1;
+#endif
+}
 
 /* ---- bpf(2) wrappers ---- */
 
@@ -1291,17 +1361,69 @@ int arcum_seal_init(void) {
     return 0;
 }
 
-int arcum_seal_add_pid(pid_t pid) {
-    if (g_pids_fd < 0) return -1;
-    uint32_t k = (uint32_t)pid;
-    uint8_t v = 1;
-    if (bpf_map_update(g_pids_fd, &k, &v, 0) != 0) {
-        fprintf(stderr, "arcum-seal: add pid %d: %s\n", (int)pid, strerror(errno));
+int arcum_seal_add_pidfd(int pidfd) {
+    uint64_t caller = 0;
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
         return -1;
     }
-    g_last_protected_pid = pid;
-    fprintf(stderr, "arcum-seal: protected pid %d\n", (int)pid);
+    uint32_t sealed = 0;
+    if (g_sealed_fd < 0 || bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 ||
+        sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_pids_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    pid_t pid = -1;
+    if (pidfd_read_target(pidfd, &pid) != 0 || pidfd_alive(pidfd) != 0)
+        return -1;
+    int existing = protected_pid_index(pid);
+    if (existing < 0 && g_protected_count >= SEAL_GROUP_MAX) {
+        errno = E2BIG;
+        return -1;
+    }
+    if (existing >= 0) {
+        if (pidfd_alive(g_protected_pidfds[existing]) == 0)
+            return 0; /* same live identity; PID reuse is not possible */
+        if (errno != ESRCH) return -1;
+    }
+    int retained = fcntl(pidfd, F_DUPFD_CLOEXEC, 3);
+    if (retained < 0) return -1;
+    uint32_t key = (uint32_t)pid;
+    uint8_t value = 1;
+    if (bpf_map_update(g_pids_fd, &key, &value, 0) != 0) {
+        int saved = errno;
+        (void)close(retained);
+        errno = saved;
+        fprintf(stderr, "arcum-seal: add pidfd target %d: %s\n",
+                (int)pid, strerror(errno));
+        return -1;
+    }
+    if (existing >= 0) {
+        (void)close(g_protected_pidfds[existing]);
+        g_protected_pidfds[existing] = retained;
+    } else {
+        g_protected_pids[g_protected_count] = pid;
+        g_protected_pidfds[g_protected_count] = retained;
+        g_protected_count++;
+    }
+    fprintf(stderr, "arcum-seal: protected group member pid=%d members=%zu\n",
+            (int)pid, g_protected_count);
     return 0;
+}
+int arcum_seal_add_pid(pid_t pid) {
+    if (pid <= 0) { errno = EINVAL; return -1; }
+    int pidfd = pidfd_open_target(pid);
+    if (pidfd < 0) return -1;
+    int rc = arcum_seal_add_pidfd(pidfd);
+    int saved = errno;
+    if (close(pidfd) != 0 && rc == 0) return -1;
+    errno = saved;
+    return rc;
 }
 
 /* Classic seccomp encodings. Do not use the eBPF BPF_* macros above.
@@ -1647,7 +1769,7 @@ static int revoke_foreign_bpf_links(void) {
         long pidv = strtol(ent->d_name, &end, 10);
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
-        if (pid == self || pid == g_last_protected_pid) continue;
+        if (pid == self || is_protected_pid(pid)) continue;
         int fds[16];
         int n = 0;
         if (collect_bpf_fds(pid, fds, 16, &n) != 0) {
@@ -1954,7 +2076,7 @@ static int revoke_foreign_bpf_links(void) {
         long pidv = strtol(ent->d_name, &end, 10);
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
-        if (pid == self || pid == g_last_protected_pid) continue;
+        if (pid == self || is_protected_pid(pid)) continue;
         int fds[16], n = 0;
         if (collect_bpf_fds(pid, fds, 16, &n) != 0) { closedir(proc); return -1; }
         if (n == 0) continue;
@@ -2032,7 +2154,7 @@ int arcum_seal_arm(void) {
     uint64_t current_owner;
     if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_owner_tid_fd < 0 ||
         g_nowned != SEAL_LINK_COUNT ||
-        g_ptrace_link < 0 || g_kill_link < 0 || g_last_protected_pid <= 0) {
+        g_ptrace_link < 0 || g_kill_link < 0 || g_protected_count == 0) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
         return -1;
     }
@@ -2041,31 +2163,43 @@ int arcum_seal_arm(void) {
         fprintf(stderr, "arcum-seal: arm must run on the original owner thread\n");
         return -1;
     }
+    const uint32_t sealed_key = 0, one = 1;
+    uint8_t pid_val = 0;
+    uint32_t sealed_val = 0;
+    /* Verify every enrolled member before installing seccomp blindfolds:
+     * the owner still needs pidfd_send_signal(0) for this preflight. */
+    for (size_t i = 0; i < g_protected_count; i++) {
+        uint32_t pid_key = (uint32_t)g_protected_pids[i];
+        pid_val = 0;
+        if (pidfd_alive(g_protected_pidfds[i]) != 0 ||
+            bpf_map_lookup(g_pids_fd, &pid_key, &pid_val) != 0 || pid_val != 1) {
+            fprintf(stderr, "arcum-seal: group member %zu failed pidfd/map preflight\n", i);
+            return -1;
+        }
+    }
     /* Revoke pre-held link fds and blind pidfd_open before sealed=1.
      * A failure here leaves the flag at 0. */
     if (revoke_foreign_bpf_links() != 0) return -1;
     if (blindfold_existing_tasks() != 0) return -1;
-    if (install_pidfd_blindfold() != 0) return -1;
-    const uint32_t sealed_key = 0, one = 1;
-    const uint32_t pid_key = (uint32_t)g_last_protected_pid;
-    uint8_t pid_val = 0;
-    uint32_t sealed_val = 0;
-
-    /* The protected PID set is complete before publishing sealed=1.
-     * User-space map updates must become impossible before key release. */
-    if (bpf_map_lookup(g_pids_fd, &pid_key, &pid_val) != 0 ||
-        pid_val != 1) {
-        fprintf(stderr, "arcum-seal: missing protected target pid\n");
-        return -1;
+    for (size_t i = 0; i < g_protected_count; i++) {
+        if (pidfd_alive(g_protected_pidfds[i]) != 0) {
+            fprintf(stderr, "arcum-seal: group member %zu exited during arm preflight\\n", i);
+            return -1;
+        }
     }
+    if (install_pidfd_blindfold() != 0) return -1;
     if (bpf_map_freeze(g_pids_fd) != 0) {
         fprintf(stderr, "arcum-seal: freeze pids map: %s\n", strerror(errno));
         return -1;
     }
-    if (bpf_map_update(g_pids_fd, &pid_key, &pid_val, 0) == 0 ||
-        errno != EPERM) {
-        fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
-        return -1;
+    {
+        uint32_t probe_key = (uint32_t)g_protected_pids[0];
+        uint8_t probe_value = 1;
+        if (bpf_map_update(g_pids_fd, &probe_key, &probe_value, 0) == 0 ||
+            errno != EPERM) {
+            fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
+            return -1;
+        }
     }
 
     if (bpf_map_freeze(g_owner_fd) != 0) {

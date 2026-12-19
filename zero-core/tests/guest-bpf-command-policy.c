@@ -338,7 +338,57 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "FAIL owner lost link fd %d before arm\n", link_fds[i]); return 1;
             }
         }
-        if (arcum_seal_add_pid(protected) != 0) { perror("arcum_seal_add_pid"); return 1; }
+        /* A pidfd that refers to an already reaped task must not be
+         * admitted as a fresh member, even if the numeric PID is recycled. */
+        int stale_gate[2];
+        if (pipe(stale_gate) != 0) { perror("stale pidfd pipe"); return 1; }
+        pid_t stale = fork();
+        if (stale < 0) { perror("fork stale target"); return 1; }
+        if (stale == 0) {
+            close(stale_gate[1]);
+            char byte;
+            ssize_t got = read(stale_gate[0], &byte, 1);
+            (void)got;
+            _exit(0);
+        }
+        close(stale_gate[0]);
+        int stale_pidfd = (int)syscall(SYS_pidfd_open, stale, 0);
+        if (stale_pidfd < 0) { perror("open stale candidate pidfd"); return 1; }
+        if (write(stale_gate[1], "x", 1) != 1) { perror("release stale child"); return 1; }
+        int stale_status = 0;
+        if (waitpid(stale, &stale_status, 0) != stale || !WIFEXITED(stale_status)) {
+            fprintf(stderr, "FAIL stale candidate child did not exit"); return 1;
+        }
+        errno = 0;
+        if (arcum_seal_add_pidfd(stale_pidfd) == 0 ||
+            (errno != EINVAL && errno != ESRCH)) {
+            fprintf(stderr, "FAIL reaped pidfd was admitted errno=%d", errno); return 1;
+        }
+        close(stale_pidfd);
+        close(stale_gate[1]);
+
+        /* Register two protected members before arm. This exercises the
+         * bounded group path, not merely the compatibility single-PID API. */
+        int second_gate[2];
+        if (pipe(second_gate) != 0) { perror("second protected pipe"); return 1; }
+        pid_t protected2 = fork();
+        if (protected2 < 0) { perror("fork second protected"); return 1; }
+        if (protected2 == 0) {
+            close(second_gate[1]);
+            signal(SIGTERM, SIG_IGN);
+            char byte;
+            ssize_t got = read(second_gate[0], &byte, 1);
+            (void)got;
+            _exit(0);
+        }
+        close(second_gate[0]);
+        int protected2_pidfd = (int)syscall(SYS_pidfd_open, protected2, 0);
+        if (protected2_pidfd < 0) { perror("second protected pidfd"); return 1; }
+        if (arcum_seal_add_pid(protected) != 0 ||
+            arcum_seal_add_pidfd(protected2_pidfd) != 0) {
+            perror("register protected group members"); return 1;
+        }
+        close(protected2_pidfd);
         if (arcum_seal_arm() != 0) { perror("arcum_seal_arm AArch64"); return 1; }
         uint32_t sealed = 0;
         if (arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 1) {
@@ -421,9 +471,15 @@ int main(int argc, char **argv) {
         if (waitpid(protected, &status, 0) != protected || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
             fprintf(stderr, "FAIL protected child was not reaped after owner SIGKILL\n"); return 1;
         }
+        if (kill(protected2, SIGKILL) != 0 ||
+            waitpid(protected2, &status, 0) != protected2 ||
+            !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL second protected group member was not retained/reaped\n"); return 1;
+        }
+        close(second_gate[1]);
         close(protected_gate[1]); close(foreign_gate[1]); close(foreign_result[0]);
-        puts("PASS AArch64 arm: 13-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
-        puts("ZH031_AARCH64_FULL_ARM_PASS");
+        puts("PASS AArch64 two-member group arm and stale-pidfd rejection: 13-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
+        puts("ZH032_AARCH64_TWO_MEMBER_GROUP_PASS");
         return 0;
     }
 
