@@ -16,6 +16,7 @@
 #include <sys/ptrace.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 #ifndef SYS_clone3
 #define SYS_clone3 435
 #endif
@@ -537,6 +538,155 @@ static int test_nonowner_all_commands(int seeded_map) {
     return 0;
 }
 
+
+static int supervisor_lease_expiry_guest_test(void) {
+    int request[2] = {-1, -1}, result[2] = {-1, -1};
+    if (arcum_seal_init() != 0) {
+        perror("lease-expiry arcum_seal_init");
+        return 1;
+    }
+    if (pipe(request) != 0 || pipe(result) != 0) {
+        perror("lease-expiry pipe");
+        return 1;
+    }
+    pid_t supervisor = fork();
+    if (supervisor < 0) {
+        perror("lease-expiry fork supervisor");
+        return 1;
+    }
+    if (supervisor == 0) {
+        close(request[1]);
+        close(result[0]);
+        for (;;) {
+            char command = 0;
+            ssize_t got;
+            do { got = read(request[0], &command, 1); }
+            while (got < 0 && errno == EINTR);
+            if (got != 1) _exit(80);
+
+            char outcome = 'F';
+            errno = 0;
+            pid_t child = fork();
+            if (command == 'b') {
+                if (child > 0) {
+                    int status = 0;
+                    if (waitpid(child, &status, 0) == child &&
+                        WIFEXITED(status) && WEXITSTATUS(status) == 0)
+                        outcome = 'A';
+                } else if (child == 0) {
+                    _exit(descendant_fork_is_denied() == 0 ? 0 : 1);
+                }
+            } else if (command == 'e') {
+                if (child < 0 && errno == EPERM) {
+                    outcome = 'D';
+                } else if (child == 0) {
+                    _exit(81);
+                } else if (child > 0) {
+                    int status = 0;
+                    (void)kill(child, SIGKILL);
+                    (void)waitpid(child, &status, 0);
+                }
+            }
+            ssize_t wrote;
+            do { wrote = write(result[1], &outcome, 1); }
+            while (wrote < 0 && errno == EINTR);
+            if (wrote != 1) _exit(82);
+        }
+    }
+
+    close(request[0]);
+    close(result[1]);
+    int pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("lease-expiry enroll supervisor");
+        if (pidfd >= 0) close(pidfd);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    close(pidfd);
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("lease-expiry clock");
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t test_ttl_ns = UINT64_C(2000000000);
+    if (now_ns > UINT64_MAX - test_ttl_ns) {
+        fprintf(stderr, "FAIL lease-expiry deadline overflow\n");
+        return 1;
+    }
+    const uint64_t expiry_ns = now_ns + test_ttl_ns;
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0x6d, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        perror("lease-expiry authorize/arm");
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        explicit_bzero(proof, sizeof proof);
+        return 1;
+    }
+    explicit_bzero(proof, sizeof proof);
+
+    char command = 'b', outcome = 0;
+    if (write(request[1], &command, 1) != 1 ||
+        read(result[0], &outcome, 1) != 1 || outcome != 'A') {
+        fprintf(stderr, "FAIL supervisor spawn was not admitted before lease deadline outcome=%c errno=%d\n",
+                outcome, errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
+    /* Wait until strictly after the kernel monotonic expiry boundary. */
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("lease-expiry wait clock");
+            return 1;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        uint64_t remaining = expiry_ns + UINT64_C(50000000) - current;
+        struct timespec pause = {
+            .tv_sec = (time_t)(remaining / UINT64_C(1000000000)),
+            .tv_nsec = (long)(remaining % UINT64_C(1000000000)),
+        };
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    command = 'e';
+    outcome = 0;
+    if (write(request[1], &command, 1) != 1 ||
+        read(result[0], &outcome, 1) != 1 || outcome != 'D') {
+        fprintf(stderr, "FAIL expired supervisor spawned a new child outcome=%c errno=%d\n",
+                outcome, errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    close(request[1]);
+    close(result[0]);
+    int status = 0;
+    if (waitpid(supervisor, &status, 0) != supervisor ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 80) {
+        fprintf(stderr, "FAIL lease-expiry supervisor EOF cleanup status=%d errno=%d\n",
+                status, errno);
+        return 1;
+    }
+    puts("PASS TASK_STORAGE supervisor lease expiry: spawn allowed before deadline, descendant spawn denied at/after monotonic expiry");
+    puts("ZH053_SUPERVISOR_LEASE_EXPIRY_PASS");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -548,6 +698,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL arcum_seal_selfcheck\n"); return 1;
     }
     puts("PASS production seal selfcheck: BTF offsets, ptrace/kill branches, socket-filter and frozen-map checks");
+
+    if (argc > 1 && strcmp(argv[1], "--lease-expiry") == 0) {
+        return supervisor_lease_expiry_guest_test();
+    }
 
     if (argc > 1 && strcmp(argv[1], "--arm-success") == 0) {
         int protected_gate[2], foreign_gate[2], foreign_result[2];
@@ -743,9 +897,9 @@ int main(int argc, char **argv) {
         uint64_t protected2_lease = ((uint64_t)(uint32_t)protected2 << 32) |
                                     (uint32_t)protected2;
         if (arcum_seal_authorize_supervisor(protected_lease, 1,
-                                            test_lease_digest) != 0 ||
+                                            UINT64_MAX, test_lease_digest) != 0 ||
             arcum_seal_authorize_supervisor(protected2_lease, 1,
-                                            test_lease_digest) != 0) {
+                                            UINT64_MAX, test_lease_digest) != 0) {
             perror("authorize protected group supervisors"); return 1;
         }
         memset(test_lease_digest, 0, sizeof test_lease_digest);

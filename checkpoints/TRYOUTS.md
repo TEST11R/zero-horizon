@@ -806,3 +806,14 @@ A test execution and a security result are different claims. A missing prerequis
 - Confirmed Zero Core CP-047 implementation/evidence remains the latest security source slice: all build/portable tests and x86 compile passed; 3/3 fresh AArch64 QEMU TCG LOCK boots pass. CP-048/049 changes are documentation/status only.
 - Reconciled prior provider and SSDB evidence: Bubblewrap/isolated-peer and disposable live SSDB fixture passes exist on eligible local Linux; this does not close production provider activation, designated-host confinement, canonical witness custody or managed V2/SSDB restart.
 - Updated top-level remaining-work plan and milestone states. ZH-015 remains PARTIAL; ZH-004 is BLOCKED; ADR-0001 remains PROPOSED. No source-security milestone was closed.
+
+
+## ZH-T068 — signed supervisor expiry and absolute receive deadline — 2026-12-20
+
+- Owner-signed supervisor session transcript v2 binds a fixed 24-hour TTL. Broker derives an overflow-checked CLOCK_MONOTONIC deadline after signature verification and passes it to TASK_STORAGE supervisor admission.
+- TASK_STORAGE is 48-byte BTF described. BPF task_alloc checks bpf_ktime_get_ns() against the parent expiry, refreshes TASK_STORAGE after the helper invalidates map-value pointers, verifies the exact deadline and inherits it into child workload records.
+- Broker checks lease validity around command handling and uses an absolute-deadline AF_UNIX encrypted-frame reader for both idle and partial frames. Idle expired reads fail immediately; partial input cannot extend the frame deadline.
+- Portable suite, supervisor lease unit/handshake boundary tests, channel-socket deadline tests, broker/owner builds, guest builds and production BPF custody checker: PASS.
+- Final AArch64 QEMU TCG guest matrix: full-seal-init 3/3; arm-success 3/3; lease-expiry 3/3; signed-manifest broker/owner 3/3. Every broker/owner run also passed same-channel post-LOCK PUT denial and ended GATED/sealed/key_held=0.
+- Evidence: zero-core/tests/results/zh053-supervisor-lease-expiry-20261220/.
+- Limits: only new child/task creation is denied after fixed expiry. Existing descendants are not proactively killed/reaped; no lease renewal or dynamic frozen TASK_STORAGE revocation. Host anti-rollback, physical power-loss, normal outer runtime, native x86 and independent review remain open.

@@ -11,10 +11,13 @@
  */
 #include "arcum.h"
 #include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ARCUM_WIRE_HDR 13u
@@ -41,6 +44,64 @@ static int recv_exact(int fd, uint8_t *p, size_t n) {
             return -1;
         }
         if (got == 0) return -1;
+        p += (size_t)got;
+        n -= (size_t)got;
+    }
+    return 0;
+}
+
+static int monotonic_now_ns(uint64_t *out) {
+    struct timespec ts;
+    if (!out || clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return -1;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L ||
+        (uint64_t)ts.tv_sec >
+            (UINT64_MAX - (uint64_t)ts.tv_nsec) / UINT64_C(1000000000)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    *out = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+    return 0;
+}
+
+/* poll + MSG_DONTWAIT prevents an idle or deliberately fragmented peer from
+ * holding a lease past its absolute deadline. Recompute remaining time after
+ * EINTR and every partial read; the header and encrypted body share one clock. */
+static int recv_exact_until(int fd, uint8_t *p, size_t n, uint64_t deadline_ns) {
+    while (n) {
+        uint64_t now_ns = 0;
+        if (monotonic_now_ns(&now_ns) != 0)
+            return -1;
+        if (now_ns >= deadline_ns) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        uint64_t remaining_ns = deadline_ns - now_ns;
+        uint64_t wait_ms = remaining_ns / UINT64_C(1000000) +
+                           (remaining_ns % UINT64_C(1000000) != 0);
+        int timeout_ms = wait_ms > INT_MAX ? INT_MAX : (int)wait_ms;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int ready = poll(&pfd, 1, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (ready == 0)
+            continue;
+        if (pfd.revents & POLLNVAL) {
+            errno = EBADF;
+            return -1;
+        }
+        ssize_t got = recv(fd, p, n, MSG_DONTWAIT);
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            return -1;
+        }
+        if (got == 0) {
+            errno = ECONNRESET;
+            return -1;
+        }
         p += (size_t)got;
         n -= (size_t)got;
     }
@@ -110,6 +171,51 @@ int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
     if (!ok) {
         arcum_channel_clear(s);
         if (written) *written = 0;
+        return -1;
+    }
+    return 0;
+}
+
+
+/* Production supervisor channel variant: the complete encrypted frame must
+ * arrive before the signed supervisor lease deadline. On timeout or any
+ * framing/AEAD error, destroy channel state; caller closes the socket. */
+int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,
+                                    uint8_t *plain, size_t capacity,
+                                    size_t *written, uint64_t deadline_ns) {
+    if (written) *written = 0;
+    if (!s) return -1;
+    if (fd < 0 || !s->initialized || !plain || !written || deadline_ns == 0) {
+        arcum_channel_clear(s);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t header[ARCUM_WIRE_HDR];
+    if (recv_exact_until(fd, header, sizeof header, deadline_ns) != 0) {
+        arcum_channel_clear(s);
+        return -1;
+    }
+    uint32_t n = read_be32(header + 9);
+    if (n > ARCUM_CHANNEL_MAX_PLAIN || (size_t)n > capacity) {
+        arcum_channel_clear(s);
+        errno = EMSGSIZE;
+        return -1;
+    }
+    const size_t total = ARCUM_WIRE_HDR + (size_t)n + ARCUM_WIRE_TAG;
+    uint8_t *frame = malloc(total);
+    if (!frame) {
+        arcum_channel_clear(s);
+        return -1;
+    }
+    memcpy(frame, header, sizeof header);
+    int ok = recv_exact_until(fd, frame + ARCUM_WIRE_HDR,
+                              (size_t)n + ARCUM_WIRE_TAG, deadline_ns) == 0 &&
+             arcum_channel_open(s, frame, total, plain, capacity, written) == 0;
+    arcum_cleanse(frame, total);
+    free(frame);
+    if (!ok) {
+        arcum_channel_clear(s);
+        *written = 0;
         return -1;
     }
     return 0;

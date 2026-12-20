@@ -49,6 +49,7 @@
 #include <sys/uio.h>
 #endif
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Inline <linux/bpf.h> constants we need beyond what probe.c uses. */
@@ -80,6 +81,9 @@
 #endif
 #ifndef BPF_LOCAL_STORAGE_GET_F_CREATE
 #define BPF_LOCAL_STORAGE_GET_F_CREATE 1
+#endif
+#ifndef BPF_FUNC_ktime_get_ns
+#define BPF_FUNC_ktime_get_ns 5
 #endif
 #ifndef BPF_FUNC_task_storage_get
 #define BPF_FUNC_task_storage_get 156
@@ -239,6 +243,7 @@ struct bpf_raw_insn {
 #define I_JNE32_IMM(r, i, o) INSN(0x56, (r), 0, (o), (i))
 #define I_JEQ_REG(d, s, o) INSN(0x1d, (d), (s), (o), 0)
 #define I_JNE_REG(d, s, o) INSN(0x5d, (d), (s), (o), 0)
+#define I_JGE_REG(d, s, o) INSN(0x3d, (d), (s), (o), 0)
 #define I_RSH64_IMM(d, i)  INSN(0x77, (d), 0, 0, (i))
 #define I_LSH64_IMM(d, i)  INSN(0x67, (d), 0, 0, (i))
 #define I_OR64_REG(d, s)   INSN(0x4f, (d), (s), 0, 0)
@@ -299,6 +304,7 @@ struct seal_task_record {
     uint32_t spawn_permit;
     uint32_t policy_id;
     uint64_t lease_cookie;
+    uint64_t lease_expires_ns;
 };
 struct seal_group_budget_record {
     uint64_t generation;
@@ -326,9 +332,10 @@ _Static_assert(offsetof(struct arcum_exec_measurement, uid) == 36,
                "measured exec uid offset");
 #define SEAL_EXEC_MAX 64
 
-_Static_assert(sizeof(struct seal_task_record) == 40, "task storage record ABI");
+_Static_assert(sizeof(struct seal_task_record) == 48, "task storage record ABI");
 _Static_assert(offsetof(struct seal_task_record, spawn_permit) == 24, "spawn permit BTF offset");
 _Static_assert(offsetof(struct seal_task_record, lease_cookie) == 32, "lease cookie BTF offset");
+_Static_assert(offsetof(struct seal_task_record, lease_expires_ns) == 40, "lease expiry BTF offset");
 _Static_assert(sizeof(struct seal_group_budget_record) == 16, "group budget ABI");
 static int protected_pid_index(pid_t pid) {
     for (size_t i = 0; i < g_protected_count; i++)
@@ -439,10 +446,10 @@ static int bpf_map_delete(int fd, const void *key);
 static int load_seal_task_record_btf(void) {
     static const char strings[] =
         "\0u32\0u64\0seal_task_record\0group_id\0generation\0"
-        "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0";
+        "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0lease_expires_ns\0";
     enum { N_U32=1, N_U64=5, N_RECORD=9, N_GROUP=26,
            N_GENERATION=35, N_ROLE=46, N_STATE=51, N_PERMIT=67,
-           N_POLICY=80, N_LEASE=90 };
+           N_POLICY=80, N_LEASE=90, N_EXPIRES=103 };
     struct {
         struct btf_header header;
         struct btf_type_s u32_type;
@@ -450,29 +457,29 @@ static int load_seal_task_record_btf(void) {
         struct btf_type_s u64_type;
         uint32_t u64_data;
         struct btf_type_s record_type;
-        struct btf_member_s members[7];
+        struct btf_member_s members[8];
         char strings[sizeof(strings)];
     } __attribute__((packed)) btf = {
         .header = {
             .magic=BTF_MAGIC, .version=1, .hdr_len=sizeof(struct btf_header),
             .type_off=0,
-            .type_len=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+7*sizeof(struct btf_member_s),
-            .str_off=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+7*sizeof(struct btf_member_s),
+            .type_len=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+8*sizeof(struct btf_member_s),
+            .str_off=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+8*sizeof(struct btf_member_s),
             .str_len=sizeof(strings),
         },
         .u32_type={.name_off=N_U32,.info=(1U<<24),.size=4},
         .u32_data=(1U<<24)|32U,
         .u64_type={.name_off=N_U64,.info=(1U<<24),.size=8},
         .u64_data=64U,
-        .record_type={.name_off=N_RECORD,.info=(4U<<24)|7U,.size=sizeof(struct seal_task_record)},
+        .record_type={.name_off=N_RECORD,.info=(4U<<24)|8U,.size=sizeof(struct seal_task_record)},
         .members={
             {N_GROUP,2U,0},{N_GENERATION,2U,64},
             {N_ROLE,1U,128},{N_STATE,1U,160},
             {N_PERMIT,1U,192},{N_POLICY,1U,224},
-            {N_LEASE,2U,256},
+            {N_LEASE,2U,256},{N_EXPIRES,2U,320},
         },
         .strings="\0u32\0u64\0seal_task_record\0group_id\0generation\0"
-                 "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0",
+                 "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0lease_expires_ns\0",
     };
     static char log[65536];
     struct {
@@ -608,6 +615,7 @@ static int seed_seal_task_storage(int pidfd) {
         .spawn_permit = 0,
         .policy_id = g_task_policy_id,
         .lease_cookie = 0,
+        .lease_expires_ns = 0,
     };
     return bpf_map_update(g_task_storage_fd, &pidfd, &record, 0);
 }
@@ -889,12 +897,12 @@ static void btf_free(struct btf_blob *b) {
 static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
                                  int task_map_fd, int group_map_fd) {
     int n = 0;
-    int deny_jumps[12], deny_n = 0;
+    int deny_jumps[16], deny_n = 0;
     int zero_jumps[8], zero_n = 0;
     int child_jumps[8], child_n = 0;
     int no_record_jump = -1, retry_jump = -1, alloc_fail_jump = -1;
 #define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
-#define DENY_JUMP(x) do { if (deny_n >= 12) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
+#define DENY_JUMP(x) do { if (deny_n >= 16) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
 #define ZERO_JUMP(x) do { if (zero_n >= 8) { errno=E2BIG; return -1; } zero_jumps[zero_n++]=n; EMIT(x); } while (0)
 #define CHILD_JUMP(x) do { if (child_n >= 8) { errno=E2BIG; return -1; } child_jumps[child_n++]=n; EMIT(x); } while (0)
     EMIT(I_MOV64_REG(R8, R1));                         /* LSM ctx */
@@ -908,7 +916,23 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     EMIT(I_CALL(BPF_FUNC_task_storage_get));
     no_record_jump = n;
     EMIT(I_JEQ_IMM(R0, 0, 0));                         /* untracked parent */
-    EMIT(I_MOV64_REG(R6, R0));                         /* parent task record */
+    EMIT(I_MOV64_REG(R6, R0));                         /* first parent record */
+    EMIT(I_LDX_DW(R9, R6, 40));
+    DENY_JUMP(I_JEQ_IMM(R9, 0, 0));                    /* finite lease deadline */
+    EMIT(I_CALL(BPF_FUNC_ktime_get_ns));
+    DENY_JUMP(I_JGE_REG(R0, R9, 0));                   /* expired supervisor lease */
+
+    /* Helpers invalidate map-value pointers. Re-fetch the parent record after
+     * the clock helper before inspecting fields or spending shared capacity. */
+    EMIT(I_CALL(BPF_FUNC_get_current_task_btf));
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_IMM(R3, 0));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(BPF_FUNC_task_storage_get));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* record disappeared */
+    EMIT(I_MOV64_REG(R6, R0));                         /* refreshed parent record */
     EMIT(I_LDX_DW(R0, R6, 0));
     DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* nonzero group id */
     EMIT(I_LDX_DW(R0, R6, 8));
@@ -937,6 +961,8 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     DENY_JUMP(I_JNE_REG(R0, R1, 0));                   /* policy match */
     EMIT(I_LDX_DW(R0, R6, 32));
     DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* verified owner lease */
+    EMIT(I_LDX_DW(R0, R6, 40));
+    DENY_JUMP(I_JNE_REG(R0, R9, 0));                   /* exact deadline survived helper refresh */
 
     /* Spend one shared permit using bounded compare/exchange retries. */
     for (int attempt = 0; attempt < 8; attempt++) {
@@ -951,23 +977,25 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     retry_jump = n;
     EMIT(I_JA(0));                                     /* retry exhaustion -> deny */
     int child_label = n;
-    /* Build every byte of the typed 40-byte child record on stack. */
+    /* Build every byte of the typed 48-byte child record on stack. */
     EMIT(I_LDX_DW(R0, R6, 0));
-    EMIT(I_STX_DW(R10, R0, -40));                     /* group_id */
+    EMIT(I_STX_DW(R10, R0, -48));                     /* group_id */
     EMIT(I_LDX_DW(R0, R6, 8));
-    EMIT(I_STX_DW(R10, R0, -32));                     /* generation */
-    EMIT(I_ST_W(R10, -24, SEAL_TASK_ROLE_WORKLOAD));
-    EMIT(I_ST_W(R10, -20, SEAL_TASK_LIFECYCLE_ACTIVE));
-    EMIT(I_ST_W(R10, -16, 0));                        /* descendants cannot spawn */
+    EMIT(I_STX_DW(R10, R0, -40));                     /* generation */
+    EMIT(I_ST_W(R10, -32, SEAL_TASK_ROLE_WORKLOAD));
+    EMIT(I_ST_W(R10, -28, SEAL_TASK_LIFECYCLE_ACTIVE));
+    EMIT(I_ST_W(R10, -24, 0));                        /* descendants cannot spawn */
     EMIT(I_LDX_W(R0, R6, 28));
-    EMIT(I_STX_W(R10, R0, -12));                      /* policy_id */
+    EMIT(I_STX_W(R10, R0, -20));                      /* policy_id */
     EMIT(I_LDX_DW(R0, R6, 32));
-    EMIT(I_STX_DW(R10, R0, -8));                      /* inherited owner lease */
+    EMIT(I_STX_DW(R10, R0, -16));                     /* inherited owner lease */
+    EMIT(I_LDX_DW(R0, R6, 40));
+    EMIT(I_STX_DW(R10, R0, -8));                      /* inherited expiry */
     EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
     EMIT(I_LD_MAP_FD_HI());
     EMIT(I_MOV64_REG(R2, R7));                        /* child task */
     EMIT(I_MOV64_REG(R3, R10));
-    EMIT(I_ADD64_IMM(R3, -40));
+    EMIT(I_ADD64_IMM(R3, -48));
     EMIT(I_MOV64_IMM(R4, BPF_LOCAL_STORAGE_GET_F_CREATE));
     EMIT(I_CALL(BPF_FUNC_task_storage_get));
     alloc_fail_jump = n;
@@ -1796,8 +1824,8 @@ int arcum_seal_init(void) {
     /* Sleepable task_alloc hook atomically consumes shared group capacity and
      * writes a typed child record before the task becomes runnable. */
     {
-        struct bpf_raw_insn task_alloc_insns[128];
-        int task_alloc_n = build_task_alloc_prog(task_alloc_insns, 128,
+        struct bpf_raw_insn task_alloc_insns[192];
+        int task_alloc_n = build_task_alloc_prog(task_alloc_insns, 192,
                                                   g_task_storage_fd,
                                                   g_group_budget_fd);
         if (task_alloc_n < 0) return -1;
@@ -2229,6 +2257,7 @@ int arcum_seal_add_pid(pid_t pid) {
 
 int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
                                     uint64_t generation,
+                                    uint64_t lease_expires_ns,
                                     const uint8_t proof_digest[32]) {
     uint64_t caller = 0;
     if (!proof_digest || current_pid_tgid(&caller) != 0 ||
@@ -2238,7 +2267,19 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
     }
     pid_t pid = (pid_t)(uint32_t)(subject_pid_tgid >> 32);
     pid_t tid = (pid_t)(uint32_t)subject_pid_tgid;
+    struct timespec now_ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0 ||
+        now_ts.tv_sec < 0 || now_ts.tv_nsec < 0 ||
+        now_ts.tv_nsec >= 1000000000L ||
+        (uint64_t)now_ts.tv_sec >
+            (UINT64_MAX - (uint64_t)now_ts.tv_nsec) / UINT64_C(1000000000)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    uint64_t now_ns = (uint64_t)now_ts.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now_ts.tv_nsec;
     if (pid <= 0 || tid != pid || generation == 0 ||
+        lease_expires_ns == 0 || lease_expires_ns <= now_ns ||
         generation != g_task_group_generation || g_sealed_fd < 0 ||
         g_task_storage_fd < 0 || g_group_budget_fd < 0) {
         errno = EINVAL;
@@ -2275,7 +2316,9 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
         return -1;
     }
     if (record.role == SEAL_TASK_ROLE_SUPERVISOR) {
-        if (record.lease_cookie == cookie) return 0;
+        if (record.lease_cookie == cookie &&
+            record.lease_expires_ns == lease_expires_ns)
+            return 0;
         errno = EALREADY;
         return -1;
     }
@@ -2287,6 +2330,7 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
     record.role = SEAL_TASK_ROLE_SUPERVISOR;
     record.spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET;
     record.lease_cookie = cookie;
+    record.lease_expires_ns = lease_expires_ns;
     if (bpf_map_update(g_task_storage_fd, &pidfd_key, &record, 0) != 0)
         return -1;
     g_supervisor_authorized_count++;
@@ -3638,7 +3682,7 @@ int arcum_seal_selfcheck(void) {
     struct bpf_raw_insn ins[192];
     int np = build_ptrace_prog(ins, 48, 3, 4, 5, 7, 64);
     int jumps_ptrace = np > 0 && task_guard_jumps_valid(ins, np) == 0;
-    int task_alloc_n = build_task_alloc_prog(ins, 128, 7, 8);
+    int task_alloc_n = build_task_alloc_prog(ins, 192, 7, 8);
     int task_alloc_ok = task_alloc_n > 0;
     int nk = build_kill_prog(ins, 80, 3, 4, 5, 7, 6, 64);
     int jumps_kill = nk > 0 && kill_jumps_valid(ins, nk) == 0;

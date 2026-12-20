@@ -222,6 +222,11 @@ int arcum_channel_socket_send(int fd, struct arcum_channel *s,
 int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
                               uint8_t *plain, size_t capacity,
                               size_t *written);
+/* Receive one complete authenticated frame before an absolute
+ * CLOCK_MONOTONIC deadline. Idle and partial-frame reads share that deadline. */
+int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,
+                                    uint8_t *plain, size_t capacity,
+                                    size_t *written, uint64_t deadline_ns);
 
 /* Experimental owner Ed25519 authorization, with both ephemeral
  * X25519 public keys and the pinned broker Ed25519 identity in transcript. */
@@ -308,6 +313,7 @@ int arcum_seal_add_measured_exec_fd(int fd);
  * owner thread; subject must resolve to the retained pidfd identity. */
 int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
                                     uint64_t generation,
+                                    uint64_t lease_expires_ns,
                                     const uint8_t proof_digest[32]);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);

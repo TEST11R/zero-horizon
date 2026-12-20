@@ -67,20 +67,19 @@ These are real security blockers, not optional polish. Do not start protected Mi
 
 ### Z1 — dynamic kernel-side supervisor lease and protected-group revocation
 
-**Current:** BPF TASK_STORAGE admission and the shared group budget are frozen at arm. CP-047 expires/revokes the broker's userspace owner channel and held data key. It does **not** expire or remove the frozen kernel supervisor admission record, nor invalidate descendants already admitted under it.
+**CP-053 partial implementation:** The owner-signed session transcript v2 binds a fixed 24-hour TTL. After signature verification, broker derives an absolute CLOCK_MONOTONIC expiry. The 48-byte BTF TASK_STORAGE record carries the deadline; BPF task_alloc calls bpf_ktime_get_ns(), denies new child allocation at now >= expiry, refreshes TASK_STORAGE after helper pointer invalidation, verifies the exact inherited deadline and copies it into workload records. Broker checks expiry around command receive and uses an absolute-deadline encrypted-frame reader so idle or partial AF_UNIX input cannot hold the command loop past expiry. Portable lease/handshake and transport tests pass; QEMU BPF matrix passed 9/9 boots and signed-manifest broker/owner matrix passed 3/3.
 
-**This is the most important unfinished Zero Core feature.**
+**Important boundary:** This denies new child/task creation after a fixed deadline. It does not proactively kill, freeze or reap descendants already running when expiry occurs. No lease renewal or dynamic frozen TASK_STORAGE revocation/update path is implemented. The task records remain frozen with their immutable deadline.
 
-Required work:
-1. Select and review a kernel authority model. The existing design review records three candidates: a pre-authorized bounded spawn budget; a Zero-owned authenticated kernel-mediated admission command; or native Zeromium LSM-owned task records. None should be treated as approved merely because its prototype works.
-2. Define exact group identity, generation, policy epoch, supervisor principal, process/thread identity and lease expiry/revocation semantics.
-3. Make the kernel check valid lease state on every authority-sensitive transition. Do not rely on a userspace-only timer, TGID alone, a map FD held by the supervisor, or a mutable map that violates the frozen-map custody invariant.
-4. Define whether revocation blocks only future task creation or also kills/denies existing descendants and in-flight work. The behavior must be explicit, bounded and race-safe.
-5. Ensure stale supervisors cannot re-arm, renew, delegate or resurrect a revoked group after owner death, process restart, TID/PID reuse or broker restart.
-6. Preserve map-FD custody: inherited, duplicated, transferred, pre-opened and rediscovered descriptors must not restore update/delete/link control.
-7. Add concurrency and teardown coverage for high fan-in, fork/vfork/clone3 flag variants, CLONE_PIDFD, threads, task_free, exit/reap, PID reuse, namespaces and simultaneous revoke/exit/admission races.
+**Remaining code/security work:**
+1. Define and implement Zero-owned, bounded teardown/reaping for already-admitted descendants when the supervisor expires, disconnects, dies or is revoked. Specify in-flight syscall/task_alloc races and fail-closed order.
+2. Define renewal (or explicitly prohibit it) without making frozen maps mutable to the supervisor; any replacement authority must be owner-authenticated, generation-bound, broker-mediated and stale-generation safe.
+3. Tie lease generation, recovery journal, task group generation, supervisor pid_tgid/pidfd identity and broker restart/owner reconnect into a durable transition. Process-local highest_generation is not a host-root-proof replay floor.
+4. Add races for high fan-in, task_free, exit/reap, PID/TID reuse, namespaces, clone3 flags, threads, simultaneous revoke/exit/admission and disconnect during partial encrypted frame.
+5. Prove map-FD custody remains closed through inherited/duplicated/transferred/pre-opened/rediscovered descriptors.
+6. Qualify host/provider anti-rollback, physical power-loss, normal production KVM/Firecracker/jailer/attestation, native x86 host and independent kernel/BPF review.
 
-**Acceptance:** actual supported-kernel guest tests show pre-revocation permits working, post-revocation child creation denied, revoked descendants handled according to the defined policy, stale generations rejected, no map-FD route can reauthorize the group, and no race leaves an untracked runnable task. Add repeated fresh boots and an independent kernel/BPF review.
+**Acceptance:** actual supported-kernel guest tests show pre-deadline admission works; at/after deadline new task creation fails; already admitted descendants are handled according to the explicit bounded teardown policy; stale generations cannot renew/resurrect; no race leaves an untracked runnable task; idle and fragmented encrypted frames cannot bypass expiry; repeated fresh boots and independent kernel/BPF review pass.
 
 ### Z2 — durable owner/lease/replay lifecycle
 

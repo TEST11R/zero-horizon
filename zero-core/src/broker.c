@@ -779,7 +779,9 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
         return -1;
     }
     if (arcum_seal_authorize_supervisor(ch->supervisor_pid_tgid,
-            ch->supervisor_generation, ch->supervisor_lease_digest) != 0) {
+            ch->supervisor_generation,
+            g_supervisor_authority.current.expires_at_ns,
+            ch->supervisor_lease_digest) != 0) {
         fprintf(stderr, "arcum-broker: owner lease did not authorize TASK_STORAGE supervisor: %s\n",
                 strerror(errno));
         return -1;
@@ -894,9 +896,20 @@ static void serve_production(int cfd) {
     for (;;) {
         size_t n = 0;
         if (!ch->initialized ||
-            arcum_channel_socket_recv(cfd, ch, (uint8_t *)cmd,
-                                      ARCUM_CHANNEL_MAX_PLAIN, &n) != 0)
+            arcum_supervisor_lease_check(&g_supervisor_authority,
+                lease_subject, lease_generation) != 0)
+            halt_now(cfd, "owner-supervisor-lease-expired");
+        if (arcum_channel_socket_recv_until(cfd, ch, (uint8_t *)cmd,
+                    ARCUM_CHANNEL_MAX_PLAIN, &n,
+                    g_supervisor_authority.current.expires_at_ns) != 0) {
+            if (arcum_supervisor_lease_check(&g_supervisor_authority,
+                    lease_subject, lease_generation) != 0)
+                halt_now(cfd, "owner-supervisor-lease-expired");
             break;
+        }
+        if (arcum_supervisor_lease_check(&g_supervisor_authority,
+                lease_subject, lease_generation) != 0)
+            halt_now(cfd, "owner-supervisor-lease-expired");
         if (n == 0 || n > ARCUM_CHANNEL_MAX_PLAIN || memchr(cmd, 0, n))
             break;
         cmd[n] = 0;

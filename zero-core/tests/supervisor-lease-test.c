@@ -30,7 +30,18 @@ int main(void) {
     const uint64_t subject=((uint64_t)1234<<32)|1235;
     CHECK(sign_grant(sig,owner_priv,owner_pub,broker_pub,measure,challenge,oe,be,subject,1)==0,"sign grant");
     CHECK(arcum_supervisor_lease_grant(&authority,subject,1,owner_pub,broker_pub,measure,challenge,oe,be,sig)==0,"grant exact principal");
+    CHECK(authority.current.expires_at_ns != 0,"grant has finite monotonic expiry");
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==0,"exact principal accepted");
+    CHECK(arcum_supervisor_lease_check_at(&authority,subject,1,
+        authority.current.expires_at_ns - 1)==0,"lease valid immediately before deadline");
+    errno=0;
+    CHECK(arcum_supervisor_lease_check_at(&authority,subject,1,
+        authority.current.expires_at_ns)==-1 && errno==EPERM,
+        "lease expires at its exact monotonic deadline");
+    errno=0;
+    CHECK(arcum_supervisor_lease_check_at(&authority,subject,1,
+        authority.current.expires_at_ns + 1)==-1 && errno==EPERM,
+        "lease remains expired after deadline");
     CHECK(arcum_supervisor_lease_check(&authority,subject+1,1)==-1 && errno==EPERM,"different thread denied");
     CHECK(arcum_supervisor_lease_check(&authority,subject,2)==-1,"wrong generation denied");
     CHECK(arcum_supervisor_lease_grant(&authority,subject,1,owner_pub,broker_pub,measure,challenge,oe,be,sig)==-1 && errno==EALREADY,"replayed generation denied");
@@ -42,10 +53,11 @@ int main(void) {
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==-1,"revoked lease denied");
     CHECK(sign_grant(sig,owner_priv,owner_pub,broker_pub,measure,challenge,oe,be,subject,2)==0,"sign rotated grant");
     CHECK(arcum_supervisor_lease_grant(&authority,subject,2,owner_pub,broker_pub,measure,challenge,oe,be,sig)==0,"higher generation rotates");
+    CHECK(authority.current.expires_at_ns != 0,"rotated generation has expiry");
     CHECK(arcum_supervisor_lease_check(&authority,subject,2)==0,"new generation accepted");
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==-1,"old generation denied");
     arcum_cleanse(owner_priv,sizeof owner_priv);
     arcum_cleanse(broker_priv,sizeof broker_priv);
-    puts("PASS supervisor lease: signed principal binding, exact pid_tgid, replay rejection, revoke and monotonic rotation");
+    puts("PASS supervisor lease: signed TTL, exact pid_tgid, deadline boundary, replay rejection, revoke and monotonic rotation");
     return 0;
 }

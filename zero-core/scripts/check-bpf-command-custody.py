@@ -134,7 +134,17 @@ for required in (
     'seed_seal_task_storage(pidfd)',
     'I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12)',
     'SEAL_TASK_ROLE_WORKLOAD',
-    'I_ST_W(R10, -16, 0)',
+    'I_ST_W(R10, -24, 0)',
+    '_Static_assert(sizeof(struct seal_task_record) == 48',
+    '_Static_assert(offsetof(struct seal_task_record, lease_expires_ns) == 40',
+    'lease_expires_ns',
+    'BPF_FUNC_ktime_get_ns',
+    'I_JGE_REG(R0, R9, 0)',
+    'Helpers invalidate map-value pointers. Re-fetch the parent record after',
+    'DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* record disappeared */',
+    'I_LDX_DW(R9, R6, 40)',
+    'I_JNE_REG(R0, R9, 0)',
+    'I_STX_DW(R10, R0, -8)',
     'bpf_map_freeze(g_task_storage_fd)',
     'bpf_map_freeze(g_group_budget_fd)',
 ):
@@ -180,6 +190,7 @@ broker = (root / "broker.c").read_text(encoding="utf-8")
 owner = (root / "owner.c").read_text(encoding="utf-8")
 handshake = (root / "secure_handshake.c").read_text(encoding="utf-8")
 lease = (root / "supervisor_lease.c").read_text(encoding="utf-8")
+channel_socket = (root / "channel_socket.c").read_text(encoding="utf-8")
 
 for required in (
     "SEAL_TASK_ROLE_PENDING",
@@ -193,8 +204,22 @@ for required in (
         raise SystemExit(f"FAIL owner lease authorization missing from seal: {required}")
 
 for required in (
+    "arcum_channel_socket_recv_until",
+    "recv_exact_until",
+    "CLOCK_MONOTONIC",
+    "poll(&pfd, 1, timeout_ms)",
+    "MSG_DONTWAIT",
+):
+    if required not in channel_socket:
+        raise SystemExit(f"FAIL deadline-bound encrypted frame receive missing {required}")
+
+for required in (
     "arcum_supervisor_session_lease_transcript",
     "arcum_supervisor_session_lease_grant",
+    "ARCUM_SUPERVISOR_SESSION_LEASE_TTL_NS",
+    "lease_ttl_ns=%llu",
+    "expires_at_ns",
+    "arcum_supervisor_lease_check_at",
     "arcum_ed25519_verify",
     "handshake_sha256=%s",
     "subject_pid_tgid=%llu",
@@ -228,9 +253,17 @@ if serve_start < 0 or serve_end < 0:
     raise SystemExit("FAIL production serve path missing")
 handshake_at = serve.find("arcum_handshake_broker_lease(")
 arm_at = serve.find("production_arm_after_owner_lease(cfd, ch)")
-command_at = serve.find("arcum_channel_socket_recv(cfd, ch")
+command_at = serve.find("arcum_channel_socket_recv_until(cfd, ch")
 if handshake_at < 0 or arm_at < 0 or command_at < 0 or not handshake_at < arm_at < command_at:
     raise SystemExit("FAIL production broker must verify owner lease and arm before accepting encrypted commands")
+for required in (
+    "arcum_supervisor_lease_check(&g_supervisor_authority",
+    '"owner-supervisor-lease-expired"',
+    "g_supervisor_authority.current.expires_at_ns",
+    "arcum_channel_socket_recv_until(cfd, ch",
+):
+    if required not in serve + broker:
+        raise SystemExit(f"FAIL finite supervisor lease enforcement missing {required}")
 
 arm_helper_start = broker.find("static int production_arm_after_owner_lease(")
 arm_helper_end = broker.find("/* One accepted production connection.", arm_helper_start)
