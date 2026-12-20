@@ -1,0 +1,3 @@
+f8d0827ec4b65c5ced46a02d13912346779744d29ff2b4d3ff7636bd7cdec717  linux-image-6.17.0-42-generic_6.17.0-42.42+1_amd64.deb
+ef9494908532987be2e4089ea53cc3ab754e2f42fd2f079a7f265a7df551e128  vmlinuz-6.17.0-42-generic
+Source: https://archive.ubuntu.com/ubuntu/pool/main/l/linux-signed-hwe-6.17/linux-image-6.17.0-42-generic_6.17.0-42.42+1_amd64.deb
