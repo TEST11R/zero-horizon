@@ -302,6 +302,18 @@ int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 /* Retains a duplicate pidfd and binds the protected TGID to that stable task identity. */
 int arcum_seal_add_pidfd(int pidfd);
+/* Register a pre-exec'd, single-thread Guardian before ARM. Its TASK_STORAGE
+ * role is not part of the kill inventory and it receives only reaper BPF commands. */
+int arcum_seal_register_guardian_pidfd(int pidfd, uint64_t guardian_pid_tgid);
+/* Guardian child: attach only the five inherited reaper descriptors, then
+ * bind reaper authority to its own exact pid_tgid. */
+int arcum_seal_guardian_attach(int revoke_link_fd, int kill_link_fd,
+                               int stats_fd, int admission_state_fd,
+                               int sealed_fd, uint64_t generation,
+                               uint64_t lease_expires_ns);
+int arcum_seal_guardian_prepare(void);
+int arcum_seal_guardian_export_fds(int out_fds[5]);
+int arcum_seal_guardian_export_owner_pidfd(void);
 /* Synchronize the single pre-enrollment BPF group budget to the durable
  * broker-session generation. Owner thread only; must precede add_pidfd/arm. */
 int arcum_seal_set_group_generation(uint64_t generation);
@@ -331,6 +343,8 @@ int arcum_seal_reap_expired_group(uint64_t generation,
  * records REVOKED, then SIGKILL matching enrolled group members. */
 int arcum_seal_revoke_group_now(uint64_t generation,
                                 struct arcum_seal_reap_result *out);
+int arcum_seal_guardian_monitor(int owner_pidfd,
+                                struct arcum_seal_reap_result *out);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);
 #ifdef ARCUM_LINK_TESTING
@@ -354,6 +368,7 @@ int arcum_seal_test_read_supervisor_publication(int pidfd, uint32_t slot,
                                                  uint32_t *indexed_pid,
                                                  uint32_t *indexed_role);
 int arcum_seal_test_read_sealed(uint32_t *value);
+int arcum_seal_test_export_reaper_fds(int out_fds[2]);
 /* Disposable CP059 verifier probe for map iteration and referenced task lookup. */
 int arcum_seal_test_probe_bounded_map_iterator(void);
 #endif

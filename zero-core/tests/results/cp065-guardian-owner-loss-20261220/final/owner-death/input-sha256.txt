@@ -1,0 +1,11 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh015-bpf-command-custody-qualified/Image
+399bb7ef47004a224435c3439564b8d141fd1754ad9d91caed4f4e5ce79981ad  /data/gpt-zero/zero-horizon-cp065/zero-core/bin/arcum-bpf-command-policy-guest
+f462d10666e6b63e7da2c6312e28d03fe6915fabf74b4b62caab5bc33db6a98f  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-1/initramfs.cpio.gz
+67cb13d302e402459883b4ec516de8684cdcedca33fb4f1cbdbdaf12bac07a37  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-1/serial.log
+74e6dc61f3f852c7b2ed33794740120c50e55ab5cdc2fd0fe851443468160add  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-1/serial.log.gz
+c316ade81d4462e4038ca454308bf0240ec2aa6f0e44a11ff8e80c033bdc3fbb  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-2/initramfs.cpio.gz
+389c6d7254c9826050b6e7124abd97b3f64915ab7fa864f63e8c186cdf9efa3e  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-2/serial.log
+c3787eac90ca304b049544e2c6321e6163478e2364e2da7ad256bee881da1e7d  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-2/serial.log.gz
+5afba90cbbaa653385d57ca5e7afc2d62654032537f993b49e2cb27559f778c7  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-3/initramfs.cpio.gz
+fe7983da902ed4d6244f1106878823153721e7b510fa58faae98d7f93155f45f  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-3/serial.log
+afdd05b4fcd33eb448700220faf05def179888ba4e216727e410a8aed98e68fb  /tmp/cp065-guardian-owner-death-20261220-final5/guardian-owner-death-run-3/serial.log.gz

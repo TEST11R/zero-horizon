@@ -1,24 +1,30 @@
-# Zero-Horizon Checkpoint — ZH-CP-064
+# Zero-Horizon Checkpoint — ZH-CP-065
 
 Date: 2026-12-20
-Active engineering branch: `work/cp064-owner-death-boundary`
-CP-063 parent: `8f8954a9b441b9a3481560a9e591c2ca9e17199d`
-CP-064 negative-qualification commit: `e208fcb69791ad61510d7d55ce7e72ce701d01ae`.
+Active engineering branch: work/cp065-guardian-authority-prototype
+CP-064 parent: 356f8177
+Engineering commit: pending final git commit.
 
-## Result — blocker reproduced
+## Result
 
-CP-064 adds a real owner-process exit boundary test. The broker/owner exits after ARM. The existing supervisor's attempt to fork after its fixed lease deadline is denied with EPERM, but both the already-running supervisor and its workload remain alive and report liveness after expiry. No surviving process runs the explicit two-pass reaper.
+CP-065 implements a pre-authorised, exec-separated Guardian that survives broker process exit and independently invokes the existing two-pass reaper. It is registered before ARM with an exact frozen pid_tgid identity, a Guardian TASK_STORAGE role, zero spawn permit and no inventory slot. The Guardian receives only the owner pidfd and five reaper descriptors. Its BPF command privilege is restricted to MAP_LOOKUP_ELEM and ITER_CREATE; its task_kill exception is restricted to SIGTERM/SIGKILL for tasks matching its exact group ID, generation and policy.
 
-**Reproduced 3/3 fresh Oracle 7.0.0-1017 AArch64 QEMU TCG boots.** Evidence is stored under `zero-core/tests/results/cp064-owner-death-reaper-gap-20261220/final/`; `SHA256SUMS` verified.
+The broker owner is constrained to the process-leader thread and cannot SIGKILL or pidfd-SIGKILL the Guardian. An unrelated root process inheriting the reaper FDs is denied BPF lookup, iterator creation and Guardian SIGKILL. Guardian clock/pidfd monitoring errors force immediate revoke; incomplete reaper results are retried while admission remains fail-closed.
 
-This is a negative qualification: CP-064 confirms the lease currently denies new descendants but does not automatically tear down existing members after broker loss. ZH-015 remains PARTIAL; do not claim owner-death teardown or broker restart recovery is solved.
+## Validation
 
-## Required next milestone
+Final fresh Oracle 7.0.0-1017 AArch64 QEMU TCG matrix: **3/3 owner-death boots and 3/3 lease-expiry boots passed**. Full native make -j2 all and make -j2 test-portable passed; CP056–CP065 source-custody checker, guest runner syntax, checker Python compilation and git diff --check passed. Every boot passed owner SIGKILL and pidfd_send_signal denial, unrelated-root BPF lookup/iterator/Guardian-kill denial, the relevant trigger, 258 bounded iterator callbacks, two matches/signals, zero failures, both members wait-reaped and guest exit 0.
 
-Design and implement an independently authorised Guardian/recovery process before ARM. It must survive broker exit; retain validated map and reaper-link custody; have a distinct exact process identity and narrowly scoped BPF command authority; trigger close/drain/revoke/kill after owner loss; recover partial publication and interrupted multi-pass teardown; and enforce durable generation/replay state across Guardian restart. Do not replace the current exact thread identity with a reusable PID or grant unrestricted root reaper access.
+Verified evidence and SHA-256 manifest:
+- zero-core/tests/results/cp065-guardian-owner-loss-20261220/final/owner-death/
+- zero-core/tests/results/cp065-guardian-owner-loss-20261220/final/lease-expiry/
 
-Other open gates remain: ADR-0001, protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF adapters, Terminal V4 pilot, release operations, Arcum Horizon federation, host/provider anti-rollback, physical power loss, native x86/KVM and production Firecracker/jailer/attestation, independent review, broader lifecycle and namespace tests.
+## Remaining boundary
+
+ZH-015 remains PARTIAL. CP-065 covers broker-owner loss and fixed lease expiry with one Guardian. It does not establish Guardian crash/restart, peer failover, interrupted reaper recovery after Guardian death, durable anti-replay across broker/Guardian restart, host/provider resistance, power-loss recovery or production kernel/attestation acceptance.
+
+ADR-0001 remains PROPOSED; protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked; release operations remain planned and Arcum Horizon federation deferred.
 
 No deployment, ordinary-host Zero arming, canonical SSDB mutation or main/integration merge occurred.
 
-History: `checkpoints/history/ZH-CP-064-2026-12-20.md`.
+History: checkpoints/history/ZH-CP-065-2026-12-20.md.

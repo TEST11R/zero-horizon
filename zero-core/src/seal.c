@@ -28,6 +28,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stddef.h>
@@ -291,6 +292,9 @@ static int g_sealed_fd = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: sealed flag */
 static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_owner_fd  = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: owner tgid */
 static int g_owner_tid_fd = -1; /* BPF_MAP_TYPE_ARRAY, 1 entry: exact owner pid_tgid for bpf(2) */
+static int g_guardian_pidfd = -1; /* retained identity of the pre-authorized guardian */
+static pid_t g_guardian_pid = -1;
+static uint64_t g_guardian_pid_tgid; /* guardian thread identity; TASK_STORAGE is authoritative */
 static int g_task_storage_fd = -1; /* typed BPF_MAP_TYPE_TASK_STORAGE for enrolled tasks and descendants */
 static int g_task_reap_stats_fd = -1; /* BPF-written, userspace-read immutable-surface counters */
 static int g_task_reap_iter_link_fd = -1; /* pinned BPF task iterator kill pass */
@@ -338,6 +342,7 @@ static uint64_t g_supervisor_authorized_slots;
 #define SEAL_TASK_ROLE_SUPERVISOR 1U
 #define SEAL_TASK_ROLE_WORKLOAD 2U
 #define SEAL_TASK_ROLE_PENDING 3U
+#define SEAL_TASK_ROLE_GUARDIAN 4U
 #define SEAL_TASK_LIFECYCLE_ACTIVE 1U
 #define SEAL_TASK_LIFECYCLE_REVOKED 2U
 #define SEAL_TASK_GROUP_DEFAULT_BUDGET 64U
@@ -413,6 +418,10 @@ static int protected_pid_index(pid_t pid) {
 }
 static int pidfd_alive(int pidfd);
 static int is_protected_pid(pid_t pid) {
+    if (pid == g_guardian_pid && g_guardian_pidfd >= 0) {
+        if (pidfd_alive(g_guardian_pidfd) == 0) return 1;
+        if (errno != ESRCH) return 1;
+    }
     int index = protected_pid_index(pid);
     if (index < 0) return 0;
     /* A dead pidfd must not exempt a newly reused numeric PID from revocation. */
@@ -2183,21 +2192,27 @@ static int build_ptrace_prog(struct bpf_raw_insn *out, int max,
                             task_storage_fd, tgid_off, -EPERM);
 }
 
-/* task_kill is stricter than ordinary task inspection: only the exact
- * owner thread may send SIGTERM/SIGKILL to a protected worker. Other signals
- * and all non-owner senders are denied. Self-signals and unprotected targets
- * retain normal kernel semantics. */
+/* task_kill is stricter than ordinary task inspection. The original owner
+ * and the separately enrolled Guardian may send SIGTERM/SIGKILL to a
+ * protected target. Guardian authority is task-bound and reaper-only: its
+ * current TASK_STORAGE record must carry the GUARDIAN role, active lifecycle,
+ * zero spawn permit and no inventory slot. */
 static int build_kill_prog(struct bpf_raw_insn *out, int max,
                            int sealed_fd, int pids_fd, int owner_fd,
                            int task_storage_fd, int owner_tid_fd, int tgid_off) {
-    int n=0;
-    if(max<64 || task_storage_fd<0) return -1;
-    int sealed_null,sealed_off,self_jump,owner_null,owner_target;
-    int pids_null,storage_null,owner_tid_null,owner_match,sigkill,sigterm;
-    int jump_to_authority,deny_label,signal_label,allow_label,storage_label;
-#define E(...) do { if(n>=max){errno=E2BIG;return -1;} out[n++]=__VA_ARGS__; } while(0)
-    E(I_LDX_DW(R6,R1,0));                  /* target task_struct */
-    E(I_LDX_W(R9, R1, 16));                  /* signal */
+    int n = 0;
+    int sealed_null, sealed_off, self_jump, owner_null, owner_target;
+    int pids_null, storage_null, owner_tid_null, owner_match;
+    int guardian_target_jump, guardian_storage_null, guardian_role, guardian_lifecycle;
+    int guardian_spawn, guardian_inventory, guardian_signal_jump;
+    int guardian_group_match, guardian_group_deny;
+    int guardian_generation_match, guardian_generation_deny;
+    int guardian_policy_match, guardian_policy_deny;
+    int sigkill, sigterm, deny_label, signal_label, allow_label;
+#define E(...) do { if (n >= max) { errno = E2BIG; return -1; } out[n++] = __VA_ARGS__; } while (0)
+    if (max < 80 || task_storage_fd < 0) { errno = E2BIG; return -1; }
+    E(I_LDX_DW(R6,R1,0));                    /* target task_struct */
+    E(I_LDX_W(R9,R1,16));                    /* signal */
     E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
     E(I_LD_MAP_FD_LO(R1,sealed_fd)); E(I_LD_MAP_FD_HI());
     E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-4));
@@ -2222,16 +2237,18 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     E(I_LD_MAP_FD_LO(R1,pids_fd)); E(I_LD_MAP_FD_HI());
     E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-8));
     E(I_CALL(BPF_FUNC_map_lookup_elem));
-    pids_null=n; E(I_JEQ_IMM(R0,0,0));
-    jump_to_authority=n; E(I_JA(0));
+    pids_null=n; E(I_JEQ_IMM(R0,0,0));       /* unprotected target -> allow */
 
-    storage_label=n;
     E(I_LD_MAP_FD_LO(R1,task_storage_fd)); E(I_LD_MAP_FD_HI());
     E(I_MOV64_REG(R2,R6)); E(I_MOV64_IMM(R3,0)); E(I_MOV64_IMM(R4,0));
     E(I_CALL(BPF_FUNC_task_storage_get));
     storage_null=n; E(I_JEQ_IMM(R0,0,0));
+    /* A Guardian is a non-terminable system component after ARM. Even the
+     * broker owner cannot signal it; guardian failover must be peer-driven. */
+    E(I_MOV64_REG(R5,R0));
+    E(I_LDX_W(R0,R5,16));                   /* target TASK_STORAGE role */
+    guardian_target_jump=n; E(I_JEQ_IMM(R0,SEAL_TASK_ROLE_GUARDIAN,0));
 
-    int authority_label=n;
     E(I_CALL(BPF_FUNC_get_current_pid_tgid));
     E(I_MOV64_REG(R8,R0));                  /* exact owner pid_tgid */
     E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
@@ -2242,28 +2259,71 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     E(I_LDX_DW(R0,R0,0));
     owner_match=n; E(I_JEQ_REG(R0,R8,0));
 
+    /* Non-owner path: prove the caller is the registered Guardian task. */
+    E(I_CALL(BPF_FUNC_get_current_task_btf));
+    E(I_MOV64_REG(R2,R0));
+    E(I_LD_MAP_FD_LO(R1,task_storage_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_IMM(R3,0)); E(I_MOV64_IMM(R4,0));
+    E(I_CALL(BPF_FUNC_task_storage_get));
+    guardian_storage_null=n; E(I_JEQ_IMM(R0,0,0));
+    E(I_MOV64_REG(R8,R0));
+    E(I_LDX_W(R0,R8,16));                   /* task role */
+    guardian_role=n; E(I_JNE_IMM(R0,SEAL_TASK_ROLE_GUARDIAN,0));
+    E(I_LDX_W(R0,R8,20));                   /* lifecycle */
+    guardian_lifecycle=n; E(I_JNE_IMM(R0,SEAL_TASK_LIFECYCLE_ACTIVE,0));
+    E(I_LDX_W(R0,R8,24));                   /* spawn permit */
+    guardian_spawn=n; E(I_JNE_IMM(R0,0,0));
+    E(I_LDX_W(R0,R8,48));                   /* not in kill inventory */
+    guardian_inventory=n; E(I_JNE_IMM(R0,-1,0));
+    E(I_LDX_DW(R0,R5,0));                   /* target group ID */
+    E(I_LDX_DW(R1,R8,0));                   /* Guardian group ID */
+    guardian_group_match=n; E(I_JEQ_REG(R0,R1,0));
+    guardian_group_deny=n; E(I_JA(0));
+    E(I_LDX_DW(R0,R5,8));                   /* target generation */
+    E(I_LDX_DW(R1,R8,8));                   /* Guardian generation */
+    guardian_generation_match=n; E(I_JEQ_REG(R0,R1,0));
+    guardian_generation_deny=n; E(I_JA(0));
+    E(I_LDX_W(R0,R5,28));                   /* target policy */
+    E(I_LDX_W(R1,R8,28));                   /* Guardian policy */
+    guardian_policy_match=n; E(I_JEQ_REG(R0,R1,0));
+    guardian_policy_deny=n; E(I_JA(0));
+    guardian_signal_jump=n; E(I_JA(0));
+
     deny_label=n;
     E(I_MOV64_IMM(R0,-EPERM)); E(I_EXIT());
     signal_label=n;
-    sigkill=n; E(I_JEQ_IMM(R9, 9, 0));
-    sigterm=n; E(I_JEQ_IMM(R9, 15, 0));
-    E(I_JA(0));                               /* unsupported owner signal -> deny */
+    sigkill=n; E(I_JEQ_IMM(R9,9,0));
+    sigterm=n; E(I_JEQ_IMM(R9,15,0));
+    E(I_JA(0));                             /* unsupported signal -> deny */
     allow_label=n;
     E(I_MOV64_IMM(R0,0)); E(I_EXIT());
 #undef E
+
     out[sealed_null].off=(int16_t)(allow_label-sealed_null-1);
     out[sealed_off].off=(int16_t)(allow_label-sealed_off-1);
     out[self_jump].off=(int16_t)(allow_label-self_jump-1);
     out[owner_null].off=(int16_t)(deny_label-owner_null-1);
     out[owner_target].off=(int16_t)(deny_label-owner_target-1);
-    out[pids_null].off=(int16_t)(storage_label-pids_null-1);
-    out[jump_to_authority].off=(int16_t)(authority_label-jump_to_authority-1);
+    out[pids_null].off=(int16_t)(allow_label-pids_null-1);
     out[storage_null].off=(int16_t)(allow_label-storage_null-1);
+    out[guardian_target_jump].off=(int16_t)(deny_label-guardian_target_jump-1);
     out[owner_tid_null].off=(int16_t)(deny_label-owner_tid_null-1);
     out[owner_match].off=(int16_t)(signal_label-owner_match-1);
+    out[guardian_storage_null].off=(int16_t)(deny_label-guardian_storage_null-1);
+    out[guardian_role].off=(int16_t)(deny_label-guardian_role-1);
+    out[guardian_lifecycle].off=(int16_t)(deny_label-guardian_lifecycle-1);
+    out[guardian_spawn].off=(int16_t)(deny_label-guardian_spawn-1);
+    out[guardian_inventory].off=(int16_t)(deny_label-guardian_inventory-1);
+    out[guardian_group_match].off=1; /* equal => skip mismatch deny jump */
+    out[guardian_group_deny].off=(int16_t)(deny_label-guardian_group_deny-1);
+    out[guardian_generation_match].off=1;
+    out[guardian_generation_deny].off=(int16_t)(deny_label-guardian_generation_deny-1);
+    out[guardian_policy_match].off=1;
+    out[guardian_policy_deny].off=(int16_t)(deny_label-guardian_policy_deny-1);
+    out[guardian_signal_jump].off=(int16_t)(signal_label-guardian_signal_jump-1);
     out[sigkill].off=(int16_t)(allow_label-sigkill-1);
     out[sigterm].off=(int16_t)(allow_label-sigterm-1);
-    /* The unconditional jump following SIGTERM lands on the deny return. */
+    /* SIGKILL/SIGTERM are the only admitted signals for protected targets. */
     out[signal_label+2].off=(int16_t)(deny_label-(signal_label+2)-1);
     return n;
 }
@@ -2290,66 +2350,130 @@ static int build_sealed_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
     return n;
 }
 
-/* Eight explicitly forbidden mutation/link commands are denied for every
- * task once sealed. Every other BPF command must pass the owner-TGID check;
- * there is no default-allow command path. The owner check starts at insn 34
- * and deny is insn 46. Do not insert instructions without recomputing jumps. */
+/* Mutation/link commands stay denied. Ordinary read-only BPF commands
+ * remain exact-owner-only. The single-thread Guardian may use only MAP_LOOKUP
+ * and ITER_CREATE, and only when key 1 in the frozen owner-identity map
+ * matches the complete current pid_tgid. */
 static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
-                              int sealed_fd, int owner_tid_fd) {
+                              int sealed_fd, int owner_tid_fd,
+                              int task_storage_fd) {
     int n = 0;
-    if (max < 48) return -1;
-    out[n++] = I_LDX_W(R6, R1, 0);
-    out[n++] = I_MOV32_IMM(R0, 0);
-    out[n++] = I_STX_W(R10, R0, -4);
-    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);
-    out[n++] = I_LD_MAP_FD_HI();
-    out[n++] = I_MOV64_REG(R2, R10);
-    out[n++] = I_ADD64_IMM(R2, -4);
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 23);             /* 8 → 32 (unsealed allow) */
-    out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 21);            /* 10 → 32 (unsealed allow) */
-    out[n++] = I_JEQ_IMM(R6, 34, 34);            /* BPF_LINK_DETACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 29, 33);            /* BPF_LINK_UPDATE → 46 */
-    out[n++] = I_JEQ_IMM(R6, 28, 32);            /* BPF_LINK_CREATE → 46 */
-    out[n++] = I_JEQ_IMM(R6, 9, 31);             /* BPF_PROG_DETACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 5, 30);             /* BPF_PROG_LOAD → 46 */
-    out[n++] = I_JEQ_IMM(R6, 2, 29);             /* BPF_MAP_UPDATE_ELEM → 46 */
-    out[n++] = I_JEQ_IMM(R6, 3, 28);             /* BPF_MAP_DELETE_ELEM → 46 */
-    out[n++] = I_JEQ_IMM(R6, 8, 27);             /* BPF_PROG_ATTACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 1, 14);             /* BPF_MAP_LOOKUP_ELEM → 34 */
-    out[n++] = I_JEQ_IMM(R6, 4, 13);             /* BPF_MAP_GET_NEXT_KEY → 34 */
-    out[n++] = I_JEQ_IMM(R6, 7, 12);             /* BPF_OBJ_GET → 34 */
-    out[n++] = I_JEQ_IMM(R6, 11, 11);            /* BPF_PROG_GET_NEXT_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 12, 10);            /* BPF_MAP_GET_NEXT_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 13, 9);             /* BPF_PROG_GET_FD_BY_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 14, 8);             /* BPF_MAP_GET_FD_BY_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 15, 7);             /* BPF_OBJ_GET_INFO_BY_FD → 34 */
-    out[n++] = I_JEQ_IMM(R6, 19, 6);             /* BPF_BTF_GET_FD_BY_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 23, 5);             /* BPF_BTF_GET_NEXT_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 30, 4);             /* BPF_LINK_GET_FD_BY_ID → 34 */
-    out[n++] = I_JEQ_IMM(R6, 31, 3);             /* BPF_LINK_GET_NEXT_ID → 34 */
-    out[n++] = I_JA(2);                          /* BPF_ITER_CREATE (33) and all non-denied commands → exact owner check at 34 */
-    out[n++] = I_MOV64_IMM(R0, 0);               /* 32 unsealed/owner allow */
-    out[n++] = I_EXIT();                         /* 33 allow */
-    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 34 */
-    /* Compare the full pid_tgid; sibling threads do not inherit authority. */
-    out[n++] = I_MOV64_REG(R7, R0);
-    out[n++] = I_MOV32_IMM(R0, 0);
-    out[n++] = I_STX_W(R10, R0, -4);
-    out[n++] = I_LD_MAP_FD_LO(R1, owner_tid_fd);
-    out[n++] = I_LD_MAP_FD_HI();
-    out[n++] = I_MOV64_REG(R2, R10);
-    out[n++] = I_ADD64_IMM(R2, -4);
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 43 → 46 */
-    out[n++] = I_LDX_DW(R0, R0, 0);
-    out[n++] = I_JEQ_REG(R0, R7, -14);           /* 45 → 32: set allow return */
-    out[n++] = I_MOV64_IMM(R0, -1);              /* 46 */
-    out[n++] = I_EXIT();
+    int owner_missing_jump, owner_match_jump;
+    int guardian_lookup_jump, guardian_iter_jump, guardian_deny_jump;
+    int guardian_missing_jump, guardian_match_jump;
+    int deny_label, unsealed_allow_label, owner_check_label;
+    int guardian_check_label, allow_label;
+    (void)task_storage_fd; /* the companion task_kill hook checks Guardian TASK_STORAGE */
+    if (!out || max < 64) { errno = E2BIG; return -1; }
+#define C(x) do { if (n >= max) { errno = E2BIG; return -1; } out[n++] = (x); } while (0)
+    C(I_LDX_W(R6, R1, 0));                     /* command */
+    C(I_MOV32_IMM(R0, 0));
+    C(I_STX_W(R10, R0, -4));
+    C(I_LD_MAP_FD_LO(R1, sealed_fd));
+    C(I_LD_MAP_FD_HI());
+    C(I_MOV64_REG(R2, R10));
+    C(I_ADD64_IMM(R2, -4));
+    C(I_CALL(BPF_FUNC_map_lookup_elem));
+    C(I_JEQ_IMM(R0, 0, 0));
+    C(I_LDX_W(R0, R0, 0));
+    C(I_JNE_IMM(R0, 1, 0));
+    C(I_JEQ_IMM(R6, 34, 0));                   /* BPF_LINK_DETACH */
+    C(I_JEQ_IMM(R6, 29, 0));                   /* BPF_LINK_UPDATE */
+    C(I_JEQ_IMM(R6, 28, 0));                   /* BPF_LINK_CREATE */
+    C(I_JEQ_IMM(R6, 9, 0));                    /* BPF_PROG_DETACH */
+    C(I_JEQ_IMM(R6, 5, 0));                    /* BPF_PROG_LOAD */
+    C(I_JEQ_IMM(R6, 2, 0));                    /* BPF_MAP_UPDATE_ELEM */
+    C(I_JEQ_IMM(R6, 3, 0));                    /* BPF_MAP_DELETE_ELEM */
+    C(I_JEQ_IMM(R6, 8, 0));                    /* BPF_PROG_ATTACH */
+    C(I_JEQ_IMM(R6, 1, 0));                    /* MAP_LOOKUP -> owner/Guardian */
+    C(I_JEQ_IMM(R6, 4, 0));                    /* MAP_GET_NEXT_KEY -> owner */
+    C(I_JEQ_IMM(R6, 7, 0));                    /* OBJ_GET -> owner */
+    C(I_JEQ_IMM(R6, 11, 0));                   /* PROG_GET_NEXT_ID -> owner */
+    C(I_JEQ_IMM(R6, 12, 0));                   /* MAP_GET_NEXT_ID -> owner */
+    C(I_JEQ_IMM(R6, 13, 0));                   /* PROG_GET_FD_BY_ID -> owner */
+    C(I_JEQ_IMM(R6, 14, 0));                   /* MAP_GET_FD_BY_ID -> owner */
+    C(I_JEQ_IMM(R6, 15, 0));                   /* OBJ_GET_INFO -> owner */
+    C(I_JEQ_IMM(R6, 19, 0));                   /* BTF_GET_FD_BY_ID -> owner */
+    C(I_JEQ_IMM(R6, 23, 0));                   /* BTF_GET_NEXT_ID -> owner */
+    C(I_JEQ_IMM(R6, 30, 0));                   /* LINK_GET_FD_BY_ID -> owner */
+    C(I_JEQ_IMM(R6, 31, 0));                   /* LINK_GET_NEXT_ID -> owner */
+    C(I_JA(0));                                /* ITER_CREATE/default -> owner */
+
+    unsealed_allow_label = n;
+    C(I_MOV64_IMM(R0, 0));
+    C(I_EXIT());
+
+    owner_check_label = n;
+    C(I_CALL(BPF_FUNC_get_current_pid_tgid));
+    C(I_MOV64_REG(R7, R0));
+    C(I_MOV32_IMM(R0, 0));
+    C(I_STX_W(R10, R0, -4));                   /* key 0: broker owner */
+    C(I_LD_MAP_FD_LO(R1, owner_tid_fd));
+    C(I_LD_MAP_FD_HI());
+    C(I_MOV64_REG(R2, R10));
+    C(I_ADD64_IMM(R2, -4));
+    C(I_CALL(BPF_FUNC_map_lookup_elem));
+    owner_missing_jump = n;
+    C(I_JEQ_IMM(R0, 0, 0));
+    C(I_LDX_DW(R0, R0, 0));
+    owner_match_jump = n;
+    C(I_JEQ_REG(R0, R7, 0));
+
+    guardian_lookup_jump = n;
+    C(I_JEQ_IMM(R6, 1, 0));                   /* only MAP_LOOKUP */
+    guardian_iter_jump = n;
+    C(I_JEQ_IMM(R6, 33, 0));                  /* or ITER_CREATE */
+    guardian_deny_jump = n;
+    C(I_JA(0));                               /* no Guardian authority for other commands */
+
+    guardian_check_label = n;
+    C(I_MOV32_IMM(R0, 1));
+    C(I_STX_W(R10, R0, -4));                  /* key 1: Guardian exact pid_tgid */
+    C(I_LD_MAP_FD_LO(R1, owner_tid_fd));
+    C(I_LD_MAP_FD_HI());
+    C(I_MOV64_REG(R2, R10));
+    C(I_ADD64_IMM(R2, -4));
+    C(I_CALL(BPF_FUNC_map_lookup_elem));
+    guardian_missing_jump = n;
+    C(I_JEQ_IMM(R0, 0, 0));
+    C(I_LDX_DW(R0, R0, 0));
+    guardian_match_jump = n;
+    C(I_JEQ_REG(R0, R7, 0));
+
+    deny_label = n;
+    C(I_MOV64_IMM(R0, -1));
+    C(I_EXIT());
+    allow_label = n;
+    C(I_MOV64_IMM(R0, 0));
+    C(I_EXIT());
+
+    /* Rewrite only actual branch instructions. */
+    out[8].off = (int16_t)(unsealed_allow_label - 8 - 1);
+    out[10].off = (int16_t)(unsealed_allow_label - 10 - 1);
+    for (int i = 11; i <= 18; i++)
+        out[i].off = (int16_t)(deny_label - i - 1);
+    for (int i = 19; i <= 30; i++)
+        out[i].off = (int16_t)(owner_check_label - i - 1);
+    out[31].off = (int16_t)(owner_check_label - 31 - 1);
+    out[owner_missing_jump].off = (int16_t)(guardian_lookup_jump - owner_missing_jump - 1);
+    out[owner_match_jump].off = (int16_t)(allow_label - owner_match_jump - 1);
+    out[guardian_lookup_jump].off = (int16_t)(guardian_check_label - guardian_lookup_jump - 1);
+    out[guardian_iter_jump].off = (int16_t)(guardian_check_label - guardian_iter_jump - 1);
+    out[guardian_deny_jump].off = (int16_t)(deny_label - guardian_deny_jump - 1);
+    out[guardian_missing_jump].off = (int16_t)(deny_label - guardian_missing_jump - 1);
+    out[guardian_match_jump].off = (int16_t)(allow_label - guardian_match_jump - 1);
+    for (int i = 0; i < n; i++) {
+        uint8_t code = out[i].code;
+        if (code == 0x05 || code == 0x15 || code == 0x1d ||
+            code == 0x55 || code == 0x5d) {
+            int target = i + 1 + out[i].off;
+            if (target < 0 || target >= n) { errno = EINVAL; return -1; }
+        }
+    }
+    (void)owner_check_label;
+#undef C
     return n;
 }
-
 /* Once sealed, only the owner tgid may walk bpffs. Other filesystems
  * are untouched, so a fresh root process can still exec and can still
  * be measured. Allow is insn 29. Deny is insn 27. */
@@ -2508,8 +2632,9 @@ static int remember_link(int fd, const char *pin_name) {
 }
 
 static int attach_sealed_hook(int btf_id, const char *name, const char *pin, int bpf_cmd) {
-    struct bpf_raw_insn ins[64];
-    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_tid_fd)
+    struct bpf_raw_insn ins[96];
+    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 96, g_sealed_fd, g_owner_tid_fd,
+                                          g_task_storage_fd)
                     : build_sealed_deny(ins, 64, g_sealed_fd);
     if (n < 0) return -1;
     int prog = bpf_prog_load_lsm(ins, n, btf_id, name, 1);
@@ -2746,7 +2871,7 @@ int arcum_seal_init(void) {
         return -1;
     }
 
-    g_pids_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 1, 64, BPF_F_RDONLY_PROG);
+    g_pids_fd = bpf_map_create(BPF_MAP_TYPE_HASH, 4, 1, SEAL_GROUP_MAX + 1, BPF_F_RDONLY_PROG);
     if (g_pids_fd < 0) {
         fprintf(stderr, "arcum-seal: pids map create: %s\n", strerror(errno));
         return -1;
@@ -2764,7 +2889,7 @@ int arcum_seal_init(void) {
             return -1;
         }
     }
-    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG);
+    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 2, BPF_F_RDONLY_PROG);
     if (g_owner_tid_fd < 0) {
         fprintf(stderr, "arcum-seal: owner pid_tgid map create: %s\n", strerror(errno));
         return -1;
@@ -2774,6 +2899,12 @@ int arcum_seal_init(void) {
         uint64_t owner;
         if (current_pid_tgid(&owner) != 0) {
             fprintf(stderr, "arcum-seal: cannot identify owner thread: %s\n", strerror(errno));
+            return -1;
+        }
+        if ((uint32_t)(owner >> 32) != (uint32_t)owner ||
+            (pid_t)(uint32_t)(owner >> 32) != getpid()) {
+            errno = EPERM;
+            fprintf(stderr, "arcum-seal: owner must be the process-leader thread for pidfd monitoring\n");
             return -1;
         }
         g_owner_pid_tgid = owner;
@@ -2902,8 +3033,8 @@ int arcum_seal_init(void) {
     if (remember_link(g_ptrace_link, "ptrace-link") != 0) return -1;
 
     /* Build and load task_kill hook. */
-    struct bpf_raw_insn kill_insns[64];
-    int kill_n = build_kill_prog(kill_insns, 64,
+    struct bpf_raw_insn kill_insns[96];
+    int kill_n = build_kill_prog(kill_insns, 96,
                                   g_sealed_fd, g_pids_fd, g_owner_fd,
                                   g_task_storage_fd, g_owner_tid_fd, g_tgid_offset);
     if (kill_n < 0) return -1;
@@ -3323,6 +3454,90 @@ int arcum_seal_add_pidfd(int pidfd) {
             (int)pid, g_protected_count);
     return 0;
 }
+int arcum_seal_register_guardian_pidfd(int pidfd, uint64_t guardian_pid_tgid) {
+    uint64_t caller = 0;
+    pid_t pid = -1;
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_guardian_pidfd >= 0 || g_sealed_fd < 0 ||
+        g_task_storage_fd < 0 || g_pids_fd < 0 ||
+        g_task_group_id == 0 || g_task_group_generation == 0 ||
+        g_task_group_lease_expires_ns == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (pidfd_read_target(pidfd, &pid) != 0 || pidfd_alive(pidfd) != 0)
+        return -1;
+    /* The Guardian is deliberately single-threaded: its pid and initial tid
+     * must match the pidfd target, preventing a sibling-thread authority. */
+    if (guardian_pid_tgid == 0 ||
+        (pid_t)(uint32_t)(guardian_pid_tgid >> 32) != pid ||
+        (pid_t)(uint32_t)guardian_pid_tgid != pid ||
+        pid == getpid() || protected_pid_index(pid) >= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t pid_key = (uint32_t)pid;
+    uint8_t present = 0;
+    if (bpf_map_lookup(g_pids_fd, &pid_key, &present) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT)
+        return -1;
+
+    int retained = fcntl(pidfd, F_DUPFD_CLOEXEC, 3);
+    if (retained < 0)
+        return -1;
+    uint8_t yes = 1;
+    if (bpf_map_update(g_pids_fd, &pid_key, &yes, 0) != 0) {
+        int saved = errno;
+        close(retained);
+        errno = saved;
+        return -1;
+    }
+    const uint32_t guardian_key = 1;
+    if (bpf_map_update(g_owner_tid_fd, &guardian_key,
+                       &guardian_pid_tgid, 0) != 0) {
+        int saved = errno;
+        (void)bpf_map_delete(g_pids_fd, &pid_key);
+        close(retained);
+        errno = saved;
+        return -1;
+    }
+    struct seal_task_record record = {
+        .group_id = g_task_group_id,
+        .generation = g_task_group_generation,
+        .role = SEAL_TASK_ROLE_GUARDIAN,
+        .lifecycle_state = SEAL_TASK_LIFECYCLE_ACTIVE,
+        .spawn_permit = 0,
+        .policy_id = g_task_policy_id,
+        .lease_cookie = 0,
+        .lease_expires_ns = g_task_group_lease_expires_ns,
+        .inventory_slot = UINT32_MAX,
+        .reserved = 0,
+    };
+    if (bpf_map_update(g_task_storage_fd, &pidfd, &record, 0) != 0) {
+        int saved = errno;
+        (void)bpf_map_delete(g_pids_fd, &pid_key);
+        uint64_t zero_identity = 0;
+        (void)bpf_map_update(g_owner_tid_fd, &guardian_key, &zero_identity, 0);
+        close(retained);
+        errno = saved;
+        return -1;
+    }
+    g_guardian_pid = pid;
+    g_guardian_pidfd = retained;
+    g_guardian_pid_tgid = guardian_pid_tgid;
+    fprintf(stderr,
+            "arcum-seal: registered single-thread Guardian pid=%d generation=%llu\\n",
+            (int)pid, (unsigned long long)g_task_group_generation);
+    return 0;
+}
+
 int arcum_seal_add_pid(pid_t pid) {
     if (pid <= 0) { errno = EINVAL; return -1; }
     int pidfd = pidfd_open_target(pid);
@@ -3771,7 +3986,7 @@ static int blindfold_existing_tasks(void) {
         long pidv = strtol(ent->d_name, &end, 10);
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
-        if (pid == self) continue;
+        if (pid == self || pid == g_guardian_pid) continue;
         char exe[64];
         char tmp[4];
         snprintf(exe, sizeof exe, "/proc/%d/exe", (int)pid);
@@ -4097,7 +4312,7 @@ static int blindfold_existing_tasks(void) {
         long pidv = strtol(ent->d_name, &end, 10);
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
-        if (pid == self) continue;
+        if (pid == self || pid == g_guardian_pid) continue;
         char exe[64], tmp[4];
         snprintf(exe, sizeof exe, "/proc/%d/exe", (int)pid);
         if (readlink(exe, tmp, sizeof tmp) < 0) continue;
@@ -4273,8 +4488,12 @@ static int run_group_reaper(uint64_t generation,
     uint64_t caller = 0;
     struct seal_reap_stats before, after;
     const uint32_t key = 0;
-    if (!out || generation == 0 ||
-        current_pid_tgid(&caller) != 0 || caller != g_owner_pid_tgid) {
+    if (!out || generation == 0 || current_pid_tgid(&caller) != 0 ||
+        (caller != g_owner_pid_tgid && caller != g_guardian_pid_tgid)) {
+        fprintf(stderr, "guardian-debug: caller gate caller=%llu owner=%llu guardian=%llu\n",
+                (unsigned long long)caller,
+                (unsigned long long)g_owner_pid_tgid,
+                (unsigned long long)g_guardian_pid_tgid);
         errno = EPERM;
         return -1;
     }
@@ -4282,11 +4501,18 @@ static int run_group_reaper(uint64_t generation,
     if (g_task_reap_iter_link_fd < 0 || g_task_reap_revoke_link_fd < 0 ||
         g_task_reap_stats_fd < 0 || g_task_admission_state_fd < 0 ||
         g_sealed_fd < 0 || g_task_group_generation != generation) {
+        fprintf(stderr, "guardian-debug: descriptor/generation gate iter=%d revoke=%d stats=%d admission=%d sealed=%d generation=%llu requested=%llu\n",
+                g_task_reap_iter_link_fd, g_task_reap_revoke_link_fd,
+                g_task_reap_stats_fd, g_task_admission_state_fd, g_sealed_fd,
+                (unsigned long long)g_task_group_generation,
+                (unsigned long long)generation);
         errno = EINVAL;
         return -1;
     }
     uint32_t sealed = 0;
     if (bpf_map_lookup(g_sealed_fd, &key, &sealed) != 0 || sealed != 1) {
+        fprintf(stderr, "guardian-debug: sealed lookup failed value=%u errno=%d caller=%llu\n",
+                sealed, errno, (unsigned long long)caller);
         errno = EPERM;
         return -1;
     }
@@ -4373,6 +4599,172 @@ static uint64_t group_contains_owner_process(void) {
     return 0;
 }
 
+int arcum_seal_guardian_export_fds(int out_fds[5]) {
+    uint64_t caller = 0;
+    if (current_pid_tgid(&caller) != 0 || caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (!out_fds || g_task_reap_revoke_link_fd < 0 ||
+        g_task_reap_iter_link_fd < 0 || g_task_reap_stats_fd < 0 ||
+        g_task_admission_state_fd < 0 || g_sealed_fd < 0 ||
+        g_task_group_generation == 0 ||
+        g_task_group_lease_expires_ns == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int source[5] = {
+        g_task_reap_revoke_link_fd,
+        g_task_reap_iter_link_fd,
+        g_task_reap_stats_fd,
+        g_task_admission_state_fd,
+        g_sealed_fd,
+    };
+    for (size_t i = 0; i < 5; i++)
+        out_fds[i] = -1;
+    for (size_t i = 0; i < 5; i++) {
+        out_fds[i] = fcntl(source[i], F_DUPFD_CLOEXEC, 3);
+        if (out_fds[i] < 0) {
+            int saved = errno;
+            for (size_t j = 0; j < i; j++)
+                close(out_fds[j]);
+            for (size_t j = 0; j < 5; j++)
+                out_fds[j] = -1;
+            errno = saved;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int arcum_seal_guardian_export_owner_pidfd(void) {
+    uint64_t caller = 0;
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid ||
+        (uint32_t)(g_owner_pid_tgid >> 32) != (uint32_t)g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    pid_t owner_tgid = (pid_t)(uint32_t)(g_owner_pid_tgid >> 32);
+    if (owner_tgid <= 0 || owner_tgid != getpid()) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    return pidfd_open_target(owner_tgid);
+}
+
+int arcum_seal_guardian_prepare(void) {
+    uint64_t identity = 0;
+    if (current_pid_tgid(&identity) != 0 ||
+        (uint32_t)(identity >> 32) != (uint32_t)getpid() ||
+        (uint32_t)identity != (uint32_t)getpid()) {
+        errno = EPERM;
+        return -1;
+    }
+    /* The Guardian installs its own pidfd/signal-zero blindfold before it
+     * announces readiness. ARM deliberately skips ptrace injection for it. */
+    if (install_pidfd_blindfold() != 0)
+        return -1;
+    g_guardian_pid_tgid = identity;
+    return 0;
+}
+
+int arcum_seal_guardian_attach(int revoke_link_fd, int kill_link_fd,
+                               int stats_fd, int admission_state_fd,
+                               int sealed_fd, uint64_t generation,
+                               uint64_t lease_expires_ns) {
+    uint64_t identity = 0;
+    if (revoke_link_fd < 0 || kill_link_fd < 0 || stats_fd < 0 ||
+        admission_state_fd < 0 || sealed_fd < 0 || generation == 0 ||
+        lease_expires_ns == 0 || current_pid_tgid(&identity) != 0 ||
+        identity == 0 || identity != g_guardian_pid_tgid) {
+        errno = EINVAL;
+        return -1;
+    }
+    g_task_reap_revoke_link_fd = revoke_link_fd;
+    g_task_reap_iter_link_fd = kill_link_fd;
+    g_task_reap_stats_fd = stats_fd;
+    g_task_admission_state_fd = admission_state_fd;
+    g_sealed_fd = sealed_fd;
+    g_task_group_generation = generation;
+    g_task_group_lease_expires_ns = lease_expires_ns;
+    return 0;
+}
+
+int arcum_seal_guardian_monitor(int owner_pidfd,
+                                struct arcum_seal_reap_result *out) {
+    if (owner_pidfd < 0 || out == NULL ||
+        g_guardian_pid_tgid == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (;;) {
+        struct timespec now;
+        int clock_ok = clock_gettime(CLOCK_MONOTONIC, &now) == 0;
+        uint64_t now_ns = clock_ok
+            ? (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+              (uint64_t)now.tv_nsec : 0;
+        int expired = clock_ok && now_ns >= g_task_group_lease_expires_ns;
+        int owner_dead = !clock_ok;
+        if (!clock_ok)
+            fprintf(stderr, "arcum-guardian: monotonic clock failure; forcing immediate revoke\n");
+        if (!expired && !owner_dead) {
+            uint64_t remaining = g_task_group_lease_expires_ns - now_ns;
+            int timeout_ms = remaining / UINT64_C(1000000) > INT_MAX
+                ? INT_MAX : (int)((remaining + UINT64_C(999999)) /
+                                  UINT64_C(1000000));
+            struct pollfd owner = {.fd = owner_pidfd, .events = POLLIN};
+            int ready;
+            do { ready = poll(&owner, 1, timeout_ms); }
+            while (ready < 0 && errno == EINTR);
+            if (ready < 0) {
+                owner_dead = 1;
+                fprintf(stderr, "arcum-guardian: owner pidfd poll failed errno=%d; forcing immediate revoke\n",
+                        errno);
+            } else if (ready > 0) {
+                /* Any unexpected pidfd poll event is treated as owner loss;
+                 * it must never leave live members after monitor uncertainty. */
+                owner_dead = 1;
+                fprintf(stderr, "arcum-guardian: owner pidfd event revents=0x%x\n", owner.revents);
+            } else if (ready == 0) {
+                expired = 1;
+                fprintf(stderr, "arcum-guardian: lease deadline reached without owner pidfd readiness\n");
+            }
+        }
+        if (!owner_dead && !expired)
+            continue;
+
+        int rc = expired
+            ? arcum_seal_reap_expired_group(g_task_group_generation,
+                                             g_task_group_lease_expires_ns,
+                                             out)
+            : arcum_seal_revoke_group_now(g_task_group_generation, out);
+        if (rc != 0 && expired && errno == EAGAIN) {
+            struct timespec short_pause = {.tv_sec = 0, .tv_nsec = 5000000};
+            while (nanosleep(&short_pause, &short_pause) != 0 && errno == EINTR) {}
+            continue;
+        }
+        if (rc == 0 && out->failed == 0 && out->matched == out->signaled) {
+            fprintf(stderr,
+                    "arcum-guardian: revoke complete reason=%s matched=%llu signaled=%llu failed=%llu\\n",
+                    expired ? "lease-expired" : "owner-dead",
+                    (unsigned long long)out->matched,
+                    (unsigned long long)out->signaled,
+                    (unsigned long long)out->failed);
+            return 0;
+        }
+        int saved = (rc == 0) ? EIO : errno;
+        fprintf(stderr,
+                "arcum-guardian: revoke attempt failed reason=%s errno=%d; retrying while admission remains fail-closed\\n",
+                expired ? "lease-expired" : "owner-dead", saved);
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 50000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+        /* Owner death/expiry is latched: never return to passive monitoring. */
+        owner_dead = 1;
+        expired = 0;
+    }
+}
+
 int arcum_seal_reap_expired_group(uint64_t generation,
                                    uint64_t lease_expires_ns,
                                    struct arcum_seal_reap_result *out) {
@@ -4420,6 +4812,27 @@ int arcum_seal_arm(void) {
     const uint32_t sealed_key = 0, one = 1;
     uint8_t pid_val = 0;
     uint32_t sealed_val = 0;
+    if (g_guardian_pidfd >= 0) {
+        struct seal_task_record guardian_record;
+        uint32_t guardian_pid_key = (uint32_t)g_guardian_pid;
+        uint8_t guardian_pid_value = 0;
+        if (pidfd_alive(g_guardian_pidfd) != 0 ||
+            bpf_map_lookup(g_pids_fd, &guardian_pid_key,
+                           &guardian_pid_value) != 0 ||
+            guardian_pid_value != 1 ||
+            bpf_map_lookup(g_task_storage_fd, &g_guardian_pidfd,
+                           &guardian_record) != 0 ||
+            guardian_record.role != SEAL_TASK_ROLE_GUARDIAN ||
+            guardian_record.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE ||
+            guardian_record.spawn_permit != 0 ||
+            guardian_record.inventory_slot != UINT32_MAX ||
+            guardian_record.generation != g_task_group_generation ||
+            guardian_record.group_id != g_task_group_id) {
+            errno = EKEYREJECTED;
+            fprintf(stderr, "arcum-seal: Guardian preflight failed; refusing ARM\\n");
+            return -1;
+        }
+    }
     /* Verify every enrolled member before installing seccomp blindfolds:
      * the owner still needs pidfd_send_signal(0) for this preflight. */
     for (size_t i = 0; i < g_protected_count; i++) {
@@ -4710,7 +5123,7 @@ static int task_guard_jumps_valid(const struct bpf_raw_insn *ins, int n) {
 static int kill_jumps_valid(const struct bpf_raw_insn *ins, int n) {
     int allow=-1,deny=-1,storage_helper=0,current_helper=0,map_lookup=0;
     int conditional=0,unconditional=0,exits=0;
-    if(!ins || n<40 || n>80) return -1;
+    if(!ins || n<40 || n>96) return -1;
     for(int i=0;i<n;i++) {
         if(ins[i].code==0xb7 && (ins[i].regs&0x0f)==R0 && ins[i].imm==0)
             allow=i;
@@ -4736,11 +5149,49 @@ static int kill_jumps_valid(const struct bpf_raw_insn *ins, int n) {
     }
     if(allow<0 || deny<0 || allow+1>=n || deny+1>=n ||
        ins[allow+1].code!=0x95 || ins[deny+1].code!=0x95 ||
-       storage_helper!=1 || current_helper<2 || map_lookup<3 || exits!=2 ||
+       storage_helper!=2 || current_helper<2 || map_lookup<4 || exits!=2 ||
        conditional<8 || unconditional<2) {
         fprintf(stderr,"kill-jumps shape mismatch allow=%d deny=%d storage=%d current=%d map=%d conditional=%d unconditional=%d exits=%d n=%d\n",
                 allow,deny,storage_helper,current_helper,map_lookup,conditional,unconditional,exits,n);
         return -1;
+    }
+    return 0;
+}
+
+static int bpf_cmd_jumps_valid(const struct bpf_raw_insn *ins, int n) {
+    int map_lookup = 0, current_owner = 0, exits = 0;
+    int pid_tgid_compares = 0;
+    int owner_key_zero = 0, guardian_key_one = 0;
+    if (!ins || n < 55 || n > 96) return -1;
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code == 0x85) {
+            if (ins[i].imm == BPF_FUNC_map_lookup_elem) map_lookup++;
+            if (ins[i].imm == BPF_FUNC_get_current_pid_tgid) current_owner++;
+        }
+        if (ins[i].code == 0x95) exits++;
+        if (ins[i].code == 0x1d &&
+            ins[i].regs == ((R7 << 4) | R0))
+            pid_tgid_compares++;
+        if (ins[i].code == 0xb4 && ins[i].regs == R0 && ins[i].imm == 0)
+            owner_key_zero++;
+        if (ins[i].code == 0xb4 && ins[i].regs == R0 && ins[i].imm == 1)
+            guardian_key_one++;
+        if (ins[i].code == 0x05 || ins[i].code == 0x15 ||
+            ins[i].code == 0x1d || ins[i].code == 0x55 ||
+            ins[i].code == 0x5d) {
+            int target = i + 1 + ins[i].off;
+            if (target < 0 || target >= n) return -1;
+        }
+    }
+    if (map_lookup != 3 || current_owner != 1 || exits != 3 ||
+        pid_tgid_compares != 2 ||
+        owner_key_zero != 2 || guardian_key_one != 1)
+        return -1;
+    /* Command cases 19..30 and the default edge at 31 must enter the
+     * owner/Guardian identity dispatcher (instruction 34). */
+    for (int i = 19; i <= 31; i++) {
+        int target = i + 1 + ins[i].off;
+        if (target != 34) return -1;
     }
     return 0;
 }
@@ -5034,17 +5485,19 @@ int arcum_seal_selfcheck(void) {
     int task_fork_n = build_task_admission_complete_prog(
         completion_ins, 80, 11, 12, 13, 1872, 2216, 8);
     int admission_completion_ok = task_free_n > 0 && task_fork_n > 0;
-    int nk = build_kill_prog(ins, 80, 3, 4, 5, 7, 6, 64);
+    int nk = build_kill_prog(ins, 96, 3, 4, 5, 7, 6, 64);
     int jumps_kill = nk > 0 && kill_jumps_valid(ins, nk) == 0;
+    int ncmd = build_bpf_cmd_deny(ins, 96, 3, 4, 5);
+    int jumps_cmd = ncmd > 0 && bpf_cmd_jumps_valid(ins, ncmd) == 0;
     int nb = build_bprm_exec_deny(ins, 192, 3, 7, 8, 9, 10,
                                   64, 32, 40, 16, 64, 80, 0, 24, 4);
     int jumps_bprm = nb > 0 && bprm_exec_jumps_valid(ins, nb) == 0;
-    int jumps_ok = jumps_ptrace && jumps_kill && task_alloc_ok &&
+    int jumps_ok = jumps_ptrace && jumps_kill && jumps_cmd && task_alloc_ok &&
                    admission_completion_ok && jumps_bprm;
-    fprintf(stderr, "arcum-seal: flow selfcheck taskguard=%d n=%d taskalloc=%d n=%d admission-completion=%d free-n=%d fork-n=%d kill=%d n=%d bprm=%d n=%d\n",
+    fprintf(stderr, "arcum-seal: flow selfcheck taskguard=%d n=%d taskalloc=%d n=%d admission-completion=%d free-n=%d fork-n=%d kill=%d n=%d bpf-cmd=%d n=%d bprm=%d n=%d\n",
             jumps_ptrace, np, task_alloc_ok, task_alloc_n,
             admission_completion_ok, task_free_n, task_fork_n,
-            jumps_kill, nk, jumps_bprm, nb);
+            jumps_kill, nk, jumps_cmd, ncmd, jumps_bprm, nb);
 
     int tgid_off = -1, ptrace_id = -1, kill_id = -1, kflag_off = -1;
     int btf_ok = selfcheck_btf(&tgid_off, &ptrace_id, &kill_id, &kflag_off) == 0;
@@ -5135,7 +5588,7 @@ int arcum_seal_test_init_command_guard(void) {
     if (btf_id < 0) { errno = ENOENT; return -1; }
     g_sealed_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, BPF_F_RDONLY_PROG);
     if (g_sealed_fd < 0) return -1;
-    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG);
+    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 2, BPF_F_RDONLY_PROG);
     if (g_owner_tid_fd < 0) return -1;
     if (current_pid_tgid(&owner) != 0) return -1;
     g_owner_pid_tgid = owner;
@@ -5168,6 +5621,27 @@ int arcum_seal_test_exec_denial_stage(uint32_t *stage) {
             diagnostic.stage, (unsigned long long)diagnostic.actual,
             (unsigned long long)diagnostic.expected);
     memset(&diagnostic, 0, sizeof diagnostic);
+    return 0;
+}
+
+int arcum_seal_test_export_reaper_fds(int out_fds[2]) {
+    if (!out_fds || g_sealed_fd < 0 || g_task_reap_iter_link_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    out_fds[0] = -1;
+    out_fds[1] = -1;
+    out_fds[0] = fcntl(g_sealed_fd, F_DUPFD_CLOEXEC, 3);
+    if (out_fds[0] < 0)
+        return -1;
+    out_fds[1] = fcntl(g_task_reap_iter_link_fd, F_DUPFD_CLOEXEC, 3);
+    if (out_fds[1] < 0) {
+        int saved = errno;
+        close(out_fds[0]);
+        out_fds[0] = -1;
+        errno = saved;
+        return -1;
+    }
     return 0;
 }
 

@@ -1,0 +1,11 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh015-bpf-command-custody-qualified/Image
+399bb7ef47004a224435c3439564b8d141fd1754ad9d91caed4f4e5ce79981ad  /data/gpt-zero/zero-horizon-cp065/zero-core/bin/arcum-bpf-command-policy-guest
+0f28544aaebff1fec49443bbb05899f068a3736b5fe30669f1493d7ecda1aae0  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-1/initramfs.cpio.gz
+9da520f792005963e0b71c352af70c19a39f47bf6442e635981d10aa7ec7c48c  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-1/serial.log
+0a25bd633b1bfcb0b7b110f61798480cc734f68bb67ff48b36f29976bc5fe868  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-1/serial.log.gz
+6c7949830aaa197f3c1672f413b67f8d8dfc70b6438ed227e2c93a7f074d94d6  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-2/initramfs.cpio.gz
+b6a1c74a431984786626d8748210e08c3d806dfc18052c87f6e3040c0c032d70  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-2/serial.log
+7c101efbb8805febeba17260805c092906d6c1ad4c02f975a1d470030d668289  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-2/serial.log.gz
+9127748740c37937e1f2b894325fedb399ae36b1e76cd89d56010cd0c86a715c  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-3/initramfs.cpio.gz
+355080868113caa975465197fbb1d7ba3a2ed8e788fa3bc63937f201740902ec  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-3/serial.log
+737c30a5c717fb876d0b7e52e3312a1bc10ef4cac17327f032435421dcaf4b07  /tmp/cp065-guardian-lease-expiry-20261220-final5/guardian-lease-expiry-run-3/serial.log.gz

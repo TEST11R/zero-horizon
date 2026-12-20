@@ -38,6 +38,8 @@ for mode in $modes; do
         supervisor-capacity-64) marker=ZH062_SUPERVISOR_CAPACITY_64_PASS ;;
         supervisor-publication-rollback) marker=ZH063_SUPERVISOR_PUBLICATION_ROLLBACK_PASS ;;
         owner-death-reaper-gap) marker=ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP ;;
+        guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS ;;
+        guardian-lease-expiry) marker=ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -212,6 +214,40 @@ INIT
             grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
                 echo "FAIL CP063 reaper did not reap exactly one supervisor run $run" >&2
                 tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-owner-death" ]; then
+            grep -q 'PASS CP065 broker owner exited after ARM with Guardian attached' "$work/serial.log" || {
+                echo "FAIL CP065 owner did not exit with Guardian attached run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM' "$work/serial.log" || {
+                echo "FAIL CP065 broker owner can terminate registered Guardian run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM' "$work/serial.log" || {
+                echo "FAIL CP065 unrelated process gained Guardian-only BPF command authority run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP065 exec-separated Guardian killed/reaped supervisor and workload after broker owner death' "$work/serial.log" || {
+                echo "FAIL CP065 Guardian did not reap both pre-existing tasks run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-lease-expiry" ]; then
+            grep -q 'PASS CP065 exec-separated Guardian lease-expiry path killed/reaped supervisor and workload' "$work/serial.log" || {
+                echo "FAIL CP065 Guardian lease-expiry path did not reap group run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'lease deadline reached without owner pidfd readiness' "$work/serial.log" || {
+                echo "FAIL CP065 Guardian did not wait for fixed lease expiry run $run" >&2
+                tail -120 "$work/serial.log" >&2
                 exit 1
             }
         fi

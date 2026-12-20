@@ -159,8 +159,8 @@ $(BIN)/arcum-measured-exec-guest: tests/guest-measured-exec.c src/seal.c src/mea
 $(BIN)/exec-verity-target: tests/exec-verity-target.S | $(BIN)
 	$(CC) -nostdlib -static -Wl,-e,_start -Wl,--build-id=none -o $@ $<
 
-$(BIN)/arcum-bpf-command-policy-guest: tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -pthread -o $@ tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/util.c
+$(BIN)/arcum-bpf-command-policy-guest: tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/measured_exec.h src/seccomp.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -pthread -o $@ tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/seccomp.c src/util.c
 
 # DESTRUCTIVE: execution only as PID 1 of a disposable separate guest.
 # Do not add to make test or portable suite; building it is harmless.

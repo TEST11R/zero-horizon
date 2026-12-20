@@ -847,3 +847,15 @@ A test execution and a security result are different claims. A missing prerequis
 - Marker: ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP. Evidence: zero-core/tests/results/cp064-owner-death-reaper-gap-20261220/final/; raw logs, compressed logs and initramfs files all verify against SHA256SUMS.
 - Full native make -j2 all: PASS. make -j2 test-portable: PASS. CP056–CP064 BPF source-custody checker: PASS. Guest runner shell syntax, checker Python compilation and git diff --check: PASS.
 - Interpretation: fixed expiry closes admission but does not autonomously kill existing members after owner death. An independently authorised Guardian and its failure/restart model are required before ZH-015 can be accepted. This is a release blocker; ZH-015 remains PARTIAL.
+
+
+## ZH-CP-065 — pre-authorised Guardian owner-loss and lease-expiry teardown — 2026-12-20
+
+- Fresh Oracle 7.0.0-1017 AArch64 QEMU TCG matrix: **3/3 broker-owner-death runs and 3/3 fixed-lease-expiry runs passed**.
+- Each test launches the Guardian through exec, registers exact pid_tgid identity before ARM, transfers only the owner pidfd plus five reaper descriptors, and waits for Guardian attachment before sealing.
+- Each run denies broker-owner kill(SIGKILL) and pidfd_send_signal(SIGKILL) against Guardian. An unrelated root process inheriting reaper FDs is denied BPF_MAP_LOOKUP_ELEM, BPF_ITER_CREATE and Guardian SIGKILL.
+- Owner-death runs observe owner pidfd readability. Lease-expiry runs observe the fixed monotonic deadline while the broker remains alive.
+- Every run records 258 bounded iterator callbacks, two exact matches, two accepted SIGKILLs and zero failures; supervisor and workload are wait-reaped; guest exit is 0.
+- Evidence and SHA256SUMS: zero-core/tests/results/cp065-guardian-owner-loss-20261220/final/. All copied raw logs, compressed logs, initramfs images and input hash files verify.
+- CP056–CP065 BPF source-custody checker: PASS. Full make all and make test-portable: PASS. Guest runner syntax, checker Python compilation and diff check are recorded in CP-065 closeout.
+- Boundary: one Guardian only. Guardian crash/restart, redundant peer failover, interrupted reaper recovery after Guardian death and durable anti-rollback remain open. ZH-015 remains PARTIAL.

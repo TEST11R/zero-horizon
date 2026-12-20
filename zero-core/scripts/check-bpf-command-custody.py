@@ -12,54 +12,52 @@ if start < 0 or end < 0:
     raise SystemExit("FAIL: cannot locate build_bpf_cmd_deny()")
 body = text[start:end]
 
-# These eight commands intentionally remain denied even to the broker owner.
+# These eight mutation/link commands remain denied to both owner and Guardian.
 expected_deny_all = {34, 29, 28, 9, 5, 2, 3, 8}
-# These twelve commands have explicit owner-check branches before the default.
-expected_explicit_owner = {1, 4, 7, 11, 12, 13, 14, 15, 19, 23, 30, 31}
-instructions = re.findall(r"out\[n\+\+\] = (.*?);", body)
-branch_rows = []
-for index, insn in enumerate(instructions):
-    match = re.fullmatch(r"I_JEQ_IMM\(R6,\s*(\d+),\s*(\d+)\).*", insn)
-    if match:
-        branch_rows.append((int(match.group(1)), index, int(match.group(2))))
-values = [value for value, _, _ in branch_rows]
-if len(values) != len(set(values)):
-    raise SystemExit("FAIL: duplicate BPF command branch")
-if set(values) != expected_deny_all | expected_explicit_owner:
-    raise SystemExit(f"FAIL: command branch drift: {sorted(set(values))}")
-deny_index = next((i for i, insn in enumerate(instructions)
-                   if insn.startswith("I_MOV64_IMM(R0, -1)")), -1)
-owner_index = next((i for i, insn in enumerate(instructions)
-                    if insn.startswith("I_CALL(BPF_FUNC_get_current_pid_tgid)")), -1)
-if deny_index < 0 or owner_index < 0:
-    raise SystemExit("FAIL: deny or owner instruction not found")
-for value, index, offset in branch_rows:
-    target = index + offset + 1
-    if value in expected_deny_all and target != deny_index:
-        raise SystemExit(f"FAIL: deny-all command {value} targets instruction {target}, expected {deny_index}")
-    if value in expected_explicit_owner and target != owner_index:
-        raise SystemExit(f"FAIL: owner command {value} targets instruction {target}, expected {owner_index}")
-default_index = next((i for i, insn in enumerate(instructions)
-                      if insn.startswith("I_JA(2)")), -1)
-if default_index < 0 or default_index + 2 + 1 != owner_index:
-    raise SystemExit("FAIL: unmatched commands do not jump to owner check")
-allow_index = next((i for i, insn in enumerate(instructions)
-                    if insn.startswith("I_MOV64_IMM(R0, 0)") and i > default_index), -1)
-owner_match = next(((i, int(re.search(r",\s*(-?\d+)\)\s*$", insn).group(1)))
-                    for i, insn in enumerate(instructions)
-                    if insn.startswith("I_JEQ_REG(R0, R7,")), None)
-if allow_index < 0 or owner_match is None or owner_match[0] + owner_match[1] + 1 != allow_index:
-    raise SystemExit("FAIL: matching owner pid_tgid does not reach explicit allow return")
+# The narrow read-only commands are the only Guardian candidates. All other
+# read-only commands remain exact-owner-only.
+expected_owner_only = {4, 7, 11, 12, 13, 14, 15, 19, 23, 30, 31}
+expected_owner_or_guardian = {1}
+command_values = [
+    int(value) for value in re.findall(
+        r"C\(I_JEQ_IMM\(R6,\s*(\d+),\s*0\)\);", body
+    )
+]
+top_level_commands, guardian_commands = command_values[:20], command_values[20:]
+if len(top_level_commands) != 20 or len(top_level_commands) != len(set(top_level_commands)):
+    raise SystemExit("FAIL: duplicate or missing top-level BPF command branch")
+if set(top_level_commands) != expected_deny_all | expected_owner_only | expected_owner_or_guardian:
+    raise SystemExit(f"FAIL: command branch drift: {sorted(set(top_level_commands))}")
+if guardian_commands != [1, 33]:
+    raise SystemExit(f"FAIL: Guardian command allowlist drift: {guardian_commands}")
+for required in (
+    "for (int i = 11; i <= 18; i++)",
+    "out[i].off = (int16_t)(deny_label - i - 1)",
+    "for (int i = 19; i <= 30; i++)",
+    "out[i].off = (int16_t)(owner_check_label - i - 1)",
+    "out[31].off = (int16_t)(owner_check_label - 31 - 1)",
+    "guardian_lookup_jump",
+    "guardian_iter_jump",
+    "guardian_deny_jump",
+    "guardian_missing_jump",
+    "guardian_match_jump",
+    "guardian_check_label",
+):
+    if required not in body:
+        raise SystemExit(f"FAIL: Guardian BPF branch dispatch missing {required}")
 if "I_LD_MAP_FD_LO(R1, owner_tid_fd)" not in body:
-    raise SystemExit("FAIL: exact pid_tgid owner map lookup missing")
+    raise SystemExit("FAIL: exact pid_tgid identity map lookup missing")
+if len(re.findall(r"I_JEQ_REG\(R0,\s*R7,\s*0\)", body)) != 2:
+    raise SystemExit("FAIL: owner and Guardian exact pid_tgid comparisons missing")
 if "I_RSH64_IMM(R0, 32)" in body:
-    raise SystemExit("FAIL: BPF command owner comparison was weakened to TGID-only")
-if "I_LDX_DW(R0, R0, 0)" not in body:
-    raise SystemExit("FAIL: owner pid_tgid value is not loaded as 64-bit")
+    raise SystemExit("FAIL: Guardian BPF command identity weakened to TGID-only")
+
 seal = text
-if "g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG)" not in seal:
+if "const uint32_t guardian_key = 1;" not in seal:
+    raise SystemExit("FAIL: Guardian exact pid_tgid is not stored in frozen identity slot 1")
+if "g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 2, BPF_F_RDONLY_PROG)" not in seal:
     raise SystemExit("FAIL: exact owner pid_tgid map must have an 8-byte value")
-if "build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_tid_fd)" not in seal:
+if "build_bpf_cmd_deny(ins, 96, g_sealed_fd, g_owner_tid_fd," not in seal or "g_task_storage_fd)" not in seal:
     raise SystemExit("FAIL: production BPF hook is not wired to exact owner map")
 if "g_owner_pid_tgid = owner;" not in seal:
     raise SystemExit("FAIL: exact owner pid_tgid is not pinned at seal initialization")
@@ -109,7 +107,11 @@ kill_end = seal.find("/* Return -EPERM once the sealed flag is 1", kill_start)
 if kill_start < 0 or kill_end < 0:
     raise SystemExit("FAIL: dedicated task_kill policy builder missing")
 kill_body = seal[kill_start:kill_end]
-for required in ("owner_tid_fd", "I_LDX_W(R9, R1, 16)", "I_JEQ_IMM(R9, 9", "I_JEQ_IMM(R9, 15"):
+for required in (
+    "owner_tid_fd", "I_LDX_W(R9,R1,16)", "I_JEQ_IMM(R9,9", "I_JEQ_IMM(R9,15",
+    "guardian_group_match", "guardian_generation_match", "guardian_policy_match",
+    "SEAL_TASK_ROLE_GUARDIAN", "SEAL_TASK_LIFECYCLE_ACTIVE",
+):
     if required not in kill_body:
         raise SystemExit(f"FAIL: task_kill policy missing {required}")
 if "kill_jumps_valid(ins, nk)" not in seal:
@@ -571,12 +573,12 @@ if "args[0]" not in seccomp or "BPF_ITER_CREATE" not in seccomp or "BPF_MAP_LOOK
 bpf_cmd_policy_start = seal.index("static int build_bpf_cmd_deny(")
 bpf_cmd_policy_end = seal.index("\nstatic int ", bpf_cmd_policy_start + 1)
 bpf_cmd_policy = seal[bpf_cmd_policy_start:bpf_cmd_policy_end]
-if ("I_JA(2)" not in bpf_cmd_policy
-        or "BPF_ITER_CREATE (33)" not in bpf_cmd_policy
+if ("guardian_iter_jump" not in bpf_cmd_policy
+        or "guardian_check_label" not in bpf_cmd_policy
+        or "I_JEQ_IMM(R6, 33, 0)" not in bpf_cmd_policy
         or "I_CALL(BPF_FUNC_get_current_pid_tgid)" not in bpf_cmd_policy
-        or "Compare the full pid_tgid" not in bpf_cmd_policy
-        or "I_JEQ_IMM(R6, 33," in bpf_cmd_policy):
-    raise SystemExit("FAIL BPF_ITER_CREATE must be non-denied but pass exact pid_tgid owner mediation")
+        or "guardian_match_jump" not in bpf_cmd_policy):
+    raise SystemExit("FAIL BPF_ITER_CREATE must reach the exact Guardian pid_tgid slot, not default allow")
 
 # CP056: task admission and teardown share one atomic close/count word.
 for required in (
@@ -917,4 +919,45 @@ for required in (
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP064 owner-death runner assertion missing {required}")
 
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap reproduced (release blocker), 17 owned hooks and TASK_STORAGE custody")
+# CP065: the pre-armed, exec-separated Guardian has one exact pid_tgid slot,
+# reaper-only BPF commands, owner-pidfd monitoring, and same-group signal scope.
+for required in (
+    "SEAL_TASK_ROLE_GUARDIAN",
+    "arcum_seal_register_guardian_pidfd",
+    "arcum_seal_guardian_export_fds",
+    "arcum_seal_guardian_export_owner_pidfd",
+    "arcum_seal_guardian_monitor",
+    "arcum_seal_guardian_prepare",
+    "guardian_group_match",
+    "guardian_generation_match",
+    "guardian_policy_match",
+    "owner must be the process-leader thread for pidfd monitoring",
+    "arcum-guardian: owner pidfd poll failed errno=%d; forcing immediate revoke",
+    "rc != 0 && expired && errno == EAGAIN",
+    "rc == 0 && out->failed == 0 && out->matched == out->signaled",
+    "(rc == 0) ? EIO : errno",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP065 Guardian authority implementation missing {required}")
+for required in (
+    "guardian_owner_death_guest_test",
+    "guardian_worker_main",
+    "arcum_seal_test_export_reaper_fds",
+    "PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM",
+    "PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM",
+    "ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS",
+    "ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP065 Guardian guest regression missing {required}")
+for required in (
+    "guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS",
+    "guardian-lease-expiry) marker=ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS",
+    "PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM",
+    "PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM",
+    "bounded task index scanned=258 .*matched=2 signaled=2 failed=0",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP065 Guardian runner assertion missing {required}")
+
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian with scoped BPF/task-kill authority, 17 owned hooks and TASK_STORAGE custody")
