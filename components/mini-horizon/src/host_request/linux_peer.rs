@@ -140,6 +140,7 @@ pub fn submit_pilot_request(
 /// The supervisor must supply an exclusive stream already tied to this
 /// installed app; operating-system peer credentials alone do not do that.
 pub struct PendingPilotReply<'a> {
+    custody: Option<Custody<'a>>,
     stream: UnixStream,
     target: RecoveredPilotTarget<'a>,
     ticket: Ticket,
@@ -154,15 +155,100 @@ pub enum PilotDeliveryError {
     Io(io::ErrorKind),
 }
 
+/// Trusted supervisor observation for this exact exclusive connection.
+/// The launch ID must never be reused, including after PID reuse.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SupervisedLaunch {
+    pub instance: NonZeroU64,
+    pub peer: ExpectedPeer,
+    pub installation: crate::bootstrap::RegistrationView,
+}
+
+/// Resolve the live association from protected supervisor state on each
+/// call. Never derive it from the fd number, peer credentials or app data.
+/// Do not consume bytes, duplicate the stream or wait past the deadline.
+pub trait LaunchReadback: Sync {
+    fn current(
+        &self,
+        stream: std::os::fd::BorrowedFd<'_>,
+        deadline: Instant,
+    ) -> Option<SupervisedLaunch>;
+}
+
+struct Custody<'a> {
+    owner: &'a dyn LaunchReadback,
+    launch: SupervisedLaunch,
+}
+
+fn recheck(
+    custody: &Option<Custody<'_>>,
+    stream: &UnixStream,
+    deadline: Instant,
+) -> Result<(), TaskError> {
+    use std::os::fd::AsFd;
+    let Some(c) = custody else { return Ok(()) }; // Existing relay API only.
+    if Instant::now() >= deadline {
+        return Err(TaskError::Deadline);
+    }
+    if c.owner.current(stream.as_fd(), deadline).as_ref() != Some(&c.launch) {
+        return Err(TaskError::Binding(crate::bindings::BindingError::Denied));
+    }
+    if Instant::now() >= deadline {
+        return Err(TaskError::Deadline);
+    }
+    Ok(())
+}
+
+/// The trusted host selects owner and target. No fallback on refusal.
+pub fn admit_supervised_reply<'a>(
+    runtime: &mut LocalRuntime<'_>,
+    stream: UnixStream,
+    owner: &'a dyn LaunchReadback,
+    mut target: RecoveredPilotTarget<'a>,
+) -> Result<PendingPilotReply<'a>, PilotSubmissionError> {
+    use std::os::fd::AsFd;
+    let now = Instant::now();
+    let limit = now
+        .checked_add(MAX_RECEIVE)
+        .ok_or(PilotSubmissionError::Receive(PilotReceiveError::Deadline))?;
+    target.deadline = target.deadline.min(limit);
+    remaining(target.deadline).map_err(PilotSubmissionError::Receive)?;
+    let launch = owner
+        .current(stream.as_fd(), target.deadline)
+        .filter(|launch| &launch.installation == target.app.expected)
+        .ok_or(PilotSubmissionError::Task(TaskError::Binding(
+            crate::bindings::BindingError::Denied,
+        )))?;
+    admit(
+        runtime,
+        stream,
+        launch.peer,
+        target,
+        Some(Custody { owner, launch }),
+    )
+}
+
 pub fn admit_pilot_reply<'a>(
+    runtime: &mut LocalRuntime<'_>,
+    stream: UnixStream,
+    peer: ExpectedPeer,
+    target: RecoveredPilotTarget<'a>,
+) -> Result<PendingPilotReply<'a>, PilotSubmissionError> {
+    admit(runtime, stream, peer, target, None)
+}
+
+fn admit<'a>(
     runtime: &mut LocalRuntime<'_>,
     mut stream: UnixStream,
     peer: ExpectedPeer,
     target: RecoveredPilotTarget<'a>,
+    custody: Option<Custody<'a>>,
 ) -> Result<PendingPilotReply<'a>, PilotSubmissionError> {
     check_handoff(runtime, &stream, peer, &target)?;
+    recheck(&custody, &stream, target.deadline).map_err(PilotSubmissionError::Task)?;
     let request =
         receive(&mut stream, peer, target.deadline).map_err(PilotSubmissionError::Receive)?;
+    recheck(&custody, &stream, target.deadline).map_err(PilotSubmissionError::Task)?;
     let ticket = runtime
         .submit_recovered_checked_add(
             target.app.manifest,
@@ -172,6 +258,7 @@ pub fn admit_pilot_reply<'a>(
         )
         .map_err(PilotSubmissionError::Task)?;
     Ok(PendingPilotReply {
+        custody,
         stream,
         target,
         ticket,
@@ -183,6 +270,8 @@ impl PendingPilotReply<'_> {
     /// Status stays bound to the admitted target and never releases output.
     pub fn state(&self, runtime: &mut LocalRuntime<'_>) -> Result<TaskState, PilotDeliveryError> {
         remaining(self.target.deadline).map_err(|_| PilotDeliveryError::Deadline)?;
+        recheck(&self.custody, &self.stream, self.target.deadline)
+            .map_err(PilotDeliveryError::Task)?;
         let app = &self.target.app;
         let mut client = runtime
             .client_for_recovered_installation(app.manifest, app.evidence, app.expected)
@@ -195,6 +284,8 @@ impl PendingPilotReply<'_> {
             .snapshot_for_resource(self.target.resource, &self.ticket)
             .map_err(PilotDeliveryError::Task)?;
         remaining(self.target.deadline).map_err(|_| PilotDeliveryError::Deadline)?;
+        recheck(&self.custody, &self.stream, self.target.deadline)
+            .map_err(PilotDeliveryError::Task)?;
         Ok(snapshot.state)
     }
 
@@ -207,6 +298,8 @@ impl PendingPilotReply<'_> {
         runtime: &mut LocalRuntime<'_>,
     ) -> Result<(), PilotDeliveryError> {
         remaining(self.target.deadline).map_err(|_| PilotDeliveryError::Deadline)?;
+        recheck(&self.custody, &self.stream, self.target.deadline)
+            .map_err(PilotDeliveryError::Task)?;
         let app = self.target.app;
         let snapshot = runtime
             .drive_recovered_installed_task(
@@ -232,6 +325,7 @@ impl PendingPilotReply<'_> {
         );
         let mut pending = bytes.as_slice();
         while !pending.is_empty() {
+            recheck(&self.custody, &self.stream, end).map_err(PilotDeliveryError::Task)?;
             let timeout = remaining(end).map_err(|_| PilotDeliveryError::Deadline)?;
             self.stream
                 .set_write_timeout(Some(timeout))

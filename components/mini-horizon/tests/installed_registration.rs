@@ -797,7 +797,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                 NonZeroU32::new(geteuid().as_raw()),
                 NonZeroU32::new(getegid().as_raw()),
             ) {
-                for scenario in ["reverse", "revoked", "disconnected"] {
+                for scenario in ["reverse", "revoked", "disconnected", "replaced"] {
                     let duplex_journal = TestJournal::default();
                     let mut duplex = prepare_recovered_host_for_apps(
                         config,
@@ -833,10 +833,50 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     };
                     let (server_a, caller_a) = setup(a);
                     let (server_b, caller_b) = setup(b);
-                    let pending_a = admit_pilot_reply(
+                    use mini_horizon_v2::host_request::linux_peer::{
+                        LaunchReadback, SupervisedLaunch, admit_supervised_reply,
+                    };
+                    use rustix::fs::fstat;
+                    use std::sync::Mutex;
+                    struct Relay(u64, Mutex<SupervisedLaunch>);
+                    impl LaunchReadback for Relay {
+                        fn current(
+                            &self,
+                            fd: std::os::fd::BorrowedFd<'_>,
+                            _: Instant,
+                        ) -> Option<SupervisedLaunch> {
+                            (fstat(fd).ok()?.st_ino == self.0)
+                                .then(|| self.1.lock().unwrap().clone())
+                        }
+                    }
+                    let relay = Relay(
+                        fstat(&server_a).unwrap().st_ino,
+                        Mutex::new(SupervisedLaunch {
+                            instance: NonZeroU64::MIN,
+                            peer: peer(),
+                            installation: first.clone(),
+                        }),
+                    );
+                    let (other, _client) = UnixStream::pair().unwrap();
+                    assert!(matches!(
+                        admit_supervised_reply(
+                            &mut duplex,
+                            other,
+                            &relay,
+                            RecoveredPilotTarget {
+                                app: first_app(),
+                                resource: &first_resource,
+                                deadline,
+                            }
+                        ),
+                        Err(PilotSubmissionError::Task(TaskError::Binding(
+                            BindingError::Denied
+                        )))
+                    ));
+                    let pending_a = admit_supervised_reply(
                         &mut duplex,
                         server_a,
-                        peer(),
+                        &relay,
                         RecoveredPilotTarget {
                             app: first_app(),
                             resource: &first_resource,
@@ -905,6 +945,22 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             pending_b.complete_and_reply(&mut duplex).unwrap();
                             authority.first.replace(installed);
                         }
+                        "replaced" => {
+                            // Same relay PID and deployment, different launch.
+                            relay.1.lock().unwrap().instance = NonZeroU64::new(2).unwrap();
+                            assert_eq!(
+                                pending_a.complete_and_reply(&mut duplex),
+                                Err(PilotDeliveryError::Task(TaskError::Binding(
+                                    BindingError::Denied
+                                )))
+                            );
+                            assert!(duplex_journal.started.borrow().is_empty());
+                            assert_eq!(
+                                caller_a.receive(),
+                                Err(PilotClientError::Reply(HostReplyError::Length))
+                            );
+                            pending_b.complete_and_reply(&mut duplex).unwrap();
+                        }
                         "disconnected" => {
                             drop(caller_a);
                             assert_eq!(
@@ -951,14 +1007,21 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     }
                     assert_eq!(caller_b.receive().unwrap().value, 49);
                     let events = duplex_journal.finished.borrow();
-                    assert_eq!(events.len(), if scenario == "revoked" { 1 } else { 2 });
+                    assert_eq!(
+                        events.len(),
+                        if matches!(scenario, "revoked" | "replaced") {
+                            1
+                        } else {
+                            2
+                        }
+                    );
                     assert_eq!(duplex_journal.started.borrow().len(), events.len());
                     let clients: Vec<_> = events.iter().map(|event| &event.client).collect();
                     match scenario {
                         "reverse" => {
                             assert_eq!(clients, [&second.identity.client, &first.identity.client])
                         }
-                        "revoked" => assert_eq!(clients, [&second.identity.client]),
+                        "revoked" | "replaced" => assert_eq!(clients, [&second.identity.client]),
                         "disconnected" => {
                             assert_eq!(clients, [&first.identity.client, &second.identity.client])
                         }

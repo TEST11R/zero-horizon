@@ -1580,6 +1580,166 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         registration
     );
 
+    // Startup-only fixture. Proof can identify the app, never approve it.
+    use mini_horizon_v2::{
+        bindings::{BindingError, OperationAuthority, Scope as GrantScope},
+        bootstrap::AppVerifier,
+        host_startup::{
+            HostStartupConfig, RecoveredAppInput, RecoveredHostError, RecoveredHostInputs,
+        },
+        recovery::RecoveryPublication,
+        tasks::{
+            confirm_request_history, NativeTaskJournal, NativeTerminalOutcome, RequestHistoryError,
+            RestoredRequestKey, TaskJournalError,
+        },
+    };
+    struct Startup<'a>(&'a RegistrationView);
+    impl AppVerifier for Startup<'_> {
+        fn verify(
+            &self,
+            evidence: &[u8],
+            manifest: &Manifest,
+        ) -> Result<VerifiedApp, BootstrapError> {
+            if evidence != b"fixture" || manifest.fingerprint()? != self.0.manifest_fingerprint {
+                return Err(BootstrapError::Denied);
+            }
+            Ok(self.0.identity.clone())
+        }
+    }
+    impl OperationAuthority for Startup<'_> {
+        fn grant_revision(&self, _: &GrantScope) -> Result<NonZeroU64, BindingError> {
+            panic!("startup must not issue work")
+        }
+    }
+    impl NativeTaskJournal for Startup<'_> {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &GrantScope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("unexpected start")
+        }
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &GrantScope,
+            _: NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("unexpected completion")
+        }
+    }
+    let records = temp.path().join("startup-history");
+    let id = Identity {
+        building: [81; 16],
+        flat: [82; 16],
+    };
+    let hs = Scope::initial(id);
+    let hk = FlatKey::generate().unwrap();
+    provision(&records, id, &hk).unwrap();
+    let history_key = b"fixture/history/fixture.tenant/fixture.app/7";
+    assert_eq!(registration.deployment_revision, nz(7));
+    let advance = |n: u8, previous| {
+        commit_once(
+            &records,
+            hs,
+            &hk,
+            RequestId([n; 16]),
+            &[Mutation::CompareAndSet {
+                key: history_key,
+                expected_version: previous,
+                value: &[n],
+            }],
+        )
+        .unwrap();
+        let db = Flat::open_scoped(&records, hs, &hk).unwrap();
+        let row = db.get(history_key).unwrap().unwrap();
+        assert_eq!(row.value(), &[n]);
+        (stamp(hs, db.generation()), row.value()[0])
+    };
+    let first = advance(1, None);
+    let publication = |p: InstalledPublication| RecoveryPublication {
+        building: p.building,
+        flat: p.rack,
+        epoch: p.epoch,
+        generation: p.generation,
+    };
+    let host = Startup(&registration);
+    let manifest = Manifest {
+        client: ClientDescriptor {
+            id: registration.identity.client.clone(),
+            publisher: registration.identity.publisher.clone(),
+            manifest_version: registration.manifest_version,
+        },
+        requirements: Vec::new(),
+    };
+    let config = HostStartupConfig::read(
+        &b"mini-horizon-host/1\ncpu_slots=1\nmemory_bytes=4096\nstorage_bytes=8192\n"[..],
+    )
+    .unwrap();
+    let entered = Cell::new(0);
+    let start = |(at, through): (InstalledPublication, u8)| {
+        combined.with_host(
+            config,
+            RecoveredHostInputs {
+                verifier: &host,
+                authority: &host,
+                journal: &host,
+                task_limit: std::num::NonZeroUsize::new(8).unwrap(),
+            },
+            &[RecoveredAppInput {
+                manifest: &manifest,
+                evidence: b"fixture",
+                expected: &registration,
+            }],
+            |pin| {
+                assert_eq!(pin, &registration);
+                let identity = &pin.identity;
+                // The one fixture row records a contiguous prefix of spent IDs.
+                confirm_request_history(
+                    (&identity.tenant, &identity.client, pin.deployment_revision),
+                    publication(first.0),
+                    publication(at),
+                    publication(recheck(&records, hs, &hk)),
+                    Ok((1..=through).map(|request| RestoredRequestKey {
+                        tenant: identity.tenant.clone(),
+                        client: identity.client.clone(),
+                        deployment_revision: pin.deployment_revision,
+                        request: nz(request.into()),
+                    })),
+                )
+            },
+            |runtime| {
+                entered.set(entered.get() + 1);
+                runtime
+                    .client_for_recovered_installation(&manifest, b"fixture", &registration)
+                    .unwrap()
+                    .registration()
+                    .unwrap()
+            },
+        )
+    };
+    assert_eq!(start(first).unwrap(), registration);
+    let fresh = advance(2, Some(1));
+    assert_eq!(
+        start(first),
+        Err(RecoveredHostError::History(
+            RequestHistoryError::PublicationChanged
+        ))
+    );
+    independent.available.set(false);
+    assert_eq!(
+        start(fresh),
+        Err(RecoveredHostError::Installation(
+            BootstrapError::AuthorityUnavailable
+        ))
+    );
+    independent.available.set(true);
+    assert_eq!(entered.get(), 1);
+    assert_eq!(start(fresh).unwrap(), registration);
+    assert_eq!(entered.get(), 2);
+
     // Save both valid before-withdrawal snapshots. No production data,
     // key rotation, or in-place restore is involved in this fixture.
     let historical_controller = temp.path().join("old-controller");
@@ -1655,6 +1815,11 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         combined.read_active(read_scope()),
         Err(BootstrapError::Denied)
     ));
+    assert_eq!(
+        start(fresh),
+        Err(RecoveredHostError::Installation(BootstrapError::Denied))
+    );
+    assert_eq!(entered.get(), 2);
 
     let disk = {
         let file = Flat::open_scoped(&path, scope, &key).unwrap();
