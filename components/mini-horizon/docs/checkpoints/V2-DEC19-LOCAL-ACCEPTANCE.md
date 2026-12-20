@@ -11,7 +11,7 @@ or Terminal V4. No live install, host startup, or service-restart approval.
 | `5d629d16f18c0f8ce7c5a7941030068e02fd3004` | Rust 1.89, stock pinned SSDB file-storage suite: 23/23 (2 backup, 8 generation-write, 3 receipt, 2 restore, 8 V2 recovery) | Disposable files only; no crash-injection flags, service startup or actual data restore |
 | `078920bb0f69fd6051fb197ff6bbdb626af38baf` | Three pinned SSDB installed-readback tests; reopened file state preserves uncertain work and rejects stale publications and withdrawn approvals | Fixture installation and authority, not production |
 | `16551d47c6168a56ed0fdc2958bc7b11c7ca6e04` | Two relocated optimized builds produce identical host, library and example; two generated apps exercise isolated authority against a disposable installed SDK, with ten installer denials; paired config rollback preserves test state | Test signatures, inert host staging and in-process clients |
-| `2be80a19f643c8fceb01d03f5ea1c970506093d2` | Frozen SSDB restart archive; exact three tests compiled. Archive and executable pins verified read-only by the verifier at `5d629d1` | All three service-restart cases remain unrun |
+| `2be80a19f643c8fceb01d03f5ea1c970506093d2` | Frozen SSDB restart archive; exact three tests compiled. Archive and executable pins verified read-only by the verifier at `5d629d1` | All three engine/socket fixture cases remain unrun; no case restarts a managed process |
 
 The SSDB fixture source is pinned to
 `8cf908cdb58191fc8eaae2d98c18da84b4f1ba90`. For file-storage evidence use
@@ -25,12 +25,16 @@ DESK dependency, or its Rust 1.89 consumer acceptance.
 
 ## Next acceptance
 
-1. **Live SSDB restart.** Use a designated disposable native Linux runner with
-   eligible local socket support. Match the archived binary's architecture,
-   loader and required library versions before execution, and use independent
-   archive custody per [archive verification](../SDK-OFFLINE-INSTALL.md).
-   Require a named pass for each of the three exact tests and verify cleanup.
-   A skipped test, passing file reopen or compile check does not close this.
+1. **SSDB engine/socket fixture and managed restart are separate gates.**
+   Use a designated disposable native Linux runner with eligible local
+   socket support. Match the frozen binary's architecture, loader, library
+   versions and independent archive digest. A named pass for each of the
+   three tests, with clean shutdown, would establish only the fixture gate.
+   An actual managed restart still requires observing an independent SSDB
+   process stop and start with the intended epoch and successful V2
+   reconnect. Check old request refusal, pending custody and a fresh
+   authorized request. File reopen, compilation and a fixture thread
+   restart do not establish that verdict.
 2. **Real installed app authority.** Follow the
    [installed authority decision](../adr/0002-installed-app-authority.md).
    Provide authenticated current per-app publication and independent recovery
@@ -41,6 +45,28 @@ DESK dependency, or its Rust 1.89 consumer acceptance.
    a signed release in an isolated install, start it and rehearse restore using
    disposable persistent data. Preserve credentials, current approval floors
    and durable task history across binary rollback.
+
+### Frozen SSDB runner handoff
+
+The verified archive and executable are unchanged. At `2be80a1`,
+`ci/fixtures/ssdb_service_smoke.rs` calls `deploy::serve` on a scoped
+thread and stops and joins it. The package's three exact cases start
+neither an independently installed SSDB process nor a V2 service.
+The earlier `f17d76b` restore drill used real engine/socket traffic
+with the same in-process boundary, not an OS-managed restart.
+
+On an independently eligible Linux runner, check the actual generated
+`TempDir` pathname in bytes rather than the archive location. The
+named cases' longest socket suffixes are
+`/db/apps/auditneighbor/nsoe.sock` and
+`/db/apps/restoremapped/nsoe.sock` (32 bytes each), leaving at most
+75 bytes for the generated root under the normal 107-byte pathname
+limit. The non-selected `fixturecustody` case would leave 74 bytes.
+Path fit does not establish socket access or change a runner denial.
+
+Record two independent verdicts: **engine/socket fixture** (named
+results and what survived reopen) and **managed restart** (observed
+stop/start, epoch and reconnect). Both are unrun for this candidate.
 
 ### Lost replies and result recovery
 
@@ -79,7 +105,7 @@ were unchanged between `3a608d1` and this candidate.
 Keep the tested SDK and journal record together when transitioning to the
 [managed app connection handoff](../adr/0002-installed-app-authority.md).
 Publish no readiness before verifying both the active install-owner decision
-and the supervisor-to-app binding. Run the existing separately frozen live
-restart cases only on an eligible disposable runner; a live test of this
+and the supervisor-to-app binding. Run the existing separately frozen engine/socket
+fixture cases only on an eligible disposable runner; a live test of this
 candidate also needs the actual serving host and app supervisor. Preserve
 the current deployment’s state during any separately authorized rollback.
