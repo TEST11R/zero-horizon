@@ -9,7 +9,8 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 source_dir=$(CDPATH= cd -- "$1" && pwd -P)
 lab=$(mktemp -d)
 trap 'rm -rf -- "$lab"' EXIT
-python3 "$here/copy-pinned-fixture.py" "$here/fixtures/ssdb-storage-8cf908c.blobs" "$source_dir" "$lab"
+pins=${SSDB_STORAGE_SOURCE_PINS:-"$here/fixtures/ssdb-storage-8cf908c.blobs"}
+python3 "$here/copy-pinned-fixture.py" "$pins" "$source_dir" "$lab"
 cat > "$lab/Cargo.toml" <<'ROOT'
 [workspace]
 members = ["crates/ssdb-storage", "libssdb"]
