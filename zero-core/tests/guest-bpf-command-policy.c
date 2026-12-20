@@ -1848,6 +1848,219 @@ done:
     return rc;
 }
 
+
+/* Two independently enrolled supervisors share one bounded inventory. Each
+ * gets its own upper-half supervisor slot and publishes one workload slot.
+ * Lease expiry must revoke both supervisors and kill/reap all four members. */
+static int supervisor_lease_two_supervisor_guest_test(void) {
+    enum { SUPERVISOR_COUNT = 2 };
+    int command_pipe[SUPERVISOR_COUNT][2];
+    int report_pipe[SUPERVISOR_COUNT][2];
+    pid_t supervisors[SUPERVISOR_COUNT] = {-1, -1};
+    pid_t workloads[SUPERVISOR_COUNT] = {-1, -1};
+    int pidfds[SUPERVISOR_COUNT] = {-1, -1};
+    int rc = 1;
+    struct arcum_seal_reap_result reap;
+    memset(&reap, 0, sizeof reap);
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        command_pipe[i][0] = command_pipe[i][1] = -1;
+        report_pipe[i][0] = report_pipe[i][1] = -1;
+    }
+
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("two-supervisor child subreaper");
+        return 1;
+    }
+    if (arcum_seal_init() != 0) {
+        perror("two-supervisor arcum_seal_init");
+        return 1;
+    }
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        if (pipe(command_pipe[i]) != 0 || pipe(report_pipe[i]) != 0) {
+            perror("two-supervisor pipes");
+            goto done;
+        }
+    }
+
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        pid_t child = fork();
+        if (child < 0) {
+            perror("two-supervisor fork");
+            goto done;
+        }
+        if (child == 0) {
+            for (int j = 0; j < SUPERVISOR_COUNT; j++) {
+                if (j == i) {
+                    close(command_pipe[j][1]);
+                    close(report_pipe[j][0]);
+                } else {
+                    for (int k = 0; k < 2; k++) {
+                        close(command_pipe[j][k]);
+                        close(report_pipe[j][k]);
+                    }
+                }
+            }
+            char command = 0;
+            ssize_t got;
+            do { got = read(command_pipe[i][0], &command, 1); }
+            while (got < 0 && errno == EINTR);
+            if (got != 1 || command != 's') _exit(140 + i);
+            pid_t workload = fork();
+            if (workload < 0) _exit(150 + i);
+            if (workload == 0) {
+                for (;;) pause();
+            }
+            if (write(report_pipe[i][1], &workload, sizeof workload) !=
+                (ssize_t)sizeof workload)
+                _exit(160 + i);
+            for (;;) pause();
+        }
+        supervisors[i] = child;
+        close(command_pipe[i][0]);
+        command_pipe[i][0] = -1;
+        close(report_pipe[i][1]);
+        report_pipe[i][1] = -1;
+        pidfds[i] = (int)syscall(SYS_pidfd_open, child, 0);
+        if (pidfds[i] < 0 || arcum_seal_add_pidfd(pidfds[i]) != 0) {
+            perror("two-supervisor enroll");
+            goto done;
+        }
+        close(pidfds[i]);
+        pidfds[i] = -1;
+    }
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("two-supervisor clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(3000000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("two-supervisor deadline");
+        goto done;
+    }
+    const uint64_t expiry_ns = now_ns + ttl_ns;
+
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        const uint64_t subject =
+            ((uint64_t)(uint32_t)supervisors[i] << 32) |
+            (uint32_t)supervisors[i];
+        uint8_t proof[32];
+        memset(proof, (int)(0x51 + i), sizeof proof);
+        if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0) {
+            explicit_bzero(proof, sizeof proof);
+            perror("two-supervisor authorize");
+            goto done;
+        }
+        explicit_bzero(proof, sizeof proof);
+    }
+    if (arcum_seal_arm() != 0) {
+        perror("two-supervisor arm");
+        goto done;
+    }
+
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        char command = 's';
+        if (write(command_pipe[i][1], &command, 1) != 1) {
+            perror("two-supervisor start workload");
+            goto done;
+        }
+        ssize_t got;
+        do { got = read(report_pipe[i][0], &workloads[i], sizeof workloads[i]); }
+        while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)sizeof workloads[i] || workloads[i] <= 0) {
+            fprintf(stderr, "FAIL two-supervisor workload identity index=%d pid=%d bytes=%zd errno=%d\\n",
+                    i, (int)workloads[i], got, errno);
+            goto done;
+        }
+    }
+    puts("PASS two distinct supervisors enrolled and each published a workload");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("two-supervisor expiry clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 4 || reap.signaled != 4 || reap.failed != 0) {
+        fprintf(stderr, "FAIL two-supervisor reaper matched=%llu signaled=%llu failed=%llu errno=%d\\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    uint64_t admission = UINT64_MAX;
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        (admission & 1U) == 0 || (admission >> 1) != 0) {
+        fprintf(stderr, "FAIL two-supervisor admission drain state=%llu errno=%d\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        int status = 0;
+        if (waitpid(supervisors[i], &status, 0) != supervisors[i] ||
+            !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL two-supervisor supervisor %d not reaped status=%d errno=%d\\n",
+                    i, status, errno);
+            goto done;
+        }
+        supervisors[i] = -1;
+    }
+    int workload_reaped = 0;
+    for (;;) {
+        int status = 0;
+        pid_t child = waitpid(-1, &status, 0);
+        if (child > 0) {
+            if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL two-supervisor adopted child=%d status=%d\\n",
+                        (int)child, status);
+                goto done;
+            }
+            workload_reaped++;
+            continue;
+        }
+        if (child < 0 && errno == EINTR) continue;
+        if (child < 0 && errno == ECHILD) break;
+        perror("two-supervisor adopted child waitpid");
+        goto done;
+    }
+    if (workload_reaped != SUPERVISOR_COUNT) {
+        fprintf(stderr, "FAIL two-supervisor expected %d workloads reaped got=%d\\n",
+                SUPERVISOR_COUNT, workload_reaped);
+        goto done;
+    }
+    puts("PASS bounded reaper validated both supervisor slots and reaped both workloads");
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH061_TWO_SUPERVISORS_PASS");
+    rc = 0;
+
+done:
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        if (supervisors[i] > 0) {
+            (void)kill(supervisors[i], SIGKILL);
+            (void)waitpid(supervisors[i], NULL, 0);
+        }
+        if (pidfds[i] >= 0) close(pidfds[i]);
+        if (command_pipe[i][0] >= 0) close(command_pipe[i][0]);
+        if (command_pipe[i][1] >= 0) close(command_pipe[i][1]);
+        if (report_pipe[i][0] >= 0) close(report_pipe[i][0]);
+        if (report_pipe[i][1] >= 0) close(report_pipe[i][1]);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -1874,6 +2087,9 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--capacity-64") == 0) {
         return supervisor_lease_capacity_64_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--two-supervisors") == 0) {
+        return supervisor_lease_two_supervisor_guest_test();
     }
     if (argc > 1 && strcmp(argv[1], "--bounded-index-probe") == 0) {
         return arcum_seal_test_probe_bounded_map_iterator() == 0 ? 0 : 1;

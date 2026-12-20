@@ -814,4 +814,27 @@ for required in (
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP060 capacity runner assertions missing {required}")
 
-print("PASS production BPF policy: CP056 close/count drain, CP057 sequential+fanin churn, CP058 held-fork/failed-copy fixtures, CP059 bounded 128-slot PID/start-time inventory, CP060 PID-reuse and 64-slot capacity negative controls, 17 owned hooks, TASK_STORAGE and existing seal checks")
+
+
+# CP061: validate separate supervisor slots are populated and drained as a
+# single group; both supervisors and their workloads must be reaped.
+for required in (
+    "supervisor_lease_two_supervisor_guest_test",
+    "SUPERVISOR_COUNT = 2",
+    "arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof)",
+    "reap.matched != 4",
+    "workload_reaped != SUPERVISOR_COUNT",
+    "ZH061_TWO_SUPERVISORS_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP061 multi-supervisor inventory regression missing {required}")
+for required in (
+    "two-supervisors) marker=ZH061_TWO_SUPERVISORS_PASS",
+    "PASS two distinct supervisors enrolled and each published a workload",
+    "PASS bounded reaper validated both supervisor slots and reaped both workloads",
+    "bounded task index scanned=258 .*matched=4 signaled=4 failed=0",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP061 runner multi-supervisor assertions missing {required}")
+
+print("PASS production BPF policy: CP056 close/count drain, CP057 churn, CP058 held-fork/failed-fork rollback, CP059 bounded 128-slot reaper, CP060 PID-reuse/capacity edges, CP061 multi-supervisor inventory, 17 owned hooks and TASK_STORAGE custody")
