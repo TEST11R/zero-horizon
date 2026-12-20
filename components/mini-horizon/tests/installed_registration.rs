@@ -802,6 +802,9 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     "revoked",
                     "disconnected",
                     "replaced",
+                    "linux-image",
+                    "linux-expired",
+                    "linux-reinstall",
                     "linux-live",
                     "linux-exit",
                     "linux-withdraw",
@@ -841,7 +844,8 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     };
                     if scenario.starts_with("linux-") {
                         use mini_horizon_v2::host_request::linux_relay::{
-                            ChildLaunchOwner, LinuxRelay,
+                            ImageApprovals, InstalledImage, InstalledImageOwner, LaunchCustody,
+                            LinuxRelay,
                         };
                         use mini_horizon_v2::host_request::{
                             CHECKED_ADD_REQUEST_BYTES, linux_peer::LaunchReadback,
@@ -850,17 +854,38 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         use std::os::fd::AsFd;
                         use std::os::fd::BorrowedFd;
 
-                        // Fixture-only association. The SDK request is relayed by this process.
-                        // The parent holds the only relay endpoint and reads this child's pipe.
-                        struct Owner(RegistrationView);
-                        impl ChildLaunchOwner for Owner {
-                            fn approved(
+                        // Inert authority doubles. No real image attestation.
+                        use std::sync::atomic::{AtomicBool, Ordering};
+                        struct Records(InstalledImage, AtomicBool, &'static str);
+                        impl ImageApprovals for Records {
+                            fn current_image(
+                                &self,
+                                app: &RegistrationView,
+                                end: Instant,
+                            ) -> Option<(InstalledImage, Instant)> {
+                                let mut pin = self.0.clone();
+                                if self.1.load(Ordering::Acquire) && self.2 == "linux-reinstall" {
+                                    pin.generation = NonZeroU64::new(2).unwrap();
+                                }
+                                (app == &pin.installation).then_some((pin, end))
+                            }
+                        }
+                        impl LaunchCustody for Records {
+                            fn measured(
                                 &self,
                                 _: BorrowedFd<'_>,
-                                _: Instant,
-                            ) -> Option<(NonZeroU64, RegistrationView)>
+                                mut end: Instant,
+                            ) -> Option<(InstalledImage, NonZeroU64, Instant)>
                             {
-                                Some((NonZeroU64::MIN, self.0.clone()))
+                                let mut image = self.0.clone();
+                                if self.1.load(Ordering::Acquire) {
+                                    match self.2 {
+                                        "linux-image" => image.sha256[0] ^= 1,
+                                        "linux-expired" => end = Instant::now(),
+                                        _ => {}
+                                    }
+                                }
+                                Some((image, NonZeroU64::MIN, end))
                             }
                         }
                         let mut child = Command::new(executable)
@@ -871,8 +896,35 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             .stdout(Stdio::piped())
                             .spawn()
                             .unwrap();
-                        let owner = Owner(first.clone());
+                        let records = Records(
+                            InstalledImage {
+                                installation: first.clone(),
+                                generation: NonZeroU64::MIN,
+                                sha256: [7; 32],
+                                bytes: NonZeroU64::MIN,
+                            },
+                            AtomicBool::new(false),
+                            scenario,
+                        );
                         let until = Instant::now() + Duration::from_secs(5);
+                        assert!(
+                            InstalledImageOwner::bind(
+                                &mut duplex,
+                                second_app(),
+                                &records,
+                                &records,
+                                until
+                            )
+                            .is_none()
+                        );
+                        let owner = InstalledImageOwner::bind(
+                            &mut duplex,
+                            first_app(),
+                            &records,
+                            &records,
+                            until,
+                        )
+                        .unwrap();
                         let (relay, client) = LinuxRelay::open(&mut child, &owner, until).unwrap();
                         assert!(relay.current(client.as_fd(), until).is_none());
                         let mut bytes = [0; CHECKED_ADD_REQUEST_BYTES];
@@ -887,6 +939,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         let pending = relay.admit(&mut duplex, target()).unwrap();
                         assert!(relay.admit(&mut duplex, target()).is_err());
                         assert_eq!(pending.state(&mut duplex), Ok(TaskState::Queued));
+                        records.1.store(true, Ordering::Release);
                         if scenario == "linux-exit" {
                             assert!(child.wait().unwrap().success());
                         } else if scenario == "linux-withdraw" {

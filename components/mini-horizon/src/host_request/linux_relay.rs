@@ -40,6 +40,95 @@ pub trait ChildLaunchOwner: Sync {
     ) -> Option<(NonZeroU64, RegistrationView)>;
 }
 
+/// Image identity from protected host records. The generation changes on
+/// replacement or reapproval, including reinstalling identical bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InstalledImage {
+    pub installation: RegistrationView,
+    pub generation: NonZeroU64,
+    pub sha256: [u8; 32],
+    pub bytes: NonZeroU64,
+}
+
+/// Resolve a current independent installation approval and its local expiry.
+/// Never derive the approved digest from the child or its request.
+pub trait ImageApprovals: Sync {
+    fn current_image(
+        &self,
+        app: &RegistrationView,
+        deadline: Instant,
+    ) -> Option<(InstalledImage, Instant)>;
+}
+
+/// Protected launcher only. Resolve the exact pidfd under exclusive custody.
+/// Report the measured executable, bound installation generation, unique
+/// launch instance and local expiry. Refuse re-exec, transfer or lost custody.
+pub trait LaunchCustody: Sync {
+    fn measured(
+        &self,
+        process: BorrowedFd<'_>,
+        deadline: Instant,
+    ) -> Option<(InstalledImage, NonZeroU64, Instant)>;
+}
+
+pub struct InstalledImageOwner<'a> {
+    approvals: &'a dyn ImageApprovals,
+    custody: &'a dyn LaunchCustody,
+    image: InstalledImage,
+    expires: Instant,
+}
+
+impl<'a> InstalledImageOwner<'a> {
+    pub fn bind(
+        runtime: &mut LocalRuntime<'_>,
+        app: crate::host_startup::RecoveredAppInput<'_>,
+        approvals: &'a dyn ImageApprovals,
+        custody: &'a dyn LaunchCustody,
+        deadline: Instant,
+    ) -> Option<Self> {
+        let end = deadline.min(Instant::now().checked_add(Duration::from_secs(5))?);
+        (Instant::now() < end).then_some(())?;
+        let registration = runtime
+            .client_for_recovered_installation(app.manifest, app.evidence, app.expected)
+            .ok()?
+            .registration()
+            .ok()?;
+        (registration == *app.expected && Instant::now() < end).then_some(())?;
+        let (image, expiry) = approvals.current_image(&registration, end)?;
+        let expires = end.min(expiry);
+        (image.installation == registration && image.sha256 != [0; 32] && Instant::now() < expires)
+            .then_some(Self {
+                approvals,
+                custody,
+                image,
+                expires,
+            })
+    }
+
+    fn recheck(&self, end: Instant) -> Option<Instant> {
+        (Instant::now() < end).then_some(())?;
+        let (image, expiry) = self
+            .approvals
+            .current_image(&self.image.installation, end)?;
+        let end = end.min(expiry);
+        (image == self.image && Instant::now() < end).then_some(end)
+    }
+}
+
+impl ChildLaunchOwner for InstalledImageOwner<'_> {
+    fn approved(
+        &self,
+        process: BorrowedFd<'_>,
+        deadline: Instant,
+    ) -> Option<(NonZeroU64, RegistrationView)> {
+        let end = self.recheck(deadline.min(self.expires))?;
+        let (measured, instance, expiry) = self.custody.measured(process, end)?;
+        (measured == self.image).then_some(())?;
+        self.recheck(end.min(expiry))?;
+        Some((instance, measured.installation))
+    }
+}
+
 pub struct LinuxRelay<'a> {
     owner: &'a dyn ChildLaunchOwner,
     process: OwnedFd,
