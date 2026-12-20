@@ -431,9 +431,11 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
     struct SharedAuthority {
         first: RefCell<Option<RegistrationView>>,
         second: RegistrationView,
+        verify_calls: Cell<usize>,
     }
     impl AppVerifier for SharedAuthority {
         fn verify(&self, evidence: &[u8], _: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+            self.verify_calls.set(self.verify_calls.get() + 1);
             match evidence {
                 EVIDENCE => self
                     .first
@@ -501,6 +503,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
     let authority = SharedAuthority {
         first: RefCell::new(Some(first.clone())),
         second: second.clone(),
+        verify_calls: Cell::new(0),
     };
     struct PilotGrants([(ClientId, ResourceScope); 2]);
     impl OperationAuthority for PilotGrants {
@@ -606,6 +609,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         evidence: OTHER_EVIDENCE,
         expected: &second,
     };
+    authority.verify_calls.set(0);
     assert!(matches!(
         prepare_recovered_host_for_apps(config, input(), [], &[]),
         Err(RecoveredHostError::EmptyInstallations)
@@ -625,6 +629,11 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
             BootstrapError::AuthorityUnavailable
         ))
     ));
+    assert_eq!(
+        authority.verify_calls.get(),
+        0,
+        "a missing second history must stop startup before even the first app is verified"
+    );
     assert!(matches!(
         prepare_recovered_host_for_apps(
             config,

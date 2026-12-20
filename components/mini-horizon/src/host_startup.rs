@@ -212,6 +212,16 @@ pub fn prepare_recovered_host_for_apps<'trust>(
         trusted.journal,
     )
     .map_err(RecoveredHostError::History)?;
+    // Reject an incomplete recovered app set before consulting the install
+    // owner for any app. Attachment still enforces the same check itself.
+    if apps
+        .iter()
+        .any(|app| !runtime.has_recovered_installation(app.expected))
+    {
+        return Err(RecoveredHostError::Installation(
+            BootstrapError::AuthorityUnavailable,
+        ));
+    }
     for app in apps {
         runtime
             .attach_recovered_installation(app.evidence, app.manifest.clone(), app.expected)

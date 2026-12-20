@@ -450,7 +450,7 @@ impl<'trust> LocalRuntime<'trust> {
         self.attach_installed_client(evidence, manifest, expected)
     }
 
-    fn has_recovered_installation(&self, expected: &RegistrationView) -> bool {
+    pub(crate) fn has_recovered_installation(&self, expected: &RegistrationView) -> bool {
         self.task_journal.is_some()
             && self.tasks.has_unique_recovered_history(
                 &expected.identity.tenant,
