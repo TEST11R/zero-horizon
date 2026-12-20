@@ -209,6 +209,8 @@ Parallel work is allowed for non-conflicting V2 template/contract work, test har
 
 ## 9. Immediate next engineering batch
 
+CP-050 implementation handoff: [LOCK and SSDB witness custody acceptance pack](./CP-050-LOCK-AND-SSDB-WITNESS-ACCEPTANCE.md) on `work/zh050-lock-witness-authority`. It formalizes same-channel-after-LOCK denial tests and independently enforced SSDB witness custody tests. This is a design/acceptance handoff only; neither security fix is claimed implemented.
+
 Start with the CP-047 LOCK/session hardening and the ZH-015 design decision pack. Those two tasks prevent the plan from building higher-level runtime behavior on top of an ambiguous owner-session lifecycle or a static kernel admission record. In parallel, prepare the anti-rollback/power-loss requirements and current Auth/AMF/SSDB contract inventory. Only after the kernel authority model is approved should production broker/seal changes proceed.
 
 No deployment, production data mutation, service installation, ordinary-host Zero arming or main-branch promotion is authorized by this plan.
