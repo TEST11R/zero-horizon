@@ -2061,6 +2061,183 @@ done:
     return rc;
 }
 
+
+/* Fill all 64 supervisor slots in the fixed upper half of the inventory,
+ * verify enrollment 65 is rejected before publication, then expire the shared
+ * lease and prove every enrolled supervisor is reaped exactly once. */
+static int supervisor_lease_capacity_64_supervisors_guest_test(void) {
+    enum { SUPERVISOR_COUNT = 64 };
+    pid_t supervisors[SUPERVISOR_COUNT];
+    int pidfds[SUPERVISOR_COUNT];
+    int enrolled = 0;
+    pid_t rejected = -1;
+    int rejected_pidfd = -1;
+    int rc = 1;
+    struct arcum_seal_reap_result reap;
+    memset(supervisors, 0, sizeof supervisors);
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) pidfds[i] = -1;
+    memset(&reap, 0, sizeof reap);
+
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("supervisor-capacity-64 subreaper");
+        return 1;
+    }
+    if (arcum_seal_init() != 0) {
+        perror("supervisor-capacity-64 arcum_seal_init");
+        return 1;
+    }
+
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        pid_t child = fork();
+        if (child < 0) {
+            perror("supervisor-capacity-64 fork");
+            goto done;
+        }
+        if (child == 0) {
+            for (;;) pause();
+        }
+        supervisors[i] = child;
+        pidfds[i] = (int)syscall(SYS_pidfd_open, child, 0);
+        if (pidfds[i] < 0 || arcum_seal_add_pidfd(pidfds[i]) != 0) {
+            perror("supervisor-capacity-64 enrollment");
+            goto done;
+        }
+        close(pidfds[i]);
+        pidfds[i] = -1;
+        enrolled++;
+    }
+    if (enrolled != SUPERVISOR_COUNT) {
+        fprintf(stderr, "FAIL supervisor capacity enrolled=%d expected=%d\n",
+                enrolled, SUPERVISOR_COUNT);
+        goto done;
+    }
+
+    rejected = fork();
+    if (rejected < 0) {
+        perror("supervisor-capacity-64 extra fork");
+        goto done;
+    }
+    if (rejected == 0) {
+        for (;;) pause();
+    }
+    rejected_pidfd = (int)syscall(SYS_pidfd_open, rejected, 0);
+    if (rejected_pidfd < 0) {
+        perror("supervisor-capacity-64 rejected pidfd");
+        goto done;
+    }
+    errno = 0;
+    int rejected_rc = arcum_seal_add_pidfd(rejected_pidfd);
+    int rejected_errno = errno;
+    close(rejected_pidfd);
+    rejected_pidfd = -1;
+    if (rejected_rc == 0 || rejected_errno != E2BIG) {
+        fprintf(stderr, "FAIL supervisor enrollment 65 rc=%d errno=%d expected E2BIG\n",
+                rejected_rc, rejected_errno);
+        goto done;
+    }
+    if (kill(rejected, SIGKILL) != 0 ||
+        waitpid(rejected, NULL, 0) != rejected) {
+        perror("supervisor-capacity-64 reap rejected child");
+        goto done;
+    }
+    rejected = -1;
+    puts("PASS 64 supervisor slots enrolled; supervisor enrollment 65 rejected with E2BIG");
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("supervisor-capacity-64 clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(10000000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("supervisor-capacity-64 deadline");
+        goto done;
+    }
+    const uint64_t expiry_ns = now_ns + ttl_ns;
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        const uint64_t subject =
+            ((uint64_t)(uint32_t)supervisors[i] << 32) |
+            (uint32_t)supervisors[i];
+        uint8_t proof[32];
+        memset(proof, (i * 17 + 0x31) & 0xff, sizeof proof);
+        if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0) {
+            explicit_bzero(proof, sizeof proof);
+            fprintf(stderr, "supervisor-capacity-64 authorize index=%d: %s\n",
+                    i, strerror(errno));
+            goto done;
+        }
+        explicit_bzero(proof, sizeof proof);
+    }
+    if (arcum_seal_arm() != 0) {
+        perror("supervisor-capacity-64 arm");
+        goto done;
+    }
+    puts("PASS all 64 distinct supervisor inventory slots authorized and armed");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("supervisor-capacity-64 expiry clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != SUPERVISOR_COUNT ||
+        reap.signaled != SUPERVISOR_COUNT || reap.failed != 0) {
+        fprintf(stderr,
+                "FAIL supervisor capacity reaper matched=%llu signaled=%llu failed=%llu errno=%d\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    uint64_t admission = UINT64_MAX;
+    if (arcum_seal_test_read_admission_state(&admission) != 0 || admission != 1) {
+        fprintf(stderr, "FAIL supervisor capacity revoke state=%llu errno=%d\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        int status = 0;
+        if (waitpid(supervisors[i], &status, 0) != supervisors[i] ||
+            !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL supervisor-capacity reaped index=%d pid=%d status=%d errno=%d\n",
+                    i, (int)supervisors[i], status, errno);
+            goto done;
+        }
+        supervisors[i] = -1;
+    }
+    puts("PASS bounded reaper scanned all 64 supervisor slots and reaped all 64 supervisors");
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH062_SUPERVISOR_CAPACITY_64_PASS");
+    rc = 0;
+
+done:
+    if (rejected_pidfd >= 0) close(rejected_pidfd);
+    if (rejected > 0) {
+        (void)kill(rejected, SIGKILL);
+        (void)waitpid(rejected, NULL, 0);
+    }
+    for (int i = 0; i < SUPERVISOR_COUNT; i++) {
+        if (pidfds[i] >= 0) close(pidfds[i]);
+        if (supervisors[i] > 0) {
+            (void)kill(supervisors[i], SIGKILL);
+            (void)waitpid(supervisors[i], NULL, 0);
+        }
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -2090,6 +2267,9 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--two-supervisors") == 0) {
         return supervisor_lease_two_supervisor_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--supervisor-capacity-64") == 0) {
+        return supervisor_lease_capacity_64_supervisors_guest_test();
     }
     if (argc > 1 && strcmp(argv[1], "--bounded-index-probe") == 0) {
         return arcum_seal_test_probe_bounded_map_iterator() == 0 ? 0 : 1;

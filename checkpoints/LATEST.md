@@ -1,38 +1,39 @@
-# Zero-Horizon Checkpoint — ZH-CP-061
+# Zero-Horizon Checkpoint — ZH-CP-062
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
-Active engineering branch: `work/cp061-multi-supervisor`
-CP-060: `17ba1c64e8ca5e5b18957770f045d78cd4a6c756`
-CP-061: `854c279e821261e700704b1bd6abd61cac577fd8`
+Active engineering branch: `work/cp062-supervisor-capacity`
+CP-061 engineering commit: `854c279e821261e700704b1bd6abd61cac577fd8`
+CP-062 engineering commit: pending at checkpoint metadata write.
 
 ## Result
 
-CP-061 adds a disposable guest integration test for two distinct supervisors in one protected group. Each is enrolled through its own pidfd, authorized for the same group generation and lease deadline, and occupies its own upper-half inventory slot. Each supervisor then publishes one workload into the lower-half inventory.
+CP-062 qualifies the full 64-entry supervisor half of the fixed 128-slot inventory. The owner enrolled 64 distinct supervisors through separate pidfds, authorized each for the same group generation and absolute deadline, and armed only after all 64 supervisor TASK_STORAGE/inventory records were present.
 
-At expiry, the bounded reaper closes admission, revokes both supervisors, validates both supervisors and both workloads through TASK_STORAGE, and signals all four protected processes. The owner wait-reaps both supervisors and both adopted workloads.
+A 65th supervisor candidate was rejected at enrollment with E2BIG and was killed/reaped by the owner. At expiry the bounded reaper traversed both map-element passes (258 callbacks total), revoked all 64 supervisor records, validated 64 protected tasks in each pass, accepted 64 SIGKILLs with zero failures, and the owner wait-reaped all 64 supervisors.
 
 ## Validation
 
-Oracle `7.0.0-1017-oracle` AArch64 QEMU TCG:
+Oracle 7.0.0-1017 AArch64 QEMU TCG:
 
-- Two-supervisor enrollment, workload publication and expiry: **3/3 fresh boots**.
-- Each run reports two supervisors revoked, six TASK_STORAGE records validated, four matching protected members, four accepted SIGKILLs, zero failures and 258 iterator callbacks across the two map-element passes.
-- Both supervisors and both workloads are wait-reaped.
-- `make -j2 all`: PASS.
-- `make -j2 test-portable`: PASS.
-- `python3 scripts/check-bpf-command-custody.py`: PASS.
-- `sh -n scripts/run-production-bpf-guest.sh`: PASS.
-- `git diff --check`: PASS.
+- Full supervisor capacity / supervisor 65 rejection: 3/3 fresh boots.
+- Each run: 258 iterator callbacks, 128 TASK_STORAGE validations across both passes, 64 supervisor revocations, 64 matches, 64 accepted SIGKILLs, zero failures.
+- All 64 supervisors wait-reaped; guest exits 0.
+- make -j2 all: PASS.
+- make -j2 test-portable: PASS.
+- BPF source-custody checker: PASS.
+- Runner shell syntax: PASS.
+- git diff --check: PASS.
+- Serial evidence and per-lane SHA-256 manifest: verified.
 
-Evidence: `zero-core/tests/results/cp061-multi-supervisor-20261220/final/` with three compressed serial captures, input hashes and SHA-256 manifests.
+Evidence: `zero-core/tests/results/cp062-supervisor-capacity-20261220/final/supervisor-capacity-64/`, with input hashes at `final/input-sha256.txt`.
 
-## Qualification boundary
+## Remaining qualification
 
-CP-061 verifies two distinct supervisor inventory slots, not all 64. Full supervisor slot exhaustion/capacity, partial enrollment/inventory publication rollback, owner death during multi-supervisor teardown, broker restart and durable generation/replay recovery remain open. PID namespace/thread/TID/clone3 and broader task-exit/task_free race families also remain open. The workload capacity remains 64 lifetime admissions; workload slots are not recycled within a group generation.
+ZH-015 remains PARTIAL. CP-062 qualifies all 64 supervisor slots for the current owner/group lifecycle, but not partial supervisor TASK_STORAGE/inventory publication failure, owner death during enrollment or reaping, broker restart, stale-generation/replay recovery, slot reuse or multi-generation rollover. Broader task exit/reap/task_free, PID/TID, namespace/thread/clone3 and high-fan-in cases also remain open.
 
-ZH-015 remains PARTIAL. Fixed-TTL/no-renewal acceptance, host/provider anti-rollback, native x86 hardware/KVM, production KVM/Firecracker/jailer/attestation, physical power loss and independent kernel/BPF/LSM review remain open. ZH-003 ADR-0001 remains PROPOSED; ZH-004 protected Mini Horizon runtime, ZH-008 canonical SSDB custody, ZH-009 Auth/AMF and ZH-010 Terminal V4 remain BLOCKED; ZH-011 remains PLANNED and ZH-012 deferred.
+Fixed-TTL/no-renewal acceptance, host/provider anti-rollback, native x86 hardware/KVM, production KVM/Firecracker/jailer/attestation, physical power loss and independent kernel/BPF/LSM review remain open. ZH-003 ADR-0001 remains PROPOSED; ZH-004 protected Mini Horizon runtime, ZH-008 canonical SSDB custody, ZH-009 Auth/AMF and ZH-010 Terminal V4 remain BLOCKED; ZH-011 remains PLANNED; ZH-012 is deferred.
 
-No deployment, canonical SSDB mutation, ordinary-host Zero arming or main/integration merge occurred.
+No deployment, production data mutation, ordinary-host Zero arming or main/integration merge occurred.
 
-History: `checkpoints/history/ZH-CP-061-2026-12-20.md`.
+History: `checkpoints/history/ZH-CP-062-2026-12-20.md`.

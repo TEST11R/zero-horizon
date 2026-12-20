@@ -837,4 +837,28 @@ for required in (
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP061 runner multi-supervisor assertions missing {required}")
 
-print("PASS production BPF policy: CP056 close/count drain, CP057 churn, CP058 held-fork/failed-fork rollback, CP059 bounded 128-slot reaper, CP060 PID-reuse/capacity edges, CP061 multi-supervisor inventory, 17 owned hooks and TASK_STORAGE custody")
+
+
+# CP062: exercise the complete upper 64-entry supervisor inventory partition,
+# reject supervisor 65 without consuming/publishing a slot, and reap all 64.
+for required in (
+    "supervisor_lease_capacity_64_supervisors_guest_test",
+    "SUPERVISOR_COUNT = 64",
+    "arcum_seal_add_pidfd(pidfds[i])",
+    "rejected_errno != E2BIG",
+    "reap.matched != SUPERVISOR_COUNT",
+    "reap.signaled != SUPERVISOR_COUNT",
+    "ZH062_SUPERVISOR_CAPACITY_64_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP062 supervisor-capacity regression missing {required}")
+for required in (
+    "supervisor-capacity-64) marker=ZH062_SUPERVISOR_CAPACITY_64_PASS",
+    "PASS 64 supervisor slots enrolled; supervisor enrollment 65 rejected with E2BIG",
+    "PASS all 64 distinct supervisor inventory slots authorized and armed",
+    "bounded task index scanned=258 .*matched=64 signaled=64 failed=0",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP062 supervisor-capacity runner assertions missing {required}")
+
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, 17 owned hooks and TASK_STORAGE custody")

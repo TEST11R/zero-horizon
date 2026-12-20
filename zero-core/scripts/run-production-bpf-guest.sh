@@ -35,6 +35,7 @@ for mode in $modes; do
         pid-reuse-foreign) marker=ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS ;;
         capacity-64) marker=ZH060_CAPACITY_64_PASS ;;
         two-supervisors) marker=ZH061_TWO_SUPERVISORS_PASS ;;
+        supervisor-capacity-64) marker=ZH062_SUPERVISOR_CAPACITY_64_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -164,6 +165,23 @@ INIT
             }
             grep -qE 'bounded task index scanned=258 .*matched=4 signaled=4 failed=0' "$work/serial.log" || {
                 echo "FAIL two-supervisor reaper did not signal exactly four protected tasks run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "supervisor-capacity-64" ]; then
+            grep -q 'PASS 64 supervisor slots enrolled; supervisor enrollment 65 rejected with E2BIG' "$work/serial.log" || {
+                echo "FAIL full supervisor capacity/65th rejection missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS all 64 distinct supervisor inventory slots authorized and armed' "$work/serial.log" || {
+                echo "FAIL all 64 supervisor inventory slots were not authorized run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -qE 'bounded task index scanned=258 .*matched=64 signaled=64 failed=0' "$work/serial.log" || {
+                echo "FAIL bounded reaper did not signal/reap all 64 supervisor slots run $run" >&2
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }
