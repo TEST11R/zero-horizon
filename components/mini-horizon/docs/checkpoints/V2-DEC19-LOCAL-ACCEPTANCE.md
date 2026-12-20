@@ -101,7 +101,33 @@ recovery floor, and a recheck before releasing bytes. A missing or uncertain
 record returns no result, never a recomputation. Do not extend this to file
 contents or provider effects without their own custody and retention contract.
 
-### Exact local baseline for the next managed-host run
+### Current local runtime candidate
+
+Use `28253da36a9da8c81ec3a1d76db233c77c3bb333` for the next
+local runtime handoff. It checks all configured apps' recovery histories
+before querying any installation authority. The clean build inputs below
+also match the intervening documentation-only revisions.
+
+- Rust 1.85 locked offline: 151 Rust tests, 12 generator tests, eight
+  archive-verifier tests, strict Clippy, formatting, and optimized build passed.
+- The separately selected SDK subprocess test passed (two clients, one
+  recovered host), and all three pinned native **file-backed** SSDB tests
+  passed with Rust 1.89. No production authority or SSDB service ran.
+- Two independent clean x86-64 Linux GNU optimized builds matched.
+  Build-input SHA-256: `f831f279cb16edefb6f6bb05158bc8e5cc84f7a1e6014ea81edc1f1d39af4842`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Host executable | `910d73f31dda70cdb5872bb873919ad071609698838eea47c2b0ab62a4ea07c7` |
+| Runtime library | `4e419747d23c0f28be58623a5c949d2ee4a10f7b4e558a7cf3f5bbebcf5d9222` |
+| Provider example | `e4fad3858b8bdaa86ed0a2ae29ef4e1df0891ef144669ca55317a1e5b4b58bb5` |
+
+These hashes are local build evidence, not a signed release manifest.
+The managed-start, real-authority and running SSDB gates are still open.
+The earlier installed SDK archive below retains its **own** source pin;
+do not relabel it as built from this runtime revision.
+
+### Earlier SDK and managed-host groundwork
 
 Candidate: `169c292d139c6ea8c1364ca4208edef8ef1774bc`. The following
 observations are from its local ancestry; the SDK and release build inputs
