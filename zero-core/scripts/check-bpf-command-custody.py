@@ -648,6 +648,15 @@ for required in (
 
 if 'puts("ZH056_ADMISSION_DRAIN_PASS")' not in guest:
     raise SystemExit("FAIL CP056 guest does not assert successful admission drain")
+expiry_start = guest.find("static int supervisor_lease_expiry_guest_test(")
+expiry_end = guest.find("\nint main(", expiry_start)
+expiry_test = guest[expiry_start:expiry_end]
+if expiry_start < 0 or expiry_end < 0:
+    raise SystemExit("FAIL lease-expiry guest test not found")
+for required in ("for (int i = 0; i < 16; i++)", "waitpid(transient, &transient_status, 0)",
+                 "WEXITSTATUS(transient_status) != 0"):
+    if required not in expiry_test:
+        raise SystemExit(f"FAIL CP057 lifecycle churn regression missing {required}")
 admission_runner = (Path(__file__).resolve().parent / "run-production-bpf-guest.sh").read_text(encoding="utf-8")
 if "ZH056_ADMISSION_DRAIN_PASS" not in admission_runner:
     raise SystemExit("FAIL CP056 QEMU runner does not require the admission drain marker")

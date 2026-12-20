@@ -1,10 +1,11 @@
-# Zero-Horizon Checkpoint — ZH-CP-056
+# Zero-Horizon Checkpoint — ZH-CP-057
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
 Landing branch: integration/mini-horizon-v2-import
 Active work branch: work/zh050-lock-witness-authority
 CP-055 baseline: f224f126fa2ab025ae9f65c9fad0a8a0fa435063
+CP-056: 3fddca03f795019c6f038011e860cd708f2a9419
 
 CP-056 adds an atomic task-admission close/count barrier on top of CP-055's two-pass protected-group teardown.
 
@@ -15,7 +16,8 @@ Implementation:
 - The first revoke-iterator callback atomically ORs CLOSED. The owner waits for CLOSED plus zero in-flight admissions with a monotonic five-second timeout. The SIGKILL iterator cannot start if closure or drain is not proven.
 - The two maps are pinned and frozen against userspace mutation before sealed=1. The two completion links are retained in the owned-link inventory; expected inventory is now 17.
 - A portable CAS regression covers 32 held admissions, idempotent duplicate completion, and 32 concurrent close/admission races.
-- The QEMU lease-expiry runner now requires the explicit ZH056_ADMISSION_DRAIN_PASS marker.
+- The QEMU lease-expiry runner requires the explicit ZH056_ADMISSION_DRAIN_PASS marker.
+- CP-057 adds 16 real-kernel short-lived fork/exit/waitpid cycles before the long-lived workload; the production source checker requires this regression.
 
 Validation:
 - Production BPF source-custody checker: PASS.
@@ -23,6 +25,7 @@ Validation:
 - make test-portable, including the new CAS regression: PASS.
 - AArch64 QEMU TCG on Oracle 7.0.0-1017-oracle: full-seal-init 3/3; arm-success 3/3; lease-expiry/group teardown 3/3.
 - The post-marker lease-expiry matrix: 3/3. Each log shows `task-admission-drain closed=1 in_flight=0` between revoke pass 0 and kill pass 1, then `ZH056_ADMISSION_DRAIN_PASS`.
+- CP-057 lifecycle-churn matrix on the same kernel: 3/3. Each run completed 16 transient fork/exit/reap cycles, then drained and reaped the supervisor plus workload; logs and SHA-256 manifests are retained.
 - `sh -n scripts/run-production-bpf-guest.sh` and `git diff --check` passed.
 
 Qualification boundary:
@@ -32,4 +35,4 @@ Qualification boundary:
 - ZH-015 remains PARTIAL. ZH-004 remains BLOCKED. ZH-008 remains BLOCKED. ADR-0001 remains PROPOSED. ZH-010 remains BLOCKED. ZH-011 remains PLANNED and ZH-012 remains deferred.
 - No main merge, deployment, canonical SSDB mutation or ordinary-host Zero arming occurred.
 
-See docs/CP-056-ATOMIC-TASK-ADMISSION-DRAIN.md and the CP-055 history/evidence at history/ZH-CP-055-2026-12-20.md and zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/.
+See docs/CP-056-ATOMIC-TASK-ADMISSION-DRAIN.md, docs/CP-057-LIFECYCLE-CHURN-QUALIFICATION.md, and zero-core/tests/results/cp057-lifecycle-churn-20261220/final/.

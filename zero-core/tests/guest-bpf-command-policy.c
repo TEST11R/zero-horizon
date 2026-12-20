@@ -579,6 +579,24 @@ static int supervisor_lease_expiry_guest_test(void) {
 
             char outcome = 'F';
             if (command == 'b' && workload < 0) {
+                /* Exercise rapid task exit/final release before the long-lived
+                 * workload is admitted. Successful publication must consume
+                 * each pending ticket once; later task_free must be a no-op. */
+                int transient_ok = 1;
+                for (int i = 0; i < 16; i++) {
+                    pid_t transient = fork();
+                    if (transient == 0) _exit(0);
+                    if (transient < 0) { transient_ok = 0; break; }
+                    int transient_status = 0;
+                    if (waitpid(transient, &transient_status, 0) != transient ||
+                        !WIFEXITED(transient_status) || WEXITSTATUS(transient_status) != 0) {
+                        transient_ok = 0;
+                        break;
+                    }
+                }
+                if (!transient_ok) {
+                    outcome = 'F';
+                } else {
                 pid_t child = fork();
                 if (child == 0) {
                     close(worker_pid_pipe[1]);
@@ -606,6 +624,7 @@ static int supervisor_lease_expiry_guest_test(void) {
                         outcome = 'A';
                     else
                         outcome = 'F';
+                }
                 }
             } else if (command == 'e') {
                 errno = 0;
