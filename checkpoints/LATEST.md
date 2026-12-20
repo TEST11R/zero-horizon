@@ -3,7 +3,7 @@
 Date: 2026-12-20
 Active engineering branch: work/cp065-guardian-authority-prototype
 CP-064 parent: 356f8177
-Engineering commit: pending final git commit.
+CP-065 engineering commit: 17fac71778f65f5df52447a384371d492200b6da.
 
 ## Result
 
