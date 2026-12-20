@@ -321,3 +321,15 @@ all: $(BIN)/arcum-supervisor-lease-handshake-test
 test-portable: test-supervisor-lease-handshake
 test-supervisor-lease-handshake: $(BIN)/arcum-supervisor-lease-handshake-test
 	$(BIN)/arcum-supervisor-lease-handshake-test
+
+
+# Recovery journal fault-injection: short pwrite and fsync ambiguity must
+# never be interpreted as a completed trusted recovery transition.
+$(BIN)/arcum-seal-recovery-fault-test: tests/seal-recovery-fault-test.c src/seal_recovery.c src/seal_recovery.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/seal-recovery-fault-test.c src/seal_recovery.c -Wl,--wrap=pwrite -Wl,--wrap=fsync
+
+.PHONY: test-seal-recovery-faults
+all: $(BIN)/arcum-seal-recovery-fault-test
+test-portable: test-seal-recovery-faults
+test-seal-recovery-faults: $(BIN)/arcum-seal-recovery-fault-test
+	$(BIN)/arcum-seal-recovery-fault-test
