@@ -76,6 +76,11 @@ static int run_exchange(const uint8_t owner_priv[32],const uint8_t owner_pub[32]
            authority->current.active&&
            authority->current.generation==generation&&
            authority->current.subject_pid_tgid==args.subject&&
+           authority->current.expires_at_ns!=0&&
+           arcum_supervisor_lease_check_at(authority,args.subject,generation,
+               authority->current.expires_at_ns-1)==0&&
+           arcum_supervisor_lease_check_at(authority,args.subject,generation,
+               authority->current.expires_at_ns)==-1&&
            memcmp(authority->current.proof_digest,args.digest,32)==0;
     } else {
         ok=owner_rc!=0&&args.rc!=0&&
@@ -137,6 +142,6 @@ int main(void) {
           "fresh higher generation accepted after channel revocation");
     arcum_cleanse(owner_priv,sizeof owner_priv);
     arcum_cleanse(broker_priv,sizeof broker_priv);
-    puts("PASS supervisor lease handshake: exact principal, replay denial, channel-close revocation, retained replay floor and higher-generation reconnect");
+    puts("PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect");
     return 0;
 }

@@ -1,28 +1,38 @@
-# Zero-Horizon Checkpoint — ZH-CP-049
+# Zero-Horizon Checkpoint — ZH-CP-057
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
 Landing branch: integration/mini-horizon-v2-import
-Baseline HEAD: 9137c0012482972699bd72685fb7754e5249b3e9
-Baseline tree: 2a1270bfecb15f38f032769ad732bc45e4593687
+Active work branch: work/zh050-lock-witness-authority
+CP-055 baseline: f224f126fa2ab025ae9f65c9fad0a8a0fa435063
+CP-056: 3fddca03f795019c6f038011e860cd708f2a9419
 
-CP-049 rebuilds the actual remaining-work inventory from the merged code and evidence. It is a planning/status checkpoint, not a source-security completion.
+CP-056 adds an atomic task-admission close/count barrier on top of CP-055's two-pass protected-group teardown.
 
-Current tests:
-- Mini Horizon V2 current merged source: 151 Rust tests passed, 1 ignored; 12 template tests and 8 SSDB restart-evidence verifier tests passed; format, strict Clippy and optimized locked offline release passed using Rust/Cargo 1.85.0.
-- Zero Core all build and portable suite passed on CP-047 source; no Zero Core source changed by CP-048/049.
-- x86-64 cross-compile passed; CP-044 separately records six x86-64 QEMU TCG guest boots.
-- CP-047 broker/owner signed-manifest + authenticated PUT/GET/LOCK scenario passed 3/3 fresh AArch64 QEMU TCG boots. Each ended GATED, seal=sealed, key_held=0.
-- Prior disposable local Linux Bubblewrap/isolated-peer and pinned SSDB service fixtures have passes, but no production provider activation or canonical managed SSDB/V2 restart acceptance.
+Implementation:
+- A pinned 64-bit admission-state ARRAY map combines CLOSED (bit 0) and the in-flight count (increments of 2). The task_alloc BPF program reserves by bounded compare/exchange only while CLOSED is clear.
+- A pinned task_struct-pointer pending HASH records each reserved task until completion. Child TASK_STORAGE and pending-map failures after reservation release the counter; missing accounting state fails closed and causes the owner drain to time out.
+- Successful fork completion is paired through sched_process_fork after task-list publication and before wakeup. Failed fork completion is paired through bpf_lsm_task_free. Both delete the same pending key first, so the counter is decremented at most once.
+- The first revoke-iterator callback atomically ORs CLOSED. The owner waits for CLOSED plus zero in-flight admissions with a monotonic five-second timeout. The SIGKILL iterator cannot start if closure or drain is not proven.
+- The two maps are pinned and frozen against userspace mutation before sealed=1. The two completion links are retained in the owned-link inventory; expected inventory is now 17.
+- A portable CAS regression covers 32 held admissions, idempotent duplicate completion, and 32 concurrent close/admission races.
+- The QEMU lease-expiry runner requires the explicit ZH056_ADMISSION_DRAIN_PASS marker.
+- CP-057 adds 16 real-kernel short-lived fork/exit/waitpid cycles before the long-lived workload; the production source checker requires this regression.
 
-The highest-priority remaining work is:
-1. CP-047 LOCK/session semantics review and negative same-channel-after-LOCK test.
-2. ZH-015 kernel-side supervisor lease expiry/revocation and already-admitted descendant/group teardown.
-3. Durable owner/replay lifecycle, host-root/provider-resistant anti-rollback and physical power-loss/reboot qualification.
-4. Normal production KVM/Firecracker/jailer qualification and hardware attestation if host-root confidentiality is required.
-5. Approve ADR-0001 and implement the Zero-managed separate Mini Horizon runtime/typed IPC.
-6. Complete V2 provider activation/isolation, canonical Auth/AMF, canonical SSDB witness/service/restart recovery, Python/general typed SDK transport, actual Terminal V4 pilot and release operations.
+Validation:
+- Production BPF source-custody checker: PASS.
+- make all: PASS.
+- make test-portable, including the new CAS regression: PASS.
+- AArch64 QEMU TCG on Oracle 7.0.0-1017-oracle: full-seal-init 3/3; arm-success 3/3; lease-expiry/group teardown 3/3.
+- The post-marker lease-expiry matrix: 3/3. Each log shows `task-admission-drain closed=1 in_flight=0` between revoke pass 0 and kill pass 1, then `ZH056_ADMISSION_DRAIN_PASS`.
+- CP-057 lifecycle-churn matrix on the same kernel: 3/3. Each run completed 16 transient fork/exit/reap cycles, then drained and reaped the supervisor plus workload; logs and SHA-256 manifests are retained.
+- `sh -n scripts/run-production-bpf-guest.sh` and `git diff --check` passed.
 
-See [the CP-049 replan](history/ZH-CP-049-2026-12-20.md) and [the full remaining-work plan](../docs/REMAINING-WORK-PLAN.md) for the workstream matrix, evidence boundaries, dependencies and acceptance criteria. Top-level MILESTONES.md and components/mini-horizon/ROADMAP.md are refreshed at CP-049.
+Qualification boundary:
+- The guest expiry lifecycle naturally reaches the drain with zero in-flight reservations. A deterministic kernel-level test that deliberately stalls a real fork after its task_alloc reservation and before sched_process_fork/task_free completion has not yet been added. The portable held-ticket model tests this state-machine case but is not a substitute for forced in-kernel interleaving evidence.
+- The reaper still scans the full system task list twice; a bounded group index remains open.
+- Generic descendant exit/reap and broader task_free/exit, PID/TID, namespace and high-fan-in races; stale-generation/restart and owner-death recovery; lease renewal; independent kernel/BPF review; native x86 hardware/KVM; production outer-runtime; physical power-loss; host/provider anti-rollback and attestation remain open.
+- ZH-015 remains PARTIAL. ZH-004 remains BLOCKED. ZH-008 remains BLOCKED. ADR-0001 remains PROPOSED. ZH-010 remains BLOCKED. ZH-011 remains PLANNED and ZH-012 remains deferred.
+- No main merge, deployment, canonical SSDB mutation or ordinary-host Zero arming occurred.
 
-Important: integration completeness and green local CI do not imply production readiness. ZH-013 and ZH-015 remain PARTIAL; ZH-004 is BLOCKED. ADR-0001 remains PROPOSED. main remains intentionally unchanged. No deployment, production data mutation, service installation, ordinary-host Zero arming or main promotion occurred.
+See docs/CP-056-ATOMIC-TASK-ADMISSION-DRAIN.md, docs/CP-057-LIFECYCLE-CHURN-QUALIFICATION.md, and zero-core/tests/results/cp057-lifecycle-churn-20261220/final/.

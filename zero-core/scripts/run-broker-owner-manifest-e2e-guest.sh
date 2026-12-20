@@ -103,8 +103,9 @@ while ! /bin/busybox grep -q 'owner-signed measured-exec manifest accepted entri
 done
 PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
 MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
-echo '[ZH047] owner unlock, same-channel PUT/GET, then authenticated LOCK'
+echo '[ZH050] owner unlock, same-channel PUT/GET, authenticated LOCK, and post-LOCK channel denial'
 /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-after-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || { echo 'FAIL owner auth-unlock + same-session LOCK'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+echo 'ZH050_SAME_CHANNEL_AFTER_LOCK_DENIED_PASS'
 /bin/busybox grep -q '^state=GATED$' /run/arcum/state || { echo 'FAIL explicit LOCK did not gate broker'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q '^key_held=0$' /run/arcum/state || { echo 'FAIL explicit LOCK retained data key'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q '^seal=sealed$' /run/arcum/state || { echo 'FAIL explicit LOCK unexpectedly unsealed BPF'; /bin/busybox poweroff -f; }
@@ -112,6 +113,8 @@ echo '[ZH047] verified post-lock broker state'
 /bin/busybox cat /run/arcum/state
 /bin/busybox grep -q 'owner-authenticated LOCK revoked the held data key' /run/arcum/daemon.log || { echo 'FAIL lock revocation audit event missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'owner session lease revoked on channel close' /run/arcum/daemon.log || { echo 'FAIL channel revocation audit event missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q 'protected-group revoke reason=owner-lock matched=0 signaled=0 failed=0 self=1' /run/arcum/daemon.log || { echo 'FAIL automatic protected-group LOCK teardown missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q 'retiring self after LOCK group revoke' /run/arcum/daemon.log || { echo 'FAIL broker did not retire after explicit key wipe and group revoke'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL supervisor lease promotion'; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'enforcing profile verified' /run/arcum/daemon.log || { echo 'FAIL AppArmor enforcement'; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'filesystem restricted' /run/arcum/daemon.log || { echo 'FAIL Landlock enforcement'; /bin/busybox poweroff -f; }
@@ -130,6 +133,7 @@ INIT
         -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' \
         > "$work/serial.log" 2>&1 || { echo "FAIL broker-owner manifest QEMU run $run" >&2; tail -220 "$work/serial.log" >&2; exit 1; }
     grep -q 'ZH042_PRODUCTION_BROKER_SIGNED_MANIFEST_E2E_PASS' "$work/serial.log" || { echo "FAIL signed-manifest marker run $run" >&2; tail -220 "$work/serial.log" >&2; exit 1; }
+    grep -q 'ZH050_SAME_CHANNEL_AFTER_LOCK_DENIED_PASS' "$work/serial.log" || { echo "FAIL same-channel-after-LOCK denial marker run $run" >&2; tail -220 "$work/serial.log" >&2; exit 1; }
     if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then echo "FAIL kernel fault signature run $run" >&2; exit 1; fi
     gzip -n -9 -c "$work/serial.log" > "$work/serial.log.gz"
     sha256sum "$work/verity.ext4" "$work/initramfs.cpio.gz" "$work/serial.log" "$work/serial.log.gz" >> "$out/input-sha256.txt"

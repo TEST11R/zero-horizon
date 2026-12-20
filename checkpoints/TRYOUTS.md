@@ -806,3 +806,34 @@ A test execution and a security result are different claims. A missing prerequis
 - Confirmed Zero Core CP-047 implementation/evidence remains the latest security source slice: all build/portable tests and x86 compile passed; 3/3 fresh AArch64 QEMU TCG LOCK boots pass. CP-048/049 changes are documentation/status only.
 - Reconciled prior provider and SSDB evidence: Bubblewrap/isolated-peer and disposable live SSDB fixture passes exist on eligible local Linux; this does not close production provider activation, designated-host confinement, canonical witness custody or managed V2/SSDB restart.
 - Updated top-level remaining-work plan and milestone states. ZH-015 remains PARTIAL; ZH-004 is BLOCKED; ADR-0001 remains PROPOSED. No source-security milestone was closed.
+
+
+## ZH-T068 — signed supervisor expiry and absolute receive deadline — 2026-12-20
+
+- Owner-signed supervisor session transcript v2 binds a fixed 24-hour TTL. Broker derives an overflow-checked CLOCK_MONOTONIC deadline after signature verification and passes it to TASK_STORAGE supervisor admission.
+- TASK_STORAGE is 48-byte BTF described. BPF task_alloc checks bpf_ktime_get_ns() against the parent expiry, refreshes TASK_STORAGE after the helper invalidates map-value pointers, verifies the exact deadline and inherits it into child workload records.
+- Broker checks lease validity around command handling and uses an absolute-deadline AF_UNIX encrypted-frame reader for both idle and partial frames. Idle expired reads fail immediately; partial input cannot extend the frame deadline.
+- Portable suite, supervisor lease unit/handshake boundary tests, channel-socket deadline tests, broker/owner builds, guest builds and production BPF custody checker: PASS.
+- Final AArch64 QEMU TCG guest matrix: full-seal-init 3/3; arm-success 3/3; lease-expiry 3/3; signed-manifest broker/owner 3/3. Every broker/owner run also passed same-channel post-LOCK PUT denial and ended GATED/sealed/key_held=0.
+- Evidence: zero-core/tests/results/zh053-supervisor-lease-expiry-20261220/.
+- Limits: only new child/task creation is denied after fixed expiry. Existing descendants are not proactively killed/reaped; no lease renewal or dynamic frozen TASK_STORAGE revocation. Host anti-rollback, physical power-loss, normal outer runtime, native x86 and independent review remain open.
+
+
+## ZH-T069 — known-descendant teardown after supervisor expiry — 2026-12-20
+
+- Extended the CP-053 task_alloc expiry guest with an already-running workload kept alive across the 2-second test TTL.
+- After expiry the workload remains responsive, nested spawn is denied and the expired supervisor cannot create another child.
+- Exact enrolled owner SIGKILLs the known workload PID; the existing task_kill owner gate permits it and the supervisor successfully reaps the child. Owner then SIGKILLs the still-live expired supervisor and verifies WIFSIGNALED/SIGKILL.
+- Runner now requires the distinct ZH054_OWNER_DESCENDANT_TEARDOWN_PASS marker.
+- Three fresh AArch64 QEMU TCG boots: PASS 3/3. Evidence: zero-core/tests/results/zh054-owner-descendant-teardown-20261220/final/.
+- Limit: known-PID manual teardown only. No automatic descendant discovery/reaping, no group-wide drain, and no task-exit/PID-reuse concurrency qualification. ZH-015 remains PARTIAL.
+
+
+## ZH-T070 — automatic protected-group revocation — 2026-12-20
+
+- Added two pinned BPF task iterators using the target kernel's bpf_iter_task BTF function. The admission-revoke pass matches exact group ID/generation/policy and marks active supervisor TASK_STORAGE lifecycle REVOKED. The kill pass discovers matching supervisor/workload task records and SIGKILLs through bpf_task_acquire + bpf_send_signal_task + bpf_task_release, avoiding numeric PID reuse.
+- Wired the owner-only reaper into the fixed supervisor expiry path and authenticated LOCK/channel-close session teardown. BPF seccomp syscall policy allows only BPF_MAP_LOOKUP_ELEM and BPF_ITER_CREATE; the BPF LSM command hook independently applies exact owner pid_tgid authorization. Broker reaper failure uses halt_now for explicit secret-page cleansing; broker-as-supervisor retires only after the LOCK key wipe, final GATED receipt and group audit.
+- The guest sets PR_SET_CHILD_SUBREAPER and waits for both its known supervisor and workload to exit after the reaper signals them. It verifies pre-deadline refusal, automatic two-pass revoke and the ZH055_AUTO_GROUP_TEARDOWN_PASS marker. The signed broker/owner runner requires group-revoke audit and broker self-retirement markers; same-channel post-LOCK denial remains required.
+- Final AArch64 Oracle 7.0.0-1017 QEMU TCG matrix: full-seal-init 3/3, two-supervisor arm-success 3/3, lease-expiry/group teardown 3/3, signed-manifest broker/owner LOCK E2E 3/3. Native AArch64 build, portable suite, x86-64 compile-only build, BPF custody checker, runner shell syntax and git diff --check passed before final secret-wipe ordering hardening; final revalidation is run before publication.
+- Evidence: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/ (12 compressed serial logs, two input SHA-256 manifests and SHA256SUMS).
+- Limits: two whole-task-list scans, O(system task count); not a bounded group-size reaper. No atomic in-flight task_alloc drain barrier, so concurrent task admission can race revoke/kill. Generic production wait/reap, task_free/exit, PID/TID/namespace, high-fan-in and simultaneous revoke/admission races remain open. Fixed 24-hour lease has no renewal. QEMU TCG is not native x86/ARM hardware or outer-runtime/attestation/power-loss qualification. ZH-015 remains PARTIAL; ZH-004 blocked; ZH-008 blocked; ADR-0001 PROPOSED.

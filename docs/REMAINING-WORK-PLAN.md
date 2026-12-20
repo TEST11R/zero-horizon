@@ -16,7 +16,7 @@ There are three different completion questions:
 
 1. **Has the development work been merged?** Yes. The final branch ancestry audit found zero unmerged local development branches, zero unmerged remote development branches and zero open PRs at the time of that audit. PRs #1–#5 are merged into the integration branch.
 2. **Does the current source build and pass its recorded tests?** Yes, for the recorded environments. Current Mini Horizon V2 CI was rerun against this merged workspace on 2026-12-20 and passed. Zero Core full-build/portable tests and the CP-047 guest matrix passed on the merged source before the documentation-only CP-048 update.
-3. **Does the platform yet satisfy the intended security and product guarantees in a real deployment?** No. The most important remaining gap is dynamic, kernel-enforced supervisor lease revocation and protected-group lifecycle. The real Zero-managed Mini Horizon process boundary, canonical service/authority integrations and Terminal V4 live pilot are also not complete.
+3. **Does the platform yet satisfy the intended security and product guarantees in a real deployment?** No. The most important remaining gap is the fully race-safe, bounded kernel-enforced supervisor lease revocation and protected-group lifecycle. The real Zero-managed Mini Horizon process boundary, canonical service/authority integrations and Terminal V4 live pilot are also not complete.
 
 Do not convert a successful compile, QEMU TCG guest, isolated fixture, local SSDB process, owner-signed test manifest or merged PR into a production claim.
 
@@ -57,35 +57,33 @@ Do not convert a successful compile, QEMU TCG guest, isolated fixture, local SSD
 
 These are real security blockers, not optional polish. Do not start protected Mini Horizon production composition until the required ZH-015 and ADR gates pass.
 
-### Z0 — close CP-047 lock/session semantics
+### Z0 — CP-047 LOCK/session boundary
 
-**Current:** The key is wiped and the broker records GATED before returning the authenticated LOCK receipt. The key lease is revoked. The userspace supervisor session is revoked when the socket closes.
+**Current:** CP-051 implements LOCK as both data-key lock and owner-session revocation. After revoking the key lease, wiping the key, writing GATED and sending the authenticated OK state=GATED receipt, the production broker exits the receive loop. Common channel teardown clears the channel and revokes the supervisor session generation.
 
-**Remaining code-review item:** In the current broker, after the successful LOCK receipt the command loop does not itself break; it continues receiving from that encrypted channel. The supervisor session authority is cleared by the normal channel-close path. The ordinary owner CLI closes its socket after receiving the receipt, but the broker does not enforce that close as part of LOCK.
+**Evidence:** The owner E2E test attempted a protected PUT on the exact same authenticated socket after the LOCK receipt. Any response fails the test. The affected broker/owner E2E binaries compiled, and the focused signed-manifest QEMU TCG guest passed 3/3 fresh AArch64 boots. Each log confirms same-channel denial, state=GATED, seal=sealed, key_held=0, and both key-lock and channel-close audit events. Evidence: zero-core/tests/results/zh050-lock-session-20261220/.
 
-**Acceptance:**
-- Decide whether LOCK is only a data-key lock or also an owner-session revocation command.
-- Make broker behavior match that decision. If LOCK promises a fresh signed exchange, close/revoke the current channel immediately after sending the receipt.
-- Add a negative test proving the same channel cannot perform a second UNLOCK or other protected operation after LOCK.
-- Test client disconnect before/after the receipt, duplicate LOCK, LOCK while already gated, and stale channel replay.
-- Ensure the audit log distinguishes key-lock completion from channel-session revocation.
+**Still open:** same-channel GET/UNLOCK and duplicate LOCK negatives; disconnect before/after receipt; receipt-write fault; repeated reconnect/LOCK races; queued command race; fresh-generation reconnect acceptance. CP-051 closes the previously identified same-channel PUT gap, not the complete lifecycle qualification.
 
 ### Z1 — dynamic kernel-side supervisor lease and protected-group revocation
 
-**Current:** BPF TASK_STORAGE admission and the shared group budget are frozen at arm. CP-047 expires/revokes the broker's userspace owner channel and held data key. It does **not** expire or remove the frozen kernel supervisor admission record, nor invalidate descendants already admitted under it.
+**CP-053 — fixed lease and deadline enforcement:** The owner-signed session transcript v2 binds a fixed 24-hour TTL. After signature verification, the broker derives an absolute CLOCK_MONOTONIC expiry. The 48-byte BTF TASK_STORAGE record carries the deadline; BPF task_alloc denies new child allocation at or after expiry, refreshes TASK_STORAGE after helper pointer invalidation, verifies the inherited deadline and copies it into workload records. The broker checks expiry around command receive and uses an absolute-deadline encrypted-frame reader. The CP-053 portable lease/handshake and transport tests and its QEMU matrix passed.
 
-**This is the most important unfinished Zero Core feature.**
+**CP-054 — known-PID teardown:** A 3/3 QEMU test keeps a workload alive across expiry, proves new spawn denial, then owner-signals the known workload and supervisor PIDs and checks waitpid. This was manual known-PID teardown.
 
-Required work:
-1. Select and review a kernel authority model. The existing design review records three candidates: a pre-authorized bounded spawn budget; a Zero-owned authenticated kernel-mediated admission command; or native Zeromium LSM-owned task records. None should be treated as approved merely because its prototype works.
-2. Define exact group identity, generation, policy epoch, supervisor principal, process/thread identity and lease expiry/revocation semantics.
-3. Make the kernel check valid lease state on every authority-sensitive transition. Do not rely on a userspace-only timer, TGID alone, a map FD held by the supervisor, or a mutable map that violates the frozen-map custody invariant.
-4. Define whether revocation blocks only future task creation or also kills/denies existing descendants and in-flight work. The behavior must be explicit, bounded and race-safe.
-5. Ensure stale supervisors cannot re-arm, renew, delegate or resurrect a revoked group after owner death, process restart, TID/PID reuse or broker restart.
-6. Preserve map-FD custody: inherited, duplicated, transferred, pre-opened and rediscovered descriptors must not restore update/delete/link control.
-7. Add concurrency and teardown coverage for high fan-in, fork/vfork/clone3 flag variants, CLONE_PIDFD, threads, task_free, exit/reap, PID reuse, namespaces and simultaneous revoke/exit/admission races.
+**CP-055 — automatic two-pass revoke:** Two pinned BPF task iterators now scan TASK_STORAGE records for the exact sealed group/generation/policy. The first marks active supervisor records REVOKED; the second acquires referenced task_struct objects and sends SIGKILL to matching supervisor/workload tasks. The owner-only reaper is called on lease expiry and after authenticated LOCK/channel close. The broker's own supervisor TGID is excluded from iterator SIGKILL; the broker retires only after successful group audit, and key/secret cleansing is ordered through LOCK or halt_now. Seccomp allows only BPF_MAP_LOOKUP_ELEM and BPF_ITER_CREATE, with the BPF LSM command hook applying the exact owner pid_tgid gate. Evidence and 12 compressed serial logs: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/. Final QEMU TCG matrix passed full-seal-init 3/3, arm-success 3/3, lease-expiry group teardown 3/3 and signed broker-owner LOCK 3/3.
 
-**Acceptance:** actual supported-kernel guest tests show pre-revocation permits working, post-revocation child creation denied, revoked descendants handled according to the defined policy, stale generations rejected, no map-FD route can reauthorize the group, and no race leaves an untracked runnable task. Add repeated fresh boots and an independent kernel/BPF review.
+**Important boundary:** The iterator scans all tasks twice (O(system task count)); it is not a bounded O(group-size) reaper. The first pass changes supervisor TASK_STORAGE lifecycle to REVOKED, which makes subsequent task_alloc calls fail, but no in-flight task_alloc drain barrier exists. A fork/task allocation that read ACTIVE before the revocation can race the kill pass and publish a child afterward. The guest separately checks waitpid for its known supervisor/workload pair; the production broker confirms signal acceptance, not generic wait/reap of every arbitrary descendant. Lease renewal remains unimplemented; fixed 24-hour expiry remains.
+
+**Remaining code/security work:**
+1. Replace whole-system iteration with a trustworthy bounded protected-group inventory/index that cannot be mutated or forged by the supervisor. Design an atomic admission gate plus in-flight counter/drain barrier: after revocation, no new admissions can start; reaper waits until already-started task_alloc hooks have either published the child record or failed before running the kill pass.
+2. Extend tests for in-flight fork/clone vs revoke, high fan-in, task_free, exit/reap, PID/TID reuse, namespaces, threads, clone3 flags and simultaneous revoke/exit/admission. Prove every discovered task reaches terminal exit and define who reaps it.
+3. Define lease renewal (or explicitly prohibit it) without making frozen maps mutable to the supervisor; any replacement authority must be owner-authenticated, generation-bound, broker-mediated and stale-generation safe.
+4. Tie lease generation, recovery journal, task group generation, supervisor pid_tgid/pidfd identity and broker restart/owner reconnect into a durable transition. Process-local highest_generation is not a host-root-proof replay floor.
+5. Prove map-FD custody remains closed through inherited/duplicated/transferred/pre-opened/rediscovered descriptors.
+6. Qualify host/provider anti-rollback, physical power-loss, normal production KVM/Firecracker/jailer/attestation, native x86 host and independent kernel/BPF review.
+
+**Acceptance:** supported-kernel tests show pre-deadline admission works; at/after deadline new admissions fail; the admission gate reaches a stable drained state; every task admitted before the gate closes is present in the immutable inventory and handled by the teardown policy; no task_alloc race leaves a runnable untracked child; all targeted processes exit and are reaped; stale generations cannot renew/resurrect; idle and fragmented encrypted frames cannot bypass expiry; repeated fresh boots and independent kernel/BPF review pass.
 
 ### Z2 — durable owner/lease/replay lifecycle
 
@@ -160,6 +158,10 @@ The V2 local CI is green, but the current component is a library/native in-proce
 
 ### SSDB is a specific blocker, not a missing database stub
 
+**CP-052 update:** SSDB-GRID Batch 402 now has a draft review branch implementing a building+flat+table-scoped, publisher-bound append-only row rule in both local Desk and remote RegistryCustody admission, plus an engine-held publisher provisioning path with per-epoch grants. Its local Authority/Reception suites pass, and a separate Mini Horizon experimental pin/runner passed the disposable service-recovery test across backup/restore and service restart. The canonical 8cf908c pin and canonical runner remain unchanged. Keep ZH-008 BLOCKED until SSDB PR #1 is reviewed/merged, the real V2 host owns the publisher, and production restart/restore/anti-rollback/fresh reconnect are qualified. Details: docs/CP-052-SSDB-BATCH-402-INTEGRATION.md.
+
+The pinned SSDB-GRID FileWitness/ADR-016 implementation is a laboratory signed file checkpoint for the authority audit, not the Mini Horizon queued-fence witness row. It depends on a separately protected filesystem directory and explicitly does not supply a production publisher/intake service or a same-transaction SSDB write boundary. It is not sufficient to close Build 006Z. Keep ZH-008 blocked until the canonical engine/service supplies independent ordinary-grant-resistant witness publication, policy custody and restart/rollback evidence.
+
 There is real file-backed SSDB adapter/test code. Some pinned SSDB client, storage and service fixtures have passed on disposable Linux. That is useful evidence, but not the same as an enrolled canonical SSDB service controlled by the production Mini Horizon host. The recovery witness must be written under an independently enforced insert-only custody policy; the recorded Build 006Z intentionally demonstrated that the ordinary fixture grant can rewrite it. The managed restart must observe the old service process exit, a new process start with the intended epoch, and fresh authenticated V2 readback. A file reopen, thread restart, marker or CLI stop response is not sufficient.
 
 The task journal currently preserves replay/terminal outcome classification, not arbitrary result bytes. If users need result retrieval across restarts, design a separate read-only, deployment-bound result record with independent publication/authority checks. Do not turn a completion marker into permission to recompute or redispatch an uncertain effect.
@@ -209,6 +211,8 @@ Parallel work is allowed for non-conflicting V2 template/contract work, test har
 
 ## 9. Immediate next engineering batch
 
-Start with the CP-047 LOCK/session hardening and the ZH-015 design decision pack. Those two tasks prevent the plan from building higher-level runtime behavior on top of an ambiguous owner-session lifecycle or a static kernel admission record. In parallel, prepare the anti-rollback/power-loss requirements and current Auth/AMF/SSDB contract inventory. Only after the kernel authority model is approved should production broker/seal changes proceed.
+CP-055 is implemented on work/zh050-lock-witness-authority and has a retained QEMU evidence pack. Next local engineering batch: build the atomic in-flight admission gate/drain barrier and a bounded group inventory for ZH-015; add deterministic fork-vs-revoke and exit/reap races before treating automatic teardown as complete. In parallel, prepare the ZH-003 ADR-0001 review packet and ZH-008 canonical SSDB publisher-custody integration plan, but do not bypass their review/service trust gates.
+
+External/approval gates after that batch: independent kernel/BPF review, native x86 host, normal production KVM/Firecracker/jailer and attestation, physical power-loss/host-root anti-rollback, canonical SSDB service custody, accepted ADR-0001, then the first Terminal V4 pilot. Optional Arcum Horizon federation remains deferred and must not block the local pilot.
 
 No deployment, production data mutation, service installation, ordinary-host Zero arming or main-branch promotion is authorized by this plan.

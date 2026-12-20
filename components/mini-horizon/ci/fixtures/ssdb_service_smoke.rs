@@ -157,6 +157,9 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
     )
     .unwrap();
     let b = deploy::enroll(&deployment, "fixtureb", Profile::Private).unwrap();
+    let initial_publisher =
+        deploy::provision_append_only_row(&deployment, "fixturea", "records", FENCE_WITNESS_ROW)
+            .unwrap();
 
     let task = TaskKey {
         tenant: TenantId::new("fixture-tenant").unwrap(),
@@ -180,6 +183,14 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
                 b.read([3; 16], 7, &[0]).unwrap(),
                 Outcome::Missing
             ));
+            // The same table/row IDs in a different flat are outside app A's
+            // append-only policy scope.
+            b.insert(
+                [50; 16],
+                FENCE_WITNESS_ROW,
+                &[ScalarRef::Text("neighbor-witness"), ScalarRef::Integer(7)],
+            )
+            .unwrap();
 
             a.update(
                 [4; 16],
@@ -229,6 +240,21 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
     deploy::backup(&deployment, "fixturea", &backup).unwrap();
     deploy::restore(&deployment, "fixturea", &backup, "fixturecopy").unwrap();
     let restored = deploy::reconnect(&deployment, "fixturecopy", "fixturerestored").unwrap();
+    let publisher_connection = deploy::provision_append_only_row(
+        &deployment,
+        "fixturerestored",
+        "records",
+        FENCE_WITNESS_ROW,
+    )
+    .unwrap();
+    let old_publisher = Endpoint::read(&initial_publisher).unwrap();
+    let new_publisher = Endpoint::read(&publisher_connection).unwrap();
+    assert_eq!(old_publisher.principal, new_publisher.principal);
+    assert_ne!(
+        old_publisher.write_delegation,
+        new_publisher.write_delegation
+    );
+    assert!(new_publisher.epoch > old_publisher.epoch);
     let original = Endpoint::read(&a).unwrap();
     let fresh = Endpoint::read(&restored).unwrap();
     assert_eq!(
@@ -263,8 +289,18 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
             neighbor.read([9; 16], 7, &[0]).unwrap(),
             Outcome::Missing
         ));
+        assert!(matches!(
+            neighbor.read([51; 16], FENCE_WITNESS_ROW, &[0, 1]).unwrap(),
+            Outcome::Data { bytes, .. }
+                if decode_scalars(&bytes).unwrap()
+                    == vec![
+                        Scalar::Text("neighbor-witness".into()),
+                        Scalar::Integer(7),
+                    ]
+        ));
 
         let session = Session::open(&restored).unwrap();
+        let publisher = Session::open(&publisher_connection).unwrap();
         let Outcome::Data { version, bytes } = session.read([10; 16], 7, &[0, 1]).unwrap() else {
             panic!("reconnected fixture row was missing");
         };
@@ -331,7 +367,7 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
             request_id: [16; 16],
         };
         let witness = fence_witness_text(&write);
-        let commit_generation = session
+        let commit_generation = publisher
             .commit(
                 write.request_id,
                 &[
@@ -380,6 +416,8 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
     let task = fresh_task;
     with_service(&deployment, &["fixturerestored"], || {
         let session = Session::open(&restored).unwrap();
+        let publisher = Session::open(&publisher_connection).unwrap();
+        let stale_publisher = Session::open(&initial_publisher).unwrap();
         let receipt = read_fence_receipt(&session, [22; 16], &write);
         let reopened = read_queued_fixture(&session, [18; 16], &task);
         assert_eq!(reopened, first_observation);
@@ -407,30 +445,58 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
         assert!(matches!(collision, Err(Error::Rejected)), "{collision:?}");
         assert_eq!(read_queued_fixture(&session, [24; 16], &task), reopened);
         let attempt = i64::try_from(reopened.last_attempt.get()).unwrap();
-        // The ordinary enrolled write grant also permits updating the
-        // witness. Exercise that limitation as disposable fault injection.
+        // The ordinary grant cannot update/remove the witness. The publisher
+        // grant is insert-only too; the pre-restore publisher grant is stale.
         let witness = fence_witness_text(&write);
-        session
-            .update(
+        assert!(matches!(
+            session.update(
                 [25; 16],
                 FENCE_WITNESS_ROW,
                 receipt.written_revision.get(),
                 &[ScalarRef::Text(&witness), ScalarRef::Integer(attempt)],
-            )
-            .unwrap();
-        let rewritten_receipt = read_fence_receipt(&session, [26; 16], &write);
-        assert!(rewritten_receipt.written_revision > receipt.written_revision);
-        let unchanged = read_queued_fixture(&session, [27; 16], &task);
+            ),
+            Err(Error::Rejected)
+        ));
+        assert!(matches!(
+            session.remove([26; 16], FENCE_WITNESS_ROW, receipt.written_revision.get()),
+            Err(Error::Rejected)
+        ));
+        assert!(matches!(
+            publisher.update(
+                [27; 16],
+                FENCE_WITNESS_ROW,
+                receipt.written_revision.get(),
+                &[ScalarRef::Text(&witness), ScalarRef::Integer(attempt)],
+            ),
+            Err(Error::Rejected)
+        ));
+        assert!(matches!(
+            publisher.remove([28; 16], FENCE_WITNESS_ROW, receipt.written_revision.get()),
+            Err(Error::Rejected)
+        ));
+        assert!(matches!(
+            stale_publisher.update(
+                [29; 16],
+                FENCE_WITNESS_ROW,
+                receipt.written_revision.get(),
+                &[ScalarRef::Text(&witness), ScalarRef::Integer(attempt)],
+            ),
+            Err(Error::Rejected)
+        ));
+        let unchanged = read_queued_fixture(&session, [30; 16], &task);
         assert_eq!(unchanged, reopened);
-        assert_eq!(
+        let unchanged_receipt = read_fence_receipt(&session, [31; 16], &write);
+        assert_eq!(unchanged_receipt.write, receipt.write);
+        assert_eq!(unchanged_receipt.written_revision, receipt.written_revision);
+        assert!(
             confirm_queued_fence(
                 &write,
-                Some(&rewritten_receipt),
+                Some(&unchanged_receipt),
                 restored_epoch,
                 &unchanged,
-                [27; 16]
-            ),
-            Err(FenceConfirmationError::RowChanged)
+                [30; 16]
+            )
+            .is_ok()
         );
 
         session
@@ -447,13 +513,7 @@ fn enrolled_client_updates_only_its_own_disposable_scope() {
         assert!(later.row_revision > first_observation.row_revision);
 
         assert_eq!(
-            confirm_queued_fence(
-                &write,
-                Some(&rewritten_receipt),
-                restored_epoch,
-                &later,
-                read_id
-            ),
+            confirm_queued_fence(&write, Some(&receipt), restored_epoch, &later, read_id),
             Err(FenceConfirmationError::RowChanged)
         );
         // An identical queued value at a newer revision cannot prove which

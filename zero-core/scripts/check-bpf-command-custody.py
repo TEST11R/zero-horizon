@@ -120,7 +120,7 @@ if seal.count('strstr(target, "bpf_link")') != 2 or seal.count('strstr(target, "
 # the disposable prototype. Check the BTF map, hook, owner record, shared
 # atomic budget and descendant-aware guards together.
 for required in (
-    "#define SEAL_LINK_COUNT 15",
+    "#define SEAL_LINK_COUNT 17",
     "static int load_seal_task_record_btf(void)",
     "static int create_seal_task_storage_map(int btf_fd)",
     "BPF_MAP_TYPE_TASK_STORAGE",
@@ -134,7 +134,17 @@ for required in (
     'seed_seal_task_storage(pidfd)',
     'I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12)',
     'SEAL_TASK_ROLE_WORKLOAD',
-    'I_ST_W(R10, -16, 0)',
+    'I_ST_W(R10, -24, 0)',
+    '_Static_assert(sizeof(struct seal_task_record) == 48',
+    '_Static_assert(offsetof(struct seal_task_record, lease_expires_ns) == 40',
+    'lease_expires_ns',
+    'BPF_FUNC_ktime_get_ns',
+    'I_JGE_REG(R0, R9, 0)',
+    'Helpers invalidate map-value pointers. Re-fetch the parent record after',
+    'DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* record disappeared */',
+    'I_LDX_DW(R9, R6, 40)',
+    'I_JNE_REG(R0, R9, 0)',
+    'I_STX_DW(R10, R0, -8)',
     'bpf_map_freeze(g_task_storage_fd)',
     'bpf_map_freeze(g_group_budget_fd)',
 ):
@@ -180,6 +190,7 @@ broker = (root / "broker.c").read_text(encoding="utf-8")
 owner = (root / "owner.c").read_text(encoding="utf-8")
 handshake = (root / "secure_handshake.c").read_text(encoding="utf-8")
 lease = (root / "supervisor_lease.c").read_text(encoding="utf-8")
+channel_socket = (root / "channel_socket.c").read_text(encoding="utf-8")
 
 for required in (
     "SEAL_TASK_ROLE_PENDING",
@@ -193,8 +204,22 @@ for required in (
         raise SystemExit(f"FAIL owner lease authorization missing from seal: {required}")
 
 for required in (
+    "arcum_channel_socket_recv_until",
+    "recv_exact_until",
+    "CLOCK_MONOTONIC",
+    "poll(&pfd, 1, timeout_ms)",
+    "MSG_DONTWAIT",
+):
+    if required not in channel_socket:
+        raise SystemExit(f"FAIL deadline-bound encrypted frame receive missing {required}")
+
+for required in (
     "arcum_supervisor_session_lease_transcript",
     "arcum_supervisor_session_lease_grant",
+    "ARCUM_SUPERVISOR_SESSION_LEASE_TTL_NS",
+    "lease_ttl_ns=%llu",
+    "expires_at_ns",
+    "arcum_supervisor_lease_check_at",
     "arcum_ed25519_verify",
     "handshake_sha256=%s",
     "subject_pid_tgid=%llu",
@@ -228,9 +253,17 @@ if serve_start < 0 or serve_end < 0:
     raise SystemExit("FAIL production serve path missing")
 handshake_at = serve.find("arcum_handshake_broker_lease(")
 arm_at = serve.find("production_arm_after_owner_lease(cfd, ch)")
-command_at = serve.find("arcum_channel_socket_recv(cfd, ch")
+command_at = serve.find("arcum_channel_socket_recv_until(cfd, ch")
 if handshake_at < 0 or arm_at < 0 or command_at < 0 or not handshake_at < arm_at < command_at:
     raise SystemExit("FAIL production broker must verify owner lease and arm before accepting encrypted commands")
+for required in (
+    "arcum_supervisor_lease_check(&g_supervisor_authority",
+    '"owner-supervisor-lease-expired"',
+    "g_supervisor_authority.current.expires_at_ns",
+    "arcum_channel_socket_recv_until(cfd, ch",
+):
+    if required not in serve + broker:
+        raise SystemExit(f"FAIL finite supervisor lease enforcement missing {required}")
 
 arm_helper_start = broker.find("static int production_arm_after_owner_lease(")
 arm_helper_end = broker.find("/* One accepted production connection.", arm_helper_start)
@@ -448,7 +481,7 @@ for required in (
 # descriptors and enforced on the actual bprm LSM hook for TASK_STORAGE tasks.
 for required in (
     '#include "measured_exec.h"',
-    "#define SEAL_LINK_COUNT 15",
+    "#define SEAL_LINK_COUNT 17",
     "static int create_seal_exec_allow_map(void)",
     "BPF_MAP_TYPE_HASH",
     "static int build_bprm_exec_deny(",
@@ -521,8 +554,111 @@ for required in (
         raise SystemExit(f"FAIL fs-verity SHA-256 measurement primitive missing {required}")
 if 'remember_link(g_bprm_link, "bprm-measured-exec-link")' not in seal:
     raise SystemExit("FAIL bprm LSM link is not retained as an owned link")
-if "BPF LSM hooks loaded and pinned (%d links)" not in seal:
-    raise SystemExit("FAIL broker has not adopted 15-link production seal")
-if "arcum-bpf-command-policy-guest" in runner and "15-link" not in guest:
-    raise SystemExit("FAIL guest runner/test does not assert the 15-link seal inventory")
-print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, broker-owner e2e, durable recovery owner-proof gate, measured-exec bprm fs-verity enforcement, generation synchronization, BTF and task_kill and AArch64 blindfold checks pass")
+if "BPF hooks loaded and pinned (%d links)" not in seal:
+    raise SystemExit("FAIL broker has not adopted 17-owned-hook production seal")
+if "arcum-bpf-command-policy-guest" in runner and "17-link" not in guest:
+    raise SystemExit("FAIL guest runner/test does not assert the 17-link seal inventory")
+# Only BPF_ITER_CREATE survives the syscall filter so a sealed broker can
+# instantiate the already-pinned task-reaper iterator. The BPF LSM command
+# hook applies the second, exact-owner pid_tgid gate to this non-denied command.
+seccomp = (Path(__file__).resolve().parents[1] / "src" / "seccomp.c").read_text(encoding="utf-8")
+if "args[0]" not in seccomp or "BPF_ITER_CREATE" not in seccomp or "BPF_MAP_LOOKUP_ELEM" not in seccomp or "DENY(__NR_bpf)" in seccomp:
+    raise SystemExit("FAIL seccomp must allow only BPF_MAP_LOOKUP_ELEM and BPF_ITER_CREATE through the BPF syscall filter")
+bpf_cmd_policy_start = seal.index("static int build_bpf_cmd_deny(")
+bpf_cmd_policy_end = seal.index("\nstatic int ", bpf_cmd_policy_start + 1)
+bpf_cmd_policy = seal[bpf_cmd_policy_start:bpf_cmd_policy_end]
+if ("I_JA(2)" not in bpf_cmd_policy
+        or "BPF_ITER_CREATE (33)" not in bpf_cmd_policy
+        or "I_CALL(BPF_FUNC_get_current_pid_tgid)" not in bpf_cmd_policy
+        or "Compare the full pid_tgid" not in bpf_cmd_policy
+        or "I_JEQ_IMM(R6, 33," in bpf_cmd_policy):
+    raise SystemExit("FAIL BPF_ITER_CREATE must be non-denied but pass exact pid_tgid owner mediation")
+
+# CP056: task admission and teardown share one atomic close/count word.
+for required in (
+    "create_task_admission_state_map",
+    "create_task_admission_pending_map",
+    "build_task_admission_complete_prog",
+    "I_STX_ATOMIC_CMPXCHG_DW",
+    "I_STX_ATOMIC_OR_DW",
+    "I_STX_ATOMIC_ADD_DW(R0, R1, 0)",
+    "I_AND64_IMM(R1, 1)",
+    "I_ADD64_IMM(R1, 2)",
+    "BPF_FUNC_map_update_elem",
+    "BPF_FUNC_map_delete_elem",
+    '"bpf_lsm_task_free"',
+    'btf_find_func(&btf, "bpf_lsm_task_free")',
+    'bpf_raw_tracepoint_open("sched_process_fork", completion_prog)',
+    "wait_task_admission_drained",
+    "ETIMEDOUT",
+    "task-admission-state",
+    "task-admission-pending",
+    "BPF_NOEXIST",
+    "g_task_free_link",
+    "g_task_fork_link",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP056 atomic admission/drain implementation missing {required}")
+
+alloc_start = seal.find("static int build_task_alloc_prog(")
+alloc_end = seal.find("/* Kernel-owned discovery for an expired group.", alloc_start)
+alloc = seal[alloc_start:alloc_end]
+if alloc_start < 0 or alloc_end < 0:
+    raise SystemExit("FAIL CP056 task_alloc builder not found")
+for required in (
+    "admission_state_fd",
+    "admission_pending_fd",
+    "I_STX_ATOMIC_CMPXCHG_DW",
+    "I_AND64_IMM(R1, 1)",
+    "I_ADD64_IMM(R1, 2)",
+    "BPF_NOEXIST",
+    "alloc_release_label",
+    "I_STX_ATOMIC_ADD_DW(R0, R1, 0)",
+):
+    if required not in alloc:
+        raise SystemExit(f"FAIL CP056 task_alloc reservation/rollback missing {required}")
+
+revoke_start = seal.find("static int build_task_reap_iter_prog(")
+revoke_end = seal.find("/* Enforce fs-verity", revoke_start)
+revoke = seal[revoke_start:revoke_end]
+if "I_STX_ATOMIC_OR_DW(R0, R1, 0)" not in revoke:
+    raise SystemExit("FAIL CP056 revoke iterator does not atomically close admission")
+reaper_start = seal.find("static int run_group_reaper(")
+reaper_end = seal.find("static uint64_t group_contains_owner_process", reaper_start)
+reaper = seal[reaper_start:reaper_end]
+if "pass == 0 && wait_task_admission_drained() != 0" not in reaper:
+    raise SystemExit("FAIL CP056 reaper can start kill pass before admission drain")
+if "state >> 1" not in seal[seal.find("static int wait_task_admission_drained"):reaper_start]:
+    raise SystemExit("FAIL CP056 drain does not require zero in-flight count")
+
+arm = seal[arm_start:]
+for map_name in ("g_task_admission_state_fd", "g_task_admission_pending_fd"):
+    freeze = arm.find(f"bpf_map_freeze({map_name})")
+    publish = arm.find("bpf_map_update(g_sealed_fd, &sealed_key, &one, 0)")
+    if freeze < 0 or publish < 0 or freeze > publish:
+        raise SystemExit(f"FAIL CP056 {map_name} not frozen before sealed=1")
+for required in (
+    'remember_link(g_task_free_link, "task-admission-free-link")',
+    'remember_link(g_task_fork_link, "task-admission-fork-link")',
+    'bpf_obj_pin(g_task_admission_state_fd, "/sys/fs/bpf/arcum/task-admission-state")',
+    'bpf_obj_pin(g_task_admission_pending_fd, "/sys/fs/bpf/arcum/task-admission-pending")',
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP056 production ownership/pin integration missing {required}")
+
+if 'puts("ZH056_ADMISSION_DRAIN_PASS")' not in guest:
+    raise SystemExit("FAIL CP056 guest does not assert successful admission drain")
+expiry_start = guest.find("static int supervisor_lease_expiry_guest_test(")
+expiry_end = guest.find("\nint main(", expiry_start)
+expiry_test = guest[expiry_start:expiry_end]
+if expiry_start < 0 or expiry_end < 0:
+    raise SystemExit("FAIL lease-expiry guest test not found")
+for required in ("for (int i = 0; i < 16; i++)", "waitpid(transient, &transient_status, 0)",
+                 "WEXITSTATUS(transient_status) != 0"):
+    if required not in expiry_test:
+        raise SystemExit(f"FAIL CP057 lifecycle churn regression missing {required}")
+admission_runner = (Path(__file__).resolve().parent / "run-production-bpf-guest.sh").read_text(encoding="utf-8")
+if "ZH056_ADMISSION_DRAIN_PASS" not in admission_runner:
+    raise SystemExit("FAIL CP056 QEMU runner does not require the admission drain marker")
+
+print("PASS production BPF policy: CP056 close/count admission barrier, task_free/fork completion, bounded fail-closed drain, 17 owned hooks, TASK_STORAGE and existing seal checks")

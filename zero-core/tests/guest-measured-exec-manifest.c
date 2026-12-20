@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
                        (uint32_t)syscall(SYS_gettid);
     uint8_t proof[32];
     memset(proof, 0x71, sizeof proof);
-    if (arcum_seal_authorize_supervisor(subject, 1, proof) != 0) {
+    if (arcum_seal_authorize_supervisor(subject, 1, UINT64_MAX, proof) != 0) {
         perror("authorize manifest test supervisor");
         return 1;
     }

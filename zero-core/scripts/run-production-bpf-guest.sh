@@ -22,10 +22,12 @@ make -C "$zero_core" bin/arcum-bpf-command-policy-guest
 mkdir -p "$out"
 sha256sum "$kernel_image" "$zero_core/bin/arcum-bpf-command-policy-guest" > "$out/input-sha256.txt"
 
-for mode in full-seal-init arm-success; do
+modes=${BPF_GUEST_MODES:-"full-seal-init arm-success lease-expiry"}
+for mode in $modes; do
     case "$mode" in
         full-seal-init) marker=ZH029_PRODUCTION_BPF_COMMAND_POLICY_PASS ;;
         arm-success) marker=ZH036_CONCURRENT_TASK_LIFECYCLE_PASS ;;
+        lease-expiry) marker=ZH053_SUPERVISOR_LEASE_EXPIRY_PASS ;;
     esac
     for run in 1 2 3; do
         work="$out/$mode-run-$run"
@@ -59,6 +61,23 @@ INIT
             tail -100 "$work/serial.log" >&2
             exit 1
         }
+        if [ "$mode" = "lease-expiry" ]; then
+            grep -q 'ZH055_AUTO_GROUP_TEARDOWN_PASS' "$work/serial.log" || {
+                echo "FAIL automatic group teardown marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH054_OWNER_DESCENDANT_TEARDOWN_PASS' "$work/serial.log" || {
+                echo "FAIL owner descendant teardown marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH056_ADMISSION_DRAIN_PASS' "$work/serial.log" || {
+                echo "FAIL admission drain marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
         if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then
             echo "FAIL kernel fault signature in $mode run $run" >&2
             exit 1

@@ -2,9 +2,12 @@
 #define ARCUM_SUPERVISOR_LEASE_H
 #include <stdint.h>
 #include <stddef.h>
+
+#define ARCUM_SUPERVISOR_SESSION_LEASE_TTL_NS UINT64_C(86400000000000) /* 24 hours */
 struct arcum_supervisor_lease {
     uint64_t subject_pid_tgid;
     uint64_t generation;
+    uint64_t expires_at_ns;
     uint8_t proof_digest[32];
     uint8_t active;
 };
@@ -28,6 +31,8 @@ int arcum_supervisor_lease_grant(struct arcum_supervisor_authority *authority,
     const uint8_t signature[64]);
 int arcum_supervisor_lease_check(const struct arcum_supervisor_authority *authority,
     uint64_t observed_pid_tgid, uint64_t generation);
+int arcum_supervisor_lease_check_at(const struct arcum_supervisor_authority *authority,
+    uint64_t observed_pid_tgid, uint64_t generation, uint64_t now_ns);
 int arcum_supervisor_lease_revoke(struct arcum_supervisor_authority *authority,
     uint64_t subject_pid_tgid, uint64_t generation);
 /* Session-bound lease transcript uses the SHA-256 of the already verified

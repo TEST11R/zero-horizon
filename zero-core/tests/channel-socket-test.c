@@ -7,8 +7,17 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
+#include <errno.h>
 
 #define CHECK(c,what) do { if (!(c)) { fprintf(stderr,"FAIL %s line=%d\n",what,__LINE__); return 1; } } while (0)
+
+static uint64_t deadline_after_ms(uint64_t ms) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
+           (uint64_t)ts.tv_nsec + ms * UINT64_C(1000000);
+}
 
 static int init_pair(struct arcum_channel *o, struct arcum_channel *b) {
     uint8_t shared[32];
@@ -37,6 +46,12 @@ int main(void) {
     CHECK(arcum_channel_socket_recv(fds[0], &owner, plain, sizeof plain, &n) == 0 &&
           n == sizeof reply - 1 && memcmp(plain, reply, n) == 0,
           "owner accepted encrypted socket reply");
+    CHECK(arcum_channel_socket_send(fds[0], &owner, req, sizeof req - 1) == 0,
+          "deadline send");
+    CHECK(arcum_channel_socket_recv_until(fds[1], &broker, plain, sizeof plain, &n,
+          deadline_after_ms(1000)) == 0 &&
+          n == sizeof req - 1 && memcmp(plain, req, n) == 0,
+          "deadline receiver accepts a complete frame before expiry");
     CHECK(arcum_channel_socket_send(fds[0], &owner, NULL, 0) == 0,
           "socket empty encrypted request");
     CHECK(arcum_channel_socket_recv(fds[1], &broker, plain, sizeof plain, &n) == 0 &&
@@ -72,6 +87,32 @@ int main(void) {
     arcum_channel_clear(&owner);
     close(fds[0]); close(fds[1]);
 
+    /* An idle channel must not wait beyond an already-expired lease. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair expired idle");
+    CHECK(init_pair(&owner, &broker) == 0, "init expired idle");
+    errno = 0;
+    uint64_t expired = deadline_after_ms(0);
+    CHECK(arcum_channel_socket_recv_until(fds[1], &broker, plain, sizeof plain,
+          &n, expired) != 0 && errno == ETIMEDOUT &&
+          broker.initialized == 0 && n == 0,
+          "expired idle channel fails immediately and clears keys");
+    arcum_channel_clear(&owner);
+    close(fds[0]); close(fds[1]);
+
+    /* Partial encrypted frame cannot keep the reader alive past one absolute
+     * deadline by trickling bytes between poll wakeups. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair partial deadline");
+    CHECK(init_pair(&owner, &broker) == 0, "init partial deadline");
+    CHECK(send(fds[0], broken, sizeof broken, 0) == (ssize_t)sizeof broken,
+          "send partial deadline header");
+    errno = 0;
+    CHECK(arcum_channel_socket_recv_until(fds[1], &broker, plain, sizeof plain,
+          &n, deadline_after_ms(20)) != 0 && errno == ETIMEDOUT &&
+          broker.initialized == 0 && n == 0,
+          "partial frame is bounded by its absolute lease deadline");
+    arcum_channel_clear(&owner);
+    close(fds[0]); close(fds[1]);
+
     /* Tampered frame sent over the actual socket fails AEAD verification. */
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair tamper");
     CHECK(init_pair(&owner, &broker) == 0, "init tamper");
@@ -100,6 +141,6 @@ int main(void) {
     arcum_channel_clear(&broker);
     close(fds[0]); close(fds[1]);
 
-    puts("PASS authenticated AF_UNIX frame transport: two-way, partial, truncated, oversized, tampered");
+    puts("PASS authenticated AF_UNIX transport: two-way, absolute deadline, idle/partial expiry, truncated, oversized and tampered");
     return 0;
 }

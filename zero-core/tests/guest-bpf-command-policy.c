@@ -14,8 +14,10 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/ptrace.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 #ifndef SYS_clone3
 #define SYS_clone3 435
 #endif
@@ -537,6 +539,279 @@ static int test_nonowner_all_commands(int seeded_map) {
     return 0;
 }
 
+
+static int supervisor_lease_expiry_guest_test(void) {
+    int request[2] = {-1, -1}, result[2] = {-1, -1};
+    int worker_pid_pipe[2] = {-1, -1};
+    int worker_ctrl[2] = {-1, -1}, worker_ack[2] = {-1, -1};
+    /* Adopt orphaned workload descendants when the reaper kills their
+     * supervisor, so the test can prove both zombies are wait-reaped. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("lease-expiry child subreaper");
+        return 1;
+    }
+    if (arcum_seal_init() != 0) {
+        perror("lease-expiry arcum_seal_init");
+        return 1;
+    }
+    if (pipe(request) != 0 || pipe(result) != 0 ||
+        pipe(worker_pid_pipe) != 0 || pipe(worker_ctrl) != 0 ||
+        pipe(worker_ack) != 0) {
+        perror("lease-expiry pipe");
+        return 1;
+    }
+    pid_t supervisor = fork();
+    if (supervisor < 0) {
+        perror("lease-expiry fork supervisor");
+        return 1;
+    }
+    if (supervisor == 0) {
+        close(request[1]);
+        close(result[0]);
+        close(worker_pid_pipe[0]);
+        pid_t workload = -1;
+        for (;;) {
+            char command = 0;
+            ssize_t got;
+            do { got = read(request[0], &command, 1); }
+            while (got < 0 && errno == EINTR);
+            if (got != 1) _exit(80);
+
+            char outcome = 'F';
+            if (command == 'b' && workload < 0) {
+                /* Exercise rapid task exit/final release before the long-lived
+                 * workload is admitted. Successful publication must consume
+                 * each pending ticket once; later task_free must be a no-op. */
+                int transient_ok = 1;
+                for (int i = 0; i < 16; i++) {
+                    pid_t transient = fork();
+                    if (transient == 0) _exit(0);
+                    if (transient < 0) { transient_ok = 0; break; }
+                    int transient_status = 0;
+                    if (waitpid(transient, &transient_status, 0) != transient ||
+                        !WIFEXITED(transient_status) || WEXITSTATUS(transient_status) != 0) {
+                        transient_ok = 0;
+                        break;
+                    }
+                }
+                if (!transient_ok) {
+                    outcome = 'F';
+                } else {
+                pid_t child = fork();
+                if (child == 0) {
+                    close(worker_pid_pipe[1]);
+                    close(result[1]);
+                    if (descendant_fork_is_denied() != 0) _exit(81);
+                    for (;;) {
+                        char ping = 0;
+                        ssize_t n;
+                        do { n = read(worker_ctrl[0], &ping, 1); }
+                        while (n < 0 && errno == EINTR);
+                        if (n != 1) _exit(82);
+                        if (ping == 'p') {
+                            char pong = 'A';
+                            if (write(worker_ack[1], &pong, 1) != 1) _exit(83);
+                        } else if (ping == 'q') {
+                            _exit(0);
+                        }
+                    }
+                } else if (child > 0) {
+                    workload = child;
+                    close(worker_ctrl[0]);
+                    close(worker_ack[1]);
+                    if (write(worker_pid_pipe[1], &workload,
+                              sizeof workload) == (ssize_t)sizeof workload)
+                        outcome = 'A';
+                    else
+                        outcome = 'F';
+                }
+                }
+            } else if (command == 'e') {
+                errno = 0;
+                pid_t child = fork();
+                if (child < 0 && errno == EPERM) {
+                    outcome = 'D';
+                } else if (child == 0) {
+                    _exit(84);
+                } else if (child > 0) {
+                    int child_status = 0;
+                    (void)kill(child, SIGKILL);
+                    (void)waitpid(child, &child_status, 0);
+                }
+            } else if (command == 'w' && workload > 0) {
+                int status = 0;
+                if (waitpid(workload, &status, 0) == workload &&
+                    WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+                    outcome = 'K';
+            }
+            ssize_t wrote;
+            do { wrote = write(result[1], &outcome, 1); }
+            while (wrote < 0 && errno == EINTR);
+            if (wrote != 1) _exit(85);
+        }
+    }
+
+    close(request[0]);
+    close(result[1]);
+    close(worker_pid_pipe[1]);
+    close(worker_ctrl[0]);
+    close(worker_ack[1]);
+    int pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("lease-expiry enroll supervisor");
+        if (pidfd >= 0) close(pidfd);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    close(pidfd);
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("lease-expiry clock");
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t test_ttl_ns = UINT64_C(2000000000);
+    if (now_ns > UINT64_MAX - test_ttl_ns) {
+        fprintf(stderr, "FAIL lease-expiry deadline overflow\n");
+        return 1;
+    }
+    const uint64_t expiry_ns = now_ns + test_ttl_ns;
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0x6d, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        perror("lease-expiry authorize/arm");
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        explicit_bzero(proof, sizeof proof);
+        return 1;
+    }
+    explicit_bzero(proof, sizeof proof);
+    struct arcum_seal_reap_result early_reap;
+    errno = 0;
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &early_reap) == 0 ||
+        errno != EAGAIN) {
+        fprintf(stderr, "FAIL group reaper did not enforce lease deadline errno=%d\n",
+                errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
+    char command = 'b', outcome = 0;
+    if (write(request[1], &command, 1) != 1 ||
+        read(result[0], &outcome, 1) != 1 || outcome != 'A') {
+        fprintf(stderr, "FAIL supervisor spawn was not admitted before lease deadline outcome=%c errno=%d\n",
+                outcome, errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    pid_t workload = -1;
+    if (read(worker_pid_pipe[0], &workload, sizeof workload) !=
+            (ssize_t)sizeof workload || workload <= 0) {
+        fprintf(stderr, "FAIL owner did not receive workload identity errno=%d\n", errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
+    /* Wait until strictly after the kernel monotonic expiry boundary. */
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("lease-expiry wait clock");
+            return 1;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        uint64_t remaining = expiry_ns + UINT64_C(50000000) - current;
+        struct timespec pause = {
+            .tv_sec = (time_t)(remaining / UINT64_C(1000000000)),
+            .tv_nsec = (long)(remaining % UINT64_C(1000000000)),
+        };
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    /* An already admitted workload remains alive: expiry is deny-new-task,
+     * not automatic teardown. The exact owner can still signal it. */
+    char ping = 'p', pong = 0;
+    if (write(worker_ctrl[1], &ping, 1) != 1 ||
+        read(worker_ack[0], &pong, 1) != 1 || pong != 'A') {
+        fprintf(stderr, "FAIL existing descendant did not remain responsive after expiry errno=%d\n",
+                errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)kill(workload, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
+    command = 'e';
+    outcome = 0;
+    if (write(request[1], &command, 1) != 1 ||
+        read(result[0], &outcome, 1) != 1 || outcome != 'D') {
+        fprintf(stderr, "FAIL expired supervisor spawned a new child outcome=%c errno=%d\n",
+                outcome, errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)kill(workload, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
+    struct arcum_seal_reap_result reap;
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 2 || reap.signaled != 2 || reap.failed != 0) {
+        fprintf(stderr,
+                "FAIL kernel task iterator group teardown errno=%d matched=%llu signaled=%llu failed=%llu\n",
+                errno, (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled, (unsigned long long)reap.failed);
+        (void)kill(supervisor, SIGKILL);
+        (void)kill(workload, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        (void)waitpid(workload, NULL, 0);
+        return 1;
+    }
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    close(result[0]);
+    close(worker_pid_pipe[0]);
+    close(worker_ctrl[1]);
+    close(worker_ack[0]);
+    close(request[1]);
+
+    /* SIGKILL is asynchronous: verify both the supervisor and its orphaned
+     * workload reach exit and are reaped by the exact owner/subreaper. */
+    int supervisor_status = 0, workload_status = 0;
+    if (waitpid(supervisor, &supervisor_status, 0) != supervisor ||
+        !WIFSIGNALED(supervisor_status) ||
+        WTERMSIG(supervisor_status) != SIGKILL) {
+        fprintf(stderr, "FAIL reaper did not terminate supervisor status=%d errno=%d\n",
+                supervisor_status, errno);
+        return 1;
+    }
+    if (waitpid(workload, &workload_status, 0) != workload ||
+        !WIFSIGNALED(workload_status) ||
+        WTERMSIG(workload_status) != SIGKILL) {
+        fprintf(stderr, "FAIL reaper did not terminate/adopt/reap workload status=%d errno=%d\n",
+                workload_status, errno);
+        return 1;
+    }
+    puts("PASS kernel task iterator discovers and SIGKILLs expired supervisor and live workload");
+    puts("PASS owner subreaper waitpid confirms both process exits are reaped");
+    puts("ZH055_AUTO_GROUP_TEARDOWN_PASS");
+    puts("ZH054_OWNER_DESCENDANT_TEARDOWN_PASS");
+    puts("PASS TASK_STORAGE supervisor lease expiry: pre-deadline spawn allowed, post-deadline spawn denied, owner teardown tested");
+    puts("ZH053_SUPERVISOR_LEASE_EXPIRY_PASS");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -548,6 +823,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "FAIL arcum_seal_selfcheck\n"); return 1;
     }
     puts("PASS production seal selfcheck: BTF offsets, ptrace/kill branches, socket-filter and frozen-map checks");
+
+    if (argc > 1 && strcmp(argv[1], "--lease-expiry") == 0) {
+        return supervisor_lease_expiry_guest_test();
+    }
 
     if (argc > 1 && strcmp(argv[1], "--arm-success") == 0) {
         int protected_gate[2], foreign_gate[2], foreign_result[2];
@@ -743,9 +1022,9 @@ int main(int argc, char **argv) {
         uint64_t protected2_lease = ((uint64_t)(uint32_t)protected2 << 32) |
                                     (uint32_t)protected2;
         if (arcum_seal_authorize_supervisor(protected_lease, 1,
-                                            test_lease_digest) != 0 ||
+                                            UINT64_MAX, test_lease_digest) != 0 ||
             arcum_seal_authorize_supervisor(protected2_lease, 1,
-                                            test_lease_digest) != 0) {
+                                            UINT64_MAX, test_lease_digest) != 0) {
             perror("authorize protected group supervisors"); return 1;
         }
         memset(test_lease_digest, 0, sizeof test_lease_digest);
@@ -937,7 +1216,7 @@ int main(int argc, char **argv) {
         close(second_gate[1]);
         close(protected_gate[1]); close(protected_result[0]); close(second_result[0]);
         close(foreign_gate[1]); close(foreign_result[0]);
-        puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 15-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
+        puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 17-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
         puts("ZH036_CONCURRENT_TASK_LIFECYCLE_PASS");
         return 0;
     }
@@ -961,7 +1240,7 @@ int main(int argc, char **argv) {
 
     if (full_init) {
         if (arcum_seal_init() != 0) { perror("full production arcum_seal_init / BPF verifier attach"); return 1; }
-        puts("PASS full production arcum_seal_init: all 15 LSM hooks loaded and pinned");
+        puts("PASS full production arcum_seal_init: all 17 owned hooks loaded and pinned");
     } else {
         if (arcum_seal_test_init_command_guard() != 0) { perror("production bpf_lsm_bpf verifier/load/link"); return 1; }
         puts("PASS production bpf_lsm_bpf command program loaded and linked by the real production builder");
