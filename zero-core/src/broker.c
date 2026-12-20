@@ -676,6 +676,42 @@ static int broker_enroll_measured_exec(int fd, void *context) {
     return arcum_seal_add_measured_exec_fd(fd);
 }
 
+static int log_supervisor_group_revoke(uint64_t generation,
+                                         uint64_t lease_expires_ns,
+                                         int immediate,
+                                         const char *reason) {
+    if (!g_sealed) return 0;
+    struct arcum_seal_reap_result result;
+    fprintf(stderr,
+            "arcum-broker: protected-group revoke begin reason=%s immediate=%d generation=%llu\n",
+            reason ? reason : "unknown", immediate,
+            (unsigned long long)generation);
+    fflush(stderr);
+    int rc = immediate
+        ? arcum_seal_revoke_group_now(generation, &result)
+        : arcum_seal_reap_expired_group(generation, lease_expires_ns, &result);
+    if (rc != 0) {
+        int saved = errno;
+        fprintf(stderr,
+                "arcum-broker: CRITICAL protected-group revoke failed reason=%s generation=%llu: %s\n",
+                reason ? reason : "unknown",
+                (unsigned long long)generation, strerror(saved));
+        fflush(stderr);
+        /* A broker that cannot prove group revocation must never accept a
+         * fresh owner channel or continue a partially revoked generation. */
+        halt_now(-1, "protected-group-revoke-failed");
+    }
+    fprintf(stderr,
+            "arcum-broker: protected-group revoke reason=%s matched=%llu signaled=%llu failed=%llu self=%llu\n",
+            reason ? reason : "unknown",
+            (unsigned long long)result.matched,
+            (unsigned long long)result.signaled,
+            (unsigned long long)result.failed,
+            (unsigned long long)result.self_member);
+    return result.self_member ? 1 : 0;
+}
+
+
 /* Read and advance the durable broker-session journal before attaching BPF.
  * An interrupted PREPARING/ARMING/ARMED record cannot be discarded during
  * startup: a fresh channel-bound owner lease must close it before a new
@@ -878,6 +914,7 @@ static void serve_production(int cfd) {
     arcum_cleanse(owner, sizeof owner);
     const uint64_t lease_subject = ch->supervisor_pid_tgid;
     const uint64_t lease_generation = ch->supervisor_generation;
+    const uint64_t lease_expires_ns = g_supervisor_authority.current.expires_at_ns;
     if (expire_owner_key_lease_if_due() < 0)
         halt_now(cfd, "owner-key-lease-clock");
     if (production_arm_after_owner_lease(cfd, ch) != 0)
@@ -885,6 +922,7 @@ static void serve_production(int cfd) {
     if (g_key_held && refresh_owner_key_lease(lease_generation) != 0)
         halt_now(cfd, "owner-key-lease-refresh");
     g_reply_channel = ch;
+    int session_locked = 0;
     /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
      * stack array silently capped production PUTs to about 4 KiB of
      * hex-decoded data. Allocate the defined maximum once and wipe it
@@ -897,19 +935,28 @@ static void serve_production(int cfd) {
         size_t n = 0;
         if (!ch->initialized ||
             arcum_supervisor_lease_check(&g_supervisor_authority,
-                lease_subject, lease_generation) != 0)
+                lease_subject, lease_generation) != 0) {
+            log_supervisor_group_revoke(lease_generation, lease_expires_ns,
+                                        0, "lease-expired-before-receive");
             halt_now(cfd, "owner-supervisor-lease-expired");
+        }
         if (arcum_channel_socket_recv_until(cfd, ch, (uint8_t *)cmd,
                     ARCUM_CHANNEL_MAX_PLAIN, &n,
-                    g_supervisor_authority.current.expires_at_ns) != 0) {
+                    lease_expires_ns) != 0) {
             if (arcum_supervisor_lease_check(&g_supervisor_authority,
-                    lease_subject, lease_generation) != 0)
+                    lease_subject, lease_generation) != 0) {
+                log_supervisor_group_revoke(lease_generation, lease_expires_ns,
+                                            0, "lease-expired-during-receive");
                 halt_now(cfd, "owner-supervisor-lease-expired");
+            }
             break;
         }
         if (arcum_supervisor_lease_check(&g_supervisor_authority,
-                lease_subject, lease_generation) != 0)
+                lease_subject, lease_generation) != 0) {
+            log_supervisor_group_revoke(lease_generation, lease_expires_ns,
+                                        0, "lease-expired-after-receive");
             halt_now(cfd, "owner-supervisor-lease-expired");
+        }
         if (n == 0 || n > ARCUM_CHANNEL_MAX_PLAIN || memchr(cmd, 0, n))
             break;
         cmd[n] = 0;
@@ -918,6 +965,7 @@ static void serve_production(int cfd) {
         handle(cfd, cmd, 1);
         if (g_lock_requested) {
             g_lock_requested = 0;
+            session_locked = 1;
             if (arcum_owner_key_lease_revoke(&g_owner_key_lease,
                                              lease_generation) < 0)
                 halt_now(cfd, "owner-key-lease-revoke");
@@ -952,9 +1000,28 @@ static void serve_production(int cfd) {
     if (arcum_supervisor_lease_revoke(&g_supervisor_authority,
             lease_subject, lease_generation) != 0)
         halt_now(-1, "owner-session-revoke");
+    /* LOCK's authenticated GATED receipt was the final channel frame.
+     * Channel loss is also terminal: revoke matching supervisor TASK_STORAGE
+     * lifecycle records, then SIGKILL matching enrolled group members before
+     * the broker accepts no further commands from this session. */
     fprintf(stderr,
             "arcum-broker: owner session lease revoked on channel close generation=%llu\n",
             (unsigned long long)lease_generation);
+    int broker_is_group_supervisor =
+        log_supervisor_group_revoke(lease_generation, lease_expires_ns, 1,
+                                    session_locked ? "owner-lock" : "channel-close");
+    if (broker_is_group_supervisor) {
+        if (session_locked) {
+            /* LOCK has already revoked/wiped the held data key and delivered
+             * the final GATED receipt. Retire only after the group audit. */
+            fprintf(stderr, "arcum-broker: retiring self after LOCK group revoke\n");
+            fflush(stderr);
+            _exit(0);
+        }
+        /* On disconnect/expiry without LOCK, use the ordinary halt path so
+         * the secret page is explicitly cleansed before process retirement. */
+        halt_now(-1, "supervisor-channel-closed");
+    }
 }
 
 static int daemon_main(void) {

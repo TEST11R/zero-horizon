@@ -59,6 +59,17 @@
 #ifndef BPF_PROG_TYPE_LSM
 #define BPF_PROG_TYPE_LSM 29
 #endif
+#ifndef BPF_PROG_TYPE_TRACING
+#define BPF_PROG_TYPE_TRACING 26
+#endif
+#ifndef BPF_TRACE_ITER
+#define BPF_TRACE_ITER 28
+#endif
+#ifndef BPF_ITER_CREATE
+#define BPF_ITER_CREATE 33
+#endif
+#define BPF_PSEUDO_KFUNC_CALL 2
+
 #ifndef BPF_LSM_MAC
 /* uapi enum value. 10 is BPF_CGROUP_INET4_CONNECT; that made the 6.1
  * verifier return EINVAL with "processed 0 insns" and no other text. */
@@ -250,6 +261,9 @@ struct bpf_raw_insn {
 #define I_JA(o)            INSN(0x05, 0, 0, (o), 0)
 /* CALL helper */
 #define I_CALL(h)           INSN(0x85, 0, 0, 0, (h))
+#define I_CALL_KFUNC(id)    INSN(0x85, 0, BPF_PSEUDO_KFUNC_CALL, 0, (id))
+#define I_STX_ATOMIC_ADD_DW(d, s, o) INSN(0xdb, (d), (s), (o), 0)
+#define I_STX_ATOMIC_XCHG_W(d, s, o) INSN(0xc3, (d), (s), (o), 0xe1)
 /* EXIT */
 #define I_EXIT()            INSN(0x95, 0, 0, 0, 0)
 /* LD_MAP_FD — 2-instruction pseudo: BPF_LD | BPF_DW | BPF_IMM with src=PSEUDO_MAP_FD */
@@ -262,6 +276,9 @@ static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_owner_fd  = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: owner tgid */
 static int g_owner_tid_fd = -1; /* BPF_MAP_TYPE_ARRAY, 1 entry: exact owner pid_tgid for bpf(2) */
 static int g_task_storage_fd = -1; /* typed BPF_MAP_TYPE_TASK_STORAGE for enrolled tasks and descendants */
+static int g_task_reap_stats_fd = -1; /* BPF-written, userspace-read immutable-surface counters */
+static int g_task_reap_iter_link_fd = -1; /* pinned BPF task iterator kill pass */
+static int g_task_reap_revoke_link_fd = -1; /* pinned BPF task iterator admission-revoke pass */
 static int g_group_budget_fd = -1; /* HASH map: group ID -> generation/policy/remaining spawn budget */
 static int g_exec_allow_fd = -1; /* HASH map: fs-verity device/inode -> measured executable record */
 static int g_exec_diag_fd = -1; /* one-element denial-stage map for guest diagnostics */
@@ -271,6 +288,7 @@ static size_t g_exec_file_count;
 static int g_task_alloc_link = -1;
 static uint64_t g_task_group_id;
 static uint64_t g_task_group_generation = 1;
+static uint64_t g_task_group_lease_expires_ns;
 static uint32_t g_task_policy_id = 1;
 static uint64_t g_owner_pid_tgid; /* initialized once; arm must run on the same thread */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
@@ -295,6 +313,7 @@ static size_t g_supervisor_authorized_count;
 #define SEAL_TASK_ROLE_WORKLOAD 2U
 #define SEAL_TASK_ROLE_PENDING 3U
 #define SEAL_TASK_LIFECYCLE_ACTIVE 1U
+#define SEAL_TASK_LIFECYCLE_REVOKED 2U
 #define SEAL_TASK_GROUP_DEFAULT_BUDGET 64U
 struct seal_task_record {
     uint64_t group_id;
@@ -310,6 +329,19 @@ struct seal_group_budget_record {
     uint64_t generation;
     uint32_t policy_id;
     uint32_t remaining;
+};
+struct seal_reap_stats {
+    uint64_t iterated;
+    uint64_t storage_found;
+    uint64_t group_match;
+    uint64_t role_match;
+    uint64_t lifecycle_match;
+    uint64_t supervisor_revoked;
+    uint64_t identity_match;
+    uint64_t reserved;
+    uint64_t matched;
+    uint64_t signaled;
+    uint64_t failed;
 };
 struct seal_exec_key {
     uint64_t device;
@@ -337,6 +369,7 @@ _Static_assert(offsetof(struct seal_task_record, spawn_permit) == 24, "spawn per
 _Static_assert(offsetof(struct seal_task_record, lease_cookie) == 32, "lease cookie BTF offset");
 _Static_assert(offsetof(struct seal_task_record, lease_expires_ns) == 40, "lease expiry BTF offset");
 _Static_assert(sizeof(struct seal_group_budget_record) == 16, "group budget ABI");
+_Static_assert(sizeof(struct seal_reap_stats) == 88, "task reaper statistics ABI");
 static int protected_pid_index(pid_t pid) {
     for (size_t i = 0; i < g_protected_count; i++)
         if (g_protected_pids[i] == pid) return (int)i;
@@ -691,6 +724,85 @@ static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
     return bpf_prog_load_lsm_flags(insns, insn_cnt, btf_id, name, complain, 0);
 }
 
+/* BPF task iterators use a tracing program attached to the BTF FUNC
+ * bpf_iter_task. The context is { meta, task } and its task pointer is
+ * marked safe-trusted by kernel BTF. */
+static int bpf_prog_load_task_iter(struct bpf_raw_insn *insns, int insn_cnt,
+                                   int btf_id, const char *name) {
+    char license[] = "GPL";
+    char log[65536];
+    memset(log, 0, sizeof log);
+    struct {
+        uint32_t prog_type;
+        uint32_t insn_cnt;
+        uint64_t insns;
+        uint64_t license;
+        uint32_t log_level;
+        uint32_t log_size;
+        uint64_t log_buf;
+        uint32_t kern_version;
+        uint32_t prog_flags;
+        char prog_name[16];
+        uint32_t prog_ifindex;
+        uint32_t expected_attach_type;
+        uint32_t prog_btf_fd;
+        uint32_t func_info_rec_size;
+        uint64_t func_info;
+        uint32_t func_info_cnt;
+        uint32_t line_info_rec_size;
+        uint64_t line_info;
+        uint32_t line_info_cnt;
+        uint32_t attach_btf_id;
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.prog_type = BPF_PROG_TYPE_TRACING;
+    attr.insn_cnt = (uint32_t)insn_cnt;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_level = 1;
+    attr.log_size = sizeof log;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    attr.expected_attach_type = BPF_TRACE_ITER;
+    attr.attach_btf_id = (uint32_t)btf_id;
+    if (name) {
+        size_t nl = strlen(name);
+        if (nl > 15) nl = 15;
+        memcpy(attr.prog_name, name, nl);
+    }
+    int fd = (int)sys_bpf(BPF_PROG_LOAD, &attr, sizeof attr);
+    if (fd < 0)
+        fprintf(stderr, "arcum-seal: task iterator prog_load failed: %s\\nverifier: %s\\n",
+                strerror(errno), log);
+    return fd;
+}
+
+static int bpf_link_create_task_iter(int prog_fd) {
+    struct {
+        uint32_t prog_fd;
+        uint32_t target_fd;
+        uint32_t attach_type;
+        uint32_t flags;
+        union {
+            uint32_t target_btf_id;
+            struct {
+                uint64_t iter_info;
+                uint32_t iter_info_len;
+            };
+        };
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.prog_fd = (uint32_t)prog_fd;
+    attr.attach_type = BPF_TRACE_ITER;
+    return (int)sys_bpf(BPF_LINK_CREATE, &attr, sizeof attr);
+}
+
+static int bpf_iter_create(int link_fd) {
+    struct { uint32_t link_fd; uint32_t flags; } attr = {
+        .link_fd = (uint32_t)link_fd, .flags = 0
+    };
+    return (int)sys_bpf(BPF_ITER_CREATE, &attr, sizeof attr);
+}
+
 static int bpf_link_create(int prog_fd, int target_fd, int attach_type) {
     /* Must match the kernel's BPF_LINK_CREATE prefix. A pad word here
      * shifts attach_type into flags and the link is not the one we asked for. */
@@ -1025,6 +1137,179 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     out[retry_jump].off = (int16_t)(deny_label - retry_jump - 1);
     out[alloc_fail_jump].off = (int16_t)(alloc_fail_label - alloc_fail_jump - 1);
     return n;
+}
+
+/* Kernel-owned discovery for an expired group. A task iterator walks
+ * task_struct objects, not numeric PIDs; the safe-trusted iterator pointer is
+ * acquired into a referenced task before sending SIGKILL, so PID reuse cannot
+ * retarget the signal. The global scan is deliberately observable and is not
+ * claimed to be O(group-size): it traverses the kernel task list. */
+static int build_task_reap_iter_prog(struct bpf_raw_insn *out, int max,
+                                     int task_storage_fd, int owner_tid_fd,
+                                     int tgid_off, int stats_fd,
+                                     uint64_t group_id, uint64_t generation,
+                                     uint32_t policy_id, int revoke_only,
+                                     int task_acquire_btf,
+                                     int send_signal_task_btf, int task_release_btf) {
+    int n = 0, skip[24], skip_n = 0;
+    int role_super_jump = -1, role_workload_jump = -1;
+    int lifecycle_active_jump = -1, lifecycle_revoked_jump = -1;
+    int acquire_failed_jump = -1, success_jump = -1;
+    int failed_to_exit_jump = -1, stats_label = -1, stats_start = -1;
+    int role_ok = -1, lifecycle_ok = -1, exit_label = -1;
+#define E(...) do { if (n >= max) { errno = E2BIG; return -1; } out[n++] = __VA_ARGS__; } while (0)
+#define SKIP(x) do { if (skip_n >= 24) { errno = E2BIG; return -1; } skip[skip_n++] = n; E(x); } while (0)
+#define STAT_INC(off) do { \
+    E(I_LD_MAP_FD_LO(R1, stats_fd)); \
+    E(I_LD_MAP_FD_HI()); \
+    E(I_MOV32_IMM(R0, 0)); \
+    E(I_STX_W(R10, R0, -4)); \
+    E(I_MOV64_REG(R2, R10)); \
+    E(I_ADD64_IMM(R2, -4)); \
+    E(I_CALL(BPF_FUNC_map_lookup_elem)); \
+    E(I_JEQ_IMM(R0, 0, 2)); \
+    E(I_MOV64_IMM(R1, 1)); \
+    E(I_STX_ATOMIC_ADD_DW(R0, R1, (off))); \
+} while (0)
+    E(I_MOV64_REG(R8, R1));                    /* iterator ctx */
+    E(I_LDX_DW(R7, R8, 8));                   /* ctx->task */
+    SKIP(I_JEQ_IMM(R7, 0, 0));                /* iterator end */
+    STAT_INC(0);                              /* visited task_struct */
+
+    if (!revoke_only) {
+        /* The kill pass excludes every thread in the exact owner TGID, but
+         * the revoke pass must include the owner if it is also supervisor. */
+        E(I_MOV32_IMM(R0, 0));
+        E(I_STX_W(R10, R0, -4));
+        E(I_LD_MAP_FD_LO(R1, owner_tid_fd));
+        E(I_LD_MAP_FD_HI());
+        E(I_MOV64_REG(R2, R10));
+        E(I_ADD64_IMM(R2, -4));
+        E(I_CALL(BPF_FUNC_map_lookup_elem));
+        SKIP(I_JEQ_IMM(R0, 0, 0));
+        E(I_LDX_DW(R0, R0, 0));
+        E(I_RSH64_IMM(R0, 32));
+        E(I_STX_W(R10, R0, -24));             /* owner TGID */
+        E(I_LDX_W(R0, R7, (int16_t)tgid_off));
+        E(I_LDX_W(R1, R10, -24));
+        SKIP(I_JEQ_REG(R0, R1, 0));           /* never signal broker from iterator */
+    }
+    E(I_LD_MAP_FD_LO(R1, task_storage_fd));
+    E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2, R7));
+    E(I_MOV64_IMM(R3, 0));
+    E(I_MOV64_IMM(R4, 0));
+    E(I_CALL(BPF_FUNC_task_storage_get));
+    SKIP(I_JEQ_IMM(R0, 0, 0));
+    E(I_MOV64_REG(R6, R0));                   /* TASK_STORAGE value */
+    STAT_INC(8);                              /* task record exists */
+
+    /* Exact group id, generation and policy are load-time constants. This
+     * avoids a second hash-map lookup from iterator context. */
+    E(I_LDX_W(R0, R6, 0));
+    SKIP(I_JNE32_IMM(R0, (int32_t)(uint32_t)group_id, 0));
+    E(I_LDX_W(R0, R6, 4));
+    SKIP(I_JNE32_IMM(R0, (int32_t)(uint32_t)(group_id >> 32), 0));
+    STAT_INC(16);                             /* group identity matches */
+    E(I_LDX_W(R0, R6, 8));
+    SKIP(I_JNE32_IMM(R0, (int32_t)(uint32_t)generation, 0));
+    E(I_LDX_W(R0, R6, 12));
+    SKIP(I_JNE32_IMM(R0, (int32_t)(uint32_t)(generation >> 32), 0));
+    E(I_LDX_W(R0, R6, 28));
+    SKIP(I_JNE32_IMM(R0, (int32_t)policy_id, 0));
+    STAT_INC(48);                             /* generation and policy match */
+
+    E(I_LDX_W(R0, R6, 16));                  /* task role */
+    role_super_jump = n;
+    E(I_JEQ_IMM(R0, SEAL_TASK_ROLE_SUPERVISOR, 0));
+    if (!revoke_only) {
+        role_workload_jump = n;
+        E(I_JEQ_IMM(R0, SEAL_TASK_ROLE_WORKLOAD, 0));
+    }
+    SKIP(I_JA(0));
+    role_ok = n;
+    STAT_INC(24);                             /* permitted role */
+
+    E(I_LDX_W(R0, R6, 20));                  /* lifecycle */
+    lifecycle_active_jump = n;
+    E(I_JEQ_IMM(R0, SEAL_TASK_LIFECYCLE_ACTIVE, 0));
+    if (!revoke_only) {
+        lifecycle_revoked_jump = n;
+        E(I_JEQ_IMM(R0, SEAL_TASK_LIFECYCLE_REVOKED, 0));
+    }
+    SKIP(I_JA(0));
+    lifecycle_ok = n;
+    STAT_INC(32);                             /* accepted lifecycle */
+
+    if (revoke_only) {
+        /* Admission cut: mark the one supervisor record revoked. The
+         * task_alloc hook requires ACTIVE parent lifecycle before spawning. */
+        E(I_MOV32_IMM(R0, SEAL_TASK_LIFECYCLE_REVOKED));
+        E(I_STX_W(R6, R0, 20));
+        STAT_INC(40);                         /* supervisor revoked */
+        exit_label = n;
+        E(I_MOV64_IMM(R0, 0));
+        E(I_EXIT());
+    } else {
+        E(I_MOV64_REG(R1, R7));
+        E(I_CALL_KFUNC(task_acquire_btf));
+        E(I_MOV64_REG(R6, R0));
+        acquire_failed_jump = n;
+        E(I_JEQ_IMM(R0, 0, 0));
+        E(I_MOV64_REG(R1, R6));
+        E(I_MOV64_IMM(R2, 9));                /* SIGKILL */
+        E(I_MOV64_IMM(R3, 0));                /* PIDTYPE_PID */
+        E(I_MOV64_IMM(R4, 0));
+        E(I_CALL_KFUNC(send_signal_task_btf));
+        E(I_MOV64_REG(R9, R0));
+        E(I_MOV64_REG(R1, R6));
+        E(I_CALL_KFUNC(task_release_btf));
+        stats_label = n;
+        E(I_JA(0));
+
+        int acquire_failed = n;
+        E(I_MOV64_IMM(R9, -ESRCH));
+        stats_start = n;
+        E(I_LD_MAP_FD_LO(R1, stats_fd));
+        E(I_LD_MAP_FD_HI());
+        E(I_MOV32_IMM(R2, 0));
+        E(I_STX_W(R10, R2, -4));
+        E(I_MOV64_REG(R2, R10));
+        E(I_ADD64_IMM(R2, -4));
+        E(I_CALL(BPF_FUNC_map_lookup_elem));
+        E(I_JEQ_IMM(R0, 0, 2));
+        E(I_MOV64_IMM(R1, 1));
+        E(I_STX_ATOMIC_ADD_DW(R0, R1, 64));  /* matched */
+        success_jump = n;
+        E(I_JEQ_IMM(R9, 0, 0));
+        E(I_STX_ATOMIC_ADD_DW(R0, R1, 80));  /* failed */
+        failed_to_exit_jump = n;
+        E(I_JA(0));
+        int success = n;
+        E(I_STX_ATOMIC_ADD_DW(R0, R1, 72));  /* SIGKILL accepted */
+        exit_label = n;
+        E(I_MOV64_IMM(R0, 0));
+        E(I_EXIT());
+
+        out[acquire_failed_jump].off = (int16_t)(acquire_failed - acquire_failed_jump - 1);
+        out[success_jump].off = (int16_t)(success - success_jump - 1);
+        out[failed_to_exit_jump].off = (int16_t)(exit_label - failed_to_exit_jump - 1);
+        out[stats_label].off = (int16_t)(stats_start - stats_label - 1);
+    }
+
+#undef STAT_INC
+#undef SKIP
+#undef E
+    out[role_super_jump].off = (int16_t)(role_ok - role_super_jump - 1);
+    if (role_workload_jump >= 0)
+        out[role_workload_jump].off = (int16_t)(role_ok - role_workload_jump - 1);
+    out[lifecycle_active_jump].off = (int16_t)(lifecycle_ok - lifecycle_active_jump - 1);
+    if (lifecycle_revoked_jump >= 0)
+        out[lifecycle_revoked_jump].off = (int16_t)(lifecycle_ok - lifecycle_revoked_jump - 1);
+    for (int i = 0; i < skip_n; i++)
+        out[skip[i]].off = (int16_t)(exit_label - skip[i] - 1);
+    return n;
+#undef E
 }
 
 /* Enforce fs-verity-measured executables for tasks that carry Zero
@@ -1394,7 +1679,7 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_JEQ_IMM(R6, 23, 5);             /* BPF_BTF_GET_NEXT_ID → 34 */
     out[n++] = I_JEQ_IMM(R6, 30, 4);             /* BPF_LINK_GET_FD_BY_ID → 34 */
     out[n++] = I_JEQ_IMM(R6, 31, 3);             /* BPF_LINK_GET_NEXT_ID → 34 */
-    out[n++] = I_JA(2);                          /* 31 unmatched → owner check at 34 */
+    out[n++] = I_JA(2);                          /* BPF_ITER_CREATE (33) and all non-denied commands → exact owner check at 34 */
     out[n++] = I_MOV64_IMM(R0, 0);               /* 32 unsealed/owner allow */
     out[n++] = I_EXIT();                         /* 33 allow */
     out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 34 */
@@ -1665,6 +1950,10 @@ int arcum_seal_init(void) {
 
     int kill_btf = btf_find_func(&btf, "bpf_lsm_task_kill");
     int task_alloc_btf = btf_find_func(&btf, "bpf_lsm_task_alloc");
+    int task_iter_btf = btf_find_func(&btf, "bpf_iter_task");
+    int task_acquire_btf = btf_find_func(&btf, "bpf_task_acquire");
+    int send_signal_task_btf = btf_find_func(&btf, "bpf_send_signal_task");
+    int task_release_btf = btf_find_func(&btf, "bpf_task_release");
     if (kill_btf < 0) {
         fprintf(stderr, "arcum-seal: cannot find bpf_lsm_task_kill in BTF\n");
         btf_free(&btf);
@@ -1718,7 +2007,9 @@ int arcum_seal_init(void) {
     int qstr_name_off = btf_struct_member_offset(&btf, "qstr", "name");
     int dentry_off = path_off >= 0 && path_dentry_off >= 0 ? path_off + path_dentry_off : -1;
     int name_off = dname_off >= 0 && qstr_name_off >= 0 ? dname_off + qstr_name_off : -1;
-    if (task_alloc_btf < 0 || inode_btf < 0 || file_btf < 0 || getattr_btf < 0 || getpgid_btf < 0 ||
+    if (task_alloc_btf < 0 || task_iter_btf < 0 || task_acquire_btf < 0 ||
+        send_signal_task_btf < 0 || task_release_btf < 0 ||
+        inode_btf < 0 || file_btf < 0 || getattr_btf < 0 || getpgid_btf < 0 ||
         getsched_btf < 0 || bprm_btf < 0 || bprm_file_off < 0 ||
         inode_flags_off < 0 || inode_ino_off < 0 || inode_size_off < 0 ||
         inode_mode_off < 0 || inode_uid_off < 0 || sb_dev_off < 0 ||
@@ -1757,6 +2048,14 @@ int arcum_seal_init(void) {
     g_group_budget_fd = create_seal_group_budget_map();
     if (g_group_budget_fd < 0 || initialize_seal_group_budget() != 0) {
         fprintf(stderr, "arcum-seal: group budget initialization: %s\\n", strerror(errno));
+        return -1;
+    }
+    /* Program-writable, syscall-frozen counters make the reaper result
+     * auditable without exposing or mutating frozen TASK_STORAGE inventory. */
+    g_task_reap_stats_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4,
+                                           sizeof(struct seal_reap_stats), 1, 0);
+    if (g_task_reap_stats_fd < 0) {
+        fprintf(stderr, "arcum-seal: task reaper stats map: %s\\n", strerror(errno));
         return -1;
     }
     g_exec_allow_fd = create_seal_exec_allow_map();
@@ -2002,6 +2301,61 @@ int arcum_seal_init(void) {
     if (arcum_mkdir_p("/sys/fs/bpf/arcum", 0700) != 0) {
         fprintf(stderr, "arcum-seal: mkdir pin dir: %s\n", strerror(errno));
         return -1;
+    }
+    {
+        struct bpf_raw_insn iter_insns[256];
+        int iter_n = build_task_reap_iter_prog(iter_insns, 256,
+            g_task_storage_fd, g_owner_tid_fd, g_tgid_offset,
+            g_task_reap_stats_fd, g_task_group_id, g_task_group_generation,
+            g_task_policy_id, 1, task_acquire_btf,
+            send_signal_task_btf, task_release_btf);
+        if (iter_n < 0) {
+            fprintf(stderr, "arcum-seal: task reaper revoke bytecode: %s\n", strerror(errno));
+            return -1;
+        }
+        int iter_prog = bpf_prog_load_task_iter(iter_insns, iter_n,
+                                                task_iter_btf, "arcum_revoke");
+        if (iter_prog < 0) return -1;
+        g_task_reap_revoke_link_fd = bpf_link_create_task_iter(iter_prog);
+        int iter_errno = errno;
+        close(iter_prog);
+        if (g_task_reap_revoke_link_fd < 0) {
+            errno = iter_errno;
+            fprintf(stderr, "arcum-seal: task reaper revoke link: %s\n", strerror(errno));
+            return -1;
+        }
+        if (bpf_obj_pin(g_task_reap_revoke_link_fd,
+                        "/sys/fs/bpf/arcum/task-reaper-revoke-link") != 0) {
+            fprintf(stderr, "arcum-seal: pin task reaper revoke link: %s\n", strerror(errno));
+            return -1;
+        }
+
+        iter_n = build_task_reap_iter_prog(iter_insns, 256,
+            g_task_storage_fd, g_owner_tid_fd, g_tgid_offset,
+            g_task_reap_stats_fd, g_task_group_id, g_task_group_generation,
+            g_task_policy_id, 0, task_acquire_btf,
+            send_signal_task_btf, task_release_btf);
+        if (iter_n < 0) {
+            fprintf(stderr, "arcum-seal: task reaper kill bytecode: %s\n", strerror(errno));
+            return -1;
+        }
+        iter_prog = bpf_prog_load_task_iter(iter_insns, iter_n,
+                                            task_iter_btf, "arcum_reap");
+        if (iter_prog < 0) return -1;
+        g_task_reap_iter_link_fd = bpf_link_create_task_iter(iter_prog);
+        iter_errno = errno;
+        close(iter_prog);
+        if (g_task_reap_iter_link_fd < 0) {
+            errno = iter_errno;
+            fprintf(stderr, "arcum-seal: task reaper kill link: %s\n", strerror(errno));
+            return -1;
+        }
+        if (bpf_obj_pin(g_task_reap_iter_link_fd,
+                        "/sys/fs/bpf/arcum/task-reaper-kill-link") != 0) {
+            fprintf(stderr, "arcum-seal: pin task reaper kill link: %s\n", strerror(errno));
+            return -1;
+        }
+        fprintf(stderr, "arcum-seal: task iterator revoke+kill passes attached and pinned\n");
     }
     for (int i = 0; i < g_nowned; i++) {
         char path[80];
@@ -2333,6 +2687,7 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
     record.lease_expires_ns = lease_expires_ns;
     if (bpf_map_update(g_task_storage_fd, &pidfd_key, &record, 0) != 0)
         return -1;
+    g_task_group_lease_expires_ns = lease_expires_ns;
     g_supervisor_authorized_count++;
     fprintf(stderr, "arcum-seal: owner lease authorized supervisor pid=%d generation=%llu\n",
             (int)pid, (unsigned long long)generation);
@@ -2683,9 +3038,9 @@ static int revoke_foreign_bpf_links(void) {
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
         if (pid == self || is_protected_pid(pid)) continue;
-        int fds[16];
+        int fds[64];
         int n = 0;
-        if (collect_bpf_fds(pid, fds, 16, &n) != 0) {
+        if (collect_bpf_fds(pid, fds, 64, &n) != 0) {
             fprintf(stderr, "arcum-seal: too many bpf-link fds in pid %d\n", (int)pid);
             closedir(proc);
             return -1;
@@ -2990,8 +3345,8 @@ static int revoke_foreign_bpf_links(void) {
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
         if (pid == self || is_protected_pid(pid)) continue;
-        int fds[16], n = 0;
-        if (collect_bpf_fds(pid, fds, 16, &n) != 0) { closedir(proc); return -1; }
+        int fds[64], n = 0;
+        if (collect_bpf_fds(pid, fds, 64, &n) != 0) { closedir(proc); return -1; }
         if (n == 0) continue;
         if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0 ||
             ptrace(PTRACE_INTERRUPT, pid, 0, 0) != 0 || trace_stop(pid) != 0) {
@@ -3063,9 +3418,134 @@ static int blindfold_existing_tasks(void) { errno = ENOTSUP; return -1; }
 static int revoke_foreign_bpf_links(void) { errno = ENOTSUP; return -1; }
 #endif
 
+static int run_group_reaper(uint64_t generation,
+                            struct arcum_seal_reap_result *out) {
+    uint64_t caller = 0;
+    struct seal_reap_stats before, after;
+    const uint32_t key = 0;
+    if (!out || generation == 0 ||
+        current_pid_tgid(&caller) != 0 || caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (g_task_reap_iter_link_fd < 0 || g_task_reap_revoke_link_fd < 0 ||
+        g_task_reap_stats_fd < 0 || g_sealed_fd < 0 ||
+        g_task_group_generation != generation) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &key, &sealed) != 0 || sealed != 1) {
+        errno = EPERM;
+        return -1;
+    }
+    if (bpf_map_lookup(g_task_reap_stats_fd, &key, &before) != 0) {
+        fprintf(stderr, "arcum-seal: group reaper stats-before failed: %s\\n", strerror(errno)); return -1;
+    }
+    int links[2] = {g_task_reap_revoke_link_fd, g_task_reap_iter_link_fd};
+    for (size_t pass = 0; pass < 2; pass++) {
+        int iter_fd = bpf_iter_create(links[pass]);
+        if (iter_fd < 0) {
+            fprintf(stderr, "arcum-seal: create task-reaper pass %zu: %s\n",
+                    pass, strerror(errno));
+            return -1;
+        }
+        uint8_t buffer[4096];
+        ssize_t n;
+        do {
+            n = read(iter_fd, buffer, sizeof buffer);
+        } while (n < 0 && errno == EINTR);
+        int read_errno = errno;
+        fprintf(stderr, "arcum-seal: task-reaper pass=%zu read=%zd errno=%d\n",
+                pass, n, read_errno);
+        if (close(iter_fd) != 0 && n >= 0) {
+            n = -1;
+            read_errno = errno;
+        }
+        if (n < 0) {
+            errno = read_errno;
+            fprintf(stderr, "arcum-seal: task-reaper pass %zu read: %s\n",
+                    pass, strerror(errno));
+            return -1;
+        }
+    }
+    if (bpf_map_lookup(g_task_reap_stats_fd, &key, &after) != 0) {
+        fprintf(stderr, "arcum-seal: group reaper stats-after failed: %s\\n", strerror(errno)); return -1;
+    }
+    if (after.matched < before.matched || after.signaled < before.signaled ||
+        after.failed < before.failed) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-seal: task iterator stages iterated=%llu storage=%llu group-match=%llu role-match=%llu lifecycle-match=%llu supervisor-revoked=%llu identity-match=%llu\\n",
+            (unsigned long long)(after.iterated - before.iterated),
+            (unsigned long long)(after.storage_found - before.storage_found),
+            (unsigned long long)(after.group_match - before.group_match),
+            (unsigned long long)(after.role_match - before.role_match),
+            (unsigned long long)(after.lifecycle_match - before.lifecycle_match),
+            (unsigned long long)(after.supervisor_revoked - before.supervisor_revoked),
+            (unsigned long long)(after.identity_match - before.identity_match));
+    out->matched = after.matched - before.matched;
+    out->signaled = after.signaled - before.signaled;
+    out->failed = after.failed - before.failed;
+    if (out->failed != 0 || out->matched != out->signaled) {
+        errno = EAGAIN;
+        fprintf(stderr,
+                "arcum-seal: group reaper incomplete matched=%llu signaled=%llu failed=%llu\\n",
+                (unsigned long long)out->matched,
+                (unsigned long long)out->signaled,
+                (unsigned long long)out->failed);
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-seal: revoked group scan matched=%llu sent-SIGKILL=%llu failed=%llu\\n",
+            (unsigned long long)out->matched,
+            (unsigned long long)out->signaled,
+            (unsigned long long)out->failed);
+    return 0;
+}
+
+static uint64_t group_contains_owner_process(void) {
+    pid_t owner_pid = (pid_t)(uint32_t)(g_owner_pid_tgid >> 32);
+    if (owner_pid <= 0 || owner_pid != getpid()) return 0;
+    for (size_t i = 0; i < g_protected_count; i++)
+        if (g_protected_pids[i] == owner_pid) return 1;
+    return 0;
+}
+
+int arcum_seal_reap_expired_group(uint64_t generation,
+                                   uint64_t lease_expires_ns,
+                                   struct arcum_seal_reap_result *out) {
+    struct timespec now;
+    if (lease_expires_ns == 0 || lease_expires_ns != g_task_group_lease_expires_ns) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    if (now_ns < lease_expires_ns) {
+        errno = EAGAIN;
+        return -1;
+    }
+    if (run_group_reaper(generation, out) != 0) return -1;
+    out->self_member = group_contains_owner_process();
+    return 0;
+}
+
+int arcum_seal_revoke_group_now(uint64_t generation,
+                                struct arcum_seal_reap_result *out) {
+    if (run_group_reaper(generation, out) != 0) return -1;
+    out->self_member = group_contains_owner_process();
+    return 0;
+}
+
 int arcum_seal_arm(void) {
     uint64_t current_owner;
     if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_owner_tid_fd < 0 ||
+        g_task_reap_stats_fd < 0 || g_task_reap_iter_link_fd < 0 || g_task_reap_revoke_link_fd < 0 ||
         g_nowned != SEAL_LINK_COUNT ||
         g_ptrace_link < 0 || g_kill_link < 0 || g_protected_count == 0 ||
         g_supervisor_authorized_count != g_protected_count) {
@@ -3108,7 +3588,8 @@ int arcum_seal_arm(void) {
     }
     if (bpf_map_freeze(g_task_storage_fd) != 0 ||
         bpf_map_freeze(g_group_budget_fd) != 0 ||
-        bpf_map_freeze(g_exec_allow_fd) != 0) {
+        bpf_map_freeze(g_exec_allow_fd) != 0 ||
+        bpf_map_freeze(g_task_reap_stats_fd) != 0) {
         fprintf(stderr, "arcum-seal: freeze TASK_STORAGE/group budget: %s\\n",
                 strerror(errno));
         return -1;

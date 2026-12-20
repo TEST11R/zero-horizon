@@ -62,6 +62,11 @@ INIT
             exit 1
         }
         if [ "$mode" = "lease-expiry" ]; then
+            grep -q 'ZH055_AUTO_GROUP_TEARDOWN_PASS' "$work/serial.log" || {
+                echo "FAIL automatic group teardown marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
             grep -q 'ZH054_OWNER_DESCENDANT_TEARDOWN_PASS' "$work/serial.log" || {
                 echo "FAIL owner descendant teardown marker missing run $run" >&2
                 tail -100 "$work/serial.log" >&2

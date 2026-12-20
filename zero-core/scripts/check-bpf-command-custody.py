@@ -558,4 +558,20 @@ if "BPF LSM hooks loaded and pinned (%d links)" not in seal:
     raise SystemExit("FAIL broker has not adopted 15-link production seal")
 if "arcum-bpf-command-policy-guest" in runner and "15-link" not in guest:
     raise SystemExit("FAIL guest runner/test does not assert the 15-link seal inventory")
+# Only BPF_ITER_CREATE survives the syscall filter so a sealed broker can
+# instantiate the already-pinned task-reaper iterator. The BPF LSM command
+# hook applies the second, exact-owner pid_tgid gate to this non-denied command.
+seccomp = (Path(__file__).resolve().parents[1] / "src" / "seccomp.c").read_text(encoding="utf-8")
+if "args[0]" not in seccomp or "BPF_ITER_CREATE" not in seccomp or "BPF_MAP_LOOKUP_ELEM" not in seccomp or "DENY(__NR_bpf)" in seccomp:
+    raise SystemExit("FAIL seccomp must allow only BPF_MAP_LOOKUP_ELEM and BPF_ITER_CREATE through the BPF syscall filter")
+bpf_cmd_policy_start = seal.index("static int build_bpf_cmd_deny(")
+bpf_cmd_policy_end = seal.index("\nstatic int ", bpf_cmd_policy_start + 1)
+bpf_cmd_policy = seal[bpf_cmd_policy_start:bpf_cmd_policy_end]
+if ("I_JA(2)" not in bpf_cmd_policy
+        or "BPF_ITER_CREATE (33)" not in bpf_cmd_policy
+        or "I_CALL(BPF_FUNC_get_current_pid_tgid)" not in bpf_cmd_policy
+        or "Compare the full pid_tgid" not in bpf_cmd_policy
+        or "I_JEQ_IMM(R6, 33," in bpf_cmd_policy):
+    raise SystemExit("FAIL BPF_ITER_CREATE must be non-denied but pass exact pid_tgid owner mediation")
+
 print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, broker-owner e2e, durable recovery owner-proof gate, measured-exec bprm fs-verity enforcement, generation synchronization, BTF and task_kill and AArch64 blindfold checks pass")

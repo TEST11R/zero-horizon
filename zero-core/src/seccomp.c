@@ -53,7 +53,23 @@ int arcum_seccomp_deny_dangerous(void) {
     DENY(__NR_pivot_root);
 #endif
 #ifdef __NR_bpf
-    DENY(__NR_bpf);
+    /* The Zero-owned broker needs BPF_MAP_LOOKUP_ELEM for immutable, frozen
+     * seal/reaper state and BPF_ITER_CREATE for its already-pinned task
+     * reaper. Both commands receive a second exact-owner pid_tgid check from
+     * the BPF LSM command hook. Every map mutation, load, attach, pin, detach,
+     * inventory and other BPF command stays denied at this syscall layer. */
+    f[n++] = (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, (unsigned)(__NR_bpf), 0, 5);
+    f[n++] = (struct sock_filter)BPF_STMT(
+        BPF_LD | BPF_W | BPF_ABS,
+        (unsigned)(offsetof(struct seccomp_data, args[0])));
+    f[n++] = (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, 1u /* BPF_MAP_LOOKUP_ELEM */, 1, 0);
+    f[n++] = (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JEQ | BPF_K, 33u /* BPF_ITER_CREATE */, 0, 1);
+    f[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    f[n++] = (struct sock_filter)BPF_STMT(
+        BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
 #endif
 #ifdef __NR_perf_event_open
     DENY(__NR_perf_event_open);

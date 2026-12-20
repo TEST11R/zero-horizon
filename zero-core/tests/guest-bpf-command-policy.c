@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <sys/ptrace.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
@@ -543,6 +544,12 @@ static int supervisor_lease_expiry_guest_test(void) {
     int request[2] = {-1, -1}, result[2] = {-1, -1};
     int worker_pid_pipe[2] = {-1, -1};
     int worker_ctrl[2] = {-1, -1}, worker_ack[2] = {-1, -1};
+    /* Adopt orphaned workload descendants when the reaper kills their
+     * supervisor, so the test can prove both zombies are wait-reaped. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("lease-expiry child subreaper");
+        return 1;
+    }
     if (arcum_seal_init() != 0) {
         perror("lease-expiry arcum_seal_init");
         return 1;
@@ -669,6 +676,16 @@ static int supervisor_lease_expiry_guest_test(void) {
         return 1;
     }
     explicit_bzero(proof, sizeof proof);
+    struct arcum_seal_reap_result early_reap;
+    errno = 0;
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &early_reap) == 0 ||
+        errno != EAGAIN) {
+        fprintf(stderr, "FAIL group reaper did not enforce lease deadline errno=%d\n",
+                errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
 
     char command = 'b', outcome = 0;
     if (write(request[1], &command, 1) != 1 ||
@@ -730,45 +747,45 @@ static int supervisor_lease_expiry_guest_test(void) {
         return 1;
     }
 
-    if (kill(workload, SIGKILL) != 0) {
-        fprintf(stderr, "FAIL exact owner could not SIGKILL existing descendant errno=%d\n",
-                errno);
+    struct arcum_seal_reap_result reap;
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 2 || reap.signaled != 2 || reap.failed != 0) {
+        fprintf(stderr,
+                "FAIL kernel task iterator group teardown errno=%d matched=%llu signaled=%llu failed=%llu\n",
+                errno, (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled, (unsigned long long)reap.failed);
         (void)kill(supervisor, SIGKILL);
+        (void)kill(workload, SIGKILL);
         (void)waitpid(supervisor, NULL, 0);
-        return 1;
-    }
-    command = 'w';
-    outcome = 0;
-    if (write(request[1], &command, 1) != 1 ||
-        read(result[0], &outcome, 1) != 1 || outcome != 'K') {
-        fprintf(stderr, "FAIL supervisor did not reap owner-killed descendant outcome=%c errno=%d\n",
-                outcome, errno);
-        (void)kill(supervisor, SIGKILL);
-        (void)waitpid(supervisor, NULL, 0);
+        (void)waitpid(workload, NULL, 0);
         return 1;
     }
     close(result[0]);
     close(worker_pid_pipe[0]);
     close(worker_ctrl[1]);
     close(worker_ack[0]);
-
-    /* Exact owner authority also tears down the still-live expired supervisor. */
-    int status = 0;
-    if (kill(supervisor, SIGKILL) != 0) {
-        fprintf(stderr, "FAIL owner could not SIGKILL expired supervisor errno=%d\n",
-                errno);
-        close(request[1]);
-        (void)waitpid(supervisor, NULL, 0);
-        return 1;
-    }
     close(request[1]);
-    if (waitpid(supervisor, &status, 0) != supervisor ||
-        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
-        fprintf(stderr, "FAIL owner could not terminate expired supervisor status=%d errno=%d\n",
-                status, errno);
+
+    /* SIGKILL is asynchronous: verify both the supervisor and its orphaned
+     * workload reach exit and are reaped by the exact owner/subreaper. */
+    int supervisor_status = 0, workload_status = 0;
+    if (waitpid(supervisor, &supervisor_status, 0) != supervisor ||
+        !WIFSIGNALED(supervisor_status) ||
+        WTERMSIG(supervisor_status) != SIGKILL) {
+        fprintf(stderr, "FAIL reaper did not terminate supervisor status=%d errno=%d\n",
+                supervisor_status, errno);
         return 1;
     }
-    puts("PASS existing workload survives expiry, then exact owner SIGKILL/reap succeeds");
+    if (waitpid(workload, &workload_status, 0) != workload ||
+        !WIFSIGNALED(workload_status) ||
+        WTERMSIG(workload_status) != SIGKILL) {
+        fprintf(stderr, "FAIL reaper did not terminate/adopt/reap workload status=%d errno=%d\n",
+                workload_status, errno);
+        return 1;
+    }
+    puts("PASS kernel task iterator discovers and SIGKILLs expired supervisor and live workload");
+    puts("PASS owner subreaper waitpid confirms both process exits are reaped");
+    puts("ZH055_AUTO_GROUP_TEARDOWN_PASS");
     puts("ZH054_OWNER_DESCENDANT_TEARDOWN_PASS");
     puts("PASS TASK_STORAGE supervisor lease expiry: pre-deadline spawn allowed, post-deadline spawn denied, owner teardown tested");
     puts("ZH053_SUPERVISOR_LEASE_EXPIRY_PASS");

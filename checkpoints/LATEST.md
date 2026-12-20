@@ -1,21 +1,26 @@
-# Zero-Horizon Checkpoint — ZH-CP-054
+# Zero-Horizon Checkpoint — ZH-CP-055
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
 Landing branch: integration/mini-horizon-v2-import
 Active work branch: work/zh050-lock-witness-authority
-Prior validated checkpoint: CP-053
+Prior checkpoint: CP-054 / 7ace6eef914cfd36932ca9bfef2387248add95d3
 
-CP-054 extends the CP-053 supervisor-expiry guest with an already-running workload:
-- The workload remains responsive after the supervisor's fixed deadline.
-- Its nested task creation remains denied, and the expired supervisor cannot create another child.
-- The exact enrolled owner SIGKILLs the known workload PID; task_kill permits it and the supervisor reaps it.
-- The exact owner also SIGKILLs the still-live expired supervisor.
-- Runner requires the dedicated ZH054_OWNER_DESCENDANT_TEARDOWN_PASS marker.
-- Three fresh AArch64 QEMU TCG boots passed. Portable suite and native AArch64 build passed; x86-64 cross-compile passed (compile-only). BPF source-custody checker and runner shell syntax passed. Compressed serial evidence and SHA-256 inventory: zero-core/tests/results/zh054-owner-descendant-teardown-20261220/final/evidence.md.
+CP-055 adds automatic two-pass BPF task-iterator revocation:
+- First pass finds matching supervisor TASK_STORAGE records for the exact group ID, generation and policy and marks their lifecycle REVOKED. The existing task_alloc admission hook requires ACTIVE lifecycle.
+- Second pass discovers matching supervisor/workload records, obtains a stable task_struct reference, sends SIGKILL and releases the reference. This avoids numeric PID reuse retargeting.
+- Fixed-deadline expiry and authenticated LOCK/channel close invoke the owner-only group reaper. Reaper failure uses halt_now to cleanse secrets and stop the broker.
+- If the broker itself is an enrolled supervisor, the iterator does not signal the broker; the broker retires only after the final group audit. LOCK key wipe and GATED receipt precede this retirement.
+- Seccomp permits only BPF_MAP_LOOKUP_ELEM and BPF_ITER_CREATE; the BPF LSM command gate independently requires the exact owner pid_tgid. Inherited foreign-link cleanup now allows 64 FDs for the extra pinned iterator links.
 
-CP-054 proves manual owner teardown for a known PID, not automatic descendant enumeration or group reaping. Already-admitted descendants remain alive after expiry until explicitly targeted. Automatic bounded discovery/reaping, task-exit/PID-reuse race handling, and a Zero-owned drain protocol remain open. ZH-015 remains PARTIAL.
+Validation:
+- AArch64 QEMU TCG BPF matrix: full-seal-init 3/3; arm-success 3/3; lease-expiry/group teardown 3/3.
+- Signed-manifest broker/owner LOCK E2E: 3/3; same-channel post-LOCK denial, owner-session revocation, group-revoke audit and broker self-retirement verified.
+- Native AArch64 build, portable tests, x86-64 compile-only build, BPF source-custody checker, runner shell syntax and git diff --check passed before the final secret-wipe ordering hardening; final revalidation is required before publication.
+- Compressed serial logs, test input SHA inventories and evidence SHA-256 list: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/.
 
-CP-053 fixed expiry/deny-new-task and absolute-deadline broker receive remain in place. QEMU TCG is not hardware isolation, host-root confidentiality or production deployment. ZH-008 remains BLOCKED; ZH-004 remains BLOCKED; ADR-0001 remains PROPOSED. No main merge, deployment, data mutation or ordinary-host Zero arming occurred.
+Limitations: iterator scans the full task list twice and is O(system task count), not a bounded group-index reaper. No in-flight task_alloc drain barrier: a fork that passed ACTIVE before revocation can race the kill pass. Generic descendant wait/reap and task_free/exit/PID/TID/namespace/high-fan-in races remain unqualified. No lease renewal. QEMU TCG is not native hardware, normal production outer runtime, host-root confidentiality, provider anti-rollback, physical power-loss or host attestation. Independent kernel/BPF review remains required.
 
-See history/ZH-CP-054-2026-12-20.md, docs/CP-053-SUPERVISOR-LEASE-EXPIRY.md and docs/CP-054-OWNER-DESCENDANT-TEARDOWN.md.
+ZH-015 remains PARTIAL. ZH-004 remains BLOCKED. ZH-008 remains BLOCKED. ADR-0001 remains PROPOSED. No main merge, deployment, data mutation or ordinary-host Zero arming occurred.
+
+See history/ZH-CP-055-2026-12-20.md, docs/CP-055-AUTOMATIC-GROUP-TEARDOWN.md, docs/CP-054-OWNER-DESCENDANT-TEARDOWN.md and docs/CP-053-SUPERVISOR-LEASE-EXPIRY.md.

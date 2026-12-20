@@ -113,6 +113,8 @@ echo '[ZH047] verified post-lock broker state'
 /bin/busybox cat /run/arcum/state
 /bin/busybox grep -q 'owner-authenticated LOCK revoked the held data key' /run/arcum/daemon.log || { echo 'FAIL lock revocation audit event missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'owner session lease revoked on channel close' /run/arcum/daemon.log || { echo 'FAIL channel revocation audit event missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q 'protected-group revoke reason=owner-lock matched=0 signaled=0 failed=0 self=1' /run/arcum/daemon.log || { echo 'FAIL automatic protected-group LOCK teardown missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q 'retiring self after LOCK group revoke' /run/arcum/daemon.log || { echo 'FAIL broker did not retire after explicit key wipe and group revoke'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL supervisor lease promotion'; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'enforcing profile verified' /run/arcum/daemon.log || { echo 'FAIL AppArmor enforcement'; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'filesystem restricted' /run/arcum/daemon.log || { echo 'FAIL Landlock enforcement'; /bin/busybox poweroff -f; }

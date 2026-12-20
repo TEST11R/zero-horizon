@@ -315,6 +315,22 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
                                     uint64_t generation,
                                     uint64_t lease_expires_ns,
                                     const uint8_t proof_digest[32]);
+struct arcum_seal_reap_result {
+    uint64_t matched;
+    uint64_t signaled;
+    uint64_t failed;
+    uint64_t self_member; /* owner process is itself in the sealed supervisor group */
+};
+/* Exact owner thread only; scans the kernel task list and sends SIGKILL by
+ * referenced task_struct for expired members. This reports signal acceptance,
+ * not userspace wait/reap completion or race-free fork-drain acceptance. */
+int arcum_seal_reap_expired_group(uint64_t generation,
+                                  uint64_t lease_expires_ns,
+                                  struct arcum_seal_reap_result *out);
+/* Authenticated LOCK or socket-loss path: mark matching supervisor
+ * records REVOKED, then SIGKILL matching enrolled group members. */
+int arcum_seal_revoke_group_now(uint64_t generation,
+                                struct arcum_seal_reap_result *out);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);
 #ifdef ARCUM_LINK_TESTING
