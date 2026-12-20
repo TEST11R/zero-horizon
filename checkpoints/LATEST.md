@@ -1,26 +1,35 @@
-# Zero-Horizon Checkpoint — ZH-CP-055
+# Zero-Horizon Checkpoint — ZH-CP-056
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
 Landing branch: integration/mini-horizon-v2-import
 Active work branch: work/zh050-lock-witness-authority
-Prior checkpoint: CP-054 / 7ace6eef914cfd36932ca9bfef2387248add95d3
+CP-055 baseline: f224f126fa2ab025ae9f65c9fad0a8a0fa435063
 
-CP-055 adds automatic two-pass BPF task-iterator revocation:
-- First pass finds matching supervisor TASK_STORAGE records for the exact group ID, generation and policy and marks their lifecycle REVOKED. The existing task_alloc admission hook requires ACTIVE lifecycle.
-- Second pass discovers matching supervisor/workload records, obtains a stable task_struct reference, sends SIGKILL and releases the reference. This avoids numeric PID reuse retargeting.
-- Fixed-deadline expiry and authenticated LOCK/channel close invoke the owner-only group reaper. Reaper failure uses halt_now to cleanse secrets and stop the broker.
-- If the broker itself is an enrolled supervisor, the iterator does not signal the broker; the broker retires only after the final group audit. LOCK key wipe and GATED receipt precede this retirement.
-- Seccomp permits only BPF_MAP_LOOKUP_ELEM and BPF_ITER_CREATE; the BPF LSM command gate independently requires the exact owner pid_tgid. Inherited foreign-link cleanup now allows 64 FDs for the extra pinned iterator links.
+CP-056 adds an atomic task-admission close/count barrier on top of CP-055's two-pass protected-group teardown.
+
+Implementation:
+- A pinned 64-bit admission-state ARRAY map combines CLOSED (bit 0) and the in-flight count (increments of 2). The task_alloc BPF program reserves by bounded compare/exchange only while CLOSED is clear.
+- A pinned task_struct-pointer pending HASH records each reserved task until completion. Child TASK_STORAGE and pending-map failures after reservation release the counter; missing accounting state fails closed and causes the owner drain to time out.
+- Successful fork completion is paired through sched_process_fork after task-list publication and before wakeup. Failed fork completion is paired through bpf_lsm_task_free. Both delete the same pending key first, so the counter is decremented at most once.
+- The first revoke-iterator callback atomically ORs CLOSED. The owner waits for CLOSED plus zero in-flight admissions with a monotonic five-second timeout. The SIGKILL iterator cannot start if closure or drain is not proven.
+- The two maps are pinned and frozen against userspace mutation before sealed=1. The two completion links are retained in the owned-link inventory; expected inventory is now 17.
+- A portable CAS regression covers 32 held admissions, idempotent duplicate completion, and 32 concurrent close/admission races.
+- The QEMU lease-expiry runner now requires the explicit ZH056_ADMISSION_DRAIN_PASS marker.
 
 Validation:
-- AArch64 QEMU TCG BPF matrix: full-seal-init 3/3; arm-success 3/3; lease-expiry/group teardown 3/3.
-- Signed-manifest broker/owner LOCK E2E: 3/3; same-channel post-LOCK denial, owner-session revocation, group-revoke audit and broker self-retirement verified.
-- Native AArch64 build, portable tests, x86-64 compile-only build, BPF source-custody checker, runner shell syntax and git diff --check passed before the final secret-wipe ordering hardening; final revalidation is required before publication.
-- Compressed serial logs, test input SHA inventories and evidence SHA-256 list: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/.
+- Production BPF source-custody checker: PASS.
+- make all: PASS.
+- make test-portable, including the new CAS regression: PASS.
+- AArch64 QEMU TCG on Oracle 7.0.0-1017-oracle: full-seal-init 3/3; arm-success 3/3; lease-expiry/group teardown 3/3.
+- The post-marker lease-expiry matrix: 3/3. Each log shows `task-admission-drain closed=1 in_flight=0` between revoke pass 0 and kill pass 1, then `ZH056_ADMISSION_DRAIN_PASS`.
+- `sh -n scripts/run-production-bpf-guest.sh` and `git diff --check` passed.
 
-Limitations: iterator scans the full task list twice and is O(system task count), not a bounded group-index reaper. No in-flight task_alloc drain barrier: a fork that passed ACTIVE before revocation can race the kill pass. Generic descendant wait/reap and task_free/exit/PID/TID/namespace/high-fan-in races remain unqualified. No lease renewal. QEMU TCG is not native hardware, normal production outer runtime, host-root confidentiality, provider anti-rollback, physical power-loss or host attestation. Independent kernel/BPF review remains required.
+Qualification boundary:
+- The guest expiry lifecycle naturally reaches the drain with zero in-flight reservations. A deterministic kernel-level test that deliberately stalls a real fork after its task_alloc reservation and before sched_process_fork/task_free completion has not yet been added. The portable held-ticket model tests this state-machine case but is not a substitute for forced in-kernel interleaving evidence.
+- The reaper still scans the full system task list twice; a bounded group index remains open.
+- Generic descendant exit/reap and broader task_free/exit, PID/TID, namespace and high-fan-in races; stale-generation/restart and owner-death recovery; lease renewal; independent kernel/BPF review; native x86 hardware/KVM; production outer-runtime; physical power-loss; host/provider anti-rollback and attestation remain open.
+- ZH-015 remains PARTIAL. ZH-004 remains BLOCKED. ZH-008 remains BLOCKED. ADR-0001 remains PROPOSED. ZH-010 remains BLOCKED. ZH-011 remains PLANNED and ZH-012 remains deferred.
+- No main merge, deployment, canonical SSDB mutation or ordinary-host Zero arming occurred.
 
-ZH-015 remains PARTIAL. ZH-004 remains BLOCKED. ZH-008 remains BLOCKED. ADR-0001 remains PROPOSED. No main merge, deployment, data mutation or ordinary-host Zero arming occurred.
-
-See history/ZH-CP-055-2026-12-20.md, docs/CP-055-AUTOMATIC-GROUP-TEARDOWN.md, docs/CP-054-OWNER-DESCENDANT-TEARDOWN.md and docs/CP-053-SUPERVISOR-LEASE-EXPIRY.md.
+See docs/CP-056-ATOMIC-TASK-ADMISSION-DRAIN.md and the CP-055 history/evidence at history/ZH-CP-055-2026-12-20.md and zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/.

@@ -760,6 +760,7 @@ static int supervisor_lease_expiry_guest_test(void) {
         (void)waitpid(workload, NULL, 0);
         return 1;
     }
+    puts("ZH056_ADMISSION_DRAIN_PASS");
     close(result[0]);
     close(worker_pid_pipe[0]);
     close(worker_ctrl[1]);
@@ -1196,7 +1197,7 @@ int main(int argc, char **argv) {
         close(second_gate[1]);
         close(protected_gate[1]); close(protected_result[0]); close(second_result[0]);
         close(foreign_gate[1]); close(foreign_result[0]);
-        puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 15-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
+        puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 17-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
         puts("ZH036_CONCURRENT_TASK_LIFECYCLE_PASS");
         return 0;
     }
@@ -1220,7 +1221,7 @@ int main(int argc, char **argv) {
 
     if (full_init) {
         if (arcum_seal_init() != 0) { perror("full production arcum_seal_init / BPF verifier attach"); return 1; }
-        puts("PASS full production arcum_seal_init: all 15 LSM hooks loaded and pinned");
+        puts("PASS full production arcum_seal_init: all 17 owned hooks loaded and pinned");
     } else {
         if (arcum_seal_test_init_command_guard() != 0) { perror("production bpf_lsm_bpf verifier/load/link"); return 1; }
         puts("PASS production bpf_lsm_bpf command program loaded and linked by the real production builder");

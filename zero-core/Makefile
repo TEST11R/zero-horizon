@@ -370,3 +370,13 @@ all: $(BIN)/arcum-seal-recovery-fault-test
 test-portable: test-seal-recovery-faults
 test-seal-recovery-faults: $(BIN)/arcum-seal-recovery-fault-test
 	$(BIN)/arcum-seal-recovery-fault-test
+
+# CP056: portable close/count CAS and idempotent completion stress.
+$(BIN)/arcum-task-admission-cas-test: tests/task-admission-cas-test.c | $(BIN)
+	$(CC) $(CFLAGS) -pthread -o $@ tests/task-admission-cas-test.c
+
+.PHONY: test-task-admission-cas
+all: $(BIN)/arcum-task-admission-cas-test
+test-portable: test-task-admission-cas
+test-task-admission-cas: $(BIN)/arcum-task-admission-cas-test
+	$(BIN)/arcum-task-admission-cas-test

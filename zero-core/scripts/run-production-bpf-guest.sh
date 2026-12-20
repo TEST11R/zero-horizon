@@ -72,6 +72,11 @@ INIT
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }
+            grep -q 'ZH056_ADMISSION_DRAIN_PASS' "$work/serial.log" || {
+                echo "FAIL admission drain marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
         fi
         if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then
             echo "FAIL kernel fault signature in $mode run $run" >&2
