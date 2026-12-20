@@ -1,38 +1,43 @@
-# Zero-Horizon Checkpoint — ZH-CP-057
+# Zero-Horizon Checkpoint — ZH-CP-059
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
-Landing branch: integration/mini-horizon-v2-import
-Active work branch: work/zh050-lock-witness-authority
-CP-055 baseline: f224f126fa2ab025ae9f65c9fad0a8a0fa435063
-CP-056: 3fddca03f795019c6f038011e860cd708f2a9419
+Active engineering branch: `work/cp059-bounded-group-inventory`
+Engineering commit: `c7991654855f60eee31ae0b9f2b775959edc06bc`
+Checkpoint metadata commit: `eb7e1fdbd3f99b5f9df30393a85e056dfa26b6b5`
 
-CP-056 adds an atomic task-admission close/count barrier on top of CP-055's two-pass protected-group teardown.
+## Result
 
-Implementation:
-- A pinned 64-bit admission-state ARRAY map combines CLOSED (bit 0) and the in-flight count (increments of 2). The task_alloc BPF program reserves by bounded compare/exchange only while CLOSED is clear.
-- A pinned task_struct-pointer pending HASH records each reserved task until completion. Child TASK_STORAGE and pending-map failures after reservation release the counter; missing accounting state fails closed and causes the owner drain to time out.
-- Successful fork completion is paired through sched_process_fork after task-list publication and before wakeup. Failed fork completion is paired through bpf_lsm_task_free. Both delete the same pending key first, so the counter is decremented at most once.
-- The first revoke-iterator callback atomically ORs CLOSED. The owner waits for CLOSED plus zero in-flight admissions with a monotonic five-second timeout. The SIGKILL iterator cannot start if closure or drain is not proven.
-- The two maps are pinned and frozen against userspace mutation before sealed=1. The two completion links are retained in the owned-link inventory; expected inventory is now 17.
-- A portable CAS regression covers 32 held admissions, idempotent duplicate completion, and 32 concurrent close/admission races.
-- The QEMU lease-expiry runner requires the explicit ZH056_ADMISSION_DRAIN_PASS marker.
-- CP-057 adds 16 real-kernel short-lived fork/exit/waitpid cycles before the long-lived workload; the production source checker requires this regression.
+CP-059 replaces the two whole-system task-list scans with two BPF map-element iterator passes over a fixed 128-slot protected-group inventory: 64 workload-admission slots and 64 supervisor slots.
 
-Validation:
-- Production BPF source-custody checker: PASS.
-- make all: PASS.
-- make test-portable, including the new CAS regression: PASS.
-- AArch64 QEMU TCG on Oracle 7.0.0-1017-oracle: full-seal-init 3/3; arm-success 3/3; lease-expiry/group teardown 3/3.
-- The post-marker lease-expiry matrix: 3/3. Each log shows `task-admission-drain closed=1 in_flight=0` between revoke pass 0 and kill pass 1, then `ZH056_ADMISSION_DRAIN_PASS`.
-- CP-057 lifecycle-churn matrix on the same kernel: 3/3. Each run completed 16 transient fork/exit/reap cycles, then drained and reaped the supervisor plus workload; logs and SHA-256 manifests are retained.
-- `sh -n scripts/run-production-bpf-guest.sh` and `git diff --check` passed.
+The array stores PID, role and start-time, not raw task pointers. TASK_STORAGE binds each process to its exact inventory slot. Successful fork completion publishes the child PID/start-time and slot before releasing the in-flight admission ticket. The failure/task_free path remains idempotent.
 
-Qualification boundary:
-- The guest expiry lifecycle naturally reaches the drain with zero in-flight reservations. A deterministic kernel-level test that deliberately stalls a real fork after its task_alloc reservation and before sched_process_fork/task_free completion has not yet been added. The portable held-ticket model tests this state-machine case but is not a substitute for forced in-kernel interleaving evidence.
-- The reaper still scans the full system task list twice; a bounded group index remains open.
-- Generic descendant exit/reap and broader task_free/exit, PID/TID, namespace and high-fan-in races; stale-generation/restart and owner-death recovery; lease renewal; independent kernel/BPF review; native x86 hardware/KVM; production outer-runtime; physical power-loss; host/provider anti-rollback and attestation remain open.
-- ZH-015 remains PARTIAL. ZH-004 remains BLOCKED. ZH-008 remains BLOCKED. ADR-0001 remains PROPOSED. ZH-010 remains BLOCKED. ZH-011 remains PLANNED and ZH-012 remains deferred.
-- No main merge, deployment, canonical SSDB mutation or ordinary-host Zero arming occurred.
+The reaper resolves each PID with `bpf_task_from_pid()`, balances references with `bpf_task_release()`, and requires exact TASK_STORAGE group ID, generation, policy, slot, role and lifecycle checks before revocation or SIGKILL. Workload entries additionally require start-time equality; the owner TGID is excluded from the kill pass. The inventory is pinned and frozen against userspace mutation before sealing.
 
-See docs/CP-056-ATOMIC-TASK-ADMISSION-DRAIN.md, docs/CP-057-LIFECYCLE-CHURN-QUALIFICATION.md, and zero-core/tests/results/cp057-lifecycle-churn-20261220/final/.
+Each pass scans 128 entries plus its terminal iterator callback; the two-pass total is exactly 258 callbacks and is independent of unrelated host task count for this fixed capacity.
+
+## Validation
+
+Oracle 7.0.0-1017 AArch64 QEMU TCG:
+
+- Full seal initialization: 3/3.
+- Arm success: 3/3.
+- Lease expiry / concurrent fan-in: 3/3.
+- Held-fork/revoke/drain/reap: 3/3.
+- Injected failed-fork rollback/task_free idempotence: 3/3.
+- Consolidated result: **15/15 fresh guest boots passed**, all exit 0.
+- Expiry and held-fork each report 258 callbacks, two matching protected tasks, two accepted SIGKILLs, zero failures and a successful drain.
+- Failed-fork rollback reports 258 callbacks, one matching supervisor, one accepted SIGKILL and zero failures.
+- `make -j2 all`, `make -j2 test-portable`, the BPF source-custody checker, shell syntax and evidence SHA-256 manifests pass.
+
+Evidence: `components/zero-core/tests/results/cp059-bounded-group-inventory-20261220/final/` (in the component worktree, `zero-core/tests/results/cp059-bounded-group-inventory-20261220/final/`).
+
+## Remaining qualification
+
+ZH-015 remains PARTIAL. The bounded index is fixed at 64 lifetime workload admissions and 64 supervisors per group; workload slots are not recycled within a group generation. Broader task exit/reap, TID/thread, nested PID namespace, clone3 and additional task-free/fork race families remain open. Durable owner-death/restart/stale-generation recovery, host/provider anti-rollback, fixed-TTL/no-renewal acceptance, native x86 hardware/KVM, production outer-runtime/attestation, physical power loss and independent kernel/BPF/LSM review remain open.
+
+ZH-003 ADR-0001 remains PROPOSED. ZH-004 protected Mini Horizon runtime remains BLOCKED. ZH-008 canonical SSDB custody remains BLOCKED. ZH-009 Auth/AMF adapters and ZH-010 Terminal V4 pilot remain BLOCKED. ZH-011 release operations remain PLANNED. ZH-012 Arcum Horizon federation remains deferred.
+
+No deployment, production data mutation, ordinary-host Zero arming or main-branch promotion occurred.
+
+History: `checkpoints/history/ZH-CP-059-2026-12-20.md`.
