@@ -68,6 +68,18 @@ Record two independent verdicts: **engine/socket fixture** (named
 results and what survived reopen) and **managed restart** (observed
 stop/start, epoch and reconnect). Both are unrun for this candidate.
 
+For the managed verdict, the pinned SSDB CLI's `stop` only posts a
+stop marker; its return is not proof that the foreground `serve`
+process exited. The pinned engine's next `serve` clears the marker
+and replaces its pathname socket. The authorized disposable manager
+must serialize the two lifetimes: observe the old instance exit before
+allowing a new one, record their distinct launch identities, and require
+a fresh authenticated V2 readback against the intended unchanged
+deployment before declaring recovery. A pathname existing or a stop
+command returning successfully is not readiness. Test new-epoch restore
+separately from a same-deployment process restart. This is source review,
+not evidence that the service manager or recovery path ran.
+
 ### Lost replies and result recovery
 
 A completed native request has two distinct lifetimes: the in-process result
