@@ -3,7 +3,7 @@
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
 Branch: work/zh043-task-storage-lifecycle-matrix
-Commit: pending
+Source/evidence commit: e3d26ff (Expand TASK_STORAGE mixed lifecycle qualification).
 
 Latest validated result: two production supervisors each create one
 pthread and 31 process descendants, consuming the shared 64-task
