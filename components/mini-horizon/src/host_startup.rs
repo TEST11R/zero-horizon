@@ -7,7 +7,12 @@ use std::io::Read;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 use crate::bindings::OperationAuthority;
-use crate::bootstrap::{AppVerifier, BootstrapError, Manifest, RegistrationView};
+use crate::bootstrap::{
+    ActiveInstalledRead, AppVerifier, BootstrapError, FreshInstalledAppVerifier,
+    InstalledReadScope, InstalledRegistrationSource, Manifest, NativeInstalledReader,
+    NativeInstalledRegistrationSource, RegistrationView,
+};
+use crate::install_approval::ControllerInstalledPins;
 use crate::local_runtime::LocalRuntime;
 use crate::native_host::{HostCapacity, NativeHost};
 use crate::recovery::{RecoveryAction, RecoveryPlan, RecoveryPublication, TaskKey};
@@ -194,6 +199,11 @@ pub fn prepare_recovered_host_for_apps<'trust>(
     histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
     apps: &[RecoveredAppInput<'_>],
 ) -> Result<LocalRuntime<'trust>, RecoveredHostError> {
+    validate_app_set(apps)?;
+    prepare_validated_apps(config, trusted, histories, apps)
+}
+
+fn validate_app_set(apps: &[RecoveredAppInput<'_>]) -> Result<(), RecoveredHostError> {
     if apps.is_empty() {
         return Err(RecoveredHostError::EmptyInstallations);
     }
@@ -211,6 +221,15 @@ pub fn prepare_recovered_host_for_apps<'trust>(
             return Err(RecoveredHostError::DuplicateInstallation);
         }
     }
+    Ok(())
+}
+
+fn prepare_validated_apps<'trust>(
+    config: HostStartupConfig,
+    trusted: RecoveredHostInputs<'trust>,
+    histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+    apps: &[RecoveredAppInput<'_>],
+) -> Result<LocalRuntime<'trust>, RecoveredHostError> {
     let host = config.prepare().map_err(RecoveredHostError::Config)?;
     let mut runtime = LocalRuntime::with_recovered_task_journal(
         trusted.verifier,
@@ -242,6 +261,67 @@ pub fn prepare_recovered_host_for_apps<'trust>(
             .map_err(RecoveredHostError::Installation)?;
     }
     Ok(runtime)
+}
+
+/// The supervisor supplies both independent controller inputs through
+/// ControllerInstalledPins and a separate authenticated native reader.
+pub struct ManagedInstallations<'a> {
+    pub controller: ControllerInstalledPins<'a>,
+    pub native: &'a dyn NativeInstalledReader,
+}
+
+impl InstalledRegistrationSource for ManagedInstallations<'_> {
+    fn read_active(
+        &self,
+        scope: InstalledReadScope<'_>,
+    ) -> Result<ActiveInstalledRead, BootstrapError> {
+        NativeInstalledRegistrationSource::new(&self.controller, self.native).read_active(scope)
+    }
+}
+
+impl ManagedInstallations<'_> {
+    /// trusted.verifier supplies identity proof only. Keep the joined verifier
+    /// alive for the entire supervisor callback, including all later requests.
+    /// Startup never substitutes an empty history for a failed native read.
+    pub fn with_host<R, H>(
+        &self,
+        config: HostStartupConfig,
+        trusted: RecoveredHostInputs<'_>,
+        apps: &[RecoveredAppInput<'_>],
+        mut read_history: H,
+        supervise: impl FnOnce(&mut LocalRuntime<'_>) -> R,
+    ) -> Result<R, RecoveredHostError>
+    where
+        H: FnMut(&RegistrationView) -> Result<ConfirmedRequestHistory, RequestHistoryError>,
+    {
+        validate_app_set(apps)?;
+        let mut histories = Vec::with_capacity(apps.len());
+        for app in apps {
+            let pin = app.expected;
+            let history = read_history(pin).map_err(RecoveredHostError::History)?;
+            if !history.matches_deployment(
+                &pin.identity.tenant,
+                &pin.identity.client,
+                pin.deployment_revision,
+            ) {
+                return Err(RecoveredHostError::History(
+                    RequestHistoryError::ScopeMismatch,
+                ));
+            }
+            histories.push(history);
+        }
+        let verifier = FreshInstalledAppVerifier::new(trusted.verifier, self);
+        let mut runtime = prepare_validated_apps(
+            config,
+            RecoveredHostInputs {
+                verifier: &verifier,
+                ..trusted
+            },
+            histories,
+            apps,
+        )?;
+        Ok(supervise(&mut runtime))
+    }
 }
 
 /// What an embedding observed during startup inspection. A plan is scoped

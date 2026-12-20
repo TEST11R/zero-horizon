@@ -1565,8 +1565,10 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         revision: Cell::new(nz(1)),
         available: Cell::new(true),
     };
-    let installed_pins = ControllerInstalledPins::new(&controller, &independent);
-    let combined = NativeInstalledRegistrationSource::new(&installed_pins, &native);
+    let combined = mini_horizon_v2::host_startup::ManagedInstallations {
+        controller: ControllerInstalledPins::new(&controller, &independent),
+        native: &native,
+    };
     let read_scope = || InstalledReadScope {
         identity: &registration.identity,
         manifest_version: registration.manifest_version,

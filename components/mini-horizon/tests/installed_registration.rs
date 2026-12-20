@@ -610,6 +610,78 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         expected: &second,
     };
     authority.verify_calls.set(0);
+    {
+        use mini_horizon_v2::{
+            bootstrap::{
+                InstalledPublication, InstalledReadScope, NativeInstalledObservation,
+                NativeInstalledReader, ProtectedInstalledPin,
+            },
+            host_startup::ManagedInstallations,
+            install_approval::{
+                CommittedApprovalRead, ControllerInstalledPins, ControllerRecoveryFloor,
+                ControllerRecoveryFloorSource, InstallationApprovalReadback,
+            },
+            tasks::RequestHistoryError,
+        };
+
+        struct Offline;
+        impl InstallationApprovalReadback for Offline {
+            fn read_committed(
+                &self,
+                _: &InstalledReadScope<'_>,
+            ) -> Result<CommittedApprovalRead, BootstrapError> {
+                Err(BootstrapError::AuthorityUnavailable)
+            }
+        }
+        impl ControllerRecoveryFloorSource for Offline {
+            fn read_current_floor(
+                &self,
+                _: &InstalledReadScope<'_>,
+            ) -> Result<ControllerRecoveryFloor, BootstrapError> {
+                panic!("no controller record")
+            }
+        }
+        impl NativeInstalledReader for Offline {
+            fn read(
+                &self,
+                _: &InstalledReadScope<'_>,
+                _: &ProtectedInstalledPin,
+            ) -> Result<NativeInstalledObservation, BootstrapError> {
+                panic!("no approved pin")
+            }
+
+            fn recheck(
+                &self,
+                _: &InstalledReadScope<'_>,
+                _: &ProtectedInstalledPin,
+            ) -> Result<InstalledPublication, BootstrapError> {
+                panic!("no native read")
+            }
+        }
+        let managed = ManagedInstallations {
+            controller: ControllerInstalledPins::new(&Offline, &Offline),
+            native: &Offline,
+        };
+        let apps = [first_app(), second_app()];
+        fn stop(_: &mut LocalRuntime<'_>) {
+            panic!("must not serve")
+        }
+        assert_eq!(
+            managed.with_host(config, input(), &apps, |_| Ok(history(&second)), stop),
+            Err(RecoveredHostError::History(
+                RequestHistoryError::ScopeMismatch
+            ))
+        );
+        assert_eq!(authority.verify_calls.get(), 0);
+        assert_eq!(
+            managed.with_host(config, input(), &apps, |pin| Ok(history(pin)), stop),
+            Err(RecoveredHostError::Installation(
+                BootstrapError::AuthorityUnavailable
+            ))
+        );
+        assert!(authority.verify_calls.get() > 0);
+        authority.verify_calls.set(0);
+    }
     let over_limit: Vec<_> = (0..=mini_horizon_v2::tasks::MAX_RECOVERED_INSTALLATIONS)
         .map(|_| first_app())
         .collect();
@@ -792,6 +864,24 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         }
                         "revoked" => {
                             let installed = authority.first.replace(None);
+                            // EOF would produce a payload error if read before revocation.
+                            let (server, empty) = UnixStream::pair().unwrap();
+                            drop(empty);
+                            assert!(matches!(
+                                admit_pilot_reply(
+                                    &mut duplex,
+                                    server,
+                                    peer(),
+                                    RecoveredPilotTarget {
+                                        app: first_app(),
+                                        resource: &first_resource,
+                                        deadline,
+                                    },
+                                ),
+                                Err(PilotSubmissionError::Task(TaskError::Binding(
+                                    BindingError::Client(BootstrapError::Denied)
+                                )))
+                            ));
                             assert!(matches!(
                                 pending_a.state(&mut duplex),
                                 Err(PilotDeliveryError::Task(TaskError::Binding(

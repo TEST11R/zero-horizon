@@ -91,6 +91,28 @@ pub enum PilotSubmissionError {
     Task(TaskError),
 }
 
+// Reject a stale app before consuming any frame. The ordinary receive
+// path checks the peer again and submission rechecks the exact grant.
+fn check_handoff(
+    runtime: &mut LocalRuntime<'_>,
+    stream: &UnixStream,
+    peer: ExpectedPeer,
+    target: &RecoveredPilotTarget<'_>,
+) -> Result<(), PilotSubmissionError> {
+    remaining(target.deadline).map_err(PilotSubmissionError::Receive)?;
+    verify_connected_peer(stream, peer)
+        .map_err(|e| PilotSubmissionError::Receive(PilotReceiveError::Peer(e)))?;
+    let app = &target.app;
+    runtime
+        .client_for_recovered_installation(app.manifest, app.evidence, app.expected)
+        .map_err(|error| {
+            PilotSubmissionError::Task(TaskError::Binding(crate::bindings::BindingError::Client(
+                error,
+            )))
+        })?;
+    Ok(())
+}
+
 /// Hand a bounded request to the existing recovered-runtime admission checks.
 /// Return only a host-held ticket. Starting, observing, and returning results
 /// require their own checks and are not done here.
@@ -100,6 +122,7 @@ pub fn submit_pilot_request(
     peer: ExpectedPeer,
     target: RecoveredPilotTarget<'_>,
 ) -> Result<Ticket, PilotSubmissionError> {
+    check_handoff(runtime, &stream, peer, &target)?;
     let request = receive_pilot_request(stream, peer, target.deadline)
         .map_err(PilotSubmissionError::Receive)?;
     runtime
@@ -137,6 +160,7 @@ pub fn admit_pilot_reply<'a>(
     peer: ExpectedPeer,
     target: RecoveredPilotTarget<'a>,
 ) -> Result<PendingPilotReply<'a>, PilotSubmissionError> {
+    check_handoff(runtime, &stream, peer, &target)?;
     let request =
         receive(&mut stream, peer, target.deadline).map_err(PilotSubmissionError::Receive)?;
     let ticket = runtime
