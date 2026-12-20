@@ -1,21 +1,28 @@
-# Zero-Horizon Checkpoint — ZH-CP-047
+# Zero-Horizon Checkpoint — ZH-CP-048
 
 Date: 2026-12-20
 Repository: TEST11R/zero-horizon
-Branch: work/zh047-owner-lease-lifecycle
-Integration base: integration/mini-horizon-v2-import (CP-046 consolidated and merged)
+Landing branch: integration/mini-horizon-v2-import
+Audited HEAD: 2f2578b7e1651e9da378d7a10519dd7579742716
+Tree: 3a64e5c7fba3bc9d802f8d54999cd9362d2a9b2f
 
-CP-047 adds per-channel owner session revocation on socket close and a 300-second monotonic inactivity lease for the held data key. The broker now supports authenticated LOCK, which wipes the held key and returns to GATED without unsealing BPF.
+The integration audit is complete:
+- All four consolidation PRs (#1–#4) are merged.
+- Zero unmerged local development branches and zero unmerged remote development branches were found by Git ancestry checks against this integration HEAD.
+- GitHub had zero open pull requests at audit time.
+- The shared checkout \`/data/zero-horizon\` was fast-forwarded to this HEAD and verified clean.
 
-Validation:
-- Broker, test-broker, owner, owner-e2e and key-lease test binaries compile; final Zero Core all build and portable suite pass.\n- Final x86-64 cross-compile passes (compile-only).
-- Owner key-lease unit tests pass: expiry boundary, refresh, monotonic generation, stale-generation denial, revoke/idempotence, overflow and zero-TTL rejection.
-- Supervisor lease handshake integration passes: channel-close revocation, retained replay floor, stale replay denial and higher-generation reconnect.
-- BPF command-custody verifier and QEMU runner shell syntax pass.
-- Three fresh Oracle 7.0.0-1017 AArch64 QEMU TCG production-broker/owner signed-manifest runs pass. Each includes real authenticated PUT/GET followed by same-channel owner LOCK; each verifies final state GATED, key_held=0, seal=sealed, plus lock and channel-revoke audit events.
+\`main\` remains intentionally unchanged at \`d8f43d5f00157c16cd6628e6dc52bdfe824e0c47\`; integration is the current landing branch, not a deployment or mainline promotion.
 
-See CP-047 (history/ZH-CP-047-2026-12-20.md) and docs/OWNER-KEY-LEASE-LIFECYCLE.md for implementation, evidence and limitations.
+Combined validation recorded on the merged integration tree:
+- Mini Horizon V2 full CI: PASS.
+- Zero Core all build and portable tests: PASS.
+- x86-64 cross-compile: PASS (compile-only).
+- BPF command-custody verifier: PASS.
+- CP-047 signed-manifest broker/owner + authenticated PUT/GET/LOCK scenario: 3/3 fresh Oracle AArch64 QEMU TCG runs pass; final guest state \`GATED\`, \`seal=sealed\`, \`key_held=0\`.
 
-Important limitation: the BPF TASK_STORAGE supervisor admission map remains frozen after arm. CP-047 revokes the current userspace owner channel and wipes the held key, but does not dynamically revoke/expire the frozen supervisor record or existing descendants. This, durable restart/owner-death lifecycle, trusted host-root anti-rollback, physical power-loss tests, normal production KVM/Firecracker/jailer qualification, hardware attestation and independent kernel/BPF review remain open. ZH-013 and ZH-015 remain PARTIAL; ZH-004 remains gated.
+See [CP-048 merge audit](history/ZH-CP-048-2026-12-20.md) for branch ancestry scope, merged PR commits, main boundary and remaining gates.
+
+Important: merge completeness does not mean production readiness. ZH-013 and ZH-015 remain PARTIAL; ZH-004 remains gated. In particular, CP-047 does not dynamically revoke the frozen kernel TASK_STORAGE supervisor record or already-admitted descendants. Trusted anti-rollback, physical power-loss, normal KVM/Firecracker/jailer qualification, lease durability across restart, broader teardown races, native x86 host qualification, hardware attestation and independent kernel/BPF review remain open. Mini Horizon V2 still has provider/SSDB/adapter/Terminal V4/release gates. Arcum Horizon remains separate.
 
 No deployment, production data mutation, service installation or Zero arming occurred.

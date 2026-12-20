@@ -791,3 +791,10 @@ A test execution and a security result are different claims. A missing prerequis
 - Evidence: docs/OWNER-KEY-LEASE-LIFECYCLE.md; zero-core/tests/results/oracle-1017-zh047-owner-key-lease-run-{1,2,3}.serial.log.gz; zero-core/tests/results/oracle-1017-zh047-owner-key-lease-input-sha256.txt.
 - Limits: the five-minute real-time expiry uses deterministic monotonic unit tests rather than a five-minute guest wait. The frozen kernel TASK_STORAGE supervisor admission record is not dynamically revoked/expired by this change; already admitted descendants remain outside this CP's dynamic lease guarantee. No host-root antirollback, power-loss, production KVM/Firecracker/jailer or hardware-attestation claim is made.
 - Final post-review validation: make -C zero-core -j2 all PASS; make -C zero-core -j2 test-portable PASS; make -C zero-core -j2 BIN=bin-x86 CC=x86_64-linux-gnu-gcc all PASS (compile-only); final broker/owner LOCK QEMU matrix 3/3 fresh boots PASS.\n
+## ZH-T066 — final integration ancestry audit — 2026-12-20
+
+- Fetched all remote refs and checked every local and remote development branch tip with \`git merge-base --is-ancestor <branch> origin/integration/mini-horizon-v2-import\`; local unmerged count 0, remote unmerged count 0. The landing branch and intentionally separate \`main\` were excluded from development-branch counting.
+- GitHub open pull request list: empty. PR #1–#4 are all merged.
+- Shared checkout \`/data/zero-horizon\` fast-forwarded to integration HEAD 2f2578b7e1651e9da378d7a10519dd7579742716, tree 3a64e5c7fba3bc9d802f8d54999cd9362d2a9b2f; worktree clean.
+- \`main\` remains at d8f43d5f00157c16cd6628e6dc52bdfe824e0c47, tree 377d168314969a819d2d204f969b22785f1a7229.
+- Integration completeness does not close the remaining production security gates, especially dynamic BPF TASK_STORAGE lease revocation, trusted anti-rollback, physical power-loss and production outer-runtime qualification.
