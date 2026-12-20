@@ -764,7 +764,7 @@ for forbidden in (
     if forbidden in seal:
         raise SystemExit(f"FAIL CP059 temporary diagnostic instrumentation remains: {forbidden}")
 
-print("PASS production BPF policy: CP056 close/count drain, CP057 sequential+fanin churn, CP058 held-fork/failed-copy fixtures, CP059 bounded 128-slot PID/start-time inventory with non-overlapping identity stack slots, 17 owned hooks, TASK_STORAGE and existing seal checks")
+
 
 for required in (
     "bounded task index scanned=258 .*matched=2 signaled=2 failed=0",
@@ -772,3 +772,46 @@ for required in (
 ):
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP059 runner must assert fixed 128-slot traversal and exact reaping totals: {required}")
+
+# CP060: a recycled numeric PID must not make the bounded inventory signal an
+# untracked replacement process. The disposable guest forces reuse through
+# ns_last_pid, then requires the old workload start_time mismatch to skip it.
+for required in (
+    "write_ns_last_pid_for_test",
+    "supervisor_lease_pid_reuse_guest_test",
+    "/proc/sys/kernel/ns_last_pid",
+    "foreign != retired_pid",
+    "reap.matched != 1",
+    "ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP060 PID-reuse foreign-process negative control missing {required}")
+for required in (
+    "pid-reuse-foreign) marker=ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS",
+    "PASS exited protected workload PID was reused by a new untracked owner child",
+    "PASS bounded reaper skipped reused PID because workload start_time did not match",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP060 runner PID-reuse assertions missing {required}")
+
+# CP060 capacity boundary: every index slot is publishable exactly once and
+# the existing group budget denies admission number 65 before allocation.
+for required in (
+    "supervisor_lease_capacity_64_guest_test",
+    "for (int i = 0; i < 64; i++)",
+    "denied_65th",
+    "observed.created != 64",
+    "observed.reaped != 64",
+    "ZH060_CAPACITY_64_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP060 64-slot capacity regression missing {required}")
+for required in (
+    "capacity-64) marker=ZH060_CAPACITY_64_PASS",
+    "PASS all 64 workload slots published/reaped; 65th fork denied with EPERM",
+    "PASS full inventory scan skipped 64 reaped workload entries and reaped only the supervisor",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP060 capacity runner assertions missing {required}")
+
+print("PASS production BPF policy: CP056 close/count drain, CP057 sequential+fanin churn, CP058 held-fork/failed-copy fixtures, CP059 bounded 128-slot PID/start-time inventory, CP060 PID-reuse and 64-slot capacity negative controls, 17 owned hooks, TASK_STORAGE and existing seal checks")

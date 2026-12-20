@@ -32,6 +32,8 @@ for mode in $modes; do
         lease-expiry) marker=ZH053_SUPERVISOR_LEASE_EXPIRY_PASS ;;
         held-fork-race) marker=ZH058_HELD_FORK_RACE_PASS ;;
         failed-fork-rollback) marker=ZH058_TASK_FREE_ROLLBACK_PASS ;;
+        pid-reuse-foreign) marker=ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS ;;
+        capacity-64) marker=ZH060_CAPACITY_64_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -109,6 +111,41 @@ INIT
         if [ "$mode" = "failed-fork-rollback" ]; then
             grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
                 echo "FAIL failed-fork rollback reaper did not bound its scan or reap only the supervisor run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+
+        if [ "$mode" = "pid-reuse-foreign" ]; then
+            grep -q 'PASS exited protected workload PID was reused by a new untracked owner child' "$work/serial.log" || {
+                echo "FAIL PID reuse negative-control setup missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS bounded reaper skipped reused PID because workload start_time did not match' "$work/serial.log" || {
+                echo "FAIL bounded reaper did not preserve reused foreign PID run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
+                echo "FAIL PID reuse reaper did not signal only the original supervisor run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "capacity-64" ]; then
+            grep -q 'PASS all 64 workload slots published/reaped; 65th fork denied with EPERM' "$work/serial.log" || {
+                echo "FAIL 64-slot capacity or 65th admission denial missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS full inventory scan skipped 64 reaped workload entries and reaped only the supervisor' "$work/serial.log" || {
+                echo "FAIL bounded inventory did not preserve full capacity stale-slot behavior run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
+                echo "FAIL capacity-64 reaper did not scan fixed inventory or reap only supervisor run $run" >&2
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }

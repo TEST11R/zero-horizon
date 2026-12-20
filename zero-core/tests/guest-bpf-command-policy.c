@@ -1382,6 +1382,472 @@ done:
     return rc;
 }
 
+
+static int write_ns_last_pid_for_test(pid_t last_pid) {
+    char value[32];
+    int fd = open("/proc/sys/kernel/ns_last_pid", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int n = snprintf(value, sizeof value, "%d\n", (int)last_pid);
+    if (n <= 0 || (size_t)n >= sizeof value) {
+        close(fd);
+        errno = EOVERFLOW;
+        return -1;
+    }
+    ssize_t written;
+    do { written = write(fd, value, (size_t)n); }
+    while (written < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (written != n) {
+        errno = written < 0 ? saved : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+/* Deterministic PID-reuse negative control for the bounded inventory:
+ * a protected workload exits and is reaped; an untracked owner child then
+ * receives the same numeric PID. The stale inventory entry must be rejected
+ * by start_time before TASK_STORAGE or SIGKILL can affect the new process. */
+static int supervisor_lease_pid_reuse_guest_test(void) {
+    int trigger[2] = {-1, -1}, retired_pid_pipe[2] = {-1, -1};
+    int foreign_ctrl[2] = {-1, -1}, foreign_ack[2] = {-1, -1};
+    int pidfd = -1;
+    pid_t supervisor = -1, foreign = -1;
+    int rc = 1;
+    struct arcum_seal_reap_result reap;
+    memset(&reap, 0, sizeof reap);
+
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("pid-reuse child subreaper");
+        return 1;
+    }
+    (void)signal(SIGPIPE, SIG_IGN);
+
+    /* Move allocation beyond the reserved low PID range so ns_last_pid can
+     * deterministically rewind to the exited workload PID. These children
+     * are created before sealing and are all reaped by the owner. */
+    for (int i = 0; i < 260; i++) {
+        pid_t warm = fork();
+        if (warm < 0) {
+            perror("pid-reuse PID warmup fork");
+            return 1;
+        }
+        if (warm == 0) _exit(0);
+        int status = 0;
+        if (waitpid(warm, &status, 0) != warm ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL pid-reuse warmup child status=%d errno=%d\n",
+                    status, errno);
+            return 1;
+        }
+    }
+
+    if (arcum_seal_init() != 0) {
+        perror("pid-reuse arcum_seal_init");
+        return 1;
+    }
+    if (pipe(trigger) != 0 || pipe(retired_pid_pipe) != 0 ||
+        pipe(foreign_ctrl) != 0 || pipe(foreign_ack) != 0) {
+        perror("pid-reuse pipes");
+        return 1;
+    }
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("pid-reuse supervisor fork");
+        goto done;
+    }
+    if (supervisor == 0) {
+        close(trigger[1]);
+        close(retired_pid_pipe[0]);
+        char command = 0;
+        ssize_t got;
+        do { got = read(trigger[0], &command, 1); }
+        while (got < 0 && errno == EINTR);
+        if (got != 1 || command != 'f') _exit(110);
+        pid_t workload = fork();
+        if (workload < 0) _exit(111);
+        if (workload == 0) _exit(0);
+        int status = 0;
+        if (waitpid(workload, &status, 0) != workload ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            _exit(112);
+        if (write(retired_pid_pipe[1], &workload, sizeof workload) !=
+            (ssize_t)sizeof workload)
+            _exit(113);
+        for (;;) pause();
+    }
+
+    close(trigger[0]); trigger[0] = -1;
+    close(retired_pid_pipe[1]); retired_pid_pipe[1] = -1;
+
+    pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("pid-reuse supervisor enrollment");
+        goto done;
+    }
+    close(pidfd); pidfd = -1;
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("pid-reuse clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(4000000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("pid-reuse deadline");
+        goto done;
+    }
+    const uint64_t expiry_ns = now_ns + ttl_ns;
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0x93, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        explicit_bzero(proof, sizeof proof);
+        perror("pid-reuse authorize/arm");
+        goto done;
+    }
+    explicit_bzero(proof, sizeof proof);
+
+    if (write(trigger[1], "f", 1) != 1) {
+        perror("pid-reuse trigger workload");
+        goto done;
+    }
+    pid_t retired_pid = -1;
+    ssize_t got;
+    do { got = read(retired_pid_pipe[0], &retired_pid, sizeof retired_pid); }
+    while (got < 0 && errno == EINTR);
+    if (got != (ssize_t)sizeof retired_pid || retired_pid <= 300) {
+        fprintf(stderr, "FAIL pid-reuse retired workload PID invalid pid=%d bytes=%zd errno=%d\n",
+                (int)retired_pid, got, errno);
+        goto done;
+    }
+
+    /* Rewind the PID allocator and create an untracked child from the owner.
+     * It deliberately keeps the reused PID alive across the expiry reaper. */
+    for (int attempt = 0; attempt < 8 && foreign != retired_pid; attempt++) {
+        if (write_ns_last_pid_for_test(retired_pid - 1) != 0) {
+            perror("pid-reuse write ns_last_pid");
+            goto done;
+        }
+        foreign = fork();
+        if (foreign < 0) {
+            perror("pid-reuse foreign fork");
+            goto done;
+        }
+        if (foreign == 0) {
+            close(foreign_ctrl[1]);
+            close(foreign_ack[0]);
+            char command = 0;
+            for (;;) {
+                ssize_t n;
+                do { n = read(foreign_ctrl[0], &command, 1); }
+                while (n < 0 && errno == EINTR);
+                if (n != 1) _exit(120);
+                if (command == 'p') {
+                    char alive = 'A';
+                    if (write(foreign_ack[1], &alive, 1) != 1) _exit(121);
+                } else if (command == 'q') {
+                    _exit(0);
+                }
+            }
+        }
+        if (foreign != retired_pid) {
+            (void)kill(foreign, SIGKILL);
+            int status = 0;
+            (void)waitpid(foreign, &status, 0);
+            foreign = -1;
+        }
+    }
+    if (foreign != retired_pid) {
+        fprintf(stderr, "FAIL could not force workload PID reuse retired=%d foreign=%d errno=%d\n",
+                (int)retired_pid, (int)foreign, errno);
+        goto done;
+    }
+    close(foreign_ctrl[0]); foreign_ctrl[0] = -1;
+    close(foreign_ack[1]); foreign_ack[1] = -1;
+    char ping = 'p', pong = 0;
+    if (write(foreign_ctrl[1], &ping, 1) != 1 ||
+        read(foreign_ack[0], &pong, 1) != 1 || pong != 'A') {
+        fprintf(stderr, "FAIL reused-PID foreign child did not answer pre-reaper heartbeat errno=%d\\n", errno);
+        goto done;
+    }
+    puts("PASS exited protected workload PID was reused by a new untracked owner child");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("pid-reuse expiry clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 1 || reap.signaled != 1 || reap.failed != 0) {
+        fprintf(stderr, "FAIL pid-reuse bounded reaper matched=%llu signaled=%llu failed=%llu errno=%d\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    pong = 0;
+    if (write(foreign_ctrl[1], &ping, 1) != 1 ||
+        read(foreign_ack[0], &pong, 1) != 1 || pong != 'A') {
+        fprintf(stderr, "FAIL bounded reaper killed or blocked the untracked process with reused PID=%d errno=%d\\n",
+                (int)foreign, errno);
+        goto done;
+    }
+    puts("PASS bounded reaper skipped reused PID because workload start_time did not match");
+
+    int supervisor_status = 0;
+    if (waitpid(supervisor, &supervisor_status, 0) != supervisor ||
+        !WIFSIGNALED(supervisor_status) || WTERMSIG(supervisor_status) != SIGKILL) {
+        fprintf(stderr, "FAIL pid-reuse supervisor not reaped status=%d errno=%d\\n",
+                supervisor_status, errno);
+        goto done;
+    }
+    supervisor = -1;
+    char stop = 'q';
+    if (write(foreign_ctrl[1], &stop, 1) != 1) {
+        perror("pid-reuse stop surviving foreign child");
+        goto done;
+    }
+    int foreign_status = 0;
+    if (waitpid(foreign, &foreign_status, 0) != foreign ||
+        !WIFEXITED(foreign_status) || WEXITSTATUS(foreign_status) != 0) {
+        fprintf(stderr, "FAIL owner could not stop/reap surviving foreign child status=%d errno=%d\\n",
+                foreign_status, errno);
+        goto done;
+    }
+    foreign = -1;
+
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS");
+    rc = 0;
+
+done:
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    if (foreign > 0) {
+        (void)kill(foreign, SIGKILL);
+        (void)waitpid(foreign, NULL, 0);
+    }
+    if (pidfd >= 0) close(pidfd);
+    if (trigger[0] >= 0) close(trigger[0]);
+    if (trigger[1] >= 0) close(trigger[1]);
+    if (retired_pid_pipe[0] >= 0) close(retired_pid_pipe[0]);
+    if (retired_pid_pipe[1] >= 0) close(retired_pid_pipe[1]);
+    if (foreign_ctrl[0] >= 0) close(foreign_ctrl[0]);
+    if (foreign_ctrl[1] >= 0) close(foreign_ctrl[1]);
+    if (foreign_ack[0] >= 0) close(foreign_ack[0]);
+    if (foreign_ack[1] >= 0) close(foreign_ack[1]);
+    return rc;
+}
+
+
+/* Fill every lifetime workload admission slot, prove the next fork is denied,
+ * then revoke the group. The reaper must traverse the same fixed 128-entry
+ * array and signal only the still-live supervisor; all 64 workload entries
+ * are intentionally stale by the time it runs. */
+static int supervisor_lease_capacity_64_guest_test(void) {
+    struct capacity_result {
+        int created;
+        int denied_65th;
+        int reaped;
+    };
+    int trigger[2] = {-1, -1}, result_pipe[2] = {-1, -1};
+    int pidfd = -1;
+    pid_t supervisor = -1;
+    int rc = 1;
+    struct arcum_seal_reap_result reap;
+    memset(&reap, 0, sizeof reap);
+
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("capacity-64 child subreaper");
+        return 1;
+    }
+    if (arcum_seal_init() != 0) {
+        perror("capacity-64 arcum_seal_init");
+        return 1;
+    }
+    if (pipe(trigger) != 0 || pipe(result_pipe) != 0) {
+        perror("capacity-64 pipes");
+        return 1;
+    }
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("capacity-64 supervisor fork");
+        goto done;
+    }
+    if (supervisor == 0) {
+        close(trigger[1]);
+        close(result_pipe[0]);
+        char command = 0;
+        ssize_t got;
+        do { got = read(trigger[0], &command, 1); }
+        while (got < 0 && errno == EINTR);
+        if (got != 1 || command != 'c') _exit(130);
+
+        pid_t children[64];
+        int created = 0, reaped = 0, denied = 0;
+        for (int i = 0; i < 64; i++) {
+            pid_t child = fork();
+            if (child == 0) _exit(0);
+            if (child < 0) break;
+            children[created++] = child;
+        }
+
+        errno = 0;
+        pid_t extra = fork();
+        if (extra < 0 && errno == EPERM) {
+            denied = 1;
+        } else if (extra == 0) {
+            _exit(131);
+        } else if (extra > 0) {
+            (void)kill(extra, SIGKILL);
+            int extra_status = 0;
+            (void)waitpid(extra, &extra_status, 0);
+        }
+
+        for (int i = 0; i < created; i++) {
+            int status = 0;
+            if (waitpid(children[i], &status, 0) == children[i] &&
+                WIFEXITED(status) && WEXITSTATUS(status) == 0)
+                reaped++;
+        }
+        struct capacity_result result = {
+            .created = created,
+            .denied_65th = denied,
+            .reaped = reaped,
+        };
+        if (write(result_pipe[1], &result, sizeof result) != (ssize_t)sizeof result)
+            _exit(132);
+        for (;;) pause();
+    }
+
+    close(trigger[0]); trigger[0] = -1;
+    close(result_pipe[1]); result_pipe[1] = -1;
+    pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("capacity-64 supervisor enrollment");
+        goto done;
+    }
+    close(pidfd); pidfd = -1;
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("capacity-64 clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(3000000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("capacity-64 deadline");
+        goto done;
+    }
+    const uint64_t expiry_ns = now_ns + ttl_ns;
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0xc6, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        explicit_bzero(proof, sizeof proof);
+        perror("capacity-64 authorize/arm");
+        goto done;
+    }
+    explicit_bzero(proof, sizeof proof);
+
+    if (write(trigger[1], "c", 1) != 1) {
+        perror("capacity-64 trigger");
+        goto done;
+    }
+    struct capacity_result observed = {0, 0, 0};
+    ssize_t got;
+    do { got = read(result_pipe[0], &observed, sizeof observed); }
+    while (got < 0 && errno == EINTR);
+    if (got != (ssize_t)sizeof observed ||
+        observed.created != 64 || observed.denied_65th != 1 ||
+        observed.reaped != 64) {
+        fprintf(stderr,
+                "FAIL capacity-64 created=%d denied65=%d reaped=%d bytes=%zd errno=%d\\n",
+                observed.created, observed.denied_65th, observed.reaped, got, errno);
+        goto done;
+    }
+    uint64_t admission = UINT64_MAX;
+    if (arcum_seal_test_read_admission_state(&admission) != 0 || admission != 0) {
+        fprintf(stderr, "FAIL capacity-64 admissions not drained state=%llu errno=%d\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+    puts("PASS all 64 workload slots published/reaped; 65th fork denied with EPERM");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("capacity-64 expiry clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 1 || reap.signaled != 1 || reap.failed != 0) {
+        fprintf(stderr, "FAIL capacity-64 reaper matched=%llu signaled=%llu failed=%llu errno=%d\\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    if (arcum_seal_test_read_admission_state(&admission) != 0 || admission != 1) {
+        fprintf(stderr, "FAIL capacity-64 revoke state=%llu errno=%d\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+    int status = 0;
+    if (waitpid(supervisor, &status, 0) != supervisor ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL capacity-64 supervisor not reaped status=%d errno=%d\\n",
+                status, errno);
+        goto done;
+    }
+    supervisor = -1;
+    puts("PASS full inventory scan skipped 64 reaped workload entries and reaped only the supervisor");
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH060_CAPACITY_64_PASS");
+    rc = 0;
+
+done:
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    if (pidfd >= 0) close(pidfd);
+    if (trigger[0] >= 0) close(trigger[0]);
+    if (trigger[1] >= 0) close(trigger[1]);
+    if (result_pipe[0] >= 0) close(result_pipe[0]);
+    if (result_pipe[1] >= 0) close(result_pipe[1]);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -1402,6 +1868,12 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--failed-fork-rollback") == 0) {
         return supervisor_lease_failed_fork_rollback_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--pid-reuse-foreign") == 0) {
+        return supervisor_lease_pid_reuse_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--capacity-64") == 0) {
+        return supervisor_lease_capacity_64_guest_test();
     }
     if (argc > 1 && strcmp(argv[1], "--bounded-index-probe") == 0) {
         return arcum_seal_test_probe_bounded_map_iterator() == 0 ? 0 : 1;
