@@ -42,20 +42,25 @@ for required in (
     "guardian_missing_jump",
     "guardian_match_jump",
     "guardian_check_label",
+    "guardian2_check_label",
+    "guardian2_missing_jump",
+    "guardian2_match_jump",
 ):
     if required not in body:
         raise SystemExit(f"FAIL: Guardian BPF branch dispatch missing {required}")
 if "I_LD_MAP_FD_LO(R1, owner_tid_fd)" not in body:
     raise SystemExit("FAIL: exact pid_tgid identity map lookup missing")
-if len(re.findall(r"I_JEQ_REG\(R0,\s*R7,\s*0\)", body)) != 2:
+if len(re.findall(r"I_JEQ_REG\(R0,\s*R7,\s*0\)", body)) != 3:
     raise SystemExit("FAIL: owner and Guardian exact pid_tgid comparisons missing")
 if "I_RSH64_IMM(R0, 32)" in body:
     raise SystemExit("FAIL: Guardian BPF command identity weakened to TGID-only")
 
 seal = text
-if "const uint32_t guardian_key = 1;" not in seal:
-    raise SystemExit("FAIL: Guardian exact pid_tgid is not stored in frozen identity slot 1")
-if "g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 2, BPF_F_RDONLY_PROG)" not in seal:
+if ("const uint32_t guardian_key = slot;" not in seal or
+        "C(I_MOV32_IMM(R0, 1))" not in body or
+        "C(I_MOV32_IMM(R0, 2))" not in body):
+    raise SystemExit("FAIL: both Guardian exact pid_tgid identities are not stored in frozen slots 1 and 2")
+if "g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 3, BPF_F_RDONLY_PROG)" not in seal:
     raise SystemExit("FAIL: exact owner pid_tgid map must have an 8-byte value")
 if "build_bpf_cmd_deny(ins, 96, g_sealed_fd, g_owner_tid_fd," not in seal or "g_task_storage_fd)" not in seal:
     raise SystemExit("FAIL: production BPF hook is not wired to exact owner map")
@@ -924,6 +929,11 @@ for required in (
 for required in (
     "SEAL_TASK_ROLE_GUARDIAN",
     "arcum_seal_register_guardian_pidfd",
+    "arcum_seal_register_guardian_pidfd_slot",
+    "SEAL_GUARDIAN_MAX 2U",
+    "g_guardian_count != SEAL_GUARDIAN_MAX",
+    "arcum_seal_guardian_monitor_standby",
+    "primary completed reaper; clean standby exit",
     "arcum_seal_guardian_export_fds",
     "arcum_seal_guardian_export_owner_pidfd",
     "arcum_seal_guardian_monitor",
@@ -943,21 +953,79 @@ for required in (
     "guardian_owner_death_guest_test",
     "guardian_worker_main",
     "arcum_seal_test_export_reaper_fds",
-    "PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM",
-    "PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM",
+    "PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against both registered Guardians after ARM",
+    "PASS CP065 unrelated process denied BPF lookup, iterator creation and SIGKILL against both Guardians after ARM",
     "ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS",
     "ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS",
+    "guardian_primary_crash_failover_guest_test",
+    "arcum_seal_register_guardian_pidfd_slot",
+    "arcum_seal_guardian_monitor_standby",
+    "ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS",
 ):
     if required not in guest:
         raise SystemExit(f"FAIL CP065 Guardian guest regression missing {required}")
 for required in (
     "guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS",
     "guardian-lease-expiry) marker=ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS",
-    "PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM",
-    "PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM",
+    "PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against both registered Guardians after ARM",
+    "PASS CP065 unrelated process denied BPF lookup, iterator creation and SIGKILL against both Guardians after ARM",
     "bounded task index scanned=258 .*matched=2 signaled=2 failed=0",
+    "guardian-primary-crash-failover) marker=ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS",
+    "PASS CP066 both Guardians registered in frozen slots before ARM",
+    "PASS CP066 primary Guardian self-crashed after ARM",
+    "arcum-guardian-standby: primary pidfd event ready=",
+    "arcum-guardian-standby: failover revoke complete matched=2 signaled=2 failed=0",
 ):
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP065 Guardian runner assertion missing {required}")
 
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian with scoped BPF/task-kill authority, 17 owned hooks and TASK_STORAGE custody")
+# CP066: the actual production broker, not only the disposable guest harness,
+# must exec and pre-authorise both Guardians before it permits BPF ARM.
+for required in (
+    "broker_guardian_worker_main",
+    "production_guardian_pair_start",
+    "broker_guardian_launch",
+    "broker_guardian_send_fds",
+    "broker_guardian_recv_fds",
+    "arcum_seal_register_guardian_pidfd_slot",
+    "arcum_seal_guardian_export_owner_pidfd",
+    "arcum_seal_guardian_export_fds",
+    "arcum_seal_guardian_monitor_standby",
+    "arcum_seal_guardian_monitor(fds[0], &result)",
+    'arcum_apparmor_apply("arcum-broker")',
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP066 production broker Guardian integration missing {required}")
+if "primary completed reaper; clean standby exit" not in seal:
+    raise SystemExit("FAIL CP066 standby completion-token protocol missing from seal")
+if 'strcmp(argv[1], "--guardian-worker") == 0' not in broker:
+    raise SystemExit("FAIL CP066 broker executable has no isolated Guardian worker entrypoint")
+prod_arm_start = broker.find("static int production_arm_after_owner_lease(")
+prod_arm_end = broker.find("/* One accepted production connection.", prod_arm_start)
+prod_arm = broker[prod_arm_start:prod_arm_end]
+arm_sequence = (
+    prod_arm.find("arcum_seal_authorize_supervisor("),
+    prod_arm.find("production_guardian_pair_start()"),
+    prod_arm.find("arcum_seal_arm()"),
+)
+if not (0 <= arm_sequence[0] < arm_sequence[1] < arm_sequence[2]):
+    raise SystemExit("FAIL CP066 production broker must authorize supervisor, attach both Guardians, then ARM")
+pair_start = broker.find("static int production_guardian_pair_start(")
+pair_end = broker.find("/* Seal only after", pair_start)
+pair = broker[pair_start:pair_end]
+for required in (
+    "broker_guardian_launch(&primary_sock",
+    "broker_guardian_launch(&standby_sock",
+    "arcum_seal_register_guardian_pidfd_slot(primary_pidfd",
+    "arcum_seal_register_guardian_pidfd_slot(standby_pidfd",
+    "broker_guardian_send_fds(primary_sock",
+    "broker_guardian_send_fds(standby_sock",
+    "primary_ack != 'A'",
+    "standby_ack != 'A'",
+    "standby_mode = 'S'",
+    "primary_mode = 'P'",
+    "g_guardian_pair_ready = 1",
+):
+    if required not in pair:
+        raise SystemExit(f"FAIL CP066 production Guardian pair bootstrap missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, 17 owned hooks and TASK_STORAGE custody")

@@ -305,6 +305,7 @@ int arcum_seal_add_pidfd(int pidfd);
 /* Register a pre-exec'd, single-thread Guardian before ARM. Its TASK_STORAGE
  * role is not part of the kill inventory and it receives only reaper BPF commands. */
 int arcum_seal_register_guardian_pidfd(int pidfd, uint64_t guardian_pid_tgid);
+int arcum_seal_register_guardian_pidfd_slot(int pidfd, uint64_t guardian_pid_tgid, uint32_t slot);
 /* Guardian child: attach only the five inherited reaper descriptors, then
  * bind reaper authority to its own exact pid_tgid. */
 int arcum_seal_guardian_attach(int revoke_link_fd, int kill_link_fd,
@@ -345,6 +346,8 @@ int arcum_seal_revoke_group_now(uint64_t generation,
                                 struct arcum_seal_reap_result *out);
 int arcum_seal_guardian_monitor(int owner_pidfd,
                                 struct arcum_seal_reap_result *out);
+int arcum_seal_guardian_monitor_standby(int primary_pidfd, int completion_fd,
+                                        struct arcum_seal_reap_result *out);
 int arcum_seal_arm(void);
 int arcum_seal_selfcheck(void);
 #ifdef ARCUM_LINK_TESTING

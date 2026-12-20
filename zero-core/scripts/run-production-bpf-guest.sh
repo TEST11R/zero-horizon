@@ -40,6 +40,7 @@ for mode in $modes; do
         owner-death-reaper-gap) marker=ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP ;;
         guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS ;;
         guardian-lease-expiry) marker=ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS ;;
+        guardian-primary-crash-failover) marker=ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -223,18 +224,45 @@ INIT
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
-            grep -q 'PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM' "$work/serial.log" || {
+            grep -q 'PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against both registered Guardians after ARM' "$work/serial.log" || {
                 echo "FAIL CP065 broker owner can terminate registered Guardian run $run" >&2
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
-            grep -q 'PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM' "$work/serial.log" || {
+            grep -q 'PASS CP065 unrelated process denied BPF lookup, iterator creation and SIGKILL against both Guardians after ARM' "$work/serial.log" || {
                 echo "FAIL CP065 unrelated process gained Guardian-only BPF command authority run $run" >&2
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
             grep -q 'PASS CP065 exec-separated Guardian killed/reaped supervisor and workload after broker owner death' "$work/serial.log" || {
                 echo "FAIL CP065 Guardian did not reap both pre-existing tasks run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-primary-crash-failover" ]; then
+            grep -q 'PASS CP066 both Guardians registered in frozen slots before ARM' "$work/serial.log" || {
+                echo "FAIL CP066 dual Guardian slots were not registered before ARM run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP066 primary Guardian self-crashed after ARM' "$work/serial.log" || {
+                echo "FAIL CP066 primary Guardian did not actually self-crash run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian-standby: primary pidfd event ready=' "$work/serial.log" || {
+                echo "FAIL CP066 standby did not detect primary pidfd death run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL CP066 standby did not reap both protected members run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS' "$work/serial.log" || {
+                echo "FAIL CP066 failover completion marker missing run $run" >&2
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }

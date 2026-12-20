@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <poll.h>
@@ -19,12 +20,19 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
 #ifndef __NR_memfd_secret
 #define __NR_memfd_secret 447
 #endif
@@ -765,6 +773,318 @@ static int production_recovery_prepare(void) {
     return 0;
 }
 
+
+#define BROKER_GUARDIAN_WIRE_MAGIC UINT32_C(0x5a475731)
+#define BROKER_GUARDIAN_FD_COUNT 8U
+
+struct broker_guardian_wire {
+    uint32_t magic;
+    uint32_t status;
+    uint64_t pid_tgid;
+    uint64_t generation;
+    uint64_t lease_expires_ns;
+};
+
+static int g_guardian_pair_ready;
+static int g_guardian_pair_starting;
+
+static int broker_guardian_send_fds(int sock,
+                                    const struct broker_guardian_wire *wire,
+                                    const int *fds, size_t count) {
+    char control[CMSG_SPACE(sizeof(int) * BROKER_GUARDIAN_FD_COUNT)];
+    struct iovec iov = {.iov_base = (void *)wire, .iov_len = sizeof *wire};
+    struct msghdr msg;
+    if (!wire || !fds || count != BROKER_GUARDIAN_FD_COUNT) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(&msg, 0, sizeof msg);
+    memset(control, 0, sizeof control);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int) * count);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg) {
+        errno = EINVAL;
+        return -1;
+    }
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * count);
+    memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * count);
+    ssize_t n;
+    do { n = sendmsg(sock, &msg, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof *wire ? 0 : -1;
+}
+
+static int broker_guardian_recv_fds(int sock,
+                                    struct broker_guardian_wire *wire,
+                                    int fds[BROKER_GUARDIAN_FD_COUNT]) {
+    char control[CMSG_SPACE(sizeof(int) * BROKER_GUARDIAN_FD_COUNT)];
+    struct iovec iov = {.iov_base = wire, .iov_len = sizeof *wire};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    memset(control, 0, sizeof control);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t n;
+    do { n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof *wire ||
+        (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        wire->magic != BROKER_GUARDIAN_WIRE_MAGIC) {
+        errno = EPROTO;
+        return -1;
+    }
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len != CMSG_LEN(sizeof(int) * BROKER_GUARDIAN_FD_COUNT)) {
+        errno = EPROTO;
+        return -1;
+    }
+    memcpy(fds, CMSG_DATA(cmsg), sizeof(int) * BROKER_GUARDIAN_FD_COUNT);
+    return 0;
+}
+
+static int broker_guardian_send_ready(int sock, uint64_t identity) {
+    struct broker_guardian_wire ready = {
+        .magic = BROKER_GUARDIAN_WIRE_MAGIC,
+        .pid_tgid = identity,
+    };
+    ssize_t n;
+    do { n = send(sock, &ready, sizeof ready, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof ready ? 0 : -1;
+}
+
+/* Same executable, distinct exec entrypoint. The child closes every inherited
+ * descriptor except its one authenticated broker-control socket. */
+static pid_t broker_guardian_launch(int *socket_out, uint64_t *identity_out) {
+    int sockets[2] = {-1, -1};
+    if (!socket_out || !identity_out ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0)
+        return -1;
+    struct timeval timeout = {.tv_sec = 10, .tv_usec = 0};
+    (void)setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO,
+                     &timeout, sizeof timeout);
+    (void)setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO,
+                     &timeout, sizeof timeout);
+    pid_t child = fork();
+    if (child < 0) {
+        int saved = errno;
+        close(sockets[0]);
+        close(sockets[1]);
+        errno = saved;
+        return -1;
+    }
+    if (child == 0) {
+        close(sockets[0]);
+        if (sockets[1] != 3) {
+            if (dup3(sockets[1], 3, 0) < 0) _exit(121);
+            close(sockets[1]);
+        } else {
+            int flags = fcntl(3, F_GETFD);
+            if (flags < 0 || fcntl(3, F_SETFD, flags & ~FD_CLOEXEC) < 0)
+                _exit(122);
+        }
+        if (syscall(SYS_close_range, 4u, UINT_MAX, 0u) != 0)
+            _exit(123);
+        execl("/proc/self/exe", "arcum-broker", "--guardian-worker", (char *)NULL);
+        _exit(124);
+    }
+    close(sockets[1]);
+    struct broker_guardian_wire ready;
+    ssize_t n;
+    do { n = recv(sockets[0], &ready, sizeof ready, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof ready ||
+        ready.magic != BROKER_GUARDIAN_WIRE_MAGIC ||
+        ready.status != 0 || ready.pid_tgid == 0 ||
+        (pid_t)(uint32_t)(ready.pid_tgid >> 32) != child ||
+        (pid_t)(uint32_t)ready.pid_tgid != child) {
+        int saved = n < 0 ? errno : EPROTO;
+        close(sockets[0]);
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
+        errno = saved;
+        return -1;
+    }
+    *socket_out = sockets[0];
+    *identity_out = ready.pid_tgid;
+    return child;
+}
+
+static int broker_guardian_worker_main(void) {
+    const int sock = 3;
+    int fds[BROKER_GUARDIAN_FD_COUNT];
+    for (size_t i = 0; i < BROKER_GUARDIAN_FD_COUNT; i++) fds[i] = -1;
+    if (arcum_seal_guardian_prepare() != 0 ||
+        arcum_seccomp_deny_dangerous() != 0) {
+        fprintf(stderr, "arcum-guardian: confinement setup failed: %s\n",
+                strerror(errno));
+        return 91;
+    }
+    uint64_t identity = ((uint64_t)(uint32_t)getpid() << 32) |
+                        (uint32_t)syscall(SYS_gettid);
+    if (broker_guardian_send_ready(sock, identity) != 0) {
+        fprintf(stderr, "arcum-guardian: READY failed: %s\n", strerror(errno));
+        return 92;
+    }
+    struct broker_guardian_wire handoff;
+    if (broker_guardian_recv_fds(sock, &handoff, fds) != 0 ||
+        handoff.generation == 0 || handoff.lease_expires_ns == 0) {
+        fprintf(stderr, "arcum-guardian: descriptor handoff failed: %s\n",
+                strerror(errno));
+        return 93;
+    }
+    if (arcum_seal_guardian_attach(fds[1], fds[2], fds[3], fds[4], fds[5],
+                                   handoff.generation,
+                                   handoff.lease_expires_ns) != 0) {
+        fprintf(stderr, "arcum-guardian: descriptor validation failed: %s\n",
+                strerror(errno));
+        return 94;
+    }
+    char ack = 'A';
+    ssize_t n;
+    do { n = send(sock, &ack, 1, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) return 95;
+    char mode = 0;
+    do { n = recv(sock, &mode, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || (mode != 'P' && mode != 'S')) return 96;
+
+    /* Enter the same mandatory AppArmor profile used by the broker after
+     * successful attachment; the pre-opened descriptors are the worker's
+     * entire post-arm authority surface. */
+    if (!arcum_apparmor_available() ||
+        arcum_apparmor_apply("arcum-broker") != 0) {
+        fprintf(stderr, "arcum-guardian: AppArmor transition failed\n");
+        return 97;
+    }
+    struct arcum_seal_reap_result result;
+    memset(&result, 0, sizeof result);
+    int rc = mode == 'S'
+        ? arcum_seal_guardian_monitor_standby(fds[6], fds[7], &result)
+        : arcum_seal_guardian_monitor(fds[0], &result);
+    if (rc != 0 || result.failed != 0 ||
+        result.matched != result.signaled) {
+        fprintf(stderr,
+                "arcum-guardian: reaper failed mode=%c rc=%d matched=%llu signaled=%llu failed=%llu errno=%d\n",
+                mode, rc, (unsigned long long)result.matched,
+                (unsigned long long)result.signaled,
+                (unsigned long long)result.failed, errno);
+        return 98;
+    }
+    if (mode == 'P') {
+        char completed = 'D';
+        do { n = write(fds[7], &completed, 1); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) {
+            fprintf(stderr, "arcum-guardian: completion handoff failed\n");
+            return 99;
+        }
+    }
+    fprintf(stderr, "arcum-guardian: worker exit mode=%c matched=%llu signaled=%llu failed=0\n",
+            mode, (unsigned long long)result.matched,
+            (unsigned long long)result.signaled);
+    for (size_t i = 0; i < BROKER_GUARDIAN_FD_COUNT; i++) close(fds[i]);
+    close(sock);
+    return 0;
+}
+
+static int production_guardian_pair_start(void) {
+    if (g_guardian_pair_ready) return 0;
+    if (g_guardian_pair_starting) {
+        errno = EBUSY;
+        return -1;
+    }
+    g_guardian_pair_starting = 1;
+    int primary_sock = -1, standby_sock = -1;
+    int primary_pidfd = -1, standby_pidfd = -1, owner_pidfd = -1;
+    int peer[2] = {-1, -1};
+    int reaper_fds[5] = {-1, -1, -1, -1, -1};
+    pid_t primary = -1, standby = -1;
+    int rc = -1;
+    uint64_t primary_identity = 0, standby_identity = 0;
+    primary = broker_guardian_launch(&primary_sock, &primary_identity);
+    standby = broker_guardian_launch(&standby_sock, &standby_identity);
+    if (primary < 0 || standby < 0) goto out;
+    primary_pidfd = (int)syscall(SYS_pidfd_open, primary, 0);
+    standby_pidfd = (int)syscall(SYS_pidfd_open, standby, 0);
+    if (primary_pidfd < 0 || standby_pidfd < 0 ||
+        arcum_seal_register_guardian_pidfd_slot(primary_pidfd,
+                                                 primary_identity, 1) != 0 ||
+        arcum_seal_register_guardian_pidfd_slot(standby_pidfd,
+                                                 standby_identity, 2) != 0)
+        goto out;
+    owner_pidfd = arcum_seal_guardian_export_owner_pidfd();
+    if (owner_pidfd < 0 || arcum_seal_guardian_export_fds(reaper_fds) != 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peer) != 0)
+        goto out;
+    struct broker_guardian_wire handoff = {
+        .magic = BROKER_GUARDIAN_WIRE_MAGIC,
+        .generation = g_recovery_generation,
+        .lease_expires_ns = g_supervisor_authority.current.expires_at_ns,
+    };
+    int primary_fds[BROKER_GUARDIAN_FD_COUNT] = {
+        owner_pidfd, reaper_fds[0], reaper_fds[1], reaper_fds[2],
+        reaper_fds[3], reaper_fds[4], standby_pidfd, peer[0]
+    };
+    int standby_fds[BROKER_GUARDIAN_FD_COUNT] = {
+        owner_pidfd, reaper_fds[0], reaper_fds[1], reaper_fds[2],
+        reaper_fds[3], reaper_fds[4], primary_pidfd, peer[1]
+    };
+    if (broker_guardian_send_fds(primary_sock, &handoff, primary_fds,
+                                  BROKER_GUARDIAN_FD_COUNT) != 0 ||
+        broker_guardian_send_fds(standby_sock, &handoff, standby_fds,
+                                  BROKER_GUARDIAN_FD_COUNT) != 0)
+        goto out;
+    for (size_t i = 0; i < 5; i++) { close(reaper_fds[i]); reaper_fds[i] = -1; }
+    close(owner_pidfd); owner_pidfd = -1;
+    close(peer[0]); peer[0] = -1;
+    close(peer[1]); peer[1] = -1;
+    char primary_ack = 0, standby_ack = 0;
+    ssize_t n;
+    do { n = recv(primary_sock, &primary_ack, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || primary_ack != 'A') goto out;
+    do { n = recv(standby_sock, &standby_ack, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || standby_ack != 'A') goto out;
+    char standby_mode = 'S', primary_mode = 'P';
+    do { n = send(standby_sock, &standby_mode, 1, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) goto out;
+    do { n = send(primary_sock, &primary_mode, 1, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) goto out;
+    g_guardian_pair_ready = 1;
+    rc = 0;
+    fprintf(stderr, "arcum-broker: two Guardians registered and attached before ARM generation=%llu\n",
+            (unsigned long long)g_recovery_generation);
+out:
+    if (primary_sock >= 0) close(primary_sock);
+    if (standby_sock >= 0) close(standby_sock);
+    if (primary_pidfd >= 0) close(primary_pidfd);
+    if (standby_pidfd >= 0) close(standby_pidfd);
+    if (owner_pidfd >= 0) close(owner_pidfd);
+    for (size_t i = 0; i < 5; i++) if (reaper_fds[i] >= 0) close(reaper_fds[i]);
+    if (peer[0] >= 0) close(peer[0]);
+    if (peer[1] >= 0) close(peer[1]);
+    if (rc != 0) {
+        if (primary > 0) { (void)kill(primary, SIGKILL); (void)waitpid(primary, NULL, 0); }
+        if (standby > 0) { (void)kill(standby, SIGKILL); (void)waitpid(standby, NULL, 0); }
+    }
+    g_guardian_pair_starting = 0;
+    return rc;
+}
+
 /* Seal only after the remote owner has signed a session-bound supervisor
  * lease. The local BPF task record is pending until this transition succeeds. */
 static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
@@ -821,6 +1141,10 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
         fprintf(stderr, "arcum-broker: owner lease did not authorize TASK_STORAGE supervisor: %s\n",
                 strerror(errno));
         return -1;
+    }
+    if (production_guardian_pair_start() != 0) {
+        arcum_die("production Guardian pair startup/registration failed closed: %s",
+                  strerror(errno));
     }
     /* The policy was parsed at production startup before BPF links were
      * attached. Apply the already-loaded enforcing profile only after the
@@ -1448,6 +1772,8 @@ static void usage(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--guardian-worker") == 0)
+        return broker_guardian_worker_main();
     const char *cmd = NULL;
     const char *ed = NULL, *xpub = NULL;
     snprintf(g_profile, sizeof g_profile, "lab");

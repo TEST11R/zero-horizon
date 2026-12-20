@@ -859,3 +859,14 @@ A test execution and a security result are different claims. A missing prerequis
 - Evidence and SHA256SUMS: zero-core/tests/results/cp065-guardian-owner-loss-20261220/final/. All copied raw logs, compressed logs, initramfs images and input hash files verify.
 - CP056–CP065 BPF source-custody checker: PASS. Full make all and make test-portable: PASS. Guest runner syntax, checker Python compilation and diff check are recorded in CP-065 closeout.
 - Boundary: one Guardian only. Guardian crash/restart, redundant peer failover, interrupted reaper recovery after Guardian death and durable anti-rollback remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-CP-066 — dual-Guardian failover and production broker bootstrap — 2026-12-20
+
+- Fresh Oracle 7.0.0-1017 AArch64 QEMU TCG: **3/3 broker-owner-death, 3/3 fixed-lease-expiry and 3/3 primary-Guardian-crash/standby-takeover boots passed**.
+- Both Guardian slots were registered before ARM in every run. The broker owner and an unrelated root process with inherited reaper FDs were denied kill/pidfd_send_signal or BPF lookup/iterator authority against either Guardian.
+- Normal primary-trigger paths each report 258 iterator callbacks, two exact matches, two accepted SIGKILLs and zero failures. The primary writes the completion token only after successful revoke; the standby exits without duplicate signalling.
+- In primary-crash runs the primary self-terminates before sending the completion token. The standby observes primary pidfd death, runs the 258-callback reaper, signals both protected members with zero failures, and wait-reaps both.
+- All nine guests exit 0. Evidence and SHA256SUMS: zero-core/tests/results/cp066-guardian-pair-failover-20261220/final/.
+- Production broker Guardian worker/pair bootstrap is integrated after signed owner lease authorization and before ARM. The production broker build, full make all, full make test-portable, CP056–CP066 source-custody checker, runner syntax, checker Python compile and git diff check passed.
+- Boundary: production broker live owner-signed-channel daemon/AppArmor/Landlock e2e remains untested. Primary death mid-reaper after partial signal delivery, standby crash, simultaneous dual-Guardian loss, restart/re-enrollment, durable anti-rollback and host reboot remain open. ZH-015 remains PARTIAL.

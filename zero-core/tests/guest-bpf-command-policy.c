@@ -2792,11 +2792,13 @@ struct guardian_test_result {
     pid_t supervisor;
     pid_t workload;
     pid_t guardian;
+    pid_t guardian_standby;
     uint32_t owner_waits_for_guardian;
 };
 struct guardian_untrusted_gate {
     char go;
     pid_t guardian_pid;
+    pid_t guardian_pid2;
 };
 struct guardian_untrusted_result {
     int map_result;
@@ -2805,6 +2807,8 @@ struct guardian_untrusted_result {
     int iterator_errno;
     int kill_result;
     int kill_errno;
+    int kill2_result;
+    int kill2_errno;
 };
 
 static int guardian_send_ready(int fd, uint64_t pid_tgid) {
@@ -2819,10 +2823,10 @@ static int guardian_send_ready(int fd, uint64_t pid_tgid) {
 
 static int guardian_send_fds(int fd, const struct guardian_wire_message *m,
                              const int *fds, size_t count) {
-    char control[CMSG_SPACE(sizeof(int) * 6)];
+    char control[CMSG_SPACE(sizeof(int) * 8)];
     struct iovec iov = {.iov_base = (void *)m, .iov_len = sizeof *m};
     struct msghdr msg;
-    if (!count || count > 6) { errno = EINVAL; return -1; }
+    if (!count || count > 8) { errno = EINVAL; return -1;}
     memset(&msg, 0, sizeof msg); memset(control, 0, sizeof control);
     msg.msg_iov = &iov; msg.msg_iovlen = 1;
     msg.msg_control = control; msg.msg_controllen = CMSG_SPACE(sizeof(int) * count);
@@ -2838,7 +2842,7 @@ static int guardian_send_fds(int fd, const struct guardian_wire_message *m,
 
 static int guardian_recv_fds(int fd, struct guardian_wire_message *m,
                              int *fds, size_t count) {
-    char control[CMSG_SPACE(sizeof(int) * 6)];
+    char control[CMSG_SPACE(sizeof(int) * 8)];
     struct iovec iov = {.iov_base = m, .iov_len = sizeof *m};
     struct msghdr msg;
     memset(&msg, 0, sizeof msg); memset(control, 0, sizeof control);
@@ -2858,7 +2862,7 @@ static int guardian_recv_fds(int fd, struct guardian_wire_message *m,
 }
 
 static int guardian_worker_main(void) {
-    int fds[6] = {-1,-1,-1,-1,-1,-1};
+    int fds[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
     const int sock = 3;
     if (arcum_seal_guardian_prepare() != 0 ||
         arcum_seccomp_deny_dangerous() != 0) {
@@ -2870,7 +2874,7 @@ static int guardian_worker_main(void) {
         perror("CP065 Guardian READY"); return 92;
     }
     struct guardian_wire_message handoff;
-    if (guardian_recv_fds(sock, &handoff, fds, 6) != 0 ||
+    if (guardian_recv_fds(sock, &handoff, fds, 8) != 0 ||
         handoff.generation == 0 || handoff.lease_expires_ns == 0) {
         perror("CP065 Guardian FD handoff"); return 93;
     }
@@ -2882,22 +2886,51 @@ static int guardian_worker_main(void) {
     ssize_t n;
     do { n = send(sock, &ack, 1, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
     if (n != 1) return 95;
+    char guardian_mode = 0;
+    do { n = recv(sock, &guardian_mode, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) return 96;
+    if (guardian_mode == 'X') {
+        /* Test-only controlled primary failure. Self-signalling is permitted. */
+        (void)kill(getpid(), SIGKILL);
+        return 97;
+    }
     struct arcum_seal_reap_result reap;
     memset(&reap, 0, sizeof reap);
-    if (arcum_seal_guardian_monitor(fds[0], &reap) != 0) {
-        perror("CP065 Guardian monitor/reaper"); return 96;
+    int monitor_rc = guardian_mode == 'S'
+        ? arcum_seal_guardian_monitor_standby(fds[6], fds[7], &reap)
+        : arcum_seal_guardian_monitor(fds[0], &reap);
+    if (monitor_rc != 0) {
+        perror("CP065 Guardian monitor/reaper"); return 98;
     }
-    if (reap.failed || !reap.matched || reap.matched != reap.signaled) {
-        fprintf(stderr, "FAIL CP065 Guardian stats matched=%llu signaled=%llu failed=%llu\n",
-                (unsigned long long)reap.matched,
+    if (reap.failed || reap.matched != reap.signaled ||
+        (guardian_mode != 'S' && !reap.matched)) {
+        fprintf(stderr, "FAIL CP066 Guardian stats mode=%c matched=%llu signaled=%llu failed=%llu\n",
+                guardian_mode, (unsigned long long)reap.matched,
                 (unsigned long long)reap.signaled,
                 (unsigned long long)reap.failed);
         return 97;
     }
-    printf("PASS CP065 exec-separated Guardian reaped %llu task(s) after owner death\n",
-           (unsigned long long)reap.matched);
-    puts("ZH065_GUARDIAN_REAPER_WORKER_PASS");
-    for (size_t i = 0; i < 6; i++) if (fds[i] >= 0) close(fds[i]);
+    if (guardian_mode == 'P') {
+        char complete = 'D';
+        do { n = write(fds[7], &complete, 1); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) {
+            perror("CP066 primary completion handoff");
+            return 99;
+        }
+    }
+    if (guardian_mode == 'S') {
+        printf("PASS CP066 standby reaper returned cleanly matched=%llu signaled=%llu\n",
+               (unsigned long long)reap.matched,
+               (unsigned long long)reap.signaled);
+        puts("ZH066_GUARDIAN_STANDBY_CLEAN_EXIT");
+    } else {
+        printf("PASS CP065 exec-separated Guardian reaped %llu task(s) after owner death\n",
+               (unsigned long long)reap.matched);
+        puts("ZH065_GUARDIAN_REAPER_WORKER_PASS");
+    }
+    for (size_t i = 0; i < 8; i++) if (fds[i] >= 0) close(fds[i]);
     close(sock);
     return 0;
 }
@@ -2942,10 +2975,12 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
         close(results[0]);
         int gate[2] = {-1,-1}, ready[2] = {-1,-1};
         int outsider_gate[2] = {-1,-1}, outsider_result_pipe[2] = {-1,-1};
-        int guardian_sock=-1, guardian_pidfd=-1, owner_pidfd=-1;
+        int guardian_sock=-1, standby_sock=-1;
+        int guardian_pidfd=-1, standby_pidfd=-1, owner_pidfd=-1;
+        int peer_control[2] = {-1,-1};
         int exported[5] = {-1,-1,-1,-1,-1};
         int outsider_fds[2] = {-1,-1};
-        pid_t supervisor=-1, guardian=-1, outsider=-1;
+        pid_t supervisor=-1, guardian=-1, guardian_standby=-1, outsider=-1;
         if (arcum_seal_selfcheck() != 0 || arcum_seal_init() != 0 ||
             pipe(gate) != 0 || pipe(ready) != 0) {
             perror("CP065 seal init/pipes"); goto owner_fail;
@@ -2963,7 +2998,7 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
             do { child_n = read(outsider_gate[0], &go, sizeof go); }
             while (child_n < 0 && errno == EINTR);
             if (child_n != (ssize_t)sizeof go || go.go != 'G' ||
-                go.guardian_pid <= 0) _exit(111);
+                go.guardian_pid <= 0 || go.guardian_pid2 <= 0) _exit(111);
             struct guardian_untrusted_result untrusted;
             memset(&untrusted, 0, sizeof untrusted);
             uint32_t key = 0, value = 0;
@@ -2985,6 +3020,9 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
             errno = 0;
             untrusted.kill_result = kill(go.guardian_pid, SIGKILL);
             untrusted.kill_errno = errno;
+            errno = 0;
+            untrusted.kill2_result = kill(go.guardian_pid2, SIGKILL);
+            untrusted.kill2_errno = errno;
             do { child_n = write(outsider_result_pipe[1], &untrusted, sizeof untrusted); }
             while (child_n < 0 && errno == EINTR);
             close(outsider_gate[0]); close(outsider_result_pipe[1]);
@@ -3043,31 +3081,50 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
             fprintf(stderr,"CP065 workload start failed n=%zd errno=%d\n",n,errno);
             goto owner_fail;
         }
-        uint64_t guardian_identity=0;
-        if(guardian_launch(&guardian,&guardian_sock,&guardian_identity)!=0) {
-            perror("CP065 exec Guardian launch"); goto owner_fail;
+        uint64_t guardian_identity=0, standby_identity=0;
+        if(guardian_launch(&guardian,&guardian_sock,&guardian_identity)!=0 ||
+           guardian_launch(&guardian_standby,&standby_sock,&standby_identity)!=0) {
+            perror("CP065 exec Guardian pair launch"); goto owner_fail;
         }
         guardian_pidfd=(int)syscall(SYS_pidfd_open,guardian,0);
-        if(guardian_pidfd<0 ||
-           arcum_seal_register_guardian_pidfd(guardian_pidfd,guardian_identity)!=0) {
-            perror("CP065 Guardian registration"); goto owner_fail;
+        standby_pidfd=(int)syscall(SYS_pidfd_open,guardian_standby,0);
+        if(guardian_pidfd<0 || standby_pidfd<0 ||
+           arcum_seal_register_guardian_pidfd_slot(guardian_pidfd,guardian_identity,1)!=0 ||
+           arcum_seal_register_guardian_pidfd_slot(standby_pidfd,standby_identity,2)!=0) {
+            perror("CP065 Guardian pair registration"); goto owner_fail;
+        }
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peer_control) != 0) {
+            perror("CP066 Guardian completion socketpair"); goto owner_fail;
         }
         owner_pidfd=arcum_seal_guardian_export_owner_pidfd();
         if(owner_pidfd<0 || arcum_seal_guardian_export_fds(exported)!=0) {
             perror("CP065 Guardian FD export"); goto owner_fail;
         }
-        int pass_fds[6]={owner_pidfd,exported[0],exported[1],exported[2],exported[3],exported[4]};
+        int primary_fds[8]={owner_pidfd,exported[0],exported[1],exported[2],exported[3],exported[4],standby_pidfd,peer_control[0]};
+        int standby_fds[8]={owner_pidfd,exported[0],exported[1],exported[2],exported[3],exported[4],guardian_pidfd,peer_control[1]};
         struct guardian_wire_message handoff={
             .magic=GUARDIAN_WIRE_MAGIC,.generation=1,.lease_expires_ns=expiry,
         };
-        if(guardian_send_fds(guardian_sock,&handoff,pass_fds,6)!=0) {
-            perror("CP065 Guardian FD handoff"); goto owner_fail;
+        if(guardian_send_fds(guardian_sock,&handoff,primary_fds,8)!=0 ||
+           guardian_send_fds(standby_sock,&handoff,standby_fds,8)!=0) {
+            perror("CP065 Guardian pair FD handoff"); goto owner_fail;
         }
         for(size_t i=0;i<5;i++){close(exported[i]);exported[i]=-1;}
+        close(peer_control[0]); peer_control[0] = -1;
+        close(peer_control[1]); peer_control[1] = -1;
         close(owner_pidfd); owner_pidfd=-1;
-        char ack=0;
+        char ack=0, standby_ack=0;
         do { n=recv(guardian_sock,&ack,1,0); } while(n<0&&errno==EINTR);
-        if(n!=1 || ack!='A') { fprintf(stderr,"CP065 Guardian attach ACK failed\n"); goto owner_fail; }
+        if(n!=1 || ack!='A') { fprintf(stderr,"CP065 primary Guardian attach ACK failed\n"); goto owner_fail; }
+        do { n=recv(standby_sock,&standby_ack,1,0); } while(n<0&&errno==EINTR);
+        if(n!=1 || standby_ack!='A') { fprintf(stderr,"CP065 standby Guardian attach ACK failed\n"); goto owner_fail; }
+        char guardian_mode = 'P', standby_mode = 'S';
+        do { n = send(standby_sock, &standby_mode, 1, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) { perror("CP065 standby Guardian mode handoff"); goto owner_fail; }
+        do { n = send(guardian_sock, &guardian_mode, 1, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) { perror("CP065 primary Guardian mode handoff"); goto owner_fail; }
         if(arcum_seal_arm()!=0 || arcum_seccomp_deny_dangerous()!=0) {
             perror("CP065 ARM/owner seccomp"); goto owner_fail;
         }
@@ -3089,9 +3146,20 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
                     owner_pidfd_guardian_kill, owner_pidfd_guardian_kill_errno);
             goto owner_fail;
         }
-        puts("PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against registered Guardian after ARM");
+        errno = 0;
+        if (kill(guardian_standby, SIGKILL) != -1 || errno != EPERM) {
+            fprintf(stderr, "FAIL CP066 broker owner can kill standby Guardian errno=%d\n", errno);
+            goto owner_fail;
+        }
+        errno = 0;
+        if (syscall(SYS_pidfd_send_signal, standby_pidfd, SIGKILL, NULL, 0) != -1 ||
+            errno != EPERM) {
+            fprintf(stderr, "FAIL CP066 broker owner can pidfd-kill standby Guardian errno=%d\n", errno);
+            goto owner_fail;
+        }
+        puts("PASS CP065 broker owner denied SIGKILL and pidfd_send_signal against both registered Guardians after ARM");
         struct guardian_untrusted_gate outsider_go = {
-            .go = 'G', .guardian_pid = guardian,
+            .go = 'G', .guardian_pid = guardian, .guardian_pid2 = guardian_standby,
         };
         do { n = write(outsider_gate[1], &outsider_go, sizeof outsider_go); }
         while (n < 0 && errno == EINTR);
@@ -3108,23 +3176,27 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
             !WIFEXITED(outsider_status) || WEXITSTATUS(outsider_status) != 0 ||
             untrusted.map_result != -1 || untrusted.map_errno != EPERM ||
             untrusted.iterator_result != -1 || untrusted.iterator_errno != EPERM ||
-            untrusted.kill_result != -1 || untrusted.kill_errno != EPERM) {
+            untrusted.kill_result != -1 || untrusted.kill_errno != EPERM ||
+            untrusted.kill2_result != -1 || untrusted.kill2_errno != EPERM) {
             fprintf(stderr, "FAIL CP065 outsider authority map=%d/%d iter=%d/%d guardian-kill=%d/%d wait=%d status=%d\n",
                     untrusted.map_result, untrusted.map_errno,
                     untrusted.iterator_result, untrusted.iterator_errno,
                     untrusted.kill_result, untrusted.kill_errno,
                     outsider_wait, outsider_status);
+            fprintf(stderr, "CP066 standby kill=%d/%d\n",
+                    untrusted.kill2_result, untrusted.kill2_errno);
             goto owner_fail;
         }
-        puts("PASS CP065 unrelated process denied BPF lookup, iterator creation and Guardian SIGKILL after ARM");
+        puts("PASS CP065 unrelated process denied BPF lookup, iterator creation and SIGKILL against both Guardians after ARM");
 
         struct guardian_test_result report={
-            .owner=getpid(),.supervisor=supervisor,.workload=workload,.guardian=guardian,
+            .owner=getpid(),.supervisor=supervisor,.workload=workload,
+            .guardian=guardian,.guardian_standby=guardian_standby,
             .owner_waits_for_guardian = wait_for_lease_expiry ? 1U : 0U,
         };
         do { n=write(results[1],&report,sizeof report); } while(n<0&&errno==EINTR);
         if(n!=(ssize_t)sizeof report) _exit(107);
-        close(guardian_sock); close(guardian_pidfd); close(results[1]);
+        close(guardian_sock); close(standby_sock); close(guardian_pidfd); close(standby_pidfd); close(results[1]);
         if (wait_for_lease_expiry) {
             int guardian_status = 0;
             pid_t guardian_wait;
@@ -3133,6 +3205,11 @@ static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
             if (guardian_wait != guardian || !WIFEXITED(guardian_status) ||
                 WEXITSTATUS(guardian_status) != 0)
                 _exit(109);
+            do { guardian_wait = waitpid(guardian_standby, &guardian_status, 0); }
+            while (guardian_wait < 0 && errno == EINTR);
+            if (guardian_wait != guardian_standby || !WIFEXITED(guardian_status) ||
+                WEXITSTATUS(guardian_status) != 0)
+                _exit(110);
         }
         _exit(0);
 
@@ -3146,12 +3223,18 @@ owner_fail:
         if (outsider_result_pipe[0] >= 0) close(outsider_result_pipe[0]);
         if (outsider_result_pipe[1] >= 0) close(outsider_result_pipe[1]);
         if (guardian_sock >= 0) close(guardian_sock);
-        if(guardian_pidfd>=0) close(guardian_pidfd);
+        if (standby_sock >= 0) close(standby_sock);
+        if (peer_control[0] >= 0) close(peer_control[0]);
+        if (peer_control[1] >= 0) close(peer_control[1]);
+        if (guardian_pidfd >= 0) close(guardian_pidfd);
+        if (standby_pidfd >= 0) close(standby_pidfd);
+        if(standby_pidfd>=0) close(standby_pidfd);
         if(owner_pidfd>=0) close(owner_pidfd);
         for(size_t i=0;i<5;i++) if(exported[i]>=0) close(exported[i]);
         for(size_t i=0;i<2;i++) if(outsider_fds[i]>=0) close(outsider_fds[i]);
         if (supervisor > 0) (void)kill(supervisor, SIGKILL);
         if (guardian > 0) (void)kill(guardian, SIGKILL);
+        if (guardian_standby > 0) (void)kill(guardian_standby, SIGKILL);
         if (outsider > 0) (void)kill(outsider, SIGKILL);
         _exit(108);
     }
@@ -3171,7 +3254,11 @@ owner_fail:
     if (!report.owner_waits_for_guardian) {
         do { waited=waitpid(report.guardian,&status,0); } while(waited<0&&errno==EINTR);
         if(waited!=report.guardian || !WIFEXITED(status) || WEXITSTATUS(status)!=0) {
-            fprintf(stderr,"FAIL CP065 Guardian exit status=%d errno=%d\n",status,errno); return 1;
+            fprintf(stderr,"FAIL CP065 primary Guardian exit status=%d errno=%d\n",status,errno); return 1;
+        }
+        do { waited=waitpid(report.guardian_standby,&status,0); } while(waited<0&&errno==EINTR);
+        if(waited!=report.guardian_standby || !WIFEXITED(status) || WEXITSTATUS(status)!=0) {
+            fprintf(stderr,"FAIL CP065 standby Guardian exit status=%d errno=%d\n",status,errno); return 1;
         }
     }
     do { waited=waitpid(report.supervisor,&status,0); } while(waited<0&&errno==EINTR);
@@ -3193,6 +3280,294 @@ owner_fail:
 }
 
 
+
+struct guardian_failover_result {
+    pid_t owner;
+    pid_t supervisor;
+    pid_t workload;
+    pid_t primary;
+    pid_t standby;
+};
+
+static int guardian_primary_crash_failover_guest_test(void) {
+    int results[2] = {-1, -1};
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 ||
+        pipe(results) != 0) {
+        perror("CP066 subreaper/results");
+        return 1;
+    }
+    pid_t owner = fork();
+    if (owner < 0) {
+        perror("CP066 owner fork");
+        return 1;
+    }
+    if (owner == 0) {
+        close(results[0]);
+        int gate[2] = {-1, -1}, ready[2] = {-1, -1};
+        int primary_socket = -1, standby_socket = -1;
+        int primary_pidfd = -1, standby_pidfd = -1, owner_pidfd = -1;
+        int peer_control[2] = {-1, -1};
+        int exported[5] = {-1, -1, -1, -1, -1};
+        pid_t supervisor = -1, primary = -1, standby = -1;
+        if (arcum_seal_selfcheck() != 0 || arcum_seal_init() != 0 ||
+            pipe(gate) != 0 || pipe(ready) != 0) {
+            perror("CP066 init/pipes");
+            goto fail;
+        }
+        supervisor = fork();
+        if (supervisor < 0) {
+            perror("CP066 supervisor fork");
+            goto fail;
+        }
+        if (supervisor == 0) {
+            close(gate[1]);
+            close(ready[0]);
+            uint64_t expiry = 0;
+            ssize_t n;
+            do { n = read(gate[0], &expiry, sizeof expiry); }
+            while (n < 0 && errno == EINTR);
+            close(gate[0]);
+            if (n != (ssize_t)sizeof expiry || expiry == 0)
+                _exit(120);
+            pid_t workload = fork();
+            if (workload < 0) _exit(121);
+            if (workload == 0) {
+                close(ready[1]);
+                for (;;) pause();
+            }
+            do { n = write(ready[1], &workload, sizeof workload); }
+            while (n < 0 && errno == EINTR);
+            close(ready[1]);
+            if (n != (ssize_t)sizeof workload) _exit(122);
+            for (;;) pause();
+        }
+        int supervisor_pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+        if (supervisor_pidfd < 0 ||
+            arcum_seal_add_pidfd(supervisor_pidfd) != 0) {
+            perror("CP066 supervisor enroll");
+            if (supervisor_pidfd >= 0) close(supervisor_pidfd);
+            goto fail;
+        }
+        close(supervisor_pidfd);
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+            goto fail;
+        uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                          (uint64_t)now.tv_nsec;
+        const uint64_t ttl_ns = UINT64_C(12000000000);
+        if (now_ns > UINT64_MAX - ttl_ns) {
+            errno = EOVERFLOW;
+            goto fail;
+        }
+        uint64_t expiry = now_ns + ttl_ns;
+        uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                           (uint32_t)supervisor;
+        uint8_t proof[32];
+        memset(proof, 0x66, sizeof proof);
+        if (arcum_seal_authorize_supervisor(subject, 1, expiry, proof) != 0) {
+            explicit_bzero(proof, sizeof proof);
+            perror("CP066 supervisor authorization");
+            goto fail;
+        }
+        explicit_bzero(proof, sizeof proof);
+        ssize_t n;
+        do { n = write(gate[1], &expiry, sizeof expiry); }
+        while (n < 0 && errno == EINTR);
+        close(gate[1]); gate[1] = -1;
+        pid_t workload = -1;
+        do { n = read(ready[0], &workload, sizeof workload); }
+        while (n < 0 && errno == EINTR);
+        close(ready[0]); ready[0] = -1;
+        if (n != (ssize_t)sizeof workload || workload <= 0) {
+            fprintf(stderr, "CP066 workload startup failed errno=%d\n", errno);
+            goto fail;
+        }
+
+        uint64_t primary_identity = 0, standby_identity = 0;
+        if (guardian_launch(&primary, &primary_socket, &primary_identity) != 0 ||
+            guardian_launch(&standby, &standby_socket, &standby_identity) != 0) {
+            perror("CP066 launch two exec Guardians");
+            goto fail;
+        }
+        primary_pidfd = (int)syscall(SYS_pidfd_open, primary, 0);
+        standby_pidfd = (int)syscall(SYS_pidfd_open, standby, 0);
+        if (primary_pidfd < 0 || standby_pidfd < 0 ||
+            arcum_seal_register_guardian_pidfd_slot(primary_pidfd,
+                                                     primary_identity, 1) != 0 ||
+            arcum_seal_register_guardian_pidfd_slot(standby_pidfd,
+                                                     standby_identity, 2) != 0) {
+            perror("CP066 register Guardian slots");
+            goto fail;
+        }
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peer_control) != 0) {
+            perror("CP066 failover completion socketpair"); goto fail;
+        }
+        owner_pidfd = arcum_seal_guardian_export_owner_pidfd();
+        if (owner_pidfd < 0 || arcum_seal_guardian_export_fds(exported) != 0) {
+            perror("CP066 export owner/reaper descriptors");
+            goto fail;
+        }
+        struct guardian_wire_message handoff = {
+            .magic = GUARDIAN_WIRE_MAGIC,
+            .generation = 1,
+            .lease_expires_ns = expiry,
+        };
+        int primary_fds[8] = {
+            owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+            exported[4], standby_pidfd, peer_control[0]
+        };
+        int standby_fds[8] = {
+            owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+            exported[4], primary_pidfd, peer_control[1]
+        };
+        if (guardian_send_fds(primary_socket, &handoff, primary_fds, 8) != 0 ||
+            guardian_send_fds(standby_socket, &handoff, standby_fds, 8) != 0) {
+            perror("CP066 pass Guardian FDs");
+            goto fail;
+        }
+        for (size_t i = 0; i < 5; i++) {
+            close(exported[i]);
+            exported[i] = -1;
+        }
+        close(peer_control[0]); peer_control[0] = -1;
+        close(peer_control[1]); peer_control[1] = -1;
+        close(owner_pidfd); owner_pidfd = -1;
+        char primary_ack = 0, standby_ack = 0;
+        do { n = recv(primary_socket, &primary_ack, 1, 0); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1 || primary_ack != 'A') {
+            fprintf(stderr, "CP066 primary attach ACK failed\n");
+            goto fail;
+        }
+        do { n = recv(standby_socket, &standby_ack, 1, 0); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1 || standby_ack != 'A') {
+            fprintf(stderr, "CP066 standby attach ACK failed\n");
+            goto fail;
+        }
+        if (arcum_seal_arm() != 0 || arcum_seccomp_deny_dangerous() != 0) {
+            perror("CP066 dual Guardian ARM/seccomp");
+            goto fail;
+        }
+        errno = 0;
+        if (kill(primary, SIGKILL) != -1 || errno != EPERM) {
+            fprintf(stderr, "FAIL CP066 broker owner killed primary Guardian errno=%d\n", errno);
+            goto fail;
+        }
+        errno = 0;
+        if (kill(standby, SIGKILL) != -1 || errno != EPERM) {
+            fprintf(stderr, "FAIL CP066 broker owner killed standby Guardian errno=%d\n", errno);
+            goto fail;
+        }
+        errno = 0;
+        if (syscall(SYS_pidfd_send_signal, primary_pidfd, SIGKILL, NULL, 0) != -1 ||
+            errno != EPERM) {
+            fprintf(stderr, "FAIL CP066 broker owner pidfd-killed primary Guardian errno=%d\n", errno);
+            goto fail;
+        }
+        errno = 0;
+        if (syscall(SYS_pidfd_send_signal, standby_pidfd, SIGKILL, NULL, 0) != -1 ||
+            errno != EPERM) {
+            fprintf(stderr, "FAIL CP066 broker owner pidfd-killed standby Guardian errno=%d\n", errno);
+            goto fail;
+        }
+        puts("PASS CP066 broker owner cannot kill either Guardian by PID or pidfd");
+        char standby_mode = 'S', primary_mode = 'X';
+        do { n = send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) goto fail;
+        do { n = send(primary_socket, &primary_mode, 1, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) goto fail;
+
+        struct guardian_failover_result report = {
+            .owner = getpid(),
+            .supervisor = supervisor,
+            .workload = workload,
+            .primary = primary,
+            .standby = standby,
+        };
+        do { n = write(results[1], &report, sizeof report); }
+        while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof report) _exit(123);
+        close(primary_socket); close(standby_socket);
+        close(primary_pidfd); close(standby_pidfd);
+        close(results[1]);
+        _exit(0);
+
+fail:
+        if (gate[0] >= 0) close(gate[0]);
+        if (gate[1] >= 0) close(gate[1]);
+        if (ready[0] >= 0) close(ready[0]);
+        if (ready[1] >= 0) close(ready[1]);
+        if (primary_socket >= 0) close(primary_socket);
+        if (standby_socket >= 0) close(standby_socket);
+        if (peer_control[0] >= 0) close(peer_control[0]);
+        if (peer_control[1] >= 0) close(peer_control[1]);
+        if (primary_pidfd >= 0) close(primary_pidfd);
+        if (standby_pidfd >= 0) close(standby_pidfd);
+        if (owner_pidfd >= 0) close(owner_pidfd);
+        for (size_t i = 0; i < 5; i++) if (exported[i] >= 0) close(exported[i]);
+        if (supervisor > 0) (void)kill(supervisor, SIGKILL);
+        if (primary > 0) (void)kill(primary, SIGKILL);
+        if (standby > 0) (void)kill(standby, SIGKILL);
+        _exit(124);
+    }
+
+    close(results[1]);
+    struct guardian_failover_result report;
+    ssize_t got;
+    do { got = read(results[0], &report, sizeof report); }
+    while (got < 0 && errno == EINTR);
+    close(results[0]);
+    int status = 0;
+    if (got != (ssize_t)sizeof report ||
+        waitpid(owner, &status, 0) != owner ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL CP066 owner setup status=%d errno=%d\n", status, errno);
+        return 1;
+    }
+    puts("PASS CP066 both Guardians registered in frozen slots before ARM");
+
+    pid_t waited;
+    do { waited = waitpid(report.primary, &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    if (waited != report.primary || !WIFSIGNALED(status) ||
+        WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP066 primary Guardian did not crash status=%d\n", status);
+        return 1;
+    }
+    puts("PASS CP066 primary Guardian self-crashed after ARM");
+
+    do { waited = waitpid(report.standby, &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    if (waited != report.standby || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL CP066 standby Guardian failover status=%d errno=%d\n",
+                status, errno);
+        return 1;
+    }
+
+    do { waited = waitpid(report.supervisor, &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    if (waited != report.supervisor || !WIFSIGNALED(status) ||
+        WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP066 supervisor not reaped status=%d\n", status);
+        return 1;
+    }
+    do { waited = waitpid(report.workload, &status, 0); }
+    while (waited < 0 && errno == EINTR);
+    if (waited != report.workload || !WIFSIGNALED(status) ||
+        WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP066 workload not reaped status=%d\n", status);
+        return 1;
+    }
+    puts("PASS CP066 standby Guardian detected primary pidfd death and reaped both protected members");
+    puts("ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS");
+    return 0;
+}
+
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && strcmp(argv[1], "--guardian-worker") == 0)
@@ -3207,6 +3582,8 @@ int main(int argc, char **argv) {
     }
     puts("PASS production seal selfcheck: BTF offsets, ptrace/kill/BPF-command branches, socket-filter and frozen-map checks");
 
+    if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-failover") == 0)
+        return guardian_primary_crash_failover_guest_test();
     if (argc > 1 && strcmp(argv[1], "--guardian-owner-death") == 0)
         return guardian_owner_death_guest_test(0);
     if (argc > 1 && strcmp(argv[1], "--guardian-lease-expiry") == 0)
