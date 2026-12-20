@@ -3,6 +3,7 @@
 Date: 2026-12-20
 Active engineering branch: `work/cp064-owner-death-boundary`
 CP-063 parent: `8f8954a9b441b9a3481560a9e591c2ca9e17199d`
+CP-064 negative-qualification commit: `e208fcb69791ad61510d7d55ce7e72ce701d01ae`.
 
 ## Result — blocker reproduced
 
