@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_RESTORED_REQUESTS: usize = 1024;
+/// Each recovered installation needs a separate confirmed history.
+pub const MAX_RECOVERED_INSTALLATIONS: usize = 1024;
 const PER_CLIENT_LIMIT: usize = 32;
 const PER_TENANT_LIMIT: usize = 64;
 const MAX_LIFETIME: Duration = Duration::from_secs(60);
@@ -481,7 +483,7 @@ impl NativeQueue {
     ) -> Result<Self, RequestHistoryError> {
         let mut queue = Self::new(host, capacity);
         for (index, history) in histories.into_iter().enumerate() {
-            if index >= MAX_RESTORED_REQUESTS {
+            if index >= MAX_RECOVERED_INSTALLATIONS {
                 return Err(RequestHistoryError::LimitReached);
             }
             queue

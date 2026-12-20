@@ -11,7 +11,9 @@ use crate::bootstrap::{AppVerifier, BootstrapError, Manifest, RegistrationView};
 use crate::local_runtime::LocalRuntime;
 use crate::native_host::{HostCapacity, NativeHost};
 use crate::recovery::{RecoveryAction, RecoveryPlan, RecoveryPublication, TaskKey};
-use crate::tasks::{ConfirmedRequestHistory, NativeTaskJournal, RequestHistoryError};
+use crate::tasks::{
+    ConfirmedRequestHistory, MAX_RECOVERED_INSTALLATIONS, NativeTaskJournal, RequestHistoryError,
+};
 
 pub const MAX_HOST_CONFIG_BYTES: usize = 256;
 
@@ -194,6 +196,13 @@ pub fn prepare_recovered_host_for_apps<'trust>(
 ) -> Result<LocalRuntime<'trust>, RecoveredHostError> {
     if apps.is_empty() {
         return Err(RecoveredHostError::EmptyInstallations);
+    }
+    // A configured set that cannot fit in recovery is rejected before
+    // building the uniqueness index or reading any durable history.
+    if apps.len() > MAX_RECOVERED_INSTALLATIONS {
+        return Err(RecoveredHostError::History(
+            RequestHistoryError::LimitReached,
+        ));
     }
     let mut unique = BTreeSet::new();
     for app in apps {

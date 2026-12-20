@@ -610,6 +610,20 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
         expected: &second,
     };
     authority.verify_calls.set(0);
+    let over_limit: Vec<_> = (0..=mini_horizon_v2::tasks::MAX_RECOVERED_INSTALLATIONS)
+        .map(|_| first_app())
+        .collect();
+    assert!(matches!(
+        prepare_recovered_host_for_apps(
+            config,
+            input(),
+            std::iter::from_fn(|| panic!("oversized startup must not read history")),
+            &over_limit,
+        ),
+        Err(RecoveredHostError::History(
+            mini_horizon_v2::tasks::RequestHistoryError::LimitReached
+        ))
+    ));
     assert!(matches!(
         prepare_recovered_host_for_apps(config, input(), [], &[]),
         Err(RecoveredHostError::EmptyInstallations)
