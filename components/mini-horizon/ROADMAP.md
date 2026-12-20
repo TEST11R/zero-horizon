@@ -4,25 +4,25 @@ All entries begin as **design work**. A milestone becomes implemented only after
 
 | ID | Milestone | Exit evidence | State |
 |---|---|---|---|
-| V2-001 | Architecture and component map | Reviewed architecture, migration map, trust boundaries | Documentation baseline created |
-| V2-002 | Contract and naming ADRs | Frozen descriptor, provider, binding and task contracts | Open |
-| V2-002E | Extensibility contract freeze | Signed package model, isolated provider boundary, lifecycle, compatibility and no-core-rebuild acceptance plan | Design specification committed; review/freeze open |
-| V2-002W | Workforce catalogue and Horizon lease contract | Native host reservations and a remote-only Horizon workforce projection; assignment reconciliation; separate workforce and task leases; source-aware scheduling and denial tests | Design specification committed; review/freeze open |
-| V2-003 | Capability registry | CRUD, signatures, revisions, tenancy and stale-update tests | Open |
-| V2-004 | Provider lifecycle | Start/health/drain/stop/upgrade/revoke state-machine tests | Open |
-| V2-005 | Binding and grant model | App/tenant scoped bindings; AMF authorization; revocation tests | Open |
-| V2-006 | Dependency resolver | Deterministic DAG, semver constraints, cycle/conflict tests | Open |
-| V2-007 | Async execution core | Submit/observe/result/cancel, idempotency, deadlines and quotas | Open |
-| V2-008 | Application manifest | Signed manifest validation and policy request handling | Open |
-| V2-009 | Application bootstrapper | Idempotent resolve/provision/bind/readiness/rollback tests | Open |
-| V2-010 | Persistence and recovery | SSDB-backed restart, crash, torn-write and replay evidence | Blocked on SSDB qualification |
-| V2-011 | Isolated provider host | IPC, OS limits, process crash and tenant isolation tests | Open |
-| V2-012 | Core adapter integration | Auth, AMF, SSDB, ANP and ZERO contract/integration evidence | Individually gated |
-| V2-013 | Terminal V4 pilot | Real app attaches and consumes approved capabilities | Open |
-| V2-014 | Multi-host federation | Independent two-host qualification and adversarial tests | Blocked on ANP and host qualification |
-| V2-015 | Release and operations | Signed install/update/rollback, observability and runbooks | Open |
-| V2-016 | Multi-runtime Client App Template and generator | Shared app manifest and pre-auth config; Rust and Python generation; preserve stable app IDs; validate auth realms, tenant binding, secret references, cookies and generated projects | Rust/Python template and config-loader slice implemented; Python V2 transport and generic invocation remain open |
-| V2-017 | Capability-gap acquisition | Authenticated proposal, deduplication, reviewed contract, provider build/qualification, signed registration, controlled enablement, app-scoped grants and consumer notification | Lifecycle specified; end-to-end implementation open |
+| V2-001 | Architecture and component map | Reviewed architecture, migration map, trust boundaries | Architecture map and migration map exist; workspace baseline is present. |
+| V2-002 | Contract and naming ADRs | Frozen descriptor, provider, binding and task contracts | PARTIAL — contracts/docs exist; formal naming, wire-contract review and freeze remain open. |
+| V2-002E | Extensibility contract freeze | Signed package model, isolated provider boundary, lifecycle, compatibility and no-core-rebuild acceptance plan | PARTIAL — extensibility design and acceptance requirements exist; review/freeze and a real no-core-rebuild provider lifecycle remain open. |
+| V2-002W | Workforce catalogue and Horizon lease contract | Native host reservations and a remote-only Horizon workforce projection; assignment reconciliation; separate workforce and task leases; source-aware scheduling and denial tests | DESIGN ONLY / EXTERNAL — workforce boundary is documented; Horizon H07/Auth/AMF/ANP adapter is not implemented and is optional for native-host pilot. |
+| V2-003 | Capability registry | CRUD, signatures, revisions, tenancy and stale-update tests | PARTIAL — in-memory scoped registry, index, revisions and stale-update tests exist; canonical persistent/signed registry and authority integration remain open. |
+| V2-004 | Provider lifecycle | Start/health/drain/stop/upgrade/revoke state-machine tests | PARTIAL — package verification/quarantine, health channels and qualification-generation fences exist; production provider activation, supervised child custody and full external lifecycle remain open. |
+| V2-005 | Binding and grant model | App/tenant scoped bindings; AMF authorization; revocation tests | PARTIAL — app-scoped bindings/proof checks exist in-process; canonical Auth/AMF grants, revocation and destination recheck remain open. |
+| V2-006 | Dependency resolver | Deterministic DAG, semver constraints, cycle/conflict tests | PARTIAL — deterministic capability planning/dependency logic exists; complete qualified provider resolution and lifecycle integration remain open. |
+| V2-007 | Async execution core | Submit/observe/result/cancel, idempotency, deadlines and quotas | PARTIAL — native in-memory async tasks, quotas, deadlines, progress, cancellation and stale completion fencing exist; process/remote provider execution and durable result recovery remain open. |
+| V2-008 | Application manifest | Signed manifest validation and policy request handling | PARTIAL — app/provider manifest and package verification foundations exist; production publisher enrollment and complete signed release/authority chain remain open. |
+| V2-009 | Application bootstrapper | Idempotent resolve/provision/bind/readiness/rollback tests | PARTIAL — bootstrap planning and host-startup/recovery checks exist; managed service provisioning, activation and rollback against qualified services remain open. |
+| V2-010 | Persistence and recovery | SSDB-backed restart, crash, torn-write and replay evidence | BLOCKED — file-backed adapter and disposable SSDB tests exist; canonical installed service, insert-only recovery witness custody, managed restart/restore and authenticated V2 reconnect remain unqualified. |
+| V2-011 | Isolated provider host | IPC, OS limits, process crash and tenant isolation tests | PARTIAL — Bubblewrap/isolated-peer fixtures passed on disposable local Linux; production supervised provider activation, crash/restart custody and designated-host isolation remain open. |
+| V2-012 | Core adapter integration | Auth, AMF, SSDB, ANP and ZERO contract/integration evidence | BLOCKED / INDIVIDUAL GATES — canonical Auth, AMF and SSDB integrations are not accepted; ANP and Zero interfaces wait on their own gates. |
+| V2-013 | Terminal V4 pilot | Real app attaches and consumes approved capabilities | BLOCKED — no live Terminal V4 pilot; installed identity, publisher/release, Ship/device FileRead grant, qualified provider/SSDB and independently closed cross-host read required. |
+| V2-014 | Multi-host federation | Independent two-host qualification and adversarial tests | BLOCKED — ANP, remote-workforce authority and independent multi-host/host qualification required; not a native-host first-pilot gate. |
+| V2-015 | Release and operations | Signed install/update/rollback, observability and runbooks | PLANNED — signed install/update/rollback, off-host backup/restore, observability, runbooks and production rollout not accepted. |
+| V2-016 | Multi-runtime Client App Template and generator | Shared app manifest and pre-auth config; Rust and Python generation; preserve stable app IDs; validate auth realms, tenant binding, secret references, cookies and generated projects | PARTIAL — V2-owned Rust/Python generator and pre-auth config exist; Python transport and general typed capability invocation remain open. |
+| V2-017 | Capability-gap acquisition | Authenticated proposal, deduplication, reviewed contract, provider build/qualification, signed registration, controlled enablement, app-scoped grants and consumer notification | DESIGN ONLY — capability-gap proposal/review/acquisition/qualification lifecycle is specified; end-to-end implementation remains open. |
 
 ## Recommended implementation order
 

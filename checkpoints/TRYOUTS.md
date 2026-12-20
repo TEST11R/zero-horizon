@@ -798,3 +798,11 @@ A test execution and a security result are different claims. A missing prerequis
 - Shared checkout \`/data/zero-horizon\` fast-forwarded to integration HEAD 2f2578b7e1651e9da378d7a10519dd7579742716, tree 3a64e5c7fba3bc9d802f8d54999cd9362d2a9b2f; worktree clean.
 - \`main\` remains at d8f43d5f00157c16cd6628e6dc52bdfe824e0c47, tree 377d168314969a819d2d204f969b22785f1a7229.
 - Integration completeness does not close the remaining production security gates, especially dynamic BPF TASK_STORAGE lease revocation, trusted anti-rollback, physical power-loss and production outer-runtime qualification.
+
+## ZH-T067 — current merged-workspace replan and validation — 2026-12-20
+
+- Re-read the merged MILESTONES register, current Zero Core security contracts, ADR-0001, Mini Horizon V2 roadmap, V2 pilot/release acceptance and current component source.
+- Re-ran components/mini-horizon/ci/check.sh on the merged workspace with Rust/Cargo 1.85.0: 151 Rust tests passed, 1 ignored; 12 template tests and 8 SSDB restart-evidence verifier tests passed; format, strict Clippy and optimized locked offline release passed.
+- Confirmed Zero Core CP-047 implementation/evidence remains the latest security source slice: all build/portable tests and x86 compile passed; 3/3 fresh AArch64 QEMU TCG LOCK boots pass. CP-048/049 changes are documentation/status only.
+- Reconciled prior provider and SSDB evidence: Bubblewrap/isolated-peer and disposable live SSDB fixture passes exist on eligible local Linux; this does not close production provider activation, designated-host confinement, canonical witness custody or managed V2/SSDB restart.
+- Updated top-level remaining-work plan and milestone states. ZH-015 remains PARTIAL; ZH-004 is BLOCKED; ADR-0001 remains PROPOSED. No source-security milestone was closed.

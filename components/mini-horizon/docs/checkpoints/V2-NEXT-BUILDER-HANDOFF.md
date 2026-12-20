@@ -1,5 +1,7 @@
 # Mini Horizon V2: continuation prompt for the next builder
 
+> **Current workspace status (2026-12-20):** This file is an accumulating historical build handoff. For the merged Zero-Horizon/Mini Horizon V2 remaining-work assessment, current validation snapshot and dependency order, use the top-level [Remaining Work and Acceptance Plan](../../../../docs/REMAINING-WORK-PLAN.md).
+
 For what counts as a first live pilot versus release of both products, start with [Pilot and release acceptance](V2-PILOT-AND-RELEASE-ACCEPTANCE.md).
 
 Read [the active build directive](V2-CONTINUOUS-BUILD-BUILDER-PROMPT.md)
