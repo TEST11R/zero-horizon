@@ -6,7 +6,7 @@ Landing branch: `integration/mini-horizon-v2-import` (unchanged)
 Active work branch: `work/cp059-bounded-group-inventory`
 CP-057: `63718648f34017c9e45e6c374755e4b38d171341`
 CP-058: `0c341e043a9a4301caab6528b017730e82f7594b`
-CP-059 engineering commit: pending at checkpoint write.
+CP-059: `c7991654855f60eee31ae0b9f2b775959edc06bc`
 
 ## CP-059 implementation
 
