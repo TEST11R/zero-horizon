@@ -230,3 +230,113 @@ impl LaunchReadback for LinuxRelay<'_> {
         Some(self.launch.clone())
     }
 }
+
+/// Host-side supervisor only. Consume one bounded frame from the exclusive
+/// channel for this exact live handle and launch. Never wait past deadline.
+pub trait PilotSupervisor: LaunchCustody {
+    fn take_request(
+        &self,
+        process: BorrowedFd<'_>,
+        instance: NonZeroU64,
+        deadline: Instant,
+    ) -> Option<super::CheckedAddRequest>;
+}
+
+use crate::host_startup::{
+    HostStartupConfig, ManagedInstallations, RecoveredAppInput, RecoveredHostError,
+    RecoveredHostInputs,
+};
+use crate::install_approval::{ControllerImages, ControllerInstalledPins};
+use crate::tasks::{ConfirmedRequestHistory, RequestHistoryError};
+
+pub struct NativePilot<'host, 'trust, S> {
+    supervisor: &'host S,
+    runtime: &'host mut LocalRuntime<'trust>,
+    images: &'host ControllerImages<'host>,
+}
+
+impl ControllerImages<'_> {
+    /// One recovered runtime for the lifetime of the trusted supervisor.
+    /// All connections use the same installation and recovery authorities.
+    pub fn with_native_pilot<R, S: PilotSupervisor>(
+        &self,
+        config: HostStartupConfig,
+        trusted: RecoveredHostInputs<'_>,
+        apps: &[RecoveredAppInput<'_>],
+        history: impl FnMut(&RegistrationView) -> Result<ConfirmedRequestHistory, RequestHistoryError>,
+        supervisor: &S,
+        supervise: impl FnOnce(NativePilot<'_, '_, S>) -> R,
+    ) -> Result<R, RecoveredHostError> {
+        ManagedInstallations {
+            controller: ControllerInstalledPins::new(self.controller, self.recovery),
+            native: self.native,
+        }
+        .with_host(config, trusted, apps, history, |runtime| {
+            supervise(NativePilot {
+                supervisor,
+                runtime,
+                images: self,
+            })
+        })
+    }
+}
+
+#[derive(Debug)]
+pub enum PilotFailure {
+    Handoff,
+    Submission(PilotSubmissionError),
+    Delivery(super::linux_peer::PilotDeliveryError),
+    Channel(super::linux_client::PilotClientError),
+}
+
+impl<S: PilotSupervisor> NativePilot<'_, '_, S> {
+    /// Trusted catalogue and provider observations only, never app input.
+    pub fn configure(
+        &mut self,
+    ) -> (
+        &mut crate::registry::Catalogues,
+        &mut crate::bindings::BindingManager,
+    ) {
+        self.runtime.configure()
+    }
+
+    /// The supervisor keeps exclusive child custody and selects the target.
+    /// Return the response only to that supervisor. Failure never means retry.
+    pub fn serve_one(
+        &mut self,
+        child: &mut Child,
+        target: RecoveredPilotTarget<'_>,
+    ) -> Result<super::CheckedAddReply, PilotFailure> {
+        let app = RecoveredAppInput {
+            manifest: target.app.manifest,
+            evidence: target.app.evidence,
+            expected: target.app.expected,
+        };
+        let (relay, stream) = LinuxRelay::open(
+            child,
+            self.runtime,
+            app,
+            self.images,
+            self.supervisor,
+            target.deadline,
+        )
+        .ok_or(PilotFailure::Handoff)?;
+        let deadline = *relay
+            .expires
+            .try_lock()
+            .map_err(|_| PilotFailure::Handoff)?;
+        let request = self
+            .supervisor
+            .take_request(relay.process.as_fd(), relay.launch.instance, deadline)
+            .ok_or(PilotFailure::Handoff)?;
+        let reply =
+            super::linux_client::send_checked_add(stream, relay.launch.peer, request, deadline)
+                .map_err(PilotFailure::Channel)?;
+        relay
+            .admit(self.runtime, target)
+            .map_err(PilotFailure::Submission)?
+            .complete_and_reply(self.runtime)
+            .map_err(PilotFailure::Delivery)?;
+        reply.receive().map_err(PilotFailure::Channel)
+    }
+}

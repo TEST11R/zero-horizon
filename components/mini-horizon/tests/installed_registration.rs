@@ -802,6 +802,8 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     "revoked",
                     "disconnected",
                     "replaced",
+                    "linux-managed",
+                    "linux-managed-withdraw",
                     "linux-instance",
                     "linux-image",
                     "linux-expired",
@@ -910,6 +912,103 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             scenario,
                         );
                         let until = Instant::now() + Duration::from_secs(5);
+                        if scenario.starts_with("linux-managed") {
+                            use mini_horizon_v2::host_request::linux_relay::{
+                                PilotFailure, PilotSupervisor,
+                            };
+                            use mini_horizon_v2::install_approval::ControllerImages;
+                            let store = pilot_store::Store::new(first.clone(), until);
+                            struct Owner<'a>(
+                                &'a Records,
+                                &'a pilot_store::Store,
+                                std::sync::Mutex<Option<CheckedAddRequest>>,
+                            );
+                            impl LaunchCustody for Owner<'_> {
+                                fn measured(
+                                    &self,
+                                    process: BorrowedFd<'_>,
+                                    end: Instant,
+                                ) -> Option<(InstalledImage, NonZeroU64, Instant)>
+                                {
+                                    self.0.measured(process, end)
+                                }
+                            }
+                            impl PilotSupervisor for Owner<'_> {
+                                fn take_request(
+                                    &self,
+                                    _: BorrowedFd<'_>,
+                                    instance: NonZeroU64,
+                                    _: Instant,
+                                ) -> Option<CheckedAddRequest> {
+                                    assert_eq!(instance, NonZeroU64::MIN);
+                                    if self.0.2 == "linux-managed-withdraw" {
+                                        self.1.withdraw();
+                                    }
+                                    self.2.lock().unwrap().take()
+                                }
+                            }
+                            let mut bytes = [0; CHECKED_ADD_REQUEST_BYTES];
+                            child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
+                            let owner = Owner(
+                                &records,
+                                &store,
+                                std::sync::Mutex::new(Some(
+                                    CheckedAddRequest::decode(&bytes).unwrap(),
+                                )),
+                            );
+                            let images = ControllerImages {
+                                controller: &store,
+                                recovery: &store,
+                                native: &store,
+                            };
+                            let result = images
+                                .with_native_pilot(
+                                    config,
+                                    RecoveredHostInputs {
+                                        journal: &duplex_journal,
+                                        ..input()
+                                    },
+                                    &[first_app()],
+                                    |pin| Ok(history(pin)),
+                                    &owner,
+                                    |mut host| {
+                                        configure_parts(
+                                            host.configure(),
+                                            &first_manifest,
+                                            &first.identity.tenant,
+                                        );
+                                        host.configure()
+                                            .1
+                                            .require_resource(
+                                                &first.identity.tenant,
+                                                &requirement.capability,
+                                                requirement.operations.first().unwrap(),
+                                            )
+                                            .unwrap();
+                                        host.serve_one(
+                                            &mut child,
+                                            RecoveredPilotTarget {
+                                                app: first_app(),
+                                                resource: &first_resource,
+                                                deadline: until,
+                                            },
+                                        )
+                                    },
+                                )
+                                .unwrap();
+                            assert!(owner.2.lock().unwrap().is_none());
+                            let count = if scenario == "linux-managed" {
+                                assert_eq!(result.unwrap().value, 46);
+                                1
+                            } else {
+                                assert!(matches!(result, Err(PilotFailure::Submission(_))));
+                                0
+                            };
+                            assert_eq!(duplex_journal.started.borrow().len(), count);
+                            assert_eq!(duplex_journal.finished.borrow().len(), count);
+                            assert!(child.wait().unwrap().success());
+                            continue;
+                        }
                         assert!(
                             LinuxRelay::open(
                                 &mut child,
@@ -1390,9 +1489,19 @@ fn installed_registration_does_not_grant_operations() {
 }
 
 fn configure_native(runtime: &mut LocalRuntime<'_>, manifest: &Manifest, tenant: &TenantId) {
+    configure_parts(runtime.configure(), manifest, tenant);
+}
+
+fn configure_parts(
+    (cat, bindings): (
+        &mut mini_horizon_v2::registry::Catalogues,
+        &mut mini_horizon_v2::bindings::BindingManager,
+    ),
+    manifest: &Manifest,
+    tenant: &TenantId,
+) {
     let provider = ProviderId::new("arcum.host.native").unwrap();
     let requirement = &manifest.requirements[0];
-    let (cat, bindings) = runtime.configure();
     cat.register_capability(
         tenant,
         CapabilityDescriptor {
@@ -2543,5 +2652,135 @@ fn recovered_host_is_not_returned_while_one_app_approval_is_pending() {
         assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), expected);
         worker.join().unwrap();
         assert_eq!(completed.try_recv(), Err(TryRecvError::Disconnected));
+    }
+}
+
+// In-memory publication and native observations for the SDK child only.
+#[cfg(target_os = "linux")]
+mod pilot_store {
+    use super::*;
+    use mini_horizon_v2::bootstrap::{
+        InstalledPublication, InstalledReadScope, InstalledRowRead, InstalledRowState,
+        NativeInstalledObservation, NativeInstalledReader, ProtectedInstalledPin,
+    };
+    use mini_horizon_v2::install_approval::*;
+    use std::sync::Mutex;
+
+    pub(super) struct Store {
+        app: RegistrationView,
+        row: Mutex<(NonZeroU64, Vec<u8>)>,
+    }
+
+    fn stamp(n: u8) -> InstalledPublication {
+        InstalledPublication {
+            building: [1; 16],
+            rack: [n; 16],
+            epoch: NonZeroU64::MIN,
+            generation: NonZeroU64::MIN,
+        }
+    }
+    impl Store {
+        pub(super) fn new(app: RegistrationView, end: Instant) -> Self {
+            let store = Self {
+                app,
+                row: Mutex::new((NonZeroU64::MIN, vec![])),
+            };
+            assert!(matches!(
+                ControllerInstalledPins::new(&store, &store)
+                    .publish_image(&store, &store, &store.app, None, end),
+                PublicationResult::Confirmed(_)
+            ));
+            store
+        }
+        pub(super) fn withdraw(&self) {
+            let mut row = self.row.lock().unwrap();
+            let retired = InstallApproval::reopen_record(&row.1, row.0, self.app.clone(), stamp(2))
+                .unwrap()
+                .withdraw(row.0)
+                .unwrap();
+            *row = (retired.controller_revision(), retired.encode_record());
+        }
+    }
+
+    impl InstallationWriter for Store {
+        fn verify(&self, app: &RegistrationView, end: Instant) -> Option<VerifiedDeployment> {
+            (app == &self.app).then(|| VerifiedDeployment {
+                registration: self.app.clone(),
+                previous: None,
+                floor: stamp(2),
+                digest: [7; 32],
+                bytes: NonZeroU64::MIN,
+                observed_at: Instant::now(),
+                valid_until: end,
+            })
+        }
+        fn compare_once(
+            &self,
+            app: &RegistrationView,
+            previous: Option<NonZeroU64>,
+            record: &[u8],
+            _: Instant,
+        ) -> WriteReceipt {
+            let mut row = self.row.lock().unwrap();
+            assert!(app == &self.app && previous.is_none() && row.1.is_empty());
+            row.1 = record.to_vec();
+            WriteReceipt::Committed
+        }
+    }
+
+    impl InstallationApprovalReadback for Store {
+        fn read_committed(
+            &self,
+            scope: &InstalledReadScope<'_>,
+        ) -> Result<CommittedApprovalRead, BootstrapError> {
+            let row = self.row.lock().unwrap();
+            Ok(CommittedApprovalRead {
+                bytes: row.1.clone(),
+                expected_revision: row.0,
+                controller_publication: stamp(3),
+                registration: self.app.clone(),
+                floor: stamp(2),
+                observed_at: Instant::now(),
+                valid_until: scope.deadline,
+            })
+        }
+    }
+    impl ControllerRecoveryFloorSource for Store {
+        fn read_current_floor(
+            &self,
+            scope: &InstalledReadScope<'_>,
+        ) -> Result<ControllerRecoveryFloor, BootstrapError> {
+            Ok(ControllerRecoveryFloor {
+                identity: self.app.identity.clone(),
+                publication: stamp(3),
+                minimum_revision: NonZeroU64::MIN,
+                observed_at: Instant::now(),
+                valid_until: scope.deadline,
+            })
+        }
+    }
+    impl NativeInstalledReader for Store {
+        fn read(
+            &self,
+            scope: &InstalledReadScope<'_>,
+            _: &ProtectedInstalledPin,
+        ) -> Result<NativeInstalledObservation, BootstrapError> {
+            Ok(NativeInstalledObservation {
+                row: InstalledRowRead {
+                    publication: stamp(2),
+                    row_revision: NonZeroU64::MIN,
+                    state: InstalledRowState::Active,
+                    registration: self.app.clone(),
+                },
+                valid_until: scope.deadline,
+            })
+        }
+        fn recheck(
+            &self,
+            _: &InstalledReadScope<'_>,
+            _: &ProtectedInstalledPin,
+        ) -> Result<InstalledPublication, BootstrapError> {
+            Ok(stamp(2))
+        }
     }
 }
