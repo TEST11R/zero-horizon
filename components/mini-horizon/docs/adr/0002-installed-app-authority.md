@@ -115,3 +115,41 @@ administrator status.
   No app-neutral controller service meeting those conditions was verified
   in the pinned sources above; do not build a second authority simply to
   make a health check pass.
+
+## Standalone app connection handoff
+
+The local pilot now sends a typed reply on the stream that submitted the
+request, and the file-backed qualification joins this path to durable
+start/completion records. Neither proves that an independently installed
+process owns the stream. The fixture relays child output; the kernel sees
+the relay as the peer. Do not use the fixture to decide that a deployed
+app is authorized.
+
+| Boundary | Expected source and verification | When absent or stale |
+| --- | --- | --- |
+| Installed deployment | The install owner publishes the current app identity, publisher and manifest, active deployment revision, revocation and expiry. Join fresh readback to the exact native row and independently protected recovery floor. | No app admission. A global rollback floor, local config or valid login is not the deployment record. |
+| Connection ownership | An authorized supervisor hands the host an exclusive connected stream and the expected non-root peer, bound to the same live app deployment and supervised launch instance. Verify the kernel peer before receiving any frame. The deployment association and lifecycle must come from the supervisor, not PID alone or from request bytes. | Close the connection before consuming bytes. Do not reuse a disconnected or retired connection. |
+| Operation and result | The host selects the resource and deadline, then checks the independently current exact operation grant. Deliver only a checked result on the request's stream. Never accept a caller's provider selection or an alternate reply destination. | Refuse the request or withhold the result; a lost reply does not release the request ID for re-execution. |
+| Restart and deployment | A managed host starts only after the installed app set, native journal and current recovery floor are confirmed. A real service manager must observe readiness from that process, not from the config check. | Remain inactive. No upgrade or rollback activation based on staging or file-only proof. |
+
+The separately guarded **provider** launch scope is a pre-spawn callback,
+not an app process-ownership receipt. It may not stand in for the second
+row. The host's CLI remains diagnostic-only until that supervisor
+handoff and the real install-owner readback are wired.
+
+For the first disposable managed-host run, record the exact application,
+host and SSDB revisions, the fact that the real supervisor and install
+owner produced the expected bindings, and these scenario outcomes. Do not
+record secrets or executable/session handles:
+
+1. Start the host under its supported service manager. An unavailable
+   journal or withdrawn app leaves it unable to accept app traffic.
+2. Launch two independently installed apps. Both use the same request
+   number with different operands; each receives only its own result and
+   the native journal records separate starts and completions.
+3. Retire one supervised launch and advance its deployment revision.
+   Refuse the old connection and old result; the other app still completes.
+4. Restart the actual host and SSDB service with a completed and a pending
+   request. No duplicate execution; unresolved work stays unresolved;
+   fresh authorized work succeeds. Keep this evidence separate from
+   the [file-only harness](../../ci/check-ssdb-installed-readback.sh).
