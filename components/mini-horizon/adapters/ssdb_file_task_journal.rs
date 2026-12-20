@@ -7,7 +7,7 @@ use mini_horizon_v2::{
     recovery::RecoveryPublication,
     tasks::{
         confirm_request_history, ConfirmedRequestHistory, NativeTaskJournal, NativeTerminalOutcome,
-        RequestHistoryError, RestoredRequestKey, TaskJournalError,
+        RequestHistoryError, RestoredRequestKey, TaskJournalError, MAX_RESTORED_REQUESTS,
     },
 };
 use sha2::{Digest, Sha256};
@@ -15,7 +15,6 @@ use ssdb_storage::{commit_once_at_generation, Flat, FlatKey, Mutation, RequestId
 use std::{cell::RefCell, collections::BTreeMap, num::NonZeroU64, path::Path, time::Instant};
 
 const TAG: &[u8; 8] = b"MHJNL001";
-const CAPACITY: usize = 1024;
 
 struct Started {
     version: u64,
@@ -221,7 +220,7 @@ impl<'a> FileTaskJournal<'a> {
             let observed = self.publication(&flat).ok_or(unavailable)?;
             let mut requests = Vec::new();
             for (row, saved) in flat.entries_with_prefix(&prefix) {
-                if requests.len() == CAPACITY {
+                if requests.len() == MAX_RESTORED_REQUESTS {
                     return Err(RequestHistoryError::LimitReached);
                 }
                 let suffix = row.strip_prefix(prefix.as_slice()).ok_or(unavailable)?;
@@ -273,7 +272,7 @@ impl NativeTaskJournal for FileTaskJournal<'_> {
         if started.contains_key(&request.request) {
             return Err(TaskJournalError::AlreadyRecorded);
         }
-        if started.len() >= CAPACITY {
+        if started.len() >= MAX_RESTORED_REQUESTS {
             return Err(TaskJournalError::Unconfirmed);
         }
         let generation = {
@@ -284,6 +283,17 @@ impl NativeTaskJournal for FileTaskJournal<'_> {
                 .is_some()
             {
                 return Err(TaskJournalError::AlreadyRecorded);
+            }
+            // Count spent keys at the same generation guarded by commit().
+            // Counting only this process's intents loses terminal and reopened
+            // history, allowing a write that the recovery reader cannot load.
+            if flat
+                .entries_with_prefix(&self.prefix())
+                .take(MAX_RESTORED_REQUESTS)
+                .count()
+                >= MAX_RESTORED_REQUESTS
+            {
+                return Err(TaskJournalError::Unconfirmed);
             }
             flat.generation()
         };

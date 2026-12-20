@@ -2137,7 +2137,7 @@ fn native_task_journal_binds_terminal_to_confirmed_start_and_preserves_spent_ids
         recovery::RecoveryPublication,
         tasks::{
             NativeTaskJournal, NativeTerminalOutcome, RequestHistoryError, RestoredRequestKey,
-            TaskJournalError,
+            TaskJournalError, MAX_RESTORED_REQUESTS,
         },
     };
     use native_file_task_journal::FileTaskJournal;
@@ -2251,21 +2251,81 @@ fn native_task_journal_binds_terminal_to_confirmed_start_and_preserves_spent_ids
         Err(RequestHistoryError::Unavailable)
     ));
 
-    let malformed = {
+    // Seed completed historical entries through a single storage commit.
+    // Leave one slot for a real journal write, then verify both the writer
+    // and a fresh journal instance refuse to make the history unreadable.
+    let (prefix, terminal) = {
         let flat = Flat::open_scoped(&path, scope, &key).unwrap();
-        let (existing, _) = flat.entries_with_prefix(b"v2/task/").next().unwrap();
-        let mut key = existing[..existing.len() - 8].to_vec();
-        key.extend_from_slice(&3u64.to_be_bytes());
-        key
+        let (existing, row) = flat.entries_with_prefix(b"v2/task/").next().unwrap();
+        (
+            existing[..existing.len() - 8].to_vec(),
+            row.value().to_vec(),
+        )
     };
+    let row_key = |id: u64| {
+        let mut row = prefix.clone();
+        row.extend_from_slice(&id.to_be_bytes());
+        row
+    };
+    let limit = u64::try_from(MAX_RESTORED_REQUESTS).unwrap();
+    let seeded: Vec<_> = (3..limit).map(row_key).collect();
+    let mutations: Vec<_> = seeded
+        .iter()
+        .map(|row| Mutation::CompareAndSet {
+            key: row.as_slice(),
+            expected_version: None,
+            value: terminal.as_slice(),
+        })
+        .collect();
+    commit_once(&path, scope, &key, RequestId([42; 16]), &mutations).unwrap();
+    let now = Instant::now() + Duration::from_secs(30);
+    assert_eq!(reopened.record_start(&request(limit), &op, now), Ok(()));
+    let full = recheck(&path, scope, &key);
+    let fresh = FileTaskJournal::new(&path, scope, &key, &app);
+    for journal in [&reopened, &fresh] {
+        assert_eq!(
+            journal.record_start(&request(limit + 1), &op, now),
+            Err(TaskJournalError::Unconfirmed)
+        );
+        assert_eq!(
+            journal.record_start(&request(limit), &op, now),
+            Err(TaskJournalError::AlreadyRecorded)
+        );
+        assert_eq!(
+            journal.confirm_history(floor, now).unwrap().publication(),
+            RecoveryPublication {
+                building: full.building,
+                flat: full.rack,
+                epoch: full.epoch,
+                generation: full.generation,
+            }
+        );
+    }
+    assert_eq!(recheck(&path, scope, &key), full);
+    assert_eq!(
+        reopened.record_terminal(&request(limit), &op, NativeTerminalOutcome::Failed, now),
+        Ok(())
+    );
+    let terminal_at = fresh.confirm_history(floor, now).unwrap().publication();
+    assert_eq!(terminal_at.generation.get(), full.generation.get() + 1);
+
+    // Corrupt a fixture entry without enlarging the retained set: full is
+    // acceptable, malformed is not.
+    let malformed = row_key(3);
+    let version = Flat::open_scoped(&path, scope, &key)
+        .unwrap()
+        .get(&malformed)
+        .unwrap()
+        .unwrap()
+        .version();
     commit_once(
         &path,
         scope,
         &key,
-        RequestId([42; 16]),
+        RequestId([43; 16]),
         &[Mutation::CompareAndSet {
             key: &malformed,
-            expected_version: None,
+            expected_version: Some(version),
             value: b"malformed fixture journal record",
         }],
     )

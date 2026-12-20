@@ -15,7 +15,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const MAX_RESTORED_REQUESTS: usize = 1024;
+/// Bound the number of spent request keys admitted at recovery.
+pub const MAX_RESTORED_REQUESTS: usize = 1024;
 /// Each recovered installation needs a separate confirmed history.
 pub const MAX_RECOVERED_INSTALLATIONS: usize = 1024;
 const PER_CLIENT_LIMIT: usize = 32;
