@@ -153,3 +153,14 @@ record secrets or executable/session handles:
    request. No duplicate execution; unresolved work stays unresolved;
    fresh authorized work succeeds. Keep this evidence separate from
    the [file-only harness](../../ci/check-ssdb-installed-readback.sh).
+
+Record the connection mode in that live evidence. In direct mode, show
+that the actual supervised app established the connection; the OS peer
+snapshot does not change when someone else is later handed the socket.
+In relay mode, record the relay as the OS peer and independently identify
+the exact app deployment from the trusted install/supervisor context
+before reading the request. The peer, request ID, and request bytes do
+not select the app. If two apps share a relay, withdraw one and verify
+the other still succeeds through that same relay. The local relay
+fixture already covers that behavior with fixture authority, not a
+deployed install owner.

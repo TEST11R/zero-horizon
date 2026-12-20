@@ -2,7 +2,9 @@
 
 use mini_horizon_v2::{
     host_request::{
-        CheckedAddRequest, HostRequestError,
+        CHECKED_ADD_REQUEST_BYTES, CheckedAddReply, CheckedAddRequest, HostReplyError,
+        HostRequestError,
+        linux_client::{PilotClientError, send_checked_add},
         linux_peer::{PilotReceiveError, receive_pilot_request},
     },
     native_host::connected_peer::{ExpectedPeer, PeerError},
@@ -10,7 +12,7 @@ use mini_horizon_v2::{
 };
 use rustix::process::{getegid, geteuid};
 use std::{
-    io::Write,
+    io::{Read, Write},
     net::Shutdown,
     num::{NonZeroU32, NonZeroU64},
     os::unix::net::UnixStream,
@@ -85,4 +87,69 @@ fn no_eof_by_the_independent_deadline_is_not_a_request() {
         receive_pilot_request(receiver, pin, Instant::now() + Duration::from_millis(35)),
         Err(PilotReceiveError::Deadline)
     );
+}
+
+#[test]
+fn sdk_sends_no_request_if_host_peer_differs_or_the_call_already_expired() {
+    let Some(pin) = current_peer() else { return };
+    let mut not_host = pin;
+    not_host.pid = NonZeroU32::new(if pin.pid.get() == 1 { 2 } else { 1 }).unwrap();
+    let (client, mut server) = UnixStream::pair().unwrap();
+    assert!(matches!(
+        send_checked_add(
+            client,
+            not_host,
+            REQUEST,
+            Instant::now() + Duration::from_secs(2)
+        ),
+        Err(PilotClientError::Peer(PeerError::Mismatch))
+    ));
+    assert_eq!(server.read(&mut [0]).unwrap(), 0);
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    assert!(matches!(
+        send_checked_add(client, pin, REQUEST, Instant::now()),
+        Err(PilotClientError::Deadline)
+    ));
+    assert_eq!(server.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn sdk_refuses_a_reply_for_another_request_or_a_valid_prefix_with_trailing_bytes() {
+    let Some(pin) = current_peer() else { return };
+    for (id, extra, expected) in [
+        (
+            NonZeroU64::new(2).unwrap(),
+            false,
+            HostReplyError::WrongRequest,
+        ),
+        (REQUEST.request_id, true, HostReplyError::Length),
+    ] {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let pending = send_checked_add(
+            client,
+            pin,
+            REQUEST,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let mut entered = [0; CHECKED_ADD_REQUEST_BYTES];
+        server.read_exact(&mut entered).unwrap();
+        assert_eq!(entered, REQUEST.encode());
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        server
+            .write_all(
+                &CheckedAddReply {
+                    request_id: id,
+                    value: 46,
+                }
+                .encode(),
+            )
+            .unwrap();
+        if extra {
+            server.write_all(&[0]).unwrap();
+        }
+        drop(server);
+        assert_eq!(pending.receive(), Err(PilotClientError::Reply(expected)));
+    }
 }
