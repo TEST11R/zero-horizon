@@ -342,6 +342,9 @@ int arcum_seal_test_replace_ptrace(void);
 int arcum_seal_test_close_owned_links(void);
 /* T-099: test-only bpffs pinning of own BPF LSM link instances. */
 int arcum_seal_test_pin_owned_links(void);
+/* Disposable-only deterministic fork/revoke interleaving support. */
+int arcum_seal_test_prepare_held_fork(uint64_t user_address);
+int arcum_seal_test_read_admission_state(uint64_t *state);
 #endif
 /* Pure path-layout gate: no Landlock syscall or privileges required. */
 int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,

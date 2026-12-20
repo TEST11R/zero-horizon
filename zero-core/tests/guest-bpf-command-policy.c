@@ -6,6 +6,8 @@
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/sched.h>
+#include <linux/userfaultfd.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -15,6 +17,10 @@
 #include <sys/syscall.h>
 #include <sys/ptrace.h>
 #include <sys/prctl.h>
+#include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <sys/time.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
@@ -594,6 +600,25 @@ static int supervisor_lease_expiry_guest_test(void) {
                         break;
                     }
                 }
+                /* A separate high-fan-in wave keeps all 16 children alive
+                 * until every sibling has passed task_alloc publication. */
+                pid_t fanin_children[16];
+                int fanin_count = 0;
+                if (transient_ok) {
+                    for (int i = 0; i < 16; i++) {
+                        pid_t fan_child = fork();
+                        if (fan_child == 0) _exit(0);
+                        if (fan_child < 0) { transient_ok = 0; break; }
+                        fanin_children[fanin_count++] = fan_child;
+                    }
+                }
+                for (int i = 0; i < fanin_count; i++) {
+                    int fan_status = 0;
+                    if (waitpid(fanin_children[i], &fan_status, 0) != fanin_children[i] ||
+                        !WIFEXITED(fan_status) || WEXITSTATUS(fan_status) != 0)
+                        transient_ok = 0;
+                }
+                if (fanin_count != 16) transient_ok = 0;
                 if (!transient_ok) {
                     outcome = 'F';
                 } else {
@@ -812,6 +837,551 @@ static int supervisor_lease_expiry_guest_test(void) {
     return 0;
 }
 
+
+static volatile sig_atomic_t held_fork_release_state;
+static int held_fork_release_uffd = -1;
+static void *held_fork_release_page;
+static size_t held_fork_release_page_size;
+static unsigned char held_fork_copy_page[65536] __attribute__((aligned(4096)));
+
+static void held_fork_release_signal(int signal_number) {
+    (void)signal_number;
+    if (held_fork_release_state != 0 || held_fork_release_uffd < 0 ||
+        !held_fork_release_page || held_fork_release_page_size == 0)
+        return;
+    uint64_t state = 0;
+    if (arcum_seal_test_read_admission_state(&state) != 0 ||
+        (state & 1U) == 0 || (state >> 1) == 0)
+        return; /* Do not release before the revoke pass closes admission. */
+    struct uffdio_copy copy;
+    memset(&copy, 0, sizeof copy);
+    copy.dst = (uint64_t)(uintptr_t)held_fork_release_page;
+    copy.src = (uint64_t)(uintptr_t)held_fork_copy_page;
+    copy.len = held_fork_release_page_size;
+    long rc = syscall(SYS_ioctl, held_fork_release_uffd, UFFDIO_COPY, &copy);
+    held_fork_release_state =
+        rc == 0 && copy.copy == (int64_t)held_fork_release_page_size ? 1 : -1;
+}
+
+
+static int send_one_fd(int socket_fd, int fd) {
+    char byte = 'U';
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    char control[CMSG_SPACE(sizeof(int))];
+    memset(control, 0, sizeof control);
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg) { errno = EPROTO; return -1; }
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &fd, sizeof fd);
+    msg.msg_controllen = sizeof control;
+    ssize_t sent;
+    do { sent = sendmsg(socket_fd, &msg, 0); } while (sent < 0 && errno == EINTR);
+    return sent == 1 ? 0 : -1;
+}
+
+static int receive_one_fd(int socket_fd) {
+    char byte = 0;
+    struct iovec iov = {.iov_base = &byte, .iov_len = 1};
+    char control[CMSG_SPACE(sizeof(int))];
+    memset(control, 0, sizeof control);
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t got;
+    do { got = recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC); }
+    while (got < 0 && errno == EINTR);
+    if (got != 1 || byte != 'U' || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) {
+        if (got >= 0) errno = EPROTO;
+        return -1;
+    }
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS || cmsg->cmsg_len != CMSG_LEN(sizeof(int))) {
+        errno = EPROTO;
+        return -1;
+    }
+    int fd = -1;
+    memcpy(&fd, CMSG_DATA(cmsg), sizeof fd);
+    return fd;
+}
+
+static int read_uffd_event(int fd, struct uffd_msg *message, int timeout_ms) {
+    struct pollfd item = {.fd = fd, .events = POLLIN};
+    int ready;
+    do { ready = poll(&item, 1, timeout_ms); } while (ready < 0 && errno == EINTR);
+    if (ready != 1 || !(item.revents & POLLIN)) {
+        if (ready == 0) errno = ETIMEDOUT;
+        else if (ready > 0) errno = EIO;
+        return -1;
+    }
+    ssize_t got;
+    do { got = read(fd, message, sizeof *message); }
+    while (got < 0 && errno == EINTR);
+    if (got != (ssize_t)sizeof *message) {
+        if (got >= 0) errno = EPROTO;
+        return -1;
+    }
+    return 0;
+}
+
+/* A real fork is deliberately held inside the sleepable task_alloc hook by
+ * userfaultfd. The owner closes admission while the reservation is live, then
+ * a signal handler resolves the page fault only after observing CLOSED=1. */
+static int supervisor_lease_held_fork_guest_test(void) {
+    int request[2] = {-1, -1}, child_pid_pipe[2] = {-1, -1};
+    int uffd_sock[2] = {-1, -1};
+    int uffd = -1, child_uffd = -1, pidfd = -1;
+    pid_t supervisor = -1;
+    void *page = MAP_FAILED;
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    struct sigaction action, old_action;
+    struct itimerval timer, old_timer, stopped_timer;
+    int have_old_action = 0, have_old_timer = 0, child_reaped = 0;
+    struct arcum_seal_reap_result reap;
+    int rc = 1;
+
+    if (page_size == 0 || page_size > sizeof held_fork_copy_page) {
+        fprintf(stderr, "FAIL held-fork unsupported page size=%zu\\n", page_size);
+        return 1;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("held-fork child subreaper");
+        return 1;
+    }
+    /* Create the missing-page mapping before fork, but create/register the
+     * userfaultfd in the supervisor child. The child passes that descriptor
+     * back over SCM_RIGHTS; this avoids UFFD_EVENT_FORK in the setup fork. */
+    page = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        perror("held-fork mmap");
+        goto done;
+    }
+    memset(held_fork_copy_page, 0, page_size);
+    if (arcum_seal_test_prepare_held_fork((uint64_t)(uintptr_t)page) != 0 ||
+        arcum_seal_init() != 0) {
+        perror("held-fork seal init/test gate");
+        goto done;
+    }
+    dprintf(2, "ZH058 stage=seal-init-complete\n");
+    dprintf(2, "ZH058 stage=before-pipes\n");
+    if (pipe(request) != 0 || pipe(child_pid_pipe) != 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, uffd_sock) != 0) {
+        perror("held-fork pipes/socketpair");
+        goto done;
+    }
+    dprintf(2, "ZH058 stage=pipes-complete\n");
+    dprintf(2, "ZH058 stage=before-supervisor-fork\n");
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("held-fork supervisor fork");
+        goto done;
+    }
+    dprintf(2, "ZH058 stage=supervisor-fork pid=%ld\n", (long)supervisor);
+    if (supervisor == 0) {
+        dprintf(2, "ZH058 stage=supervisor-child-entered\n");
+        close(request[1]);
+        close(child_pid_pipe[0]);
+        close(uffd_sock[0]);
+        int local_uffd = (int)syscall(SYS_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+        if (local_uffd < 0) _exit(93);
+        struct uffdio_api api = {.api = UFFD_API, .features = 0};
+        if (ioctl(local_uffd, UFFDIO_API, &api) != 0) _exit(94);
+        struct uffdio_register registration;
+        memset(&registration, 0, sizeof registration);
+        registration.range.start = (uint64_t)(uintptr_t)page;
+        registration.range.len = page_size;
+        registration.mode = UFFDIO_REGISTER_MODE_MISSING;
+        if (ioctl(local_uffd, UFFDIO_REGISTER, &registration) != 0) _exit(95);
+        if (send_one_fd(uffd_sock[1], local_uffd) != 0) _exit(96);
+        close(local_uffd);
+        close(uffd_sock[1]);
+        char command = 0;
+        ssize_t got;
+        do { got = read(request[0], &command, 1); } while (got < 0 && errno == EINTR);
+        if (got != 1 || command != 'h') _exit(90);
+        pid_t child = fork(); /* task_alloc must fault after its CAS reservation */
+        if (child < 0) _exit(91);
+        if (child == 0) {
+            signal(SIGTERM, SIG_IGN);
+            for (;;) pause();
+        }
+        if (write(child_pid_pipe[1], &child, sizeof child) != (ssize_t)sizeof child)
+            _exit(92);
+        for (;;) pause();
+    }
+    close(request[0]); request[0] = -1;
+    close(child_pid_pipe[1]); child_pid_pipe[1] = -1;
+    close(uffd_sock[1]); uffd_sock[1] = -1;
+    child_uffd = receive_one_fd(uffd_sock[0]);
+    if (child_uffd < 0) {
+        perror("held-fork receive child userfaultfd");
+        goto done;
+    }
+    close(uffd_sock[0]); uffd_sock[0] = -1;
+    dprintf(2, "ZH058 stage=supervisor-uffd-ready child_uffd=%d\n", child_uffd);
+
+    struct uffd_msg message;
+    pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("held-fork supervisor enrollment");
+        goto done;
+    }
+    close(pidfd); pidfd = -1;
+    dprintf(2, "ZH058 stage=supervisor-enrolled\n");
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0 ||
+        now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("held-fork clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(2000000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("held-fork deadline");
+        goto done;
+    }
+    const uint64_t expiry_ns = now_ns + ttl_ns;
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0xa7, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        explicit_bzero(proof, sizeof proof);
+        perror("held-fork authorize/arm");
+        goto done;
+    }
+    explicit_bzero(proof, sizeof proof);
+    dprintf(2, "ZH058 stage=armed expiry=%llu\n", (unsigned long long)expiry_ns);
+    if (write(request[1], "h", 1) != 1) {
+        perror("held-fork trigger");
+        goto done;
+    }
+
+    if (read_uffd_event(child_uffd, &message, 5000) != 0 ||
+        message.event != UFFD_EVENT_PAGEFAULT ||
+        (message.arg.pagefault.address & ~((uint64_t)page_size - 1U)) !=
+            (uint64_t)(uintptr_t)page) {
+        fprintf(stderr, "FAIL held-fork missing-page event not observed event=%u errno=%d\\n",
+                message.event, errno);
+        goto done;
+    }
+    dprintf(2, "ZH058 stage=pagefault-event address=%llx\n",
+            (unsigned long long)message.arg.pagefault.address);
+    uint64_t admission = 0;
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        (admission & 1U) != 0 || (admission >> 1) != 1) {
+        fprintf(stderr, "FAIL held-fork did not hold exactly one open admission state=%llu errno=%d\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+    puts("PASS real task_alloc held after reservation: closed=0 in_flight=1");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("held-fork expiry wait clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+
+    memset(&action, 0, sizeof action);
+    action.sa_handler = held_fork_release_signal;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGALRM, &action, &old_action) != 0) {
+        perror("held-fork sigaction");
+        goto done;
+    }
+    have_old_action = 1;
+    held_fork_release_state = 0;
+    held_fork_release_uffd = child_uffd;
+    dprintf(2, "ZH058 stage=expired-inflight admission=%llu\n", (unsigned long long)admission);
+    held_fork_release_page = page;
+    held_fork_release_page_size = page_size;
+    memset(&timer, 0, sizeof timer);
+    timer.it_value.tv_usec = 10000;
+    timer.it_interval.tv_usec = 10000; /* retry until the revoke pass closes */
+    if (setitimer(ITIMER_REAL, &timer, &old_timer) != 0) {
+        perror("held-fork setitimer");
+        goto done;
+    }
+    have_old_timer = 1;
+    dprintf(2, "ZH058 stage=reaper-start\n");
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0) {
+        perror("held-fork reaper");
+        goto done;
+    }
+    memset(&stopped_timer, 0, sizeof stopped_timer);
+    (void)setitimer(ITIMER_REAL, &stopped_timer, NULL);
+    dprintf(2, "ZH058 stage=reaper-return release=%d matched=%llu\n",
+            (int)held_fork_release_state, (unsigned long long)reap.matched);
+    if (held_fork_release_state != 1 || reap.matched != 2 ||
+        reap.signaled != 2 || reap.failed != 0) {
+        fprintf(stderr,
+                "FAIL held-fork drain/reap release=%d matched=%llu signaled=%llu failed=%llu errno=%d\\n",
+                (int)held_fork_release_state, (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled, (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        (admission & 1U) == 0 || (admission >> 1) != 0) {
+        fprintf(stderr, "FAIL held-fork did not finish CLOSED with zero in-flight state=%llu\\n",
+                (unsigned long long)admission);
+        goto done;
+    }
+    int status = 0;
+    if (waitpid(supervisor, &status, 0) != supervisor ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL held-fork supervisor not reaped status=%d errno=%d\\n", status, errno);
+        goto done;
+    }
+    supervisor = -1;
+    child_reaped = 0;
+    for (;;) {
+        pid_t child = waitpid(-1, &status, 0);
+        if (child > 0) {
+            if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL held-fork descendant status=%d\\n", status);
+                goto done;
+            }
+            child_reaped++;
+            continue;
+        }
+        if (child < 0 && errno == EINTR) continue;
+        if (child < 0 && errno == ECHILD) break;
+        perror("held-fork descendant waitpid");
+        goto done;
+    }
+    if (child_reaped != 1) {
+        fprintf(stderr, "FAIL held-fork expected one adopted child, reaped=%d\\n", child_reaped);
+        goto done;
+    }
+    puts("PASS revoke closed admission while fork was held; drain waited for publication; kill pass found and reaped child");
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH058_HELD_FORK_RACE_PASS");
+    rc = 0;
+
+done:
+    if (have_old_timer) {
+        memset(&stopped_timer, 0, sizeof stopped_timer);
+        (void)setitimer(ITIMER_REAL, &stopped_timer, NULL);
+        (void)setitimer(ITIMER_REAL, &old_timer, NULL);
+    }
+    if (have_old_action) (void)sigaction(SIGALRM, &old_action, NULL);
+    held_fork_release_uffd = -1;
+    held_fork_release_page = NULL;
+    held_fork_release_page_size = 0;
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    if (pidfd >= 0) close(pidfd);
+    if (child_uffd >= 0) close(child_uffd);
+    if (uffd >= 0) close(uffd);
+    if (uffd_sock[0] >= 0) close(uffd_sock[0]);
+    if (uffd_sock[1] >= 0) close(uffd_sock[1]);
+    if (request[0] >= 0) close(request[0]);
+    if (request[1] >= 0) close(request[1]);
+    if (child_pid_pipe[0] >= 0) close(child_pid_pipe[0]);
+    if (child_pid_pipe[1] >= 0) close(child_pid_pipe[1]);
+    if (page != MAP_FAILED) (void)munmap(page, page_size);
+    return rc;
+}
+
+
+/* Exercise the injected copy-failure rollback. The helper gets an invalid user
+ * address only in this disposable test. The fork must fail, the pending key
+ * must be deleted, and the admission word must remain at open/count-zero; a
+ * later task_free callback must therefore be unable to double-release it. */
+static int supervisor_lease_failed_fork_rollback_guest_test(void) {
+    struct fork_outcome { int result; int error; };
+    int request[2] = {-1, -1}, outcome[2] = {-1, -1};
+    int pidfd = -1;
+    pid_t supervisor = -1;
+    int rc = 1;
+    struct arcum_seal_reap_result reap;
+    memset(&reap, 0, sizeof reap);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("failed-fork subreaper");
+        return 1;
+    }
+    if (arcum_seal_test_prepare_held_fork(UINT64_MAX) != 0 ||
+        arcum_seal_init() != 0) {
+        perror("failed-fork test gate/seal init");
+        return 1;
+    }
+    if (pipe(request) != 0 || pipe(outcome) != 0) {
+        perror("failed-fork pipes");
+        return 1;
+    }
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("failed-fork supervisor");
+        goto done;
+    }
+    if (supervisor == 0) {
+        close(request[1]);
+        close(outcome[0]);
+        char command = 0;
+        ssize_t got;
+        do { got = read(request[0], &command, 1); }
+        while (got < 0 && errno == EINTR);
+        if (got != 1 || command != 'f') _exit(100);
+        errno = 0;
+        pid_t child = fork();
+        struct fork_outcome result = {
+            .result = child < 0 ? -1 : 0,
+            .error = child < 0 ? errno : 0,
+        };
+        if (write(outcome[1], &result, sizeof result) != (ssize_t)sizeof result)
+            _exit(101);
+        if (child == 0) {
+            for (;;) pause();
+        }
+        for (;;) pause();
+    }
+    close(request[0]); request[0] = -1;
+    close(outcome[1]); outcome[1] = -1;
+    pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("failed-fork supervisor enrollment");
+        goto done;
+    }
+    close(pidfd); pidfd = -1;
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0 ||
+        now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("failed-fork clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(1500000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("failed-fork deadline");
+        goto done;
+    }
+    const uint64_t expiry_ns = now_ns + ttl_ns;
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0x5c, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        explicit_bzero(proof, sizeof proof);
+        perror("failed-fork authorize/arm");
+        goto done;
+    }
+    explicit_bzero(proof, sizeof proof);
+    if (write(request[1], "f", 1) != 1) {
+        perror("failed-fork trigger");
+        goto done;
+    }
+    struct fork_outcome observed = {0, 0};
+    ssize_t got;
+    do { got = read(outcome[0], &observed, sizeof observed); }
+    while (got < 0 && errno == EINTR);
+    if (got != (ssize_t)sizeof observed || observed.result != -1 ||
+        observed.error != ENOMEM) {
+        fprintf(stderr, "FAIL injected copy fork result=%d errno=%d bytes=%zd\\n",
+                observed.result, observed.error, got);
+        goto done;
+    }
+    uint64_t admission = 0;
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        admission != 0) {
+        fprintf(stderr, "FAIL failed-fork rollback left admission state=%llu errno=%d\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+    puts("PASS injected copy failure removed pending key and released exactly one admission ticket");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("failed-fork expiry clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 1 || reap.signaled != 1 || reap.failed != 0) {
+        fprintf(stderr, "FAIL failed-fork cleanup reaper matched=%llu signaled=%llu failed=%llu errno=%d\\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        admission != 1) {
+        fprintf(stderr, "FAIL failed-fork revoke state=%llu errno=%d\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+    int status = 0;
+    if (waitpid(supervisor, &status, 0) != supervisor ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL failed-fork supervisor not reaped status=%d errno=%d\\n",
+                status, errno);
+        goto done;
+    }
+    supervisor = -1;
+    for (;;) {
+        pid_t child = waitpid(-1, &status, 0);
+        if (child > 0) {
+            if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL unexpected failed-fork descendant status=%d\\n", status);
+                goto done;
+            }
+            continue;
+        }
+        if (child < 0 && errno == EINTR) continue;
+        if (child < 0 && errno == ECHILD) break;
+        perror("failed-fork unexpected descendant waitpid");
+        goto done;
+    }
+    puts("PASS failed-fork rollback survives expiry/revoke without a stale pending ticket");
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH058_TASK_FREE_ROLLBACK_PASS");
+    rc = 0;
+
+done:
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    if (pidfd >= 0) close(pidfd);
+    if (request[0] >= 0) close(request[0]);
+    if (request[1] >= 0) close(request[1]);
+    if (outcome[0] >= 0) close(outcome[0]);
+    if (outcome[1] >= 0) close(outcome[1]);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -826,6 +1396,12 @@ int main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--lease-expiry") == 0) {
         return supervisor_lease_expiry_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--held-fork-race") == 0) {
+        return supervisor_lease_held_fork_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--failed-fork-rollback") == 0) {
+        return supervisor_lease_failed_fork_rollback_guest_test();
     }
 
     if (argc > 1 && strcmp(argv[1], "--arm-success") == 0) {

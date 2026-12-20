@@ -654,11 +654,52 @@ expiry_test = guest[expiry_start:expiry_end]
 if expiry_start < 0 or expiry_end < 0:
     raise SystemExit("FAIL lease-expiry guest test not found")
 for required in ("for (int i = 0; i < 16; i++)", "waitpid(transient, &transient_status, 0)",
-                 "WEXITSTATUS(transient_status) != 0"):
+                 "WEXITSTATUS(transient_status) != 0", "pid_t fanin_children[16]",
+                 "fanin_count != 16"):
     if required not in expiry_test:
         raise SystemExit(f"FAIL CP057 lifecycle churn regression missing {required}")
 admission_runner = (Path(__file__).resolve().parent / "run-production-bpf-guest.sh").read_text(encoding="utf-8")
 if "ZH056_ADMISSION_DRAIN_PASS" not in admission_runner:
     raise SystemExit("FAIL CP056 QEMU runner does not require the admission drain marker")
 
-print("PASS production BPF policy: CP056 close/count admission barrier, task_free/fork completion, bounded fail-closed drain, 17 owned hooks, TASK_STORAGE and existing seal checks")
+# CP058: a disposable-only sleepable copy_from_user gate can hold a real
+# task_alloc hook after reservation. The supervisor creates a userfaultfd
+# after setup and passes it to the owner via SCM_RIGHTS for the held fork.
+for required in (
+    "ARCUM_BPF_FUNC_COPY_FROM_USER 148",
+    "admission_usercopy_fd",
+    "BPF_FUNC_map_lookup_elem",
+    "I_CALL(ARCUM_BPF_FUNC_COPY_FROM_USER)",
+    "usercopy_cleanup_jump",
+    "BPF_FUNC_map_delete_elem",
+    "arcum_seal_test_prepare_held_fork",
+    "arcum_seal_test_read_admission_state",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP058 held-fork BPF gate missing {required}")
+if "#ifdef ARCUM_LINK_TESTING" not in seal[seal.find("int arcum_seal_test_prepare_held_fork"):]:
+    raise SystemExit("FAIL CP058 held-fork gate is not test-build-only")
+for required in (
+    "UFFDIO_REGISTER_MODE_MISSING",
+    "SCM_RIGHTS",
+    "UFFD_EVENT_PAGEFAULT",
+    "arcum_seal_test_prepare_held_fork",
+    "admission >> 1) != 1",
+    "held_fork_release_signal",
+    "ZH058_HELD_FORK_RACE_PASS",
+    "supervisor_lease_failed_fork_rollback_guest_test",
+    "UINT64_MAX",
+    "observed.error != ENOMEM",
+    "ZH058_TASK_FREE_ROLLBACK_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP058 held-fork/failed-fork rollback regression missing {required}")
+
+for required in (
+    "usercopy_cleanup_delete_fail_jump",
+    "release_map_missing_label",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP058 pending-key rollback must fail closed: {required} missing")
+
+print("PASS production BPF policy: CP056 close/count drain, CP057 sequential+fanin churn, CP058 real held-fork and failed-copy rollback fixtures, 17 owned hooks, TASK_STORAGE and existing seal checks")

@@ -275,6 +275,8 @@ struct bpf_raw_insn {
 #define I_JA(o)            INSN(0x05, 0, 0, (o), 0)
 /* CALL helper */
 #define I_CALL(h)           INSN(0x85, 0, 0, 0, (h))
+/* Linux BPF_FUNC_copy_from_user helper ID (sleepable programs only). */
+#define ARCUM_BPF_FUNC_COPY_FROM_USER 148
 #define I_CALL_KFUNC(id)    INSN(0x85, 0, BPF_PSEUDO_KFUNC_CALL, 0, (id))
 #define I_STX_ATOMIC_ADD_DW(d, s, o) INSN(0xdb, (d), (s), (o), 0)
 #define I_STX_ATOMIC_XCHG_W(d, s, o) INSN(0xc3, (d), (s), (o), 0xe1)
@@ -295,6 +297,8 @@ static int g_task_reap_iter_link_fd = -1; /* pinned BPF task iterator kill pass 
 static int g_task_reap_revoke_link_fd = -1; /* pinned BPF task iterator admission-revoke pass */
 static int g_task_admission_state_fd = -1; /* closed bit + in-flight fork count */
 static int g_task_admission_pending_fd = -1; /* task_struct pointer -> pending completion */
+/* Test-only userspace fault gate. Production never creates this map. */
+static int g_task_admission_usercopy_fd = -1;
 static int g_task_free_link = -1;
 static int g_task_fork_link = -1;
 static int g_group_budget_fd = -1; /* HASH map: group ID -> generation/policy/remaining spawn budget */
@@ -493,6 +497,7 @@ static int bpf_map_create(int type, int key_sz, int val_sz, int max, uint32_t fl
 
 static int bpf_map_update(int fd, const void *key, const void *val, uint64_t flags);
 static int bpf_map_delete(int fd, const void *key);
+static int bpf_map_lookup(int fd, const void *key, void *val);
 
 static int load_seal_task_record_btf(void) {
     static const char strings[] =
@@ -631,6 +636,38 @@ static int bpf_map_update(int fd, const void *key, const void *val, uint64_t fla
  * even if another privileged process obtains its fd. It does NOT stop
  * BPF program writes, link detachment, pin removal, or kernel compromise.
  * Freeze is mandatory before the production broker can release a key. */
+#ifdef ARCUM_LINK_TESTING
+int arcum_seal_test_prepare_held_fork(uint64_t user_address) {
+    const uint32_t key = 0;
+    if (user_address == 0 || g_task_admission_usercopy_fd >= 0 ||
+        g_task_admission_state_fd >= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    g_task_admission_usercopy_fd = bpf_map_create(
+        BPF_MAP_TYPE_ARRAY, sizeof key, sizeof user_address, 1, 0);
+    if (g_task_admission_usercopy_fd < 0)
+        return -1;
+    if (bpf_map_update(g_task_admission_usercopy_fd, &key, &user_address, 0) != 0) {
+        int saved = errno;
+        close(g_task_admission_usercopy_fd);
+        g_task_admission_usercopy_fd = -1;
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+int arcum_seal_test_read_admission_state(uint64_t *state) {
+    const uint32_t key = 0;
+    if (!state || g_task_admission_state_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return bpf_map_lookup(g_task_admission_state_fd, &key, state);
+}
+#endif
+
 static int bpf_map_freeze(int fd) {
     struct { uint32_t map_fd; } attr = {.map_fd = (uint32_t)fd};
     return (int)sys_bpf(BPF_MAP_FREEZE, &attr, sizeof attr);
@@ -1096,7 +1133,8 @@ static void btf_free(struct btf_blob *b) {
  */
 static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
                                  int task_map_fd, int group_map_fd,
-                                 int admission_state_fd, int admission_pending_fd) {
+                                 int admission_state_fd, int admission_pending_fd,
+                                 int admission_usercopy_fd) {
     int n = 0;
     int deny_jumps[24], deny_n = 0;
     int zero_jumps[8], zero_n = 0;
@@ -1104,6 +1142,9 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     int admission_jumps[8], admission_n = 0;
     int no_record_jump = -1, retry_jump = -1, admission_retry_jump = -1;
     int alloc_fail_jump = -1, pending_fail_jump = -1;
+    int usercopy_skip[2], usercopy_skip_n = 0, usercopy_fail_jump = -1;
+    int usercopy_cleanup_jump = -1, usercopy_cleanup_delete_fail_jump = -1;
+    int usercopy_fail_label = -1;
 #define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
 #define DENY_JUMP(x) do { if (deny_n >= 24) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
 #define ZERO_JUMP(x) do { if (zero_n >= 8) { errno=E2BIG; return -1; } zero_jumps[zero_n++]=n; EMIT(x); } while (0)
@@ -1252,8 +1293,47 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     EMIT(I_CALL(BPF_FUNC_map_update_elem));
     pending_fail_jump = n;
     EMIT(I_JNE_IMM(R0, 0, 0));
+    /* In the disposable held-fork regression only, perform a sleepable
+     * user copy after admission reservation. A userfaultfd page lets the
+     * owner hold this real task_alloc hook across the concurrent revoke. */
+    if (admission_usercopy_fd >= 0) {
+        EMIT(I_MOV32_IMM(R0, 0));
+        EMIT(I_ST_W(R10, -4, 0));
+        EMIT(I_LD_MAP_FD_LO(R1, admission_usercopy_fd));
+        EMIT(I_LD_MAP_FD_HI());
+        EMIT(I_MOV64_REG(R2, R10));
+        EMIT(I_ADD64_IMM(R2, -4));
+        EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+        usercopy_skip[usercopy_skip_n++] = n;
+        EMIT(I_JEQ_IMM(R0, 0, 0));
+        EMIT(I_LDX_DW(R3, R0, 0));
+        usercopy_skip[usercopy_skip_n++] = n;
+        EMIT(I_JEQ_IMM(R3, 0, 0));
+        EMIT(I_MOV64_REG(R1, R10));
+        EMIT(I_ADD64_IMM(R1, -72));
+        EMIT(I_MOV64_IMM(R2, 1));
+        EMIT(I_CALL(ARCUM_BPF_FUNC_COPY_FROM_USER));
+        usercopy_fail_jump = n;
+        EMIT(I_JNE_IMM(R0, 0, 0));
+    }
+    int usercopy_done_label = n;
     EMIT(I_MOV64_IMM(R0, 0));
     EMIT(I_EXIT());
+
+    usercopy_fail_label = n;
+    if (admission_usercopy_fd >= 0) {
+        /* Roll back the pending key before releasing the ticket. Otherwise
+         * a later task_free hook could consume the same admission twice. */
+        EMIT(I_LD_MAP_FD_LO(R1, admission_pending_fd));
+        EMIT(I_LD_MAP_FD_HI());
+        EMIT(I_MOV64_REG(R2, R10));
+        EMIT(I_ADD64_IMM(R2, -64));
+        EMIT(I_CALL(BPF_FUNC_map_delete_elem));
+        usercopy_cleanup_delete_fail_jump = n;
+        EMIT(I_JNE_IMM(R0, 0, 0));
+        usercopy_cleanup_jump = n;
+        EMIT(I_JA(0));
+    }
 
     int alloc_release_label = n;
     EMIT(I_MOV32_IMM(R0, 0));
@@ -1298,6 +1378,15 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     out[admission_retry_jump].off = (int16_t)(deny_label - admission_retry_jump - 1);
     out[alloc_fail_jump].off = (int16_t)(alloc_release_label - alloc_fail_jump - 1);
     out[pending_fail_jump].off = (int16_t)(alloc_release_label - pending_fail_jump - 1);
+    if (usercopy_fail_jump >= 0)
+        out[usercopy_fail_jump].off = (int16_t)(usercopy_fail_label - usercopy_fail_jump - 1);
+    if (usercopy_cleanup_jump >= 0)
+        out[usercopy_cleanup_jump].off = (int16_t)(alloc_release_label - usercopy_cleanup_jump - 1);
+    if (usercopy_cleanup_delete_fail_jump >= 0)
+        out[usercopy_cleanup_delete_fail_jump].off =
+            (int16_t)(release_map_missing_label - usercopy_cleanup_delete_fail_jump - 1);
+    for (int i = 0; i < usercopy_skip_n; i++)
+        out[usercopy_skip[i]].off = (int16_t)(usercopy_done_label - usercopy_skip[i] - 1);
     out[release_map_missing_jump].off =
         (int16_t)(release_map_missing_label - release_map_missing_jump - 1);
     return n;
@@ -2398,7 +2487,8 @@ int arcum_seal_init(void) {
                                                   g_task_storage_fd,
                                                   g_group_budget_fd,
                                                   g_task_admission_state_fd,
-                                                  g_task_admission_pending_fd);
+                                                  g_task_admission_pending_fd,
+                                                  g_task_admission_usercopy_fd);
         if (task_alloc_n < 0) return -1;
         int task_alloc_prog = bpf_prog_load_lsm_flags(task_alloc_insns,
             task_alloc_n, task_alloc_btf, "arcum_taskalloc", 1, BPF_F_SLEEPABLE);
@@ -4483,7 +4573,7 @@ int arcum_seal_selfcheck(void) {
     struct bpf_raw_insn ins[320];
     int np = build_ptrace_prog(ins, 48, 3, 4, 5, 7, 64);
     int jumps_ptrace = np > 0 && task_guard_jumps_valid(ins, np) == 0;
-    int task_alloc_n = build_task_alloc_prog(ins, 320, 7, 8, 9, 10);
+    int task_alloc_n = build_task_alloc_prog(ins, 320, 7, 8, 9, 10, -1);
     int task_alloc_ok = task_alloc_n > 0;
     struct bpf_raw_insn completion_ins[32];
     int task_free_n = build_task_admission_complete_prog(completion_ins, 32, 11, 12, 0);
