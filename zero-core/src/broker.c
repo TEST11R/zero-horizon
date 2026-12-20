@@ -2,6 +2,8 @@
 #include "nonce_journal.h"
 #include "supervisor_lease.h"
 #include "seal_recovery.h"
+#include "exec_manifest.h"
+#include "measured_exec.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +36,7 @@ static int g_wipe_fd = -1;
 static char g_runtime[384];
 static char g_volume[384];
 static char g_policy[384];
+static char g_exec_manifest[512];
 static char g_self[384];
 static char g_profile[16];
 static char g_canonical[512];
@@ -584,6 +587,12 @@ static void handle_authenticated_status_test(int cfd) {
 }
 #endif
 
+
+static int broker_enroll_measured_exec(int fd, void *context) {
+    (void)context;
+    return arcum_seal_add_measured_exec_fd(fd);
+}
+
 /* Read and advance the durable broker-session journal before attaching BPF.
  * An interrupted PREPARING/ARMING/ARMED record cannot be discarded during
  * startup: a fresh channel-bound owner lease must close it before a new
@@ -854,6 +863,15 @@ static int daemon_main(void) {
     if (strcmp(g_profile, "production") != 0 && strcmp(g_profile, "lab") != 0) {
         arcum_die("profile must be lab or production");
     }
+    if (strcmp(g_profile, "production") == 0 && !g_exec_manifest[0]) {
+#ifdef ARCUM_TEST_HOOKS
+        if (!g_e2e_production_test)
+            arcum_die("production requires an owner-signed --exec-manifest");
+        fprintf(stderr, "arcum-broker: TEST-ONLY measured-exec manifest bypass (initramfs has no fs-verity fixture)\n");
+#else
+        arcum_die("production requires an owner-signed --exec-manifest");
+#endif
+    }
     if (arcum_sha256_file(g_self, g_image) != 0) arcum_die("cannot hash executable");
     if (arcum_sha256_file(g_policy, g_policy_hash) != 0) arcum_die("cannot hash policy");
     if (volume_stable_hash(g_volume, g_stable) != AR_OK) arcum_die("cannot hash volume");
@@ -966,7 +984,31 @@ static int daemon_main(void) {
         if (arcum_seal_set_group_generation(g_recovery_generation) != 0)
             arcum_die("cannot synchronize BPF group generation to recovery journal: %s",
                       strerror(errno));
-        if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
+        /* The measurement API is intentionally closed once any protected
+         * TASK_STORAGE member has been enrolled. Register the signed app
+         * executables in this owner-only pre-enrollment window. */
+        if (g_exec_manifest[0]) {
+            uint8_t header[ARCUM_HEADER_SIZE];
+            uint8_t owner_pub[32];
+            size_t registered = 0;
+            if (volume_read_header(g_volume, header) != AR_OK)
+                arcum_die("cannot read owner pin for executable manifest");
+            memcpy(owner_pub, header + ARCUM_OFF_OWNER_ED, sizeof owner_pub);
+            arcum_cleanse(header, sizeof header);
+            if (arcum_exec_manifest_enroll(g_exec_manifest, owner_pub,
+                    broker_enroll_measured_exec, NULL, &registered) != 0) {
+                int saved = errno;
+                arcum_cleanse(owner_pub, sizeof owner_pub);
+                arcum_die("owner-signed measured-exec manifest enrollment failed: %s",
+                          strerror(saved));
+            }
+            arcum_cleanse(owner_pub, sizeof owner_pub);
+            fprintf(stderr,
+                    "arcum-broker: owner-signed measured-exec manifest accepted entries=%zu\n",
+                    registered);
+        }
+        if (arcum_seal_add_pid(getpid()) != 0)
+            arcum_die("bpf lsm seal add broker pid failed");
         g_sealed = 0;
         g_seccomp = 0;
     } else {
@@ -1177,7 +1219,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  arcum-broker init --runtime DIR --volume PATH --ed-pub HEX --x-pub HEX\n"
-            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--supervise] [--self PATH]\n"
+            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--exec-manifest PATH] [--supervise] [--self PATH]\n"
             "  arcum-broker arm --runtime DIR --profile lab|production\n"
             "  arcum-broker client --runtime DIR status|measure|session|put|get|zero|hold|syscall|raw\n");
 }
@@ -1190,6 +1232,12 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) snprintf(g_runtime, sizeof g_runtime, "%s", argv[++i]);
         else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) snprintf(g_volume, sizeof g_volume, "%s", argv[++i]);
         else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) snprintf(g_policy, sizeof g_policy, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--exec-manifest") == 0 && i + 1 < argc) {
+            const char *manifest_path = argv[++i];
+            if (strlen(manifest_path) >= sizeof g_exec_manifest)
+                arcum_die("exec manifest path too long");
+            memcpy(g_exec_manifest, manifest_path, strlen(manifest_path) + 1u);
+        }
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) snprintf(g_profile, sizeof g_profile, "%s", argv[++i]);
         else if (strcmp(argv[i], "--self") == 0 && i + 1 < argc) snprintf(g_self, sizeof g_self, "%s", argv[++i]);
         else if (strcmp(argv[i], "--supervise") == 0) g_supervise = 1;

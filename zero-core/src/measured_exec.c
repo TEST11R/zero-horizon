@@ -5,12 +5,35 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fsverity.h>
+#include <linux/openat2.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #define ARCUM_FSVERITY_DIGEST_MAX 64u
+
+int arcum_exec_open_path(const char *absolute_path) {
+    if (!absolute_path || absolute_path[0] != '/' ||
+        strlen(absolute_path) < 2u ||
+        strlen(absolute_path) > ARCUM_EXEC_PATH_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+#if defined(SYS_openat2)
+    struct open_how how;
+    memset(&how, 0, sizeof how);
+    how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    return (int)syscall(SYS_openat2, AT_FDCWD, absolute_path,
+                        &how, sizeof how);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 static int valid_exec_stat(const struct stat *st) {
     if (!S_ISREG(st->st_mode) || st->st_size <= 0 ||
         !(st->st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) ||

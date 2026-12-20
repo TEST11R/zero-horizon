@@ -1,6 +1,8 @@
 #include "arcum.h"
 #include "owner_file.h"
 #include "owner_keyfile.h"
+#include "exec_manifest.h"
+#include "measured_exec.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -128,6 +130,39 @@ static int do_keygen(const char *dir) {
     arcum_cleanse(x_priv, sizeof x_priv);
     printf("OK owner=%s\n", dir);
     return 0;
+}
+
+
+static int do_manifest_create(const char *owner, const char *output,
+                              const char *const *exec_paths, size_t exec_count) {
+    uint8_t owner_pub[32] = {0}, owner_priv[32] = {0};
+    char owner_pub_path[512], owner_priv_path[512];
+    int rc = 1;
+
+    if (!owner || !output || !exec_paths || exec_count == 0u ||
+        exec_count > ARCUM_EXEC_MANIFEST_MAX_ENTRIES) {
+        errno = EINVAL;
+        return 1;
+    }
+    if (arcum_crypto_init() != 0) goto done;
+    if (snprintf(owner_pub_path, sizeof owner_pub_path,
+                 "%s/ed25519.pub", owner) >= (int)sizeof owner_pub_path ||
+        snprintf(owner_priv_path, sizeof owner_priv_path,
+                 "%s/ed25519.priv", owner) >= (int)sizeof owner_priv_path)
+        goto done;
+    if (arcum_owner_read_key32(owner_pub_path, owner_pub, 0) != 0 ||
+        arcum_owner_read_key32(owner_priv_path, owner_priv, 1) != 0)
+        goto done;
+    if (arcum_exec_manifest_create_file(output, exec_paths, exec_count,
+                                        owner_pub, owner_priv) != 0)
+        goto done;
+    printf("OK signed fs-verity executable manifest entries=%zu output=%s\n",
+           exec_count, output);
+    rc = 0;
+done:
+    arcum_cleanse(owner_pub, sizeof owner_pub);
+    arcum_cleanse(owner_priv, sizeof owner_priv);
+    return rc;
 }
 
 static int do_unlock(const char *runtime, const char *owner, const char *volume,
@@ -456,7 +491,9 @@ int main(int argc, char **argv) {
     const char *cmd = NULL;
     const char *dir = NULL, *runtime = NULL, *owner = NULL, *volume = NULL;
     const char *expect = NULL, *nonce = NULL, *dump = NULL, *broker_pin = NULL;
-    const char *name = NULL, *input = NULL;
+    const char *name = NULL, *input = NULL, *output = NULL;
+    const char *exec_paths[ARCUM_EXEC_MANIFEST_MAX_ENTRIES];
+    size_t exec_count = 0;
     int require_host_confidential = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) dir = argv[++i];
@@ -467,6 +504,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--broker-pin") == 0 && i + 1 < argc) broker_pin = argv[++i];
         else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) name = argv[++i];
         else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input = argv[++i];
+        else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) output = argv[++i];
+        else if (strcmp(argv[i], "--exec") == 0 && i + 1 < argc && exec_count < ARCUM_EXEC_MANIFEST_MAX_ENTRIES) exec_paths[exec_count++] = argv[++i];
         else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
         else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
@@ -480,7 +519,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!cmd) {
-        fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
+        fprintf(stderr, "usage: arcum-owner keygen|manifest-create|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
         return 1;
     }
     /* T-103: a valid broker signature and a sealed guest LSM are not proof
@@ -510,6 +549,11 @@ int main(int argc, char **argv) {
         }
         return do_auth_object(runtime,owner,broker_pin,expect,name,input,dir,
                               strcmp(cmd,"auth-put")==0);
+    }
+    if (strcmp(cmd, "manifest-create") == 0) {
+        if (!owner || !output || exec_count == 0u)
+            arcum_die("manifest-create needs --owner DIR --output FILE and one or more --exec PATH arguments");
+        return do_manifest_create(owner, output, exec_paths, exec_count);
     }
     if (strcmp(cmd, "selftest") == 0) return selftest();
     if (strcmp(cmd, "keygen") == 0) {
