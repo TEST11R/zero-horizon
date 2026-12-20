@@ -37,6 +37,7 @@ for mode in $modes; do
         two-supervisors) marker=ZH061_TWO_SUPERVISORS_PASS ;;
         supervisor-capacity-64) marker=ZH062_SUPERVISOR_CAPACITY_64_PASS ;;
         supervisor-publication-rollback) marker=ZH063_SUPERVISOR_PUBLICATION_ROLLBACK_PASS ;;
+        owner-death-reaper-gap) marker=ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -210,6 +211,23 @@ INIT
             }
             grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
                 echo "FAIL CP063 reaper did not reap exactly one supervisor run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "owner-death-reaper-gap" ]; then
+            grep -q 'PASS CP064 broker/owner process exited after arming' "$work/serial.log" || {
+                echo "FAIL CP064 owner process exit boundary missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP064 supervisor post-expiry fork denied with EPERM' "$work/serial.log" || {
+                echo "FAIL CP064 lease did not deny the post-expiry fork run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'OBSERVED GAP: existing supervisor and workload remained alive after owner exit and lease expiry; no independent reaper ran' "$work/serial.log" || {
+                echo "FAIL CP064 owner-death reaper gap was not reproduced run $run" >&2
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }

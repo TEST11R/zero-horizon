@@ -2424,6 +2424,355 @@ done:
     return rc;
 }
 
+
+struct owner_death_gate_message {
+    int status;
+    uint64_t expiry_ns;
+};
+
+struct owner_death_result_message {
+    int status;
+    pid_t supervisor;
+    uint64_t expiry_ns;
+};
+
+static int owner_death_wait_until(uint64_t deadline_ns) {
+    for (;;) {
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+            return -1;
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= deadline_ns)
+            return 0;
+        uint64_t remaining = deadline_ns - current;
+        if (remaining > UINT64_C(1000000))
+            remaining = UINT64_C(1000000);
+        struct timespec pause = {
+            .tv_sec = (time_t)(remaining / UINT64_C(1000000000)),
+            .tv_nsec = (long)(remaining % UINT64_C(1000000000)),
+        };
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+}
+
+static int owner_death_write_event(int fd, char event) {
+    ssize_t n;
+    do { n = write(fd, &event, 1); } while (n < 0 && errno == EINTR);
+    return n == 1 ? 0 : -1;
+}
+
+/* CP-064 is deliberately a negative qualification: after the broker/owner
+ * process exits, the kernel lease still denies new forks at expiry, but no
+ * surviving guardian currently invokes the two-pass reaper. Existing members
+ * therefore remain alive beyond the deadline. The test demonstrates this
+ * exact gap rather than mislabelling lease admission denial as teardown. */
+static int owner_death_reaper_gap_guest_test(void) {
+    int gate[2] = {-1, -1};
+    int result_pipe[2] = {-1, -1};
+    int event_pipe[2] = {-1, -1};
+    pid_t owner = -1;
+    int rc = 1;
+    struct owner_death_result_message result;
+    memset(&result, 0, sizeof result);
+
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("CP064 subreaper");
+        return 1;
+    }
+    if (pipe(gate) != 0 || pipe(result_pipe) != 0 || pipe(event_pipe) != 0) {
+        perror("CP064 pipes");
+        goto done;
+    }
+
+    owner = fork();
+    if (owner < 0) {
+        perror("CP064 owner fork");
+        goto done;
+    }
+    if (owner == 0) {
+        close(result_pipe[0]);
+        close(event_pipe[0]);
+        pid_t supervisor = -1;
+        struct owner_death_gate_message gate_message = {
+            .status = 1,
+            .expiry_ns = 0,
+        };
+        struct owner_death_result_message owner_result = {
+            .status = 1,
+            .supervisor = -1,
+            .expiry_ns = 0,
+        };
+        int supervisor_pidfd = -1;
+        int supervisor_ready[2] = {-1, -1};
+
+        if (arcum_seal_init() != 0) {
+            perror("CP064 owner arcum_seal_init");
+            goto owner_fail;
+        }
+        if (pipe(supervisor_ready) != 0) {
+            perror("CP064 supervisor-ready pipe");
+            goto owner_fail;
+        }
+        supervisor = fork();
+        if (supervisor < 0) {
+            perror("CP064 supervisor fork");
+            goto owner_fail;
+        }
+        if (supervisor == 0) {
+            close(gate[1]);
+            close(result_pipe[1]);
+            close(supervisor_ready[0]);
+            struct owner_death_gate_message received;
+            ssize_t got;
+            do { got = read(gate[0], &received, sizeof received); }
+            while (got < 0 && errno == EINTR);
+            close(gate[0]);
+            if (got != (ssize_t)sizeof received || received.status != 0 ||
+                received.expiry_ns == 0)
+                _exit(70);
+
+            pid_t workload = fork();
+            if (workload < 0)
+                _exit(71);
+            if (workload == 0) {
+                close(supervisor_ready[1]);
+                uint64_t workload_alive_at =
+                    received.expiry_ns + UINT64_C(400000000);
+                uint64_t workload_exit_at =
+                    received.expiry_ns + UINT64_C(1300000000);
+                if (owner_death_wait_until(workload_alive_at) != 0 ||
+                    owner_death_write_event(event_pipe[1], 'W') != 0 ||
+                    owner_death_wait_until(workload_exit_at) != 0 ||
+                    owner_death_write_event(event_pipe[1], 'w') != 0)
+                    _exit(72);
+                _exit(0);
+            }
+            if (owner_death_write_event(event_pipe[1], 'G') != 0 ||
+                owner_death_write_event(supervisor_ready[1], 'G') != 0)
+                _exit(73);
+            close(supervisor_ready[1]);
+
+            if (owner_death_wait_until(received.expiry_ns +
+                                       UINT64_C(100000000)) != 0)
+                _exit(74);
+            pid_t late_child = fork();
+            if (late_child == 0)
+                _exit(90); /* unexpected: admission reopened after expiry */
+            if (late_child > 0) {
+                (void)waitpid(late_child, NULL, 0);
+                (void)owner_death_write_event(event_pipe[1], 'F');
+                _exit(75);
+            }
+            if (errno != EPERM ||
+                owner_death_write_event(event_pipe[1], 'D') != 0)
+                _exit(76);
+
+            if (owner_death_wait_until(received.expiry_ns +
+                                       UINT64_C(800000000)) != 0 ||
+                owner_death_write_event(event_pipe[1], 'S') != 0)
+                _exit(77);
+            int workload_status = 0;
+            if (waitpid(workload, &workload_status, 0) != workload ||
+                !WIFEXITED(workload_status) || WEXITSTATUS(workload_status) != 0 ||
+                owner_death_write_event(event_pipe[1], 'X') != 0)
+                _exit(78);
+            _exit(0);
+        }
+
+        close(gate[0]);
+        gate[0] = -1;
+        close(supervisor_ready[1]);
+        supervisor_ready[1] = -1;
+        supervisor_pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+        if (supervisor_pidfd < 0 ||
+            arcum_seal_add_pidfd(supervisor_pidfd) != 0) {
+            perror("CP064 supervisor enrollment");
+            goto owner_fail;
+        }
+        close(supervisor_pidfd);
+        supervisor_pidfd = -1;
+
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("CP064 expiry clock");
+            goto owner_fail;
+        }
+        uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                          (uint64_t)now.tv_nsec;
+        const uint64_t ttl_ns = UINT64_C(2800000000);
+        if (now_ns > UINT64_MAX - ttl_ns) {
+            errno = EOVERFLOW;
+            perror("CP064 expiry overflow");
+            goto owner_fail;
+        }
+        gate_message.status = 0;
+        gate_message.expiry_ns = now_ns + ttl_ns;
+        uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                           (uint32_t)supervisor;
+        uint8_t proof[32];
+        memset(proof, 0x64, sizeof proof);
+        if (arcum_seal_authorize_supervisor(subject, 1,
+                                             gate_message.expiry_ns,
+                                             proof) != 0) {
+            explicit_bzero(proof, sizeof proof);
+            perror("CP064 supervisor authorization");
+            goto owner_fail;
+        }
+        explicit_bzero(proof, sizeof proof);
+        if (write(gate[1], &gate_message, sizeof gate_message) !=
+            (ssize_t)sizeof gate_message) {
+            perror("CP064 release supervisor before arm");
+            goto owner_fail;
+        }
+        close(gate[1]);
+        gate[1] = -1;
+        char supervisor_ready_event = 0;
+        ssize_t ready_bytes;
+        do { ready_bytes = read(supervisor_ready[0], &supervisor_ready_event, 1); }
+        while (ready_bytes < 0 && errno == EINTR);
+        close(supervisor_ready[0]);
+        supervisor_ready[0] = -1;
+        if (ready_bytes != 1 || supervisor_ready_event != 'G') {
+            fprintf(stderr, "CP064 supervisor workload did not start before arm bytes=%zd event=%c errno=%d\\n",
+                    ready_bytes, supervisor_ready_event, errno);
+            goto owner_fail;
+        }
+        if (arcum_seal_arm() != 0) {
+            perror("CP064 arm");
+            goto owner_fail;
+        }
+        owner_result.status = 0;
+        owner_result.supervisor = supervisor;
+        owner_result.expiry_ns = gate_message.expiry_ns;
+        if (write(result_pipe[1], &owner_result, sizeof owner_result) !=
+            (ssize_t)sizeof owner_result)
+            _exit(79);
+        close(result_pipe[1]);
+        close(event_pipe[1]);
+        _exit(0);
+
+owner_fail:
+        if (supervisor_pidfd >= 0)
+            close(supervisor_pidfd);
+        if (supervisor_ready[0] >= 0) close(supervisor_ready[0]);
+        if (supervisor_ready[1] >= 0) close(supervisor_ready[1]);
+        if (gate[1] >= 0) {
+            ssize_t gate_bytes = write(gate[1], &gate_message, sizeof gate_message);
+            (void)gate_bytes;
+        }
+        owner_result.status = 1;
+        owner_result.supervisor = supervisor;
+        owner_result.expiry_ns = gate_message.expiry_ns;
+        ssize_t result_bytes = write(result_pipe[1], &owner_result, sizeof owner_result);
+        (void)result_bytes;
+        _exit(80);
+    }
+
+    close(gate[0]); gate[0] = -1;
+    close(gate[1]); gate[1] = -1;
+    close(result_pipe[1]); result_pipe[1] = -1;
+    close(event_pipe[1]); event_pipe[1] = -1;
+    {
+        ssize_t got;
+        do { got = read(result_pipe[0], &result, sizeof result); }
+        while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)sizeof result || result.status != 0 ||
+            result.supervisor <= 0 || result.expiry_ns == 0) {
+            fprintf(stderr, "FAIL CP064 owner did not arm and report supervisor status=%d bytes=%zd errno=%d\n",
+                    result.status, got, errno);
+            goto done;
+        }
+    }
+    {
+        int owner_status = 0;
+        if (waitpid(owner, &owner_status, 0) != owner ||
+            !WIFEXITED(owner_status) || WEXITSTATUS(owner_status) != 0) {
+            fprintf(stderr, "FAIL CP064 owner process did not exit cleanly status=%d errno=%d\n",
+                    owner_status, errno);
+            goto done;
+        }
+        owner = -1;
+    }
+    puts("PASS CP064 broker/owner process exited after arming");
+
+    unsigned int seen = 0;
+    while (seen != ((1U << 6) - 1U)) {
+        struct pollfd pfd = {.fd = event_pipe[0], .events = POLLIN};
+        int ready;
+        do { ready = poll(&pfd, 1, 9000); } while (ready < 0 && errno == EINTR);
+        if (ready <= 0 || !(pfd.revents & POLLIN)) {
+            fprintf(stderr, "FAIL CP064 timed out waiting for orphan-member events seen=0x%x errno=%d\n",
+                    seen, errno);
+            goto done;
+        }
+        char event = 0;
+        ssize_t got;
+        do { got = read(event_pipe[0], &event, 1); }
+        while (got < 0 && errno == EINTR);
+        if (got != 1) {
+            fprintf(stderr, "FAIL CP064 event pipe read=%zd errno=%d\n", got, errno);
+            goto done;
+        }
+        if (event == 'F') {
+            fprintf(stderr, "FAIL CP064 new fork unexpectedly succeeded after fixed lease expiry\n");
+            goto done;
+        }
+        unsigned int bit = event == 'G' ? 0 :
+                           event == 'D' ? 1 :
+                           event == 'W' ? 2 :
+                           event == 'S' ? 3 :
+                           event == 'w' ? 4 :
+                           event == 'X' ? 5 : 31;
+        if (bit >= 6 || (seen & (1U << bit)) != 0) {
+            fprintf(stderr, "FAIL CP064 unexpected/duplicate event=%c seen=0x%x\n",
+                    event, seen);
+            goto done;
+        }
+        seen |= 1U << bit;
+    }
+    puts("PASS CP064 supervisor post-expiry fork denied with EPERM");
+    puts("OBSERVED GAP: existing supervisor and workload remained alive after owner exit and lease expiry; no independent reaper ran");
+    puts("ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP");
+    {
+        int adopted = 0;
+        for (;;) {
+            int status = 0;
+            pid_t child = waitpid(-1, &status, 0);
+            if (child > 0) {
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    fprintf(stderr, "FAIL CP064 adopted process=%d status=%d\n",
+                            (int)child, status);
+                    goto done;
+                }
+                adopted++;
+                continue;
+            }
+            if (child < 0 && errno == EINTR) continue;
+            if (child < 0 && errno == ECHILD) break;
+            perror("CP064 adopted waitpid");
+            goto done;
+        }
+        if (adopted != 1) {
+            fprintf(stderr, "FAIL CP064 expected the owner-orphaned supervisor to be adopted got=%d\n",
+                    adopted);
+            goto done;
+        }
+    }
+    rc = 0;
+
+done:
+    if (owner > 0)
+        (void)waitpid(owner, NULL, 0);
+    if (gate[0] >= 0) close(gate[0]);
+    if (gate[1] >= 0) close(gate[1]);
+    if (result_pipe[0] >= 0) close(result_pipe[0]);
+    if (result_pipe[1] >= 0) close(result_pipe[1]);
+    if (event_pipe[0] >= 0) close(event_pipe[0]);
+    if (event_pipe[1] >= 0) close(event_pipe[1]);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -2459,6 +2808,9 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--supervisor-publication-rollback") == 0) {
         return supervisor_publication_rollback_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--owner-death-reaper-gap") == 0) {
+        return owner_death_reaper_gap_guest_test();
     }
     if (argc > 1 && strcmp(argv[1], "--bounded-index-probe") == 0) {
         return arcum_seal_test_probe_bounded_map_iterator() == 0 ? 0 : 1;

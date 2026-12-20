@@ -837,3 +837,13 @@ A test execution and a security result are different claims. A missing prerequis
 - Final AArch64 Oracle 7.0.0-1017 QEMU TCG matrix: full-seal-init 3/3, two-supervisor arm-success 3/3, lease-expiry/group teardown 3/3, signed-manifest broker/owner LOCK E2E 3/3. Native AArch64 build, portable suite, x86-64 compile-only build, BPF custody checker, runner shell syntax and git diff --check passed before final secret-wipe ordering hardening; final revalidation is run before publication.
 - Evidence: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/ (12 compressed serial logs, two input SHA-256 manifests and SHA256SUMS).
 - Limits: two whole-task-list scans, O(system task count); not a bounded group-size reaper. No atomic in-flight task_alloc drain barrier, so concurrent task admission can race revoke/kill. Generic production wait/reap, task_free/exit, PID/TID/namespace, high-fan-in and simultaneous revoke/admission races remain open. Fixed 24-hour lease has no renewal. QEMU TCG is not native x86/ARM hardware or outer-runtime/attestation/power-loss qualification. ZH-015 remains PARTIAL; ZH-004 blocked; ZH-008 blocked; ADR-0001 PROPOSED.
+
+
+## ZH-CP-064 — broker owner-death reaper-gap negative qualification — 2026-12-20
+
+- Fresh Oracle 7.0.0-1017 AArch64 QEMU TCG owner-death matrix: **3/3 passed as a gap reproduction**. Each boot started a separate broker/owner process, enrolled and authorized one supervisor, armed Zero, then exited the owner.
+- At the fixed lease deadline, the surviving supervisor's attempt to fork a new child was denied with EPERM. An already-running workload and its supervisor both remained alive after expiry; the two-pass reaper did not run because its exact owner process had exited.
+- The two surviving group members later exited voluntarily so the disposable guest could finish. The guest exit status was 0; this is not evidence of automatic teardown.
+- Marker: ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP. Evidence: zero-core/tests/results/cp064-owner-death-reaper-gap-20261220/final/; raw logs, compressed logs and initramfs files all verify against SHA256SUMS.
+- Full native make -j2 all: PASS. make -j2 test-portable: PASS. CP056–CP064 BPF source-custody checker: PASS. Guest runner shell syntax, checker Python compilation and git diff --check: PASS.
+- Interpretation: fixed expiry closes admission but does not autonomously kill existing members after owner death. An independently authorised Guardian and its failure/restart model are required before ZH-015 can be accepted. This is a release blocker; ZH-015 remains PARTIAL.

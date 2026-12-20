@@ -894,4 +894,27 @@ for required in (
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP063 publication runner assertion missing {required}")
 
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, 17 owned hooks and TASK_STORAGE custody")
+# CP064 keeps the owner-death negative qualification visible. The test must
+# establish both parts: fixed lease still denies a late fork, while an already
+# running supervisor/workload remain alive because no separate guardian reaps.
+for required in (
+    "owner_death_reaper_gap_guest_test",
+    "arcum_seal_arm()",
+    "received.expiry_ns +",
+    "UINT64_C(100000000)",
+    "errno != EPERM",
+    "OBSERVED GAP: existing supervisor and workload remained alive after owner exit and lease expiry; no independent reaper ran",
+    "ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP064 owner-death gap reproduction missing {required}")
+for required in (
+    "owner-death-reaper-gap) marker=ZH064_OWNER_DEATH_NO_AUTOREAPER_GAP",
+    "PASS CP064 broker/owner process exited after arming",
+    "PASS CP064 supervisor post-expiry fork denied with EPERM",
+    "OBSERVED GAP: existing supervisor and workload remained alive after owner exit and lease expiry; no independent reaper ran",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP064 owner-death runner assertion missing {required}")
+
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap reproduced (release blocker), 17 owned hooks and TASK_STORAGE custody")

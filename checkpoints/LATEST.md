@@ -1,36 +1,23 @@
-# Zero-Horizon Checkpoint — ZH-CP-063
+# Zero-Horizon Checkpoint — ZH-CP-064
 
 Date: 2026-12-20
-Repository: TEST11R/zero-horizon
-Active engineering branch: `work/cp063-supervisor-publication`
-CP-062 parent: `2b832df9e750d5f89cad08fb31a9005598be1609`
-CP-063 engineering commit: `31e65012f9c28bcf7b05720096381d9318840ce8`.
+Active engineering branch: `work/cp064-owner-death-boundary`
+CP-063 parent: `8f8954a9b441b9a3481560a9e591c2ca9e17199d`
 
-## Result
+## Result — blocker reproduced
 
-CP-063 changes supervisor authorization to publish the TASK_STORAGE role before the bounded inventory slot. If inventory publication fails, it attempts to restore the exact PENDING record. If rollback also fails, the operation reports EUCLEAN and ARM remains blocked because the supervisor authorization bitmap/count is not advanced. A later same-process retry repairs the missing inventory record. The 64-bit authorized-slot bitmap also makes repeated authorization idempotent and prevents count drift.
+CP-064 adds a real owner-process exit boundary test. The broker/owner exits after ARM. The existing supervisor's attempt to fork after its fixed lease deadline is denied with EPERM, but both the already-running supervisor and its workload remain alive and report liveness after expiry. No surviving process runs the explicit two-pass reaper.
 
-## Validation
+**Reproduced 3/3 fresh Oracle 7.0.0-1017 AArch64 QEMU TCG boots.** Evidence is stored under `zero-core/tests/results/cp064-owner-death-reaper-gap-20261220/final/`; `SHA256SUMS` verified.
 
-Oracle 7.0.0-1017-oracle AArch64 QEMU TCG:
-- Supervisor TASK_STORAGE publication failure: pending record and empty inventory preserved.
-- Inventory publication failure: TASK_STORAGE rolled back to exact PENDING record.
-- Rollback failure: partial supervisor record remains unindexed; EUCLEAN returned; ARM refused.
-- Retry repaired the partial record; repeated authorization did not double-count; ARM succeeded.
-- Lease expiry: 258 iterator callbacks, one supervisor matched/signalled, zero failures, owner wait-reaped.
-- Fresh guest boots: 3/3.
-- Evidence SHA-256 manifest: verified.
+This is a negative qualification: CP-064 confirms the lease currently denies new descendants but does not automatically tear down existing members after broker loss. ZH-015 remains PARTIAL; do not claim owner-death teardown or broker restart recovery is solved.
 
-Evidence: `zero-core/tests/results/cp063-supervisor-publication-20261220/final/`.
+## Required next milestone
 
-Full validation on the final revision passed: make -j2 all, make -j2 test-portable, the CP056–CP063 BPF source-custody checker, guest runner shell syntax, Python checker compilation and git diff --check.
+Design and implement an independently authorised Guardian/recovery process before ARM. It must survive broker exit; retain validated map and reaper-link custody; have a distinct exact process identity and narrowly scoped BPF command authority; trigger close/drain/revoke/kill after owner loss; recover partial publication and interrupted multi-pass teardown; and enforce durable generation/replay state across Guardian restart. Do not replace the current exact thread identity with a reusable PID or grant unrestricted root reaper access.
 
-## Remaining qualification
+Other open gates remain: ADR-0001, protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF adapters, Terminal V4 pilot, release operations, Arcum Horizon federation, host/provider anti-rollback, physical power loss, native x86/KVM and production Firecracker/jailer/attestation, independent review, broader lifecycle and namespace tests.
 
-ZH-015 remains PARTIAL. CP-063 is not owner-death/restart recovery: it does not cover owner death during enrollment, process death in the middle of a multi-supervisor revoke, broker restart, persistent pidfd/bitmap reconstruction, stale-generation replay after restart, or a durable anti-rollback floor. Broader task exit/reap/task_free, PID/TID, namespace/thread/clone3 and high-fan-in qualification remain open.
+No deployment, ordinary-host Zero arming, canonical SSDB mutation or main/integration merge occurred.
 
-Fixed-TTL/no-renewal acceptance, host/provider anti-rollback, physical power loss, native x86 hardware/KVM, production KVM/Firecracker/jailer/attestation and independent kernel/BPF/LSM review remain open. ADR-0001 is still PROPOSED; protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked; release operations remain planned and Arcum Horizon federation deferred.
-
-No deployment, production data mutation, ordinary-host Zero arming or main/integration merge occurred.
-
-History: `checkpoints/history/ZH-CP-063-2026-12-20.md`.
+History: `checkpoints/history/ZH-CP-064-2026-12-20.md`.
