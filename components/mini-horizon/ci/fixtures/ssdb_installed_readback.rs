@@ -1375,6 +1375,114 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
     assert_eq!(publication(recheck(&path, scope, &key)), after_new);
     assert_eq!(journal.writes.get(), 5);
     assert_eq!(journal.completed.get(), 4);
+
+    // Use the reusable journal behind the same recovered host and installed
+    // client, without the handcrafted marker history or compatibility shim.
+    let journal_path = directory.path().join("native-runtime-journal");
+    let journal_id = Identity {
+        building: [91; 16],
+        flat: [93; 16],
+    };
+    let journal_scope = Scope::initial(journal_id);
+    let journal_key = FlatKey::generate().unwrap();
+    provision(&journal_path, journal_id, &journal_key).unwrap();
+    commit_once(
+        &journal_path,
+        journal_scope,
+        &journal_key,
+        RequestId([21; 16]),
+        &[Mutation::CompareAndSet {
+            key: b"fixture-floor",
+            expected_version: None,
+            value: b"seed",
+        }],
+    )
+    .unwrap();
+    let floor = publication(recheck(&journal_path, journal_scope, &journal_key));
+    let new_journal = || {
+        native_file_task_journal::FileTaskJournal::new(
+            &journal_path,
+            journal_scope,
+            &journal_key,
+            &other_pin,
+        )
+    };
+    let recovered = |journal: &native_file_task_journal::FileTaskJournal<'_>| {
+        journal.confirm_history(floor, future()).unwrap()
+    };
+    let assert_journal = |writes: u64, rows: usize| {
+        let flat = Flat::open_scoped(&journal_path, journal_scope, &journal_key).unwrap();
+        assert_eq!(flat.generation(), floor.generation.get() + writes);
+        assert_eq!(flat.entries_with_prefix(b"v2/task/").count(), rows);
+    };
+    {
+        let adapter = new_journal();
+        let mut runtime = LocalRuntime::with_recovered_task_journal(
+            &verifier,
+            &grants,
+            NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+            NonZeroUsize::new(8).unwrap(),
+            [recovered(&adapter)],
+            &adapter,
+        )
+        .unwrap();
+        configure(&mut runtime);
+        runtime
+            .attach_recovered_installation(OTHER_MARKER, other_manifest.clone(), &other_pin)
+            .unwrap();
+        let completed = submit(&mut runtime, &other_pin, 8).unwrap();
+        assert_journal(0, 0);
+        let result = runtime
+            .drive_recovered_installed_task(
+                &other_manifest,
+                OTHER_MARKER,
+                &other_pin,
+                &target,
+                &completed,
+            )
+            .unwrap();
+        assert_eq!(
+            (result.state, result.result),
+            (TaskState::Completed, Some(48))
+        );
+        assert_journal(2, 1);
+        let pending = submit(&mut runtime, &other_pin, 9).unwrap();
+        assert!(matches!(
+            runtime.start_native_for_resource(&other_manifest, OTHER_MARKER, &target, &pending),
+            Ok(Start::Started(_))
+        ));
+        assert_journal(3, 2);
+    }
+    let adapter = new_journal();
+    let mut runtime = LocalRuntime::with_recovered_task_journal(
+        &verifier,
+        &grants,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [recovered(&adapter)],
+        &adapter,
+    )
+    .unwrap();
+    configure(&mut runtime);
+    runtime
+        .attach_recovered_installation(OTHER_MARKER, other_manifest.clone(), &other_pin)
+        .unwrap();
+    for spent in [8, 9] {
+        assert!(matches!(
+            submit(&mut runtime, &other_pin, spent),
+            Err(TaskError::Conflict)
+        ));
+    }
+    assert_journal(3, 2);
+    let fresh = submit(&mut runtime, &other_pin, 10).unwrap();
+    let result = runtime
+        .drive_recovered_installed_task(&other_manifest, OTHER_MARKER, &other_pin, &target, &fresh)
+        .unwrap();
+    assert_eq!(
+        (result.state, result.result),
+        (TaskState::Completed, Some(50))
+    );
+    assert_journal(5, 3);
 }
 
 #[test]
