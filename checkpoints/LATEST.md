@@ -3,7 +3,7 @@
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
 Branch: work/zh042-broker-manifest-e2e
-Commit: see the CP-042 source/evidence commit in this branch history.
+Source/evidence commit: 9eb931a (Qualify production broker signed-manifest guest flow).
 
 Latest validated development result: CP-042 connects the CP-040
 owner-signed fs-verity executable manifest to the full broker/owner QEMU
