@@ -793,6 +793,14 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         "revoked" => {
                             let installed = authority.first.replace(None);
                             assert!(matches!(
+                                pending_a.state(&mut duplex),
+                                Err(PilotDeliveryError::Task(TaskError::Binding(
+                                    BindingError::Client(BootstrapError::Denied)
+                                )))
+                            ));
+                            assert_eq!(pending_b.state(&mut duplex), Ok(TaskState::Queued));
+                            assert!(duplex_journal.started.borrow().is_empty());
+                            assert!(matches!(
                                 pending_a.complete_and_reply(&mut duplex),
                                 Err(PilotDeliveryError::Task(TaskError::Binding(
                                     BindingError::Client(BootstrapError::Denied)

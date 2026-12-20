@@ -156,6 +156,24 @@ pub fn admit_pilot_reply<'a>(
 }
 
 impl PendingPilotReply<'_> {
+    /// Status stays bound to the admitted target and never releases output.
+    pub fn state(&self, runtime: &mut LocalRuntime<'_>) -> Result<TaskState, PilotDeliveryError> {
+        remaining(self.target.deadline).map_err(|_| PilotDeliveryError::Deadline)?;
+        let app = &self.target.app;
+        let mut client = runtime
+            .client_for_recovered_installation(app.manifest, app.evidence, app.expected)
+            .map_err(|error| {
+                PilotDeliveryError::Task(TaskError::Binding(crate::bindings::BindingError::Client(
+                    error,
+                )))
+            })?;
+        let snapshot = client
+            .snapshot_for_resource(self.target.resource, &self.ticket)
+            .map_err(PilotDeliveryError::Task)?;
+        remaining(self.target.deadline).map_err(|_| PilotDeliveryError::Deadline)?;
+        Ok(snapshot.state)
+    }
+
     /// Finish only through the existing journal and fresh exact authority
     /// checks, then send only to the originating stream. The caller ends its
     /// request with a write-half close; dropping this handle ends the reply.
