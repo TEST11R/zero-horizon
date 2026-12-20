@@ -69,17 +69,19 @@ These are real security blockers, not optional polish. Do not start protected Mi
 
 **CP-053 partial implementation:** The owner-signed session transcript v2 binds a fixed 24-hour TTL. After signature verification, broker derives an absolute CLOCK_MONOTONIC expiry. The 48-byte BTF TASK_STORAGE record carries the deadline; BPF task_alloc calls bpf_ktime_get_ns(), denies new child allocation at now >= expiry, refreshes TASK_STORAGE after helper pointer invalidation, verifies the exact inherited deadline and copies it into workload records. Broker checks expiry around command receive and uses an absolute-deadline encrypted-frame reader so idle or partial AF_UNIX input cannot hold the command loop past expiry. Portable lease/handshake and transport tests pass; QEMU BPF matrix passed 9/9 boots and signed-manifest broker/owner matrix passed 3/3.
 
-**Important boundary:** This denies new child/task creation after a fixed deadline. It does not proactively kill, freeze or reap descendants already running when expiry occurs. No lease renewal or dynamic frozen TASK_STORAGE revocation/update path is implemented. The task records remain frozen with their immutable deadline.
+**CP-054 follow-up:** A 3/3 QEMU test keeps a workload alive across expiry, confirms it remains responsive while new spawn is denied, then proves the exact enrolled owner can SIGKILL the known workload PID and the expired supervisor can reap it. The owner can also terminate the still-live expired supervisor. This validates manual teardown of known PIDs, not automatic group discovery/reaping.
+
+**Important boundary:** This denies new child/task creation after a fixed deadline. It does not automatically discover, kill, freeze or reap every descendant already running when expiry occurs. No lease renewal or dynamic frozen TASK_STORAGE revocation/update path is implemented. The task records remain frozen with their immutable deadline.
 
 **Remaining code/security work:**
-1. Define and implement Zero-owned, bounded teardown/reaping for already-admitted descendants when the supervisor expires, disconnects, dies or is revoked. Specify in-flight syscall/task_alloc races and fail-closed order.
+1. Define a trustworthy protected-group descendant inventory that the supervisor cannot mutate or forge. Implement Zero-owned, bounded teardown/reaping for every already-admitted descendant when the supervisor expires, disconnects, dies or is revoked. Specify in-flight syscall/task_alloc races and fail-closed order. CP-054 only demonstrates exact-owner teardown when the PID is already known.
 2. Define renewal (or explicitly prohibit it) without making frozen maps mutable to the supervisor; any replacement authority must be owner-authenticated, generation-bound, broker-mediated and stale-generation safe.
 3. Tie lease generation, recovery journal, task group generation, supervisor pid_tgid/pidfd identity and broker restart/owner reconnect into a durable transition. Process-local highest_generation is not a host-root-proof replay floor.
 4. Add races for high fan-in, task_free, exit/reap, PID/TID reuse, namespaces, clone3 flags, threads, simultaneous revoke/exit/admission and disconnect during partial encrypted frame.
 5. Prove map-FD custody remains closed through inherited/duplicated/transferred/pre-opened/rediscovered descriptors.
 6. Qualify host/provider anti-rollback, physical power-loss, normal production KVM/Firecracker/jailer/attestation, native x86 host and independent kernel/BPF review.
 
-**Acceptance:** actual supported-kernel guest tests show pre-deadline admission works; at/after deadline new task creation fails; already admitted descendants are handled according to the explicit bounded teardown policy; stale generations cannot renew/resurrect; no race leaves an untracked runnable task; idle and fragmented encrypted frames cannot bypass expiry; repeated fresh boots and independent kernel/BPF review pass.
+**Acceptance:** actual supported-kernel guest tests show pre-deadline admission works; at/after deadline new task creation fails; already admitted descendants are discoverable from an authenticated immutable group inventory and are handled by the explicit bounded teardown policy (CP-054 currently covers only a known PID); stale generations cannot renew/resurrect; no race leaves an untracked runnable task; idle and fragmented encrypted frames cannot bypass expiry; repeated fresh boots and independent kernel/BPF review pass.
 
 ### Z2 — durable owner/lease/replay lifecycle
 

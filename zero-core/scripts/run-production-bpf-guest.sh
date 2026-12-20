@@ -61,6 +61,13 @@ INIT
             tail -100 "$work/serial.log" >&2
             exit 1
         }
+        if [ "$mode" = "lease-expiry" ]; then
+            grep -q 'ZH054_OWNER_DESCENDANT_TEARDOWN_PASS' "$work/serial.log" || {
+                echo "FAIL owner descendant teardown marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
         if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then
             echo "FAIL kernel fault signature in $mode run $run" >&2
             exit 1

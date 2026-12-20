@@ -541,11 +541,15 @@ static int test_nonowner_all_commands(int seeded_map) {
 
 static int supervisor_lease_expiry_guest_test(void) {
     int request[2] = {-1, -1}, result[2] = {-1, -1};
+    int worker_pid_pipe[2] = {-1, -1};
+    int worker_ctrl[2] = {-1, -1}, worker_ack[2] = {-1, -1};
     if (arcum_seal_init() != 0) {
         perror("lease-expiry arcum_seal_init");
         return 1;
     }
-    if (pipe(request) != 0 || pipe(result) != 0) {
+    if (pipe(request) != 0 || pipe(result) != 0 ||
+        pipe(worker_pid_pipe) != 0 || pipe(worker_ctrl) != 0 ||
+        pipe(worker_ack) != 0) {
         perror("lease-expiry pipe");
         return 1;
     }
@@ -557,6 +561,8 @@ static int supervisor_lease_expiry_guest_test(void) {
     if (supervisor == 0) {
         close(request[1]);
         close(result[0]);
+        close(worker_pid_pipe[0]);
+        pid_t workload = -1;
         for (;;) {
             char command = 0;
             ssize_t got;
@@ -565,37 +571,65 @@ static int supervisor_lease_expiry_guest_test(void) {
             if (got != 1) _exit(80);
 
             char outcome = 'F';
-            errno = 0;
-            pid_t child = fork();
-            if (command == 'b') {
-                if (child > 0) {
-                    int status = 0;
-                    if (waitpid(child, &status, 0) == child &&
-                        WIFEXITED(status) && WEXITSTATUS(status) == 0)
+            if (command == 'b' && workload < 0) {
+                pid_t child = fork();
+                if (child == 0) {
+                    close(worker_pid_pipe[1]);
+                    close(result[1]);
+                    if (descendant_fork_is_denied() != 0) _exit(81);
+                    for (;;) {
+                        char ping = 0;
+                        ssize_t n;
+                        do { n = read(worker_ctrl[0], &ping, 1); }
+                        while (n < 0 && errno == EINTR);
+                        if (n != 1) _exit(82);
+                        if (ping == 'p') {
+                            char pong = 'A';
+                            if (write(worker_ack[1], &pong, 1) != 1) _exit(83);
+                        } else if (ping == 'q') {
+                            _exit(0);
+                        }
+                    }
+                } else if (child > 0) {
+                    workload = child;
+                    close(worker_ctrl[0]);
+                    close(worker_ack[1]);
+                    if (write(worker_pid_pipe[1], &workload,
+                              sizeof workload) == (ssize_t)sizeof workload)
                         outcome = 'A';
-                } else if (child == 0) {
-                    _exit(descendant_fork_is_denied() == 0 ? 0 : 1);
+                    else
+                        outcome = 'F';
                 }
             } else if (command == 'e') {
+                errno = 0;
+                pid_t child = fork();
                 if (child < 0 && errno == EPERM) {
                     outcome = 'D';
                 } else if (child == 0) {
-                    _exit(81);
+                    _exit(84);
                 } else if (child > 0) {
-                    int status = 0;
+                    int child_status = 0;
                     (void)kill(child, SIGKILL);
-                    (void)waitpid(child, &status, 0);
+                    (void)waitpid(child, &child_status, 0);
                 }
+            } else if (command == 'w' && workload > 0) {
+                int status = 0;
+                if (waitpid(workload, &status, 0) == workload &&
+                    WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+                    outcome = 'K';
             }
             ssize_t wrote;
             do { wrote = write(result[1], &outcome, 1); }
             while (wrote < 0 && errno == EINTR);
-            if (wrote != 1) _exit(82);
+            if (wrote != 1) _exit(85);
         }
     }
 
     close(request[0]);
     close(result[1]);
+    close(worker_pid_pipe[1]);
+    close(worker_ctrl[0]);
+    close(worker_ack[1]);
     int pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
     if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
         perror("lease-expiry enroll supervisor");
@@ -645,6 +679,14 @@ static int supervisor_lease_expiry_guest_test(void) {
         (void)waitpid(supervisor, NULL, 0);
         return 1;
     }
+    pid_t workload = -1;
+    if (read(worker_pid_pipe[0], &workload, sizeof workload) !=
+            (ssize_t)sizeof workload || workload <= 0) {
+        fprintf(stderr, "FAIL owner did not receive workload identity errno=%d\n", errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
 
     /* Wait until strictly after the kernel monotonic expiry boundary. */
     for (;;) {
@@ -663,6 +705,19 @@ static int supervisor_lease_expiry_guest_test(void) {
         while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
     }
 
+    /* An already admitted workload remains alive: expiry is deny-new-task,
+     * not automatic teardown. The exact owner can still signal it. */
+    char ping = 'p', pong = 0;
+    if (write(worker_ctrl[1], &ping, 1) != 1 ||
+        read(worker_ack[0], &pong, 1) != 1 || pong != 'A') {
+        fprintf(stderr, "FAIL existing descendant did not remain responsive after expiry errno=%d\n",
+                errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)kill(workload, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
     command = 'e';
     outcome = 0;
     if (write(request[1], &command, 1) != 1 ||
@@ -670,19 +725,52 @@ static int supervisor_lease_expiry_guest_test(void) {
         fprintf(stderr, "FAIL expired supervisor spawned a new child outcome=%c errno=%d\n",
                 outcome, errno);
         (void)kill(supervisor, SIGKILL);
+        (void)kill(workload, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+
+    if (kill(workload, SIGKILL) != 0) {
+        fprintf(stderr, "FAIL exact owner could not SIGKILL existing descendant errno=%d\n",
+                errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    command = 'w';
+    outcome = 0;
+    if (write(request[1], &command, 1) != 1 ||
+        read(result[0], &outcome, 1) != 1 || outcome != 'K') {
+        fprintf(stderr, "FAIL supervisor did not reap owner-killed descendant outcome=%c errno=%d\n",
+                outcome, errno);
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+        return 1;
+    }
+    close(result[0]);
+    close(worker_pid_pipe[0]);
+    close(worker_ctrl[1]);
+    close(worker_ack[0]);
+
+    /* Exact owner authority also tears down the still-live expired supervisor. */
+    int status = 0;
+    if (kill(supervisor, SIGKILL) != 0) {
+        fprintf(stderr, "FAIL owner could not SIGKILL expired supervisor errno=%d\n",
+                errno);
+        close(request[1]);
         (void)waitpid(supervisor, NULL, 0);
         return 1;
     }
     close(request[1]);
-    close(result[0]);
-    int status = 0;
     if (waitpid(supervisor, &status, 0) != supervisor ||
-        !WIFEXITED(status) || WEXITSTATUS(status) != 80) {
-        fprintf(stderr, "FAIL lease-expiry supervisor EOF cleanup status=%d errno=%d\n",
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL owner could not terminate expired supervisor status=%d errno=%d\n",
                 status, errno);
         return 1;
     }
-    puts("PASS TASK_STORAGE supervisor lease expiry: spawn allowed before deadline, descendant spawn denied at/after monotonic expiry");
+    puts("PASS existing workload survives expiry, then exact owner SIGKILL/reap succeeds");
+    puts("ZH054_OWNER_DESCENDANT_TEARDOWN_PASS");
+    puts("PASS TASK_STORAGE supervisor lease expiry: pre-deadline spawn allowed, post-deadline spawn denied, owner teardown tested");
     puts("ZH053_SUPERVISOR_LEASE_EXPIRY_PASS");
     return 0;
 }

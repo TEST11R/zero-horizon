@@ -41,3 +41,8 @@ The production broker-owner QEMU path retains the CP-047 test-only outer nested-
 ## Absolute frame deadline transport
 
 A final audit found that checks surrounding a blocking recv do not force an idle channel to notice expiry. Production now calls arcum_channel_socket_recv_until. Its poll + MSG_DONTWAIT reader applies one absolute CLOCK_MONOTONIC deadline across the encrypted header and body, recalculating remaining time after EINTR and partial reads. An idle connection is polled until the lease expires; a deliberately fragmented frame cannot reset the deadline. On expiry/truncation/tamper, the channel keys/counters are cleared and the broker fail-closes. The actual AF_UNIX socket test verifies valid-before-deadline, expired-idle and partial-frame timeout cases.
+
+
+## CP-054 follow-up — manual teardown of a known descendant
+
+The subsequent CP-054 guest keeps a workload running through expiry, proves it remains responsive and spawn-denied, then confirms the exact owner can SIGKILL the known workload PID and the supervisor reaps it. The owner also terminates the live expired supervisor. This passed 3/3 fresh QEMU boots. It is not automatic PID discovery or group reaping; see docs/CP-054-OWNER-DESCENDANT-TEARDOWN.md and the CP-054 evidence directory.

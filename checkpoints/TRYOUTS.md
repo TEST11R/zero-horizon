@@ -817,3 +817,13 @@ A test execution and a security result are different claims. A missing prerequis
 - Final AArch64 QEMU TCG guest matrix: full-seal-init 3/3; arm-success 3/3; lease-expiry 3/3; signed-manifest broker/owner 3/3. Every broker/owner run also passed same-channel post-LOCK PUT denial and ended GATED/sealed/key_held=0.
 - Evidence: zero-core/tests/results/zh053-supervisor-lease-expiry-20261220/.
 - Limits: only new child/task creation is denied after fixed expiry. Existing descendants are not proactively killed/reaped; no lease renewal or dynamic frozen TASK_STORAGE revocation. Host anti-rollback, physical power-loss, normal outer runtime, native x86 and independent review remain open.
+
+
+## ZH-T069 — known-descendant teardown after supervisor expiry — 2026-12-20
+
+- Extended the CP-053 task_alloc expiry guest with an already-running workload kept alive across the 2-second test TTL.
+- After expiry the workload remains responsive, nested spawn is denied and the expired supervisor cannot create another child.
+- Exact enrolled owner SIGKILLs the known workload PID; the existing task_kill owner gate permits it and the supervisor successfully reaps the child. Owner then SIGKILLs the still-live expired supervisor and verifies WIFSIGNALED/SIGKILL.
+- Runner now requires the distinct ZH054_OWNER_DESCENDANT_TEARDOWN_PASS marker.
+- Three fresh AArch64 QEMU TCG boots: PASS 3/3. Evidence: zero-core/tests/results/zh054-owner-descendant-teardown-20261220/final/.
+- Limit: known-PID manual teardown only. No automatic descendant discovery/reaping, no group-wide drain, and no task-exit/PID-reuse concurrency qualification. ZH-015 remains PARTIAL.
