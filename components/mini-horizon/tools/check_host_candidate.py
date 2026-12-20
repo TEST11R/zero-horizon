@@ -12,6 +12,7 @@ import re
 import secrets
 import stat
 import struct
+import subprocess
 import sys
 from contextlib import ExitStack
 
@@ -199,6 +200,28 @@ def discard_own_stage(parent, name, staging):
         pass
 
 
+def verify_host_release(args, files):
+    # Reconstruct the detached signed inventory from the checked copy.
+    # No archive, embedded key, candidate code or service is involved.
+    from sdk_bundle import encode, verify_readonly_signature
+
+    require(args.target == os.uname().machine + "-linux", "release target is not local")
+    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}",
+                         args.release_version), "invalid release version")
+    payload = encode({
+        "format": "mini-horizon-v2-inactive-host/1",
+        "version": args.release_version,
+        "target": args.target,
+        "files": files,
+    })
+    require(hashlib.sha256(payload).hexdigest() == args.release_sha256,
+            "release inventory pin mismatch")
+    try:
+        verify_readonly_signature(args, payload)
+    except (ValueError, subprocess.SubprocessError, AttributeError):
+        raise Refusal("host release signature verification failed") from None
+
+
 def stage_layout(source, args, cleanup, reference=None):
     require(os.geteuid() != 0, "staging requires an unprivileged candidate owner")
     destination = args.stage_to
@@ -223,6 +246,9 @@ def stage_layout(source, args, cleanup, reference=None):
         os.fchmod(staging, 0o700)
         expected = inspect_layout(source, args, staging)
         require(inspect_layout(staging, args) == expected, "staged inventory mismatch")
+        if getattr(args, "stage_release_to", None) is not None:
+            verify_host_release(args, expected)
+            require(inspect_layout(staging, args) == expected, "signed copy changed")
         os.fsync(staging)
         require(same_named_directory(parent, temporary, staging),
                 "stage directory changed during inspection")
@@ -275,6 +301,16 @@ def inspect_current_reference(source, args, cleanup):
 
 def inspect(args):
     check_inputs(args)
+    release = getattr(args, "stage_release_to", None)
+    trust = [getattr(args, field, None) for field in
+             ("release_version", "release_sha256", "public_key", "signature")]
+    if release is not None:
+        require(all(trust) and args.stage_to is None and not args.pipe_verified_config
+                and args.current_reference is None, "expected separate signed release staging")
+        args = argparse.Namespace(**vars(args))
+        args.stage_to = release
+    else:
+        require(all(value is None for value in trust), "release inputs require --stage-release-to")
     with ExitStack() as cleanup:
         source = open_candidate(args.directory, cleanup)
         if args.pipe_verified_config:
@@ -300,6 +336,14 @@ def inspect(args):
             "signature_verified": False,
             "service_started": False,
         }
+        if release is not None:
+            receipt.update({
+                "scope": "signed-inactive-host-copy-only",
+                "release_version": args.release_version,
+                "release_sha256": args.release_sha256,
+                "signature_verified": True,
+                "active_pointer_changed": False,
+            })
         if reference is not None:
             receipt.update({
                 "scope": "inactive-host-previous-candidate-copy-only",
@@ -316,6 +360,11 @@ def main():
     cli.add_argument("--target", required=True, choices=sorted(MACHINES))
     cli.add_argument("--host-sha256", required=True)
     cli.add_argument("--config-sha256", required=True)
+    cli.add_argument("--stage-release-to", type=Path, help="new inactive signed prefix only")
+    cli.add_argument("--release-version", help="independently expected major.minor.patch")
+    cli.add_argument("--release-sha256", help="independent canonical inventory digest")
+    cli.add_argument("--public-key", type=Path, help="operator-pinned Ed25519 release PEM")
+    cli.add_argument("--signature", type=Path, help="detached raw inventory signature")
     cli.add_argument("--stage-to", type=Path, help="copy to a fresh inactive prefix only")
     cli.add_argument("--current-reference", type=Path,
                      help="separate inactive reference when staging an explicit previous candidate")

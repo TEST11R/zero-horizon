@@ -49,6 +49,77 @@ class HostCandidateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, b"")
 
+    def test_signed_inactive_release(self):
+        root = self.candidate.parent
+        fresh = root / "new"
+        key, public, sig = (root / name for name in ("test.key", "test.pub", "test.sig"))
+        target = platform.machine() + "-linux"
+        config = hashlib.sha256(BODY).hexdigest()
+        manifest = json.dumps({
+            "format": "mini-horizon-v2-inactive-host/1", "version": "0.1.0",
+            "target": target, "files": {
+                "mini-horizon-host": {"bytes": self.host.stat().st_size, "sha256": self.host_digest},
+                "host.conf": {"bytes": len(BODY), "sha256": config},
+            },
+        }, sort_keys=True, separators=(",", ":")).encode("ascii")
+        inventory = root / "inventory"
+        inventory.write_bytes(manifest)
+
+        def openssl(*args):
+            subprocess.run(["/usr/bin/openssl", *args], env={"LC_ALL": "C"},
+                           check=True, stdin=subprocess.DEVNULL, timeout=15)
+
+        openssl("genpkey", "-algorithm", "Ed25519", "-out", key)
+        openssl("pkey", "-in", key, "-pubout", "-out", public)
+        openssl("pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", inventory, "-out", sig)
+        other_key, other_public = root / "other.key", root / "other.pub"
+        openssl("genpkey", "-algorithm", "Ed25519", "-out", other_key)
+        openssl("pkey", "-in", other_key, "-pubout", "-out", other_public)
+        digest = hashlib.sha256(manifest).hexdigest()
+
+        def stage(destination=fresh, version="0.1.0", pin=digest, config_pin=config,
+                  signature=sig, machine=target, trusted_key=public):
+            return self.check(target=machine, config_digest=config_pin, reference=[
+                "--stage-release-to", str(destination), "--release-version", version,
+                "--release-sha256", pin, "--public-key", str(trusted_key),
+                "--signature", str(signature),
+            ])
+
+        def reject(result):
+            self.refuse(result)
+            self.assertFalse(fresh.exists())
+            self.assertFalse(list(root.glob(".host-stage-*")))
+
+        reject(self.check(reference=["--stage-release-to", str(fresh)]))
+        reject(stage(signature=root / "absent"))
+        reject(stage(trusted_key=other_public))
+        reject(stage(pin="0" * 64))
+        reject(stage(machine="aarch64-linux" if target == "x86_64-linux" else "x86_64-linux"))
+        changed = manifest.replace(b"0.1.0", b"0.1.1")
+        reject(stage(version="0.1.1", pin=hashlib.sha256(changed).hexdigest()))
+        self.config.rename(root / "saved")
+        reject(stage())
+        self.config.write_bytes(BODY + b"x")
+        self.config.chmod(0o400)
+        reject(stage(config_pin=hashlib.sha256(BODY + b"x").hexdigest()))
+        self.config.unlink()
+        (root / "saved").rename(self.config)
+        extra = self.candidate / "release.pub"
+        shutil.copyfile(public, extra)
+        reject(stage())
+        extra.unlink()
+        result = stage()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertTrue(receipt["signature_verified"])
+        self.assertFalse(receipt["service_started"])
+        self.assertEqual(receipt["release_sha256"], digest)
+        before = fresh.stat().st_ino
+        self.refuse(stage())
+        self.assertEqual(before, fresh.stat().st_ino)
+        self.assertEqual(self.check(directory=fresh).returncode, 0)
+        self.assertFalse(list(root.glob(".host-stage-*")))
+
     def test_real_executable_bytes_and_config_match_without_starting(self):
         before = self.host.stat(), self.config.stat()
         result = self.check()
