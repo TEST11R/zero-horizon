@@ -3,7 +3,9 @@
  * Confirms MAP_FREEZE alone is bypassed by BPF helper writes, and
  * RDONLY_PROG plus freeze rejects both program-side and syscall writes.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <linux/bpf.h>
 #include <stdint.h>

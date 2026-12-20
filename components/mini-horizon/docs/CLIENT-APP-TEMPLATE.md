@@ -49,7 +49,7 @@ python3 tools/create_client_app.py \
   --output ../example-app
 ~~~
 
-To preserve an existing product's stable application identity, pass its already verified ID with --app-id. Do not invent a replacement or change an enrolled application's identity during migration. For a local Rust development checkout, --sdk-path supplies a path dependency; Python does not accept that option until a Python V2 transport is qualified.
+To preserve an existing product's stable application identity, pass its already verified ID with --app-id. Do not invent a replacement or change an enrolled application's identity during migration. For a local Rust development checkout, --sdk-path supplies a path dependency; Python does not accept that option until a Python V2 transport is qualified. When V2 is embedded in another Git repository, pass that path or an explicit published standalone V2 commit via --v2-rev. The generator will not use the enclosing repository's commit as a dependency pin.
 
 The generator refuses to overwrite a non-empty destination and refuses to create an app inside the V2 checkout. It creates an app-specific project; it does not enroll, install providers, grant permissions or deploy.
 

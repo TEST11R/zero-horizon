@@ -1,0 +1,15 @@
+c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-test-assets/Image-7.0.0-1017-oracle
+fa947016cf2901013513d30e7dfc1471d2af420b1519df2ac57c7f7029bc2cfa  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/arcum-measured-exec-guest
+d082115d51d1fe0f6db58faffe8657d02d0bf2a56933de169f5c9b0cc11b8f25  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/exec-verity-target
+1ebcf4a11fed62ed17c4d4e56052f640f8a134d65600528a49ee9dfbadd4e9e8  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-1/verity.ext4
+d5b92ca20254acae3af87e6c87fbc58298907974310a7e766271878470161902  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-1/initramfs.cpio.gz
+af0427d0b60b8d425d614e044110878ce2169a459f82de806b794e158ea1cea0  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-1/serial.log
+56de59748c29f3d21d2aa33aebbe21ab91052a65f49c38c312d435e91ef75293  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-1/serial.log.gz
+4fa0afe42497857e56a8e5234d6e40c4af424c02ef41af482af69f5983484b82  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-2/verity.ext4
+87c4f5195994de0af322ed713d4eaae2c9580deef836b7b7bee012e2858c0645  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-2/initramfs.cpio.gz
+0c6fa6f396d0a8436969327818426460d104475c246aaa2610b4a118882001b6  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-2/serial.log
+09f89b6c51958da6f3ae40418ca97a8570c3c843fe619a476724fa41f2992790  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-2/serial.log.gz
+3d3be558ca9f089291536bc2bfe253d9afe9955b6feb551af77a2d8af81d14c7  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-3/verity.ext4
+e9d81f60c9025bf91a39c610dd5c112c997676a9abeeca06afaa8d241a520757  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-3/initramfs.cpio.gz
+9c1c3e1fa385a7ef47f96c4027a86e41a8ee59a204ffc9cf7a83c8cdc0f8ac09  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-3/serial.log
+0a8ffc9c9d84a91d8a258c66364914448373ac27d254aab251944f0fdf0bf00e  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-measured-exec-final-20261219/run-3/serial.log.gz

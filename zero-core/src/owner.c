@@ -1,6 +1,8 @@
 #include "arcum.h"
 #include "owner_file.h"
 #include "owner_keyfile.h"
+#include "exec_manifest.h"
+#include "measured_exec.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -12,6 +14,55 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
+static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
+                            char *resp, size_t cap, size_t *reply_len);
+#ifdef ARCUM_TEST_HOOKS
+static int g_e2e_roundtrip;
+
+static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
+    static const uint8_t plain[] = "arcum-owner-broker-same-session-roundtrip-v1";
+    char hex[sizeof plain * 2 + 1];
+    char put_req[256], get_req[128], response[512];
+    uint8_t *got = NULL;
+    size_t response_len = 0, got_len = 0;
+    int rc = -1;
+    memset(hex, 0, sizeof hex);
+    memset(put_req, 0, sizeof put_req);
+    memset(get_req, 0, sizeof get_req);
+    memset(response, 0, sizeof response);
+    if (arcum_hex_encode(plain, sizeof plain - 1, hex, sizeof hex) != 0)
+        goto done;
+    int n = snprintf(put_req, sizeof put_req, "PUT name=e2e-proof pt=%s", hex);
+    if (n < 0 || (size_t)n >= sizeof put_req ||
+        channel_exchange(fd, ch, put_req, response, sizeof response,
+                         &response_len) != 0 ||
+        !arcum_owner_put_reply_success((const uint8_t *)response,
+                                       response_len))
+        goto done;
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    n = snprintf(get_req, sizeof get_req, "GET name=e2e-proof");
+    if (n < 0 || (size_t)n >= sizeof get_req ||
+        channel_exchange(fd, ch, get_req, response, sizeof response,
+                         &response_len) != 0 ||
+        arcum_owner_parse_get_reply((const uint8_t *)response, response_len,
+                                    &got, &got_len) != 0)
+        goto done;
+    if (got_len != sizeof plain - 1 ||
+        memcmp(got, plain, sizeof plain - 1) != 0)
+        goto done;
+    puts("PASS same-session authenticated PUT/GET round-trip after KEY_HELD");
+    rc = 0;
+done:
+    if (got) { arcum_cleanse(got, got_len ? got_len : 1); free(got); }
+    arcum_cleanse(hex, sizeof hex);
+    arcum_cleanse(put_req, sizeof put_req);
+    arcum_cleanse(get_req, sizeof get_req);
+    arcum_cleanse(response, sizeof response);
+    return rc;
+}
+#endif
 
 static int selftest(void) {
     if (arcum_crypto_init() != 0) return 1;
@@ -79,6 +130,39 @@ static int do_keygen(const char *dir) {
     arcum_cleanse(x_priv, sizeof x_priv);
     printf("OK owner=%s\n", dir);
     return 0;
+}
+
+
+static int do_manifest_create(const char *owner, const char *output,
+                              const char *const *exec_paths, size_t exec_count) {
+    uint8_t owner_pub[32] = {0}, owner_priv[32] = {0};
+    char owner_pub_path[512], owner_priv_path[512];
+    int rc = 1;
+
+    if (!owner || !output || !exec_paths || exec_count == 0u ||
+        exec_count > ARCUM_EXEC_MANIFEST_MAX_ENTRIES) {
+        errno = EINVAL;
+        return 1;
+    }
+    if (arcum_crypto_init() != 0) goto done;
+    if (snprintf(owner_pub_path, sizeof owner_pub_path,
+                 "%s/ed25519.pub", owner) >= (int)sizeof owner_pub_path ||
+        snprintf(owner_priv_path, sizeof owner_priv_path,
+                 "%s/ed25519.priv", owner) >= (int)sizeof owner_priv_path)
+        goto done;
+    if (arcum_owner_read_key32(owner_pub_path, owner_pub, 0) != 0 ||
+        arcum_owner_read_key32(owner_priv_path, owner_priv, 1) != 0)
+        goto done;
+    if (arcum_exec_manifest_create_file(output, exec_paths, exec_count,
+                                        owner_pub, owner_priv) != 0)
+        goto done;
+    printf("OK signed fs-verity executable manifest entries=%zu output=%s\n",
+           exec_count, output);
+    rc = 0;
+done:
+    arcum_cleanse(owner_pub, sizeof owner_pub);
+    arcum_cleanse(owner_priv, sizeof owner_priv);
+    return rc;
 }
 
 static int do_unlock(const char *runtime, const char *owner, const char *volume,
@@ -236,7 +320,7 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     if (volume_owner_unwrap(volume, x_priv, dek) != AR_OK) goto done;
     fd = owner_connect(runtime);
     if (fd < 0) goto done;
-    if (arcum_handshake_owner(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
+    if (arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
     size_t sess_len = 0, reply_len = 0;
     if (channel_exchange(fd, &ch, "SESSION", sess, sizeof sess, &sess_len) != 0)
         goto done;
@@ -282,6 +366,12 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         goto done;
     }
     puts("OK state=KEY_HELD");
+#ifdef ARCUM_TEST_HOOKS
+    if (g_e2e_roundtrip && owner_e2e_channel_roundtrip(fd, &ch) != 0) {
+        fprintf(stderr, "auth-unlock: same-session object round-trip failed\n");
+        goto done;
+    }
+#endif
     rc = 0;
 done:
     if (fd >= 0) close(fd);
@@ -366,7 +456,7 @@ static int do_auth_object(const char *runtime,const char *owner,
     }
     fd=owner_connect(runtime);
     if (fd<0 ||
-        arcum_handshake_owner(fd,ed_priv,ed_pub,pin,expect,&ch)!=0 ||
+        arcum_handshake_owner_lease(fd,ed_priv,ed_pub,pin,expect,&ch)!=0 ||
         arcum_channel_socket_send(fd,&ch,(uint8_t *)request,strlen(request))!=0 ||
         arcum_channel_socket_recv(fd,&ch,(uint8_t *)response,
                                   ARCUM_CHANNEL_MAX_PLAIN,&response_len)!=0 ||
@@ -401,7 +491,9 @@ int main(int argc, char **argv) {
     const char *cmd = NULL;
     const char *dir = NULL, *runtime = NULL, *owner = NULL, *volume = NULL;
     const char *expect = NULL, *nonce = NULL, *dump = NULL, *broker_pin = NULL;
-    const char *name = NULL, *input = NULL;
+    const char *name = NULL, *input = NULL, *output = NULL;
+    const char *exec_paths[ARCUM_EXEC_MANIFEST_MAX_ENTRIES];
+    size_t exec_count = 0;
     int require_host_confidential = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) dir = argv[++i];
@@ -412,9 +504,14 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--broker-pin") == 0 && i + 1 < argc) broker_pin = argv[++i];
         else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) name = argv[++i];
         else if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) input = argv[++i];
+        else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) output = argv[++i];
+        else if (strcmp(argv[i], "--exec") == 0 && i + 1 < argc && exec_count < ARCUM_EXEC_MANIFEST_MAX_ENTRIES) exec_paths[exec_count++] = argv[++i];
         else if (strcmp(argv[i], "--nonce-hex") == 0 && i + 1 < argc) nonce = argv[++i];
         else if (strcmp(argv[i], "--dump-request") == 0 && i + 1 < argc) dump = argv[++i];
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
+#ifdef ARCUM_TEST_HOOKS
+        else if (strcmp(argv[i], "--e2e-roundtrip") == 0) g_e2e_roundtrip = 1;
+#endif
         else if (!cmd) cmd = argv[i];
         else {
             fprintf(stderr, "unknown arg %s\n", argv[i]);
@@ -422,7 +519,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!cmd) {
-        fprintf(stderr, "usage: arcum-owner keygen|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
+        fprintf(stderr, "usage: arcum-owner keygen|manifest-create|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
         return 1;
     }
     /* T-103: a valid broker signature and a sealed guest LSM are not proof
@@ -452,6 +549,11 @@ int main(int argc, char **argv) {
         }
         return do_auth_object(runtime,owner,broker_pin,expect,name,input,dir,
                               strcmp(cmd,"auth-put")==0);
+    }
+    if (strcmp(cmd, "manifest-create") == 0) {
+        if (!owner || !output || exec_count == 0u)
+            arcum_die("manifest-create needs --owner DIR --output FILE and one or more --exec PATH arguments");
+        return do_manifest_create(owner, output, exec_paths, exec_count);
     }
     if (strcmp(cmd, "selftest") == 0) return selftest();
     if (strcmp(cmd, "keygen") == 0) {

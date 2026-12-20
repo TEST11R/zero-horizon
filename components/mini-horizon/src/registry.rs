@@ -8,7 +8,7 @@ use crate::contracts::{
     TenantId,
 };
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,13 +30,20 @@ type Registry<K, D> = BTreeMap<(TenantId, K), Record<D>>;
 
 const MAX_CLIENTS: usize = 4096;
 const MAX_CLIENTS_PER_TENANT: usize = 256;
+// Scoped catalogue ceilings keep provider selection and registration bounded.
+// A replacement changes an existing record and does not consume a new slot.
+const CAPABILITY_LIMITS: (usize, usize) = (4096, 256);
+const PROVIDER_LIMITS: (usize, usize) = (8192, 512);
+const MAX_PROVIDERS_PER_CAPABILITY: usize = 64;
 
 #[derive(Default)]
 pub struct Catalogues {
     clients: Registry<ClientId, ClientDescriptor>,
     client_counts: BTreeMap<TenantId, usize>,
     capabilities: Registry<CapabilityId, CapabilityDescriptor>,
+    capability_counts: BTreeMap<TenantId, usize>,
     providers: Registry<ProviderId, ProviderDescriptor>,
+    provider_counts: BTreeMap<TenantId, usize>,
     providers_by_capability: BTreeMap<(TenantId, CapabilityId), BTreeSet<ProviderId>>,
 }
 
@@ -60,19 +67,28 @@ pub(crate) const INITIAL_CATALOGUE_REVISION: NonZeroU64 = NonZeroU64::MIN;
 
 fn register<K: Ord, D>(
     map: &mut Registry<K, D>,
-    key: (TenantId, K),
+    counts: &mut BTreeMap<TenantId, usize>,
+    tenant: &TenantId,
+    id: K,
     descriptor: D,
+    (global_limit, tenant_limit): (usize, usize),
 ) -> Result<(), RegistryError> {
-    match map.entry(key) {
-        Entry::Occupied(_) => Err(RegistryError::Duplicate),
-        Entry::Vacant(slot) => {
-            slot.insert(Record {
-                revision: INITIAL_CATALOGUE_REVISION,
-                descriptor,
-            });
-            Ok(())
-        }
+    let key = (tenant.clone(), id);
+    if map.contains_key(&key) {
+        return Err(RegistryError::Duplicate);
     }
+    if map.len() >= global_limit || counts.get(tenant).copied().unwrap_or(0) >= tenant_limit {
+        return Err(RegistryError::LimitReached);
+    }
+    map.insert(
+        key,
+        Record {
+            revision: INITIAL_CATALOGUE_REVISION,
+            descriptor,
+        },
+    );
+    *counts.entry(tenant.clone()).or_default() += 1;
+    Ok(())
 }
 
 impl Catalogues {
@@ -178,8 +194,11 @@ impl Catalogues {
         }
         register(
             &mut self.capabilities,
-            (tenant.clone(), descriptor.id.clone()),
+            &mut self.capability_counts,
+            tenant,
+            descriptor.id.clone(),
             descriptor,
+            CAPABILITY_LIMITS,
         )
     }
 
@@ -208,10 +227,26 @@ impl Catalogues {
         }
         let provider = descriptor.id.clone();
         let scope = (tenant.clone(), descriptor.capability.clone());
+        if self
+            .providers
+            .contains_key(&(tenant.clone(), provider.clone()))
+        {
+            return Err(RegistryError::Duplicate);
+        }
+        if self
+            .providers_by_capability
+            .get(&scope)
+            .is_some_and(|ids| ids.len() >= MAX_PROVIDERS_PER_CAPABILITY)
+        {
+            return Err(RegistryError::LimitReached);
+        }
         register(
             &mut self.providers,
-            (tenant.clone(), provider.clone()),
+            &mut self.provider_counts,
+            tenant,
+            provider.clone(),
             descriptor,
+            PROVIDER_LIMITS,
         )?;
         self.providers_by_capability
             .entry(scope)

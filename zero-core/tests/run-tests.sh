@@ -88,7 +88,7 @@ pass "real bounded reader preserves bytes and enforces exact inclusive limits ac
 echo "== utility overflow and RNG fault injection =="
 "$BIN/arcum-util-primitive-boundary-test" | grep -q "PASS T-089/T-090/T-091 util boundary"
 pass "hex lengths cannot overflow, invalid decoding zeroes output, and RNG never spins on zero progress"
-"$BIN/arcum-rpc-legacy-framing-test" | grep -q "PASS T-092/T-093 legacy RPC"
+"$BIN/arcum-rpc-legacy-framing-test" | grep -q "PASS T-092/T-093/T-094 legacy RPC"
 pass "legacy Unix RPC rejects zero-progress send, malformed line/suffix and oversize response"
 "$BIN/arcum-rpc-real-socket-test" | grep -q "PASS T-095 real Unix socket RPC"
 pass "real local Unix socket RPC accepts complete/fragmented replies and rejects malformed responses"
@@ -337,8 +337,21 @@ keys = ["kvm_ok", "secretmem_ok", "bpf_lsm_ok", "apparmor", "landlock_ok", "fire
 cap = all(bool(p[k]) for k in keys)
 if p["production_capable"] != cap:
     raise SystemExit(f"production_capable mismatch {p['production_capable']} vs {cap} {p['block_reason']}")
-if not p["kvm_ok"]:
-    raise SystemExit("kvm smoke failed: " + json.dumps({k: p[k] for k in ("kvm_api", "kvm_exit_reason", "kvm_io_ok")}))
+import platform
+machine = platform.machine().lower()
+if machine in ("x86_64", "amd64"):
+    if not p["kvm_ok"]:
+        raise SystemExit("x86-64 KVM smoke failed: " + json.dumps({k: p[k] for k in ("kvm_api", "kvm_exit_reason", "kvm_io_ok")}))
+elif machine in ("aarch64", "arm64"):
+    # The current probe payload and register setup are x86-64 specific. The
+    # binary reports ENOTSUP rather than executing foreign machine code.
+    if p["kvm_ok"] or p["kvm_api"] != -95:
+        raise SystemExit("AArch64 must report the x86 KVM probe as unsupported: " + json.dumps({k: p[k] for k in ("kvm_api", "kvm_exit_reason", "kvm_io_ok")}))
+    print("kvm_x86_payload=SKIPPED (AArch64; native ARM KVM qualification is separate)")
+else:
+    if p["kvm_ok"]:
+        raise SystemExit("unexpected x86 KVM payload success on unsupported architecture")
+    print("kvm_x86_payload=SKIPPED (unsupported host architecture)")
 if not p["secretmem_ok"]:
     raise SystemExit("secretmem readable by root probes")
 if p["kvm_secret_run"]:

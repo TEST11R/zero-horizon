@@ -3,7 +3,9 @@
  * after renaming its PID-1 main. Never execute the guest boot entrypoint.
  * Operates only on this test process and nonexistent paths.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #define main arcum_guest_boot_entrypoint_not_called
 #include "../src/guest_boot.c"
 #undef main

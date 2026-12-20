@@ -10,7 +10,9 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#endif
 
 /* AES-256-GCM. The key schedule lives in a memfd_secret scratch, not in an
  * OpenSSL EVP context. On a CPU with AES-NI the schedule and the block
@@ -228,6 +230,7 @@ static int tag_equal(const uint8_t *a, const uint8_t *b) {
     return diff == 0;
 }
 
+#if defined(__x86_64__) || defined(__i386__)
 static int aesni_ok(void) {
     static int cached = -1;
     unsigned int a, b, c, d;
@@ -339,9 +342,15 @@ __attribute__((noinline)) static void aesni_encrypt(const uint8_t *rk, const uin
         : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "memory");
 }
 
+#endif
+
 static void encrypt_block(const uint8_t *rk, const uint8_t in[16], uint8_t out[16], uint8_t *st) {
+#if defined(__x86_64__) || defined(__i386__)
     if (aesni_ok()) aesni_encrypt(rk, in, out);
     else aes_encrypt_block(rk, in, out, st);
+#else
+    aes_encrypt_block(rk, in, out, st);
+#endif
 }
 
 static int gcm_crypt(int enc, const uint8_t key[32], const uint8_t nonce[12],
@@ -356,8 +365,12 @@ static int gcm_crypt(int enc, const uint8_t key[32], const uint8_t nonce[12],
     if (scratch_open(&sc) != 0) return -1;
     uint8_t *rk = sc.p;
     uint8_t *st = sc.p + 512;
+#if defined(__x86_64__) || defined(__i386__)
     if (aesni_ok()) aesni_expand(key, rk);
     else expand_key(key, rk);
+#else
+    expand_key(key, rk);
+#endif
     uint8_t h[16], j0[16], e0[16], y[16];
     uint8_t zero[16];
     memset(zero, 0, 16);

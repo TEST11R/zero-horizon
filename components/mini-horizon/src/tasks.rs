@@ -2,18 +2,23 @@
 //! durable claims, or remote fallback. A host must drive queued handles.
 
 use crate::bindings::{
-    AppContext, Binding, BindingError, BindingManager, OperationAuthority, ResourceScope,
+    AppContext, Binding, BindingError, BindingManager, OperationAuthority, ResourceScope, Scope,
 };
 use crate::bootstrap::{ApplicationClients, VerifiedApp};
 use crate::contracts::{ClientId, ProviderId, TenantId};
 use crate::native_host::{HostUsage, NativeHost, Reservation, ReservationError, ResourceRequest};
+use crate::recovery::RecoveryPublication;
 use crate::registry::Catalogues;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Bound the number of spent request keys admitted at recovery.
+pub const MAX_RESTORED_REQUESTS: usize = 1024;
+/// Each recovered installation needs a separate confirmed history.
+pub const MAX_RECOVERED_INSTALLATIONS: usize = 1024;
 const PER_CLIENT_LIMIT: usize = 32;
 const PER_TENANT_LIMIT: usize = 64;
 const MAX_LIFETIME: Duration = Duration::from_secs(60);
@@ -87,6 +92,7 @@ pub enum TaskError {
     Conflict,
     Missing,
     StaleAttempt,
+    Journal(TaskJournalError),
     Deadline,
 }
 
@@ -274,6 +280,7 @@ impl TaskWork<&[u8]> {
 
 struct Task {
     binding: Binding,
+    request: RestoredRequestKey,
     input: TaskWork<Arc<[u8]>>,
     deadline: Instant,
     state: TaskState,
@@ -318,12 +325,128 @@ pub struct NativeCleanup {
     pub pending: usize,
 }
 
-#[derive(Eq, PartialEq, Ord, PartialOrd)]
-struct SubmissionKey {
-    tenant: TenantId,
-    client: ClientId,
-    client_revision: NonZeroU64,
-    request: NonZeroU64,
+/// Deny-only record from a trusted recovery adapter. It carries no prior
+/// result or execution authority and cannot establish a complete recovery.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct RestoredRequestKey {
+    pub tenant: TenantId,
+    pub client: ClientId,
+    pub deployment_revision: NonZeroU64,
+    pub request: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestHistoryError {
+    LimitReached,
+    Duplicate,
+    Unavailable,
+    ScopeMismatch,
+    PublicationChanged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestHistoryReadUnavailable;
+
+/// A read-only history input frozen for one exact app deployment and native
+/// publication. It suppresses requests only; it never grants readiness.
+type RecoveredDeployment = (TenantId, ClientId, NonZeroU64);
+
+pub struct ConfirmedRequestHistory {
+    publication: RecoveryPublication,
+    deployment: RecoveredDeployment,
+    keys: BTreeSet<RestoredRequestKey>,
+}
+
+impl ConfirmedRequestHistory {
+    pub(crate) fn matches_deployment(
+        &self,
+        tenant: &TenantId,
+        client: &ClientId,
+        revision: NonZeroU64,
+    ) -> bool {
+        (&self.deployment.0, &self.deployment.1, self.deployment.2) == (tenant, client, revision)
+    }
+
+    pub fn publication(&self) -> RecoveryPublication {
+        self.publication
+    }
+}
+
+/// Confirm the exact snapshot and native publication of an independently
+/// authenticated, complete history read. The embedding owns proof and
+/// completeness; a failed read must never be converted to an empty iterator.
+pub fn confirm_request_history(
+    app: (&TenantId, &ClientId, NonZeroU64),
+    floor: RecoveryPublication,
+    history_at: RecoveryPublication,
+    checked_at: RecoveryPublication,
+    history: Result<impl IntoIterator<Item = RestoredRequestKey>, RequestHistoryReadUnavailable>,
+) -> Result<ConfirmedRequestHistory, RequestHistoryError> {
+    if history_at.building != floor.building
+        || history_at.flat != floor.flat
+        || history_at.epoch != floor.epoch
+    {
+        return Err(RequestHistoryError::ScopeMismatch);
+    }
+    if history_at != checked_at || history_at.generation < floor.generation {
+        return Err(RequestHistoryError::PublicationChanged);
+    }
+    let mut keys = BTreeSet::new();
+    for key in history.map_err(|_| RequestHistoryError::Unavailable)? {
+        if (&key.tenant, &key.client, key.deployment_revision) != app {
+            return Err(RequestHistoryError::ScopeMismatch);
+        }
+        if keys.len() >= MAX_RESTORED_REQUESTS {
+            return Err(RequestHistoryError::LimitReached);
+        }
+        if !keys.insert(key) {
+            return Err(RequestHistoryError::Duplicate);
+        }
+    }
+    Ok(ConfirmedRequestHistory {
+        publication: history_at,
+        deployment: (app.0.clone(), app.1.clone(), app.2),
+        keys,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskJournalError {
+    AlreadyRecorded,
+    Unconfirmed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeTerminalOutcome {
+    Completed,
+    Failed,
+}
+
+/// Trusted native persistence adapter, never an app or provider capability.
+/// Succeed only for an atomic first publication of this exact deployment
+/// request and binding scope. An existing record or uncertain write does
+/// not authorize a start, even when its stored bytes match. Bound the write
+/// by the supplied deadline. A recorded start is an intent, not a receipt
+/// for a completed effect or permission to retry after recovery.
+pub trait NativeTaskJournal {
+    fn record_start(
+        &self,
+        request: &RestoredRequestKey,
+        scope: &Scope,
+        deadline: Instant,
+    ) -> Result<(), TaskJournalError>;
+
+    /// Record only the outcome class for the exact prior start. Never
+    /// retain result bytes, allow duplicate writes to invent closure, or
+    /// use this marker as evidence of an external effect. Bound the native
+    /// compare-and-write by the original deadline.
+    fn record_terminal(
+        &self,
+        request: &RestoredRequestKey,
+        scope: &Scope,
+        outcome: NativeTerminalOutcome,
+        deadline: Instant,
+    ) -> Result<(), TaskJournalError>;
 }
 
 pub struct NativeQueue {
@@ -331,7 +454,9 @@ pub struct NativeQueue {
     runtime: Arc<()>,
     next: u64,
     capacity: usize,
-    ids: BTreeMap<SubmissionKey, u64>,
+    ids: BTreeMap<RestoredRequestKey, u64>,
+    restored: BTreeSet<RestoredRequestKey>,
+    recovered_deployments: BTreeMap<RecoveredDeployment, bool>,
     tasks: BTreeMap<u64, Task>,
 }
 
@@ -343,8 +468,55 @@ impl NativeQueue {
             next: 0,
             capacity: capacity.get().min(1024),
             ids: BTreeMap::new(),
+            restored: BTreeSet::new(),
+            recovered_deployments: BTreeMap::new(),
             tasks: BTreeMap::new(),
         }
+    }
+
+    /// Freeze an independently authenticated set before admitting work.
+    /// Never drop a key on overflow; every retained key stays denied for
+    /// this runtime. This does not rehydrate queued tasks or result custody.
+    pub(crate) fn with_restored_requests(
+        host: NativeHost,
+        capacity: NonZeroUsize,
+        histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+    ) -> Result<Self, RequestHistoryError> {
+        let mut queue = Self::new(host, capacity);
+        for (index, history) in histories.into_iter().enumerate() {
+            if index >= MAX_RECOVERED_INSTALLATIONS {
+                return Err(RequestHistoryError::LimitReached);
+            }
+            queue
+                .recovered_deployments
+                .entry(history.deployment)
+                .and_modify(|unique| *unique = false)
+                .or_insert(true);
+            for key in history.keys {
+                if queue.restored.len() >= MAX_RESTORED_REQUESTS {
+                    return Err(RequestHistoryError::LimitReached);
+                }
+                if !queue.restored.insert(key) {
+                    return Err(RequestHistoryError::Duplicate);
+                }
+            }
+        }
+        Ok(queue)
+    }
+
+    /// Required for an installed runtime that promises to start recovered.
+    /// Duplicate snapshots remain useful only as denial keys, not as one
+    /// unambiguous observed history for admission.
+    pub(crate) fn has_unique_recovered_history(
+        &self,
+        tenant: &TenantId,
+        client: &ClientId,
+        deployment_revision: NonZeroU64,
+    ) -> bool {
+        self.recovered_deployments
+            .get(&(tenant.clone(), client.clone(), deployment_revision))
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(crate) fn host_usage(&self) -> HostUsage {
@@ -499,12 +671,15 @@ impl NativeQueue {
         {
             return Err(TaskError::Unsupported);
         }
-        let key = SubmissionKey {
+        let key = RestoredRequestKey {
             tenant: scope.tenant.clone(),
             client: scope.client.clone(),
-            client_revision: binding.client_revision(),
+            deployment_revision: binding.client_revision(),
             request: idempotency,
         };
+        if self.restored.contains(&key) {
+            return Err(TaskError::Conflict);
+        }
         if let Some(id) = self.ids.get(&key) {
             let old = self.tasks.get(id).ok_or(TaskError::Missing)?;
             access.check(&old.binding)?;
@@ -530,24 +705,19 @@ impl NativeQueue {
         if deadline <= now || deadline.duration_since(now) > MAX_LIFETIME {
             return Err(TaskError::Deadline);
         }
-        if self.tasks.len() >= self.capacity
-            || self
-                .tasks
-                .values()
-                .filter(|task| task.binding.scope().tenant == scope.tenant)
-                .count()
-                >= PER_TENANT_LIMIT
-            || self
-                .tasks
-                .values()
-                .filter(|task| {
-                    let old = task.binding.scope();
-                    old.tenant == scope.tenant && old.client == scope.client
-                })
-                .count()
-                >= PER_CLIENT_LIMIT
-        {
-            return Err(TaskError::Full);
+        if self.at_task_limit(&scope.tenant, &scope.client) {
+            // Admission can reclaim inactive expired records, but never
+            // touches an in-flight reservation or reopens a live request.
+            self.tasks
+                .retain(|_, task| retained(task.deadline, now) || task.reservation.is_some());
+            self.ids.retain(|_, id| self.tasks.contains_key(id));
+            if self.at_task_limit(&scope.tenant, &scope.client) {
+                return Err(TaskError::Full);
+            }
+            access.check(&binding)?;
+            if !retained(deadline, Instant::now()) {
+                return Err(TaskError::Deadline);
+            }
         }
         let bytes = input.retained_bytes();
         if bytes != 0 {
@@ -578,11 +748,12 @@ impl NativeQueue {
             }
         }
         let id = self.next.checked_add(1).ok_or(TaskError::Full)?;
-        self.ids.insert(key, id);
+        self.ids.insert(key.clone(), id);
         self.tasks.insert(
             id,
             Task {
                 binding,
+                request: key,
                 // Only a new, scoped and capacity-checked task owns a copy.
                 input: input.into_owned(),
                 deadline,
@@ -599,6 +770,25 @@ impl NativeQueue {
             id,
             runtime: Arc::clone(&self.runtime),
         })
+    }
+
+    fn at_task_limit(&self, tenant: &TenantId, client: &ClientId) -> bool {
+        self.tasks.len() >= self.capacity
+            || self
+                .tasks
+                .values()
+                .filter(|task| task.binding.scope().tenant == *tenant)
+                .count()
+                >= PER_TENANT_LIMIT
+            || self
+                .tasks
+                .values()
+                .filter(|task| {
+                    let old = task.binding.scope();
+                    old.tenant == *tenant && old.client == *client
+                })
+                .count()
+                >= PER_CLIENT_LIMIT
     }
 
     fn snapshot_bytes_fit(&self, extra: usize, budget: u64) -> bool {
@@ -831,6 +1021,15 @@ impl NativeQueue {
     /// Reserve native capacity without publishing a result. The split allows
     /// cancellation to win between start and finish even with one driver.
     pub fn start(&mut self, access: &Access<'_>, ticket: &Ticket) -> Result<Start, TaskError> {
+        self.start_with_journal(access, ticket, None)
+    }
+
+    pub(crate) fn start_with_journal(
+        &mut self,
+        access: &Access<'_>,
+        ticket: &Ticket,
+        journal: Option<&dyn NativeTaskJournal>,
+    ) -> Result<Start, TaskError> {
         self.verify_ticket(access, ticket)?;
         let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
         if task.state != TaskState::Queued {
@@ -864,6 +1063,32 @@ impl NativeQueue {
             }
             result => result.map_err(TaskError::Native)?,
         };
+        if let Some(journal) = journal {
+            let task = self.tasks.get(&ticket.id).ok_or(TaskError::Missing)?;
+            let decision = journal
+                .record_start(&task.request, task.binding.scope(), deadline)
+                .map_err(TaskError::Journal)
+                .and_then(|()| self.verify_ticket(access, ticket))
+                .and_then(|()| {
+                    if retained(deadline, Instant::now()) {
+                        Ok(())
+                    } else {
+                        Err(TaskError::Deadline)
+                    }
+                });
+            if let Err(error) = decision {
+                let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
+                // Close the local attempt even if native cleanup fails.
+                // Keep any uncleared reservation tracked for expiry.
+                let cleanup = self.host.cancel(&reservation);
+                if cleanup.is_err() {
+                    task.reservation = Some(reservation);
+                }
+                task.finish(TaskState::Cancelled, None);
+                cleanup.map_err(TaskError::Native)?;
+                return Err(error);
+            }
+        }
         let task = self.tasks.get_mut(&ticket.id).ok_or(TaskError::Missing)?;
         task.reservation = Some(reservation);
         task.state = TaskState::Running;
@@ -893,6 +1118,15 @@ impl NativeQueue {
         access: &Access<'_>,
         attempt: &TaskAttempt,
     ) -> Result<TaskState, TaskError> {
+        self.finish_with_journal(access, attempt, None)
+    }
+
+    pub(crate) fn finish_with_journal(
+        &mut self,
+        access: &Access<'_>,
+        attempt: &TaskAttempt,
+        journal: Option<&dyn NativeTaskJournal>,
+    ) -> Result<TaskState, TaskError> {
         self.verify_ticket(access, &attempt.0)?;
         let task = self
             .tasks
@@ -911,12 +1145,44 @@ impl NativeQueue {
             task.finish(TaskState::Failed, None);
             return Err(error);
         }
+        if !retained(task.deadline, Instant::now()) {
+            self.host.cancel(reservation).map_err(TaskError::Native)?;
+            task.reservation = None;
+            task.finish(TaskState::Expired, None);
+            return Ok(task.state);
+        }
         let snapshot_digest = match &task.input {
-            TaskWork::Snapshot { bytes, .. } if retained(task.deadline, Instant::now()) => {
-                Some(Sha256::digest(bytes.as_ref()).into())
-            }
+            TaskWork::Snapshot { bytes, .. } => Some(Sha256::digest(bytes.as_ref()).into()),
             _ => None,
         };
+        let (outcome, result) = match &task.input {
+            TaskWork::Add(input) => match input.left.checked_add(input.right) {
+                Some(value) => (TaskState::Completed, Some(value)),
+                None => (TaskState::Failed, None),
+            },
+            TaskWork::Snapshot { .. } => (TaskState::Completed, None),
+            TaskWork::DiscardedSnapshot => (TaskState::Failed, None),
+        };
+        if let Some(journal) = journal {
+            let terminal = if outcome == TaskState::Completed {
+                NativeTerminalOutcome::Completed
+            } else {
+                NativeTerminalOutcome::Failed
+            };
+            let decision = journal
+                .record_terminal(&task.request, task.binding.scope(), terminal, task.deadline)
+                .map_err(TaskError::Journal)
+                .and_then(|()| access.check(&task.binding));
+            if let Err(error) = decision {
+                let cleanup = self.host.cancel(reservation);
+                if cleanup.is_ok() {
+                    task.reservation = None;
+                }
+                task.finish(TaskState::Failed, None);
+                cleanup.map_err(TaskError::Native)?;
+                return Err(error);
+            }
+        }
         match self.host.complete(reservation, Instant::now()) {
             Ok(()) => task.reservation = None,
             Err(ReservationError::Deadline) => {
@@ -926,14 +1192,6 @@ impl NativeQueue {
             }
             Err(error) => return Err(TaskError::Native(error)),
         }
-        let (outcome, result) = match &task.input {
-            TaskWork::Add(input) => match input.left.checked_add(input.right) {
-                Some(value) => (TaskState::Completed, Some(value)),
-                None => (TaskState::Failed, None),
-            },
-            TaskWork::Snapshot { .. } => (TaskState::Completed, None),
-            TaskWork::DiscardedSnapshot => (TaskState::Failed, None),
-        };
         task.finish(outcome, result);
         task.snapshot_digest = snapshot_digest;
         Ok(task.state)

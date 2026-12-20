@@ -76,6 +76,8 @@ cmp one roundtrip
 echo "Verified SDK $version $digest and ten denials"
 export CARGO_TARGET_DIR="$lab/target"
 (cd installed/sdk && cargo +1.85.0 build --locked --offline --release --lib)
+sh "$root/ci/check-generated-sdk-pair.sh" installed/sdk
+verify_sdk
 if [ "$#" -eq 1 ]; then
     sh "$root/ci/check-terminal-read-evidence.sh" "$1" --all-modes --installed-sdk installed/sdk
     verify_sdk

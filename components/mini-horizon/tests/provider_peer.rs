@@ -55,3 +55,39 @@ fn socketpair_accepts_exact_kernel_credentials_not_caller_supplied_identity() {
     assert_eq!(channel.probe(Duration::from_secs(2)), Ok(Health::Healthy));
     fixture.join().unwrap();
 }
+
+#[test]
+fn reusable_custody_check_rejects_datagram_and_leaves_stream_bytes_untouched() {
+    use mini_horizon_v2::native_host::connected_peer::verify_connected_peer;
+    use std::{
+        io::ErrorKind,
+        os::{fd::OwnedFd, unix::net::UnixDatagram},
+    };
+
+    let (Some(uid), Some(gid)) = (
+        NonZeroU32::new(geteuid().as_raw()),
+        NonZeroU32::new(getegid().as_raw()),
+    ) else {
+        return;
+    };
+    let expected = ExpectedPeer {
+        pid: NonZeroU32::new(std::process::id()).unwrap(),
+        uid,
+        gid,
+    };
+    let (datagram, _other) = UnixDatagram::pair().unwrap();
+    let wrong_type = UnixStream::from(OwnedFd::from(datagram));
+    assert_eq!(
+        verify_connected_peer(&wrong_type, expected),
+        Err(PeerError::Io(ErrorKind::InvalidInput))
+    );
+    let (mut stream, mut peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer.write_all(b"custody-only").unwrap();
+    assert_eq!(verify_connected_peer(&stream, expected), Ok(()));
+    let mut bytes = [0; 12];
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"custody-only");
+}

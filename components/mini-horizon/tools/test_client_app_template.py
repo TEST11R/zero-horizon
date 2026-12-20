@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -121,6 +122,74 @@ class ClientAppTemplateTests(unittest.TestCase):
             cargo = (output / "Cargo.toml").read_text(encoding="utf-8")
             self.assertIn('rev = "' + revision + '"', cargo)
             self.assertNotIn("path =", cargo)
+
+    def test_app_name_is_literal_even_when_it_looks_like_a_template_token(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mhv2-template-literal-") as temp:
+            output = Path(temp) / "client"
+            name = "Status {{APP_ID}} {{NOT_A_TEMPLATE_KEY}}"
+            result = self.invoke(output, extra=("--name", name))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(name, (output / "src" / "main.rs").read_text(encoding="utf-8"))
+            self.assertIn(name, (output / "app.manifest.toml").read_text(encoding="utf-8"))
+
+    def test_template_mismatch_does_not_create_partially_generated_app(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mhv2-template-mismatch-") as temp:
+            root = Path(temp) / "template-source"
+            (root / "tools").mkdir(parents=True)
+            generator = root / "tools" / GENERATOR.name
+            shutil.copyfile(GENERATOR, generator)
+            shutil.copytree(ROOT / "templates", root / "templates")
+            last_template = root / "templates" / "client-app" / "rust" / "src" / "product.rs.template"
+            with last_template.open("a", encoding="utf-8") as stream:
+                stream.write("\n// {{MISSING_TEMPLATE_TOKEN}}\n")
+            output = Path(temp) / "client"
+            result = subprocess.run(
+                [sys.executable, str(generator), "--name", "Example", "--slug", "example",
+                 "--publisher", "example.publisher", "--output", str(output),
+                 "--sdk-path", str(ROOT)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("MISSING_TEMPLATE_TOKEN", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_nested_checkout_does_not_pin_the_parent_repository_commit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mhv2-template-origin-") as temp:
+            parent = Path(temp) / "outer"
+            parent.mkdir()
+            subprocess.run(["git", "init", "-q", str(parent)], check=True)
+            subprocess.run(
+                ["git", "-C", str(parent), "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "outer"],
+                check=True,
+            )
+            component = parent / "component"
+            (component / "tools").mkdir(parents=True)
+            generator = component / "tools" / GENERATOR.name
+            shutil.copyfile(GENERATOR, generator)
+            shutil.copytree(ROOT / "templates", component / "templates")
+            output = Path(temp) / "client"
+            result = subprocess.run(
+                [sys.executable, str(generator), "--name", "Example", "--slug", "example",
+                 "--publisher", "example.publisher", "--output", str(output)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--v2-rev", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_rejects_a_path_pointing_to_an_unrelated_rust_package(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mhv2-template-wrong-sdk-") as temp:
+            other = Path(temp) / "other"
+            other.mkdir()
+            (other / "Cargo.toml").write_text(
+                '[package]\nname = "unrelated"\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            output = Path(temp) / "client"
+            result = self.invoke(output, extra=("--sdk-path", str(other)))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
 
     def test_rejects_python_sdk_path_claim(self) -> None:
         with tempfile.TemporaryDirectory(prefix="mhv2-template-runtime-") as temp:

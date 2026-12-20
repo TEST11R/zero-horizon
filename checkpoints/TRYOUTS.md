@@ -129,3 +129,646 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verification:** direct launcher call returned exit 77 with the expected BLOCKED message before credentials/SSH; exact imported test script then passed both the T-103 fail-closed and normal stub-forward tests.
 - **Verdict:** PASS for downstream test-harness correction.
 - **Upstream:** TEST11R/arcum-zero remains unchanged; patch exists only in zero-horizon.
+
+
+## ZH-T013 — Zero protected-process lifecycle prototype native tests (2026-12-18)
+
+- **Target:** era; isolated worktree branch work/zero-lifecycle-b5a2fe6; integration/zero-process-lifecycle.
+- **Source base:** zero-horizon b5a2fe601d4fdf78919c0c0efb454d1b7fddcc21.
+- **Environment:** Linux 7.0.0-1017-oracle aarch64; GCC 13.3.0.
+- **Exact command:** make clean && make test, with -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE.
+- **Observed:** exit 0. Seven scenarios passed: group enrollment with stale-generation rejection and gated release; post-freeze admission denial; partial-enrollment abort; pidfd shutdown; arm-callback failure abort; exited-process rejection before freeze; partial-release failure kills already-released and still-held members.
+- **Verdict:** PASS for the non-production lifecycle state machine and pidfd test behavior on this AArch64 host.
+- **Does not prove:** integration with Zero's BPF LSM, protected execution, trusted gate creation, descendant control, production security or x86-64 runtime behavior.
+
+## ZH-T014 — Zero lifecycle prototype ASan/UBSan run (2026-12-18)
+
+- **Target:** same isolated lifecycle prototype on era.
+- **Exact command:** make clean && make CFLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer' test.
+- **Observed:** exit 0; all seven lifecycle scenarios passed with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
+- **Verdict:** PASS for this instrumented prototype test run.
+- **Does not prove:** absence of all memory/concurrency defects or production security qualification.
+
+## ZH-T015 — Zero lifecycle prototype x86-64 cross-compilation (2026-12-18)
+
+- **Target:** isolated lifecycle prototype on AArch64 host; x86-64 target.
+- **Toolchain:** x86_64-linux-gnu-gcc 13.3.0.
+- **Exact command:** make clean && make CC=x86_64-linux-gnu-gcc all && make clean.
+- **Observed:** compile completed successfully with -Wall -Wextra -Werror; binary was not run.
+- **Verdict:** PASS for x86-64 cross-compilation only.
+- **Does not prove:** x86-64 runtime behavior or the full Arcum Zero make test-portable suite.
+
+
+## ZH-T016 — GCC static analyzer on lifecycle prototype (2026-12-18)
+
+- **Target:** integration/zero-process-lifecycle/src/zp_lifecycle.c and tests/test_lifecycle.c.
+- **Compiler:** GCC 13.3.0 on AArch64.
+- **Exact command:** cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fanalyzer -I include -o /tmp/zp-lifecycle-analyzer src/zp_lifecycle.c tests/test_lifecycle.c; execute /tmp/zp-lifecycle-analyzer.
+- **Observed:** compilation completed with -Werror and all seven scenarios passed. A first analyzer pass found an error-path file-descriptor leak in the new test fixture; the fixture was corrected, and the final analyzer pass completed without warnings.
+- **Verdict:** PASS for this static-analyzer run on the current prototype source.
+- **Does not prove:** complete absence of defects or production security qualification.
+
+## ZH-T017 — shared-gate manager-owned lifecycle native tests (2026-12-18)
+
+- **Target:** integration/zero-process-lifecycle on isolated branch work/zero-lifecycle-b5a2fe6.
+- **Environment:** era; Linux 7.0.0-1017-oracle AArch64; GCC 13.3.0.
+- **Exact command:** make clean && make test with -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE.
+- **Observed:** exit 0; 12 scenarios passed: single shared futex release; post-freeze admission denial; partial enrollment abort; arm failure denial; exited-process rejection; executable inode pinning across path replacement; symlink rejection; execveat failure abort; no_new_privs/null-stdio/inherited-FD hygiene; bounded 32-member group; shutdown-before-release; supervisor death after exec.
+- **Additional lifecycle behavior:** direct children are reaped through retained pidfds using waitid(P_PIDFD); exit status is recorded.
+- **Verdict:** PASS for the non-production userspace group launcher/state machine in this environment.
+- **Does not prove:** BPF LSM integration, measured immutable executable content, descendant/fork protection, production security or hostile-root resistance.
+
+## ZH-T018 — shared-gate lifecycle ASan/UBSan run (2026-12-18)
+
+- **Target:** same 12-scenario lifecycle suite.
+- **Exact command:** make clean && make CFLAGS='-std=c11 -O1 -g -Wall -Wextra -Werror -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer' test.
+- **Observed:** exit 0; all 12 scenarios passed with AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Verdict:** PASS for this instrumented prototype test run.
+- **Does not prove:** complete absence of defects or production security qualification.
+
+## ZH-T019 — GCC static analyzer on shared-gate lifecycle (2026-12-18)
+
+- **Target:** lifecycle source and tests.
+- **Exact command:** cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fanalyzer -I include -o /tmp/zp-lifecycle-analyzer src/zp_lifecycle.c tests/test_lifecycle.c; execute the binary.
+- **Observed:** exit 0; no analyzer warnings; all 12 scenarios passed.
+- **Verdict:** PASS for this GCC analyzer run only.
+
+## ZH-T020 — shared-gate lifecycle x86-64 cross-compilation (2026-12-18)
+
+- **Target:** lifecycle source and tests; x86-64 compile target on AArch64 host.
+- **Toolchain:** x86_64-linux-gnu-gcc 13.3.0.
+- **Exact command:** make clean && make CC=x86_64-linux-gnu-gcc all && make clean.
+- **Observed:** compile succeeded with -Wall -Wextra -Werror. The generated x86-64 binary was not executed.
+- **Verdict:** PASS for cross-compilation only; no x86 runtime result.
+
+## ZH-T021 — Arcum Zero historical T-119–T-124 evidence review (2026-12-18)
+
+- **Target:** imported zero-core/tryouts and source Makefile comments.
+- **Evidence read:** T-121 pre-open and root-visibility verifier outputs; T-122 ninth-link output; T-123 owner-PID memory-handle output; T-124 PID-oracle and pre-open outputs; T-119 Makefile clean-exec/close_range comment.
+- **Observed:** T-121 contains a limited previously acquired BPF link FD fstat observation, while later T-124 pre-open verification is inconclusive; T-122 says reboot/hostile-host/missing PID-oracle/complete invisibility are not proven; T-123 reports /proc/1/mem opened O_RDONLY with no bytes read; T-124 PID-oracle calls returned ESRCH for both protected and nonexistent PIDs and root visibility remained inconclusive.
+- **Verdict:** evidence reviewed; no historical security PASS upgraded. T-124 remains PARTIAL.
+
+## ZH-T022 — running-kernel BPF task-storage feasibility preflight (2026-12-18)
+
+- **Target:** era; running kernel Linux 7.0.0-1017-oracle, AArch64.
+- **Exact command:** integration/zero-process-lifecycle/scripts/check-task-storage-prereqs.sh.
+- **Observed:** running vmlinux BTF contains bpf_lsm_task_alloc, bpf_lsm_task_free, bpf_lsm_ptrace_access_check, bpf_lsm_task_kill, and bpf_lsm_bprm_check_security; installed kernel LSM hook header declares corresponding hooks; installed BPF UAPI exposes BPF_MAP_TYPE_TASK_STORAGE and helper IDs 156/157. Script completed its static preflight.
+- **Verdict:** PARTIAL — static host capability evidence only. This did not create a BPF map, load/attach an LSM program, run the verifier or exercise task-storage pidfd updates.
+- **Next action:** prototype BTF-aware task-storage map creation and helper verifier behavior only in a disposable kernel/test VM; verify pidfd-key semantics and task_alloc denial before any production source changes.
+
+
+## ZH-T023 — lifecycle repeatability stress and preflight script validation (2026-12-18)
+
+- **Target:** integration/zero-process-lifecycle on era.
+- **Commands:** sh -n scripts/check-task-storage-prereqs.sh; run the read-only preflight; then make clean && make && execute build/test-lifecycle five consecutive times; make clean.
+- **Observed:** shell syntax check passed; static task-storage preflight passed its BTF/UAPI/LSM header checks with explicit PARTIAL-only caveat; all 12 lifecycle tests passed in each of five consecutive runs (60 scenario executions); generated build artifacts were removed.
+- **Verdict:** PASS for lifecycle test repeatability and preflight-script syntax/output. The kernel preflight remains static only.
+- **Does not prove:** BPF map creation, verifier acceptance, program attachment, task-storage pidfd updates, actual fork/clone enforcement or production security.
+
+
+## ZH-T024 — task-allocation spawn-permit protocol refinement (2026-12-18)
+
+- **Type:** design refinement; not a test or implementation.
+- **Inputs:** ZH-T021 historical T-119–T-124 review; ZH-T022 static BTF/UAPI/LSM-header preflight; current PROTECTED-PROCESS-ADMISSION-CONTRACT.md.
+- **Decision:** the first kernel prototype should investigate a one-shot spawn permit on a dedicated single-threaded supervisor, consumed by a task-allocation LSM hook that attaches task storage to the new child before it becomes runnable. A post-fork pidfd-keyed update is verification/recovery only because it occurs after the child exists.
+- **Unproven requirements:** task_alloc timing and coverage; task-storage helper verifier acceptance in that hook; new-task pointer validity; atomic permit consumption; all fork/clone variants; task/group-leader semantics; immutable executable measurement; and atomic group seal/commit.
+- **Verdict:** DESIGN ONLY / NOT IMPLEMENTED / NOT TESTED. ZH-015 remains PARTIAL and must not be treated as passed.
+- **Safety boundary:** no BPF map/program was created or loaded and no hook was attached on the era host. The next experiment requires a disposable kernel/VM.
+
+
+## ZH-T025 — imported Zero BPF loader and task_alloc timing source review (2026-12-18)
+
+- **Type:** read-only source/API review; not a kernel test.
+- **Target:** imported zero-core/src/seal.c, zero-core/enforcement/bpf/seal_lsm.bpf.c, installed era kernel BTF/headers, and public upstream Linux source references.
+- **Observed in imported source:** raw bpf(2) map/program loader exists; current map-create wrapper does not set BTF key/value type IDs; current maps are ARRAY/HASH; current production LSM links include ptrace_access_check/task_kill; no TASK_STORAGE map or task_storage_get/delete integration exists.
+- **API review:** TASK_STORAGE requires BTF key/value types, key_size=4, max_entries=0 and BPF_F_NO_PREALLOC. task_storage_get/delete are documented for BPF_PROG_TYPE_LSM; userspace PIDFD map access only operates on existing tasks.
+- **Hook timing review:** public upstream copy_process() shows security_task_alloc() after the child BPF-storage pointer is initialized and before pid/tgid/group_leader are assigned later in the function. Treat this as a candidate ordering observation only; the exact Oracle 7.0 kernel source must be matched before implementation.
+- **Verdict:** SOURCE REVIEW ONLY / NOT A TEST. No map creation, program load, verifier run, LSM attachment or process creation probe occurred.
+- **Superseded by:** ZH-T026 completed the exact Oracle 1017 source-package inspection. ZH-T025 remains a historical public-upstream review only; its source-order uncertainty is resolved by T026, while all verifier/runtime and clone-coverage tests remain open.
+
+
+## ZH-T026 — exact Oracle 1017 kernel source and task-storage helper review (2026-12-18)
+
+- **Type:** exact-release source/API review; not a kernel test.
+- **Host identity:** uname -r = 7.0.0-1017-oracle; installed header package linux-headers-7.0.0-1017-oracle = 7.0.0-1017.21~24.04.1.
+- **Source:** Canonical Launchpad linux-oracle-7.0 7.0.0-1017.21~24.04.1 .dsc, orig tarball and release diff. SHA256 values of the orig tarball and diff match the .dsc declarations. Reconstructed patched kernel/fork.c SHA256: 138826f43b9c0361c76f26bf70ddc0f4df09ef1ec3ab2090ed29a202117eb9de.
+- **Observed:** dup_task_struct() sets task usage refcount to 1 and initializes bpf_storage before security_task_alloc(); that function dispatches task_alloc and propagates nonzero denial; task_alloc receives task_struct* plus clone_flags; PID/TGID/group_leader are assigned later; wake_up_new_task() comes later. task_alloc is listed among sleepable BPF LSM hooks. Its helper dispatch falls through tracing_prog_func_proto() to base helper prototypes, where task_storage_get is registered. The task-storage helper requires RCU and a refcounted task; the verified ordering satisfies those source-level preconditions. free_task() calls bpf_task_storage_free().
+- **Map constraints:** BPF_MAP_TYPE_TASK_STORAGE map allocation requires BPF_F_NO_PREALLOC, max_entries=0, key_size=sizeof(int), nonzero value_size and BTF key/value IDs; BTF key type must be i32.
+- **Loader gap:** imported zero-core/src/seal.c does not populate BTF key/value IDs or create TASK_STORAGE maps and has no task_storage_get/delete BPF path.
+- **Verdict:** SOURCE REVIEW ONLY / NOT A TEST. No map creation, verifier run, program load, LSM attachment, spawn attempt or fork/clone runtime test occurred. Exact source findings do not qualify ZH-015.
+- **Superseded by:** ZH-T027 completed the first disposable Oracle 1017 task_alloc/TASK_STORAGE verifier and runtime probe. See the runtime results below; group-wide admission, measured exec, supervisor authority and recovery remain open.
+
+
+## ZH-T027 — Oracle 1017 disposable QEMU task-storage spawn-permit proof (2026-12-18)
+
+- **Type:** disposable-kernel BPF verifier and runtime experiment; not production integration.
+- **Guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, package 7.0.0-1017.21~24.04.1, QEMU 8.2.2 TCG, virt + GICv3, 2 vCPUs, 1 GiB. BPF LSM was active, vmlinux BTF present, guest lockdown [none], and unprivileged BPF disabled.
+- **Kernel image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Final probe binary SHA256:** 82f5d7371d86a5a610a24840832e55a040f65ae5bf5cb28b200b54f7d34c2d13. **Initramfs SHA256:** c495772b24e9786fd595a57cfec663b6d44d883befd96f8e1d066e59a81598a5.
+- **Build:** make clean && make with -std=c11 -O2 -Wall -Wextra -Werror -static passed on the AArch64 host. The inspect-only BTF mode found int type ID 138128 and bpf_lsm_task_alloc function ID 109719 in host vmlinux BTF; inspect mode did not create/load/attach BPF.
+- **Static analysis / cross compile:** GCC -fanalyzer -Wall -Wextra -Werror -static passed; the analyzer binary ran BTF inspect-only successfully. x86-64 cross-compilation with x86_64-linux-gnu-gcc -std=c11 -O2 -Wall -Wextra -Werror -static passed compile-only; binary not run.
+- **Guest map/BTF:** a minimal userspace BTF object containing signed 32-bit int loaded successfully; BPF_MAP_TYPE_TASK_STORAGE creation passed with BTF key/value IDs, key_size=4, max_entries=0 and BPF_F_NO_PREALLOC. PIDFD-keyed userspace update and lookup passed. The vmlinux BTF FD was used for hook ID resolution, not as the map's key/value BTF object.
+- **Verifier/attachment:** sleepable BPF_PROG_TYPE_LSM program for bpf_lsm_task_alloc passed the kernel verifier; BPF_LINK_CREATE attachment succeeded in the disposable guest.
+- **Admission behavior:** one-shot permit was atomically consumed; task-storage marker 0x5a17 was attached to the new child task_struct before security_task_alloc returned; PIDFD lookup read it immediately after fork returned. A tagged child's nested fork was denied.
+- **Negative coverage:** after permit consumption, supervisor fork, legacy clone with and without CLONE_PARENT, clone3, vfork and CLONE_THREAD all returned EPERM. A separate clone3(CLONE_PARENT) call returned EINVAL during syscall validation before task_alloc and is not counted as hook coverage. Re-arming via PIDFD-keyed task-storage update admitted one further child and consumed the permit again.
+- **Policy-scope control:** a child created before hook attachment, without a Zero storage record, successfully forked after attachment. This confirms the final hook does not globally deny untracked tasks. The earlier unscoped-deny iteration caused a guest workqueue worker creation warning; the final scoped rule removed that warning.
+- **Repeatability:** three final consecutive fresh QEMU TCG boots (including CLONE_PARENT) all emitted ZH015_QEMU_GUEST_PROBE_PASS; each checked verifier, attachment, storage map, untracked-task allow, protected descendant denial, fork/legacy clone with CLONE_PARENT/clone3/vfork/CLONE_THREAD denial and permit re-arm. No final workqueue worker creation warning occurred.
+- **Raw evidence:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-run-1.serial.log.gz, oracle-1017-qemu-tcg-run-2.serial.log.gz, oracle-1017-qemu-tcg-run-3.serial.log.gz.
+- **Verdict:** PASS for this task_alloc + TASK_STORAGE spawn-permit prototype on this exact kernel build and tested creation paths. ZH-015 remains PARTIAL.
+- **Does not prove:** remaining clone flags and creation paths (clone3 with CLONE_PARENT returned EINVAL before task_alloc and was not counted); multi-threaded/concurrent supervisor; PID reuse and task-storage exit cleanup; group ID/generation/roles; whole-group seal/commit; measured immutable exec; ptrace/task_kill; crash/reboot recovery; hostile-root/hypervisor resistance; production authority or integration.
+- **Safety boundary:** no BPF map/program was created on the ordinary era host, no host LSM hook was attached, no production broker/arming/service/policy/deployment action occurred. All BPF map creation, verifier and attachment work ran inside the disposable QEMU guest.
+
+
+## ZH-T028 — task-storage PIDFD lookup after child exit and reaping (2026-12-18)
+
+- **Type:** follow-on disposable-kernel runtime test.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 guest, Canonical package 7.0.0-1017.21~24.04.1, QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Probe change:** retain the admitted child's PIDFD after verifying the 0x5a17 task-storage marker, terminate the child, reap it with waitpid(), and perform another TASK_STORAGE lookup through the still-open PIDFD.
+- **Observed:** lookup returned ENOENT after exit and reaping. The old marker was not reachable through the retained PIDFD.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed the entire ZH-T027 matrix plus this post-reap PIDFD lookup check. No workqueue worker creation warning occurred.
+- **Final probe binary SHA256:** 333aae7e5297fe560ed579c18838ba5c203c8b4ac608767fd09a78504f21442b.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** 2c56cd18b2d2c1f4f8bdfa9483e3f7142ff8b2542dc87305bc664f8750c8f715.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 bbfae64ec3c0345a625845cc1d9291e4ccaaf7f4809812ad32b1bd6c43006043; run 2 6ef9e080cc82d5dee96b6732bebcbbde3c3ce3bfb28dd8de9884fa1c57fba436; run 3 de7aed5590ba084884e5c9de7db56ee27477fb36665c1662b4ae68599c0d36c7. Compressed with gzip -n -9: run 1 288235fa7cce5dfacf0fe6983b9e97f8f28094a503e2a253dbf415d0e00e7729; run 2 45f92ba6b16328a3c19ded7b5f58bed7dcd6cbbec98bc20b80538a8cc89c2f08; run 3 bf8a89858f747db35d31feeac4783da063816ce88cf8893e9c03c4d61ee60427.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-lifetime-run-{1,2,3}.serial.log.gz.
+- **Verdict:** PASS for the observed post-reap PIDFD lookup behavior on this exact kernel and probe path.
+- **Does not prove:** PID reuse resistance, exact storage-object reclamation timing, all task_free/exit races, failed-fork cleanup, concurrent supervisor semantics or production lifecycle qualification. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier and LSM attachment occurred in the disposable QEMU guest. No ordinary-host BPF hook or production Zero arming was used.
+
+
+## ZH-T029 — numeric PID reuse with retained old PIDFD (2026-12-19)
+
+- **Type:** disposable-kernel PID identity and TASK_STORAGE runtime test; not production integration.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, Canonical package 7.0.0-1017.21~24.04.1; QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Test correction:** lowering kernel.pid_max caps the allocatable PID range but does not reset the allocator cursor. The harness now sets pid_max=301, advances through the range until PID 300 is allocated, retains that task's PIDFD, verifies its task-storage lookup becomes ENOENT after exit/reaping, then forks again and observes PID 300 reused by a distinct live task.
+- **Observed:** new PID 300's PIDFD resolves the new 0x5a17 task-storage marker. The retained old PIDFD still returns ENOENT; pidfd_send_signal(old_pidfd, 0) returns ESRCH while pidfd_send_signal(new_pidfd, 0) succeeds. Guest pid_max is restored to 32768 before the rest of the probe continues.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed the complete ZH-T027 and ZH-T028 test matrix plus numeric PID 300 reuse. Each boot allocated PID 300 on scan allocation 215, reaped it, then immediately observed a distinct child reusing PID 300. No workqueue worker-creation warning was observed.
+- **Final probe binary SHA256:** 2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** 815b492ed82457a97abf2e4ef43156f87e541e19548743d4b75896649c7553af.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 2b405202a6c33240f2c4b38c4690cc8c8989182ac0103ac84af255ec83d78f6f; run 2 85be1eb805d871cab018d675381ea7284b55885d85e4e440365d9487ee3182cb; run 3 f6164369811f765bc13f3d67bacb229cd7c289550bebe8bd1eb38224d49e6f24. Compressed with gzip -n -9: run 1 3777b8befaaa421ef08d4c8fac94961910adf3210204780c58c7a7635fe46dcb; run 2 e1adfd9a366b82d3e97ab103bc355eae6ed3211981ac68fff522929029291118; run 3 d86bb780a57cf7c5793bddb537daf2f40429c6968420425130a6ee42a1f6612d.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-pid-reuse-run-{1,2,3}.serial.log.gz.
+- **Static checks:** strict static AArch64 build, GCC -fanalyzer -fsyntax-only, x86-64 -Werror compile-only, inspect-only BTF mode and git diff --check passed.
+- **Verdict:** PASS for numeric PID reuse identity isolation through retained PIDFD lookup and pidfd_send_signal(0) on this exact kernel and test path. This is not a proof of exact task-storage backing-memory reclamation or all task_free/exit races. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier execution, LSM attachment, PID range manipulation and process tests occurred inside disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.
+
+
+## ZH-T030 — concurrent TASK_STORAGE lookup during child exit and reaping (2026-12-19)
+
+- **Type:** disposable-kernel concurrency/lifetime stress; not production integration.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, Canonical package 7.0.0-1017.21~24.04.1; QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Harness:** a separate untracked worker process is forked before BPF LSM attachment and inherits the task-storage map FD. The parent passes each protected child's PIDFD to it over a Unix SOCK_SEQPACKET socket using SCM_RIGHTS. The worker begins lookup while the child is held, acknowledges the first marker result, then continues 50,000 map lookups while the parent releases, exits and reaps the child.
+- **Rounds:** four rounds per fresh guest, 50,000 lookups per round. Each round required at least one live 0x5a17 marker and at least one absent result (ENOENT/ESRCH), with zero wrong values and zero unexpected errors.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed all four rounds (12 rounds, 600,000 lookups total). Aggregate outcomes: 3,338 expected marker hits, 596,662 expected absent results, zero wrong values, zero unexpected errors. The numeric PID 300 reuse test and full ZH-T027/ZH-T028 matrix also passed in each boot. No workqueue worker-creation warning was observed.
+- **Probe binary SHA256:** 3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** 72072942486dca75d79ac486e5c0e097a44f90441945e52516bab2b1cf2bf32d.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 ec01072469abae9e2f50d17db42caf0b4921d36df1c980906a9a8ebdbc5fa25f; run 2 588f7bd244796c39cc75e09f9149cf11dc2c1de757bc15ff8dab0a537f6774a6; run 3 1b632455acbfa2f5ed536737166c24f0c3d8ab073497494f47c11052c0838c8f. Compressed with gzip -n -9: run 1 c80d672f4214ffe9c599a33a3083f4a3700c7cc0e84109e43317aa61c19042a6; run 2 2ecb980a8c02afe917dbfce85a6dc8cf60f14af2c50d62f43b13049d863d0be7; run 3 a38ab691f9068fe3b403252e101cd4ce581254c856fae49ade19e52207697db7.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-exit-race-run-{1,2,3}.serial.log.gz.
+- **Static checks:** strict static AArch64 build, GCC -fanalyzer, x86-64 -Werror compile-only, ASan/UBSan BTF inspect-only, inspect-only BTF mode and git diff --check passed.
+- **Verdict:** PASS for the bounded concurrent PIDFD/TASK_STORAGE lookup pattern during child exit/reaping on this exact kernel and guest setup. This does not establish exact task-storage memory reclamation timing or all task_free/exit interleavings. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier execution, LSM attachment and process tests occurred in disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.
+
+
+## ZH-T031 — clone3 flag-combination denial coverage (2026-12-19)
+
+- **Type:** disposable-kernel task_alloc hook coverage; not production integration.
+- **Kernel/guest:** exact Linux 7.0.0-1017-oracle AArch64 kernel, Canonical package 7.0.0-1017.21~24.04.1; QEMU 8.2.2 TCG, virt/GICv3, 2 vCPUs, 1 GiB.
+- **Added valid clone3 variants:** no flags; CLONE_VM; CLONE_FS; CLONE_FILES; CLONE_SIGHAND|CLONE_VM; CLONE_SYSVSEM. Every variant was rejected with EPERM by the task_alloc hook when the supervisor had no available permit.
+- **Pre-hook validation case:** clone3 CLONE_PARENT returned EINVAL during syscall validation before task_alloc. It is explicitly recorded as a validation result, not a hook denial. Legacy clone CLONE_PARENT remains separately denied with EPERM.
+- **Repeatability:** three consecutive fresh QEMU TCG boots passed all six hook-relevant clone3 variants, the CLONE_PARENT prevalidation check, numeric PID 300 reuse, four concurrent lookup/exit stress rounds (50,000 lookups each), and the prior task_alloc/TASK_STORAGE matrix. No workqueue worker-creation warning was observed.
+- **Concurrent lookup totals across these three boots:** 3,187 marker hits, 596,813 absent results, zero wrong values and zero unexpected errors (600,000 lookups total).
+- **Probe binary SHA256:** 4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
+- **Kernel Image SHA256:** 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+- **Initramfs SHA256:** f6c536548dc27f1bf4afca5f232b96535856a058f1bf0763962d755efedbba33.
+- **Raw serial evidence:** exact uncompressed SHA256 values: run 1 c34b1586f0a9ac9e195e46eca984f9b51f09753ef77351fa4e2badb38bac6e8f; run 2 7e8bd31f19e62dd203a51487ee85e8d352f4c71c040ad108939b3200c8d84cd9; run 3 f285f49635f77238c0992b6b3e1ea3838fc005252f56de39fbe8fb1568c42563. Compressed with gzip -n -9: run 1 3148d506bd14875089edbcfe2f714d641e2bd19aaab9825e80fb10dde1ecca7f; run 2 7121fe32ce30543b78db0eec88e83be37afff16d1265ee3ba65e67b9dd7e482d; run 3 0bf52f1dcc740b78c6e8c83e4792d7e96f589528ce4dc489fb8de15a39e7fdd5.
+- **Paths:** integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-clone3-flags-run-{1,2,3}.serial.log.gz.
+- **Static checks:** strict static AArch64 build, GCC -fanalyzer, x86-64 -Werror compile-only, ASan/UBSan BTF inspect-only, inspect-only BTF mode and git diff --check passed.
+- **Verdict:** PASS for the selected clone3 flag combinations on this exact kernel and test path. This does not exhaust every clone3 flag, namespace/credential combination or kernel task-creation path. ZH-015 remains PARTIAL.
+- **Safety boundary:** all BPF map creation, verifier execution, LSM attachment and process tests occurred in disposable QEMU guests. No ordinary-host BPF hook, production Zero arming, service or host policy change occurred.
+
+
+## ZH-T032 — BTF-typed task-record map schema and PIDFD round-trip
+
+- Added a 32-byte `struct zh_task_record`: `group_id` (u64, offset 0), `generation` (u64, offset 8), `role` (u32, offset 16), `lifecycle_state` (u32, offset 20), `spawn_permit` (u32, offset 24), and `policy_id` (u32, offset 28). Compile-time size/offset assertions pin this initial ABI.
+- Built a userspace BTF object containing u32, u64 and the six-member struct; created a second `BPF_MAP_TYPE_TASK_STORAGE` map with key type u32 and value type `zh_task_record`; performed PIDFD-keyed update and lookup and compared all 32 bytes.
+- Three consecutive fresh QEMU TCG boots of the exact Canonical Oracle 7.0.0-1017.21~24.04.1 AArch64 kernel passed the typed map round-trip and the complete prior task_alloc admission, selected clone3, PID300 reuse and concurrent lookup/exit matrix.
+- Per-guest concurrent lookup/exit counts: run 1 — 80 marker / 199,920 absent; run 2 — 66 marker / 199,934 absent; run 3 — 74 marker / 199,926 absent. Aggregate: 220 marker, 599,780 absent, zero wrong values, zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `1fa135d34861aa603c4a76f25a5d69eb99151f96f1386dc82ee51fdacd9db463`.
+- Initramfs SHA256: `954f5ba35593ab85f3a507711db49f39b0b6fa94864e5cf2faeff776739f79fd`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-record-run-1.serial.log.gz` — SHA256 `ec461f8943298f328baae8cddb61f618811e8414657a595d57f712e389020b63`.
+  - run 2 `oracle-1017-qemu-tcg-typed-record-run-2.serial.log.gz` — SHA256 `495ffd57b77ed9b62f5e648f18ccffa9d9443118234c903cb1d796b29da279d2`.
+  - run 3 `oracle-1017-qemu-tcg-typed-record-run-3.serial.log.gz` — SHA256 `84f067bce7783c1974e936a57addcc8e70334929fbbd1dc66697b7c90fa06c7e`.
+- Static checks: strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection mode passed. No BPF map/program/hook was created on the ordinary host.
+- Limit: the typed map is a separate schema/round-trip proof. The attached task_alloc hook still uses the legacy u32 value and does not yet read/inherit group ID, generation, role, lifecycle state or policy ID. No authenticated supervisor authority, map-FD custody, whole-group seal/commit or production integration is established. ZH-015 remains PARTIAL.
+
+
+## ZH-T033 — typed task_alloc admission, child-record inheritance and role enforcement
+
+- Added a separate sleepable BPF LSM `task_alloc` program attached to a BTF-typed 32-byte TASK_STORAGE map. The legacy-u32 hook is detached before this phase and remains a regression baseline.
+- Typed policy: only a record with `role=SUPERVISOR`, `lifecycle_state=ACTIVE` and `spawn_permit=1` can create a child. The hook atomically cmpxchg-consumes the permit at byte offset 24. It initializes all 32 bytes of the child record before returning from `task_alloc`: inherited `group_id`, `generation`, `policy_id`; `role=WORKLOAD`; `lifecycle_state=ACTIVE`; `spawn_permit=0`.
+- The typed child attempted to fork and received EPERM. Parent PIDFD lookup confirmed the child's exact group ID, generation, role, state, permit and policy ID. After the child exited/reaped, lookup through its retained PIDFD returned ENOENT. The supervisor's permit was observed consumed; a second spawn was denied; re-arm admitted exactly one additional child.
+- Three consecutive fresh QEMU TCG boots of exact Canonical Oracle 7.0.0-1017.21~24.04.1 AArch64 passed typed BPF verifier/load/attach, inheritance, descendant denial, post-reap lookup and all prior legacy admission/clone/PID reuse/lookup-exit checks. No workqueue warnings.
+- Across the three boots, concurrent lookup/exit stress recorded 242 marker hits and 599,758 absent results across 600,000 lookups; zero wrong values and zero unexpected errors.
+- Probe binary SHA256: `86df22115ab5c40754f149304436a0fc38ccb0a873c645b850aa1c97ce54c3e5`.
+- Initramfs SHA256: `e73dc95f54c18961e9992497781fed3768a977e36f64e8fc8de9f304d7f8694e`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-hook-run-1.serial.log.gz` — SHA256 `a0c631a7973f06ad119430034c50b8b12f60158d73f61e3d96d881bde0aba3cd`.
+  - run 2 `oracle-1017-qemu-tcg-typed-hook-run-2.serial.log.gz` — SHA256 `376b6f9883a91e27866e9367cdae7b68d2da94f369064a2462d46761697d2708`.
+  - run 3 `oracle-1017-qemu-tcg-typed-hook-run-3.serial.log.gz` — SHA256 `7add8fae255d19add7081d41b6bf02985cdb527bf5fca2b06bddaaf86acdda21`.
+- Static checks: strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection mode passed.
+- Limits: this remains an isolated task_alloc prototype. Untracked tasks are allowed; map-FD holders can update records without an authenticated supervisor model; there is no concurrent supervisor issuance serialization, whole-group atomic seal/commit, immutable measured exec, production integration, hostile-root proof or reboot recovery. ZH-015 remains PARTIAL. No host BPF runtime or production arming occurred.
+
+
+## ZH-T034 — typed admission negative role/state/permit matrix
+
+- Extended the typed task_alloc guest harness with three explicit denial cases while the typed hook is attached: (1) workload role with permit=1; (2) supervisor role with inactive lifecycle state; (3) active supervisor role with consumed permit. Each fork attempt must fail with EPERM.
+- After the negative cases, the harness restores supervisor role + active state + available permit and confirms valid admission still works. The existing child-record inheritance, workload descendant denial, parent one-shot consumption, second-spawn denial, re-arm and post-reap PIDFD ENOENT checks remain enabled.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed all negative cases and the complete typed/legacy probe. No workqueue warnings.
+- Concurrent lookup/exit totals across the three boots: 229 marker hits, 599,771 absent results, zero wrong values, zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `b445b5ec2e04325c0753a5ded370a642b72fdfcbeb4893113f8f285ae528b8bd`.
+- Initramfs SHA256: `50aab78475afc01786e4ed5579049cde6ba0afbbdda3f2c62e926e6b725e8ed2`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-negative-run-1.serial.log.gz` — SHA256 `30296e3909bfe986d03584f8f89c9aec912d2ff5bd00c2572b0ec1eaa31b638a`.
+  - run 2 `oracle-1017-qemu-tcg-typed-negative-run-2.serial.log.gz` — SHA256 `e7a33c0ceb5e6dc1dbcff43d601c8ead702d1604c3e7187ed5b1b0ba049bb724`.
+  - run 3 `oracle-1017-qemu-tcg-typed-negative-run-3.serial.log.gz` — SHA256 `838386604424f40115308ed0a290d38a1358da6ef8a6ff54b68adf0338e24cc3`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this does not authenticate the supervisor or restrict who may update the map FD. It does not serialize a group-wide permit across multiple task records, seal a group atomically, measure exec bytes or prove hostile-root/reboot resistance. ZH-015 remains PARTIAL.
+
+
+## ZH-T035 — reject zero-valued typed task identity fields
+
+- Extended the typed task_alloc hook to reject records with zero `group_id` (u64 offset 0), zero `generation` (u64 offset 8), or zero `policy_id` (u32 offset 28), before role/state/permit evaluation. Each invalid record must fail fork with EPERM.
+- The harness separately tests each zero field while all other supervisor fields remain valid, then restores the nonzero group/generation/policy identity and confirms child admission, identity inheritance, workload descendant denial, one-shot permit consumption/re-arm and post-reap PIDFD ENOENT.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the expanded identity/role/state/permit matrix and full legacy regression. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 240 marker hits, 599,760 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `2bdce5c46516d626d780b83601d6a626d7b3e47ffc1b8d8019a363eb0664b1f5`.
+- Initramfs SHA256: `a0cab684aaaa62aad360c4ffb56e7adc1bcf1bbcaed9a18b8338997f29e6c998`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-typed-identity-run-1.serial.log.gz` — SHA256 `71cc794d7064c93328b35da8f5faac0edc328e7fc1946bb71559a83c225d5d8b`.
+  - run 2 `oracle-1017-qemu-tcg-typed-identity-run-2.serial.log.gz` — SHA256 `def3aff42adc10b8e4fccb5d86c6bdf7784bd548d70bd20fe541b56b745cb7bc`.
+  - run 3 `oracle-1017-qemu-tcg-typed-identity-run-3.serial.log.gz` — SHA256 `0a7b0b59a91d39d0b3d809fe3cebd62d3d9abaa68a7fc2793bb9fb318b5f6b84`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: nonzero identity fields are now required by this prototype but are not cryptographically authenticated or bound to a trusted owner. Map-FD holders can still rewrite them. No group-wide atomic seal/commit, cross-task issuance serialization, measured exec or production authority. ZH-015 remains PARTIAL.
+
+
+## ZH-T036 — production task-storage authority / map-FD custody source audit
+
+- Read-only inspection of `zero-core/src/seal.c` confirms production `g_pids_fd` is a PID-to-u8 HASH map, `g_owner_fd` stores owner TGID, `arcum_seal_add_pid()` updates before arm, and `arcum_seal_arm()` freezes PID/owner/sealed maps before publishing sealed state. `g_last_protected_pid` remains a single-target arm precondition.
+- The disposable typed probe uses a separate TASK_STORAGE map and userspace `BPF_MAP_UPDATE_ELEM` for seed/re-arm. Any process holding that FD can update the record; identity fields are not authenticated.
+- Finding: production freeze semantics and probe re-arm semantics are incompatible. Do not copy the probe into production `seal.c` without an authority redesign.
+- Added `docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` with candidate designs and required experiments. No production source or runtime state changed.
+- This is a source/design audit, not a runtime security test. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
+
+
+## ZH-T037 — frozen TASK_STORAGE remains BPF-writable while user updates are denied
+
+- Tested `BPF_F_RDONLY` (the UAPI user-read-only flag) on `BPF_MAP_TYPE_TASK_STORAGE`; this exact Oracle 7.0.0-1017.21~24.04.1 kernel rejects map creation with `EINVAL`. Do not advertise `BPF_F_RDONLY` support for TASK_STORAGE on this kernel.
+- Fallback: create a normal BTF-typed TASK_STORAGE map, apply `BPF_MAP_FREEZE`, and verify a user-space `BPF_MAP_UPDATE_ELEM` returns `EPERM`.
+- Attached a sleepable BPF LSM `task_alloc` writer program after freeze. Its `bpf_task_storage_get(..., BPF_LOCAL_STORAGE_GET_F_CREATE)` successfully created a typed child record before child execution. PIDFD lookup read the record; a subsequent user-space update of that child record still returned `EPERM`; after child exit/reaping, the retained PIDFD lookup returned `ENOENT`.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed this map-freeze/BPF-writer check and the full prior typed/legacy admission matrix. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 237 marker hits, 599,763 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `5822b0f1f28fa2937c0744f8b3db8e33a7f8f35c1f4d75f78c9fcade1d88e6a3`.
+- Initramfs SHA256: `21a6676cf48bbb88981b18ae9ccb7b4d7eef078c8ec0305d1a60f6fd8a170792`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-1.serial.log.gz` — SHA256 `523b6647966994f4ba68d09bc01893ae4227b29ed9cc39982d4ff45982e9b9db`.
+  - run 2 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-2.serial.log.gz` — SHA256 `96d296a024b0c635459356ff28f86ec9758294d3b4bf7a14a88f1118f6ad1eb3`.
+  - run 3 `oracle-1017-qemu-tcg-freeze-writable-task-storage-run-3.serial.log.gz` — SHA256 `080765db681fda2c650285d4d1d25f8ab754ed3b249c43970d46cb3278cfe99a`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this proves BPF helper writes survive `BPF_MAP_FREEZE` for this TASK_STORAGE map on this exact kernel. The writer test is deliberately permissive and does not prove the production typed policy, authenticated supervisor, group budget, BPF program-load restrictions, link custody or hostile-root resistance. ZH-015 remains PARTIAL.
+
+
+## ZH-T038 — frozen typed supervisor admission with pre-seeded permit
+
+- Created a BTF-typed TASK_STORAGE map without `BPF_F_RDONLY_PROG`, seeded the current supervisor's complete typed record before arm/freeze, then applied `BPF_MAP_FREEZE`.
+- Attached the actual typed `task_alloc` admission program after freeze. The hook read the pre-seeded supervisor record, atomically consumed its permit at offset 24, and used `task_storage_get(..., CREATE)` to attach the inherited child record while the map remained frozen.
+- Parent PIDFD lookup confirmed the supervisor permit had been consumed and its group ID/generation/policy ID were unchanged. Child PIDFD lookup confirmed inherited identity, workload role, active state and no permit; workload descendant creation was denied.
+- A user-space attempt to re-arm the frozen supervisor record returned EPERM. A subsequent parent fork was denied. Post-reap child PIDFD lookup returned ENOENT.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed frozen typed admission plus all prior legacy/typed/negative/map-freeze tests. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 242 marker hits, 599,758 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `0c0ed286637adc6e245ed1c3c98e332a72f5b72dd8a771a194a68ca0745fdc3b`.
+- Initramfs SHA256: `c77b4bd46408b54a172a8803a155809177104bdd6268f2b92af1f1b9f99350ef`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-frozen-typed-admission-run-1.serial.log.gz` — SHA256 `752d6361fccee8cb61fde443d40c1afd11d889ef1b7454389200f20a20704f13`.
+  - run 2 `oracle-1017-qemu-tcg-frozen-typed-admission-run-2.serial.log.gz` — SHA256 `2a7d6e18014837992870d9d0186a2508457d3ccda791b78e074f14fe198d58d7`.
+  - run 3 `oracle-1017-qemu-tcg-frozen-typed-admission-run-3.serial.log.gz` — SHA256 `24b588c0504f1d5c719e149f083c7ae5ab05b2d43ffaf56cd07b3622638d4fa1`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this proves a pre-seeded one-child permit only. It does not establish a group-wide multi-child budget, dynamic trusted re-arm, authenticated supervisor identity, BPF program-load/link custody, production integration or hostile-root resistance. ZH-015 remains PARTIAL.
+
+
+## ZH-T039 — frozen per-supervisor three-token spawn budget
+
+- Changed the typed `spawn_permit` field to operate as a bounded per-supervisor count in the frozen-admission phase. The sleepable task_alloc BPF program reads the count, rejects zero, and uses up to three statically unrolled BPF compare/exchange attempts to atomically decrement one token. If all bounded attempts fail, it denies creation.
+- Seeded one supervisor record with budget 3 before `BPF_MAP_FREEZE`; attached the actual typed hook after freeze. The hook admitted exactly three children, with the parent record observed at remaining budgets 2, 1 and 0 after each child. Every child inherited group ID/generation/policy ID, received workload role/active state/zero budget, and was denied descendant creation.
+- A fourth child attempt was denied. A user-space attempt to restore the supervisor's budget after freeze returned EPERM. Each child PIDFD lookup returned ENOENT after exit/reaping.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the bounded-budget path and all prior typed/legacy/negative/map-freeze checks. No workqueue warnings.
+- Concurrent lookup/exit across the three boots: 219 marker hits, 599,781 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `b3ccaa0a7bcf60ff77bf44cb1cefd61bc6cbe94f99026b92cf7cba9a95e2f57d`.
+- Initramfs SHA256: `f362e7eca15bebbb74d96deba61172fe2c7bf71d08ea90c39c07e74dd5ef2302`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-1.serial.log.gz` — SHA256 `7626802ca7dadfa163e7f539c901d4749cb9a72cc572994c33d1f76de05ddd8d`.
+  - run 2 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-2.serial.log.gz` — SHA256 `c1555eb23a420b4fee250fa7160d0c83df2d1341e26651bf27ec5d7756b69f24`.
+  - run 3 `oracle-1017-qemu-tcg-frozen-three-token-budget-run-3.serial.log.gz` — SHA256 `dfea53f9228f7ebf71a5f328d90d2709d1c8595a3ae9fbf9fdff96aeb2b7494d`.
+- Static strict AArch64 build, GCC analyzer, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this is a per-task/per-supervisor budget, not a shared group-wide budget across multiple supervisors. The three-attempt cmpxchg loop fails closed under repeated contention but has not been stress-tested with competing writers. Authenticated supervisor identity, BPF program-load/link custody, group-wide budget semantics and production integration remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T040 — frozen shared group budget, identity binding and concurrent spend race
+
+- Added a separate 16-byte group-budget value keyed by 64-bit `group_id`: `generation` u64 at offset 0, `policy_id` u32 at offset 8, and `remaining` u32 at offset 12. The TASK_STORAGE task record remains 32 bytes and carries the same group/generation/policy tuple plus role/lifecycle state.
+- The group-aware sleepable BPF LSM `task_alloc` hook validates a nonzero group ID, generation and policy ID, requires supervisor role + active lifecycle state, looks up the group record by group ID, and compares task generation/policy against the authoritative group record before spending. Missing group entries and metadata mismatches deny before decrement.
+- A bounded three-attempt cmpxchg loop atomically decrements `remaining` at group-value offset 12. Child task records inherit the validated group ID, generation and policy ID and receive workload role/active state/zero per-task permit.
+- The harness seeds two independent supervisor task records and one group record with budget 2, freezes both maps, then verifies supervisor A and supervisor B each consume one token. Both supervisors are denied further creation after the shared count reaches zero. User-space task-record rewrite and group-budget replenish remain EPERM after freeze.
+- Separate identity-negative cases verify EPERM and no budget consumption for (1) wrong generation with same group ID, (2) wrong policy ID with same group ID, and (3) a nonzero group ID absent from the group-budget map.
+- A synchronized shared-memory barrier releases two independent supervisors concurrently against a group count of 1. In each run exactly one is admitted and one is denied; the group counter reaches zero, with no duplicate spend.
+- Three consecutive fresh exact Oracle 1017 QEMU TCG boots passed the full previous legacy/typed matrix, shared sequential budget, identity-binding denials and concurrent single-token race. No workqueue warnings.
+- Existing lookup/exit stress in these same boots: 200,000 calls per guest; aggregate 212 marker hits, 599,788 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `7cf0c61a5e61203dc65fb1effbab8fa82fc8621379c316719db6cf451e988e00`.
+- Initramfs SHA256: `5ea3c61dbde130f2ad75b5e7548836bcbf3ca3ed9504dc3cf96b13b971769282`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-shared-group-budget-race-run-1.serial.log.gz` — SHA256 `74922a4902f4a2ba339e71b8688b4f04cd1950e4833f117cd575ae403ffbd4d8`.
+  - run 2 `oracle-1017-qemu-tcg-shared-group-budget-race-run-2.serial.log.gz` — SHA256 `33064c4f845e3b3a7cfa579d3eaab909169dacd92d1f777bd7074e9ba4f105d3`.
+  - run 3 `oracle-1017-qemu-tcg-shared-group-budget-race-run-3.serial.log.gz` — SHA256 `fd1ea24bcf38fedf5e0364b58cc283d10e189829aafddfe18fda80faed9ef918`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF inspection, and all 12 zero-process lifecycle tests passed.
+- Limits: this remains a disposable guest hook. Group ID/generation/policy are consistency checks, not authenticated identity. Only two concurrent supervisors and a one-token race were exercised; broader N-way contention/soak, supervisor revocation/restart, group record lifecycle/cleanup, BPF program-load/link custody, production group seal/commit, measured exec, hostile-root resistance and reboot recovery remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T041 — non-owner BPF command guard and production command-table audit
+
+- Added a separate candidate sleepable-independent BPF LSM program attached to `bpf_lsm_bpf`. It reads the requested BPF command, compares current TGID with a frozen owner-TGID map, permits the owner, and denies every BPF command from a non-owner with EPERM. This candidate is deny-all for non-owner BPF commands; it is not the current production `build_bpf_cmd_deny()` implementation.
+- The harness forks a non-owner after the candidate guard is attached. The child inherits map, guard program and guard link FDs and attempts BPF_MAP_LOOKUP_ELEM, MAP_UPDATE_ELEM, MAP_DELETE_ELEM, MAP_CREATE, PROG_LOAD, LINK_CREATE, LINK_UPDATE, LINK_DETACH, OBJ_PIN, OBJ_GET, BTF_LOAD, MAP_GET_NEXT_KEY and MAP_GET_FD_BY_ID. Every tested call returns EPERM.
+- Owner positive controls while the guard is attached: BPF_MAP_CREATE, BPF_PROG_LOAD (socket-filter program), BPF_MAP_UPDATE_ELEM and BPF_LINK_CREATE all succeed.
+- The candidate owner map is seeded with the owner's TGID and frozen before attaching the command guard. The BPF command guard itself passes the exact guest kernel verifier.
+- Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 QEMU TCG boots passed the guard verifier/load/attach, full non-owner command denial matrix, owner positive controls and the complete preceding typed/group-budget/legacy regression matrix. No workqueue warnings.
+- Existing concurrent TASK_STORAGE lookup/exit stress in these runs: 200,000 calls per guest; aggregate 226 marker hits, 599,774 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `f214e7530c1cac2ef8ccb316f6457dbda152cf83a4da9b684fb7905aab184c9d`.
+- Initramfs SHA256: `3896dc902b8988bd354d552f6c74a9f269255276755e96a48a4ece93948c3165`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-1.serial.log.gz` — SHA256 `e2f2c0729e6aab5a7011f7a99a46b6e338183d9856154e3e16d2d978c6939ce3`.
+  - run 2 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-2.serial.log.gz` — SHA256 `067ae472aa35d913e5c524cf871915104fe271a67f9a1c4e53ee40c0bd1c52e8`.
+  - run 3 `oracle-1017-qemu-tcg-bpf-command-guard-denyall-run-3.serial.log.gz` — SHA256 `faee56ffbd92fa3e96a27afa3342429db591edceaa2214f4a8d9a464d40e435b`.
+- Static strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF-inspection and all 12 zero-process lifecycle tests passed.
+- Production source audit: `zero-core/src/seal.c::build_bpf_cmd_deny()` denies a specific set (LINK_DETACH/UPDATE/CREATE, PROG_DETACH/LOAD/ATTACH, MAP_UPDATE/DELETE) and sends selected inventory commands through an owner check, but unmatched commands fall through to allow. At minimum MAP_CREATE (0), OBJ_PIN (6), BTF_LOAD (18) and MAP_FREEZE (22) are not explicitly denied or owner-gated in that function. This is a source audit finding; no production runtime test or production code change was made. See `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+- Link limitation: non-owner BPF_LINK_DETACH was denied by the hook, but a separate owner attempt on this LSM link type returned EOPNOTSUPP. This guest did not prove successful detach on a link type that supports detachment; a supported detachable link type remains to be qualified.
+- Scope limit: the non-owner child was forked after the candidate guard was attached and inherited FDs at that point. Pre-existing processes holding descriptors before arm, SCM_RIGHTS transfer, `/proc/<pid>/fd`, `pidfd_getfd`, bpffs pin paths, all BPF command IDs, owner TGID thread trust and production program/link custody are not yet qualified. The candidate guard is not production parity. ZH-015 remains PARTIAL.
+
+
+## ZH-T042 — pre-existing BPF FD holder and post-attach SCM_RIGHTS transfer
+
+- Extended the BPF custody harness to fork a non-owner holder before loading/attaching the `bpf_lsm_bpf` candidate guard. The child already holds the owner-TGID map FD and data-map FD when guard attachment occurs.
+- After guard attach, the owner passes the live guard link FD and guard program FD to that already-running process using Unix `SOCK_SEQPACKET` + `SCM_RIGHTS`. The child then attempts BPF map lookup/update/delete/create, program load, link create/update/detach, object pin/get, BTF load, map key enumeration and map-FD-by-ID; all return EPERM.
+- Owner positive controls still create a map, load a socket-filter program, update the data map and create a second LSM link while guard is attached. After the non-owner exits, the owner looks up the data key and confirms the owner-written value is unchanged.
+- Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 QEMU TCG boots passed the pre-existing-FD/SCM_RIGHTS custody matrix and the complete typed/group-budget/legacy regression. No workqueue warnings.
+- Concurrent task-storage lookup/exit totals across these boots: 225 marker hits, 599,775 absent results, zero wrong values and zero unexpected errors across 600,000 lookups.
+- Probe binary SHA256: `d06ad15f47a4eed303e7ebf705193d2debfd971feb358c83198cdbcc2e9b4454`.
+- Initramfs SHA256: `9cc2f7c3dc19174cc0c440c37911a33cc02f7971eb2f92e5696f7c962bc43eac`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-1.serial.log.gz` — SHA256 `a982035ab2305830aaf6e98e5ce33e4645b118845669c50cfc4657d67d7a9639`.
+  - run 2 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-2.serial.log.gz` — SHA256 `da5e9dc834296fa1dd036e0553c2d9639efdcfcb2159ef5d6fb14ee69714b2ca`.
+  - run 3 `oracle-1017-qemu-tcg-preexisting-bpf-fd-custody-run-3.serial.log.gz` — SHA256 `db8757100732099dae1c3107cacc1973e3abafe656be3e4a27073e8dedae3061`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only, ASan/UBSan BTF-inspection and all 12 native lifecycle tests passed.
+- Limit: `/proc/<pid>/fd`, `pidfd_getfd`, pinned-object discovery, all FD duplication/transfer routes, owner TGID/thread compromise, successful supported-link detach and production command-table gaps remain open. This remains a candidate guard, not production parity. ZH-015 remains PARTIAL.
+
+
+## ZH-T043 — eight-supervisor shared-budget contention with four available tokens
+
+- Expanded the group-aware `task_alloc` BPF hook's bounded cmpxchg loop from 3 to 8 statically unrolled attempts. It remains verifier-bounded and fails closed if contention exceeds the retry budget.
+- Added an eight-supervisor test. Eight independent processes are forked before hook attach, each receives the same pre-seeded task record (same group ID, generation and policy ID), and all wait on one shared-memory atomic start barrier. The frozen group HASH record begins with `remaining=4`.
+- After simultaneous release, each supervisor attempts one child creation. Exactly four children are admitted and four supervisors are denied. The final group counter is zero; user-space budget replenish remains EPERM. No overspend occurred.
+- The same guest run still executes the two-supervisor/one-token race, identity mismatch denials, pre-existing BPF FD holder + post-attach SCM_RIGHTS custody test, and full legacy/typed admission matrix. Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 AArch64 QEMU TCG boots passed; no workqueue warnings.
+- Concurrent task-storage lookup/exit totals across the three boots: 236 marker hits, 599,764 absent results, zero wrong values and zero unexpected errors across 600,000 observations.
+- Probe binary SHA256: `c1f52408c43b2b61a76971b0053e06dda8fb9ff7a160f63af8124de7754cbcb3`.
+- Initramfs SHA256: `b8ed55c5a63076e5b204007304a6e772e902ae494e4259b26436d7e1055fcc07`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-1.serial.log.gz` — SHA256 `6752ad671e578f232ecf4eac7117bb34fb1f58aa9f2be9fd6d946372437b1fa2`.
+  - run 2 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-2.serial.log.gz` — SHA256 `3907ad81246235aab6a328d74d5400d266350e2af54389c9b50a9eac8d37fb36`.
+  - run 3 `oracle-1017-qemu-tcg-eight-supervisor-four-token-run-3.serial.log.gz` — SHA256 `119e84a769fa1335b72c8bda7089b3b5e1782ed15ee2c48748e969feb73a4285`.
+- Strict AArch64 build, GCC `-fanalyzer`, x86-64 compile-only and ASan/UBSan BTF-inspection passed.
+- Limit: this is a bounded eight-supervisor/four-token contention test, not an unbounded N-way soak or production qualification. The eight-attempt loop can fail closed under heavier contention; larger fan-in, mixed budgets, many groups, group lifecycle/revoke/restart, supervisor authentication and production authority remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T044 — exact pid_tgid owner binding, pidfd_getfd and procfs FD discovery
+
+- Tightened the disposable candidate `bpf_lsm_bpf` owner map from a 32-bit TGID value to the full 64-bit `pid_tgid` value returned by `bpf_get_current_pid_tgid()` (TGID in the high 32 bits, TID in the low 32 bits). The hook compares the complete identity, so a sibling thread sharing the process TGID does not inherit BPF command authority.
+- Owner positive controls from the attaching thread still create a map, load a program, update map state and create an LSM link. A `pthread_create()` sibling thread in the same process attempts `BPF_MAP_CREATE`; the candidate denies it with EPERM. The probe Makefile now includes `-pthread`.
+- The pre-existing non-owner process is forked before guard attach and already holds map FDs. After attach, the owner sends guard link/program FDs with SCM_RIGHTS. The holder then opens a pidfd for the owner and successfully duplicates the owner's map, link and program FDs using `pidfd_getfd` (all three succeeded). It also resolves `/proc/<owner>/fd/<link_fd>` with `readlink`, which exposes `anon_inode:bpf_link`; opening that procfs symlink as an ordinary file returns `ENXIO`.
+- The holder uses the pidfd-duplicated map/link/program FDs for subsequent BPF commands. The candidate still denies all tested non-owner BPF commands with EPERM, and the owner verifies its map value remains unchanged. Thus FD secrecy is not assumed: even duplicated FDs remain subject to command mediation.
+- Three consecutive fresh exact Oracle 7.0.0-1017.21~24.04.1 AArch64 QEMU TCG boots passed the exact-identity guard, sibling-thread denial, pidfd_getfd duplication, procfs discovery, post-attach SCM_RIGHTS custody and full prior admission/group-budget matrix. No workqueue warnings.
+- Concurrent TASK_STORAGE lookup/exit totals: run1 81 marker/199,919 absent; run2 92/199,908; run3 77/199,923. Aggregate 250 marker hits, 599,750 absent results, zero wrong values and zero unexpected errors across 600,000 observations.
+- Probe binary SHA256: `e54aeb02ea5f9bddaa609400adf250a1f0434e9eed5992ae636eb44fdbd8428b`.
+- Initramfs SHA256: `9dc0808670e1f8653f376fd1a0e19238785a4e694930245c79bcc9d8806bf44a`.
+- Compressed serial captures (`gzip -n -9`):
+  - run 1 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-1.serial.log.gz` — SHA256 `3c0a7dcb7550f869648d479dcd75924c57967b0c9acb09ea7850a125a75f706f`.
+  - run 2 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-2.serial.log.gz` — SHA256 `78a176da08a6057a2dcc3af8afa45a12b22245a8f86309666cdc473f4e05ca44`.
+  - run 3 `oracle-1017-qemu-tcg-pidfd-proc-thread-custody-run-3.serial.log.gz` — SHA256 `a4bbc4e5160af04061c9dfa1f0c91dd9a9f1edd589b47b0a6ff98de0b64f63c5`.
+- Strict AArch64 static build, GCC `-fanalyzer`, x86-64 pthread compile-only, ASan/UBSan BTF-inspection and all 12 native lifecycle tests passed.
+- Limits: this is a candidate single-thread owner identity, not an authenticated Zero principal. Production still uses TGID-level ownership in the audited command hook; it has not been changed. TID lifecycle, owner-thread death/restart, thread delegation, `/proc` metadata paths other than the tested link FD, pinned object access, and other descriptor interfaces remain open. ZH-015 remains PARTIAL.
+
+
+## ZH-T045 — multi-group budget isolation and zero-budget non-borrowing
+
+- **Environment:** exact Canonical Oracle `7.0.0-1017.21~24.04.1` AArch64 kernel, disposable QEMU TCG guest, three fresh boots.
+- **Fixture:** three supervisors in separate groups released from a shared barrier; group A budget=1, group B budget=1, group C budget=0; fourth group D seeded with budget=3 and left unused. Both funded supervisors each admitted one child and were then denied a second spawn. The zero-budget supervisor was denied with EPERM while group D still retained its three tokens. All group generation/policy metadata remained correct, and D's budget remained 3. User-space replenish against the frozen map returned EPERM.
+- **Result:** three runs reached `ZH015_TASK_STORAGE_SPAWN_PROBE_PASS`; no workqueue warnings, kernel panic or BUG matches. Worker result records include an explicit worker index and the parent validates no missing/duplicate index (completion order is not assumed).
+- **Concurrent lookup/exit stress:** run1 86 marker / 199,914 absent; run2 71 / 199,929; run3 59 / 199,941. Aggregate 216 marker, 599,784 absent, zero wrong values/errors across 600,000 observations.
+- **Probe binary:** SHA256 `e90c946e275950caccd80d68d793af3cf7fefeacf84dda7b7e20841017dd24ee`.
+- **Initramfs:** SHA256 `02646bda85fcf8a12467e50860c54070abf69cf28a77bd0fa44484c941fde6ed`.
+- **Serial captures** (`gzip -n -9`):
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-1.serial.log.gz` — SHA256 `2dda0622ad699ce951e7031d6e4f331324c9adf6e241bf34512518968048d9ed`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-2.serial.log.gz` — SHA256 `38e38eaf5378315bff7d43707e741178d68f4407fa386993adb0c778cbd4e45c`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-multi-group-budget-isolation-run-3.serial.log.gz` — SHA256 `845ead41f3f8cd20e97e6304c04e8bd2244b518916d10c10d0321f8b82e6d8f1`.
+- **Static/regression checks:** strict AArch64 static probe build, GCC `-fanalyzer -fsyntax-only`, x86-64 pthread compile-only, ASan/UBSan BTF inspection, 12 native lifecycle tests, 12 ASan/UBSan lifecycle tests, lifecycle GCC analyzer and `git diff --check` passed.
+- **Limit:** this is a disposable group-budget experiment, not authenticated authority or production security qualification. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED.
+
+
+## ZH-T046 — all distinct UAPI BPF command values in candidate custody guard
+
+- **Environment:** exact Canonical Oracle `7.0.0-1017.21~24.04.1` AArch64 kernel in disposable QEMU TCG; three fresh boots.
+- **Coverage:** a pre-existing non-owner process attempts every distinct `enum bpf_cmd` value from the configured `/usr/include/linux/bpf.h` using zeroed `bpf_attr`; the candidate BPF LSM guard must return EPERM for each. All 36 distinct numeric command values passed. `BPF_PROG_RUN` is an alias of `BPF_PROG_TEST_RUN` and is not double-counted. The holder also retains the map FDs opened before attach, receives guard program/link FDs with SCM_RIGHTS, attempts pidfd_getfd duplication and procfs link discovery, and uses recovered FDs for the existing manual command attempts. Owner positive controls remain map create, program load, map update and link create.
+- **Drift prevention:** added `check_bpf_command_enum.py` to compare every distinct command in the configured header enum with `zh_bpf_command_cases`, rejecting missing/extra/duplicate entries. `make all` now runs it before compiling the probe.
+- **Result:** all three fresh runs denied all 36 commands and reached `ZH015_TASK_STORAGE_SPAWN_PROBE_PASS`; no workqueue warning, kernel panic or BUG match.
+- **Concurrent lookup/exit stress:** run1 80 marker / 199,920 absent; run2 77 / 199,923; run3 86 / 199,914. Aggregate 243 marker, 599,757 absent, zero wrong values/errors across 600,000 observations.
+- **Probe binary:** SHA256 `c3dc7e3357ddf0dc7cbb5903bf4797035687f1714877247645d467e5d1facb34`.
+- **Initramfs:** SHA256 `2fc32d4ab0a6c52209d735cbeebeac6df03649a05d69397ec339b69615a3335a`.
+- **Serial captures** (`gzip -n -9`):
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-1.serial.log.gz` — SHA256 `aa591c9fe0cd7dfc8a4df02624141ef55b4e2ffbb733f098d03754482901aae6`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-2.serial.log.gz` — SHA256 `33346c93c5ed15735769d6405eefefa87a150374422982af01fe2f6c4191f231`.
+  - `integration/zero-process-lifecycle/kernel-probe/results/oracle-1017-qemu-tcg-all-bpf-commands-run-3.serial.log.gz` — SHA256 `4865e23cbccc210b00b0e96069f68e29a8ca91ef7bb96f710cc2d3ab81f4c4d7`.
+- **Limit:** all-command test is for disposable deny-all non-owner behavior only. Production `build_bpf_cmd_deny()` remains unchanged and has source-level default-allow gaps; ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.
+
+
+## ZH-T047 — complete production BPF command disposition source matrix
+
+- **Source:** read-only inspection of `zero-core/src/seal.c::build_bpf_cmd_deny()` after the sealed-state gate, cross-referenced with the selected `/usr/include/linux/bpf.h` UAPI enum.
+- **Inventory:** 36 distinct numeric command values; 8 explicit deny-all branches, 12 selected owner-TGID-only branches, and 16 unmatched commands that reach the default-allow return. `BPF_PROG_RUN` aliases `BPF_PROG_TEST_RUN` and is counted once.
+- **Artifact:** complete command/value/disposition table and interpretation are in section 10 of `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+- **Limit:** source-level control-flow audit, not runtime exploit proof and not a final policy decision. Every default-allow command still needs a threat/semantics review and valid-attribute owner/non-owner tests. Production source was not changed; no host BPF runtime action occurred.
+
+
+## ZH-T048 — native AArch64 portable-suite regression and fortified recv wrapper
+
+- **Environment:** `era`, native AArch64, GCC 13.3.0.
+- **Finding:** the T-092/T-093 test binary imported `__recv_chk@GLIBC_2.17`; the previous `--wrap=recv` mock did not intercept that fortified entrypoint, so the test failed before its receive mock ran.
+- **Fix:** added `__wrap___recv_chk()` forwarding to the deterministic `__wrap_recv()` fixture and linked the test with `-Wl,--wrap=__recv_chk`.
+- **AArch64 source portability:** guarded CPUID/AES-NI code in `zero-core/src/aead.c` to x86; AArch64 uses the existing software AES key expansion and block implementation.
+- **Results:** strict `-Werror` AArch64 compile of `aead.c` passed; T-092/T-093/T-094 framing test passed; AEAD-backed volume-index integrity/tamper test passed; complete `make test-portable` passed with exit 0; `git diff --check` passed.
+- **x86-64 compile-only:** `x86_64-linux-gnu-gcc -Wall -Wextra -Werror -O2 -std=c11 -D_GNU_SOURCE -Isrc -c src/aead.c` passed; no x86 runtime was executed.
+- **Scope:** portable native AArch64 regression only. No x86 runtime was available in this pass; no production seal/BPF/arming code changed. ZH-013 is PARTIAL and ZH-015 remains PARTIAL.
+
+
+## ZH-T049 — AArch64 full-build boundary and fail-closed x86-only security helpers
+
+- **Environment:** `era`, AArch64, Ubuntu 24.04, Linux 7.0.0-1017-oracle, GCC 13.3.0.
+- **Build:** full `make all` passed after isolating x86 KVM payload code, x86-64 ptrace syscall-injection code and x86 GPR/XMM red-team scanner.
+- **Security behavior:** non-x86 `arcum_seal_arm()` prerequisites return ENOTSUP; no AArch64 seal is allowed to proceed while skipping existing-task blindfolding or foreign BPF-link FD revocation. The x86 KVM payload is skipped on AArch64; this is not ARM KVM qualification. The x86-only redteam scanner returns exit 77 on other architectures.
+- **Regression:** `make test-portable` passed; strict `-Werror` compilation of `probe.c`, `seal.c`, `redteam.c` passed; lifecycle strict, ASan/UBSan and GCC analyzer suites each passed all 12 scenarios.
+- **x86-64 cross-build:** complete `make CC=x86_64-linux-gnu-gcc all` passed; no x86 runtime was executed.
+- **Full test status:** `make test` is not claimed PASS. Unprivileged execution stops at BPF self-check permission; root execution passes through the platform gate but stops at the core-dump positive control, inconclusive because core dumps are routed to Apport on this host.
+- **Limits:** AArch64 protected execution remains unsupported. Native ARM64 syscall/ptrace injection, seccomp policy, BPF-link FD revocation and KVM guest qualification are open. ZH-013 and ZH-015 remain PARTIAL.
+
+
+## ZH-T050 — production BPF command default-deny mediation (2026-12-19)
+
+- **Change:** the unmatched branch in `zero-core/src/seal.c::build_bpf_cmd_deny()` now jumps to the existing owner-TGID lookup. The eight explicit deny-all commands still return EPERM to all callers. The other 28 distinct UAPI command IDs are owner-mediated; no command reaches an unrestricted default-allow return after sealing.
+- **Control flow:** expanded the bytecode to 49 instructions. Unsealed operations branch to a reachable `R0=0` allow block. Explicit owner branches and the unmatched path converge on the owner check. A matching owner TGID branches to the explicit allow return; missing/mismatched owner returns EPERM.
+- **Drift guard:** added `zero-core/scripts/check-bpf-command-custody.py` to `make all` and `make test-portable`. It computes instruction indexes and jump destinations, verifies all 20 explicit command branches, the eight deny-all targets, the default owner path and the owner-match allow target.
+- **Results:** checker PASS; strict AArch64 `seal.c` compile PASS; full AArch64 `make all` PASS; `make test-portable` PASS; full x86-64 cross-build PASS (compile-only).
+- **Limit:** this is source/instruction-flow qualification only. The production bytecode was not loaded/attached after the change; valid-attribute owner/non-owner tests and exact-kernel verifier evidence remain required. Owner is still TGID-based, not authenticated principal authority.
+
+## ZH-T051 — active-group revocation and generation restart (2026-12-19)
+
+- Added a 13th lifecycle prototype scenario: two long-lived members are launched, enrolled, armed and committed; `zp_group_abort()` then revokes both with SIGKILL, waits/reaps through retained PIDFDs and latches FAILED_CLOSED. Graceful shutdown cannot restart the failed generation in place.
+- After teardown, a new generation starts successfully. References from both prior-generation members are rejected with ESTALE while the new member reference validates and its workload executes after a fresh group commit.
+- Native strict lifecycle suite: all 13 scenarios PASS. ASan/UBSan: all 13 PASS. GCC `-fanalyzer`: all 13 PASS.
+- **Limit:** userspace lifecycle prototype only; no kernel TASK_STORAGE record revocation, authenticated supervisor, production group API or hostile-root qualification.
+
+
+## ZH-T052 — exact owner pid_tgid for production BPF command mediation (2026-12-19)
+
+- Added a dedicated 8-byte BPF array value for the full `bpf_get_current_pid_tgid()` identity. Production `build_bpf_cmd_deny()` compares the full 64-bit value and does not shift to TGID; sibling threads in the same process do not inherit BPF command authority.
+- The map is created/seeded before hook attachment and frozen before `sealed=1`. The owner identity is captured during `arcum_seal_init()`; `arcum_seal_arm()` rejects a different calling thread before revocation/arming side effects. The existing TGID map remains for other hooks.
+- Static source checker verifies map size, full-width load/compare, command branch destinations, default owner route, owner match allow route, map freeze ordering and init-to-arm thread continuity.
+- Strict AArch64 and x86-64 cross-compile of `seal.c` passed; full AArch64 `make all` and `make test-portable` passed; full x86-64 cross-build passed (compile-only).
+- **Limit:** production bytecode has not yet been loaded/attached in a disposable guest after this change. ZH-T044's exact-pid_tgid candidate test (including sibling-thread denial) is analogous evidence, not production verifier/runtime evidence. Authenticated principal authority and valid-attribute per-command matrix remain open.
+
+
+## ZH-T049 — full production BPF init and 36-command custody matrix (2026-12-19)
+
+- **Kernel:** exact Canonical Oracle `7.0.0-1017.21~24.04.1`, AArch64; QEMU 8.2.2 TCG, `virt`/GICv3, 2 vCPUs, 1 GiB RAM.
+- **Production path:** guest binary links the actual `zero-core/src/seal.c`; calls `arcum_seal_selfcheck()` and full `arcum_seal_init()`. All 13 production BPF LSM hooks load and pin.
+- **Command policy:** all 36 distinct UAPI `bpf_cmd` values return EPERM to non-owner. Eight explicit deny-all commands also deny owner. The other 28 require the frozen exact 64-bit pid_tgid owner. Valid-attribute owner/non-owner controls cover map create, lookup, next-key, freeze, object pin and object get. Same-TGID sibling thread map creation is denied.
+- **Result:** three fresh QEMU TCG boots passed `ZH029_PRODUCTION_BPF_COMMAND_POLICY_PASS`; no kernel panic, BUG or workqueue warning.
+- **Kernel Image SHA256:** `1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a`.
+- **Guest test binary SHA256:** `59f4f8815ae9c19b9faf4784a579a7a1bef0b7f6b1e26c41ae986423eb0fc044`.
+- **Initramfs SHA256:** run 1 `aada679ece07457c08e668f610020741ce4f96931c83b96c13761242f7384ef2`; run 2 `22fc220274505de3c24d145ae6e660eb3c89f1ceb5cdee4c058c67ca39bd48e7`; run 3 `dfb0189a90e33cc6cd4ceda7d8d7a2a766501e150513dba358335cc1e93eb42d`.
+- **Compressed raw serial SHA256:** run 1 `e56a03db7b4a27755bfee34ba67e43ef6efb7e24b6f2c307a98d155c53071670`; run 2 `7bee0b5c932920a59247e479dbab290c09a11b2ce09b0eee6f972f344f24b159`; run 3 `8f8dd4a559b64f67694c94fdc5db7908c4356bce72d4de2b851a8c3bcde00da3`.
+- **Evidence files:** `zero-core/tests/results/oracle-1017-full-production-seal-command-policy-run-{1,2,3}.serial.log.gz`.
+
+## ZH-T050 — AArch64 full arm, foreign BPF-link revocation and post-arm custody (2026-12-19)
+
+- **Kernel/guest:** same exact Oracle 1017 AArch64 kernel and QEMU TCG configuration as ZH-T049.
+- **AArch64 arm path:** implemented `PTRACE_GETREGSET`/`PTRACE_SETREGSET` (`NT_PRSTATUS`), `svc #0; brk #0` remote syscall trampoline, remote `PR_SET_NO_NEW_PRIVS`/`PR_SET_SECCOMP`, and AArch64 seccomp syscall numbers. BPF-link FD discovery recognizes both `anon_inode:bpf_link` and `anon_inode:bpf-link`.
+- **Pre-arm holder:** a foreign unprotected process inherited all 13 production BPF link FDs and a data-map FD before arm. `arcum_seal_arm()` remotely closed all 13 foreign link FDs. Three existing tasks were blindfolded; map state was frozen and sealed state became 1.
+- **Post-arm checks:** pidfd_open and pidfd_getfd (using a pidfd opened before arm), plus `kill(pid,0)`, returned ESRCH. The foreign holder's valid map create/lookup and object pin/get returned EPERM despite its pre-existing map FD. Owner map lookup/object get/map create remained allowed. Non-owner SIGTERM and owner SIGUSR1 were denied; exact owner-thread SIGTERM and SIGKILL were allowed.
+- **Result:** three fresh QEMU TCG boots passed `ZH031_AARCH64_FULL_ARM_PASS`; no kernel panic, BUG or workqueue warning.
+- **Guest test binary SHA256:** `59f4f8815ae9c19b9faf4784a579a7a1bef0b7f6b1e26c41ae986423eb0fc044`.
+- **Initramfs SHA256:** run 1 `ce35a5bab2bb018024b66bb1373bb44399b1b5b60ab702c163df15ede382f9ec`; run 2 `09078cc07b666dff1715905ec9490345423504cbd9b8cd0464bd97b50c0178e2`; run 3 `9c277504e7cad0450b5d5b1caaf5c1eb1b681397cc1708973c8c90efeb4dfb7a`.
+- **Compressed raw serial SHA256:** run 1 `9164e43b7bc5049f132bdb3637b4a563d78bd25b89838278215a6efddff58c13`; run 2 `4fd8106fdad0b4a09e3794d82728cd42c54efab0517db895e01794342580248d`; run 3 `c659b65baa1e24c2f81e315c1aff4aef11ffa2781d2bbc2f6c00a75fbc31eff7`.
+- **Evidence files:** `zero-core/tests/results/oracle-1017-aarch64-full-arm-run-{1,2,3}.serial.log.gz`.
+- **Reproducibility:** `zero-core/scripts/run-production-bpf-guest.sh` runs both three-boot suites from a supplied kernel image and unpacked initramfs template.
+- **Limit:** this is a disposable guest pilot, not proof against provider hypervisor/root, kernel exploits or every in-guest root attack. Authenticated supervisor authority, full group lifecycle, measured immutable exec, remaining task/clone paths, crash/reboot recovery and independent review remain open.
+
+## ZH-T053 — bounded production protected group with pidfd identity — 2026-12-19
+
+- Replaced the singleton last-protected-PID variable with a bounded 64-member protected set. The production BPF PID map is populated only by the captured exact owner pid_tgid; arcum_seal_add_pidfd() additionally validates the pidfd target via /proc/self/fdinfo, verifies liveness with pidfd_send_signal(0), and retains a duplicate pidfd for the full sealed lifetime.
+- The compatibility arcum_seal_add_pid() now opens a pidfd and delegates to the new API. Registration rejects calls from any thread other than the captured owner and rejects registration after the sealed flag is set.
+- Foreign-link revocation and existing-task blindfolding exclude every still-live enrolled group member rather than only the last registered PID. A retained pidfd is checked before treating a numeric PID as protected, so a newly reused PID is not mistakenly exempted. Arm preflight validates all map entries and pidfd identities, then rechecks member liveness after remote revocation/blindfold and before installing the local pidfd seccomp filter.
+- The AArch64 guest arm test now enrolls two workers using both API entry points and attempts to enroll a pidfd after its child has exited/reaped; stale pidfd admission is rejected. All three fresh exact Oracle 7.0.0-1017 AArch64 QEMU TCG boots passed the two-member full-arm marker. The runner also repeated all three production full-seal-init boots.
+- Evidence: zero-core/tests/results/oracle-1017-aarch64-two-member-group-arm-run-{1,2,3}.serial.log.gz. Exact kernel image, guest binary, each arm initramfs and compressed serial SHA-256 values are recorded in the CP-032 handoff.
+- Build/regression: native AArch64 make clean all, make test-portable, source custody checker and git diff --check passed.
+- Limit: this is a bounded pre-enrolled multi-process set, not automatic descendant admission. Production bpf_lsm_task_alloc / typed TASK_STORAGE group inheritance, atomic spawn permit consumption, complete clone/fork/task_free/exit/namespace lifecycle, authenticated remote supervisor enrollment, group restart/recovery and independent hostile-root review remain open. ZH-015 stays PARTIAL.
+
+## ZH-T054 — signed supervisor lease primitive (2026-12-19)
+
+- Added a domain-separated owner-signed lease transcript that binds the existing owner/broker public keys, measurement, challenge and ephemeral keys to a precise 64-bit pid_tgid and monotonically increasing generation.
+- Added exact-thread/generation validation, monotonic rotation, replay rejection and subject self-revocation. Ed25519 signatures are verified and proof transcript/digest buffers are cleared.
+- Targeted test passed: exact principal accepted; different thread, wrong generation, replayed generation, tampered signature and foreign revoke denied; revoke invalidates the old lease; higher signed generation rotates.
+- Full native AArch64 make clean all and make test-portable passed.
+- Limit: primitive only; not wired to broker handshake/session, production BPF owner map, TASK_STORAGE, pidfd/owner death, persistence, remote revoke, or delegation. The live production BPF owner remains the exact thread captured at seal init.
+
+## ZH-T055 — fs-verity executable measurement substrate (2026-12-19)
+
+- Added an fd-bound executable measurement record requiring a regular non-empty non-setid executable and FS_IOC_MEASURE_VERITY SHA-256 digest. The API compares the same open fd's identity/metadata and digest, and fails closed on a different digest. Documentation requires execution from that same descriptor using execveat(AT_EMPTY_PATH).
+- Targeted test passed on host: an ordinary executable without fs-verity was rejected; invalid FDs and directories were rejected. The positive fs-verity-enabled file path was not available on this fixture.
+- Full native AArch64 make clean all and make test-portable passed.
+- Limit: not wired to bpf_lsm_bprm_check_security or an authorization map; does not yet enforce immutable executable policy. Filesystem trust and positive-path kernel qualification remain open.
+
+## ZH-T056 — durable fail-closed seal recovery journal primitive (2026-12-19)
+
+- Added fixed-size checksummed append-only records for PREPARING, ARMING, ARMED and RECOVERED states with monotonic generation and sequence validation.
+- Runtime directory/journal ownership and modes, symlink/hardlink rejection, bounded file size, alignment, transition order and CRC are checked. Writes are flock-serialized and fsynced; initial append fsyncs the containing directory.
+- Owner-proof completion gate rejects an unverified caller flag. Tests cover initial IDLE, normal transitions, generation replay, skipped transitions, partial record, hardlink, unsafe mode and symlink rejection.
+- Targeted recovery test and full native AArch64 make clean all / make test-portable passed.
+- Limit: local journal is not an anti-rollback root; it is not connected to broker startup, key-release control, sealed-state restoration or real restart/reboot recovery. The owner-proof boolean must be wired to actual cryptographic verification before production use.
+
+## ZH-T057 — consolidated CP033 integration regression (2026-12-19)
+
+- Integrated CP032 group work plus supervisor lease, fs-verity measurement and recovery journal into work/zh032-bulk-integration, based on CP031. Separate feature branches remain available for review.
+- Native AArch64 make clean all: PASS; native AArch64 make test-portable: PASS, including all three new dedicated tests and the existing portable regression set.
+- Production guest runner after the conservative pidfd error-handling hardening: three full production arcum_seal_init() boots and three two-member full-arm boots passed on exact Oracle 7.0.0-1017 AArch64 under QEMU TCG.
+- Shell syntax, BPF command custody checker and git diff --check: PASS.
+- No ordinary host arm, deployment or push was performed.
+
+## ZH-T058 — x86-64 cross-build and full-test host privilege boundary (2026-12-19)
+
+- Full x86-64 cross-build after CP033 source integration: make clean all CC=x86_64-linux-gnu-gcc PASS. This is compile-only; no x86-64 runtime was available.
+- Full make test was attempted after a native AArch64 clean build. The preceding host-side tests passed through the owner-key, RPC, authenticated transport and adversarial BPF evidence-classifier groups. The target then stopped at the host seal self-test: seal-selfcheck reported control-flow/BTF checks okay but socket=BAD, run=-1/-1/-1, frozen=-1, freeze_ok=0 and lsm_errno=1 (EPERM).
+- The host tool execution had no sudo privilege; no host BPF LSM program was loaded or armed. This is an environment permission boundary, not a passing result. The full make test target is therefore NOT PASS.
+- The complete make test-portable suite, including all three new ZH-032 primitive tests, passed. The exact Oracle 1017 AArch64 guest runner separately passed three production initialization and three two-member full-arm boots.
+
+## ZH-T059 — production TASK_STORAGE descendant admission — 2026-12-19
+
+- Production arcum_seal_init() creates a BTF-typed 32-byte BPF_MAP_TYPE_TASK_STORAGE map and a shared generation/policy-bound group budget map. The sleepable bpf_lsm_task_alloc hook is attached as the 14th owned LSM link.
+- arcum_seal_add_pidfd() seeds enrolled supervisors. The hook validates the parent record's active supervisor role, group ID, generation and policy, then atomically consumes one of 64 shared permits using bounded compare/exchange and writes an active workload record to the child before task allocation completes. Workload records have zero spawn authority.
+- Production ptrace, task_getpgid, task_getscheduler and task_kill programs consult TASK_STORAGE, so descendants receive protection without separate userspace PID enrolment. Only exact owner pid_tgid may signal a protected descendant with SIGTERM/SIGKILL.
+- Guest assertions passed: two supervisors enrolled; 64 children created, each child fork denied; a 65th fork denied; second supervisor observed the exhausted shared budget; descendant getpgid and ptrace denied; supervisor SIGTERM/SIGKILL denied; exact owner SIGKILL permitted.
+- Final exact Oracle 7.0.0-1017 AArch64 QEMU runner: three fresh full production seal-init boots and three fresh full production arm boots passed. Each arm guest loaded/pinned and revoked all 14 BPF LSM links, froze maps, and passed TASK_STORAGE and the existing BPF custody/arm tests.
+- Native AArch64 make clean all: PASS. Native AArch64 make test-portable: PASS. x86-64 cross-build make clean all CC=x86_64-linux-gnu-gcc: PASS (compile-only). BPF custody checker, runner shell syntax and git diff --check: PASS.
+- Limit: bounded CAS retries are not yet stress-tested under simultaneous high fan-in; complete group transactions/restart, signed supervisor broker/BPF integration, measured-exec LSM enforcement, broker-wired recovery, full clone/task_free/exit/namespace matrix, native x86-64 runtime and independent security review remain open. ZH-015 remains PARTIAL.
+
+## ZH-T060 — owner-signed broker session lease gates TASK_STORAGE supervisor promotion — 2026-12-19
+
+- Added an encrypted second-phase lease exchange after the existing pinned mutual owner/broker handshake. Broker sends AZLQ1 with its exact local pid_tgid and a monotonically increasing session generation; owner signs a domain-separated transcript bound to owner/broker identities, measured image, and the SHA-256 of the original handshake transcript; the broker verifies Ed25519 and replies AZLA1 or AZLD1.
+- Both production owner connection paths now use the lease-aware handshake. Production broker startup creates BPF links and pre-enrols itself as TASK_STORAGE PENDING with zero spawn permits/cookie; it does not arm or enter AppArmor/Landlock/seccomp before the signed lease. After verification, it promotes the pending supervisor record, then runs BPF arm, AppArmor, Landlock and seccomp in that order. The arm API refuses unless all pre-enrolled records are owner-authorized.
+- Expanded the TASK_STORAGE record ABI from 32 to 40 bytes with a lease cookie. Production task_alloc refuses tracked supervisors whose cookie is zero and propagates the verified nonzero cookie to workload descendants, which retain no spawn permits.
+- The AF_UNIX socketpair integration test invokes the real owner and broker lease handshake functions on separate threads. It passes a valid lease, checks exact broker pid_tgid and handshake-hash binding, verifies tampered-signature denial without authority mutation, rejects generation replay and accepts a higher generation.
+- Exact Oracle 7.0.0-1017 AArch64 QEMU runner passed three full production seal-init boots and three full arm boots. Each arm boot proves both pending supervisors are denied spawn before the test-only authorization call, then rechecks the 64 shared child permits, child re-spawn denial, shared budget exhaustion, descendant getpgid/ptrace hiding, supervisor signal denial, exact-owner SIGKILL, stale-pidfd rejection and all 14 foreign-link revocations.
+- Native AArch64 make clean all: PASS. Native AArch64 make test-portable: PASS (including signed lease handshake integration and tampered-signature case). x86-64 make clean all CC=x86_64-linux-gnu-gcc: PASS, compile-only. CP-035-aware source custody checker, runner syntax and git diff --check: PASS.
+- Limits: QEMU runs the direct production seal guest harness, not the complete production broker daemon with the remote owner. The socketpair test separately exercises the actual encrypted lease exchange. The kernel carries a nonzero 64-bit lease cookie (not the full digest); broker generation is process-local. Durable generation, expiry/revocation, owner death/restart, full daemon e2e, recovery/key release, measured-exec enforcement, high-contention CAS and independent review remain open.
+
+## ZH-T061 — barrier-synchronized two-supervisor clone-family stress — 2026-12-19
+
+- Added a shared two-reader start barrier to the production TASK_STORAGE guest harness. Both authorized supervisors receive their batch request before the owner releases them together.
+- Each supervisor executes 32 task allocations, rotating through fork, vfork and clone3. Expected distribution per supervisor: 11/11/10. The vfork child uses a raw clone syscall for its nested-spawn check and exits immediately to avoid touching the vfork-shared user-space stack.
+- All child task allocations must acquire a workload TASK_STORAGE record and fail a nested task allocation with EPERM. Both supervisors subsequently attempt another fork and must observe the shared budget exhausted after exactly 64 concurrent admissions.
+- Final native AArch64 make clean all: PASS; native AArch64 make test-portable: PASS; x86-64 make clean all CC=x86_64-linux-gnu-gcc: PASS (compile-only); final native AArch64 rebuild: PASS; CP036-aware source custody checker, runner syntax, Python checker compilation and git diff --check: PASS. The runner passed three fresh full-init and three fresh concurrent-arm QEMU boots on exact Oracle 7.0.0-1017 AArch64.
+- Scope remains a controlled two-supervisor concurrency test. Arbitrary fan-in, all clone flags, pthread/namespace paths, task_free/exit races and full group restart/revoke semantics remain open.
+
+## ZH-T062 — actual production broker + owner QEMU e2e — 2026-12-19
+
+- Added run-broker-owner-e2e-guest.sh, which creates a fresh owner identity and encrypted Arcum volume, starts the real broker daemon in production profile, and invokes the actual owner auth-unlock flow inside an AArch64 QEMU guest.
+- The test-only broker flag bypasses only nested KVM/Firecracker/jailer capability; it still requires and checks secretmem, BPF LSM, BTF, AppArmor and Landlock. The owner test binary adds only same-session post-unlock PUT/GET; key generation, signed mutual handshake, signed supervisor lease, encrypted channel, UNLOCK and object request/reply code use production implementation.
+- Three fresh Oracle 7.0.0-1017 AArch64 QEMU boots passed. Each loaded/pinned 14 BPF LSM links, promoted the pending TASK_STORAGE supervisor after owner signature, published SEALED, loaded and applied arcum-broker (enforce), applied Landlock, installed seccomp, reached KEY_HELD, and completed an authenticated same-channel PUT/GET round-trip.
+- AppArmor policy load now precedes BPF hook attachment because the parser's dynamic loader needs getattr on trusted libraries; the profile transition remains after owner lease and BPF arm. This ordering is required and statically checked.
+- Native AArch64 make clean all: PASS. Native AArch64 make test-portable: PASS, including signed lease handshake, measured-exec fail-closed, recovery journal and existing owner/channel tests. x86-64 make clean all CC=x86_64-linux-gnu-gcc: PASS (compile-only). Final AArch64 rebuild, test-only broker/owner builds, CP-037-aware checker, shell syntax and git diff --check: PASS.
+- Limits: the QEMU test bypasses only the outer KVM/Firecracker/jailer probe and is not a production-capable or hardware-attested runtime. The normal production broker is built but the actual daemon e2e uses the ARCUM_TEST_HOOKS binary. The owner test code keeps one process/channel for post-arm PUT/GET due the intentional in-kernel getattr guard on launching a new same-guest process. Full outer-host attestation, normal KVM/Firecracker/jailer environment, recovery wiring, measured-exec bprm enforcement, durable lease lifecycle and independent review remain open.
+
+## ZH-T063 — broker recovery journal + BPF generation gate — 2026-12-19
+
+- Production broker reads seal-recovery.log after acquiring its singleton lock and before creating/listening on the broker socket. Clean/RECOVERED state begins a new PREPARING generation. Interrupted PREPARING/ARMING/ARMED state remains pending until a fresh signed owner lease closes the old generation. Corrupt/unsafe/truncated journal and overflow fail before listener creation.
+- Added owner-thread-only arcum_seal_set_group_generation(), which updates the BPF group-budget record and in-memory task generation together before supervisor enrolment. Broker lease authority starts from the journal's prior generation; new owner lease generation is the next durable seal generation.
+- After owner proof, broker records prior generation RECOVERED, begins new PREPARING, persists ARMING, promotes TASK_STORAGE, arms BPF, applies AppArmor/Landlock/seccomp, then persists ARMED before owner commands/key release.
+- AppArmor grants file-lock (k) permission only beneath /run/** so the broker can flock/fsync its recovery journal.
+- QEMU evidence: three clean generation-1 boots passed; three seeded interrupted ARMED generation-1 boots required owner-signed generation 2 and passed recovery to ARMED generation 2; one corrupt-journal boot failed before broker socket creation. All successful owner sessions reached KEY_HELD and same-channel authenticated PUT/GET. No kernel panic/BUG/workqueue warnings.
+- The interrupted test seeds a valid ARMED journal fixture; it does not yet physically power-cut/reboot a live VM. The local file is not a host-root-proof anti-rollback anchor. Durable lease reconnect generation, expiry/revocation, owner-death cleanup and a real power-loss matrix remain open.

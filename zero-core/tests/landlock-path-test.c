@@ -2,7 +2,9 @@
  * 0 PASS; 1 FAIL; 77 BLOCKED when Landlock is unavailable.
  * Never applies a restriction to the test runner or calling shell.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "arcum.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -50,8 +52,8 @@ int main(void) {
     }
     char root[] = "/tmp/arcum-landlock-XXXXXX";
     if (!mkdtemp(root)) return 1;
-    char runtime[512], vol_dir[512], policy_dir[512], volume[512];
-    char policy[512], other_policy[512], other_volume[512], linkpath[512];
+    char runtime[512], vol_dir[512], policy_dir[512], volume[1024];
+    char policy[1024], other_policy[1024], other_volume[1024], linkpath[1024];
     snprintf(runtime, sizeof runtime, "%s/runtime", root);
     snprintf(vol_dir, sizeof vol_dir, "%s/volume", root);
     snprintf(policy_dir, sizeof policy_dir, "%s/policies", root);

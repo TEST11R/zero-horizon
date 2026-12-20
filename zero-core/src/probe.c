@@ -98,6 +98,7 @@ static int load_bpf(uint32_t prog_type, int *err_out) {
     return 0;
 }
 
+#if defined(__x86_64__)
 static int kvm_run_code(void *mem, size_t memsz, int *exit_reason, int *io_byte, int *io_ok) {
     int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     if (kvm < 0) return -errno;
@@ -248,6 +249,19 @@ static int probe_kvm(struct arcum_probe *p) {
     return 0;
 }
 
+#else
+/* The current KVM smoke payload is x86 machine code and programs x86 vCPU
+ * registers. Do not execute it on another architecture or report it as a
+ * failed host KVM capability. The independent memfd_secret/procfs probe
+ * continues in probe_secretmem(). */
+static int probe_kvm(struct arcum_probe *p) {
+    p->kvm_ok = 0;
+    p->kvm_api = -ENOTSUP;
+    p->kvm_secret_errno = ENOTSUP;
+    return 0;
+}
+#endif
+
 static int probe_secretmem(struct arcum_probe *p) {
     int fds[2];
     if (pipe(fds) < 0) return -1;
@@ -395,6 +409,10 @@ int arcum_probe_run(struct arcum_probe *p) {
 
     p->btf = access("/sys/kernel/btf/vmlinux", R_OK) == 0;
     int lsm_ok = access("/sys/kernel/security/lsm", R_OK) == 0;
+    /* If securityfs was mounted by init before the probe, still record
+     * AppArmor availability. Previously the flag was set only in the
+     * branch where the probe itself mounted securityfs. */
+    p->apparmor = access("/sys/kernel/security/apparmor", F_OK) == 0;
     if (!lsm_ok) {
         if (mount("securityfs", "/sys/kernel/security", "securityfs", 0, NULL) == 0) {
             p->securityfs_errno = 0;

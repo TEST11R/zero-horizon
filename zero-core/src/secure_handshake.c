@@ -201,3 +201,127 @@ done:
     if (rc != 0) arcum_channel_clear(out);
     return rc;
 }
+
+/* The signed lease exchange runs inside the already established encrypted
+ * channel. The broker, not the remote owner, chooses the exact local
+ * pid_tgid and generation; the owner signs that binding together with the
+ * original verified handshake transcript hash. */
+#include "supervisor_lease.h"
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static void lease_put64(uint8_t *p,uint64_t v) {
+    for(int i=7;i>=0;i--){p[i]=(uint8_t)v;v>>=8;}
+}
+static uint64_t lease_get64(const uint8_t *p) {
+    uint64_t v=0;for(int i=0;i<8;i++)v=(v<<8)|p[i];return v;
+}
+static int lease_subject_current(uint64_t *out) {
+    if(!out){errno=EINVAL;return -1;}
+    long tid=syscall(SYS_gettid);
+    pid_t pid=getpid();
+    if(pid<=0||tid<=0||(uint64_t)pid>UINT32_MAX||(uint64_t)tid>UINT32_MAX){
+        errno=ERANGE;return -1;
+    }
+    *out=((uint64_t)(uint32_t)pid<<32)|(uint32_t)tid;
+    return 0;
+}
+
+int arcum_handshake_owner_lease(int fd,const uint8_t owner_priv[32],
+    const uint8_t owner_pub[32],const uint8_t pinned_broker_pub[32],
+    const char *expected_measurement,struct arcum_channel *out) {
+    if(!out||!owner_priv||!owner_pub||!pinned_broker_pub)return -1;
+    if(arcum_handshake_owner(fd,owner_priv,owner_pub,pinned_broker_pub,
+                             expected_measurement,out)!=0)return -1;
+    uint8_t request[21]={0},proof[85]={0},signature[64]={0};
+    char transcript[1024];
+    uint64_t subject=0,generation=0;
+    size_t n=0;
+    int rc=-1;
+    if(arcum_channel_socket_recv(fd,out,request,sizeof request,&n)!=0||
+       n!=sizeof request||memcmp(request,"AZLQ1",5)!=0)goto done;
+    subject=lease_get64(request+5);
+    generation=lease_get64(request+13);
+    if(subject==0||(uint32_t)(subject>>32)==0||(uint32_t)subject==0||generation==0)
+        goto done;
+    int transcript_len=arcum_supervisor_session_lease_transcript(
+        transcript,sizeof transcript,owner_pub,pinned_broker_pub,
+        expected_measurement,out->transcript_hash,subject,generation);
+    if(transcript_len<=0||arcum_ed25519_sign(owner_priv,
+        (const uint8_t*)transcript,(size_t)transcript_len,signature)!=0)
+        goto done;
+    memcpy(proof,"AZLP1",5);
+    lease_put64(proof+5,subject);
+    lease_put64(proof+13,generation);
+    memcpy(proof+21,signature,sizeof signature);
+    if(arcum_channel_socket_send(fd,out,proof,sizeof proof)!=0)goto done;
+    uint8_t ack[8]={0};
+    size_t ack_len=0;
+    if(arcum_channel_socket_recv(fd,out,ack,sizeof ack,&ack_len)!=0 ||
+       ack_len!=5 || memcmp(ack,"AZLA1",5)!=0) {
+        arcum_cleanse(ack,sizeof ack);
+        goto done;
+    }
+    arcum_cleanse(ack,sizeof ack);
+    uint8_t digest[32];
+    if(arcum_sha256(transcript,(size_t)transcript_len,digest)!=0)goto done;
+    out->supervisor_pid_tgid=subject;
+    out->supervisor_generation=generation;
+    out->supervisor_lease_verified=1;
+    memcpy(out->supervisor_lease_digest,digest,sizeof digest);
+    arcum_cleanse(digest,sizeof digest);
+    rc=0;
+done:
+    arcum_cleanse(request,sizeof request);
+    arcum_cleanse(proof,sizeof proof);
+    arcum_cleanse(signature,sizeof signature);
+    arcum_cleanse(transcript,sizeof transcript);
+    if(rc!=0)arcum_channel_clear(out);
+    return rc;
+}
+
+int arcum_handshake_broker_lease(int fd,const uint8_t broker_priv[32],
+    const uint8_t broker_pub[32],const uint8_t pinned_owner_pub[32],
+    const char *local_measurement,struct arcum_supervisor_authority *authority,
+    uint64_t generation,struct arcum_channel *out) {
+    if(!out||!authority||!broker_priv||!broker_pub||!pinned_owner_pub||
+       generation==0)return -1;
+    if(arcum_handshake_broker(fd,broker_priv,broker_pub,pinned_owner_pub,
+                              local_measurement,out)!=0)return -1;
+    uint8_t request[21]={0},proof[85]={0};
+    uint64_t subject=0,proof_subject=0,proof_generation=0;
+    size_t n=0;
+    int rc=-1;
+    if(lease_subject_current(&subject)!=0)goto done;
+    memcpy(request,"AZLQ1",5);
+    lease_put64(request+5,subject);
+    lease_put64(request+13,generation);
+    if(arcum_channel_socket_send(fd,out,request,sizeof request)!=0||
+       arcum_channel_socket_recv(fd,out,proof,sizeof proof,&n)!=0||
+       n!=sizeof proof||memcmp(proof,"AZLP1",5)!=0)goto done;
+    proof_subject=lease_get64(proof+5);
+    proof_generation=lease_get64(proof+13);
+    if(proof_subject!=subject||proof_generation!=generation)goto done;
+    if(arcum_supervisor_session_lease_grant(authority,subject,generation,
+        pinned_owner_pub,broker_pub,local_measurement,out->transcript_hash,
+        proof+21)!=0) {
+        static const uint8_t denied[]="AZLD1";
+        (void)arcum_channel_socket_send(fd,out,denied,sizeof denied-1);
+        goto done;
+    }
+    {
+        static const uint8_t accepted[]="AZLA1";
+        if(arcum_channel_socket_send(fd,out,accepted,sizeof accepted-1)!=0)
+            goto done;
+    }
+    out->supervisor_pid_tgid=subject;
+    out->supervisor_generation=generation;
+    out->supervisor_lease_verified=1;
+    memcpy(out->supervisor_lease_digest,authority->current.proof_digest,32);
+    rc=0;
+done:
+    arcum_cleanse(request,sizeof request);
+    arcum_cleanse(proof,sizeof proof);
+    if(rc!=0)arcum_channel_clear(out);
+    return rc;
+}

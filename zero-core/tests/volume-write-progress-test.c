@@ -5,7 +5,9 @@
  * A zero-progress write MUST fail, not create an infinite busy loop.
  * EINTR and legitimate short writes must still complete correctly.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>

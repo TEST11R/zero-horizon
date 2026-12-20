@@ -1,0 +1,17 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh040-Image
+de7d3dc4000be4faa8123ddcef85ffebd3d18f5ad7f2208715eb9641c24e170e  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/arcum-measured-exec-manifest-guest
+a0d8e7115a924b0604288c53269a872ecfadaf6691ab90a0360276ef1189048b  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/arcum-measured-exec-manifest-init
+d082115d51d1fe0f6db58faffe8657d02d0bf2a56933de169f5c9b0cc11b8f25  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/exec-verity-target
+b27a2396652ee28629c94d59d667c417dbffdf2dee84e5bf140bd17d3eedb7d9  /usr/lib/aarch64-linux-gnu/libcrypto.so.3
+5cd4bf946194349dab63ab7f47b03a5b0cfc1f23c95ec4b39eae3900da8cd704  /tmp/zh040-qemu-evidence-final/run-1/verity.ext4
+cb06376f770022e82c55e232f278076337effbf1d7a11c076cb2b9789cb80c9b  /tmp/zh040-qemu-evidence-final/run-1/initramfs.cpio.gz
+7d99bb84081eec15aa1349785676950dccd193715f84bcfc50b0b1a0f1aba020  /tmp/zh040-qemu-evidence-final/run-1/serial.log
+a15f06a1d6a9d6d3f65f8f68855f62608f428d8a3aa482cda05836ed804df208  /tmp/zh040-qemu-evidence-final/run-1/serial.log.gz
+03ca05bcbfb46038ee79486b67adfd7770ff8ee5c051ad8e7069d514ff76b76f  /tmp/zh040-qemu-evidence-final/run-2/verity.ext4
+277dc96e18f3c1a0b25e269a58263cc6d415c449dfd0bd8ae30884307de61c81  /tmp/zh040-qemu-evidence-final/run-2/initramfs.cpio.gz
+aceb143a4a18139b6036f47d9854ebf27f05afde62090c848b95b19b943aa661  /tmp/zh040-qemu-evidence-final/run-2/serial.log
+ce962be0fbd8474d40a829471a5c45c618ea2732815d5a18bac7e9bda3baebda  /tmp/zh040-qemu-evidence-final/run-2/serial.log.gz
+e326ee8513264d99cce82f3cb658c207a2cefda5524c4a1f47946d37c2f01000  /tmp/zh040-qemu-evidence-final/run-3/verity.ext4
+eeff2f68f8e35645273473c08b03a7e733d064795e9a75e068b5e567b48c352d  /tmp/zh040-qemu-evidence-final/run-3/initramfs.cpio.gz
+563c570a86ba3b053b88bf48f07a747854c8c8b9e6adb8cd393d3baa6ca2dcd8  /tmp/zh040-qemu-evidence-final/run-3/serial.log
+87f57dbbf0dc60efcac096c7e7751a2b533db60c7863ffc3f13706ad8fd5263b  /tmp/zh040-qemu-evidence-final/run-3/serial.log.gz

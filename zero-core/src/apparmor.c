@@ -16,7 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* The kernel returns e.g. "arcum-broker (enforce)\\n".
+/* The kernel returns e.g. "arcum-broker (enforce)\n".
  * Prefix matching with strstr("(enforce)") is unsafe: a differently named
  * profile such as "arcum-broker-backup (enforce)" is NOT our confinement.
  * Reject label stacking and extra tokens until separately modeled/tested. */
@@ -45,14 +45,17 @@ int arcum_apparmor_label_enforcing(const char *label, size_t label_len,
     return 1;
 }
 int arcum_apparmor_available(void) {
-    if (access("/sys/kernel/security/apparmor", F_OK) == 0) {
-        return 1;
-    }
+    if (access("/sys/kernel/security/apparmor", F_OK) == 0) return 1;
+    fprintf(stderr, "arcum-apparmor: availability probe failed errno=%d (%s)\n",
+            errno, strerror(errno));
     return 0;
 }
 
 int arcum_apparmor_load(const char *profile_path) {
-    if (!profile_path || access(profile_path, R_OK) != 0) {
+    if (!profile_path) { errno = EINVAL; return -1; }
+    if (access(profile_path, R_OK) != 0) {
+        fprintf(stderr, "arcum-apparmor: cannot read profile %s: errno=%d (%s)\n",
+                profile_path, errno, strerror(errno));
         return -1;
     }
 
@@ -64,11 +67,14 @@ int arcum_apparmor_load(const char *profile_path) {
         _exit(127);
     } else if (pid > 0) {
         int st = 0;
-        waitpid(pid, &st, 0);
-        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+        pid_t waited;
+        do { waited = waitpid(pid, &st, 0); } while (waited < 0 && errno == EINTR);
+        if (waited == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
             fprintf(stderr, "arcum-apparmor: profile loaded via apparmor_parser\n");
             return 0;
         }
+        fprintf(stderr, "arcum-apparmor: parser failed waited=%d status=0x%x errno=%d (%s)\n",
+                (int)waited, st, errno, strerror(errno));
     }
 
     /* The securityfs .load interface expects compiled policy, NOT the

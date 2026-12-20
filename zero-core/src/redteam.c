@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__x86_64__)
 #ifndef __NR_pidfd_open
 #define __NR_pidfd_open 434
 #endif
@@ -808,3 +809,13 @@ int main(int argc, char **argv) {
     printf("OK redteam json=%s\n", json_path);
     return 0;
 }
+
+#else
+/* The DEK/register/stack scanner and syscall-injection harness below use
+ * x86-64 GPR/XMM layouts and x86 syscall ABI. Do not compile an incomplete
+ * AArch64 scanner that silently omits those observation surfaces. */
+int main(void) {
+    fprintf(stderr, "arcum-redteam: this scanner currently supports x86-64 only\n");
+    return 77;
+}
+#endif

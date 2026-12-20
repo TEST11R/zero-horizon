@@ -9,6 +9,7 @@ use crate::registry::{Catalogues, INITIAL_CATALOGUE_REVISION, RegistryError, pre
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
 
 /// Maximum opaque app proof size accepted before calling the configured verifier.
 /// Embeddings must also enforce a request-size bound before buffering a proof.
@@ -25,7 +26,7 @@ pub struct VerifiedApp {
 }
 
 /// The embedding must verify the exact manifest and authenticated identity
-/// through its trusted adapter. This crate does not supply that adapter.
+/// through its trusted authority. This crate does not supply that authority.
 pub trait AppVerifier {
     fn verify(&self, evidence: &[u8], manifest: &Manifest) -> Result<VerifiedApp, BootstrapError>;
 
@@ -38,6 +39,98 @@ pub trait AppVerifier {
         _manifest: &Manifest,
     ) -> Result<RegistrationView, BootstrapError> {
         Err(BootstrapError::AuthorityUnavailable)
+    }
+}
+
+/// Exact lookup scope, already authenticated by the proof verifier.
+/// A provider cannot choose or widen the app, tenant or accepted manifest.
+pub struct InstalledReadScope<'a> {
+    pub identity: &'a VerifiedApp,
+    pub manifest_version: Version,
+    pub manifest_fingerprint: ManifestFingerprint,
+    /// Latest permitted completion. The source must bound any I/O itself.
+    pub deadline: Instant,
+}
+
+/// A current active authority read. The timestamps are local monotonic
+/// witnesses from the trusted source, not serialized or caller input.
+/// Use the earliest authority/evidence cutoff for `valid_until`.
+pub struct ActiveInstalledRead {
+    pub registration: RegistrationView,
+    pub checked_at: Instant,
+    pub valid_until: Instant,
+}
+
+/// Trusted embedding boundary. Perform a fresh authenticated, per-app
+/// lookup on every call. Verify the exact native publication, state and
+/// response before stamping checked_at. Do not restamp cached, unknown,
+/// retired or global installation metadata as a fresh per-app result.
+/// Respect the supplied deadline even if the authority is unavailable.
+pub trait InstalledRegistrationSource {
+    fn read_active(
+        &self,
+        scope: InstalledReadScope<'_>,
+    ) -> Result<ActiveInstalledRead, BootstrapError>;
+}
+
+/// Optional fail-closed adapter for installed applications. The embedding
+/// remains responsible for authenticating both sources and keeping them
+/// inside the authority boundary. This adapter supplies no Auth or SSDB
+/// connection and does not make two independent reads atomic.
+pub struct FreshInstalledAppVerifier<'a> {
+    proof: &'a dyn AppVerifier,
+    installed: &'a dyn InstalledRegistrationSource,
+}
+
+impl<'a> FreshInstalledAppVerifier<'a> {
+    pub fn new(proof: &'a dyn AppVerifier, installed: &'a dyn InstalledRegistrationSource) -> Self {
+        Self { proof, installed }
+    }
+}
+
+impl AppVerifier for FreshInstalledAppVerifier<'_> {
+    fn verify(&self, evidence: &[u8], manifest: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+        authenticate(Some(self.proof), evidence, manifest)
+    }
+
+    fn installed_registration(
+        &self,
+        identity: &VerifiedApp,
+        manifest: &Manifest,
+    ) -> Result<RegistrationView, BootstrapError> {
+        const MAX_READ: Duration = Duration::from_secs(5);
+        if identity.client != manifest.client.id || identity.publisher != manifest.client.publisher
+        {
+            return Err(BootstrapError::Denied);
+        }
+        let fingerprint = manifest.fingerprint()?;
+        let started = Instant::now();
+        let deadline = started
+            .checked_add(MAX_READ)
+            .ok_or(BootstrapError::AuthorityUnavailable)?;
+        let observed = self.installed.read_active(InstalledReadScope {
+            identity,
+            manifest_version: manifest.client.manifest_version,
+            manifest_fingerprint: fingerprint,
+            deadline,
+        })?;
+        let finished = Instant::now();
+        let registration = observed.registration;
+        if finished >= deadline
+            || observed.checked_at < started
+            || observed.checked_at > finished
+            || observed.valid_until <= finished
+            || observed
+                .valid_until
+                .saturating_duration_since(observed.checked_at)
+                > MAX_READ
+            || &registration.identity != identity
+            || registration.manifest_version != manifest.client.manifest_version
+            || registration.manifest_fingerprint != fingerprint
+        {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(registration)
     }
 }
 
@@ -123,6 +216,170 @@ pub struct RegistrationView {
     pub manifest_version: Version,
     pub manifest_fingerprint: ManifestFingerprint,
     pub deployment_revision: NonZeroU64,
+}
+
+/// Physical publication stamp from a trusted native storage read. Neither
+/// the requested deployment revision nor transport response metadata can
+/// substitute for this stamp.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstalledPublication {
+    pub building: [u8; 16],
+    pub rack: [u8; 16],
+    pub epoch: NonZeroU64,
+    pub generation: NonZeroU64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstalledRowState {
+    Active,
+    Retired,
+}
+
+/// Exact installed row observed in the same native snapshot as publication.
+/// This is typed metadata supplied by a trusted storage adapter, not proof
+/// from the app. It never authorizes an operation.
+pub struct InstalledRowRead {
+    pub publication: InstalledPublication,
+    pub row_revision: NonZeroU64,
+    pub state: InstalledRowState,
+    pub registration: RegistrationView,
+}
+
+/// Join an independently approved app pin and protected publication floor
+/// with a current exact ACTIVE row and a freshly re-read native fence.
+/// A recreated/restored RACK or stale/mixed snapshot must be reviewed, not
+/// silently re-pinned. The adapter must establish provenance of all reads;
+/// this consistency check does not supply authentication or lock a grant.
+pub fn confirm_installed_row(
+    expected: &RegistrationView,
+    protected_floor: InstalledPublication,
+    row: InstalledRowRead,
+    rechecked: InstalledPublication,
+) -> Result<RegistrationView, BootstrapError> {
+    let read = row.publication;
+    if protected_floor.building == [0; 16]
+        || protected_floor.rack == [0; 16]
+        || read != rechecked
+        || read.building != protected_floor.building
+        || read.rack != protected_floor.rack
+        || read.epoch != protected_floor.epoch
+        || read.generation < protected_floor.generation
+        || row.row_revision > read.generation
+        || row.state != InstalledRowState::Active
+        || &row.registration != expected
+    {
+        return Err(BootstrapError::Denied);
+    }
+    Ok(row.registration)
+}
+
+/// Independently provisioned per-app expectation and minimum publication.
+/// This is protected embedding configuration, never a caller or row echo.
+pub struct ProtectedInstalledPin {
+    pub registration: RegistrationView,
+    pub floor: InstalledPublication,
+    pub valid_until: Instant,
+}
+
+/// Obtain the current independently approved expectation on each call.
+/// This may fail or change across the native read; do not return a cached
+/// expectation as a fresh decision. Honor the supplied deadline.
+pub trait ProtectedInstalledPins {
+    fn lookup(
+        &self,
+        scope: &InstalledReadScope<'_>,
+    ) -> Result<ProtectedInstalledPin, BootstrapError>;
+}
+
+/// A fenced native row and the earliest verified expiry of its native
+/// evidence. Sources must not extend expiry on cache hits or retries.
+pub struct NativeInstalledObservation {
+    pub row: InstalledRowRead,
+    pub valid_until: Instant,
+}
+
+/// Trusted storage interface, not a transport or authority implementation.
+/// Enforce the supplied time bounds and obtain both observations directly
+/// from the same independently configured authority route. In particular,
+/// recheck must not return the requested stamp or a previous reader's cache.
+pub trait NativeInstalledReader {
+    fn read(
+        &self,
+        scope: &InstalledReadScope<'_>,
+        pin: &ProtectedInstalledPin,
+    ) -> Result<NativeInstalledObservation, BootstrapError>;
+
+    fn recheck(
+        &self,
+        scope: &InstalledReadScope<'_>,
+        pin: &ProtectedInstalledPin,
+    ) -> Result<InstalledPublication, BootstrapError>;
+}
+
+/// Connect the existing installed-source interface to the native publication
+/// guard. The trusted embedding still owns the pin lookup, the actual native
+/// reader and the separate proof/grant verifiers.
+pub struct NativeInstalledRegistrationSource<'a> {
+    pins: &'a dyn ProtectedInstalledPins,
+    reader: &'a dyn NativeInstalledReader,
+}
+
+impl<'a> NativeInstalledRegistrationSource<'a> {
+    pub fn new(
+        pins: &'a dyn ProtectedInstalledPins,
+        reader: &'a dyn NativeInstalledReader,
+    ) -> Self {
+        Self { pins, reader }
+    }
+}
+
+impl InstalledRegistrationSource for NativeInstalledRegistrationSource<'_> {
+    fn read_active(
+        &self,
+        mut scope: InstalledReadScope<'_>,
+    ) -> Result<ActiveInstalledRead, BootstrapError> {
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let pin = self.pins.lookup(&scope)?;
+        if &pin.registration.identity != scope.identity
+            || pin.registration.manifest_version != scope.manifest_version
+            || pin.registration.manifest_fingerprint != scope.manifest_fingerprint
+        {
+            return Err(BootstrapError::Denied);
+        }
+        scope.deadline = scope.deadline.min(pin.valid_until);
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let observation = self.reader.read(&scope, &pin)?;
+        scope.deadline = scope.deadline.min(observation.valid_until);
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        let fence = self.reader.recheck(&scope, &pin)?;
+        let registration =
+            confirm_installed_row(&pin.registration, pin.floor, observation.row, fence)?;
+        if Instant::now() >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        // A fresh and internally consistent native row cannot carry a pin
+        // that the independent authority has since withdrawn or replaced.
+        let current = self.pins.lookup(&scope)?;
+        if current.registration != pin.registration || current.floor != pin.floor {
+            return Err(BootstrapError::Denied);
+        }
+        scope.deadline = scope.deadline.min(current.valid_until);
+        let checked_at = Instant::now();
+        if checked_at >= scope.deadline {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(ActiveInstalledRead {
+            registration,
+            checked_at,
+            valid_until: scope.deadline,
+        })
+    }
 }
 
 /// One authenticated catalogue snapshot. The plan lists compatible
@@ -498,6 +755,24 @@ impl ApplicationClients {
         Self::registration_verified(catalogues, identity, manifest)
     }
 
+    /// Require a current authority-backed installation, not local enrollment.
+    pub(crate) fn installed_registration_only(
+        &self,
+        catalogues: &Catalogues,
+        verifier: Option<&dyn AppVerifier>,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<RegistrationView, BootstrapError> {
+        let identity = self.current_app(catalogues, verifier, evidence, manifest)?;
+        if !self
+            .installed
+            .contains(&(identity.tenant.clone(), identity.client.clone()))
+        {
+            return Err(BootstrapError::Denied);
+        }
+        Self::registration_verified(catalogues, identity, manifest)
+    }
+
     /// Read the exact registration and dependency plan from the same
     /// catalogue snapshot with one authentication. No bindings are issued.
     pub fn deployment(
@@ -556,7 +831,7 @@ impl ApplicationClients {
                 catalogues,
                 tenant: &app.tenant,
                 active: BTreeSet::new(),
-                visited: BTreeSet::new(),
+                subtree_heights: BTreeMap::new(),
                 order: Vec::new(),
             };
             let selection = walk.visit(&requirement.capability, requirement.versions, 0);
@@ -585,7 +860,7 @@ struct DependencyWalk<'a> {
     catalogues: &'a Catalogues,
     tenant: &'a TenantId,
     active: BTreeSet<CapabilityId>,
-    visited: BTreeSet<CapabilityId>,
+    subtree_heights: BTreeMap<CapabilityId, usize>,
     order: Vec<CapabilityId>,
 }
 
@@ -613,18 +888,26 @@ impl DependencyWalk<'_> {
             return Selection::MissingProvider;
         };
         let selected = Selection::Candidate { provider, contract };
-        // A shared dependency may be visited via another version constraint;
-        // compatibility above must be checked for every incoming edge.
-        if self.visited.contains(id) {
-            return selected;
+        // Check compatibility above for every incoming edge. A cached
+        // subtree still has to fit beneath this path's remaining depth.
+        if let Some(height) = self.subtree_heights.get(id) {
+            return if *height <= MAX_DEPENDENCY_DEPTH - depth {
+                selected
+            } else {
+                Selection::DependencyLimit
+            };
         }
-        if self.visited.len() + self.active.len() >= MAX_DEPENDENCY_NODES {
+        if self.subtree_heights.len() + self.active.len() >= MAX_DEPENDENCY_NODES {
             return Selection::DependencyLimit;
         }
         self.active.insert(id.clone());
+        let mut height = 1;
         for (dependency, constraint) in &row.descriptor.dependencies {
             match self.visit(dependency, *constraint, depth + 1) {
-                Selection::Candidate { .. } => {}
+                Selection::Candidate { .. } => {
+                    // A successful visit always saves the child's height.
+                    height = height.max(1 + self.subtree_heights[dependency]);
+                }
                 Selection::MissingCapability
                 | Selection::IncompatibleVersion
                 | Selection::MissingProvider => {
@@ -634,7 +917,7 @@ impl DependencyWalk<'_> {
             }
         }
         self.active.remove(id);
-        self.visited.insert(id.clone());
+        self.subtree_heights.insert(id.clone(), height);
         self.order.push(id.clone());
         selected
     }

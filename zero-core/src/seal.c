@@ -24,6 +24,7 @@
  * because their S_PRIVATE inode never calls security_inode_getattr.
  */
 #include "arcum.h"
+#include "measured_exec.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -42,6 +43,11 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/user.h>
+#if defined(__aarch64__)
+#include <asm/ptrace.h>
+#include <elf.h>
+#include <sys/uio.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -62,6 +68,30 @@
 #endif
 #ifndef BPF_MAP_TYPE_ARRAY
 #define BPF_MAP_TYPE_ARRAY 2
+#endif
+#ifndef BPF_MAP_TYPE_TASK_STORAGE
+#define BPF_MAP_TYPE_TASK_STORAGE 29
+#endif
+#ifndef BPF_F_NO_PREALLOC
+#define BPF_F_NO_PREALLOC (1U << 0)
+#endif
+#ifndef BPF_F_SLEEPABLE
+#define BPF_F_SLEEPABLE (1U << 4)
+#endif
+#ifndef BPF_LOCAL_STORAGE_GET_F_CREATE
+#define BPF_LOCAL_STORAGE_GET_F_CREATE 1
+#endif
+#ifndef BPF_FUNC_task_storage_get
+#define BPF_FUNC_task_storage_get 156
+#endif
+#ifndef BPF_FUNC_get_current_task_btf
+#define BPF_FUNC_get_current_task_btf 158
+#endif
+#ifndef BPF_BTF_LOAD
+#define BPF_BTF_LOAD 18
+#endif
+#ifndef BPF_MAP_DELETE_ELEM
+#define BPF_MAP_DELETE_ELEM 3
 #endif
 #ifndef BPF_MAP_CREATE
 #define BPF_MAP_CREATE 0
@@ -129,6 +159,9 @@ struct btf_member_s {
 };
 
 #define BTF_INFO_KIND(i)  (((i) >> 24) & 0x1f)
+#ifndef BTF_KIND_UNION
+#define BTF_KIND_UNION 5
+#endif
 #define BTF_INFO_VLEN(i)  ((i) & 0xffff)
 #define BTF_INFO_KFLAG(i) ((i) >> 31)
 
@@ -167,6 +200,8 @@ struct bpf_raw_insn {
 #define R1  1
 #define R2  2
 #define R3  3
+#define R4  4
+#define R5  5
 #define R6  6
 #define R7  7
 #define R8  8
@@ -184,8 +219,13 @@ struct bpf_raw_insn {
 #define I_ADD64_IMM(d, i)  INSN(0x07, (d), 0, 0, (i))
 /* STX *(u32*)(dst + off) = src */
 #define I_STX_W(d, s, o)   INSN(0x63, (d), (s), (o), 0)
+#define I_STX_DW(d, s, o)  INSN(0x7b, (d), (s), (o), 0)
+#define I_ST_W(d, o, i)    INSN(0x62, (d), 0, (o), (i))
+#define I_STX_ATOMIC_CMPXCHG_W(d, s, o) INSN(0xc3, (d), (s), (o), 0xf1)
 /* LDX r = *(u32*)(src + off) */
 #define I_LDX_W(d, s, o)   INSN(0x61, (d), (s), (o), 0)
+#define I_LDX_H(d, s, o)   INSN(0x69, (d), (s), (o), 0)
+#define I_AND64_IMM(d, i)  INSN(0x57, (d), 0, 0, (i))
 /* LDX r = *(u64*)(src + off). LSM/tracing passes a ctx pointer in r1;
  * argument 0 is an 8-byte slot at offset 0, not the pointer itself. */
 #define I_LDX_DW(d, s, o)  INSN(0x79, (d), (s), (o), 0)
@@ -198,7 +238,10 @@ struct bpf_raw_insn {
 #define I_JEQ32_IMM(r, i, o) INSN(0x16, (r), 0, (o), (i))
 #define I_JNE32_IMM(r, i, o) INSN(0x56, (r), 0, (o), (i))
 #define I_JEQ_REG(d, s, o) INSN(0x1d, (d), (s), (o), 0)
+#define I_JNE_REG(d, s, o) INSN(0x5d, (d), (s), (o), 0)
 #define I_RSH64_IMM(d, i)  INSN(0x77, (d), 0, 0, (i))
+#define I_LSH64_IMM(d, i)  INSN(0x67, (d), 0, 0, (i))
+#define I_OR64_REG(d, s)   INSN(0x4f, (d), (s), 0, 0)
 #define I_JA(o)            INSN(0x05, 0, 0, (o), 0)
 /* CALL helper */
 #define I_CALL(h)           INSN(0x85, 0, 0, 0, (h))
@@ -212,19 +255,150 @@ struct bpf_raw_insn {
 static int g_sealed_fd = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: sealed flag */
 static int g_pids_fd   = -1;    /* BPF_MAP_TYPE_HASH: protected pid -> 1 */
 static int g_owner_fd  = -1;    /* BPF_MAP_TYPE_ARRAY, 1 entry: owner tgid */
+static int g_owner_tid_fd = -1; /* BPF_MAP_TYPE_ARRAY, 1 entry: exact owner pid_tgid for bpf(2) */
+static int g_task_storage_fd = -1; /* typed BPF_MAP_TYPE_TASK_STORAGE for enrolled tasks and descendants */
+static int g_group_budget_fd = -1; /* HASH map: group ID -> generation/policy/remaining spawn budget */
+static int g_exec_allow_fd = -1; /* HASH map: fs-verity device/inode -> measured executable record */
+static int g_exec_diag_fd = -1; /* one-element denial-stage map for guest diagnostics */
+static int g_bprm_link = -1;
+static int g_exec_file_fd[64];
+static size_t g_exec_file_count;
+static int g_task_alloc_link = -1;
+static uint64_t g_task_group_id;
+static uint64_t g_task_group_generation = 1;
+static uint32_t g_task_policy_id = 1;
+static uint64_t g_owner_pid_tgid; /* initialized once; arm must run on the same thread */
 static int g_ptrace_link = -1;  /* BPF link fd for ptrace hook */
 static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
 /* Every LSM link this process created. Closing the fd drops the hook
  * unless that same link is pinned; T-098 showed that. Pins are removable
  * unless a sealed hook denies unlink; T-099 showed that. Both are held. */
 #define SEAL_LINK_MAX 16
-#define SEAL_LINK_COUNT 13
+#define SEAL_LINK_COUNT 15
 static int g_owned_links[SEAL_LINK_MAX];
 static const char *g_owned_pin[SEAL_LINK_MAX];
 static int g_nowned = 0;
 static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) */
 static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
-static pid_t g_last_protected_pid = -1;  /* also supports test harness protecting a child */
+#define SEAL_GROUP_MAX 64
+static pid_t g_protected_pids[SEAL_GROUP_MAX];
+static int g_protected_pidfds[SEAL_GROUP_MAX];
+static size_t g_protected_count;
+static size_t g_supervisor_authorized_count;
+
+#define SEAL_TASK_ROLE_SUPERVISOR 1U
+#define SEAL_TASK_ROLE_WORKLOAD 2U
+#define SEAL_TASK_ROLE_PENDING 3U
+#define SEAL_TASK_LIFECYCLE_ACTIVE 1U
+#define SEAL_TASK_GROUP_DEFAULT_BUDGET 64U
+struct seal_task_record {
+    uint64_t group_id;
+    uint64_t generation;
+    uint32_t role;
+    uint32_t lifecycle_state;
+    uint32_t spawn_permit;
+    uint32_t policy_id;
+    uint64_t lease_cookie;
+};
+struct seal_group_budget_record {
+    uint64_t generation;
+    uint32_t policy_id;
+    uint32_t remaining;
+};
+struct seal_exec_key {
+    uint64_t device;
+    uint64_t inode;
+};
+struct seal_exec_diag_record {
+    uint32_t stage;
+    uint32_t reserved;
+    uint64_t actual;
+    uint64_t expected;
+};
+_Static_assert(sizeof(struct seal_exec_key) == 16, "measured exec key ABI");
+_Static_assert(sizeof(struct seal_exec_diag_record) == 24, "measured exec diagnostic ABI");
+_Static_assert(sizeof(struct arcum_exec_measurement) == 72, "measured exec value ABI");
+_Static_assert(offsetof(struct arcum_exec_measurement, size) == 24,
+               "measured exec size offset");
+_Static_assert(offsetof(struct arcum_exec_measurement, mode) == 32,
+               "measured exec mode offset");
+_Static_assert(offsetof(struct arcum_exec_measurement, uid) == 36,
+               "measured exec uid offset");
+#define SEAL_EXEC_MAX 64
+
+_Static_assert(sizeof(struct seal_task_record) == 40, "task storage record ABI");
+_Static_assert(offsetof(struct seal_task_record, spawn_permit) == 24, "spawn permit BTF offset");
+_Static_assert(offsetof(struct seal_task_record, lease_cookie) == 32, "lease cookie BTF offset");
+_Static_assert(sizeof(struct seal_group_budget_record) == 16, "group budget ABI");
+static int protected_pid_index(pid_t pid) {
+    for (size_t i = 0; i < g_protected_count; i++)
+        if (g_protected_pids[i] == pid) return (int)i;
+    return -1;
+}
+static int pidfd_alive(int pidfd);
+static int is_protected_pid(pid_t pid) {
+    int index = protected_pid_index(pid);
+    if (index < 0) return 0;
+    /* A dead pidfd must not exempt a newly reused numeric PID from revocation. */
+    if (pidfd_alive(g_protected_pidfds[index]) == 0) return 1;
+    /* Only ESRCH proves the retained identity exited. On EPERM, EINTR or
+     * another indeterminate result, fail closed and keep it excluded. */
+    return errno != ESRCH;
+}
+static int pidfd_read_target(int pidfd, pid_t *pid_out) {
+    if (pidfd < 0 || !pid_out || fcntl(pidfd, F_GETFD) < 0) return -1;
+    char path[96], buf[4096];
+    int n = snprintf(path, sizeof path, "/proc/self/fdinfo/%d", pidfd);
+    if (n <= 0 || (size_t)n >= sizeof path) { errno = EINVAL; return -1; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    ssize_t got;
+    do { got = read(fd, buf, sizeof buf - 1); } while (got < 0 && errno == EINTR);
+    int saved = errno;
+    if (close(fd) != 0) return -1;
+    if (got <= 0) { errno = got == 0 ? EINVAL : saved; return -1; }
+    buf[got] = 0;
+    char *line = buf;
+    while (line < buf + got) {
+        char *endline = strchr(line, '\n');
+        if (!endline) endline = buf + got;
+        if ((size_t)(endline - line) >= 4 && memcmp(line, "Pid:", 4) == 0) {
+            char *q = line + 4;
+            while (q < endline && (*q == ' ' || *q == '\t')) q++;
+            errno = 0;
+            char *end = NULL;
+            long value = strtol(q, &end, 10);
+            while (end && end < endline && (*end == ' ' || *end == '\t')) end++;
+            if (errno || !end || end != endline || value <= 0 || value > INT_MAX) {
+                errno = EINVAL;
+                return -1;
+            }
+            *pid_out = (pid_t)value;
+            return 0;
+        }
+        line = endline + (endline < buf + got);
+    }
+    errno = EINVAL;
+    return -1;
+}
+static int pidfd_alive(int pidfd) {
+#if defined(SYS_pidfd_send_signal)
+    return syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 ? 0 : -1;
+#elif defined(__NR_pidfd_send_signal)
+    return syscall(__NR_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 ? 0 : -1;
+#else
+    (void)pidfd; errno = ENOSYS; return -1;
+#endif
+}
+static int pidfd_open_target(pid_t pid) {
+#if defined(SYS_pidfd_open)
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#elif defined(__NR_pidfd_open)
+    return (int)syscall(__NR_pidfd_open, pid, 0);
+#else
+    (void)pid; errno = ENOSYS; return -1;
+#endif
+}
 
 /* ---- bpf(2) wrappers ---- */
 
@@ -259,6 +433,114 @@ static int bpf_map_create(int type, int key_sz, int val_sz, int max, uint32_t fl
     return fd;
 }
 
+static int bpf_map_update(int fd, const void *key, const void *val, uint64_t flags);
+static int bpf_map_delete(int fd, const void *key);
+
+static int load_seal_task_record_btf(void) {
+    static const char strings[] =
+        "\0u32\0u64\0seal_task_record\0group_id\0generation\0"
+        "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0";
+    enum { N_U32=1, N_U64=5, N_RECORD=9, N_GROUP=26,
+           N_GENERATION=35, N_ROLE=46, N_STATE=51, N_PERMIT=67,
+           N_POLICY=80, N_LEASE=90 };
+    struct {
+        struct btf_header header;
+        struct btf_type_s u32_type;
+        uint32_t u32_data;
+        struct btf_type_s u64_type;
+        uint32_t u64_data;
+        struct btf_type_s record_type;
+        struct btf_member_s members[7];
+        char strings[sizeof(strings)];
+    } __attribute__((packed)) btf = {
+        .header = {
+            .magic=BTF_MAGIC, .version=1, .hdr_len=sizeof(struct btf_header),
+            .type_off=0,
+            .type_len=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+7*sizeof(struct btf_member_s),
+            .str_off=3*sizeof(struct btf_type_s)+2*sizeof(uint32_t)+7*sizeof(struct btf_member_s),
+            .str_len=sizeof(strings),
+        },
+        .u32_type={.name_off=N_U32,.info=(1U<<24),.size=4},
+        .u32_data=(1U<<24)|32U,
+        .u64_type={.name_off=N_U64,.info=(1U<<24),.size=8},
+        .u64_data=64U,
+        .record_type={.name_off=N_RECORD,.info=(4U<<24)|7U,.size=sizeof(struct seal_task_record)},
+        .members={
+            {N_GROUP,2U,0},{N_GENERATION,2U,64},
+            {N_ROLE,1U,128},{N_STATE,1U,160},
+            {N_PERMIT,1U,192},{N_POLICY,1U,224},
+            {N_LEASE,2U,256},
+        },
+        .strings="\0u32\0u64\0seal_task_record\0group_id\0generation\0"
+                 "role\0lifecycle_state\0spawn_permit\0policy_id\0lease_cookie\0",
+    };
+    static char log[65536];
+    struct {
+        uint64_t btf;
+        uint64_t btf_log_buf;
+        uint32_t btf_size;
+        uint32_t btf_log_size;
+        uint32_t btf_log_level;
+        uint32_t btf_log_true_size;
+    } attr;
+    memset(&attr,0,sizeof attr);
+    attr.btf=(uint64_t)(uintptr_t)&btf;
+    attr.btf_log_buf=(uint64_t)(uintptr_t)log;
+    attr.btf_size=sizeof(btf);
+    attr.btf_log_size=sizeof(log);
+    attr.btf_log_level=1;
+    int fd=(int)sys_bpf(BPF_BTF_LOAD,&attr,sizeof attr);
+    if(fd<0) fprintf(stderr,"arcum-seal: task record BTF load: %s\n%s\n",strerror(errno),log);
+    return fd;
+}
+
+static int create_seal_task_storage_map(int btf_fd) {
+    struct {
+        uint32_t map_type,key_size,value_size,max_entries,map_flags,inner_map_fd,numa_node;
+        char map_name[16];
+        uint32_t map_ifindex,btf_fd,btf_key_type_id,btf_value_type_id,btf_vmlinux_value_type_id;
+        uint64_t map_extra;
+    } attr;
+    memset(&attr,0,sizeof attr);
+    attr.map_type=BPF_MAP_TYPE_TASK_STORAGE;
+    attr.key_size=sizeof(int);
+    attr.value_size=sizeof(struct seal_task_record);
+    attr.max_entries=0;
+    attr.map_flags=BPF_F_NO_PREALLOC;
+    memcpy(attr.map_name,"arcum_taskstore",sizeof("arcum_taskstore"));
+    attr.btf_fd=(uint32_t)btf_fd;
+    attr.btf_key_type_id=1;  /* u32, same 4-byte pidfd key ABI */
+    attr.btf_value_type_id=3; /* seal_task_record */
+    return (int)sys_bpf(BPF_MAP_CREATE,&attr,sizeof attr);
+}
+
+static int create_seal_group_budget_map(void) {
+    return bpf_map_create(BPF_MAP_TYPE_HASH,8,sizeof(struct seal_group_budget_record),16,0);
+}
+
+static int create_seal_exec_allow_map(void) {
+    return bpf_map_create(BPF_MAP_TYPE_HASH,
+                          sizeof(struct seal_exec_key),
+                          sizeof(struct arcum_exec_measurement),
+                          SEAL_EXEC_MAX, BPF_F_RDONLY_PROG);
+}
+
+static int create_seal_exec_diag_map(void) {
+    return bpf_map_create(BPF_MAP_TYPE_ARRAY, sizeof(uint32_t),
+                          sizeof(struct seal_exec_diag_record), 1, 0);
+}
+
+static int initialize_seal_group_budget(void) {
+    if (arcum_random(&g_task_group_id,sizeof g_task_group_id)!=0) return -1;
+    if (g_task_group_id==0) g_task_group_id=1;
+    struct seal_group_budget_record budget={
+        .generation=g_task_group_generation,
+        .policy_id=g_task_policy_id,
+        .remaining=SEAL_TASK_GROUP_DEFAULT_BUDGET,
+    };
+    return bpf_map_update(g_group_budget_fd,&g_task_group_id,&budget,0);
+}
+
 static int bpf_map_update(int fd, const void *key, const void *val, uint64_t flags) {
     struct {
         uint32_t map_fd;
@@ -284,6 +566,20 @@ static int bpf_map_freeze(int fd) {
     return (int)sys_bpf(BPF_MAP_FREEZE, &attr, sizeof attr);
 }
 
+static int current_pid_tgid(uint64_t *out) {
+    long tid;
+    pid_t tgid;
+    if (!out) { errno = EINVAL; return -1; }
+    tgid = getpid();
+    tid = syscall(SYS_gettid);
+    if (tgid <= 0 || tid <= 0) {
+        if (tid >= 0) errno = EINVAL;
+        return -1;
+    }
+    *out = ((uint64_t)(uint32_t)tgid << 32) | (uint32_t)tid;
+    return 0;
+}
+
 static int bpf_map_lookup(int fd, const void *key, void *val) {
     struct {
         uint32_t map_fd;
@@ -299,10 +595,40 @@ static int bpf_map_lookup(int fd, const void *key, void *val) {
     return (int)sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr, sizeof attr);
 }
 
-static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
-                              int btf_id, const char *name, int complain) {
+static int seed_seal_task_storage(int pidfd) {
+    if (g_task_storage_fd < 0 || pidfd < 0 || g_task_group_id == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct seal_task_record record = {
+        .group_id = g_task_group_id,
+        .generation = g_task_group_generation,
+        .role = SEAL_TASK_ROLE_PENDING,
+        .lifecycle_state = SEAL_TASK_LIFECYCLE_ACTIVE,
+        .spawn_permit = 0,
+        .policy_id = g_task_policy_id,
+        .lease_cookie = 0,
+    };
+    return bpf_map_update(g_task_storage_fd, &pidfd, &record, 0);
+}
+
+static int bpf_map_delete(int fd, const void *key) {
+    struct {
+        uint32_t map_fd;
+        uint32_t pad0;
+        uint64_t key;
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)fd;
+    attr.key = (uint64_t)(uintptr_t)key;
+    return (int)sys_bpf(BPF_MAP_DELETE_ELEM, &attr, sizeof attr);
+}
+
+static int bpf_prog_load_lsm_flags(struct bpf_raw_insn *insns, int insn_cnt,
+                                    int btf_id, const char *name, int complain,
+                                    uint32_t prog_flags) {
     char license[] = "GPL";
-    char log[4096];
+    char log[65536];
     memset(log, 0, sizeof log);
     /* bpf_attr for BPF_PROG_LOAD. We fill fields by offset because the
        kernel struct grows over time and we avoid pulling in the full header. */
@@ -337,6 +663,7 @@ static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
     attr.log_size = sizeof log;
     attr.log_buf = (uint64_t)(uintptr_t)log;
     attr.expected_attach_type = BPF_LSM_MAC;
+    attr.prog_flags = prog_flags;
     attr.attach_btf_id = (uint32_t)btf_id;
     if (name) {
         size_t nl = strlen(name);
@@ -349,6 +676,11 @@ static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
                 name ? name : "?", strerror(errno), log);
     }
     return fd;
+}
+
+static int bpf_prog_load_lsm(struct bpf_raw_insn *insns, int insn_cnt,
+                              int btf_id, const char *name, int complain) {
+    return bpf_prog_load_lsm_flags(insns, insn_cnt, btf_id, name, complain, 0);
 }
 
 static int bpf_link_create(int prog_fd, int target_fd, int attach_type) {
@@ -479,27 +811,62 @@ static int btf_find_func(const struct btf_blob *b, const char *name) {
     return -1;
 }
 
-static int btf_struct_member_offset(const struct btf_blob *b,
-                                    const char *sname, const char *mname) {
+static int btf_member_offset_in_type(const struct btf_blob *b, uint32_t type_id,
+                                     const char *member_name, int depth) {
+    if (type_id == 0 || depth > 8) return -1;
     const uint8_t *p = b->type_sec;
     const uint8_t *end = p + b->hdr->type_len;
+    uint32_t id = 1;
     while (p < end) {
         const struct btf_type_s *t = NULL;
         int kind = 0, vlen = 0;
         const uint8_t *next = btf_step(p, end, &t, &kind, &vlen);
-        if (!next) break;
-        if (kind == BTF_KIND_STRUCT && strcmp(btf_str(b, t->name_off), sname) == 0) {
+        if (!next) return -1;
+        if (id == type_id) {
+            if (kind == 8 || kind == 9 || kind == 10 || kind == 11 || kind == 18)
+                return btf_member_offset_in_type(b, t->type, member_name, depth + 1);
+            if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION) return -1;
+            const struct btf_member_s *members =
+                (const struct btf_member_s *)(p + sizeof(struct btf_type_s));
             int kflag = BTF_INFO_KFLAG(t->info);
-            const struct btf_member_s *m = (const struct btf_member_s *)(p + sizeof(struct btf_type_s));
             for (int i = 0; i < vlen; i++) {
-                if (strcmp(btf_str(b, m[i].name_off), mname) != 0) continue;
-                uint32_t off = m[i].offset;
-                if (kflag) off &= 0x00FFFFFFu;
-                return (int)(off / 8);
+                uint32_t bit_off = members[i].offset;
+                if (kflag) bit_off &= 0x00FFFFFFu;
+                const char *name = btf_str(b, members[i].name_off);
+                if (strcmp(name, member_name) == 0) return (int)(bit_off / 8);
+                /* Anonymous struct/union members carry the nested layout
+                 * without a name. Resolve their members recursively. */
+                if (name[0] == '\0') {
+                    int nested = btf_member_offset_in_type(b, members[i].type,
+                                                           member_name, depth + 1);
+                    if (nested >= 0) return (int)(bit_off / 8) + nested;
+                }
             }
             return -1;
         }
         p = next;
+        id++;
+    }
+    return -1;
+}
+
+static int btf_struct_member_offset(const struct btf_blob *b,
+                                    const char *sname, const char *mname) {
+    const uint8_t *p = b->type_sec;
+    const uint8_t *end = p + b->hdr->type_len;
+    uint32_t id = 1;
+    while (p < end) {
+        const struct btf_type_s *t = NULL;
+        int kind = 0;
+        const uint8_t *next = btf_step(p, end, &t, &kind, NULL);
+        if (!next) break;
+        if (kind == BTF_KIND_STRUCT && strcmp(btf_str(b, t->name_off), sname) == 0) {
+            int offset = btf_member_offset_in_type(b, id, mname, 0);
+            if (offset >= 0) return offset;
+            /* BTF may contain incomplete declarations before full layouts. */
+        }
+        p = next;
+        id++;
     }
     return -1;
 }
@@ -519,63 +886,423 @@ static void btf_free(struct btf_blob *b) {
  * queries (kill, getpgid, getscheduler). The first two immediate jumps
  * land on allow. The owner-map miss may land on the deny mov.
  */
+static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
+                                 int task_map_fd, int group_map_fd) {
+    int n = 0;
+    int deny_jumps[12], deny_n = 0;
+    int zero_jumps[8], zero_n = 0;
+    int child_jumps[8], child_n = 0;
+    int no_record_jump = -1, retry_jump = -1, alloc_fail_jump = -1;
+#define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
+#define DENY_JUMP(x) do { if (deny_n >= 12) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
+#define ZERO_JUMP(x) do { if (zero_n >= 8) { errno=E2BIG; return -1; } zero_jumps[zero_n++]=n; EMIT(x); } while (0)
+#define CHILD_JUMP(x) do { if (child_n >= 8) { errno=E2BIG; return -1; } child_jumps[child_n++]=n; EMIT(x); } while (0)
+    EMIT(I_MOV64_REG(R8, R1));                         /* LSM ctx */
+    EMIT(I_LDX_DW(R7, R8, 0));                        /* child task */
+    EMIT(I_CALL(BPF_FUNC_get_current_task_btf));       /* current parent */
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_IMM(R3, 0));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(BPF_FUNC_task_storage_get));
+    no_record_jump = n;
+    EMIT(I_JEQ_IMM(R0, 0, 0));                         /* untracked parent */
+    EMIT(I_MOV64_REG(R6, R0));                         /* parent task record */
+    EMIT(I_LDX_DW(R0, R6, 0));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* nonzero group id */
+    EMIT(I_LDX_DW(R0, R6, 8));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* nonzero generation */
+    EMIT(I_LDX_W(R0, R6, 28));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* nonzero policy */
+    EMIT(I_LDX_W(R0, R6, 16));
+    DENY_JUMP(I_JNE_IMM(R0, SEAL_TASK_ROLE_SUPERVISOR, 0));
+    EMIT(I_LDX_W(R0, R6, 20));
+    DENY_JUMP(I_JNE_IMM(R0, SEAL_TASK_LIFECYCLE_ACTIVE, 0));
+
+    EMIT(I_LDX_DW(R0, R6, 0));
+    EMIT(I_STX_DW(R10, R0, -48));                      /* group map key */
+    EMIT(I_LD_MAP_FD_LO(R1, group_map_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -48));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_MOV64_REG(R5, R0));                         /* group budget value */
+    EMIT(I_LDX_DW(R0, R6, 8));
+    EMIT(I_LDX_DW(R1, R5, 0));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));                   /* generation match */
+    EMIT(I_LDX_W(R0, R6, 28));
+    EMIT(I_LDX_W(R1, R5, 8));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));                   /* policy match */
+    EMIT(I_LDX_DW(R0, R6, 32));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* verified owner lease */
+
+    /* Spend one shared permit using bounded compare/exchange retries. */
+    for (int attempt = 0; attempt < 8; attempt++) {
+        EMIT(I_LDX_W(R0, R5, 12));
+        ZERO_JUMP(I_JEQ_IMM(R0, 0, 0));
+        EMIT(I_MOV64_REG(R2, R0));                     /* expected */
+        EMIT(I_MOV64_REG(R1, R0));
+        EMIT(I_ADD64_IMM(R1, -1));                     /* desired */
+        EMIT(I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12));
+        CHILD_JUMP(I_JEQ_REG(R0, R2, 0));              /* CAS succeeded */
+    }
+    retry_jump = n;
+    EMIT(I_JA(0));                                     /* retry exhaustion -> deny */
+    int child_label = n;
+    /* Build every byte of the typed 40-byte child record on stack. */
+    EMIT(I_LDX_DW(R0, R6, 0));
+    EMIT(I_STX_DW(R10, R0, -40));                     /* group_id */
+    EMIT(I_LDX_DW(R0, R6, 8));
+    EMIT(I_STX_DW(R10, R0, -32));                     /* generation */
+    EMIT(I_ST_W(R10, -24, SEAL_TASK_ROLE_WORKLOAD));
+    EMIT(I_ST_W(R10, -20, SEAL_TASK_LIFECYCLE_ACTIVE));
+    EMIT(I_ST_W(R10, -16, 0));                        /* descendants cannot spawn */
+    EMIT(I_LDX_W(R0, R6, 28));
+    EMIT(I_STX_W(R10, R0, -12));                      /* policy_id */
+    EMIT(I_LDX_DW(R0, R6, 32));
+    EMIT(I_STX_DW(R10, R0, -8));                      /* inherited owner lease */
+    EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R7));                        /* child task */
+    EMIT(I_MOV64_REG(R3, R10));
+    EMIT(I_ADD64_IMM(R3, -40));
+    EMIT(I_MOV64_IMM(R4, BPF_LOCAL_STORAGE_GET_F_CREATE));
+    EMIT(I_CALL(BPF_FUNC_task_storage_get));
+    alloc_fail_jump = n;
+    EMIT(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_MOV64_IMM(R0, 0));
+    EMIT(I_EXIT());
+    int alloc_fail_label = n;
+    EMIT(I_MOV64_IMM(R0, -ENOMEM));
+    EMIT(I_EXIT());
+    int deny_label = n;
+    EMIT(I_MOV64_IMM(R0, -EPERM));
+    EMIT(I_EXIT());
+    int untracked_label = n;
+    EMIT(I_MOV64_IMM(R0, 0));
+    EMIT(I_EXIT());
+#undef CHILD_JUMP
+#undef ZERO_JUMP
+#undef DENY_JUMP
+#undef EMIT
+    out[no_record_jump].off = (int16_t)(untracked_label - no_record_jump - 1);
+    for (int i = 0; i < deny_n; i++)
+        out[deny_jumps[i]].off = (int16_t)(deny_label - deny_jumps[i] - 1);
+    for (int i = 0; i < zero_n; i++)
+        out[zero_jumps[i]].off = (int16_t)(deny_label - zero_jumps[i] - 1);
+    for (int i = 0; i < child_n; i++)
+        out[child_jumps[i]].off = (int16_t)(child_label - child_jumps[i] - 1);
+    out[retry_jump].off = (int16_t)(deny_label - retry_jump - 1);
+    out[alloc_fail_jump].off = (int16_t)(alloc_fail_label - alloc_fail_jump - 1);
+    return n;
+}
+
+/* Enforce fs-verity-measured executables for tasks that carry Zero
+ * TASK_STORAGE. The allow map is populated only by measured read-only FDs,
+ * retains those FDs in userspace, and is frozen before sealed=1. At exec time
+ * BPF additionally requires the kernel S_VERITY inode flag and exact
+ * superblock device, inode, size, mode and uid metadata. */
+static int build_bprm_exec_deny(struct bpf_raw_insn *out, int max,
+                                int sealed_fd, int task_storage_fd,
+                                int group_budget_fd, int exec_allow_fd, int exec_diag_fd,
+                                int bprm_file_off, int file_inode_off,
+                                int inode_sb_off, int sb_dev_off,
+                                int inode_ino_off, int inode_size_off,
+                                int inode_mode_off, int inode_uid_off,
+                                int inode_flags_off) {
+    int n = 0;
+    int allow_jumps[8], allow_n = 0;
+    int deny_jumps[24], deny_n = 0;
+    int deny_stage = 1;
+#define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
+#define ALLOW_JUMP(x) do { if (allow_n >= 8) { errno=E2BIG; return -1; } allow_jumps[allow_n++]=n; EMIT(x); } while (0)
+#define DENY_JUMP(x) do { if (deny_n >= 24) { errno=E2BIG; return -1; } EMIT(I_ST_W(R10, -104, deny_stage++)); deny_jumps[deny_n++]=n; EMIT(x); } while (0)
+    EMIT(I_MOV64_IMM(R0, 0));
+    EMIT(I_ST_W(R10, -100, 0));                  /* diagnostic reserved */
+    EMIT(I_STX_DW(R10, R0, -96));                 /* diagnostic actual */
+    EMIT(I_STX_DW(R10, R0, -88));                 /* diagnostic expected */
+    EMIT(I_MOV64_REG(R8, R1));                         /* LSM ctx */
+    EMIT(I_LDX_DW(R6, R8, 0));                        /* linux_binprm */
+    DENY_JUMP(I_JEQ_IMM(R6, 0, 0));
+
+    /* Before the global seal is published, preserve ordinary startup execs. */
+    EMIT(I_MOV32_IMM(R0, 0));
+    EMIT(I_STX_W(R10, R0, -4));
+    EMIT(I_LD_MAP_FD_LO(R1, sealed_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -4));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    ALLOW_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_LDX_W(R0, R0, 0));
+    ALLOW_JUMP(I_JNE_IMM(R0, 1, 0));
+
+    /* Only tasks already enrolled in the protected TASK_STORAGE domain are
+     * subject to measured-executable admission. */
+    EMIT(I_CALL(BPF_FUNC_get_current_task_btf));
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_LD_MAP_FD_LO(R1, task_storage_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_IMM(R3, 0));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(BPF_FUNC_task_storage_get));
+    ALLOW_JUMP(I_JEQ_IMM(R0, 0, 0));                   /* untracked task */
+    EMIT(I_MOV64_REG(R9, R0));                         /* task record */
+
+    /* A protected supervisor/workload record must be fully live and bound
+     * to the current group budget and verified lease cookie. */
+    DENY_JUMP(I_JEQ_IMM(R9, 0, 0));
+    EMIT(I_LDX_DW(R0, R9, 0));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* group id */
+    EMIT(I_STX_DW(R10, R0, -48));
+    EMIT(I_LD_MAP_FD_LO(R1, group_budget_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -48));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_MOV64_REG(R5, R0));                         /* group budget */
+    EMIT(I_LDX_DW(R0, R9, 8));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* generation */
+    EMIT(I_LDX_DW(R1, R5, 0));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));
+    EMIT(I_LDX_W(R0, R9, 28));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* policy */
+    EMIT(I_LDX_W(R1, R5, 8));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));
+    EMIT(I_LDX_W(R0, R9, 16));
+    EMIT(I_JEQ_IMM(R0, SEAL_TASK_ROLE_SUPERVISOR, 2));
+    DENY_JUMP(I_JNE_IMM(R0, SEAL_TASK_ROLE_WORKLOAD, 0));
+    EMIT(I_LDX_W(R0, R9, 20));
+    DENY_JUMP(I_JNE_IMM(R0, SEAL_TASK_LIFECYCLE_ACTIVE, 0));
+    EMIT(I_LDX_DW(R0, R9, 32));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* owner lease cookie */
+
+    /* Resolve bprm->file->f_inode and require a live fs-verity inode. */
+    EMIT(I_LDX_DW(R7, R6, bprm_file_off));
+    DENY_JUMP(I_JEQ_IMM(R7, 0, 0));
+    EMIT(I_LDX_DW(R7, R7, file_inode_off));
+    DENY_JUMP(I_JEQ_IMM(R7, 0, 0));                    /* inode */
+    EMIT(I_LDX_W(R0, R7, inode_flags_off));
+    EMIT(I_AND64_IMM(R0, 1 << 16));                     /* S_VERITY */
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_LDX_DW(R8, R7, inode_sb_off));
+    DENY_JUMP(I_JEQ_IMM(R8, 0, 0));                    /* super_block */
+    EMIT(I_LDX_W(R0, R8, sb_dev_off));              /* kernel dev_t: major<<20 | minor */
+    EMIT(I_MOV64_REG(R1, R0));                        /* userspace new_encode_dev() */
+    EMIT(I_AND64_IMM(R1, 0xff));                       /* minor[7:0] */
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_AND64_IMM(R2, 0x000fff00));                 /* minor[19:8] */
+    EMIT(I_LSH64_IMM(R2, 12));                        /* minor[19:8] -> [31:20] */
+    EMIT(I_OR64_REG(R1, R2));
+    EMIT(I_RSH64_IMM(R0, 20));                         /* major */
+    EMIT(I_LSH64_IMM(R0, 8));                         /* major -> [19:8] */
+    EMIT(I_OR64_REG(R0, R1));                         /* new_encode_dev */
+    EMIT(I_STX_DW(R10, R0, -32));                     /* userspace u64 device key */
+    EMIT(I_STX_DW(R10, R0, -96));                     /* diagnostic encoded device */
+    EMIT(I_LDX_DW(R0, R7, inode_ino_off));
+    EMIT(I_STX_DW(R10, R0, -24));                      /* u64 inode key */
+    EMIT(I_STX_DW(R10, R0, -88));                      /* diagnostic inode ino */
+    EMIT(I_LD_MAP_FD_LO(R1, exec_allow_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -32));
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));                    /* not enrolled */
+    /* Keep the map-value pointer in a callee-saved register. The frozen
+     * measurement ABI is: size@24, mode@32, uid@36. i_uid is kuid_t, whose
+     * first field is its 32-bit val. These checks bind the BPF decision to
+     * the same stat identity that was measured from the retained read-only
+     * descriptor; fs-verity keeps the file contents immutable. */
+    EMIT(I_MOV64_REG(R5, R0));                     /* measured value */
+    EMIT(I_LDX_DW(R0, R7, inode_size_off));
+    EMIT(I_LDX_DW(R1, R5, 24));
+    EMIT(I_STX_DW(R10, R0, -96));
+    EMIT(I_STX_DW(R10, R1, -88));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));               /* size */
+    EMIT(I_LDX_H(R0, R7, inode_mode_off));
+    EMIT(I_LDX_W(R1, R5, 32));
+    EMIT(I_STX_DW(R10, R0, -96));
+    EMIT(I_STX_DW(R10, R1, -88));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));               /* mode */
+    EMIT(I_LDX_W(R0, R7, inode_uid_off));
+    EMIT(I_LDX_W(R1, R5, 36));
+    EMIT(I_STX_DW(R10, R0, -96));
+    EMIT(I_STX_DW(R10, R1, -88));
+    DENY_JUMP(I_JNE_REG(R0, R1, 0));               /* uid */
+    int allow_label = n;
+    EMIT(I_MOV64_IMM(R0, 0));
+    EMIT(I_EXIT());
+    int deny_label = n;
+    /* Record the last failing condition for disposable-guest diagnosis. */
+    EMIT(I_MOV32_IMM(R0, 0));
+    EMIT(I_STX_W(R10, R0, -4));
+    EMIT(I_LD_MAP_FD_LO(R1, exec_diag_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -4));
+    EMIT(I_MOV64_REG(R3, R10));
+    EMIT(I_ADD64_IMM(R3, -104));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(2)); /* BPF_FUNC_map_update_elem */
+    EMIT(I_MOV64_IMM(R0, -EPERM));
+    EMIT(I_EXIT());
+#undef DENY_JUMP
+#undef ALLOW_JUMP
+#undef EMIT
+    for (int i = 0; i < allow_n; i++)
+        out[allow_jumps[i]].off = (int16_t)(allow_label - allow_jumps[i] - 1);
+    for (int i = 0; i < deny_n; i++)
+        out[deny_jumps[i]].off = (int16_t)(deny_label - deny_jumps[i] - 1);
+    return n;
+}
+
 static int build_task_guard(struct bpf_raw_insn *out, int max,
                             int sealed_fd, int pids_fd, int owner_fd,
-                            int tgid_off, int deny_errno) {
-    int n = 0;
-    if (max < 40) return -1;
-    out[n++] = I_LDX_DW(R6, R1, 0);                 /* 0 target */
-    out[n++] = I_MOV32_IMM(R0, 0);                  /* 1 */
-    out[n++] = I_STX_W(R10, R0, -4);                /* 2 */
-    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);       /* 3 */
-    out[n++] = I_LD_MAP_FD_HI();                    /* 4 */
-    out[n++] = I_MOV64_REG(R2, R10);                /* 5 */
-    out[n++] = I_ADD64_IMM(R2, -4);                 /* 6 */
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);    /* 7 */
-    out[n++] = I_JEQ_IMM(R0, 0, 26);                /* 8 → 35 */
-    out[n++] = I_LDX_W(R0, R0, 0);                  /* 9 */
-    out[n++] = I_JNE_IMM(R0, 1, 24);                /* 10 → 35 */
-    out[n++] = I_LDX_W(R7, R6, (int16_t)tgid_off);  /* 11 target tgid */
-    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 12 */
-    out[n++] = I_RSH64_IMM(R0, 32);                 /* 13 */
-    out[n++] = I_MOV64_REG(R8, R0);                 /* 14 current */
-    out[n++] = I_JEQ_REG(R8, R7, 19);               /* 15 self → 35 */
-    out[n++] = I_MOV32_IMM(R0, 0);                  /* 16 */
-    out[n++] = I_STX_W(R10, R0, -4);                /* 17 */
-    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);        /* 18 */
-    out[n++] = I_LD_MAP_FD_HI();                    /* 19 */
-    out[n++] = I_MOV64_REG(R2, R10);                /* 20 */
-    out[n++] = I_ADD64_IMM(R2, -4);                 /* 21 */
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);    /* 22 */
-    out[n++] = I_JEQ_IMM(R0, 0, 9);                 /* 23 null owner → 33 */
-    out[n++] = I_LDX_W(R0, R0, 0);                  /* 24 owner */
-    out[n++] = I_JEQ_REG(R0, R7, 7);                /* 25 owner target → 33 */
-    out[n++] = I_STX_W(R10, R7, -8);                /* 26 */
-    out[n++] = I_LD_MAP_FD_LO(R1, pids_fd);         /* 27 */
-    out[n++] = I_LD_MAP_FD_HI();                    /* 28 */
-    out[n++] = I_MOV64_REG(R2, R10);                /* 29 */
-    out[n++] = I_ADD64_IMM(R2, -8);                 /* 30 */
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);    /* 31 */
-    out[n++] = I_JEQ_IMM(R0, 0, 2);                 /* 32 not protected → 35 */
-    out[n++] = I_MOV64_IMM(R0, deny_errno);         /* 33 */
-    out[n++] = I_EXIT();                            /* 34 */
-    out[n++] = I_MOV64_IMM(R0, 0);                  /* 35 */
-    out[n++] = I_EXIT();                            /* 36 */
+                            int task_storage_fd, int tgid_off, int deny_errno) {
+    int n=0;
+    if(max<48 || task_storage_fd<0) return -1;
+    int sealed_null,sealed_off,self_jump,storage_null,storage_protected;
+    int owner_null,owner_target,pid_null;
+#define E(...) do { if(n>=max){errno=E2BIG;return -1;} out[n++]=__VA_ARGS__; } while(0)
+    E(I_LDX_DW(R6,R1,0));
+    E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
+    E(I_LD_MAP_FD_LO(R1,sealed_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-4));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    sealed_null=n; E(I_JEQ_IMM(R0,0,0));
+    E(I_LDX_W(R0,R0,0));
+    sealed_off=n; E(I_JNE_IMM(R0,1,0));
+    E(I_LDX_W(R7,R6,(int16_t)tgid_off));
+    E(I_CALL(BPF_FUNC_get_current_pid_tgid));
+    E(I_RSH64_IMM(R0,32)); E(I_MOV64_REG(R8,R0));
+    self_jump=n; E(I_JEQ_REG(R8,R7,0));
+
+    E(I_LD_MAP_FD_LO(R1,task_storage_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R6)); E(I_MOV64_IMM(R3,0)); E(I_MOV64_IMM(R4,0));
+    E(I_CALL(BPF_FUNC_task_storage_get));
+    storage_null=n; E(I_JEQ_IMM(R0,0,0));
+    storage_protected=n; E(I_JA(0));
+
+    int owner_check=n;
+    E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
+    E(I_LD_MAP_FD_LO(R1,owner_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-4));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    owner_null=n; E(I_JEQ_IMM(R0,0,0));
+    E(I_LDX_W(R0,R0,0));
+    owner_target=n; E(I_JEQ_REG(R0,R7,0));
+    E(I_STX_W(R10,R7,-8));
+    E(I_LD_MAP_FD_LO(R1,pids_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-8));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    pid_null=n; E(I_JEQ_IMM(R0,0,0));
+    int deny=n; E(I_MOV64_IMM(R0,deny_errno)); E(I_EXIT());
+    int allow=n; E(I_MOV64_IMM(R0,0)); E(I_EXIT());
+#undef E
+    out[sealed_null].off=(int16_t)(allow-sealed_null-1);
+    out[sealed_off].off=(int16_t)(allow-sealed_off-1);
+    out[self_jump].off=(int16_t)(allow-self_jump-1);
+    out[storage_null].off=(int16_t)(owner_check-storage_null-1);
+    out[storage_protected].off=(int16_t)(deny-storage_protected-1);
+    out[owner_null].off=(int16_t)(deny-owner_null-1);
+    out[owner_target].off=(int16_t)(deny-owner_target-1);
+    out[pid_null].off=(int16_t)(allow-pid_null-1);
     return n;
 }
 
 static int build_ptrace_prog(struct bpf_raw_insn *out, int max,
                               int sealed_fd, int pids_fd, int owner_fd,
-                              int tgid_off) {
-    return build_task_guard(out, max, sealed_fd, pids_fd, owner_fd, tgid_off,
-                             -EPERM);
+                              int task_storage_fd, int tgid_off) {
+    return build_task_guard(out, max, sealed_fd, pids_fd, owner_fd,
+                            task_storage_fd, tgid_off, -EPERM);
 }
 
+/* task_kill is stricter than ordinary task inspection: only the exact
+ * owner thread may send SIGTERM/SIGKILL to a protected worker. Other signals
+ * and all non-owner senders are denied. Self-signals and unprotected targets
+ * retain normal kernel semantics. */
 static int build_kill_prog(struct bpf_raw_insn *out, int max,
-                            int sealed_fd, int pids_fd, int owner_fd,
-                            int tgid_off) {
-    return build_task_guard(out, max, sealed_fd, pids_fd, owner_fd, tgid_off,
-                             -EPERM);
+                           int sealed_fd, int pids_fd, int owner_fd,
+                           int task_storage_fd, int owner_tid_fd, int tgid_off) {
+    int n=0;
+    if(max<64 || task_storage_fd<0) return -1;
+    int sealed_null,sealed_off,self_jump,owner_null,owner_target;
+    int pids_null,storage_null,owner_tid_null,owner_match,sigkill,sigterm;
+    int jump_to_authority,deny_label,signal_label,allow_label,storage_label;
+#define E(...) do { if(n>=max){errno=E2BIG;return -1;} out[n++]=__VA_ARGS__; } while(0)
+    E(I_LDX_DW(R6,R1,0));                  /* target task_struct */
+    E(I_LDX_W(R9, R1, 16));                  /* signal */
+    E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
+    E(I_LD_MAP_FD_LO(R1,sealed_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-4));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    sealed_null=n; E(I_JEQ_IMM(R0,0,0));
+    E(I_LDX_W(R0,R0,0));
+    sealed_off=n; E(I_JNE_IMM(R0,1,0));
+    E(I_LDX_W(R7,R6,(int16_t)tgid_off));
+    E(I_CALL(BPF_FUNC_get_current_pid_tgid));
+    E(I_RSH64_IMM(R0,32)); E(I_MOV64_REG(R8,R0));
+    self_jump=n; E(I_JEQ_REG(R8,R7,0));
+
+    E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
+    E(I_LD_MAP_FD_LO(R1,owner_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-4));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    owner_null=n; E(I_JEQ_IMM(R0,0,0));
+    E(I_LDX_W(R0,R0,0));
+    owner_target=n; E(I_JEQ_REG(R0,R7,0));
+
+    E(I_STX_W(R10,R7,-8));
+    E(I_LD_MAP_FD_LO(R1,pids_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-8));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    pids_null=n; E(I_JEQ_IMM(R0,0,0));
+    jump_to_authority=n; E(I_JA(0));
+
+    storage_label=n;
+    E(I_LD_MAP_FD_LO(R1,task_storage_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R6)); E(I_MOV64_IMM(R3,0)); E(I_MOV64_IMM(R4,0));
+    E(I_CALL(BPF_FUNC_task_storage_get));
+    storage_null=n; E(I_JEQ_IMM(R0,0,0));
+
+    int authority_label=n;
+    E(I_CALL(BPF_FUNC_get_current_pid_tgid));
+    E(I_MOV64_REG(R8,R0));                  /* exact owner pid_tgid */
+    E(I_MOV32_IMM(R0,0)); E(I_STX_W(R10,R0,-4));
+    E(I_LD_MAP_FD_LO(R1,owner_tid_fd)); E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-4));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    owner_tid_null=n; E(I_JEQ_IMM(R0,0,0));
+    E(I_LDX_DW(R0,R0,0));
+    owner_match=n; E(I_JEQ_REG(R0,R8,0));
+
+    deny_label=n;
+    E(I_MOV64_IMM(R0,-EPERM)); E(I_EXIT());
+    signal_label=n;
+    sigkill=n; E(I_JEQ_IMM(R9, 9, 0));
+    sigterm=n; E(I_JEQ_IMM(R9, 15, 0));
+    E(I_JA(0));                               /* unsupported owner signal -> deny */
+    allow_label=n;
+    E(I_MOV64_IMM(R0,0)); E(I_EXIT());
+#undef E
+    out[sealed_null].off=(int16_t)(allow_label-sealed_null-1);
+    out[sealed_off].off=(int16_t)(allow_label-sealed_off-1);
+    out[self_jump].off=(int16_t)(allow_label-self_jump-1);
+    out[owner_null].off=(int16_t)(deny_label-owner_null-1);
+    out[owner_target].off=(int16_t)(deny_label-owner_target-1);
+    out[pids_null].off=(int16_t)(storage_label-pids_null-1);
+    out[jump_to_authority].off=(int16_t)(authority_label-jump_to_authority-1);
+    out[storage_null].off=(int16_t)(allow_label-storage_null-1);
+    out[owner_tid_null].off=(int16_t)(deny_label-owner_tid_null-1);
+    out[owner_match].off=(int16_t)(signal_label-owner_match-1);
+    out[sigkill].off=(int16_t)(allow_label-sigkill-1);
+    out[sigterm].off=(int16_t)(allow_label-sigterm-1);
+    /* The unconditional jump following SIGTERM lands on the deny return. */
+    out[signal_label+2].off=(int16_t)(deny_label-(signal_label+2)-1);
+    return n;
 }
 
 /* Return -EPERM once the sealed flag is 1, else 0.
@@ -600,13 +1327,12 @@ static int build_sealed_deny(struct bpf_raw_insn *out, int max, int sealed_fd) {
     return n;
 }
 
-/* Mutation commands are denied for every task once sealed.
- * Discovery commands (object get, id walks, info) are denied for every
- * task except the tgid stored in the owner map. Other commands stay
- * allowed. Allow is insn 31. Owner check starts at insn 33. Deny is
- * insn 46. Do not insert instructions without recomputing the jumps. */
+/* Eight explicitly forbidden mutation/link commands are denied for every
+ * task once sealed. Every other BPF command must pass the owner-TGID check;
+ * there is no default-allow command path. The owner check starts at insn 34
+ * and deny is insn 46. Do not insert instructions without recomputing jumps. */
 static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
-                              int sealed_fd, int owner_fd) {
+                              int sealed_fd, int owner_tid_fd) {
     int n = 0;
     if (max < 48) return -1;
     out[n++] = I_LDX_W(R6, R1, 0);
@@ -617,44 +1343,45 @@ static int build_bpf_cmd_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 22);             /* 8 → 31 */
+    out[n++] = I_JEQ_IMM(R0, 0, 23);             /* 8 → 32 (unsealed allow) */
     out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 20);             /* 10 → 31 */
+    out[n++] = I_JNE_IMM(R0, 1, 21);            /* 10 → 32 (unsealed allow) */
     out[n++] = I_JEQ_IMM(R6, 34, 34);            /* BPF_LINK_DETACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 29, 33);            /* BPF_LINK_UPDATE */
-    out[n++] = I_JEQ_IMM(R6, 28, 32);            /* BPF_LINK_CREATE */
-    out[n++] = I_JEQ_IMM(R6, 9, 31);             /* BPF_PROG_DETACH */
-    out[n++] = I_JEQ_IMM(R6, 5, 30);             /* BPF_PROG_LOAD */
-    out[n++] = I_JEQ_IMM(R6, 2, 29);             /* BPF_MAP_UPDATE_ELEM */
-    out[n++] = I_JEQ_IMM(R6, 3, 28);             /* BPF_MAP_DELETE_ELEM */
+    out[n++] = I_JEQ_IMM(R6, 29, 33);            /* BPF_LINK_UPDATE → 46 */
+    out[n++] = I_JEQ_IMM(R6, 28, 32);            /* BPF_LINK_CREATE → 46 */
+    out[n++] = I_JEQ_IMM(R6, 9, 31);             /* BPF_PROG_DETACH → 46 */
+    out[n++] = I_JEQ_IMM(R6, 5, 30);             /* BPF_PROG_LOAD → 46 */
+    out[n++] = I_JEQ_IMM(R6, 2, 29);             /* BPF_MAP_UPDATE_ELEM → 46 */
+    out[n++] = I_JEQ_IMM(R6, 3, 28);             /* BPF_MAP_DELETE_ELEM → 46 */
     out[n++] = I_JEQ_IMM(R6, 8, 27);             /* BPF_PROG_ATTACH → 46 */
-    out[n++] = I_JEQ_IMM(R6, 1, 13);             /* BPF_MAP_LOOKUP_ELEM → 33 */
-    out[n++] = I_JEQ_IMM(R6, 4, 12);             /* BPF_MAP_GET_NEXT_KEY */
-    out[n++] = I_JEQ_IMM(R6, 7, 11);             /* BPF_OBJ_GET */
-    out[n++] = I_JEQ_IMM(R6, 11, 10);            /* BPF_PROG_GET_NEXT_ID */
-    out[n++] = I_JEQ_IMM(R6, 12, 9);             /* BPF_MAP_GET_NEXT_ID */
-    out[n++] = I_JEQ_IMM(R6, 13, 8);             /* BPF_PROG_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 14, 7);             /* BPF_MAP_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 15, 6);             /* BPF_OBJ_GET_INFO_BY_FD */
-    out[n++] = I_JEQ_IMM(R6, 19, 5);             /* BPF_BTF_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 23, 4);             /* BPF_BTF_GET_NEXT_ID */
-    out[n++] = I_JEQ_IMM(R6, 30, 3);             /* BPF_LINK_GET_FD_BY_ID */
-    out[n++] = I_JEQ_IMM(R6, 31, 2);             /* BPF_LINK_GET_NEXT_ID → 33 */
-    out[n++] = I_MOV64_IMM(R0, 0);               /* 31 allow */
-    out[n++] = I_EXIT();
-    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 33 */
-    out[n++] = I_RSH64_IMM(R0, 32);
+    out[n++] = I_JEQ_IMM(R6, 1, 14);             /* BPF_MAP_LOOKUP_ELEM → 34 */
+    out[n++] = I_JEQ_IMM(R6, 4, 13);             /* BPF_MAP_GET_NEXT_KEY → 34 */
+    out[n++] = I_JEQ_IMM(R6, 7, 12);             /* BPF_OBJ_GET → 34 */
+    out[n++] = I_JEQ_IMM(R6, 11, 11);            /* BPF_PROG_GET_NEXT_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 12, 10);            /* BPF_MAP_GET_NEXT_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 13, 9);             /* BPF_PROG_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 14, 8);             /* BPF_MAP_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 15, 7);             /* BPF_OBJ_GET_INFO_BY_FD → 34 */
+    out[n++] = I_JEQ_IMM(R6, 19, 6);             /* BPF_BTF_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 23, 5);             /* BPF_BTF_GET_NEXT_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 30, 4);             /* BPF_LINK_GET_FD_BY_ID → 34 */
+    out[n++] = I_JEQ_IMM(R6, 31, 3);             /* BPF_LINK_GET_NEXT_ID → 34 */
+    out[n++] = I_JA(2);                          /* 31 unmatched → owner check at 34 */
+    out[n++] = I_MOV64_IMM(R0, 0);               /* 32 unsealed/owner allow */
+    out[n++] = I_EXIT();                         /* 33 allow */
+    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 34 */
+    /* Compare the full pid_tgid; sibling threads do not inherit authority. */
     out[n++] = I_MOV64_REG(R7, R0);
     out[n++] = I_MOV32_IMM(R0, 0);
     out[n++] = I_STX_W(R10, R0, -4);
-    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);
+    out[n++] = I_LD_MAP_FD_LO(R1, owner_tid_fd);
     out[n++] = I_LD_MAP_FD_HI();
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
     out[n++] = I_JEQ_IMM(R0, 0, 2);              /* 43 → 46 */
-    out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JEQ_REG(R0, R7, -15);           /* 45 → 31 */
+    out[n++] = I_LDX_DW(R0, R0, 0);
+    out[n++] = I_JEQ_REG(R0, R7, -14);           /* 45 → 32: set allow return */
     out[n++] = I_MOV64_IMM(R0, -1);              /* 46 */
     out[n++] = I_EXIT();
     return n;
@@ -774,9 +1501,9 @@ static int build_getattr_deny(struct bpf_raw_insn *out, int max,
     out[n++] = I_MOV64_REG(R2, R10);
     out[n++] = I_ADD64_IMM(R2, -4);
     out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 16);              /* 7 → 24 */
+    out[n++] = I_JEQ_IMM(R0, 0, 17);              /* 7 → 25: explicit allow return */
     out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 14);              /* 9 → 24 */
+    out[n++] = I_JNE_IMM(R0, 1, 15);              /* 9 → 25: explicit allow return */
     out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid);
     out[n++] = I_RSH64_IMM(R0, 32);
     out[n++] = I_MOV64_REG(R6, R0);
@@ -819,7 +1546,7 @@ static int remember_link(int fd, const char *pin_name) {
 
 static int attach_sealed_hook(int btf_id, const char *name, const char *pin, int bpf_cmd) {
     struct bpf_raw_insn ins[64];
-    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_fd)
+    int n = bpf_cmd ? build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_tid_fd)
                     : build_sealed_deny(ins, 64, g_sealed_fd);
     if (n < 0) return -1;
     int prog = bpf_prog_load_lsm(ins, n, btf_id, name, 1);
@@ -909,6 +1636,7 @@ int arcum_seal_init(void) {
     }
 
     int kill_btf = btf_find_func(&btf, "bpf_lsm_task_kill");
+    int task_alloc_btf = btf_find_func(&btf, "bpf_lsm_task_alloc");
     if (kill_btf < 0) {
         fprintf(stderr, "arcum-seal: cannot find bpf_lsm_task_kill in BTF\n");
         btf_free(&btf);
@@ -945,6 +1673,14 @@ int arcum_seal_init(void) {
     int getattr_btf = btf_find_func(&btf, "bpf_lsm_inode_getattr");
     int getpgid_btf = btf_find_func(&btf, "bpf_lsm_task_getpgid");
     int getsched_btf = btf_find_func(&btf, "bpf_lsm_task_getscheduler");
+    int bprm_btf = btf_find_func(&btf, "bpf_lsm_bprm_check_security");
+    int bprm_file_off = btf_struct_member_offset(&btf, "linux_binprm", "file");
+    int inode_flags_off = btf_struct_member_offset(&btf, "inode", "i_flags");
+    int inode_ino_off = btf_struct_member_offset(&btf, "inode", "i_ino");
+    int inode_size_off = btf_struct_member_offset(&btf, "inode", "i_size");
+    int inode_mode_off = btf_struct_member_offset(&btf, "inode", "i_mode");
+    int inode_uid_off = btf_struct_member_offset(&btf, "inode", "i_uid");
+    int sb_dev_off = btf_struct_member_offset(&btf, "super_block", "s_dev");
     int sb_off = btf_struct_member_offset(&btf, "inode", "i_sb");
     int magic_off = btf_struct_member_offset(&btf, "super_block", "s_magic");
     int file_inode_off = btf_struct_member_offset(&btf, "file", "f_inode");
@@ -954,15 +1690,60 @@ int arcum_seal_init(void) {
     int qstr_name_off = btf_struct_member_offset(&btf, "qstr", "name");
     int dentry_off = path_off >= 0 && path_dentry_off >= 0 ? path_off + path_dentry_off : -1;
     int name_off = dname_off >= 0 && qstr_name_off >= 0 ? dname_off + qstr_name_off : -1;
-    if (inode_btf < 0 || file_btf < 0 || getattr_btf < 0 || getpgid_btf < 0 ||
-        getsched_btf < 0 || sb_off < 0 || magic_off < 0 || file_inode_off < 0 ||
-        dentry_off < 0 || name_off < 0 || dentry_off > 32767 || name_off > 32767) {
-        fprintf(stderr, "arcum-seal: cannot find inode permission BTF\n");
+    if (task_alloc_btf < 0 || inode_btf < 0 || file_btf < 0 || getattr_btf < 0 || getpgid_btf < 0 ||
+        getsched_btf < 0 || bprm_btf < 0 || bprm_file_off < 0 ||
+        inode_flags_off < 0 || inode_ino_off < 0 || inode_size_off < 0 ||
+        inode_mode_off < 0 || inode_uid_off < 0 || sb_dev_off < 0 ||
+        sb_off < 0 || magic_off < 0 || file_inode_off < 0 ||
+        dentry_off < 0 || name_off < 0 || dentry_off > 32767 || name_off > 32767 ||
+        bprm_file_off > 32767 || inode_flags_off > 32767 || inode_ino_off > 32767 ||
+        inode_size_off > 32767 || inode_mode_off > 32767 || inode_uid_off > 32767 ||
+        sb_dev_off > 32767) {
+        fprintf(stderr,
+                "arcum-seal: required BTF inventory missing: inode_permission=%d file_permission=%d "
+                "inode_getattr=%d task_getpgid=%d task_getscheduler=%d inode.i_sb=%d "
+                "super_block.s_magic=%d file.f_inode=%d file.f_path=%d path.dentry=%d "
+                "dentry.d_name=%d qstr.name=%d bprm=%d bprm.file=%d "
+                "inode.flags=%d ino=%d size=%d mode=%d uid=%d sb.dev=%d\n",
+                inode_btf, file_btf, getattr_btf, getpgid_btf, getsched_btf,
+                sb_off, magic_off, file_inode_off, path_off, path_dentry_off,
+                dname_off, qstr_name_off, bprm_btf, bprm_file_off,
+                inode_flags_off, inode_ino_off, inode_size_off,
+                inode_mode_off, inode_uid_off, sb_dev_off);
         btf_free(&btf);
         errno = ENOENT;
         return -1;
     }
     btf_free(&btf);
+
+    int task_record_btf = load_seal_task_record_btf();
+    if (task_record_btf < 0) return -1;
+    g_task_storage_fd = create_seal_task_storage_map(task_record_btf);
+    int record_btf_errno = errno;
+    close(task_record_btf);
+    errno = record_btf_errno;
+    if (g_task_storage_fd < 0) {
+        fprintf(stderr, "arcum-seal: TASK_STORAGE map create: %s\\n", strerror(errno));
+        return -1;
+    }
+    g_group_budget_fd = create_seal_group_budget_map();
+    if (g_group_budget_fd < 0 || initialize_seal_group_budget() != 0) {
+        fprintf(stderr, "arcum-seal: group budget initialization: %s\\n", strerror(errno));
+        return -1;
+    }
+    g_exec_allow_fd = create_seal_exec_allow_map();
+    if (g_exec_allow_fd < 0) {
+        fprintf(stderr, "arcum-seal: measured-exec allow map create: %s\\n",
+                strerror(errno));
+        return -1;
+    }
+    g_exec_diag_fd = create_seal_exec_diag_map();
+    if (g_exec_diag_fd < 0) {
+        fprintf(stderr, "arcum-seal: measured-exec diagnostic map create: %s\\n",
+                strerror(errno));
+        return -1;
+    }
+    for (size_t i = 0; i < SEAL_EXEC_MAX; i++) g_exec_file_fd[i] = -1;
 
     /* BPF_F_RDONLY_PROG prevents any eBPF program (including a malicious
      * BPF program loaded by host root) from writing map state. The broker
@@ -993,12 +1774,77 @@ int arcum_seal_init(void) {
             return -1;
         }
     }
+    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG);
+    if (g_owner_tid_fd < 0) {
+        fprintf(stderr, "arcum-seal: owner pid_tgid map create: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        const uint32_t key = 0;
+        uint64_t owner;
+        if (current_pid_tgid(&owner) != 0) {
+            fprintf(stderr, "arcum-seal: cannot identify owner thread: %s\n", strerror(errno));
+            return -1;
+        }
+        g_owner_pid_tgid = owner;
+        if (bpf_map_update(g_owner_tid_fd, &key, &owner, 0) != 0) {
+            fprintf(stderr, "arcum-seal: owner pid_tgid: %s\n", strerror(errno));
+            return -1;
+        }
+    }
+
+    /* Sleepable task_alloc hook atomically consumes shared group capacity and
+     * writes a typed child record before the task becomes runnable. */
+    {
+        struct bpf_raw_insn task_alloc_insns[128];
+        int task_alloc_n = build_task_alloc_prog(task_alloc_insns, 128,
+                                                  g_task_storage_fd,
+                                                  g_group_budget_fd);
+        if (task_alloc_n < 0) return -1;
+        int task_alloc_prog = bpf_prog_load_lsm_flags(task_alloc_insns,
+            task_alloc_n, task_alloc_btf, "arcum_taskalloc", 1, BPF_F_SLEEPABLE);
+        if (task_alloc_prog < 0) return -1;
+        g_task_alloc_link = bpf_link_create(task_alloc_prog, 0, BPF_LSM_MAC);
+        int task_alloc_errno = errno;
+        close(task_alloc_prog);
+        if (g_task_alloc_link < 0) {
+            errno = task_alloc_errno;
+            fprintf(stderr, "arcum-seal: task_alloc link: %s\\n", strerror(errno));
+            return -1;
+        }
+        if (remember_link(g_task_alloc_link, "task-alloc-link") != 0) return -1;
+    }
+
+    /* Enforce the fs-verity measured-executable map for protected tasks. */
+    {
+        struct bpf_raw_insn bprm_insns[192];
+        int bprm_n = build_bprm_exec_deny(
+            bprm_insns, 192, g_sealed_fd, g_task_storage_fd,
+            g_group_budget_fd, g_exec_allow_fd, g_exec_diag_fd, bprm_file_off,
+            file_inode_off, sb_off, sb_dev_off, inode_ino_off,
+            inode_size_off, inode_mode_off, inode_uid_off, inode_flags_off);
+        if (bprm_n < 0) return -1;
+        int bprm_prog = bpf_prog_load_lsm(bprm_insns, bprm_n,
+                                          bprm_btf, "arcum_bprm", 1);
+        if (bprm_prog < 0) return -1;
+        g_bprm_link = bpf_link_create(bprm_prog, 0, BPF_LSM_MAC);
+        int bprm_errno = errno;
+        close(bprm_prog);
+        if (g_bprm_link < 0) {
+            errno = bprm_errno;
+            fprintf(stderr, "arcum-seal: bprm measured-exec link: %s\\n",
+                    strerror(errno));
+            return -1;
+        }
+        if (remember_link(g_bprm_link, "bprm-measured-exec-link") != 0)
+            return -1;
+    }
 
     /* Build and load ptrace hook. */
     struct bpf_raw_insn ptrace_insns[48];
     int ptrace_n = build_ptrace_prog(ptrace_insns, 48,
                                       g_sealed_fd, g_pids_fd, g_owner_fd,
-                                      g_tgid_offset);
+                                      g_task_storage_fd, g_tgid_offset);
     if (ptrace_n < 0) return -1;
 
     int ptrace_prog = bpf_prog_load_lsm(ptrace_insns, ptrace_n,
@@ -1014,10 +1860,10 @@ int arcum_seal_init(void) {
     if (remember_link(g_ptrace_link, "ptrace-link") != 0) return -1;
 
     /* Build and load task_kill hook. */
-    struct bpf_raw_insn kill_insns[48];
-    int kill_n = build_kill_prog(kill_insns, 48,
+    struct bpf_raw_insn kill_insns[64];
+    int kill_n = build_kill_prog(kill_insns, 64,
                                   g_sealed_fd, g_pids_fd, g_owner_fd,
-                                  g_tgid_offset);
+                                  g_task_storage_fd, g_owner_tid_fd, g_tgid_offset);
     if (kill_n < 0) return -1;
 
     int kill_prog = bpf_prog_load_lsm(kill_insns, kill_n,
@@ -1097,7 +1943,7 @@ int arcum_seal_init(void) {
         };
         for (int i = 0; i < 2; i++) {
             n = build_task_guard(ins, 48, g_sealed_fd, g_pids_fd, g_owner_fd,
-                                 g_tgid_offset, -ESRCH);
+                                 g_task_storage_fd, g_tgid_offset, -ESRCH);
             prog = bpf_prog_load_lsm(ins, n, tasks[i].id, tasks[i].name, 1);
             if (prog < 0) return -1;
             link = bpf_link_create(prog, 0, BPF_LSM_MAC);
@@ -1138,7 +1984,10 @@ int arcum_seal_init(void) {
         }
     }
     if (bpf_obj_pin(g_sealed_fd, "/sys/fs/bpf/arcum/sealed") != 0 ||
-        bpf_obj_pin(g_pids_fd, "/sys/fs/bpf/arcum/pids") != 0) {
+        bpf_obj_pin(g_pids_fd, "/sys/fs/bpf/arcum/pids") != 0 ||
+        bpf_obj_pin(g_task_storage_fd, "/sys/fs/bpf/arcum/task-storage") != 0 ||
+        bpf_obj_pin(g_group_budget_fd, "/sys/fs/bpf/arcum/group-budget") != 0 ||
+        bpf_obj_pin(g_exec_allow_fd, "/sys/fs/bpf/arcum/measured-exec") != 0) {
         fprintf(stderr, "arcum-seal: pin maps: %s\n", strerror(errno));
         return -1;
     }
@@ -1148,16 +1997,301 @@ int arcum_seal_init(void) {
     return 0;
 }
 
-int arcum_seal_add_pid(pid_t pid) {
-    if (g_pids_fd < 0) return -1;
-    uint32_t k = (uint32_t)pid;
-    uint8_t v = 1;
-    if (bpf_map_update(g_pids_fd, &k, &v, 0) != 0) {
-        fprintf(stderr, "arcum-seal: add pid %d: %s\n", (int)pid, strerror(errno));
+int arcum_seal_set_group_generation(uint64_t generation) {
+    uint64_t caller = 0;
+    if (generation == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
         return -1;
     }
-    g_last_protected_pid = pid;
-    fprintf(stderr, "arcum-seal: protected pid %d\n", (int)pid);
+    if (g_sealed_fd < 0 || g_group_budget_fd < 0 ||
+        g_protected_count != 0 || g_supervisor_authorized_count != 0) {
+        errno = EBUSY;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 ||
+        sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    struct seal_group_budget_record budget;
+    if (bpf_map_lookup(g_group_budget_fd, &g_task_group_id, &budget) != 0)
+        return -1;
+    if (budget.generation != g_task_group_generation ||
+        budget.policy_id != g_task_policy_id ||
+        generation < g_task_group_generation) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    budget.generation = generation;
+    if (bpf_map_update(g_group_budget_fd, &g_task_group_id, &budget, 0) != 0)
+        return -1;
+    g_task_group_generation = generation;
+    fprintf(stderr,
+            "arcum-seal: group generation synchronized before enrollment: %llu\n",
+            (unsigned long long)generation);
+    return 0;
+}
+
+int arcum_seal_add_measured_exec_fd(int fd) {
+    uint64_t caller = 0;
+    struct arcum_exec_measurement measurement;
+    struct seal_exec_key key;
+    struct stat st;
+    int retained = -1;
+    if (fd < 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_exec_allow_fd < 0 || g_sealed_fd < 0 ||
+        g_exec_file_count >= SEAL_EXEC_MAX ||
+        g_protected_count != 0 || g_supervisor_authorized_count != 0) {
+        errno = EBUSY;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 ||
+        sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -1;
+    if ((flags & O_ACCMODE) != O_RDONLY) {
+        errno = EACCES;
+        return -1;
+    }
+    memset(&measurement, 0, sizeof measurement);
+    if (arcum_exec_measure_fd(fd, &measurement) != 0)
+        return -1;
+    if (measurement.version != 1 ||
+        measurement.algorithm != ARCUM_EXEC_MEASURE_SHA256 ||
+        !S_ISREG((mode_t)measurement.mode) ||
+        !(measurement.mode & 0111) ||
+        (measurement.mode & (S_ISUID | S_ISGID)) != 0) {
+        memset(&measurement, 0, sizeof measurement);
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    retained = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (retained < 0) {
+        memset(&measurement, 0, sizeof measurement);
+        return -1;
+    }
+    if (fstat(retained, &st) != 0 ||
+        (uint64_t)st.st_dev != measurement.device ||
+        (uint64_t)st.st_ino != measurement.inode ||
+        (uint64_t)st.st_size != measurement.size ||
+        (uint32_t)st.st_mode != measurement.mode ||
+        (uint32_t)st.st_uid != measurement.uid ||
+        !S_ISREG(st.st_mode) || !(st.st_mode & 0111) ||
+        (st.st_mode & (S_ISUID | S_ISGID)) != 0) {
+        int saved = errno ? errno : EKEYREJECTED;
+        close(retained);
+        memset(&measurement, 0, sizeof measurement);
+        errno = saved;
+        return -1;
+    }
+    key.device = measurement.device;
+    key.inode = measurement.inode;
+    struct arcum_exec_measurement existing;
+    if (bpf_map_lookup(g_exec_allow_fd, &key, &existing) == 0) {
+        int same = memcmp(&existing, &measurement, sizeof measurement) == 0;
+        memset(&existing, 0, sizeof existing);
+        memset(&measurement, 0, sizeof measurement);
+        close(retained);
+        if (same) return 0;
+        errno = EEXIST;
+        return -1;
+    }
+    if (errno != ENOENT) {
+        int saved = errno;
+        close(retained);
+        memset(&measurement, 0, sizeof measurement);
+        errno = saved;
+        return -1;
+    }
+    if (bpf_map_update(g_exec_allow_fd, &key, &measurement, 1 /* BPF_NOEXIST */) != 0) {
+        int saved = errno;
+        close(retained);
+        memset(&measurement, 0, sizeof measurement);
+        errno = saved;
+        return -1;
+    }
+    g_exec_file_fd[g_exec_file_count++] = retained;
+    struct arcum_exec_measurement verify_value;
+    memset(&verify_value, 0, sizeof verify_value);
+    if (bpf_map_lookup(g_exec_allow_fd, &key, &verify_value) != 0 ||
+        verify_value.version != measurement.version ||
+        verify_value.algorithm != measurement.algorithm) {
+        fprintf(stderr, "arcum-seal: measured-exec map roundtrip mismatch errno=%d version=%u/%u algorithm=%u/%u\\n",
+                errno, verify_value.version, measurement.version,
+                verify_value.algorithm, measurement.algorithm);
+        memset(&verify_value, 0, sizeof verify_value);
+        memset(&measurement, 0, sizeof measurement);
+        errno = EIO;
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-seal: fs-verity executable enrolled device=%llu inode=%llu size=%llu version=%u algorithm=%u mapoff(version=0,algorithm=4)\\n",
+            (unsigned long long)measurement.device,
+            (unsigned long long)measurement.inode,
+            (unsigned long long)measurement.size,
+            measurement.version, measurement.algorithm);
+    memset(&verify_value, 0, sizeof verify_value);
+    memset(&measurement, 0, sizeof measurement);
+    return 0;
+}
+
+int arcum_seal_add_pidfd(int pidfd) {
+    uint64_t caller = 0;
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (g_sealed_fd < 0 || bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 ||
+        sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_pids_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    pid_t pid = -1;
+    if (pidfd_read_target(pidfd, &pid) != 0 || pidfd_alive(pidfd) != 0)
+        return -1;
+    int existing = protected_pid_index(pid);
+    if (existing < 0 && g_protected_count >= SEAL_GROUP_MAX) {
+        errno = E2BIG;
+        return -1;
+    }
+    if (existing >= 0) {
+        if (pidfd_alive(g_protected_pidfds[existing]) == 0)
+            return 0; /* same live identity; PID reuse is not possible */
+        if (errno != ESRCH) return -1;
+    }
+    int retained = fcntl(pidfd, F_DUPFD_CLOEXEC, 3);
+    if (retained < 0) return -1;
+    uint32_t key = (uint32_t)pid;
+    uint8_t value = 1;
+    if (bpf_map_update(g_pids_fd, &key, &value, 0) != 0) {
+        int saved = errno;
+        (void)close(retained);
+        errno = saved;
+        fprintf(stderr, "arcum-seal: add pidfd target %d: %s\\n",
+                (int)pid, strerror(errno));
+        return -1;
+    }
+    if (seed_seal_task_storage(pidfd) != 0) {
+        int saved = errno;
+        (void)bpf_map_delete(g_pids_fd, &key);
+        (void)close(retained);
+        if (existing >= 0) {
+            (void)close(g_protected_pidfds[existing]);
+            size_t last = --g_protected_count;
+            if ((size_t)existing != last) {
+                g_protected_pids[existing] = g_protected_pids[last];
+                g_protected_pidfds[existing] = g_protected_pidfds[last];
+            }
+        }
+        errno = saved;
+        fprintf(stderr, "arcum-seal: seed TASK_STORAGE for pid %d: %s\\n",
+                (int)pid, strerror(errno));
+        return -1;
+    }
+    if (existing >= 0) {
+        (void)close(g_protected_pidfds[existing]);
+        g_protected_pidfds[existing] = retained;
+    } else {
+        g_protected_pids[g_protected_count] = pid;
+        g_protected_pidfds[g_protected_count] = retained;
+        g_protected_count++;
+    }
+    fprintf(stderr, "arcum-seal: protected group member pid=%d members=%zu\n",
+            (int)pid, g_protected_count);
+    return 0;
+}
+int arcum_seal_add_pid(pid_t pid) {
+    if (pid <= 0) { errno = EINVAL; return -1; }
+    int pidfd = pidfd_open_target(pid);
+    if (pidfd < 0) return -1;
+    int rc = arcum_seal_add_pidfd(pidfd);
+    int saved = errno;
+    if (close(pidfd) != 0 && rc == 0) return -1;
+    errno = saved;
+    return rc;
+}
+
+int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
+                                    uint64_t generation,
+                                    const uint8_t proof_digest[32]) {
+    uint64_t caller = 0;
+    if (!proof_digest || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    pid_t pid = (pid_t)(uint32_t)(subject_pid_tgid >> 32);
+    pid_t tid = (pid_t)(uint32_t)subject_pid_tgid;
+    if (pid <= 0 || tid != pid || generation == 0 ||
+        generation != g_task_group_generation || g_sealed_fd < 0 ||
+        g_task_storage_fd < 0 || g_group_budget_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t nonzero = 0;
+    for (size_t i = 0; i < 32; i++) nonzero |= proof_digest[i];
+    if (nonzero == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0 || sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    int index = protected_pid_index(pid);
+    if (index < 0 || pidfd_alive(g_protected_pidfds[index]) != 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    int pidfd_key = g_protected_pidfds[index];
+    struct seal_task_record record;
+    if (bpf_map_lookup(g_task_storage_fd, &pidfd_key, &record) != 0)
+        return -1;
+    uint64_t cookie = 0;
+    memcpy(&cookie, proof_digest, sizeof cookie);
+    if (cookie == 0) cookie = UINT64_C(1);
+    if (record.group_id != g_task_group_id ||
+        record.generation != g_task_group_generation ||
+        record.policy_id != g_task_policy_id ||
+        record.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (record.role == SEAL_TASK_ROLE_SUPERVISOR) {
+        if (record.lease_cookie == cookie) return 0;
+        errno = EALREADY;
+        return -1;
+    }
+    if (record.role != SEAL_TASK_ROLE_PENDING || record.spawn_permit != 0 ||
+        record.lease_cookie != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    record.role = SEAL_TASK_ROLE_SUPERVISOR;
+    record.spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET;
+    record.lease_cookie = cookie;
+    if (bpf_map_update(g_task_storage_fd, &pidfd_key, &record, 0) != 0)
+        return -1;
+    g_supervisor_authorized_count++;
+    fprintf(stderr, "arcum-seal: owner lease authorized supervisor pid=%d generation=%llu\n",
+            (int)pid, (unsigned long long)generation);
     return 0;
 }
 
@@ -1167,6 +2301,7 @@ int arcum_seal_add_pid(pid_t pid) {
  * forever when the LSM returns -ESRCH for a pid that still exists.
  * Signal 0 is the existence probe. A non-zero signal still enters the
  * kernel, where the LSM returns -EPERM. */
+#if defined(__x86_64__)
 static int install_pidfd_blindfold(void) {
     struct {
         uint16_t code;
@@ -1474,7 +2609,7 @@ static int collect_bpf_fds(pid_t pid, int *fds, int max, int *out_n) {
         ssize_t got = readlink(linkpath, target, sizeof target - 1);
         if (got < 0) continue;
         target[got] = 0;
-        if (!strstr(target, "bpf-link")) continue;
+        if (!strstr(target, "bpf-link") && !strstr(target, "bpf_link")) continue;
         if (n >= max) {
             closedir(dir);
             return -1;
@@ -1503,7 +2638,7 @@ static int revoke_foreign_bpf_links(void) {
         long pidv = strtol(ent->d_name, &end, 10);
         if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
         pid_t pid = (pid_t)pidv;
-        if (pid == self || pid == g_last_protected_pid) continue;
+        if (pid == self || is_protected_pid(pid)) continue;
         int fds[16];
         int n = 0;
         if (collect_bpf_fds(pid, fds, 16, &n) != 0) {
@@ -1549,37 +2684,441 @@ static int revoke_foreign_bpf_links(void) {
     return 0;
 }
 
+#elif defined(__aarch64__)
+/* AArch64 counterpart to the x86-64 ptrace blindfold. The remote syscall
+ * trampoline is `svc #0; brk #0`; x8 carries the syscall number and x0-x5
+ * carry arguments. All code/data writes are restored before detach. */
+static int get_arm64_regs(pid_t pid, struct user_pt_regs *regs) {
+    struct iovec iov = {.iov_base = regs, .iov_len = sizeof *regs};
+    if (ptrace(PTRACE_GETREGSET, pid, (void *)(uintptr_t)NT_PRSTATUS, &iov) != 0)
+        return -1;
+    return iov.iov_len == sizeof *regs ? 0 : -1;
+}
+
+static int set_arm64_regs(pid_t pid, const struct user_pt_regs *regs) {
+    struct iovec iov = {.iov_base = (void *)regs, .iov_len = sizeof *regs};
+    return ptrace(PTRACE_SETREGSET, pid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == 0 ? 0 : -1;
+}
+
+static int peek_bytes(pid_t pid, unsigned long addr, unsigned char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        errno = 0;
+        unsigned long word = (unsigned long)ptrace(PTRACE_PEEKDATA, pid,
+                                                    (void *)(addr + off), 0);
+        if (errno != 0) return -1;
+        size_t chunk = sizeof word;
+        if (chunk > n - off) chunk = n - off;
+        memcpy(buf + off, &word, chunk);
+        off += chunk;
+    }
+    return 0;
+}
+
+static int poke_bytes(pid_t pid, unsigned long addr, const unsigned char *buf, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        unsigned long word = 0;
+        size_t chunk = sizeof word;
+        if (chunk > n - off) chunk = n - off;
+        if (chunk != sizeof word) {
+            errno = 0;
+            word = (unsigned long)ptrace(PTRACE_PEEKDATA, pid, (void *)(addr + off), 0);
+            if (errno != 0) return -1;
+        }
+        memcpy(&word, buf + off, chunk);
+        if (ptrace(PTRACE_POKEDATA, pid, (void *)(addr + off), (void *)word) != 0)
+            return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int trace_stop(pid_t pid) {
+    for (int spins = 0; spins < 2000; spins++) {
+        int status = 0;
+        pid_t got = waitpid(pid, &status, __WALL | WNOHANG);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) { usleep(1000); continue; }
+        return WIFSTOPPED(status) ? 0 : -1;
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static int first_exec_addr(pid_t pid, unsigned long *addr) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/maps", (int)pid);
+    FILE *file = fopen(path, "r");
+    if (!file) return -1;
+    char line[256];
+    int found = 0;
+    while (fgets(line, sizeof line, file)) {
+        unsigned long start = 0, end = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) != 3) continue;
+        if (perms[0] == 'r' && perms[2] == 'x' && end > start + 4096) {
+            *addr = start + 256;
+            found = 1;
+            break;
+        }
+    }
+    fclose(file);
+    return found ? 0 : -1;
+}
+
+static int run_close_stub(pid_t pid, const struct user_pt_regs *saved,
+                          unsigned long code, int fd, long *rax_out) {
+    static const unsigned char stub[8] = {
+        0x01, 0x00, 0x00, 0xd4, /* svc #0 */
+        0x00, 0x00, 0x20, 0xd4  /* brk #0 */
+    };
+    unsigned char backup[sizeof stub];
+    if (peek_bytes(pid, code, backup, sizeof backup) != 0) return -1;
+    if (poke_bytes(pid, code, stub, sizeof stub) != 0) return -1;
+    struct user_pt_regs regs = *saved;
+    regs.pc = code;
+    regs.regs[8] = 57; /* __NR_close */
+    regs.regs[0] = (uint64_t)(uint32_t)fd;
+    int rc = -1;
+    if (set_arm64_regs(pid, &regs) == 0 &&
+        ptrace(PTRACE_CONT, pid, 0, 0) == 0 && trace_stop(pid) == 0) {
+        struct user_pt_regs after;
+        if (get_arm64_regs(pid, &after) == 0) {
+            *rax_out = (long)after.regs[0];
+            rc = 0;
+        }
+    }
+    if (poke_bytes(pid, code, backup, sizeof backup) != 0) rc = -1;
+    return rc;
+}
+
+static int run_arm64_syscall(pid_t pid, const struct user_pt_regs *saved,
+                             unsigned long code, uint64_t nr,
+                             uint64_t a0, uint64_t a1, uint64_t a2,
+                             uint64_t a3, uint64_t a4, long *result) {
+    struct user_pt_regs regs = *saved;
+    regs.pc = code;
+    regs.regs[8] = nr;
+    regs.regs[0] = a0;
+    regs.regs[1] = a1;
+    regs.regs[2] = a2;
+    regs.regs[3] = a3;
+    regs.regs[4] = a4;
+    if (set_arm64_regs(pid, &regs) != 0 ||
+        ptrace(PTRACE_CONT, pid, 0, 0) != 0 || trace_stop(pid) != 0)
+        return -1;
+    struct user_pt_regs after;
+    if (get_arm64_regs(pid, &after) != 0) return -1;
+    *result = (long)after.regs[0];
+    return 0;
+}
+
+static int inject_blindfold(pid_t pid, const struct user_pt_regs *saved,
+                            unsigned long code) {
+    unsigned long data = saved->sp & ~15UL;
+    if (data < 2048) return -1;
+    data -= 1024;
+    struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } filt[] = {
+        {0x20, 0, 0, 4},
+        {0x15, 1, 0, 0xc00000b7u}, /* AUDIT_ARCH_AARCH64 */
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x20, 0, 0, 0},
+        {0x15, 12, 0, 434},        /* pidfd_open */
+        {0x15, 11, 0, 438},        /* pidfd_getfd */
+        {0x15, 4, 0, 129},         /* kill */
+        {0x15, 3, 0, 130},         /* tkill */
+        {0x15, 2, 0, 424},         /* pidfd_send_signal */
+        {0x15, 4, 0, 131},         /* tgkill */
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x20, 0, 0, 24},
+        {0x15, 4, 0, 0},
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x20, 0, 0, 32},
+        {0x15, 1, 0, 0},
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x06, 0, 0, 0x00050003u}, /* ERRNO(ESRCH) */
+    };
+    if (poke_bytes(pid, data, (const unsigned char *)filt, sizeof filt) != 0)
+        return -1;
+    unsigned char rawp[16];
+    memset(rawp, 0, sizeof rawp);
+    unsigned short len = (unsigned short)(sizeof filt / sizeof filt[0]);
+    unsigned long filt_addr = data;
+    memcpy(rawp, &len, sizeof len);
+    memcpy(rawp + 8, &filt_addr, sizeof filt_addr);
+    if (poke_bytes(pid, data + 160, rawp, sizeof rawp) != 0) return -1;
+
+    static const unsigned char stub[8] = {
+        0x01, 0x00, 0x00, 0xd4, /* svc #0 */
+        0x00, 0x00, 0x20, 0xd4  /* brk #0 */
+    };
+    unsigned char backup[sizeof stub];
+    if (peek_bytes(pid, code, backup, sizeof backup) != 0) return -1;
+    if (poke_bytes(pid, code, stub, sizeof stub) != 0) return -1;
+    long result = -1;
+    int rc = -1;
+    /* PR_SET_NO_NEW_PRIVS must succeed before PR_SET_SECCOMP. */
+    if (run_arm64_syscall(pid, saved, code, 167, PR_SET_NO_NEW_PRIVS,
+                          1, 0, 0, 0, &result) == 0 && result == 0 &&
+        run_arm64_syscall(pid, saved, code, 167, PR_SET_SECCOMP,
+                          2, data + 160, 0, 0, &result) == 0 && result == 0)
+        rc = 0;
+    if (poke_bytes(pid, code, backup, sizeof backup) != 0) rc = -1;
+    if (rc != 0)
+        fprintf(stderr, "arcum-seal: arm64 blindfold inject pid %d x0 %ld\n", (int)pid, result);
+    return rc;
+}
+
+static int blindfold_existing_tasks(void) {
+    DIR *proc = opendir("/proc");
+    if (!proc) return -1;
+    pid_t self = getpid();
+    int nblind = 0;
+    struct dirent *ent;
+    while ((ent = readdir(proc)) != NULL) {
+        char *end = NULL;
+        long pidv = strtol(ent->d_name, &end, 10);
+        if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
+        pid_t pid = (pid_t)pidv;
+        if (pid == self) continue;
+        char exe[64], tmp[4];
+        snprintf(exe, sizeof exe, "/proc/%d/exe", (int)pid);
+        if (readlink(exe, tmp, sizeof tmp) < 0) continue;
+        if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0 ||
+            ptrace(PTRACE_INTERRUPT, pid, 0, 0) != 0 || trace_stop(pid) != 0) {
+            fprintf(stderr, "arcum-seal: arm64 blindfold stop %d: %s\n", (int)pid, strerror(errno));
+            ptrace(PTRACE_DETACH, pid, 0, 0);
+            closedir(proc);
+            return -1;
+        }
+        struct user_pt_regs saved;
+        unsigned long site = 0;
+        int rc = get_arm64_regs(pid, &saved) == 0 &&
+                 first_exec_addr(pid, &site) == 0 && inject_blindfold(pid, &saved, site) == 0 ? 0 : -1;
+        if (rc == 0 && set_arm64_regs(pid, &saved) != 0) rc = -1;
+        if (ptrace(PTRACE_DETACH, pid, 0, 0) != 0) rc = -1;
+        if (rc != 0) { closedir(proc); return -1; }
+        nblind++;
+    }
+    closedir(proc);
+    fprintf(stderr, "arcum-seal: arm64 blindfolded %d existing task(s)\n", nblind);
+    return 0;
+}
+
+static int collect_bpf_fds(pid_t pid, int *fds, int max, int *out_n) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/fd", (int)pid);
+    DIR *dir = opendir(path);
+    if (!dir) return 0;
+    int n = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        char *end = NULL;
+        long fd = strtol(ent->d_name, &end, 10);
+        if (!end || *end || fd < 0 || fd > INT_MAX) continue;
+        char linkpath[80], target[80];
+        snprintf(linkpath, sizeof linkpath, "/proc/%d/fd/%ld", (int)pid, fd);
+        ssize_t got = readlink(linkpath, target, sizeof target - 1);
+        if (got < 0) continue;
+        target[got] = 0;
+        if (!strstr(target, "bpf-link") && !strstr(target, "bpf_link")) continue;
+        if (n >= max) { closedir(dir); return -1; }
+        fds[n++] = (int)fd;
+    }
+    closedir(dir);
+    *out_n = n;
+    return 0;
+}
+
+static int revoke_foreign_bpf_links(void) {
+    DIR *proc = opendir("/proc");
+    if (!proc) return -1;
+    pid_t self = getpid();
+    int revoked = 0;
+    struct dirent *ent;
+    while ((ent = readdir(proc)) != NULL) {
+        char *end = NULL;
+        long pidv = strtol(ent->d_name, &end, 10);
+        if (!end || *end || pidv <= 0 || pidv > INT_MAX) continue;
+        pid_t pid = (pid_t)pidv;
+        if (pid == self || is_protected_pid(pid)) continue;
+        int fds[16], n = 0;
+        if (collect_bpf_fds(pid, fds, 16, &n) != 0) { closedir(proc); return -1; }
+        if (n == 0) continue;
+        if (ptrace(PTRACE_SEIZE, pid, 0, 0) != 0 ||
+            ptrace(PTRACE_INTERRUPT, pid, 0, 0) != 0 || trace_stop(pid) != 0) {
+            fprintf(stderr, "arcum-seal: arm64 cannot stop pid %d: %s\n", (int)pid, strerror(errno));
+            ptrace(PTRACE_DETACH, pid, 0, 0);
+            closedir(proc);
+            return -1;
+        }
+        struct user_pt_regs saved;
+        unsigned long code = 0;
+        int rc = get_arm64_regs(pid, &saved) == 0 && first_exec_addr(pid, &code) == 0 ? 0 : -1;
+        for (int i = 0; rc == 0 && i < n; i++) {
+            long result = -1;
+            if (run_close_stub(pid, &saved, code, fds[i], &result) != 0 || result != 0) {
+                fprintf(stderr, "arcum-seal: arm64 remote close pid %d fd %d x0 %ld\n",
+                        (int)pid, fds[i], result);
+                rc = -1;
+            } else revoked++;
+        }
+        if (rc == 0 && set_arm64_regs(pid, &saved) != 0) rc = -1;
+        if (ptrace(PTRACE_DETACH, pid, 0, 0) != 0) rc = -1;
+        if (rc != 0) { closedir(proc); return -1; }
+    }
+    closedir(proc);
+    fprintf(stderr, "arcum-seal: arm64 revoked %d foreign bpf-link fd(s)\n", revoked);
+    return 0;
+}
+
+static int install_pidfd_blindfold(void) {
+    struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } f[] = {
+        {0x20, 0, 0, 4},
+        {0x15, 1, 0, 0xc00000b7u},
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x20, 0, 0, 0},
+        {0x15, 12, 0, 434},
+        {0x15, 11, 0, 438},
+        {0x15, 4, 0, 129},
+        {0x15, 3, 0, 130},
+        {0x15, 2, 0, 424},
+        {0x15, 4, 0, 131},
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x20, 0, 0, 24},
+        {0x15, 4, 0, 0},
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x20, 0, 0, 32},
+        {0x15, 1, 0, 0},
+        {0x06, 0, 0, 0x7fff0000u},
+        {0x06, 0, 0, 0x00050003u},
+    };
+    struct { unsigned short len; void *filter; } prog = {
+        .len = (unsigned short)(sizeof f / sizeof f[0]), .filter = f
+    };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        fprintf(stderr, "arcum-seal: arm64 no_new_privs: %s\n", strerror(errno));
+        return -1;
+    }
+    if (prctl(PR_SET_SECCOMP, 2, &prog) != 0) {
+        fprintf(stderr, "arcum-seal: arm64 pidfd blindfold: %s\n", strerror(errno));
+        return -1;
+    }
+    fprintf(stderr, "arcum-seal: arm64 pidfd and signal-0 blindfold installed\n");
+    return 0;
+}
+
+#else
+/* Unsupported architectures must fail closed rather than skip blindfolding. */
+static int install_pidfd_blindfold(void) { errno = ENOTSUP; return -1; }
+static int blindfold_existing_tasks(void) { errno = ENOTSUP; return -1; }
+static int revoke_foreign_bpf_links(void) { errno = ENOTSUP; return -1; }
+#endif
+
 int arcum_seal_arm(void) {
-    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_nowned != SEAL_LINK_COUNT ||
-        g_ptrace_link < 0 || g_kill_link < 0 || g_last_protected_pid <= 0) {
+    uint64_t current_owner;
+    if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_owner_tid_fd < 0 ||
+        g_nowned != SEAL_LINK_COUNT ||
+        g_ptrace_link < 0 || g_kill_link < 0 || g_protected_count == 0 ||
+        g_supervisor_authorized_count != g_protected_count) {
         fprintf(stderr, "arcum-seal: arm refused: links/maps missing\n");
         return -1;
+    }
+    if (current_pid_tgid(&current_owner) != 0 || current_owner != g_owner_pid_tgid) {
+        errno = EPERM;
+        fprintf(stderr, "arcum-seal: arm must run on the original owner thread\n");
+        return -1;
+    }
+    const uint32_t sealed_key = 0, one = 1;
+    uint8_t pid_val = 0;
+    uint32_t sealed_val = 0;
+    /* Verify every enrolled member before installing seccomp blindfolds:
+     * the owner still needs pidfd_send_signal(0) for this preflight. */
+    for (size_t i = 0; i < g_protected_count; i++) {
+        uint32_t pid_key = (uint32_t)g_protected_pids[i];
+        pid_val = 0;
+        if (pidfd_alive(g_protected_pidfds[i]) != 0 ||
+            bpf_map_lookup(g_pids_fd, &pid_key, &pid_val) != 0 || pid_val != 1) {
+            fprintf(stderr, "arcum-seal: group member %zu failed pidfd/map preflight\n", i);
+            return -1;
+        }
     }
     /* Revoke pre-held link fds and blind pidfd_open before sealed=1.
      * A failure here leaves the flag at 0. */
     if (revoke_foreign_bpf_links() != 0) return -1;
     if (blindfold_existing_tasks() != 0) return -1;
-    if (install_pidfd_blindfold() != 0) return -1;
-    const uint32_t sealed_key = 0, one = 1;
-    const uint32_t pid_key = (uint32_t)g_last_protected_pid;
-    uint8_t pid_val = 0;
-    uint32_t sealed_val = 0;
-
-    /* The protected PID set is complete before publishing sealed=1.
-     * User-space map updates must become impossible before key release. */
-    if (bpf_map_lookup(g_pids_fd, &pid_key, &pid_val) != 0 ||
-        pid_val != 1) {
-        fprintf(stderr, "arcum-seal: missing protected target pid\n");
-        return -1;
+    for (size_t i = 0; i < g_protected_count; i++) {
+        if (pidfd_alive(g_protected_pidfds[i]) != 0) {
+            fprintf(stderr, "arcum-seal: group member %zu exited during arm preflight\n", i);
+            return -1;
+        }
     }
+    if (install_pidfd_blindfold() != 0) return -1;
     if (bpf_map_freeze(g_pids_fd) != 0) {
         fprintf(stderr, "arcum-seal: freeze pids map: %s\n", strerror(errno));
         return -1;
     }
-    if (bpf_map_update(g_pids_fd, &pid_key, &pid_val, 0) == 0 ||
-        errno != EPERM) {
-        fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
+    if (bpf_map_freeze(g_task_storage_fd) != 0 ||
+        bpf_map_freeze(g_group_budget_fd) != 0 ||
+        bpf_map_freeze(g_exec_allow_fd) != 0) {
+        fprintf(stderr, "arcum-seal: freeze TASK_STORAGE/group budget: %s\\n",
+                strerror(errno));
         return -1;
+    }
+    {
+        uint32_t probe_key = (uint32_t)g_protected_pids[0];
+        uint8_t probe_value = 1;
+        if (bpf_map_update(g_pids_fd, &probe_key, &probe_value, 0) == 0 ||
+            errno != EPERM) {
+            fprintf(stderr, "arcum-seal: pids map was not sealed against updates\n");
+            return -1;
+        }
+    }
+
+    {
+        struct seal_exec_key forbidden_key = { .device = UINT64_MAX, .inode = UINT64_MAX };
+        struct arcum_exec_measurement forbidden_measurement;
+        memset(&forbidden_measurement, 0, sizeof forbidden_measurement);
+        errno = 0;
+        if (bpf_map_update(g_exec_allow_fd, &forbidden_key,
+                           &forbidden_measurement, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "arcum-seal: measured-exec map accepted user update after freeze\\n");
+            return -1;
+        }
+    }
+
+    {
+        struct seal_task_record forbidden = {
+            .group_id = g_task_group_id,
+            .generation = g_task_group_generation,
+            .role = SEAL_TASK_ROLE_SUPERVISOR,
+            .lifecycle_state = SEAL_TASK_LIFECYCLE_ACTIVE,
+            .spawn_permit = 1,
+            .policy_id = g_task_policy_id,
+            .lease_cookie = UINT64_C(1),
+        };
+        int pidfd_key = g_protected_pidfds[0];
+        errno = 0;
+        if (bpf_map_update(g_task_storage_fd, &pidfd_key, &forbidden, 0) == 0 ||
+            errno != EPERM) {
+            fprintf(stderr, "arcum-seal: frozen TASK_STORAGE accepted user update\\n");
+            return -1;
+        }
+        struct seal_group_budget_record budget = {
+            .generation = g_task_group_generation,
+            .policy_id = g_task_policy_id,
+            .remaining = SEAL_TASK_GROUP_DEFAULT_BUDGET,
+        };
+        errno = 0;
+        if (bpf_map_update(g_group_budget_fd, &g_task_group_id, &budget, 0) == 0 ||
+            errno != EPERM) {
+            fprintf(stderr, "arcum-seal: frozen group budget accepted user update\\n");
+            return -1;
+        }
     }
 
     if (bpf_map_freeze(g_owner_fd) != 0) {
@@ -1591,6 +3130,18 @@ int arcum_seal_arm(void) {
         uint32_t owner = (uint32_t)getpid();
         if (bpf_map_update(g_owner_fd, &key, &owner, 0) == 0 || errno != EPERM) {
             fprintf(stderr, "arcum-seal: owner map was not sealed against updates\n");
+            return -1;
+        }
+    }
+    if (bpf_map_freeze(g_owner_tid_fd) != 0) {
+        fprintf(stderr, "arcum-seal: freeze owner pid_tgid map: %s\n", strerror(errno));
+        return -1;
+    }
+    {
+        const uint32_t key = 0;
+        uint64_t owner = current_owner;
+        if (bpf_map_update(g_owner_tid_fd, &key, &owner, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "arcum-seal: owner pid_tgid map was not sealed against updates\n");
             return -1;
         }
     }
@@ -1738,29 +3289,72 @@ int arcum_seal_test_replace_ptrace(void) {
 }
 #endif
 
-/* Sealed-flag misses must land on allow. A later null-map miss may
- * land on deny. Nothing else is a legal conditional target. */
-static int jumps_land_on_allow(const struct bpf_raw_insn *ins, int n) {
-    int allow = -1, deny = -1, jumps = 0, early = 0;
-    for (int i = 0; i < n; i++) {
-        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 && ins[i].imm == 0)
-            allow = i;
-        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
-            (ins[i].imm == -1 || ins[i].imm == -ESRCH))
-            deny = i;
+static int task_guard_jumps_valid(const struct bpf_raw_insn *ins, int n) {
+    int allow=-1,deny=-1,storage_helper=0,exits=0;
+    if(!ins || n<30 || n>48) return -1;
+    for(int i=0;i<n;i++) {
+        if(ins[i].code==0xb7 && (ins[i].regs&0x0f)==R0 && ins[i].imm==0) allow=i;
+        if(ins[i].code==0xb7 && (ins[i].regs&0x0f)==R0 &&
+           (ins[i].imm==-EPERM || ins[i].imm==-ESRCH)) deny=i;
+        if(ins[i].code==0x85 && ins[i].imm==BPF_FUNC_task_storage_get) storage_helper++;
+        if(ins[i].code==0x95) exits++;
+        if(ins[i].code==0x15 || ins[i].code==0x55 ||
+           ins[i].code==0x1d || ins[i].code==0x5d || ins[i].code==0x05) {
+            int target=i+1+ins[i].off;
+            if(target<0 || target>=n || ins[target].code==0) {
+                fprintf(stderr,"taskguard invalid jump at=%d target=%d code=0x%x n=%d\\n",
+                        i,target,target>=0&&target<n?ins[target].code:0,n);
+                return -1;
+            }
+        }
     }
-    if (allow < 0 || deny < 0) return -1;
-    if (allow + 1 >= n || ins[allow + 1].code != 0x95) return -1;
-    if (deny + 1 >= n || ins[deny + 1].code != 0x95) return -1;
-    for (int i = 0; i < n; i++) {
-        if (ins[i].code != 0x15 && ins[i].code != 0x55) continue;
-        int target = i + 1 + ins[i].off;
-        if (target != allow && target != deny) return -1;
-        if (jumps < 2 && target != allow) return -1;
-        jumps++;
-        if (jumps <= 2) early++;
+    if(allow<0 || deny<0 || allow+1>=n || deny+1>=n ||
+       ins[allow+1].code!=0x95 || ins[deny+1].code!=0x95 ||
+       storage_helper!=1 || exits!=2) {
+        fprintf(stderr,"taskguard shape allow=%d deny=%d storage=%d exits=%d n=%d nextA=0x%x nextD=0x%x\\n",
+                allow,deny,storage_helper,exits,n,
+                allow+1<n?ins[allow+1].code:0,deny+1<n?ins[deny+1].code:0);
+        return -1;
     }
-    return (jumps == 4 && early == 2) ? 0 : -1;
+    return 0;
+}
+
+static int kill_jumps_valid(const struct bpf_raw_insn *ins, int n) {
+    int allow=-1,deny=-1,storage_helper=0,current_helper=0,map_lookup=0;
+    int conditional=0,unconditional=0,exits=0;
+    if(!ins || n<40 || n>80) return -1;
+    for(int i=0;i<n;i++) {
+        if(ins[i].code==0xb7 && (ins[i].regs&0x0f)==R0 && ins[i].imm==0)
+            allow=i;
+        if(ins[i].code==0xb7 && (ins[i].regs&0x0f)==R0 && ins[i].imm==-EPERM)
+            deny=i;
+        if(ins[i].code==0x85) {
+            if(ins[i].imm==BPF_FUNC_task_storage_get) storage_helper++;
+            if(ins[i].imm==BPF_FUNC_get_current_pid_tgid) current_helper++;
+            if(ins[i].imm==BPF_FUNC_map_lookup_elem) map_lookup++;
+        }
+        if(ins[i].code==0x95) exits++;
+        if(ins[i].code==0x15 || ins[i].code==0x55 ||
+           ins[i].code==0x1d || ins[i].code==0x5d || ins[i].code==0x05) {
+            int target=i+1+ins[i].off;
+            if(target<0 || target>=n || ins[target].code==0) {
+                fprintf(stderr,"kill-jumps invalid target at=%d target=%d code=0x%x\n",
+                        i,target,target>=0&&target<n?ins[target].code:0);
+                return -1;
+            }
+            if(ins[i].code==0x05) unconditional++;
+            else conditional++;
+        }
+    }
+    if(allow<0 || deny<0 || allow+1>=n || deny+1>=n ||
+       ins[allow+1].code!=0x95 || ins[deny+1].code!=0x95 ||
+       storage_helper!=1 || current_helper<2 || map_lookup<3 || exits!=2 ||
+       conditional<8 || unconditional<2) {
+        fprintf(stderr,"kill-jumps shape mismatch allow=%d deny=%d storage=%d current=%d map=%d conditional=%d unconditional=%d exits=%d n=%d\n",
+                allow,deny,storage_helper,current_helper,map_lookup,conditional,unconditional,exits,n);
+        return -1;
+    }
+    return 0;
 }
 
 static void btf_put_u32(unsigned char *p, size_t *n, uint32_t v) {
@@ -1958,14 +3552,103 @@ static int build_sealed_socket(struct bpf_raw_insn *out, int map_fd) {
     return n;
 }
 
+static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
+    int allow = -1, deny_entry = -1, deny_return = -1;
+    int storage_helper = 0, current_helper = 0;
+    int map_lookup = 0, conditional = 0, exits = 0, verity_mask = 0;
+    int role_branch = 0;
+    if (!ins || n < 40 || n > 192) return -1;
+
+    /* First discover terminal return labels and helper inventory. */
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
+            ins[i].imm == 0) allow = i;
+        if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
+            ins[i].imm == -EPERM) deny_return = i;
+        if (ins[i].code == 0x85) {
+            if (ins[i].imm == BPF_FUNC_task_storage_get) storage_helper++;
+            if (ins[i].imm == BPF_FUNC_get_current_task_btf) current_helper++;
+            if (ins[i].imm == BPF_FUNC_map_lookup_elem) map_lookup++;
+        }
+        if (ins[i].code == 0x95) exits++;
+        if (ins[i].code == 0x57 && ins[i].imm == (1 << 16)) verity_mask++;
+        if (ins[i].code == 0x15 || ins[i].code == 0x55 ||
+            ins[i].code == 0x1d || ins[i].code == 0x5d)
+            conditional++;
+    }
+    /* The deny edge lands at the beginning of the diagnostic block, not at
+     * its final -EPERM return. Keep those two labels distinct: treating the
+     * return instruction as the deny entry falsely rejected every correctly
+     * patched DENY_JUMP after the diagnostic block was added. */
+    deny_entry = allow >= 0 ? allow + 2 : -1;
+    if (allow < 0 || deny_return < 0 || allow + 1 >= n ||
+        deny_entry < 0 || deny_entry + 11 >= n ||
+        deny_return != deny_entry + 10 ||
+        ins[allow + 1].code != 0x95 ||
+        ins[deny_entry].code != 0xb4 ||
+        (ins[deny_entry].regs & 0x0f) != R0 ||
+        ins[deny_entry].imm != 0 ||
+        ins[deny_entry + 1].code != 0x63 ||
+        ins[deny_entry + 9].code != 0x85 ||
+        ins[deny_entry + 9].imm != 2 ||
+        ins[deny_return].code != 0xb7 ||
+        ins[deny_return].imm != -EPERM ||
+        ins[deny_return + 1].code != 0x95 ||
+        storage_helper != 1 || current_helper != 1 || map_lookup != 3 ||
+        exits != 2 || verity_mask != 1 || conditional < 18) {
+        fprintf(stderr,
+                "bprm selfcheck shape allow=%d deny_entry=%d deny_return=%d storage=%d current=%d map=%d exits=%d verity=%d conditional=%d n=%d\n",
+                allow, deny_entry, deny_return, storage_helper, current_helper,
+                map_lookup, exits, verity_mask, conditional, n);
+        if (deny_entry >= 0 && deny_entry + 11 < n)
+            fprintf(stderr,
+                "bprm deny block: e0=%02x/%d/%d e1=%02x e9=%02x/%d e10=%02x/%d e11=%02x allow_exit=%02x ret_exit=%02x\n",
+                ins[deny_entry].code, ins[deny_entry].regs & 0x0f,
+                ins[deny_entry].imm, ins[deny_entry+1].code,
+                ins[deny_entry+9].code, ins[deny_entry+9].imm,
+                ins[deny_entry+10].code, ins[deny_entry+10].imm,
+                ins[deny_entry+11].code, ins[allow+1].code,
+                ins[deny_return+1].code);
+        return -1;
+    }
+
+    /* Then validate all conditional edges against the now-known labels. */
+    for (int i = 0; i < n; i++) {
+        if (ins[i].code != 0x15 && ins[i].code != 0x55 &&
+            ins[i].code != 0x1d && ins[i].code != 0x5d)
+            continue;
+        int target = i + 1 + ins[i].off;
+        if (target == allow || target == deny_entry) continue;
+        if (ins[i].code == 0x15 &&
+            ins[i].imm == SEAL_TASK_ROLE_SUPERVISOR &&
+            target == i + 3) {
+            role_branch++;
+            continue;
+        }
+        fprintf(stderr,
+                "bprm selfcheck unexpected branch i=%d code=0x%x dst=%d imm=%d off=%d target=%d allow=%d deny=%d\n",
+                i, ins[i].code, ins[i].regs & 0x0f, ins[i].imm,
+                ins[i].off, target, allow, deny_entry);
+        return -1;
+    }
+    return role_branch == 1 ? 0 : -1;
+}
+
 int arcum_seal_selfcheck(void) {
-    struct bpf_raw_insn ins[48];
-    int n = build_ptrace_prog(ins, 48, 3, 4, 5, 64);
-    int nk = build_kill_prog(ins, 48, 3, 4, 5, 64);
-    int jumps_ok = n > 0 && nk == n && jumps_land_on_allow(ins, n) == 0;
-    int np = build_ptrace_prog(ins, 48, 3, 4, 5, 64);
-    int jumps_ptrace = np > 0 && jumps_land_on_allow(ins, np) == 0;
-    jumps_ok = jumps_ok && jumps_ptrace;
+    struct bpf_raw_insn ins[192];
+    int np = build_ptrace_prog(ins, 48, 3, 4, 5, 7, 64);
+    int jumps_ptrace = np > 0 && task_guard_jumps_valid(ins, np) == 0;
+    int task_alloc_n = build_task_alloc_prog(ins, 128, 7, 8);
+    int task_alloc_ok = task_alloc_n > 0;
+    int nk = build_kill_prog(ins, 80, 3, 4, 5, 7, 6, 64);
+    int jumps_kill = nk > 0 && kill_jumps_valid(ins, nk) == 0;
+    int nb = build_bprm_exec_deny(ins, 192, 3, 7, 8, 9, 10,
+                                  64, 32, 40, 16, 64, 80, 0, 24, 4);
+    int jumps_bprm = nb > 0 && bprm_exec_jumps_valid(ins, nb) == 0;
+    int jumps_ok = jumps_ptrace && jumps_kill && task_alloc_ok && jumps_bprm;
+    fprintf(stderr, "arcum-seal: flow selfcheck taskguard=%d n=%d taskalloc=%d n=%d kill=%d n=%d bprm=%d n=%d\\n",
+            jumps_ptrace, np, task_alloc_ok, task_alloc_n, jumps_kill, nk,
+            jumps_bprm, nb);
 
     int tgid_off = -1, ptrace_id = -1, kill_id = -1, kflag_off = -1;
     int btf_ok = selfcheck_btf(&tgid_off, &ptrace_id, &kill_id, &kflag_off) == 0;
@@ -2038,3 +3721,86 @@ int arcum_seal_selfcheck(void) {
     if (!jumps_ok || !btf_ok || !socket_ok || !ran) return -1;
     return 0;
 }
+
+
+#ifdef ARCUM_LINK_TESTING
+/* Disposable-guest-only setup for exercising the real production BPF
+ * command hook in isolation. It does not attach the other Zero hooks and
+ * must never be called on the ordinary host. */
+int arcum_seal_test_init_command_guard(void) {
+    struct btf_blob btf;
+    uint64_t owner;
+    if (g_sealed_fd >= 0 || g_owner_tid_fd >= 0) { errno = EALREADY; return -1; }
+    if (ensure_bpffs() != 0) return -1;
+    if (mkdir("/sys/fs/bpf/arcum", 0700) != 0 && errno != EEXIST) return -1;
+    if (btf_load(&btf) != 0) return -1;
+    int btf_id = btf_find_func(&btf, "bpf_lsm_bpf");
+    btf_free(&btf);
+    if (btf_id < 0) { errno = ENOENT; return -1; }
+    g_sealed_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4, 1, BPF_F_RDONLY_PROG);
+    if (g_sealed_fd < 0) return -1;
+    g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG);
+    if (g_owner_tid_fd < 0) return -1;
+    if (current_pid_tgid(&owner) != 0) return -1;
+    g_owner_pid_tgid = owner;
+    const uint32_t key = 0;
+    if (bpf_map_update(g_owner_tid_fd, &key, &owner, 0) != 0) return -1;
+    if (attach_sealed_hook(btf_id, "arcum_bpf_policy_test", "deny-bpf-policy-test", 1) != 0)
+        return -1;
+    return 0;
+}
+
+/* Disposable-guest-only activation for exercising the real production BPF
+ * command hook. It deliberately does not perform existing-task blindfolding
+ * or claim a complete Zero seal. Never call this on the ordinary host. */
+int arcum_seal_test_copy_owned_link_fds(int *out, int max) {
+    if (!out || max < g_nowned) { errno = EINVAL; return -1; }
+    for (int i = 0; i < g_nowned; i++) out[i] = g_owned_links[i];
+    return g_nowned;
+}
+
+int arcum_seal_test_exec_denial_stage(uint32_t *stage) {
+    const uint32_t key = 0;
+    struct seal_exec_diag_record diagnostic;
+    if (!stage || g_exec_diag_fd < 0) { errno = EINVAL; return -1; }
+    memset(&diagnostic, 0, sizeof diagnostic);
+    if (bpf_map_lookup(g_exec_diag_fd, &key, &diagnostic) != 0)
+        return -1;
+    *stage = diagnostic.stage;
+    fprintf(stderr,
+            "arcum-seal: measured-exec deny diagnostic stage=%u actual=%llu expected=%llu\\n",
+            diagnostic.stage, (unsigned long long)diagnostic.actual,
+            (unsigned long long)diagnostic.expected);
+    memset(&diagnostic, 0, sizeof diagnostic);
+    return 0;
+}
+
+int arcum_seal_test_read_sealed(uint32_t *value) {
+    const uint32_t key = 0;
+    if (!value || g_sealed_fd < 0) { errno = EINVAL; return -1; }
+    return bpf_map_lookup(g_sealed_fd, &key, value);
+}
+
+int arcum_seal_test_activate_command_guard(void) {
+    const uint32_t key = 0, one = 1;
+    uint64_t owner;
+    if (g_sealed_fd < 0 || g_owner_tid_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (current_pid_tgid(&owner) != 0 || owner != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (bpf_map_freeze(g_owner_tid_fd) != 0) return -1;
+    if (g_owner_fd >= 0 && bpf_map_freeze(g_owner_fd) != 0) return -1;
+    if (g_pids_fd >= 0 && bpf_map_freeze(g_pids_fd) != 0) return -1;
+    if (bpf_map_update(g_owner_tid_fd, &key, &owner, 0) == 0 || errno != EPERM) {
+        errno = EPROTO;
+        return -1;
+    }
+    if (bpf_map_update(g_sealed_fd, &key, &one, 0) != 0) return -1;
+    if (bpf_map_freeze(g_sealed_fd) != 0) return -1;
+    return 0;
+}
+#endif

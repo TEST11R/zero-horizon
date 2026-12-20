@@ -1586,3 +1586,89 @@ fn exact_manifest_fingerprint_is_stable_and_fenced_across_same_version_replaceme
     );
     assert_ne!(current.manifest_fingerprint, enrolled.manifest_fingerprint);
 }
+
+#[test]
+fn shared_dependency_respects_the_longest_path_depth() {
+    fn scenario(prefix: usize, shallow_first: bool) -> (PlanState, Selection, usize) {
+        let (mut verifier, mut manifest) = fixture();
+        manifest.client.id = ClientId::new("fixture.planner").unwrap();
+        verifier.0.client = manifest.client.id.clone();
+        let root = requirement("depth.root", true);
+        let shared = requirement(
+            if shallow_first {
+                "depth.a-shared"
+            } else {
+                "depth.zz-shared"
+            },
+            true,
+        );
+        let leaf = requirement("depth.leaf", true);
+        let prefix_nodes: Vec<_> = (1..=prefix)
+            .map(|index| requirement(&format!("depth.z{index:02}"), true))
+            .collect();
+        manifest.requirements = vec![root.clone()];
+        let mut catalogues = Catalogues::default();
+        let tenant = &verifier.0.tenant;
+        let mut install_node = |node: &Requirement, dependencies: &[&Requirement]| {
+            catalogues
+                .register_capability(
+                    tenant,
+                    CapabilityDescriptor {
+                        id: node.capability.clone(),
+                        contract_version: version(),
+                        dependencies: dependencies
+                            .iter()
+                            .map(|dep| (dep.capability.clone(), dep.versions))
+                            .collect(),
+                    },
+                )
+                .unwrap();
+            catalogues
+                .register_provider(
+                    tenant,
+                    ProviderDescriptor {
+                        id: ProviderId::new(&format!("provider.{}", node.capability.as_str()))
+                            .unwrap(),
+                        implementation_version: version(),
+                        capability: node.capability.clone(),
+                        supports: node.versions,
+                    },
+                )
+                .unwrap();
+        };
+        install_node(&leaf, &[]);
+        install_node(&shared, &[&leaf]);
+        for (index, node) in prefix_nodes.iter().enumerate().rev() {
+            install_node(node, &[prefix_nodes.get(index + 1).unwrap_or(&shared)]);
+        }
+        // Both paths use the same contract, whatever edge sorts first.
+        install_node(&root, &[&shared, &prefix_nodes[0]]);
+        let mut apps = ApplicationClients::default();
+        apps.register(
+            &mut catalogues,
+            Some(&verifier),
+            b"fixture",
+            manifest.clone(),
+        )
+        .unwrap();
+        let plan = apps
+            .plan(&catalogues, Some(&verifier), b"fixture", &manifest)
+            .unwrap();
+        (
+            plan.state,
+            plan.selections[&root.capability].clone(),
+            plan.startup_order.len(),
+        )
+    }
+
+    for shallow_first in [true, false] {
+        let (state, result, count) = scenario(29, shallow_first);
+        assert_eq!(state, PlanState::NeedsBindings);
+        assert!(matches!(result, Selection::Candidate { .. }));
+        assert_eq!(count, 32);
+        assert_eq!(
+            scenario(30, shallow_first),
+            (PlanState::Blocked, Selection::DependencyLimit, 0)
+        );
+    }
+}

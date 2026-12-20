@@ -8,15 +8,16 @@ use crate::bindings::{
 };
 use crate::bootstrap::{
     AppVerifier, ApplicationClients, BootstrapError, ClientState, DeploymentView, Manifest, Plan,
-    PlanState, RegistrationView, RetirementReceipt,
+    PlanState, RegistrationView, RetirementReceipt, VerifiedApp,
 };
 use crate::contracts::{CapabilityId, OperationId, ProviderDescriptor, ProviderId, TenantId};
 use crate::native_host::{HostCapacity, HostUsage, NativeHost};
 use crate::registry::{Catalogues, RegistryError};
+use crate::tasks::NativeTaskJournal;
 use crate::tasks::{
-    Access, CapturedWindow, CheckedAdd, NativeCleanup, NativeQueue, NativeSnapshotResult,
-    SnapshotRead, Start, TaskAttempt, TaskError, TaskEvent, TaskProgress, TaskSnapshot, TaskState,
-    Ticket,
+    Access, CapturedWindow, CheckedAdd, ConfirmedRequestHistory, NativeCleanup, NativeQueue,
+    NativeSnapshotResult, RequestHistoryError, SnapshotRead, Start, TaskAttempt, TaskError,
+    TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -59,6 +60,15 @@ pub struct NativeCapturedExactSubmission<'a> {
     pub verified_file_identity: [u8; 32],
 }
 
+/// Typed checked addition for an installed app. The host resolves the
+/// resource and bounds the deadline before passing them to this interface.
+pub struct RecoveredCheckedAdd<'a> {
+    pub resource: &'a ResourceScope,
+    pub idempotency: NonZeroU64,
+    pub operands: CheckedAdd,
+    pub deadline: Instant,
+}
+
 pub struct LocalRuntime<'trust> {
     catalogues: Catalogues,
     clients: ApplicationClients,
@@ -66,6 +76,7 @@ pub struct LocalRuntime<'trust> {
     tasks: NativeQueue,
     verifier: &'trust dyn AppVerifier,
     authority: &'trust dyn OperationAuthority,
+    task_journal: Option<&'trust dyn NativeTaskJournal>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,10 +164,41 @@ impl PreparedResourceBindings {
     }
 }
 
+struct InstalledProof<'trust, 'app> {
+    verifier: &'trust dyn AppVerifier,
+    expected: &'app RegistrationView,
+}
+
+impl AppVerifier for InstalledProof<'_, '_> {
+    fn verify(&self, evidence: &[u8], manifest: &Manifest) -> Result<VerifiedApp, BootstrapError> {
+        let verified = self.verifier.verify(evidence, manifest)?;
+        if verified != self.expected.identity {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(verified)
+    }
+
+    fn installed_registration(
+        &self,
+        identity: &VerifiedApp,
+        manifest: &Manifest,
+    ) -> Result<RegistrationView, BootstrapError> {
+        if identity != &self.expected.identity {
+            return Err(BootstrapError::Denied);
+        }
+        let installed = self.verifier.installed_registration(identity, manifest)?;
+        if &installed != self.expected {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(installed)
+    }
+}
+
 pub struct LocalClient<'run, 'trust, 'app> {
     runtime: &'run mut LocalRuntime<'trust>,
     manifest: &'app Manifest,
     evidence: &'app [u8],
+    installed: Option<InstalledProof<'trust, 'app>>,
 }
 
 impl<'trust> LocalRuntime<'trust> {
@@ -190,13 +232,74 @@ impl<'trust> LocalRuntime<'trust> {
             tasks: NativeQueue::new(host, task_limit),
             verifier,
             authority,
+            task_journal: None,
         }
+    }
+
+    /// Trusted embedding only. Supply independently authenticated retained
+    /// idempotency keys for the exact app deployments, before exposing any
+    /// client. A known old request is denied, not re-created or returned.
+    /// An empty key set is not evidence of complete recovery, and this
+    /// constructor is not evidence that the host is ready to serve.
+    pub fn with_restored_requests(
+        verifier: &'trust dyn AppVerifier,
+        authority: &'trust dyn OperationAuthority,
+        host: NativeHost,
+        task_limit: NonZeroUsize,
+        histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+    ) -> Result<Self, RequestHistoryError> {
+        Ok(Self {
+            catalogues: Catalogues::default(),
+            clients: ApplicationClients::default(),
+            bindings: BindingManager::default(),
+            tasks: NativeQueue::with_restored_requests(host, task_limit, histories)?,
+            verifier,
+            authority,
+            task_journal: None,
+        })
+    }
+
+    /// Opt in before serving any app request. Every native start through
+    /// this composition needs an independent first-write journal decision.
+    /// Publish native results only after the terminal marker and a fresh
+    /// post-write authority check. Neither the supplied history
+    /// nor a journal acknowledgement establishes complete recovery.
+    pub fn with_recovered_task_journal(
+        verifier: &'trust dyn AppVerifier,
+        authority: &'trust dyn OperationAuthority,
+        host: NativeHost,
+        task_limit: NonZeroUsize,
+        histories: impl IntoIterator<Item = ConfirmedRequestHistory>,
+        journal: &'trust dyn NativeTaskJournal,
+    ) -> Result<Self, RequestHistoryError> {
+        let mut runtime =
+            Self::with_restored_requests(verifier, authority, host, task_limit, histories)?;
+        runtime.task_journal = Some(journal);
+        Ok(runtime)
     }
 
     /// Trusted embedding only: never export these mutable references as an
     /// app or provider capability.
     pub fn configure(&mut self) -> (&mut Catalogues, &mut BindingManager) {
         (&mut self.catalogues, &mut self.bindings)
+    }
+
+    /// Apply availability withdrawal only, after the trusted embedding
+    /// authenticated the peer and mapped its report to the exact current
+    /// staged provider/generation. No app, socket peer, or raw health frame
+    /// can select these coordinates. Healthy reports are no-ops, even
+    /// after a transient failure; only separate trusted observations may
+    /// restore availability. The boolean reports a change to availability,
+    /// not activation, qualification, or external process shutdown.
+    pub fn observe_reported_provider_status(
+        &mut self,
+        tenant: &TenantId,
+        provider: &ProviderId,
+        expected_generation: NonZeroU64,
+        health: crate::provider_wire::Health,
+    ) -> Result<bool, BindingError> {
+        self.bindings
+            .observe_reported_status(tenant, provider, expected_generation, health)
     }
 
     /// Record a trusted health/qualification observation for this exact
@@ -331,6 +434,31 @@ impl<'trust> LocalRuntime<'trust> {
         )
     }
 
+    /// Attach another independently verified installed app to this shared
+    /// recovered runtime. A missing or ambiguous history is rejected before
+    /// changing its catalogue; histories for other apps cannot satisfy it.
+    /// No operation grant or production readiness follows from attachment.
+    pub fn attach_recovered_installation(
+        &mut self,
+        evidence: &[u8],
+        manifest: Manifest,
+        expected: &RegistrationView,
+    ) -> Result<RegistrationView, BootstrapError> {
+        if !self.has_recovered_installation(expected) {
+            return Err(BootstrapError::AuthorityUnavailable);
+        }
+        self.attach_installed_client(evidence, manifest, expected)
+    }
+
+    pub(crate) fn has_recovered_installation(&self, expected: &RegistrationView) -> bool {
+        self.task_journal.is_some()
+            && self.tasks.has_unique_recovered_history(
+                &expected.identity.tenant,
+                &expected.identity.client,
+                expected.deployment_revision,
+            )
+    }
+
     /// Switch to a newer exact registration verified by the existing install
     /// authority, without restarting this runtime or affecting other apps.
     /// A transition grants no operation and closes no external dispatch.
@@ -396,7 +524,69 @@ impl<'trust> LocalRuntime<'trust> {
             runtime: self,
             manifest,
             evidence,
+            installed: None,
         })
+    }
+
+    /// Confirm this request's exact installed deployment against trusted
+    /// app proof and current installation readback. Local enrollment cannot
+    /// satisfy this boundary. This returns no reusable session or grant.
+    pub fn check_installed_deployment(
+        &self,
+        manifest: &Manifest,
+        evidence: &[u8],
+        expected: &RegistrationView,
+    ) -> Result<(), BootstrapError> {
+        let current = self.clients.installed_registration_only(
+            &self.catalogues,
+            Some(self.verifier),
+            evidence,
+            manifest,
+        )?;
+        if &current != expected {
+            return Err(BootstrapError::Denied);
+        }
+        Ok(())
+    }
+
+    /// Pin an authenticated request to an independently sourced installed
+    /// deployment. Every client operation still checks app proof, installed
+    /// revision, and applicable grants. This is not an authenticated transport.
+    pub fn client_for_installed_deployment<'run, 'app>(
+        &'run mut self,
+        manifest: &'app Manifest,
+        evidence: &'app [u8],
+        expected: &'app RegistrationView,
+    ) -> Result<LocalClient<'run, 'trust, 'app>, BootstrapError> {
+        self.check_installed_deployment(manifest, evidence, expected)?;
+        let installed = InstalledProof {
+            verifier: self.verifier,
+            expected,
+        };
+        Ok(LocalClient {
+            runtime: self,
+            manifest,
+            evidence,
+            installed: Some(installed),
+        })
+    }
+
+    /// Open an installed app on the recovered host path. The trusted
+    /// embedding must have supplied a complete history for this exact
+    /// deployment and a journal adapter. A confirmed empty history is distinct
+    /// from a missing or ambiguous one. This checks construction inputs,
+    /// not current storage service availability, and grants no operations.
+    pub fn client_for_recovered_installation<'run, 'app>(
+        &'run mut self,
+        manifest: &'app Manifest,
+        evidence: &'app [u8],
+        expected: &'app RegistrationView,
+    ) -> Result<LocalClient<'run, 'trust, 'app>, BootstrapError> {
+        let client = self.client_for_installed_deployment(manifest, evidence, expected)?;
+        if !client.runtime.has_recovered_installation(expected) {
+            return Err(BootstrapError::AuthorityUnavailable);
+        }
+        Ok(client)
     }
 
     /// Open a local client only for this independently authenticated
@@ -418,6 +608,7 @@ impl<'trust> LocalRuntime<'trust> {
             runtime: self,
             manifest,
             evidence,
+            installed: None,
         })
     }
 
@@ -587,6 +778,71 @@ impl<'trust> LocalRuntime<'trust> {
         )
     }
 
+    /// Admit only checked addition for a recovered installation. The app
+    /// cannot select a provider, binding, or a different operation here.
+    /// The returned ticket is queued; only the trusted host drives it.
+    pub fn submit_recovered_checked_add(
+        &mut self,
+        manifest: &Manifest,
+        evidence: &[u8],
+        expected: &RegistrationView,
+        request: RecoveredCheckedAdd<'_>,
+    ) -> Result<Ticket, TaskError> {
+        let mut client = self
+            .client_for_recovered_installation(manifest, evidence, expected)
+            .map_err(|error| TaskError::Binding(BindingError::Client(error)))?;
+        let capability =
+            CapabilityId::new("arcum.host.arithmetic").expect("valid built-in capability ID");
+        let operation = OperationId::new("checked-add").expect("valid built-in operation ID");
+        let binding = client
+            .bind_resource(
+                BindRequest {
+                    capability: &capability,
+                    operation: &operation,
+                },
+                request.resource.clone(),
+            )
+            .map_err(TaskError::Binding)?;
+        client.submit_for_resource(
+            request.resource,
+            binding,
+            request.idempotency,
+            request.operands,
+            request.deadline,
+        )
+    }
+
+    /// Drive a queued built-in for one exact recovered installation and
+    /// resource. Host-only: callers cannot supply the local attempt token
+    /// or completion data. No transport or external effect is implied.
+    pub fn drive_recovered_installed_task(
+        &mut self,
+        manifest: &Manifest,
+        evidence: &[u8],
+        expected: &RegistrationView,
+        resource: &ResourceScope,
+        ticket: &Ticket,
+    ) -> Result<TaskSnapshot, TaskError> {
+        let journal = self.task_journal;
+        let mut client = self
+            .client_for_recovered_installation(manifest, evidence, expected)
+            .map_err(|error| TaskError::Binding(BindingError::Client(error)))?;
+        client.with_queue_for(Some(resource), |queue, access| {
+            if let Start::Started(attempt) = queue.start_with_journal(access, ticket, journal)? {
+                if let Err(error) = queue.finish_with_journal(access, &attempt, journal) {
+                    // A denied finish can precede its own cleanup. Retire
+                    // only this native attempt without granting result access.
+                    match queue.abandon_attempt(&attempt) {
+                        Ok(()) | Err(TaskError::StaleAttempt) => {}
+                        Err(cleanup) => return Err(cleanup),
+                    }
+                    return Err(error);
+                }
+            }
+            queue.snapshot(access, ticket)
+        })
+    }
+
     /// Host-driver operation, not part of the application interface.
     pub fn start_native(
         &mut self,
@@ -594,8 +850,9 @@ impl<'trust> LocalRuntime<'trust> {
         evidence: &[u8],
         ticket: &Ticket,
     ) -> Result<Start, TaskError> {
+        let journal = self.task_journal;
         self.with_task_access(manifest, evidence, None, |queue, access| {
-            queue.start(access, ticket)
+            queue.start_with_journal(access, ticket, journal)
         })
     }
 
@@ -607,8 +864,9 @@ impl<'trust> LocalRuntime<'trust> {
         evidence: &[u8],
         attempt: &TaskAttempt,
     ) -> Result<TaskState, TaskError> {
+        let journal = self.task_journal;
         self.with_task_access(manifest, evidence, None, |queue, access| {
-            queue.finish_attempt(access, attempt)
+            queue.finish_with_journal(access, attempt, journal)
         })
     }
 
@@ -621,8 +879,9 @@ impl<'trust> LocalRuntime<'trust> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<Start, TaskError> {
+        let journal = self.task_journal;
         self.with_task_access(manifest, evidence, Some(resource), |queue, access| {
-            queue.start(access, ticket)
+            queue.start_with_journal(access, ticket, journal)
         })
     }
 
@@ -634,8 +893,9 @@ impl<'trust> LocalRuntime<'trust> {
         resource: &ResourceScope,
         attempt: &TaskAttempt,
     ) -> Result<TaskState, TaskError> {
+        let journal = self.task_journal;
         self.with_task_access(manifest, evidence, Some(resource), |queue, access| {
-            queue.finish_attempt(access, attempt)
+            queue.finish_with_journal(access, attempt, journal)
         })
     }
 
@@ -662,15 +922,28 @@ impl<'trust> LocalRuntime<'trust> {
         resource: Option<&ResourceScope>,
         call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R,
     ) -> R {
-        let access = Access {
-            bindings: &self.bindings,
-            clients: &self.clients,
-            catalogues: &self.catalogues,
-            app: AppContext {
+        self.with_task_context(
+            AppContext {
                 manifest,
                 evidence,
                 verifier: Some(self.verifier),
             },
+            resource,
+            call,
+        )
+    }
+
+    fn with_task_context<R>(
+        &mut self,
+        app: AppContext<'_>,
+        resource: Option<&ResourceScope>,
+        call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R,
+    ) -> R {
+        let access = Access {
+            bindings: &self.bindings,
+            clients: &self.clients,
+            catalogues: &self.catalogues,
+            app,
             authority: Some(self.authority),
             resource,
         };
@@ -679,11 +952,19 @@ impl<'trust> LocalRuntime<'trust> {
 }
 
 impl LocalClient<'_, '_, '_> {
+    fn verifier(&self) -> &dyn AppVerifier {
+        if let Some(verifier) = &self.installed {
+            verifier
+        } else {
+            self.runtime.verifier
+        }
+    }
+
     fn context(&self) -> AppContext<'_> {
         AppContext {
             manifest: self.manifest,
             evidence: self.evidence,
-            verifier: Some(self.runtime.verifier),
+            verifier: Some(self.verifier()),
         }
     }
 
@@ -691,7 +972,7 @@ impl LocalClient<'_, '_, '_> {
     pub fn registration(&self) -> Result<RegistrationView, BootstrapError> {
         self.runtime.clients.registration(
             &self.runtime.catalogues,
-            Some(self.runtime.verifier),
+            Some(self.verifier()),
             self.evidence,
             self.manifest,
         )
@@ -700,7 +981,7 @@ impl LocalClient<'_, '_, '_> {
     pub fn plan(&self) -> Result<Plan, BootstrapError> {
         self.runtime.clients.plan(
             &self.runtime.catalogues,
-            Some(self.runtime.verifier),
+            Some(self.verifier()),
             self.evidence,
             self.manifest,
         )
@@ -745,6 +1026,28 @@ impl LocalClient<'_, '_, '_> {
             resource,
             Some(self.runtime.authority),
         )
+    }
+
+    /// Take a prepared handle only after revalidating the exact resource and
+    /// current app/provider/operation scope. Intended for embeddings taking
+    /// a prepared handle across a lifecycle boundary; task admission still
+    /// revalidates on use. A matching handle is consumed even on denial so
+    /// this prepared set cannot later revive it. Wrong resource coordinates
+    /// and missing operations never select another handle.
+    pub fn take_current_resource_binding(
+        &self,
+        prepared: &mut PreparedResourceBindings,
+        resource: &ResourceScope,
+        request: BindRequest<'_>,
+    ) -> Result<Binding, BindingError> {
+        if prepared.resource() != resource {
+            return Err(BindingError::Denied);
+        }
+        let binding = prepared
+            .take(request.capability, request.operation)
+            .ok_or(BindingError::Denied)?;
+        self.verify_resource_binding(&binding, resource)?;
+        Ok(binding)
     }
 
     /// Resolve exactly the explicitly requested operations on one resource.
@@ -843,8 +1146,27 @@ impl LocalClient<'_, '_, '_> {
     }
 
     fn with_queue<R>(&mut self, call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R) -> R {
-        self.runtime
-            .with_task_access(self.manifest, self.evidence, None, call)
+        self.with_queue_for(None, call)
+    }
+
+    fn with_queue_for<R>(
+        &mut self,
+        resource: Option<&ResourceScope>,
+        call: impl FnOnce(&mut NativeQueue, &Access<'_>) -> R,
+    ) -> R {
+        let verifier: &dyn AppVerifier = match &self.installed {
+            Some(verifier) => verifier,
+            None => self.runtime.verifier,
+        };
+        self.runtime.with_task_context(
+            AppContext {
+                manifest: self.manifest,
+                evidence: self.evidence,
+                verifier: Some(verifier),
+            },
+            resource,
+            call,
+        )
     }
 
     pub fn submit(
@@ -889,12 +1211,9 @@ impl LocalClient<'_, '_, '_> {
         input: CheckedAdd,
         deadline: Instant,
     ) -> Result<Ticket, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.submit(access, binding, idempotency, input, deadline),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.submit(access, binding, idempotency, input, deadline)
+        })
     }
 
     /// Obtain only a finished scoped read through fresh app and grant checks.
@@ -914,12 +1233,9 @@ impl LocalClient<'_, '_, '_> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<Option<NativeSnapshotResult>, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.snapshot_output(access, ticket),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.snapshot_output(access, ticket)
+        })
     }
 
     pub fn snapshot_for_resource(
@@ -927,12 +1243,9 @@ impl LocalClient<'_, '_, '_> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<TaskSnapshot, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.snapshot(access, ticket),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.snapshot(access, ticket)
+        })
     }
 
     pub fn progress_since_for_resource(
@@ -941,12 +1254,9 @@ impl LocalClient<'_, '_, '_> {
         ticket: &Ticket,
         after_revision: u64,
     ) -> Result<TaskProgress, TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.progress_since(access, ticket, after_revision),
-        )
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.progress_since(access, ticket, after_revision)
+        })
     }
 
     pub fn cancel_for_resource(
@@ -954,12 +1264,7 @@ impl LocalClient<'_, '_, '_> {
         resource: &ResourceScope,
         ticket: &Ticket,
     ) -> Result<(), TaskError> {
-        self.runtime.with_task_access(
-            self.manifest,
-            self.evidence,
-            Some(resource),
-            |queue, access| queue.cancel(access, ticket),
-        )
+        self.with_queue_for(Some(resource), |queue, access| queue.cancel(access, ticket))
     }
 
     pub fn cancel(&mut self, ticket: &Ticket) -> Result<(), TaskError> {
