@@ -5,7 +5,7 @@ Repository: TEST11R/zero-horizon
 Landing branch: `integration/mini-horizon-v2-import` (unchanged)
 Active work branch: `work/cp060-pid-reuse`
 CP-059 engineering commit: `c7991654855f60eee31ae0b9f2b775959edc06bc`
-CP-060: pending at checkpoint write.
+CP-060: `17ba1c64e8ca5e5b18957770f045d78cd4a6c756`
 
 ## CP-060 qualification
 
