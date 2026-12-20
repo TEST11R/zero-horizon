@@ -1,0 +1,27 @@
+#ifndef ARCUM_SEAL_RECOVERY_H
+#define ARCUM_SEAL_RECOVERY_H
+#include <stdint.h>
+enum arcum_seal_recovery_state {
+    ARCUM_RECOVERY_IDLE = 0,
+    ARCUM_RECOVERY_PREPARING = 1,
+    ARCUM_RECOVERY_ARMING = 2,
+    ARCUM_RECOVERY_ARMED = 3,
+    ARCUM_RECOVERY_RECOVERED = 4
+};
+struct arcum_seal_recovery_status {
+    uint32_t state;
+    uint64_t generation;
+    uint64_t sequence;
+};
+/* Missing journal reports IDLE. Corruption, unsafe ownership/mode/links,
+ * partial records or invalid transitions return -1 (fail closed). */
+int arcum_seal_recovery_read(const char *runtime,
+                             struct arcum_seal_recovery_status *out);
+int arcum_seal_recovery_begin(const char *runtime, uint64_t generation);
+int arcum_seal_recovery_mark_arming(const char *runtime, uint64_t generation);
+int arcum_seal_recovery_mark_armed(const char *runtime, uint64_t generation);
+/* Caller must verify the owner proof before passing 1. This parameter is an
+ * integration contract, not cryptographic verification performed here. */
+int arcum_seal_recovery_complete(const char *runtime, uint64_t generation,
+                                 int owner_proof_verified);
+#endif

@@ -1,0 +1,187 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 3 ] || { echo "usage: $0 KERNEL ROOTFS OUTPUT" >&2; exit 2; }
+kernel=$(realpath "$1")
+template=$(realpath "$2")
+out=$(realpath -m "$3")
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+zero=$(CDPATH= cd -- "$here/.." && pwd)
+qemu=qemu-system-aarch64
+runs=3
+recovery_seed=fresh
+[ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
+case "$recovery_seed" in fresh|armed|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
+[ -n "$(printenv QEMU_SYSTEM_AARCH64 2>/dev/null || true)" ] && qemu=$(printenv QEMU_SYSTEM_AARCH64)
+[ -n "$(printenv E2E_RUNS 2>/dev/null || true)" ] && runs=$(printenv E2E_RUNS)
+command -v "$qemu" >/dev/null 2>&1
+command -v cpio >/dev/null 2>&1
+command -v gzip >/dev/null 2>&1
+test -x "$template/bin/busybox"
+make -C "$zero" bin/arcum-broker-test bin/arcum-owner-e2e-test
+parser=/usr/sbin/apparmor_parser
+test -x "$parser"
+mkdir -p "$out"
+sha256sum "$kernel" "$zero/bin/arcum-broker-test" "$zero/bin/arcum-owner-e2e-test" "$parser" > "$out/input-sha256.txt"
+for run in $(seq 1 "$runs"); do
+  work="$out/run-$run"
+  rm -rf "$work"
+  mkdir -p "$work/root"
+  cp -a "$template/." "$work/root/"
+  root="$work/root"
+  mkdir -p "$root/arcum/owner" "$root/arcum/apparmor" "$root/vol" "$root/run/arcum" "$root/usr/bin" "$root/var/cache/apparmor" "$root/etc/apparmor"
+  chmod 0700 "$root/arcum/owner" "$root/run/arcum"
+  if [ "$recovery_seed" = "armed" ] || [ "$recovery_seed" = "corrupt" ]; then
+    python3 - "$root/run/arcum" "$recovery_seed" <<'PYSEED'
+import pathlib, struct, sys, zlib
+runtime = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+journal = runtime / "seal-recovery.log"
+if mode == "corrupt":
+    journal.write_bytes(b"AZSR-corrupt-journal")
+    (runtime / "recovery-corrupt-marker").write_text("1")
+else:
+    records = []
+    for state, sequence in ((1, 1), (2, 2), (3, 3)):
+        record = bytearray(32)
+        record[0:4] = b"AZSR"
+        struct.pack_into("<H", record, 4, 1)
+        struct.pack_into("<H", record, 6, state)
+        struct.pack_into("<Q", record, 8, 1)
+        struct.pack_into("<Q", record, 16, sequence)
+        struct.pack_into("<I", record, 24, zlib.crc32(record[:24]) & 0xffffffff)
+        records.append(record)
+    journal.write_bytes(b"".join(records))
+journal.chmod(0o600)
+PYSEED
+  fi
+  cp /etc/apparmor/parser.conf "$root/etc/apparmor/parser.conf"
+  cp "$zero/bin/arcum-broker-test" "$root/arcum/arcum-broker-test"
+  cp "$zero/bin/arcum-owner-e2e-test" "$root/arcum/arcum-owner-e2e-test"
+  cp "$zero/enforcement/policy.manifest" "$root/arcum/policy.manifest"
+  cp "$zero/enforcement/apparmor/arcum-broker" "$root/arcum/apparmor/arcum-broker"
+  cp "$parser" "$root/usr/bin/apparmor_parser"
+  # crypto.c loads OpenSSL with dlopen(), so ldd cannot discover this runtime dependency.
+  mkdir -p "$root/usr/lib/aarch64-linux-gnu"
+  cp /usr/lib/aarch64-linux-gnu/libcrypto.so.3 "$root/usr/lib/aarch64-linux-gnu/libcrypto.so.3"
+  for bin in "$zero/bin/arcum-broker-test" "$zero/bin/arcum-owner-e2e-test" "$parser"; do
+    ldd "$bin" | awk '/=> \// {print $3} /^[[:space:]]*\// {print $1}' |
+    while read -r lib; do
+      [ -f "$lib" ] || continue
+      mkdir -p "$root/$(dirname "$lib" | sed 's#^/##')"
+      cp -L "$lib" "$root/$lib"
+    done
+  done
+  cat > "$root/init" <<'INIT'
+#!/bin/sh
+recovery_seed=fresh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+/bin/busybox mount -t proc proc /proc
+/bin/busybox mount -t sysfs sysfs /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+/bin/busybox mount -t securityfs securityfs /sys/kernel/security
+/bin/busybox mkdir -p /run/arcum /vol /arcum/owner /arcum/apparmor /var/cache/apparmor
+/bin/busybox chmod 0700 /run/arcum
+echo '[ZH038] actual production broker/owner recovery e2e start'
+echo "[ZH037] lsm=$(/bin/busybox cat /sys/kernel/security/lsm 2>/dev/null)"
+echo "[ZH037] apparmor=$(/bin/busybox test -d /sys/kernel/security/apparmor && echo present || echo absent)"
+/arcum/arcum-owner-e2e-test keygen --out /arcum/owner || { echo 'FAIL keygen'; poweroff -f; }
+ED=$(/bin/busybox tr -d '\\n' </arcum/owner/ed25519.pub)
+XPUB=$(/bin/busybox tr -d '\\n' </arcum/owner/x25519.pub)
+/arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol init --ed-pub "$ED" --x-pub "$XPUB" || { echo 'FAIL volume init'; poweroff -f; }
+/arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
+BPID=$!
+if [ -f /run/arcum/recovery-corrupt-marker ]; then
+  i=0
+  while /bin/busybox kill -0 "$BPID" 2>/dev/null && [ "$i" -lt 20 ]; do
+    i=$((i+1))
+    /bin/busybox sleep 1
+  done
+  if /bin/busybox kill -0 "$BPID" 2>/dev/null; then
+    echo 'FAIL corrupt recovery journal did not stop broker'
+    poweroff -f
+  fi
+  /bin/busybox grep -q 'recovery journal invalid or unsafe' /run/arcum/daemon.log || {
+    echo 'FAIL corrupt journal refusal missing'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  [ ! -S /run/arcum/broker.sock ] || {
+    echo 'FAIL broker socket exposed for corrupt recovery state'
+    poweroff -f
+  }
+  /bin/busybox cat /run/arcum/daemon.log
+  echo 'ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS'
+  /bin/busybox sync
+  /bin/busybox poweroff -f
+fi
+i=0
+while [ ! -S /run/arcum/broker.sock ] || [ ! -f /run/arcum/broker-identity.pub ] || [ ! -f /run/arcum/broker-measurement.hex ]; do
+  if ! /bin/busybox kill -0 "$BPID" 2>/dev/null; then echo 'FAIL daemon exited'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; fi
+  i=$((i+1))
+  if [ "$i" -ge 30 ]; then echo 'FAIL daemon startup timeout'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; fi
+  /bin/busybox sleep 1
+done
+PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
+MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
+echo '[ZH037] running real owner auth-unlock'
+/arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+  echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+}
+echo '[ZH037] owner auth-unlock returned'
+/bin/busybox cat /run/arcum/state
+/bin/busybox grep -q '^state=KEY_HELD$' /run/arcum/state || {
+  echo 'FAIL broker did not retain released key'
+  /bin/busybox cat /run/arcum/daemon.log
+  poweroff -f
+}
+/bin/busybox grep -q '^seal=sealed$' /run/arcum/state || {
+  echo 'FAIL broker did not publish sealed state'
+  /bin/busybox cat /run/arcum/daemon.log
+  poweroff -f
+}
+/bin/busybox grep -q '^seccomp=denylist$' /run/arcum/state || {
+  echo 'FAIL broker seccomp not enabled'
+  /bin/busybox cat /run/arcum/daemon.log
+  poweroff -f
+}
+echo '[ZH037] same owner process completed post-unlock channel test'
+/bin/busybox grep -q 'profile loaded via apparmor_parser' /run/arcum/daemon.log || { echo 'FAIL AppArmor policy load'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'BPF LSM hooks loaded and pinned (15 links)' /run/arcum/daemon.log || { echo 'FAIL 15 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL TASK_STORAGE supervisor promotion'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'SEALED' /run/arcum/daemon.log || { echo 'FAIL BPF arm'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || { echo 'FAIL lease acceptance'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'enforcing profile verified' /run/arcum/daemon.log || { echo 'FAIL AppArmor enforcement label'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'filesystem restricted' /run/arcum/daemon.log || { echo 'FAIL Landlock confinement'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+if [ "$recovery_seed" = "armed" ]; then
+  /bin/busybox grep -q 'interrupted recovery state=3 generation=1' /run/arcum/daemon.log || { echo 'FAIL prior ARMED recovery not detected'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' /run/arcum/daemon.log || { echo 'FAIL owner proof did not close prior generation'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'recovery journal ARMED generation=2' /run/arcum/daemon.log || { echo 'FAIL new journal generation not ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'owner lease accepted .*generation=2' /run/arcum/daemon.log || { echo 'FAIL owner lease generation not advanced'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+else
+  /bin/busybox grep -q 'recovery journal state=0 generation=0' /run/arcum/daemon.log || { echo 'FAIL clean-start journal state missing'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'recovery journal ARMED generation=1' /run/arcum/daemon.log || { echo 'FAIL initial journal generation not ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+fi
+/bin/busybox cat /run/arcum/daemon.log
+echo 'ZH038_OWNER_BROKER_RECOVERY_E2E_PASS'
+/bin/busybox sync
+/bin/busybox poweroff -f
+INIT
+  sed "s/^recovery_seed=fresh$/recovery_seed=$recovery_seed/" "$root/init" > "$root/init.tmp"
+  mv "$root/init.tmp" "$root/init"
+  chmod 755 "$root/init"
+  (cd "$root" && find . -print0 | sort -z | cpio --owner=0:0 --null -o -H newc 2>/dev/null | gzip -n -9 > "$work/initramfs.cpio.gz")
+  timeout 240 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none -no-reboot \
+    -kernel "$kernel" -initrd "$work/initramfs.cpio.gz" \
+    -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' > "$work/serial.log" 2>&1 || {
+      echo "FAIL QEMU exit run $run" >&2; tail -140 "$work/serial.log" >&2; exit 1;
+    }
+  marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
+  if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
+  grep -q "$marker" "$work/serial.log" || {
+    echo "FAIL broker/owner e2e run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1;
+  }
+  if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then echo 'FAIL kernel fault signature'; exit 1; fi
+  gzip -n -9 -c "$work/serial.log" > "$work/serial.log.gz"
+  sha256sum "$work/initramfs.cpio.gz" "$work/serial.log" "$work/serial.log.gz" >> "$out/input-sha256.txt"
+  echo "PASS broker/owner e2e run $run"
+done

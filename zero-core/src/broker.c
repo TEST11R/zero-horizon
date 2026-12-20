@@ -1,5 +1,9 @@
 #include "arcum.h"
 #include "nonce_journal.h"
+#include "supervisor_lease.h"
+#include "seal_recovery.h"
+#include "exec_manifest.h"
+#include "measured_exec.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +36,7 @@ static int g_wipe_fd = -1;
 static char g_runtime[384];
 static char g_volume[384];
 static char g_policy[384];
+static char g_exec_manifest[512];
 static char g_self[384];
 static char g_profile[16];
 static char g_canonical[512];
@@ -47,6 +52,23 @@ static volatile pid_t g_watch_target;
 /* Production signing identity. Private half is one closed-fd secretmem page.
  * Never written to disk. Lab --auth-test keeps its own identity. */
 static struct arcum_broker_identity g_broker_id;
+/* Remote owner-signed supervisor lease authority. It is initialized once and
+ * generations are monotonic across authenticated channel reconnects. */
+static struct arcum_supervisor_authority g_supervisor_authority;
+static uint64_t g_supervisor_subject_pid_tgid;
+/* Durable session generation and interrupted-arm recovery state. The local
+ * journal is evidence against accidental crash/restart, not a trusted
+ * anti-rollback root against host root or the provider hypervisor. */
+static uint64_t g_recovery_generation;
+static uint64_t g_recovery_previous_generation;
+static int g_recovery_owner_proof_required;
+#ifdef ARCUM_TEST_HOOKS
+/* Only the disposable QEMU e2e binary may waive KVM/Firecracker/jailer
+ * availability. All in-guest security primitives remain hard requirements. */
+static int g_e2e_production_test;
+#endif
+
+
 /* Non-NULL only while an authenticated production command is in flight.
  * Replies then go out as channel frames, not plaintext. */
 static struct arcum_channel *g_reply_channel;
@@ -565,6 +587,161 @@ static void handle_authenticated_status_test(int cfd) {
 }
 #endif
 
+
+static int broker_enroll_measured_exec(int fd, void *context) {
+    (void)context;
+    return arcum_seal_add_measured_exec_fd(fd);
+}
+
+/* Read and advance the durable broker-session journal before attaching BPF.
+ * An interrupted PREPARING/ARMING/ARMED record cannot be discarded during
+ * startup: a fresh channel-bound owner lease must close it before a new
+ * generation is started or any supervisor is promoted. */
+static int production_recovery_prepare(void) {
+    struct arcum_seal_recovery_status status;
+    if (arcum_seal_recovery_read(g_runtime, &status) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal invalid or unsafe: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (status.generation == UINT64_MAX) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    g_recovery_previous_generation = status.generation;
+    g_recovery_generation = status.generation + 1;
+    g_recovery_owner_proof_required = 0;
+    switch (status.state) {
+    case ARCUM_RECOVERY_IDLE:
+    case ARCUM_RECOVERY_RECOVERED:
+        if (arcum_seal_recovery_begin(g_runtime, g_recovery_generation) != 0) {
+            fprintf(stderr, "arcum-broker: cannot begin recovery generation %llu: %s\n",
+                    (unsigned long long)g_recovery_generation, strerror(errno));
+            return -1;
+        }
+        break;
+    case ARCUM_RECOVERY_PREPARING:
+    case ARCUM_RECOVERY_ARMING:
+    case ARCUM_RECOVERY_ARMED:
+        g_recovery_owner_proof_required = 1;
+        fprintf(stderr,
+                "arcum-broker: interrupted recovery state=%u generation=%llu; fresh owner proof required for generation=%llu\n",
+                status.state, (unsigned long long)status.generation,
+                (unsigned long long)g_recovery_generation);
+        break;
+    default:
+        errno = EBADMSG;
+        return -1;
+    }
+    /* The lease verifier's in-process replay window starts from the last
+     * durable generation. This prevents an older owner lease being accepted
+     * merely because the broker process restarted. */
+    g_supervisor_authority.highest_generation = status.generation;
+    fprintf(stderr,
+            "arcum-broker: recovery journal state=%u generation=%llu sequence=%llu; session generation=%llu%s\n",
+            status.state, (unsigned long long)status.generation,
+            (unsigned long long)status.sequence,
+            (unsigned long long)g_recovery_generation,
+            g_recovery_owner_proof_required ? " owner-proof-required" : "");
+    return 0;
+}
+
+/* Seal only after the remote owner has signed a session-bound supervisor
+ * lease. The local BPF task record is pending until this transition succeeds. */
+static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
+    if (!ch || !ch->initialized || !ch->supervisor_lease_verified ||
+        ch->supervisor_pid_tgid == 0 || ch->supervisor_generation == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (g_sealed) {
+        if (ch->supervisor_pid_tgid != g_supervisor_subject_pid_tgid) {
+            errno = EPERM;
+            return -1;
+        }
+        return 0;
+    }
+    if (ch->supervisor_generation != g_recovery_generation) {
+        errno = EKEYREJECTED;
+        fprintf(stderr, "arcum-broker: owner lease generation %llu does not match recovery generation %llu\n",
+                (unsigned long long)ch->supervisor_generation,
+                (unsigned long long)g_recovery_generation);
+        return -1;
+    }
+    if (g_recovery_owner_proof_required) {
+        if (!ch->supervisor_lease_verified ||
+            arcum_seal_recovery_complete(g_runtime,
+                g_recovery_previous_generation, 1) != 0) {
+            fprintf(stderr, "arcum-broker: owner proof could not close interrupted recovery generation %llu: %s\n",
+                    (unsigned long long)g_recovery_previous_generation,
+                    strerror(errno));
+            return -1;
+        }
+        g_recovery_owner_proof_required = 0;
+        if (arcum_seal_recovery_begin(g_runtime, g_recovery_generation) != 0) {
+            fprintf(stderr, "arcum-broker: cannot begin recovered session generation %llu: %s\n",
+                    (unsigned long long)g_recovery_generation, strerror(errno));
+            return -1;
+        }
+        fprintf(stderr, "arcum-broker: owner proof accepted; interrupted generation %llu closed, next generation %llu prepared\n",
+                (unsigned long long)g_recovery_previous_generation,
+                (unsigned long long)g_recovery_generation);
+    }
+    if (arcum_seal_recovery_mark_arming(g_runtime,
+            g_recovery_generation) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal ARMING transition failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (arcum_seal_authorize_supervisor(ch->supervisor_pid_tgid,
+            ch->supervisor_generation, ch->supervisor_lease_digest) != 0) {
+        fprintf(stderr, "arcum-broker: owner lease did not authorize TASK_STORAGE supervisor: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    /* The policy was parsed at production startup before BPF links were
+     * attached. Apply the already-loaded enforcing profile only after the
+     * owner-signed lease has promoted TASK_STORAGE and BPF arm succeeds. */
+    if (arcum_seal_arm() != 0) {
+        fprintf(stderr, "arcum-broker: BPF seal arm failed after owner lease: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (!arcum_apparmor_available() ||
+        arcum_apparmor_apply("arcum-broker") != 0) {
+        fprintf(stderr, "arcum-broker: AppArmor enforcing transition failed after BPF arm\n");
+        return -1;
+    }
+    if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
+        fprintf(stderr, "arcum-broker: landlock restriction failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (arcum_seccomp_deny_dangerous() != 0) {
+        fprintf(stderr, "arcum-broker: seccomp install failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (arcum_seal_recovery_mark_armed(g_runtime,
+            g_recovery_generation) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal ARMED transition failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    fprintf(stderr, "arcum-broker: recovery journal ARMED generation=%llu\n",
+            (unsigned long long)g_recovery_generation);
+    g_supervisor_subject_pid_tgid = ch->supervisor_pid_tgid;
+    g_sealed = 1;
+    g_seccomp = 1;
+    write_state("GATED");
+    fprintf(stderr,
+            "arcum-broker: owner lease accepted pid_tgid=%llu generation=%llu; BPF/AppArmor/Landlock/seccomp armed\n",
+            (unsigned long long)ch->supervisor_pid_tgid,
+            (unsigned long long)ch->supervisor_generation);
+    (void)cfd;
+    return 0;
+}
+
 /* One accepted production connection. Plaintext is a fixed refusal.
  * Magic 'A' continues into the pinned handshake, then one or more
  * encrypted commands on the same socket (SESSION then UNLOCK). */
@@ -598,13 +775,22 @@ static void serve_production(int cfd) {
         return;
     }
     struct arcum_channel *ch = (struct arcum_channel *)(g_secret + 256);
-    if (arcum_handshake_broker(cfd, (const uint8_t *)g_broker_id.private_page,
-                               g_broker_id.public_key, owner, measurement, ch) != 0) {
+    if (g_supervisor_authority.highest_generation == UINT64_MAX) {
+        arcum_cleanse(owner, sizeof owner);
+        return;
+    }
+    uint64_t next_generation = g_supervisor_authority.highest_generation + 1;
+    if (arcum_handshake_broker_lease(cfd,
+            (const uint8_t *)g_broker_id.private_page,
+            g_broker_id.public_key, owner, measurement,
+            &g_supervisor_authority, next_generation, ch) != 0) {
         arcum_channel_clear(ch);
         arcum_cleanse(owner, sizeof owner);
         return;
     }
     arcum_cleanse(owner, sizeof owner);
+    if (production_arm_after_owner_lease(cfd, ch) != 0)
+        halt_now(cfd, "owner-supervisor-lease-arm");
     g_reply_channel = ch;
     /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
      * stack array silently capped production PUTs to about 4 KiB of
@@ -646,9 +832,27 @@ static int daemon_main(void) {
     if (arcum_probe_run(&probe) != 0) arcum_die("probe failed");
     snprintf(g_canonical, sizeof g_canonical, "%s", probe.canonical);
     if (strcmp(g_profile, "production") == 0 && !probe.production_capable) {
-        fprintf(stderr, "arcum: production arm refused: %s\n", probe.block_reason);
-        write_state("UNARMED");
-        return 2;
+#ifdef ARCUM_TEST_HOOKS
+        if (g_e2e_production_test) {
+            /* Do not waive any in-guest security primitive. Only nested
+             * hypervisor/runtime packaging gates are bypassed. */
+            if (!probe.secretmem_ok || !probe.bpf_lsm_ok ||
+                !probe.apparmor || !probe.landlock_ok || !probe.btf) {
+                fprintf(stderr,
+                        "arcum: e2e production prerequisites missing: %s\n",
+                        probe.block_reason);
+                write_state("UNARMED");
+                return 2;
+            }
+            fprintf(stderr,
+                    "arcum: TEST-ONLY production e2e: bypassing nested KVM/Firecracker/jailer; secretmem, BPF LSM, BTF, AppArmor and Landlock verified\n");
+        } else
+#endif
+        {
+            fprintf(stderr, "arcum: production arm refused: %s\n", probe.block_reason);
+            write_state("UNARMED");
+            return 2;
+        }
     }
     if (strcmp(g_profile, "production") == 0 &&
         !arcum_production_owner_channel_ready()) {
@@ -658,6 +862,15 @@ static int daemon_main(void) {
     }
     if (strcmp(g_profile, "production") != 0 && strcmp(g_profile, "lab") != 0) {
         arcum_die("profile must be lab or production");
+    }
+    if (strcmp(g_profile, "production") == 0 && !g_exec_manifest[0]) {
+#ifdef ARCUM_TEST_HOOKS
+        if (!g_e2e_production_test)
+            arcum_die("production requires an owner-signed --exec-manifest");
+        fprintf(stderr, "arcum-broker: TEST-ONLY measured-exec manifest bypass (initramfs has no fs-verity fixture)\n");
+#else
+        arcum_die("production requires an owner-signed --exec-manifest");
+#endif
     }
     if (arcum_sha256_file(g_self, g_image) != 0) arcum_die("cannot hash executable");
     if (arcum_sha256_file(g_policy, g_policy_hash) != 0) arcum_die("cannot hash policy");
@@ -697,6 +910,16 @@ static int daemon_main(void) {
     snprintf(lockp, sizeof lockp, "%s/broker.lock", g_runtime);
     int lfd = open(lockp, O_CREAT | O_RDWR | O_NOFOLLOW, 0600);
     if (lfd < 0 || flock(lfd, LOCK_EX | LOCK_NB) < 0) arcum_die("broker already running or lock failed");
+
+    /* Validate and prepare the durable recovery generation before creating
+     * the listener. A corrupt/interrupted journal must never expose a broker
+     * socket before its owner-proof recovery gate is established. */
+    if (strcmp(g_profile, "production") == 0) {
+        arcum_supervisor_authority_init(&g_supervisor_authority);
+        if (production_recovery_prepare() != 0)
+            arcum_die("production recovery journal preparation failed: %s",
+                      strerror(errno));
+    }
 
 #ifdef ARCUM_TEST_HOOKS
     if (g_auth_test) {
@@ -743,39 +966,59 @@ static int daemon_main(void) {
     snprintf(pidb, sizeof pidb, "%d\n", (int)getpid());
     arcum_write_file_mode(pidp, pidb, strlen(pidb), 0600);
 
-    /* Enforce outward protections: BPF LSM, AppArmor, Landlock */
+    /* Attach BPF LSM links and pre-enrol the broker task, but keep its
+     * TASK_STORAGE record pending. Only a verified owner-signed session
+     * lease may promote the record and trigger final arm. This keeps
+     * unauthenticated connections from opening spawn authority or sealing. */
     if (strcmp(g_profile, "production") == 0) {
-        if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
-        if (arcum_seal_add_pid(getpid()) != 0) arcum_die("bpf lsm seal add pid failed");
-        /* Freeze the policy maps before the AppArmor transition. The
-         * enforcing profile denies a later bpf(2), which would make
-         * BPF_MAP_FREEZE fail closed for the wrong reason. Links are
-         * already attached; arm only publishes sealed=1 and freezes. */
-        if (arcum_seal_arm() != 0) arcum_die("bpf lsm seal arm failed");
+        /* Load policy while still unconfined and before BPF task_alloc/getattr
+         * guards are attached. The broker does not enter the profile until a
+         * verified owner lease has promoted TASK_STORAGE and BPF arm passes. */
         const char *aa_profile = "enforcement/apparmor/arcum-broker";
         if (access(aa_profile, R_OK) != 0)
             aa_profile = "/arcum/apparmor/arcum-broker";
-        /* Presence of AppArmor is not proof of enforcement. T-025 only
-         * observed a securityfs directory, not an active broker profile.
-         * Refuse key release unless loading AND entering the profile work. */
         if (!arcum_apparmor_available() ||
-            arcum_apparmor_load(aa_profile) != 0 ||
-            arcum_apparmor_apply("arcum-broker") != 0) {
-            arcum_die("production requires an enforcing AppArmor broker profile");
+            arcum_apparmor_load(aa_profile) != 0)
+            arcum_die("production requires a loadable AppArmor broker policy");
+        if (arcum_seal_init() != 0) arcum_die("bpf lsm seal init failed");
+        if (arcum_seal_set_group_generation(g_recovery_generation) != 0)
+            arcum_die("cannot synchronize BPF group generation to recovery journal: %s",
+                      strerror(errno));
+        /* The measurement API is intentionally closed once any protected
+         * TASK_STORAGE member has been enrolled. Register the signed app
+         * executables in this owner-only pre-enrollment window. */
+        if (g_exec_manifest[0]) {
+            uint8_t header[ARCUM_HEADER_SIZE];
+            uint8_t owner_pub[32];
+            size_t registered = 0;
+            if (volume_read_header(g_volume, header) != AR_OK)
+                arcum_die("cannot read owner pin for executable manifest");
+            memcpy(owner_pub, header + ARCUM_OFF_OWNER_ED, sizeof owner_pub);
+            arcum_cleanse(header, sizeof header);
+            if (arcum_exec_manifest_enroll(g_exec_manifest, owner_pub,
+                    broker_enroll_measured_exec, NULL, &registered) != 0) {
+                int saved = errno;
+                arcum_cleanse(owner_pub, sizeof owner_pub);
+                arcum_die("owner-signed measured-exec manifest enrollment failed: %s",
+                          strerror(saved));
+            }
+            arcum_cleanse(owner_pub, sizeof owner_pub);
+            fprintf(stderr,
+                    "arcum-broker: owner-signed measured-exec manifest accepted entries=%zu\n",
+                    registered);
         }
-        if (arcum_landlock_restrict(g_runtime, g_volume, g_policy) != 0) {
-            arcum_die("landlock restriction failed");
-        }
-        g_sealed = 1;
-    } else {
-        if (arcum_landlock_available() > 0) {
-            arcum_landlock_restrict(g_runtime, g_volume, g_policy);
-        }
+        if (arcum_seal_add_pid(getpid()) != 0)
+            arcum_die("bpf lsm seal add broker pid failed");
         g_sealed = 0;
+        g_seccomp = 0;
+    } else {
+        if (arcum_landlock_available() > 0)
+            arcum_landlock_restrict(g_runtime, g_volume, g_policy);
+        if (arcum_seccomp_deny_dangerous() != 0)
+            arcum_die("seccomp install failed: %s", strerror(errno));
+        g_sealed = 0;
+        g_seccomp = 1;
     }
-
-    if (arcum_seccomp_deny_dangerous() != 0) arcum_die("seccomp install failed: %s", strerror(errno));
-    g_seccomp = 1;
     write_state("GATED");
     fprintf(stderr, "arcum-broker: listening %s profile=%s seal=%s\n", g_sock, g_profile, g_sealed ? "sealed" : "unsealed");
 
@@ -976,7 +1219,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  arcum-broker init --runtime DIR --volume PATH --ed-pub HEX --x-pub HEX\n"
-            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--supervise] [--self PATH]\n"
+            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--exec-manifest PATH] [--supervise] [--self PATH]\n"
             "  arcum-broker arm --runtime DIR --profile lab|production\n"
             "  arcum-broker client --runtime DIR status|measure|session|put|get|zero|hold|syscall|raw\n");
 }
@@ -989,11 +1232,18 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--runtime") == 0 && i + 1 < argc) snprintf(g_runtime, sizeof g_runtime, "%s", argv[++i]);
         else if (strcmp(argv[i], "--volume") == 0 && i + 1 < argc) snprintf(g_volume, sizeof g_volume, "%s", argv[++i]);
         else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) snprintf(g_policy, sizeof g_policy, "%s", argv[++i]);
+        else if (strcmp(argv[i], "--exec-manifest") == 0 && i + 1 < argc) {
+            const char *manifest_path = argv[++i];
+            if (strlen(manifest_path) >= sizeof g_exec_manifest)
+                arcum_die("exec manifest path too long");
+            memcpy(g_exec_manifest, manifest_path, strlen(manifest_path) + 1u);
+        }
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) snprintf(g_profile, sizeof g_profile, "%s", argv[++i]);
         else if (strcmp(argv[i], "--self") == 0 && i + 1 < argc) snprintf(g_self, sizeof g_self, "%s", argv[++i]);
         else if (strcmp(argv[i], "--supervise") == 0) g_supervise = 1;
 #ifdef ARCUM_TEST_HOOKS
         else if (strcmp(argv[i], "--auth-test") == 0) g_auth_test = 1;
+        else if (strcmp(argv[i], "--e2e-production-test") == 0) g_e2e_production_test = 1;
 #endif
         else if (strcmp(argv[i], "--ed-pub") == 0 && i + 1 < argc) ed = argv[++i];
         else if (strcmp(argv[i], "--x-pub") == 0 && i + 1 < argc) xpub = argv[++i];

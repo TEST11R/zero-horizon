@@ -30,3 +30,24 @@ Use [MILESTONES.md](MILESTONES.md) for the top-level Zero-Horizon integration ga
 Read [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md) and [proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md) before changing the security/process boundary.
 
 Arcum Zero's pinned source and full Git history are now imported under `zero-core/`. See [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md), [the proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md), and [the latest checkpoint](checkpoints/LATEST.md) for build/test limitations and next gates.
+
+## Zero process-lifecycle prototype
+
+A non-production pidfd-backed process-group lifecycle prototype and tests are
+kept under integration/zero-process-lifecycle/. It is deliberately separate
+from Zero Core production arming; see its README and the latest checkpoint for
+the exact implemented boundary and remaining kernel/security gates.
+
+## Protected-process admission contract
+
+The design contract for the next kernel-backed Zero process-group admission
+milestone is in docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. It is proposed
+and not yet implemented.
+
+
+### Disposable-kernel ZH-015 experiment
+
+The isolated task-storage task_alloc probe and its raw QEMU guest evidence
+are under integration/zero-process-lifecycle/kernel-probe/. It is an
+experimental verifier/runtime proof only; no ordinary-host BPF hook is
+attached and ZH-015 is still PARTIAL.

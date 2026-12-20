@@ -3,7 +3,9 @@
  * Confirms the in-process validator refuses layouts where additive
  * writable runtime permissions would override exact-file rules.
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "arcum.h"
 #include <errno.h>
 #include <fcntl.h>

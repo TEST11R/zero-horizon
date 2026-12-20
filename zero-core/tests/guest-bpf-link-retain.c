@@ -558,7 +558,7 @@ int main(int argc, char **argv) {
     int klook = lookup_link(g_kill_id);
     inventory_after();
     probe_root_visibility(child,1);
-    (void)write(pipefd[1], "x", 1);
+    if (write(pipefd[1], "x", 1) != 1) { perror("release retained-link child"); return 1; }
     close(pipefd[1]);
     (void)waitpid(child, NULL, 0);
     if(g_post_rename_errno==0 || g_post_rmdir_errno==0)

@@ -1,0 +1,691 @@
+#include "zp_lifecycle.h"
+#include <elf.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <sys/resource.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define CHECK(c,m) do { if (!(c)) { \
+    fprintf(stderr, "FAIL %s:%d: %s errno=%d %s\n", __FILE__, __LINE__, \
+            (m), errno, strerror(errno)); return -1; } } while (0)
+
+struct cb_state { size_t enrolled, fail_on, arm_calls, arm_members; int fail_arm; };
+static char self_executable[4096];
+static char temp_directory[] = "/tmp/zp-lifecycle-XXXXXX";
+
+static int enroll_cb(const struct zp_process_ref *ref, void *context) {
+    struct cb_state *state = context;
+    if (!ref || ref->pid <= 0 || !ref->start_ticks || !ref->pid_ns_inode ||
+        !ref->generation || !ref->exec_inode || !ref->exec_size) {
+        errno = EINVAL;
+        return -1;
+    }
+    state->enrolled++;
+    if (state->fail_on && state->enrolled == state->fail_on) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+static int arm_cb(uint64_t generation, size_t count, void *context) {
+    struct cb_state *state = context;
+    if (!generation || !count || count != state->enrolled) {
+        errno = EPROTO;
+        return -1;
+    }
+    state->arm_calls++;
+    state->arm_members = count;
+    if (state->fail_arm) { errno = EIO; return -1; }
+    return 0;
+}
+
+static int worker_context_is_sanitized(void) {
+    char status[8192], target[128], *value;
+    int fd;
+    ssize_t n;
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (!fp) return -1;
+    {
+        int found = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "NoNewPrivs:", 11) == 0) {
+                found = (strtol(line + 11, NULL, 10) == 1);
+                break;
+            }
+        }
+        fclose(fp);
+        if (!found) { errno = EPERM; return -1; }
+    }
+    for (fd = 0; fd <= 2; fd++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        n = readlink(path, target, sizeof(target) - 1);
+        if (n <= 0) return -1;
+        target[n] = '\0';
+        if (strcmp(target, "/dev/null") != 0) { errno = EPERM; return -1; }
+    }
+    value = getenv("ZP_TEST_CLOSED_FD");
+    if (value && *value) {
+        long inherited = strtol(value, NULL, 10);
+        if (inherited < 3 || inherited > INT_MAX ||
+            fcntl((int)inherited, F_GETFD) >= 0 || errno != EBADF) {
+            errno = EPERM;
+            return -1;
+        }
+    }
+    (void)status;
+    return 0;
+}
+
+static int worker_mode(const char *mode, const char *marker) {
+    int fd;
+    const char payload[] = "EXECUTED\n";
+    if (worker_context_is_sanitized() != 0) return 30;
+    fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) return 31;
+    if (write(fd, payload, sizeof(payload) - 1) != (ssize_t)(sizeof(payload) - 1)) {
+        close(fd);
+        return 32;
+    }
+    close(fd);
+    if (strcmp(mode, "linger") == 0) {
+        for (;;) pause();
+    }
+    return 0;
+}
+
+static int spawn_worker(struct zp_group *group, int linger, const char *marker,
+                        enum zp_member_role role, struct zp_process_ref *ref) {
+    char *argv[5];
+    char *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    argv[0] = self_executable;
+    argv[1] = "--zp-worker";
+    argv[2] = linger ? "linger" : "exit";
+    argv[3] = (char *)marker;
+    argv[4] = NULL;
+    return zp_group_spawn_exec_held(group, self_executable, argv, envp, role, ref);
+}
+
+static int marker_absent(const char *path) {
+    if (access(path, F_OK) == 0) { errno = EEXIST; return -1; }
+    return errno == ENOENT ? 0 : -1;
+}
+
+static int marker_present(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    char buf[32];
+    ssize_t n;
+    if (fd < 0) return -1;
+    n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n != 9 || memcmp(buf, "EXECUTED\n", 9) != 0) { errno = EPROTO; return -1; }
+    return 0;
+}
+
+static int wait_marker(const char *path, int timeout_ms) {
+    int elapsed;
+    for (elapsed = 0; elapsed <= timeout_ms; elapsed += 10) {
+        if (marker_present(path) == 0) return 0;
+        if (errno != ENOENT && errno != EPROTO && errno != EAGAIN) return -1;
+        usleep(10000);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static int reap(pid_t pid, int *status) {
+    pid_t rc;
+    do { rc = waitpid(pid, status, 0); } while (rc < 0 && errno == EINTR);
+    return rc == pid ? 0 : -1;
+}
+
+static int wait_pidfd_exit(int pidfd, int timeout_ms) {
+    struct pollfd p = {.fd = pidfd, .events = POLLIN | POLLHUP, .revents = 0};
+    int rc;
+    do { rc = poll(&p, 1, timeout_ms); } while (rc < 0 && errno == EINTR);
+    if (rc == 1 && (p.revents & (POLLIN | POLLHUP))) return 0;
+    if (rc == 0) errno = ETIMEDOUT;
+    return -1;
+}
+
+static int make_path(char *out, size_t cap, const char *leaf) {
+    int n = snprintf(out, cap, "%s/%s", temp_directory, leaf);
+    if (n < 0 || n >= (int)cap) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
+
+static int test_two_phase_group_commit(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref a, b, stale;
+    char m1[256], m2[256];
+
+
+    CHECK(make_path(m1, sizeof(m1), "two-a.marker") == 0, "marker path a");
+    CHECK(make_path(m2, sizeof(m2), "two-b.marker") == 0, "marker path b");
+    CHECK(zp_group_init(&group, 2001) == 0, "init group");
+    CHECK(spawn_worker(&group, 0, m1, ZP_ROLE_SUPERVISOR, &a) == 0, "spawn supervisor held");
+    CHECK(spawn_worker(&group, 0, m2, ZP_ROLE_MINI_HORIZON, &b) == 0, "spawn runtime held");
+    CHECK(marker_absent(m1) == 0 && marker_absent(m2) == 0, "neither workload executes before commit");
+    CHECK(atomic_load_explicit(&group.gate->state, memory_order_acquire) == ZP_GATE_WAITING,
+          "shared gate remains waiting");
+    stale = a;
+    stale.generation++;
+    CHECK(zp_group_validate_ref(&group, &stale) == -1 && errno == ESTALE,
+          "reject stale group generation");
+    CHECK(zp_group_validate_ref(&group, &a) == 0, "validate current process identity");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze entire group");
+    CHECK(cb.enrolled == 2 && cb.arm_calls == 1 && cb.arm_members == 2,
+          "all identities enrolled before one arm call");
+    CHECK(group.state == ZP_GROUP_FROZEN, "group frozen before release");
+    CHECK(zp_group_release_all(&group) == 0, "single group release commit");
+    CHECK(group.state == ZP_GROUP_ACTIVE, "group active after all exec handshakes");
+    CHECK(atomic_load_explicit(&group.gate->state, memory_order_acquire) == ZP_GATE_RELEASED,
+          "one shared release state published");
+    CHECK(wait_marker(m1, 2000) == 0 && wait_marker(m2, 2000) == 0,
+          "both workloads execute after group commit");
+    CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown completed group");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0, "first worker reaped by pidfd");
+    CHECK(group.members[1].reaped && WIFEXITED(group.members[1].wait_status) &&
+          WEXITSTATUS(group.members[1].wait_status) == 0, "second worker reaped by pidfd");
+    CHECK(zp_group_destroy(&group) == 0, "destroy group");
+    puts("PASS shared atomic group commit; all children remain held until one release");
+    return 0;
+}
+
+static int test_post_freeze_admission_denied(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member, extra;
+    char m1[256], late[256];
+
+
+    CHECK(make_path(m1, sizeof(m1), "late-base.marker") == 0, "marker path");
+    CHECK(make_path(late, sizeof(late), "late-child.marker") == 0, "late path");
+    CHECK(zp_group_init(&group, 2002) == 0, "init");
+    CHECK(spawn_worker(&group, 1, m1, ZP_ROLE_MINI_HORIZON, &member) == 0, "spawn held");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze");
+    CHECK(spawn_worker(&group, 0, late, ZP_ROLE_PROVIDER, &extra) == -1 && errno == EPERM,
+          "post-freeze process creation denied before fork");
+    CHECK(marker_absent(late) == 0, "late workload never launched");
+    CHECK(zp_group_release_all(&group) == 0, "release frozen group");
+    CHECK(wait_marker(m1, 2000) == 0, "original workload executes");
+    CHECK(zp_group_shutdown(&group, 100) == 0, "shutdown");
+    CHECK(group.members[0].reaped && WIFSIGNALED(group.members[0].wait_status) &&
+          WTERMSIG(group.members[0].wait_status) == SIGTERM,
+          "original child terminated and reaped by pidfd");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS post-freeze spawn denied");
+    return 0;
+}
+
+static int test_partial_enrollment_aborts_all(void) {
+    struct zp_group group;
+    struct cb_state cb = {.fail_on = 2};
+    struct zp_process_ref a, b;
+    char m1[256], m2[256];
+
+
+    CHECK(make_path(m1, sizeof(m1), "enroll-fail-a.marker") == 0, "path a");
+    CHECK(make_path(m2, sizeof(m2), "enroll-fail-b.marker") == 0, "path b");
+    CHECK(zp_group_init(&group, 2003) == 0, "init");
+    CHECK(spawn_worker(&group, 0, m1, ZP_ROLE_SUPERVISOR, &a) == 0, "spawn a");
+    CHECK(spawn_worker(&group, 0, m2, ZP_ROLE_PROVIDER, &b) == 0, "spawn b");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == -1, "inject second enrollment failure");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED && cb.enrolled == 2 && cb.arm_calls == 0,
+          "no arm callback after partial enrollment");
+    CHECK(group.members[0].reaped && group.members[1].reaped,
+          "all aborted members reaped by pidfd");
+    CHECK((WIFSIGNALED(group.members[0].wait_status) &&
+           WTERMSIG(group.members[0].wait_status) == SIGKILL) ||
+          (WIFEXITED(group.members[0].wait_status) &&
+           WEXITSTATUS(group.members[0].wait_status) == 127),
+          "first held member terminates on group abort");
+    CHECK((WIFSIGNALED(group.members[1].wait_status) &&
+           WTERMSIG(group.members[1].wait_status) == SIGKILL) ||
+          (WIFEXITED(group.members[1].wait_status) &&
+           WEXITSTATUS(group.members[1].wait_status) == 127),
+          "second held member terminates on group abort");
+    CHECK(marker_absent(m1) == 0 && marker_absent(m2) == 0, "no workload entered");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS partial enrollment aborts every held process before exec");
+    return 0;
+}
+
+static int test_arm_failure_never_executes(void) {
+    struct zp_group group;
+    struct cb_state cb = {.fail_arm = 1};
+    struct zp_process_ref member;
+    char marker[256];
+
+
+    CHECK(make_path(marker, sizeof(marker), "arm-fail.marker") == 0, "marker path");
+    CHECK(zp_group_init(&group, 2004) == 0, "init");
+    CHECK(spawn_worker(&group, 0, marker, ZP_ROLE_MINI_HORIZON, &member) == 0, "spawn held worker");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == -1, "inject arm callback failure");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED && cb.arm_calls == 1,
+          "arm failure latched");
+    CHECK(group.members[0].reaped &&
+          ((WIFSIGNALED(group.members[0].wait_status) &&
+            WTERMSIG(group.members[0].wait_status) == SIGKILL) ||
+           (WIFEXITED(group.members[0].wait_status) &&
+            WEXITSTATUS(group.members[0].wait_status) == 127)),
+          "held worker terminated and reaped");
+    CHECK(marker_absent(marker) == 0, "workload never executed");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS arm callback failure prevents workload exec");
+    return 0;
+}
+
+static int test_process_exit_before_freeze(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256];
+
+
+    CHECK(make_path(marker, sizeof(marker), "exit-before-freeze.marker") == 0, "marker path");
+    CHECK(zp_group_init(&group, 2005) == 0, "init");
+    CHECK(spawn_worker(&group, 0, marker, ZP_ROLE_PROVIDER, &member) == 0, "spawn held worker");
+    CHECK(kill(member.pid, SIGKILL) == 0, "kill disposable child fixture");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 1000) == 0,
+          "observe exited task through pidfd");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == -1,
+          "dead identity prevents freeze");
+    CHECK(group.members[0].reaped && WIFSIGNALED(group.members[0].wait_status) &&
+          WTERMSIG(group.members[0].wait_status) == SIGKILL,
+          "manager reaps the exited child through pidfd");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED && cb.enrolled == 0 && cb.arm_calls == 0,
+          "dead member never enrolled or armed");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS exited process identity blocks group freeze");
+    return 0;
+}
+
+static int test_exec_image_pinned_by_fd(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char exec_copy[256], moved[256], marker[256], replacement[256];
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    int source = -1, target = -1;
+    char buffer[16384];
+    ssize_t n;
+
+    CHECK(make_path(exec_copy, sizeof(exec_copy), "pinned-executable") == 0, "copy path");
+    CHECK(make_path(moved, sizeof(moved), "pinned-executable.old") == 0, "moved path");
+    CHECK(make_path(marker, sizeof(marker), "pinned-image.marker") == 0, "marker path");
+    CHECK(make_path(replacement, sizeof(replacement), "replacement.txt") == 0, "replacement path");
+    source = open(self_executable, O_RDONLY | O_CLOEXEC);
+    CHECK(source >= 0, "open test executable");
+    target = open(exec_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    CHECK(target >= 0, "create test executable copy");
+    for (;;) {
+        n = read(source, buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR) continue;
+        CHECK(n >= 0, "read executable copy");
+        if (n == 0) break;
+        CHECK(write(target, buffer, (size_t)n) == n, "write executable copy");
+    }
+    close(source); source = -1;
+    close(target); target = -1;
+    CHECK(chmod(exec_copy, 0700) == 0, "chmod copy");
+
+    CHECK(zp_group_init(&group, 2006) == 0, "init");
+    argv[0] = exec_copy; argv[1] = "--zp-worker"; argv[2] = "exit";
+    argv[3] = marker; argv[4] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, exec_copy, argv, envp,
+                                  ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn from executable fd");
+    CHECK(rename(exec_copy, moved) == 0, "rename pinned executable path");
+    target = open(exec_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    CHECK(target >= 0, "install non-ELF replacement at original path");
+    CHECK(write(target, "not an executable image\n", 24) == 24, "write replacement");
+    close(target); target = -1;
+
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze pinned image");
+    CHECK(zp_group_release_all(&group) == 0, "exec pinned image");
+    CHECK(wait_marker(marker, 2000) == 0, "original image executes despite path replacement");
+    CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0, "pinned worker exited and was reaped");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS executable inode pinned across path replacement");
+    return 0;
+}
+
+static int test_symlink_exec_target_rejected(void) {
+    struct zp_group group;
+    struct zp_process_ref ref;
+    char link_path[256], marker[256];
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", NULL};
+
+    CHECK(make_path(link_path, sizeof(link_path), "worker-symlink") == 0, "link path");
+    CHECK(make_path(marker, sizeof(marker), "symlink-worker.marker") == 0, "marker path");
+    CHECK(symlink(self_executable, link_path) == 0, "make symlink");
+    CHECK(zp_group_init(&group, 2007) == 0, "init");
+    argv[0] = link_path; argv[1] = "--zp-worker"; argv[2] = "exit";
+    argv[3] = marker; argv[4] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, link_path, argv, envp,
+                                  ZP_ROLE_PROVIDER, &ref) == -1 && errno == ELOOP,
+          "openat2 rejects symlink executable");
+    CHECK(group.member_count == 0 && marker_absent(marker) == 0,
+          "no process started for symlink target");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS symlink executable rejected before child creation");
+    return 0;
+}
+
+
+
+static int test_child_exec_context_is_sanitized(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256], fd_env[64];
+    int source_fd, inherited_fd;
+    char *argv[5];
+    char *envp[3];
+
+    CHECK(make_path(marker, sizeof(marker), "sanitized-context.marker") == 0, "marker path");
+    source_fd = open("/etc/hosts", O_RDONLY | O_CLOEXEC);
+    CHECK(source_fd >= 0, "open inherited-fd fixture");
+    inherited_fd = fcntl(source_fd, F_DUPFD_CLOEXEC, 220);
+    close(source_fd);
+    CHECK(inherited_fd >= 220, "allocate high descriptor for inheritance test");
+    snprintf(fd_env, sizeof(fd_env), "ZP_TEST_CLOSED_FD=%d", inherited_fd);
+    envp[0] = "PATH=/usr/bin:/bin";
+    envp[1] = fd_env;
+    envp[2] = NULL;
+    argv[0] = self_executable;
+    argv[1] = "--zp-worker";
+    argv[2] = "exit";
+    argv[3] = marker;
+    argv[4] = NULL;
+
+    CHECK(zp_group_init(&group, 2011) == 0, "init");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, envp,
+                                  ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn sanitized child");
+    close(inherited_fd);
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze");
+    CHECK(zp_group_release_all(&group) == 0, "release");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "child confirms no_new_privs, stdio=/dev/null and inherited-fd closure");
+    CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "sanitized child exits and is reaped");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS child exec has no_new_privs, null stdio and no inherited high FD");
+    return 0;
+}
+
+static int test_exec_failure_aborts_whole_group(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char bad_image[256], marker[256];
+    unsigned char image[20] = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT};
+#if defined(__aarch64__)
+    uint16_t machine = EM_AARCH64;
+#else
+    uint16_t machine = EM_X86_64;
+#endif
+    int fd;
+
+    CHECK(make_path(bad_image, sizeof(bad_image), "truncated-elf") == 0, "bad image path");
+    CHECK(make_path(marker, sizeof(marker), "exec-failure.marker") == 0, "marker path");
+    memcpy(image + 18, &machine, sizeof(machine));
+    fd = open(bad_image, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    CHECK(fd >= 0, "create truncated ELF fixture");
+    CHECK(write(fd, image, sizeof(image)) == (ssize_t)sizeof(image), "write truncated ELF fixture");
+    close(fd);
+
+    CHECK(zp_group_init(&group, 2008) == 0, "init");
+    {
+        char *argv[] = {bad_image, "--zp-worker", "exit", marker, NULL};
+        char *envp[] = {"PATH=/usr/bin:/bin", NULL};
+        CHECK(zp_group_spawn_exec_held(&group, bad_image, argv, envp,
+                                      ZP_ROLE_PROVIDER, &member) == 0,
+              "admit ELF-shaped file for exec-time negative test");
+    }
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze bad-image group");
+    CHECK(zp_group_release_all(&group) == -1, "execveat failure reported to supervisor");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED, "exec error latches failed closed");
+    CHECK(group.members[0].reaped, "exec failure child reaped by pidfd");
+    CHECK((WIFSIGNALED(group.members[0].wait_status) &&
+           WTERMSIG(group.members[0].wait_status) == SIGKILL) ||
+          (WIFEXITED(group.members[0].wait_status) &&
+           WEXITSTATUS(group.members[0].wait_status) == 127),
+          "failed exec process terminated");
+    CHECK(marker_absent(marker) == 0, "failed executable never runs application workload");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS execveat failure is surfaced and group aborts fail closed");
+    return 0;
+}
+
+static int test_group_capacity_is_bounded(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref refs[ZP_GROUP_MAX_MEMBERS], extra;
+    char markers[ZP_GROUP_MAX_MEMBERS][256], extra_marker[256];
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    size_t i;
+
+    CHECK(zp_group_init(&group, 2009) == 0, "init");
+    for (i = 0; i < ZP_GROUP_MAX_MEMBERS; i++) {
+        char leaf[48];
+        snprintf(leaf, sizeof(leaf), "capacity-%zu.marker", i);
+        CHECK(make_path(markers[i], sizeof(markers[i]), leaf) == 0, "build marker path");
+        CHECK(spawn_worker(&group, 0, markers[i], ZP_ROLE_PROVIDER, &refs[i]) == 0,
+              "spawn within group capacity");
+    }
+    CHECK(make_path(extra_marker, sizeof(extra_marker), "capacity-overflow.marker") == 0,
+          "overflow marker path");
+    argv[0] = self_executable; argv[1] = "--zp-worker"; argv[2] = "exit";
+    argv[3] = extra_marker; argv[4] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, envp,
+                                  ZP_ROLE_PROVIDER, &extra) == -1 && errno == ENOSPC,
+          "33rd process rejected");
+    CHECK(group.member_count == ZP_GROUP_MAX_MEMBERS, "group remains within bound");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze maximum-size group");
+    CHECK(cb.enrolled == ZP_GROUP_MAX_MEMBERS && cb.arm_members == ZP_GROUP_MAX_MEMBERS,
+          "all 32 members enrolled");
+    CHECK(zp_group_release_all(&group) == 0, "commit max-size group");
+    for (i = 0; i < ZP_GROUP_MAX_MEMBERS; i++)
+        CHECK(wait_marker(markers[i], 3000) == 0, "member workload executed after commit");
+    CHECK(zp_group_shutdown(&group, 3000) == 0, "shutdown maximum group");
+    for (i = 0; i < ZP_GROUP_MAX_MEMBERS; i++) {
+        if (!(group.members[i].reaped &&
+              ((WIFEXITED(group.members[i].wait_status) &&
+                WEXITSTATUS(group.members[i].wait_status) == 0) ||
+               (WIFSIGNALED(group.members[i].wait_status) &&
+                (WTERMSIG(group.members[i].wait_status) == SIGTERM ||
+                 WTERMSIG(group.members[i].wait_status) == SIGKILL))))) {
+            fprintf(stderr, "member %zu reaped=%d wait_status=0x%x pid=%ld\n",
+                    i, group.members[i].reaped, group.members[i].wait_status,
+                    (long)group.members[i].ref.pid);
+            errno = EPROTO;
+            return -1;
+        }
+    }
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS 32-member group limit; 33rd launch rejected");
+    return 0;
+}
+
+static int test_shutdown_before_release_aborts_gate(void) {
+    struct zp_group group;
+    struct zp_process_ref member;
+    char marker[256];
+
+
+    CHECK(make_path(marker, sizeof(marker), "shutdown-before-release.marker") == 0, "marker path");
+    CHECK(zp_group_init(&group, 2010) == 0, "init");
+    CHECK(spawn_worker(&group, 0, marker, ZP_ROLE_MINI_HORIZON, &member) == 0, "spawn held");
+    CHECK(zp_group_shutdown(&group, 100) == 0, "shutdown frozen-unarmed group");
+    CHECK(group.members[0].reaped, "held member reaped by pidfd");
+    CHECK((WIFSIGNALED(group.members[0].wait_status) ||
+           WIFEXITED(group.members[0].wait_status)), "held member cannot remain live");
+    CHECK(marker_absent(marker) == 0, "workload remains unexecuted");
+    CHECK(zp_group_destroy(&group) == 0, "destroy");
+    puts("PASS shutdown before group release keeps workloads unexecuted");
+    return 0;
+}
+
+static int orphan_manager_mode(const char *pidfile, const char *marker) {
+    struct zp_group group;
+    struct zp_process_ref ref;
+    struct cb_state cb = {0};
+    FILE *fp;
+    if (zp_group_init(&group, 2999) != 0) return 41;
+    if (spawn_worker(&group, 1, marker, ZP_ROLE_MINI_HORIZON, &ref) != 0) return 42;
+    if (zp_group_freeze(&group, enroll_cb, arm_cb, &cb) != 0) return 43;
+    if (zp_group_release_all(&group) != 0) return 44;
+    if (wait_marker(marker, 2000) != 0) return 45;
+    fp = fopen(pidfile, "w");
+    if (!fp) return 46;
+    fprintf(fp, "%ld\n", (long)ref.pid);
+    fclose(fp);
+    /* Simulate supervisor crash after workload exec: deliberately skip
+     * destroy/abort and exit without orderly group shutdown. */
+    _exit(0);
+}
+
+static int test_active_group_abort_and_generation_restart(void) {
+    struct zp_group group;
+    struct cb_state first_cb = {0}, second_cb = {0};
+    struct zp_process_ref old_a, old_b, fresh;
+    char marker_a[256], marker_b[256], marker_fresh[256];
+
+    CHECK(make_path(marker_a, sizeof(marker_a), "active-abort-a.marker") == 0, "first marker path");
+    CHECK(make_path(marker_b, sizeof(marker_b), "active-abort-b.marker") == 0, "second marker path");
+    CHECK(make_path(marker_fresh, sizeof(marker_fresh), "restart-fresh.marker") == 0, "restart marker path");
+    CHECK(zp_group_init(&group, 2020) == 0, "initialize first generation");
+    CHECK(spawn_worker(&group, 1, marker_a, ZP_ROLE_MINI_HORIZON, &old_a) == 0,
+          "spawn first long-lived member");
+    CHECK(spawn_worker(&group, 1, marker_b, ZP_ROLE_PROVIDER, &old_b) == 0,
+          "spawn second long-lived member");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &first_cb) == 0,
+          "freeze first generation");
+    CHECK(zp_group_release_all(&group) == 0, "activate first generation");
+    CHECK(wait_marker(marker_a, 2000) == 0 && wait_marker(marker_b, 2000) == 0,
+          "both members reached workload execution");
+    CHECK(zp_group_abort(&group) == 0, "revoke active group fail-closed");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED, "abort latches failed-closed state");
+    CHECK(group.members[0].reaped && group.members[1].reaped,
+          "abort reaps every group member through retained pidfds");
+    CHECK(WIFSIGNALED(group.members[0].wait_status) &&
+          WTERMSIG(group.members[0].wait_status) == SIGKILL &&
+          WIFSIGNALED(group.members[1].wait_status) &&
+          WTERMSIG(group.members[1].wait_status) == SIGKILL,
+          "active members are forcibly revoked");
+    CHECK(zp_group_shutdown(&group, 0) == -1 && errno == ECANCELED,
+          "failed-closed group cannot be gracefully restarted in place");
+    CHECK(zp_group_destroy(&group) == 0, "destroy revoked generation");
+
+    CHECK(zp_group_init(&group, 2021) == 0, "initialize new generation after teardown");
+    CHECK(spawn_worker(&group, 0, marker_fresh, ZP_ROLE_MINI_HORIZON, &fresh) == 0,
+          "spawn member in new generation");
+    CHECK(zp_group_validate_ref(&group, &old_a) == -1 && errno == ESTALE,
+          "reject old-generation reference after restart");
+    CHECK(zp_group_validate_ref(&group, &old_b) == -1 && errno == ESTALE,
+          "reject second old-generation reference after restart");
+    CHECK(zp_group_validate_ref(&group, &fresh) == 0,
+          "accept new-generation process reference");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &second_cb) == 0,
+          "freeze restarted generation");
+    CHECK(zp_group_release_all(&group) == 0, "commit restarted generation");
+    CHECK(wait_marker(marker_fresh, 2000) == 0, "new-generation workload executes");
+    CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown restarted generation");
+    CHECK(zp_group_destroy(&group) == 0, "destroy restarted generation");
+    puts("PASS active-group revocation, pidfd reaping and stale-generation rejection after restart");
+    return 0;
+}
+
+static int test_supervisor_death_kills_held_child(void) {
+    char pidfile[256], marker[256], text[64];
+    pid_t manager;
+    FILE *fp;
+    long worker_pid = -1;
+    int status, pidfd, rc;
+    struct pollfd pfd;
+
+    CHECK(make_path(pidfile, sizeof(pidfile), "orphan-worker.pid") == 0, "pid path");
+    CHECK(make_path(marker, sizeof(marker), "orphan-worker.marker") == 0, "marker path");
+    manager = fork();
+    CHECK(manager >= 0, "fork manager fixture");
+    if (manager == 0) {
+        execl(self_executable, self_executable, "--zp-orphan-manager",
+              pidfile, marker, (char *)NULL);
+        _exit(127);
+    }
+    CHECK(reap(manager, &status) == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "manager fixture exits abruptly");
+    fp = fopen(pidfile, "r");
+    CHECK(fp != NULL, "read worker pid");
+    CHECK(fgets(text, sizeof(text), fp) != NULL, "read pid text");
+    fclose(fp);
+    worker_pid = strtol(text, NULL, 10);
+    CHECK(worker_pid > 0, "valid worker pid");
+#ifdef SYS_pidfd_open
+    pidfd = (int)syscall(SYS_pidfd_open, (pid_t)worker_pid, 0u);
+#else
+    pidfd = -1; errno = ENOSYS;
+#endif
+    CHECK(pidfd >= 0, "open pidfd for observed child");
+    pfd.fd = pidfd; pfd.events = POLLIN | POLLHUP; pfd.revents = 0;
+    do { rc = poll(&pfd, 1, 3000); } while (rc < 0 && errno == EINTR);
+    close(pidfd);
+    CHECK(rc == 1 && (pfd.revents & (POLLIN | POLLHUP)),
+          "parent-death signal terminates child even without manager cleanup");
+    CHECK(marker_present(marker) == 0, "worker executed before supervisor exit");
+    puts("PASS supervisor death signal terminates post-exec workload");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    ssize_t n;
+    n = readlink("/proc/self/exe", self_executable, sizeof(self_executable) - 1);
+    if (n <= 0 || (size_t)n >= sizeof(self_executable) - 1) {
+        perror("readlink /proc/self/exe");
+        return 1;
+    }
+    self_executable[n] = '\0';
+    if (argc == 4 && strcmp(argv[1], "--zp-worker") == 0)
+        return worker_mode(argv[2], argv[3]);
+    if (argc == 4 && strcmp(argv[1], "--zp-orphan-manager") == 0)
+        return orphan_manager_mode(argv[2], argv[3]);
+    if (!mkdtemp(temp_directory)) { perror("mkdtemp"); return 1; }
+
+    if (test_two_phase_group_commit() != 0 ||
+        test_post_freeze_admission_denied() != 0 ||
+        test_partial_enrollment_aborts_all() != 0 ||
+        test_arm_failure_never_executes() != 0 ||
+        test_process_exit_before_freeze() != 0 ||
+        test_exec_image_pinned_by_fd() != 0 ||
+        test_symlink_exec_target_rejected() != 0 ||
+        test_exec_failure_aborts_whole_group() != 0 ||
+        test_child_exec_context_is_sanitized() != 0 ||
+        test_group_capacity_is_bounded() != 0 ||
+        test_shutdown_before_release_aborts_gate() != 0 ||
+        test_active_group_abort_and_generation_restart() != 0 ||
+        test_supervisor_death_kills_held_child() != 0)
+        return 1;
+    puts("PASS all zero-process-lifecycle prototype tests");
+    return 0;
+}

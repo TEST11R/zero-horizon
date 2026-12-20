@@ -193,7 +193,7 @@ int main(int argc,char **argv) {
     g_after_signal_errno=kill(child,SIGUSR1)==0?0:errno;
     int lookup=link_lookup(id);
     g_post_close_kill_link_lookup_errno=link_lookup(g_kill_link_id);
-    (void)write(pipefd[1],"x",1);
+    if (write(pipefd[1], "x", 1) != 1) { perror("release link lifetime child"); return 1; }
     (void)close(pipefd[1]);
     (void)waitpid(child,NULL,0);
     if(after==0)

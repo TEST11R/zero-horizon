@@ -130,3 +130,181 @@ A future narrow remote-workforce adapter is optional and must wait for actual Ar
 5. Only then implement the Zero-owned Mini Horizon supervisor/adapter.
 
 **Status remains PROPOSED until reviewed and implemented.**
+
+
+## Prototype evidence — ZH-CP-003 (2026-12-18)
+
+A downstream-only, non-production lifecycle prototype now exists at
+integration/zero-process-lifecycle/. It provides a bounded group state machine,
+direct-child admission with a held release-gate contract, pidfd process identity,
+/proc start-time and PID-namespace snapshots, two-phase enrollment/arm callbacks,
+admission freeze, stale-reference denial and pidfd-based shutdown. Seven native
+AArch64 scenarios and the same seven ASan/UBSan scenarios pass; x86-64
+cross-compilation passes but was not run.
+
+This evidence does not change the ADR status from PROPOSED. The callbacks are
+test stubs and are not connected to Zero's BPF LSM. The current production
+seal path still uses a single g_last_protected_pid, freezes its PID map, and
+lacks qualified post-arm group admission. The prototype does not verify that a
+caller-supplied child is actually blocked on its gate, does not contain forked
+descendants, and must not be launched from the secret-bearing broker process.
+A production supervisor, group-capable kernel admission API, descendant
+controls, exec/descriptor hygiene and adversarial qualification remain
+prerequisites.
+
+
+## ZH-CP-004 — shared-gate process launcher and kernel admission contract (2026-12-18)
+
+The non-production prototype under integration/zero-process-lifecycle/ has
+moved from caller-supplied per-child socket gates to a manager-owned launcher
+and one shared atomic futex gate. It opens executable ELF files before fork,
+holds each direct child in a trusted bootstrap, applies no_new_privs and
+descriptor hygiene, enrolls the whole set through callbacks, publishes one
+group release state, executes via execveat on the already-open file descriptor,
+and checks each exec status. It retains pidfds and reaps direct children using
+waitid(P_PIDFD). Twelve native scenarios, twelve ASan/UBSan scenarios and
+twelve GCC analyzer scenarios pass; x86-64 cross-compilation passes but was not
+executed on the AArch64 host.
+
+The proposed production kernel API, task identity, measured executable
+enforcement, descendant policy and hostile-root acceptance gates are specified
+in docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. This does not change ADR-0001
+from PROPOSED and does not qualify Zero security. The callbacks remain stubs;
+the current single-g_last_protected_pid seal API is still unsuitable for group
+admission. Mini Horizon has not been launched by this prototype.
+
+
+### Task-storage feasibility preflight — ZH-T022
+
+On era (Linux 7.0.0-1017-oracle, AArch64), the read-only preflight found
+bpf_lsm_task_alloc, bpf_lsm_task_free, bpf_lsm_ptrace_access_check,
+bpf_lsm_task_kill and bpf_lsm_bprm_check_security in running vmlinux BTF.
+The installed UAPI exposes BPF_MAP_TYPE_TASK_STORAGE and task-storage helper
+IDs 156/157; the matching LSM hook header declares the hooks.
+
+This makes task storage the leading first kernel prototype candidate, not a
+qualified implementation. No BPF map/program was created or loaded. The
+verifier, task-storage pidfd map-update path, task_alloc clone-denial behavior,
+thread-group leader handling and atomic group commit all remain untested.
+See docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md and
+checkpoints/TRYOUTS.md (ZH-T022).
+
+
+### Exact Oracle 1017 task-storage source review — ZH-T026
+
+A read-only reconstruction of Canonical linux-oracle-7.0 7.0.0-1017.21~24.04.1
+confirms task_alloc runs after the child task's usage reference and BPF storage
+pointer are initialized, but before PID/TGID/group_leader assignment and before
+wake_up_new_task(). The hook can deny creation by returning an error.
+The exact BPF LSM source lists task_alloc as sleepable and routes its default
+helper lookup through tracing/base helpers where task_storage_get is
+registered. The task-storage helper's RCU and task-refcount preconditions are
+consistent with the observed task_alloc ordering.
+
+This strengthens the feasibility case for a one-shot spawn permit consumed by
+task_alloc and a child storage record attached before the child can run. It is
+still only source/API evidence: no BTF-aware map creation, verifier run,
+program load, hook attachment, spawn probe, fork/clone enforcement or
+group-wide seal has been tested. ZH-015 remains PARTIAL and ADR-0001 remains
+PROPOSED. See docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md and
+checkpoints/TRYOUTS.md (ZH-T026).
+
+
+## ZH-CP-005 — first exact-kernel task admission runtime proof (2026-12-18)
+
+A standalone probe under integration/zero-process-lifecycle/kernel-probe/
+now creates BPF task storage, loads a sleepable BPF LSM task_alloc program,
+passes the Oracle 1017 kernel verifier and attaches the hook in a disposable
+QEMU TCG guest booted from the exact host kernel image. The hook consumes a
+one-shot supervisor permit atomically and attaches a child task-storage record
+before the child can run. PIDFD lookup sees the marker after fork returns.
+Tagged descendant fork, supervisor fork without a permit, legacy clone,
+clone3, vfork and CLONE_THREAD are denied. A task created before hook attach
+with no Zero storage record is allowed to fork, proving the final prototype
+does not globally deny untracked tasks. Re-arming the permit admits exactly
+one further child. Three consecutive guest boots passed; raw logs are
+preserved in the kernel-probe results directory.
+
+This is a narrow verifier/runtime proof for Oracle 7.0.0-1017 only. It does not
+implement production supervisor identity or permit custody, group IDs/epochs,
+multi-member group sealing, measured immutable exec, ptrace/task_kill target
+resolution, reboot recovery or hostile-root resistance. The probe remains
+disconnected from production Zero Core; no host BPF attachment or production
+arming occurred. ZH-015 remains PARTIAL and ADR-0001 remains PROPOSED.
+
+
+## ZH-CP-006 — post-reap task-storage lookup evidence (2026-12-18)
+
+The disposable task_alloc probe now retains the admitted child's PIDFD after
+checking its task-storage marker, terminates and reaps the child, and performs
+another TASK_STORAGE lookup through that same still-open PIDFD. Lookup returns
+ENOENT after exit/reaping; the prior marker is no longer reachable via that
+PIDFD. The check passed in three consecutive fresh Oracle 1017 QEMU TCG boots.
+Raw serial evidence is stored in the kernel-probe results folder and indexed
+in checkpoints/TRYOUTS.md (ZH-T028).
+
+This is not proof of exact backing-memory reclamation timing, PID reuse,
+task_free/exit race safety or production lifecycle recovery. ZH-015 remains
+PARTIAL and ADR-0001 remains PROPOSED.
+
+
+## ZH-CP-014 — task-storage authority and map-FD custody review
+
+The current production `zero-core/src/seal.c` remains a pre-arm PID enrollment
+model: `arcum_seal_add_pid()` writes a PID-to-byte entry before arm,
+`g_last_protected_pid` is a single-target gate, and `arcum_seal_arm()` freezes
+the PID, owner and sealed-state maps before publishing the sealed flag. This
+path does not provide post-arm dynamic child admission or typed task records.
+
+The disposable ZH-T033–T035 typed task_alloc probe instead uses a separate
+TASK_STORAGE map and user-space `BPF_MAP_UPDATE_ELEM` to seed/re-arm records.
+Any process holding that map FD can perform those updates. Nonzero identity
+fields are not authenticated. Copying this prototype into production would
+therefore either conflict with production map freeze or introduce an
+unauthenticated post-arm update path.
+
+`docs/TASK-STORAGE-AUTHORITY-CUSTODY-REVIEW.md` records the source facts,
+three candidate authority models (pre-authorized bounded budget,
+kernel-mediated authenticated Zero command, native Zeromium LSM records),
+required disposable experiments and hard gates. No option is selected and no
+production source is changed. ADR-0001 remains PROPOSED; ZH-015 remains PARTIAL.
+
+
+## ZH-CP-019 — BPF command custody candidate and production gap (2026-12-19)
+
+A disposable candidate `bpf_lsm_bpf` owner-TGID guard denied tested commands
+from a forked non-owner holding inherited map/program/link FDs and retained
+owner positive controls. Three fresh exact Oracle 1017 QEMU boots passed.
+
+Read-only review of current production `build_bpf_cmd_deny()` identified
+unlisted BPF commands that fall through to allow, including MAP_CREATE,
+OBJ_PIN, BTF_LOAD and MAP_FREEZE. No production `seal.c` change was made.
+The candidate guard is not production parity. Pre-existing FDs before arm,
+SCM_RIGHTS/procfs/pidfd_getfd, supported link detachment, owner TGID thread
+custody and authenticated supervisor identity remain open. ADR-0001 remains
+PROPOSED and ZH-015 remains PARTIAL. Detailed notes: `docs/BPF-COMMAND-CUSTODY-REVIEW.md`.
+
+
+## ZH-CP-020 — pre-existing BPF FD holder custody (2026-12-19)
+
+The disposable BPF command-custody test now creates a non-owner process before
+`bpf_lsm_bpf` guard attach, leaving map FDs open across the guard transition.
+After attach the owner passes guard program/link FDs via SCM_RIGHTS; the
+pre-existing process is denied the tested BPF commands, and the map value
+remains unchanged. Three fresh exact Oracle 1017 QEMU boots passed. This is
+not production policy parity; `/proc/<pid>/fd`, `pidfd_getfd`, pinned objects
+and the production BPF command-table gap remain open. ADR-0001 stays PROPOSED;
+ZH-015 remains PARTIAL.
+
+
+## ZH-CP-022 — exact pid_tgid owner binding and descriptor discovery (2026-12-19)
+
+The disposable BPF command guard now compares the full pid_tgid rather than
+TGID alone and rejects a sibling pthread within the same process. A pre-existing
+non-owner can successfully recover owner map/link/program FDs through
+pidfd_getfd and discover `anon_inode:bpf_link` through procfs, but BPF commands
+through the recovered FDs remain EPERM. This confirms command mediation is
+required; FD secrecy is not a valid boundary. Production remains unchanged and
+still has TGID-based ownership. Single-thread owner lifecycle/delegation and
+all other fd/pin paths remain open. ADR-0001 stays PROPOSED; ZH-015 remains
+PARTIAL.

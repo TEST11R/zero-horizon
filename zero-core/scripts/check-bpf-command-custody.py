@@ -1,0 +1,528 @@
+#!/usr/bin/env python3
+"""Static regression guard for the production BPF command owner gate."""
+from pathlib import Path
+import re
+import sys
+
+source = Path(__file__).resolve().parents[1] / "src" / "seal.c"
+text = source.read_text(encoding="utf-8")
+start = text.find("static int build_bpf_cmd_deny(")
+end = text.find("/* Once sealed, only the owner tgid may walk bpffs.", start)
+if start < 0 or end < 0:
+    raise SystemExit("FAIL: cannot locate build_bpf_cmd_deny()")
+body = text[start:end]
+
+# These eight commands intentionally remain denied even to the broker owner.
+expected_deny_all = {34, 29, 28, 9, 5, 2, 3, 8}
+# These twelve commands have explicit owner-check branches before the default.
+expected_explicit_owner = {1, 4, 7, 11, 12, 13, 14, 15, 19, 23, 30, 31}
+instructions = re.findall(r"out\[n\+\+\] = (.*?);", body)
+branch_rows = []
+for index, insn in enumerate(instructions):
+    match = re.fullmatch(r"I_JEQ_IMM\(R6,\s*(\d+),\s*(\d+)\).*", insn)
+    if match:
+        branch_rows.append((int(match.group(1)), index, int(match.group(2))))
+values = [value for value, _, _ in branch_rows]
+if len(values) != len(set(values)):
+    raise SystemExit("FAIL: duplicate BPF command branch")
+if set(values) != expected_deny_all | expected_explicit_owner:
+    raise SystemExit(f"FAIL: command branch drift: {sorted(set(values))}")
+deny_index = next((i for i, insn in enumerate(instructions)
+                   if insn.startswith("I_MOV64_IMM(R0, -1)")), -1)
+owner_index = next((i for i, insn in enumerate(instructions)
+                    if insn.startswith("I_CALL(BPF_FUNC_get_current_pid_tgid)")), -1)
+if deny_index < 0 or owner_index < 0:
+    raise SystemExit("FAIL: deny or owner instruction not found")
+for value, index, offset in branch_rows:
+    target = index + offset + 1
+    if value in expected_deny_all and target != deny_index:
+        raise SystemExit(f"FAIL: deny-all command {value} targets instruction {target}, expected {deny_index}")
+    if value in expected_explicit_owner and target != owner_index:
+        raise SystemExit(f"FAIL: owner command {value} targets instruction {target}, expected {owner_index}")
+default_index = next((i for i, insn in enumerate(instructions)
+                      if insn.startswith("I_JA(2)")), -1)
+if default_index < 0 or default_index + 2 + 1 != owner_index:
+    raise SystemExit("FAIL: unmatched commands do not jump to owner check")
+allow_index = next((i for i, insn in enumerate(instructions)
+                    if insn.startswith("I_MOV64_IMM(R0, 0)") and i > default_index), -1)
+owner_match = next(((i, int(re.search(r",\s*(-?\d+)\)\s*$", insn).group(1)))
+                    for i, insn in enumerate(instructions)
+                    if insn.startswith("I_JEQ_REG(R0, R7,")), None)
+if allow_index < 0 or owner_match is None or owner_match[0] + owner_match[1] + 1 != allow_index:
+    raise SystemExit("FAIL: matching owner pid_tgid does not reach explicit allow return")
+if "I_LD_MAP_FD_LO(R1, owner_tid_fd)" not in body:
+    raise SystemExit("FAIL: exact pid_tgid owner map lookup missing")
+if "I_RSH64_IMM(R0, 32)" in body:
+    raise SystemExit("FAIL: BPF command owner comparison was weakened to TGID-only")
+if "I_LDX_DW(R0, R0, 0)" not in body:
+    raise SystemExit("FAIL: owner pid_tgid value is not loaded as 64-bit")
+seal = text
+if "g_owner_tid_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1, BPF_F_RDONLY_PROG)" not in seal:
+    raise SystemExit("FAIL: exact owner pid_tgid map must have an 8-byte value")
+if "build_bpf_cmd_deny(ins, 64, g_sealed_fd, g_owner_tid_fd)" not in seal:
+    raise SystemExit("FAIL: production BPF hook is not wired to exact owner map")
+if "g_owner_pid_tgid = owner;" not in seal:
+    raise SystemExit("FAIL: exact owner pid_tgid is not pinned at seal initialization")
+if "current_owner != g_owner_pid_tgid" not in seal:
+    raise SystemExit("FAIL: arm does not enforce same owner thread as initialization")
+if "bpf_map_freeze(g_owner_tid_fd)" not in seal:
+    raise SystemExit("FAIL: exact owner pid_tgid map is not frozen before sealing")
+arm_start = seal.find("int arcum_seal_arm(void)")
+if arm_start < 0:
+    raise SystemExit("FAIL: arcum_seal_arm() not found")
+arm = seal[arm_start:]
+owner_guard = arm.find("current_owner != g_owner_pid_tgid")
+revocation = arm.find("revoke_foreign_bpf_links()")
+owner_freeze = arm.find("bpf_map_freeze(g_owner_tid_fd)")
+sealed_publish = arm.find("bpf_map_update(g_sealed_fd, &sealed_key, &one, 0)")
+if owner_guard < 0 or revocation < 0 or owner_guard > revocation:
+    raise SystemExit("FAIL: arm thread identity is not checked before revocation/arming side effects")
+if owner_freeze < 0 or sealed_publish < 0 or owner_freeze > sealed_publish:
+    raise SystemExit("FAIL: exact owner map is not frozen before sealed=1 publication")
+if "static int current_pid_tgid(uint64_t *out)" not in seal:
+    raise SystemExit("FAIL: checked pid_tgid acquisition helper missing")
+
+# Guard the exact verifier failure fixed on Oracle 1017: build_getattr_deny's
+# early allow branches must land on MOV64 R0,0, not the following EXIT.
+getattr_start = seal.find("static int build_getattr_deny(")
+getattr_end = seal.find("/* ---- Public API ---- */", getattr_start)
+if getattr_start < 0 or getattr_end < 0:
+    raise SystemExit("FAIL: build_getattr_deny() not found")
+getattr_body = seal[getattr_start:getattr_end]
+getattr_insns = re.findall(r"out\[n\+\+\] = (.*?);", getattr_body)
+getattr_allow = next((i for i, insn in enumerate(getattr_insns)
+                      if insn.startswith("I_MOV64_IMM(R0, 0)")), -1)
+getattr_branches = []
+for i, insn in enumerate(getattr_insns):
+    m = re.fullmatch(r"I_JEQ_IMM\(R0,\s*0,\s*(\d+)\).*", insn)
+    if m: getattr_branches.append(i + int(m.group(1)) + 1)
+    m = re.fullmatch(r"I_JNE_IMM\(R0,\s*1,\s*(\d+)\).*", insn)
+    if m: getattr_branches.append(i + int(m.group(1)) + 1)
+early_allow_targets = [target for index, target in enumerate(getattr_branches) if index < 2]
+if getattr_allow < 0 or len(getattr_branches) != 3 or early_allow_targets != [getattr_allow, getattr_allow]:
+    raise SystemExit("FAIL: getattr early allow branches do not target R0=0")
+if "btf_member_offset_in_type" not in seal or "BTF_KIND_UNION" not in seal or "name[0] == '\\0'" not in seal:
+    raise SystemExit("FAIL: BTF anonymous struct/union member traversal missing")
+
+kill_start = seal.find("static int build_kill_prog(")
+kill_end = seal.find("/* Return -EPERM once the sealed flag is 1", kill_start)
+if kill_start < 0 or kill_end < 0:
+    raise SystemExit("FAIL: dedicated task_kill policy builder missing")
+kill_body = seal[kill_start:kill_end]
+for required in ("owner_tid_fd", "I_LDX_W(R9, R1, 16)", "I_JEQ_IMM(R9, 9", "I_JEQ_IMM(R9, 15"):
+    if required not in kill_body:
+        raise SystemExit(f"FAIL: task_kill policy missing {required}")
+if "kill_jumps_valid(ins, nk)" not in seal:
+    raise SystemExit("FAIL: task_kill branch-target selfcheck missing")
+if seal.count('strstr(target, "bpf_link")') != 2 or seal.count('strstr(target, "bpf-link")') != 2:
+    raise SystemExit("FAIL: x86/AArch64 foreign BPF-link FD discovery must accept both kernel spellings")
+# TASK_STORAGE group admission must be production-wired, not merely present in
+# the disposable prototype. Check the BTF map, hook, owner record, shared
+# atomic budget and descendant-aware guards together.
+for required in (
+    "#define SEAL_LINK_COUNT 15",
+    "static int load_seal_task_record_btf(void)",
+    "static int create_seal_task_storage_map(int btf_fd)",
+    "BPF_MAP_TYPE_TASK_STORAGE",
+    "static int create_seal_group_budget_map(void)",
+    "static int initialize_seal_group_budget(void)",
+    "static int build_task_alloc_prog(",
+    "btf_find_func(&btf, \"bpf_lsm_task_alloc\")",
+    'bpf_prog_load_lsm_flags(task_alloc_insns',
+    '"arcum_taskalloc", 1, BPF_F_SLEEPABLE',
+    'remember_link(g_task_alloc_link, "task-alloc-link")',
+    'seed_seal_task_storage(pidfd)',
+    'I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12)',
+    'SEAL_TASK_ROLE_WORKLOAD',
+    'I_ST_W(R10, -16, 0)',
+    'bpf_map_freeze(g_task_storage_fd)',
+    'bpf_map_freeze(g_group_budget_fd)',
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL TASK_STORAGE production integration missing {required}")
+guard_start = seal.find("static int build_task_guard(")
+guard_end = seal.find("static int build_ptrace_prog(", guard_start)
+kill_start = seal.find("static int build_kill_prog(")
+kill_end = seal.find("/* Return -EPERM once the sealed flag", kill_start)
+if guard_start < 0 or guard_end < 0 or kill_start < 0 or kill_end < 0:
+    raise SystemExit("FAIL TASK_STORAGE-aware task guards not found")
+if "BPF_FUNC_task_storage_get" not in seal[guard_start:guard_end]:
+    raise SystemExit("FAIL ptrace/task_getpgid guards do not consult TASK_STORAGE")
+if "BPF_FUNC_task_storage_get" not in seal[kill_start:kill_end]:
+    raise SystemExit("FAIL task_kill does not consult TASK_STORAGE descendants")
+init_start = seal.find("int arcum_seal_init(void)")
+arm_start = seal.find("int arcum_seal_arm(void)")
+if init_start < 0 or arm_start < 0:
+    raise SystemExit("FAIL production seal init/arm missing")
+init = seal[init_start:arm_start]
+if 'remember_link(g_task_alloc_link, "task-alloc-link")' not in init:
+    raise SystemExit("FAIL task_alloc link is not in owned-link revocation set")
+if 'bpf_obj_pin(g_task_storage_fd, "/sys/fs/bpf/arcum/task-storage")' not in init:
+    raise SystemExit("FAIL TASK_STORAGE map not pinned")
+if 'bpf_obj_pin(g_group_budget_fd, "/sys/fs/bpf/arcum/group-budget")' not in init:
+    raise SystemExit("FAIL group budget map not pinned")
+arm = seal[arm_start:]
+for map_name in ("g_task_storage_fd", "g_group_budget_fd"):
+    freeze = arm.find(f"bpf_map_freeze({map_name})")
+    publish = arm.find("bpf_map_update(g_sealed_fd, &sealed_key, &one, 0)")
+    if freeze < 0 or publish < 0 or freeze > publish:
+        raise SystemExit(f"FAIL {map_name} must be frozen before sealed=1")
+
+arm64 = seal[seal.find("#elif defined(__aarch64__)"):seal.find("#else\n/* Unsupported architectures")]
+for required in ("0xc00000b7u", "434", "438", "129", "130", "131", "424", "PR_SET_NO_NEW_PRIVS", "PTRACE_GETREGSET"):
+    if required not in arm64:
+        raise SystemExit(f"FAIL: AArch64 blindfold/revocation path missing {required}")
+
+# CP035: production supervisor records must remain PENDING until a fresh,
+# channel-bound owner signature authorizes the exact broker pid_tgid.
+root = Path(__file__).resolve().parents[1] / "src"
+broker = (root / "broker.c").read_text(encoding="utf-8")
+owner = (root / "owner.c").read_text(encoding="utf-8")
+handshake = (root / "secure_handshake.c").read_text(encoding="utf-8")
+lease = (root / "supervisor_lease.c").read_text(encoding="utf-8")
+
+for required in (
+    "SEAL_TASK_ROLE_PENDING",
+    "int arcum_seal_authorize_supervisor(",
+    "record.role = SEAL_TASK_ROLE_SUPERVISOR",
+    "record.spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET",
+    "record.lease_cookie = cookie",
+    "g_supervisor_authorized_count != g_protected_count",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL owner lease authorization missing from seal: {required}")
+
+for required in (
+    "arcum_supervisor_session_lease_transcript",
+    "arcum_supervisor_session_lease_grant",
+    "arcum_ed25519_verify",
+    "handshake_sha256=%s",
+    "subject_pid_tgid=%llu",
+    "generation=%llu",
+):
+    if required not in lease:
+        raise SystemExit(f"FAIL session lease verifier missing {required}")
+
+for required in (
+    "arcum_handshake_owner_lease(",
+    "arcum_handshake_broker_lease(",
+    "AZLQ1",
+    "AZLP1",
+    "AZLA1",
+    "supervisor_lease_verified",
+):
+    if required not in handshake:
+        raise SystemExit(f"FAIL encrypted supervisor lease exchange missing {required}")
+
+for required in (
+    "arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch)",
+    "arcum_handshake_owner_lease(fd,ed_priv,ed_pub,pin,expect,&ch)",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL production owner path does not request a supervisor lease: {required}")
+
+serve_start = broker.find("static void serve_production(int cfd)")
+serve_end = broker.find("static int daemon_main(void)", serve_start)
+serve = broker[serve_start:serve_end]
+if serve_start < 0 or serve_end < 0:
+    raise SystemExit("FAIL production serve path missing")
+handshake_at = serve.find("arcum_handshake_broker_lease(")
+arm_at = serve.find("production_arm_after_owner_lease(cfd, ch)")
+command_at = serve.find("arcum_channel_socket_recv(cfd, ch")
+if handshake_at < 0 or arm_at < 0 or command_at < 0 or not handshake_at < arm_at < command_at:
+    raise SystemExit("FAIL production broker must verify owner lease and arm before accepting encrypted commands")
+
+arm_helper_start = broker.find("static int production_arm_after_owner_lease(")
+arm_helper_end = broker.find("/* One accepted production connection.", arm_helper_start)
+arm_helper = broker[arm_helper_start:arm_helper_end]
+authorize_at = arm_helper.find("arcum_seal_authorize_supervisor(")
+seal_arm_at = arm_helper.find("arcum_seal_arm()")
+apparmor_apply_at = arm_helper.find("arcum_apparmor_apply(")
+landlock_at = arm_helper.find("arcum_landlock_restrict(")
+seccomp_at = arm_helper.find("arcum_seccomp_deny_dangerous(")
+if not (0 <= authorize_at < seal_arm_at < apparmor_apply_at < landlock_at < seccomp_at):
+    raise SystemExit("FAIL broker owner-lease authorization / arm / AppArmor apply / Landlock / seccomp order")
+
+daemon_start = broker.find("static int daemon_main(void)")
+accept_loop = broker.find("for (;;) {\n        int cfd = accept", daemon_start)
+startup = broker[daemon_start:accept_loop]
+if startup.find("arcum_apparmor_load(") < 0 or startup.find("arcum_seal_init()") < 0 or startup.find("arcum_seal_add_pid(getpid())") < 0:
+    raise SystemExit("FAIL production broker must load the AppArmor policy and prepare BPF/pending supervisor before listen")
+prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
+lab_start = startup.find("} else {", prod_start)
+prod_startup = startup[prod_start:lab_start]
+load_at = prod_startup.find("arcum_apparmor_load(")
+init_at = prod_startup.find("arcum_seal_init()")
+enrol_at = prod_startup.find("arcum_seal_add_pid(getpid())")
+if not (0 <= load_at < init_at < enrol_at):
+    raise SystemExit("FAIL AppArmor policy must load before BPF hooks attach and supervisor enrolment")
+if "arcum_seal_arm()" in prod_startup or "arcum_apparmor_apply(" in prod_startup or "arcum_seccomp_deny_dangerous()" in prod_startup:
+    raise SystemExit("FAIL production broker must remain unarmed and unconfined until signed owner lease")
+if "g_supervisor_authority.highest_generation + 1" not in broker:
+    raise SystemExit("FAIL broker lease generation is not monotonic")
+# CP036: verify concurrent shared-budget coverage across fork/vfork/clone3.
+guest = (Path(__file__).resolve().parents[1] / "tests" / "guest-bpf-command-policy.c").read_text(encoding="utf-8")
+for required in (
+    "#include <linux/sched.h>",
+    "#define SYS_clone3 435",
+    "static pid_t task_storage_spawn_variant(int variant)",
+    "return fork();",
+    "pid_t child = vfork();",
+    "syscall(SYS_clone3, &args, sizeof args)",
+    "syscall(SYS_clone, (unsigned long)SIGCHLD",
+    "request == 'H' || request == 'h'",
+    "spawn_barrier",
+    "spawn_result.children_created != 32",
+    "second_spawn_batch.children_created != 32",
+    "spawn_result.spawn_fork_count == 0",
+    "spawn_result.spawn_vfork_count == 0",
+    "spawn_result.spawn_clone3_count == 0",
+    "second_spawn_batch.spawn_fork_count == 0",
+    "second_spawn_batch.spawn_vfork_count == 0",
+    "second_spawn_batch.spawn_clone3_count == 0",
+    "budget_a.budget_exhausted",
+    "budget_b.budget_exhausted",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP036 concurrent task lifecycle test missing {required}")
+
+# CP037: the production broker and owner binaries are exercised together in
+# a disposable AArch64 guest. Only the nested-hypervisor probe bypass and the
+# persistent same-channel owner PUT/GET helper are ARCUM_TEST_HOOKS-only.
+for required in (
+    "static int g_e2e_production_test;",
+    'strcmp(argv[i], "--e2e-production-test") == 0',
+    "if (g_e2e_production_test)",
+    "!probe.secretmem_ok || !probe.bpf_lsm_ok",
+    "!probe.apparmor || !probe.landlock_ok || !probe.btf",
+    "arcum_apparmor_load(aa_profile)",
+    "arcum_seal_init()",
+    "arcum_seal_add_pid(getpid())",
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP037 broker e2e safety boundary missing {required}")
+startup = broker[daemon_start:accept_loop]
+prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
+lab_start = startup.find("} else {", prod_start)
+prod_startup = startup[prod_start:lab_start]
+if not (0 <= prod_startup.find("arcum_apparmor_load(") <
+        prod_startup.find("arcum_seal_init()") <
+        prod_startup.find("arcum_seal_add_pid(getpid())")):
+    raise SystemExit("FAIL AppArmor policy must load before BPF link attachment")
+if "arcum_seal_arm()" in prod_startup or "arcum_apparmor_apply(" in prod_startup:
+    raise SystemExit("FAIL production broker must stay unarmed/unconfined before lease")
+
+for required in (
+    'strcmp(argv[i], "--e2e-roundtrip") == 0',
+    "arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch)",
+    "owner_e2e_channel_roundtrip(fd, &ch)",
+    'PUT name=e2e-proof pt=',
+    'GET name=e2e-proof',
+    "arcum_owner_parse_get_reply",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL CP037 same-session owner object e2e missing {required}")
+
+runner = (Path(__file__).resolve().parent / "run-broker-owner-e2e-guest.sh").read_text(encoding="utf-8")
+for required in (
+    "arcum-broker-test",
+    "arcum-owner-e2e-test",
+    "apparmor_parser",
+    "parser.conf",
+    "--e2e-production-test daemon",
+    "--e2e-roundtrip",
+    "auth-unlock",
+    "ZH038_OWNER_BROKER_RECOVERY_E2E_PASS",
+    "ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS",
+    "BPF LSM hooks loaded and pinned (15 links)",
+    "enforcing profile verified",
+    "filesystem restricted",
+    "E2E_RUNS",
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP037 e2e runner missing {required}")
+
+# CP038: recovery journal is a pre-listen, owner-proof-gated broker state
+# machine and the selected durable generation is shared with BPF TASK_STORAGE.
+recovery_header = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.h").read_text(encoding="utf-8")
+recovery_source = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.c").read_text(encoding="utf-8")
+seal_header = (Path(__file__).resolve().parents[1] / "src" / "arcum.h").read_text(encoding="utf-8")
+for required in (
+    "ARCUM_RECOVERY_PREPARING",
+    "ARCUM_RECOVERY_ARMING",
+    "ARCUM_RECOVERY_ARMED",
+    "ARCUM_RECOVERY_RECOVERED",
+    "arcum_seal_recovery_read",
+    "arcum_seal_recovery_complete",
+    "arcum_seal_recovery_mark_arming",
+    "arcum_seal_recovery_mark_armed",
+):
+    if required not in recovery_header:
+        raise SystemExit(f"FAIL CP038 recovery journal API missing {required}")
+for required in (
+    "arcum_seal_recovery_read(",
+    "arcum_seal_recovery_begin(",
+    "arcum_seal_recovery_complete(",
+    "arcum_seal_recovery_mark_arming(",
+    "arcum_seal_recovery_mark_armed(",
+    "ch->supervisor_lease_verified",
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP038 broker recovery integration missing {required}")
+recovery_helper_start = broker.find("static int production_recovery_prepare(")
+recovery_helper_end = broker.find("static int production_arm_after_owner_lease(", recovery_helper_start)
+recovery_helper = broker[recovery_helper_start:recovery_helper_end]
+if not (0 <= recovery_helper.find("arcum_seal_recovery_read(") <
+        recovery_helper.find("arcum_seal_recovery_begin(")):
+    raise SystemExit("FAIL clean/recovered broker boot must begin a durable recovery generation")
+if "g_recovery_owner_proof_required = 1" not in recovery_helper:
+    raise SystemExit("FAIL interrupted PREPARING/ARMING/ARMED states must require owner proof")
+arm_start = broker.find("static int production_arm_after_owner_lease(")
+arm_end = broker.find("/* One accepted production connection.", arm_start)
+arm = broker[arm_start:arm_end]
+for required in (
+    "ch->supervisor_generation != g_recovery_generation",
+    "arcum_seal_recovery_complete(g_runtime",
+    "arcum_seal_recovery_begin(g_runtime, g_recovery_generation)",
+    "arcum_seal_recovery_mark_arming(g_runtime",
+    "arcum_seal_authorize_supervisor(",
+    "arcum_seal_arm()",
+    "arcum_seal_recovery_mark_armed(g_runtime",
+):
+    if required not in arm:
+        raise SystemExit(f"FAIL CP038 recovery transition missing {required}")
+if not (0 <= arm.find("arcum_seal_recovery_complete(") <
+        arm.find("arcum_seal_recovery_begin(") <
+        arm.find("arcum_seal_recovery_mark_arming(") <
+        arm.find("arcum_seal_authorize_supervisor(") <
+        arm.find("arcum_seal_arm()") <
+        arm.find("arcum_seal_recovery_mark_armed(")):
+    raise SystemExit("FAIL recovery owner-proof / generation / arm transition order")
+if not (0 <= startup.find("production_recovery_prepare()") <
+        startup.find("int srv = socket(")):
+    raise SystemExit("FAIL recovery journal must be validated before broker listener creation")
+for required in (
+    "int arcum_seal_set_group_generation(uint64_t generation)",
+    "g_task_group_generation = generation",
+):
+    if required not in seal_header + seal:
+        raise SystemExit(f"FAIL CP038 BPF group-generation synchronization API missing {required}")
+set_gen_start = seal.find("int arcum_seal_set_group_generation(")
+set_gen_end = seal.find("int arcum_seal_add_pidfd(", set_gen_start)
+set_gen = seal[set_gen_start:set_gen_end]
+for required in (
+    "caller != g_owner_pid_tgid",
+    "g_protected_count != 0",
+    "g_supervisor_authorized_count != 0",
+    "bpf_map_update(g_group_budget_fd",
+    "g_task_group_generation = generation",
+):
+    if required not in set_gen:
+        raise SystemExit(f"FAIL group generation synchronization not owner/pre-enrollment guarded: {required}")
+daemon_prod_start = startup.find('if (strcmp(g_profile, "production") == 0)')
+daemon_prod_end = startup.find("} else {", daemon_prod_start)
+daemon_prod = startup[daemon_prod_start:daemon_prod_end]
+if not (0 <= daemon_prod.find("arcum_seal_init()") <
+        daemon_prod.find("arcum_seal_set_group_generation(") <
+        daemon_prod.find("arcum_seal_add_pid(getpid())")):
+    raise SystemExit("FAIL recovery-selected generation must be applied before supervisor enrollment")
+if "src/seal_recovery.c" not in (Path(__file__).resolve().parents[1] / "Makefile").read_text(encoding="utf-8"):
+    raise SystemExit("FAIL broker build must link recovery journal implementation")
+apparmor_profile = (Path(__file__).resolve().parents[1] / "enforcement" / "apparmor" / "arcum-broker").read_text(encoding="utf-8")
+if "/run/** rwk," not in apparmor_profile:
+    raise SystemExit("FAIL broker AppArmor profile must allow journal file locking only under /run")
+for required in (
+    'recovery_seed=fresh',
+    'recovery_seed=$(printenv E2E_RECOVERY_SEED)',
+    'recovery-corrupt-marker',
+    'interrupted recovery state=3 generation=1',
+    'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared',
+    'recovery journal ARMED generation=2',
+    'recovery journal ARMED generation=1',
+    'ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP038 recovery e2e runner missing {required}")
+
+# CP039: fs-verity measurements are enrolled from retained read-only file
+# descriptors and enforced on the actual bprm LSM hook for TASK_STORAGE tasks.
+for required in (
+    '#include "measured_exec.h"',
+    "#define SEAL_LINK_COUNT 15",
+    "static int create_seal_exec_allow_map(void)",
+    "BPF_MAP_TYPE_HASH",
+    "static int build_bprm_exec_deny(",
+    'btf_find_func(&btf, "bpf_lsm_bprm_check_security")',
+    'btf_struct_member_offset(&btf, "linux_binprm", "file")',
+    'btf_struct_member_offset(&btf, "inode", "i_flags")',
+    'btf_struct_member_offset(&btf, "inode", "i_ino")',
+    'btf_struct_member_offset(&btf, "inode", "i_size")',
+    'btf_struct_member_offset(&btf, "inode", "i_mode")',
+    'btf_struct_member_offset(&btf, "inode", "i_uid")',
+    'btf_struct_member_offset(&btf, "super_block", "s_dev")',
+    "I_AND64_IMM(R0, 1 << 16)",
+    "ARCUM_EXEC_MEASURE_SHA256",
+    "SEAL_TASK_ROLE_SUPERVISOR",
+    "SEAL_TASK_ROLE_WORKLOAD",
+    "BPF_FUNC_task_storage_get",
+    "BPF_FUNC_get_current_task_btf",
+    "arcum_exec_measure_fd(fd, &measurement)",
+    "F_DUPFD_CLOEXEC",
+    "g_exec_file_fd[g_exec_file_count++] = retained",
+    'bpf_obj_pin(g_exec_allow_fd, "/sys/fs/bpf/arcum/measured-exec")',
+    "bpf_map_freeze(g_exec_allow_fd)",
+    "bprm_exec_jumps_valid(ins, nb)",
+    "EMIT(I_JEQ_IMM(R0, SEAL_TASK_ROLE_SUPERVISOR, 2))",
+    "EMIT(I_LDX_DW(R0, R7, inode_size_off))",
+    "EMIT(I_LDX_H(R0, R7, inode_mode_off))",
+    "EMIT(I_LDX_W(R0, R7, inode_uid_off))",
+    "_Static_assert(offsetof(struct arcum_exec_measurement, size) == 24",
+    "_Static_assert(offsetof(struct arcum_exec_measurement, mode) == 32",
+    "_Static_assert(offsetof(struct arcum_exec_measurement, uid) == 36",
+    "target == i + 3)",
+    "I_AND64_IMM(R2, 0x000fff00)",
+    "I_LSH64_IMM(R2, 12)",
+    "I_RSH64_IMM(R0, 20)",
+    "I_LSH64_IMM(R0, 8)",
+    "I_OR64_REG(R0, R1)",
+    "I_STX_DW(R10, R0, -32)",
+    "kernel dev_t: major<<20 | minor",
+    "userspace new_encode_dev()",
+    "bprm_insns[192]",
+    "bprm_insns, 192,",
+    "n > 192",
+    "struct seal_exec_diag_record",
+    "sizeof(struct seal_exec_diag_record)",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP039 measured-exec production enforcement missing {required}")
+# Validate the encoding conversion against Linux new_encode_dev() vectors.
+# Kernel dev_t is major<<20 | minor; userspace stat.st_dev uses the split
+# major/minor layout returned by new_encode_dev().
+def userspace_new_encode_dev(kernel_dev):
+    major = kernel_dev >> 20
+    minor = kernel_dev & ((1 << 20) - 1)
+    return (minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)
+
+if userspace_new_encode_dev(0x0fd00000) != 0x0000fd00:
+    raise SystemExit("FAIL CP039 kernel->userspace device encoding vector (253:0)")
+if userspace_new_encode_dev(0x12345678) != 0x45612378:
+    raise SystemExit("FAIL CP039 kernel->userspace device encoding extended-minor vector")
+
+if "arcum_seal_add_measured_exec_fd" not in (Path(__file__).resolve().parents[1] / "src" / "arcum.h").read_text(encoding="utf-8"):
+    raise SystemExit("FAIL measured-exec FD enrollment API missing from public kernel interface")
+measured = (Path(__file__).resolve().parents[1] / "src" / "measured_exec.c").read_text(encoding="utf-8")
+for required in (
+    "FS_IOC_MEASURE_VERITY",
+    "FS_VERITY_HASH_ALG_SHA256",
+    "same_stat_identity",
+):
+    if required not in measured:
+        raise SystemExit(f"FAIL fs-verity SHA-256 measurement primitive missing {required}")
+if 'remember_link(g_bprm_link, "bprm-measured-exec-link")' not in seal:
+    raise SystemExit("FAIL bprm LSM link is not retained as an owned link")
+if "BPF LSM hooks loaded and pinned (%d links)" not in seal:
+    raise SystemExit("FAIL broker has not adopted 15-link production seal")
+if "arcum-bpf-command-policy-guest" in runner and "15-link" not in guest:
+    raise SystemExit("FAIL guest runner/test does not assert the 15-link seal inventory")
+print("PASS production BPF policy: 8 deny-all, 28 exact-pid_tgid owner-mediated, 0 default-allow; TASK_STORAGE, owner lease, concurrent clone-family tests, AppArmor-load-before-BPF / apply-after-lease ordering, broker-owner e2e, durable recovery owner-proof gate, measured-exec bprm fs-verity enforcement, generation synchronization, BTF and task_kill and AArch64 blindfold checks pass")

@@ -170,7 +170,7 @@ int main(int argc,char **argv) {
         (void)ptrace(PTRACE_DETACH,child,NULL,NULL);
         after=0;
     }
-    (void)write(pipefd[1],"x",1);
+    if (write(pipefd[1], "x", 1) != 1) { perror("release ptrace probe child"); return 1; }
     close(pipefd[1]);
     (void)waitpid(child,NULL,0);
     if (detached==0 && after==0)

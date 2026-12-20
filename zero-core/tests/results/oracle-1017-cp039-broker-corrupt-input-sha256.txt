@@ -1,0 +1,7 @@
+c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-test-assets/Image-7.0.0-1017-oracle
+633e8b57d709b479fb96e433d797cc53246b41a586eeade5a348339b4d550305  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/arcum-broker-test
+fa70a76a81afe5e5986614a348225202f78cdbb5e61e6d5e7045090ec9cda5ad  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/bin/arcum-owner-e2e-test
+730b85aea72192d33508bd1476c1ed479e0232416f495632ed000a1ed01d0b74  /usr/sbin/apparmor_parser
+1a8caa24f6599ed94b357a852c8de426f2a8774f1584f829d25658905c8f9867  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-broker-owner-regression-20261219/corrupt/run-1/initramfs.cpio.gz
+ef3256c855cf699923306d7d60143140eb345867d9dd5cc72894bcac85b1e351  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-broker-owner-regression-20261219/corrupt/run-1/serial.log
+d629c6bdd6fecf57a093c8ddf3728483e3cc39a97f02b66fda161c2409418303  /var/lib/sentinelx/zero-horizon-measured-exec-cp039/zero-core/results/cp039-broker-owner-regression-20261219/corrupt/run-1/serial.log.gz
