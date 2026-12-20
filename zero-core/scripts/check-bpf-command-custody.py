@@ -134,8 +134,10 @@ for required in (
     'seed_seal_task_storage(pidfd)',
     'I_STX_ATOMIC_CMPXCHG_W(R5, R1, 12)',
     'SEAL_TASK_ROLE_WORKLOAD',
-    'I_ST_W(R10, -24, 0)',
-    '_Static_assert(sizeof(struct seal_task_record) == 48',
+    'I_ST_W(R10, -32, 0)',
+    '_Static_assert(sizeof(struct seal_task_record) == 56',
+    '_Static_assert(offsetof(struct seal_task_record, inventory_slot) == 48',
+    'static int create_task_inventory_map(void)',
     '_Static_assert(offsetof(struct seal_task_record, lease_expires_ns) == 40',
     'lease_expires_ns',
     'BPF_FUNC_ktime_get_ns',
@@ -169,6 +171,8 @@ if 'remember_link(g_task_alloc_link, "task-alloc-link")' not in init:
     raise SystemExit("FAIL task_alloc link is not in owned-link revocation set")
 if 'bpf_obj_pin(g_task_storage_fd, "/sys/fs/bpf/arcum/task-storage")' not in init:
     raise SystemExit("FAIL TASK_STORAGE map not pinned")
+if 'bpf_obj_pin(g_task_inventory_fd, "/sys/fs/bpf/arcum/task-inventory")' not in init:
+    raise SystemExit("FAIL bounded task inventory map not pinned")
 if 'bpf_obj_pin(g_group_budget_fd, "/sys/fs/bpf/arcum/group-budget")' not in init:
     raise SystemExit("FAIL group budget map not pinned")
 arm = seal[arm_start:]
@@ -601,7 +605,7 @@ for required in (
         raise SystemExit(f"FAIL CP056 atomic admission/drain implementation missing {required}")
 
 alloc_start = seal.find("static int build_task_alloc_prog(")
-alloc_end = seal.find("/* Kernel-owned discovery for an expired group.", alloc_start)
+alloc_end = seal.find("/* Bounded protected-group discovery.", alloc_start)
 alloc = seal[alloc_start:alloc_end]
 if alloc_start < 0 or alloc_end < 0:
     raise SystemExit("FAIL CP056 task_alloc builder not found")
@@ -618,8 +622,8 @@ for required in (
     if required not in alloc:
         raise SystemExit(f"FAIL CP056 task_alloc reservation/rollback missing {required}")
 
-revoke_start = seal.find("static int build_task_reap_iter_prog(")
-revoke_end = seal.find("/* Enforce fs-verity", revoke_start)
+revoke_start = seal.find("static int build_task_reap_map_iter_prog(")
+revoke_end = seal.find("/* Complete exactly one pending task admission.", revoke_start)
 revoke = seal[revoke_start:revoke_end]
 if "I_STX_ATOMIC_OR_DW(R0, R1, 0)" not in revoke:
     raise SystemExit("FAIL CP056 revoke iterator does not atomically close admission")
@@ -632,7 +636,7 @@ if "state >> 1" not in seal[seal.find("static int wait_task_admission_drained"):
     raise SystemExit("FAIL CP056 drain does not require zero in-flight count")
 
 arm = seal[arm_start:]
-for map_name in ("g_task_admission_state_fd", "g_task_admission_pending_fd"):
+for map_name in ("g_task_admission_state_fd", "g_task_admission_pending_fd", "g_task_inventory_fd"):
     freeze = arm.find(f"bpf_map_freeze({map_name})")
     publish = arm.find("bpf_map_update(g_sealed_fd, &sealed_key, &one, 0)")
     if freeze < 0 or publish < 0 or freeze > publish:
@@ -702,4 +706,69 @@ for required in (
     if required not in seal:
         raise SystemExit(f"FAIL CP058 pending-key rollback must fail closed: {required} missing")
 
-print("PASS production BPF policy: CP056 close/count drain, CP057 sequential+fanin churn, CP058 real held-fork and failed-copy rollback fixtures, 17 owned hooks, TASK_STORAGE and existing seal checks")
+# CP059: verify the disposable feasibility probe targets the real map-element
+# iterator and balances a PID->task reference kfunc with its release kfunc.
+for required in (
+    "bpf_iter_bpf_map_elem",
+    "bpf_task_from_pid",
+    "bpf_task_release",
+    "I_CALL_KFUNC(task_from_pid_btf)",
+    "I_CALL_KFUNC(task_release_btf)",
+    "BPF_LINK_CREATE",
+    "BPF_ITER_CREATE",
+    "ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS",
+):
+    if required not in seal and required not in guest and required not in runner:
+        raise SystemExit(f"FAIL CP059 bounded-index verifier probe missing {required}")
+
+# CP059: the production reaper is bounded to the fixed array, not the global task list.
+for required in (
+    "SEAL_GROUP_MAX * 2",
+    "inventory_slot",
+    "I_STX_W(R0, R1, 48)",
+    "BPF_FUNC_probe_read_kernel",
+    "I_CALL_KFUNC(task_from_pid_btf)",
+    "bpf_link_create_map_iter(iter_prog, g_task_inventory_fd)",
+    "arcum_idx_rev",
+    "arcum_idx_kill",
+    'bpf_obj_pin(g_task_inventory_fd, "/sys/fs/bpf/arcum/task-inventory")',
+    "bpf_map_freeze(g_task_inventory_fd)",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP059 bounded inventory integration missing {required}")
+if 'btf_find_func(&btf, "bpf_iter_task")' in seal:
+    raise SystemExit("FAIL legacy global bpf_iter_task scan remains in production init")
+if "bpf_iter_bpf_map_elem" not in seal:
+    raise SystemExit("FAIL bounded reaper is not attached to the map-element iterator")
+
+
+
+# Keep the bounded iterator's stack identity words disjoint: start_time is
+# an 8-byte word at -24..-17, slot key is -28..-25 and inventory role is
+# -32..-29. Catch regressions that could alias a role with start_time.
+for required in (
+    "_Static_assert(sizeof(struct seal_reap_stats) == 88",
+    "E(I_STX_W(R10, R0, -32));",
+    "E(I_STX_DW(R10, R0, -24));",
+    "E(I_STX_W(R10, R0, -28));",
+    "E(I_LDX_W(R1, R10, -32));",
+    "E(I_LDX_W(R1, R10, -28));",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP059 bounded-index scratch/layout guard missing {required}")
+for forbidden in (
+    "observed_inventory_role",
+    "task iterator validation-stage",
+    "arcum-seal: inventory slot=",
+):
+    if forbidden in seal:
+        raise SystemExit(f"FAIL CP059 temporary diagnostic instrumentation remains: {forbidden}")
+
+print("PASS production BPF policy: CP056 close/count drain, CP057 sequential+fanin churn, CP058 held-fork/failed-copy fixtures, CP059 bounded 128-slot PID/start-time inventory with non-overlapping identity stack slots, 17 owned hooks, TASK_STORAGE and existing seal checks")
+
+for required in (
+    "bounded task index scanned=258 .*matched=2 signaled=2 failed=0",
+    "bounded task index scanned=258 .*matched=1 signaled=1 failed=0",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP059 runner must assert fixed 128-slot traversal and exact reaping totals: {required}")

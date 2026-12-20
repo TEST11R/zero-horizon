@@ -345,6 +345,8 @@ int arcum_seal_test_pin_owned_links(void);
 /* Disposable-only deterministic fork/revoke interleaving support. */
 int arcum_seal_test_prepare_held_fork(uint64_t user_address);
 int arcum_seal_test_read_admission_state(uint64_t *state);
+/* Disposable CP059 verifier probe for map iteration and referenced task lookup. */
+int arcum_seal_test_probe_bounded_map_iterator(void);
 #endif
 /* Pure path-layout gate: no Landlock syscall or privileges required. */
 int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,

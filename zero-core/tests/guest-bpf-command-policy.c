@@ -1403,6 +1403,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--failed-fork-rollback") == 0) {
         return supervisor_lease_failed_fork_rollback_guest_test();
     }
+    if (argc > 1 && strcmp(argv[1], "--bounded-index-probe") == 0) {
+        return arcum_seal_test_probe_bounded_map_iterator() == 0 ? 0 : 1;
+    }
 
     if (argc > 1 && strcmp(argv[1], "--arm-success") == 0) {
         int protected_gate[2], foreign_gate[2], foreign_result[2];

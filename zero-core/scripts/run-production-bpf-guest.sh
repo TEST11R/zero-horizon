@@ -32,6 +32,7 @@ for mode in $modes; do
         lease-expiry) marker=ZH053_SUPERVISOR_LEASE_EXPIRY_PASS ;;
         held-fork-race) marker=ZH058_HELD_FORK_RACE_PASS ;;
         failed-fork-rollback) marker=ZH058_TASK_FREE_ROLLBACK_PASS ;;
+        bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
         [ "$run" -le "$runs" ] || continue
@@ -77,6 +78,11 @@ INIT
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }
+            grep -qE 'bounded task index scanned=258 .*matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL held-fork bounded index did not validate/reap exactly two protected tasks run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
         fi
         if [ "$mode" = "lease-expiry" ]; then
             grep -q 'ZH055_AUTO_GROUP_TEARDOWN_PASS' "$work/serial.log" || {
@@ -91,6 +97,18 @@ INIT
             }
             grep -q 'ZH056_ADMISSION_DRAIN_PASS' "$work/serial.log" || {
                 echo "FAIL admission drain marker missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -qE 'bounded task index scanned=258 .*matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL expiry did not use the 128-slot bounded index or reap exactly two live members run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "failed-fork-rollback" ]; then
+            grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
+                echo "FAIL failed-fork rollback reaper did not bound its scan or reap only the supervisor run $run" >&2
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }
