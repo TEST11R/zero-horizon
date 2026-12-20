@@ -2018,3 +2018,155 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         Err(BootstrapError::Denied)
     ));
 }
+
+/// Exercise the reusable journal against scoped native files rather than the
+/// legacy marker-only fixture. No managed service is started.
+#[test]
+fn native_task_journal_binds_terminal_to_confirmed_start_and_preserves_spent_ids() {
+    use mini_horizon_v2::{
+        bindings::{ResourceScope, Scope as OperationScope},
+        contracts::{AppResourceId, CapabilityId, OperationId, ProviderId},
+        recovery::RecoveryPublication,
+        tasks::{
+            NativeTaskJournal, NativeTerminalOutcome, RequestHistoryError, RestoredRequestKey,
+            TaskJournalError,
+        },
+    };
+    use native_file_task_journal::FileTaskJournal;
+    use std::time::{Duration, Instant};
+
+    let private = tempfile::tempdir().unwrap();
+    let path = private.path().join("journal");
+    let identity = Identity {
+        building: [91; 16],
+        flat: [92; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    provision(&path, identity, &key).unwrap();
+    let floor = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: nz(commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([41; 16]),
+            &[Mutation::CompareAndSet {
+                key: b"fixture-seed",
+                expected_version: None,
+                value: b"seed",
+            }],
+        )
+        .unwrap()),
+    };
+    let app = registration();
+    let request = |id| RestoredRequestKey {
+        tenant: app.identity.tenant.clone(),
+        client: app.identity.client.clone(),
+        deployment_revision: app.deployment_revision,
+        request: nz(id),
+    };
+    let op = OperationScope {
+        tenant: app.identity.tenant.clone(),
+        client: app.identity.client.clone(),
+        capability: CapabilityId::new("arcum.native.arithmetic").unwrap(),
+        provider: ProviderId::new("arcum.host.native").unwrap(),
+        contract: app.manifest_version,
+        operation: OperationId::new("checked-add").unwrap(),
+        provider_generation: nz(2),
+        resource: Some(ResourceScope {
+            id: AppResourceId::new("fixture.counter").unwrap(),
+            generation: nz(1),
+        }),
+    };
+    let now = Instant::now() + Duration::from_secs(30);
+    let owned = FileTaskJournal::new(&path, scope, &key, &app);
+    let other = FileTaskJournal::new(&path, scope, &key, &app);
+    assert_eq!(owned.record_start(&request(1), &op, now), Ok(()));
+    assert_eq!(
+        other.record_start(&request(1), &op, now),
+        Err(TaskJournalError::AlreadyRecorded)
+    );
+    assert_eq!(
+        other.record_terminal(&request(1), &op, NativeTerminalOutcome::Completed, now),
+        Err(TaskJournalError::Unconfirmed)
+    );
+    let mut wrong = op.clone();
+    wrong.resource.as_mut().unwrap().generation = nz(2);
+    assert_eq!(
+        owned.record_terminal(&request(1), &wrong, NativeTerminalOutcome::Completed, now),
+        Err(TaskJournalError::Unconfirmed)
+    );
+    assert_eq!(
+        owned.record_terminal(&request(1), &op, NativeTerminalOutcome::Completed, now),
+        Ok(())
+    );
+    assert_eq!(
+        owned.record_terminal(&request(1), &op, NativeTerminalOutcome::Completed, now),
+        Err(TaskJournalError::Unconfirmed)
+    );
+    assert_eq!(owned.record_start(&request(2), &op, now), Ok(()));
+    drop(owned);
+
+    let reopened = FileTaskJournal::new(&path, scope, &key, &app);
+    assert_eq!(
+        reopened.record_start(&request(1), &op, now),
+        Err(TaskJournalError::AlreadyRecorded)
+    );
+    assert_eq!(
+        reopened.record_start(&request(2), &op, now),
+        Err(TaskJournalError::AlreadyRecorded)
+    );
+    assert_eq!(
+        reopened.record_terminal(&request(2), &op, NativeTerminalOutcome::Completed, now),
+        Err(TaskJournalError::Unconfirmed)
+    );
+    let history = reopened.confirm_history(floor, now).unwrap();
+    let restored = [request(1), request(2)];
+    let flat = Flat::open_scoped(&path, scope, &key).unwrap();
+    assert_eq!(
+        flat.entries_with_prefix(b"v2/task/").count(),
+        restored.len()
+    );
+    assert_eq!(flat.generation(), history.publication().generation.get());
+    drop(flat);
+    let mut wrong_epoch = floor;
+    wrong_epoch.epoch = nz(floor.epoch.get() + 1);
+    assert!(matches!(
+        reopened.confirm_history(wrong_epoch, now),
+        Err(RequestHistoryError::ScopeMismatch)
+    ));
+    assert!(matches!(
+        reopened.confirm_history(floor, Instant::now()),
+        Err(RequestHistoryError::Unavailable)
+    ));
+
+    let malformed = {
+        let flat = Flat::open_scoped(&path, scope, &key).unwrap();
+        let (existing, _) = flat.entries_with_prefix(b"v2/task/").next().unwrap();
+        let mut key = existing[..existing.len() - 8].to_vec();
+        key.extend_from_slice(&3u64.to_be_bytes());
+        key
+    };
+    commit_once(
+        &path,
+        scope,
+        &key,
+        RequestId([42; 16]),
+        &[Mutation::CompareAndSet {
+            key: &malformed,
+            expected_version: None,
+            value: b"malformed fixture journal record",
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.confirm_history(floor, now),
+        Err(RequestHistoryError::Unavailable)
+    ));
+}
+
+#[path = "v2_installed_readback/native_file_task_journal.rs"]
+mod native_file_task_journal;

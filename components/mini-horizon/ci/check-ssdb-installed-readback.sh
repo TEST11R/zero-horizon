@@ -22,6 +22,8 @@ ROOT
 cp -- "$here/fixtures/ssdb-storage-8cf908c.Cargo.lock" "$lab/Cargo.lock"
 mkdir -p "$lab/crates/ssdb-storage/tests"
 cp -- "$here/fixtures/ssdb_installed_readback.rs" "$lab/crates/ssdb-storage/tests/v2_installed_readback.rs"
+mkdir "$lab/crates/ssdb-storage/tests/v2_installed_readback"
+cp -- "$here/../adapters/ssdb_file_task_journal.rs" "$lab/crates/ssdb-storage/tests/v2_installed_readback/native_file_task_journal.rs"
 cd "$lab"
 
 cargo +1.89.0 build --locked --offline --lib --example checked_add_client_fixture \
@@ -49,7 +51,8 @@ PYTEST
 for name in \
     native_installed_readback_joins_exact_active_row_and_rejects_retirement_race \
     native_installed_readback_public_adapter_denies_after_real_retirement \
-    controller_withdrawal_survives_file_reopen_without_accepting_old_approval
+    controller_withdrawal_survives_file_reopen_without_accepting_old_approval \
+    native_task_journal_binds_terminal_to_confirmed_start_and_preserves_spent_ids
 do
     V2_FILE_FIXTURE_UID="$(id -u)" V2_FILE_FIXTURE_GID="$(id -g)" \
     V2_CHECKED_ADD_CLIENT_FIXTURE="$lab/horizon-target/debug/examples/checked_add_client_fixture" \
