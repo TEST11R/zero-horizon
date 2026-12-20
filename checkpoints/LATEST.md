@@ -1,47 +1,34 @@
-# Zero-Horizon Checkpoint — ZH-CP-041 (recovery journal write-fault qualification)
+# Zero-Horizon Checkpoint — ZH-CP-043
 
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
-Worktree: /var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6
-Branch: work/zh041-recovery-lifecycle-qualification
-Parent: ZH-CP-039 (650c8fea24b225230fdc916702b3cbcc491cf497)
+Branch: work/zh043-task-storage-lifecycle-matrix
+Commit: pending
 
-CP-041 adds write-fault injection to the durable seal recovery journal and
-updates its contract to reflect the broker recovery flow already tested by
-CP-038/039.
+Latest validated result: two production supervisors each create one
+pthread and 31 process descendants, consuming the shared 64-task
+TASK_STORAGE budget across fork, vfork, clone3 and clone3(CLONE_PIDFD).
+Nested task creation is denied for process and thread workloads. Both
+supervisor-originated signals are denied, while the exact owner can SIGKILL
+both held descendants and each supervisor confirms the SIGKILL by reaping
+its own child. Both supervisors observe budget exhaustion. The BPF bprm
+generated-program self-check now distinguishes the deny-block entry from
+the final -EPERM return.
 
-## New fault-injection evidence
+Qualification evidence:
+- docs/TASK-STORAGE-LIFECYCLE-MATRIX.md
+- checkpoints/history/ZH-CP-043-2026-12-19.md
+- zero-core/tests/results/oracle-1017-zh043-task-storage-*
 
-- Short pwrite after seven bytes: API returns EIO; subsequent read detects
-  the partial trailing record and fails closed.
-- fsync failure after a complete ARMING record write: API returns EIO; the
-  record may nevertheless be visible. The test verifies that it remains
-  ARMING and must be treated as an interrupted session requiring fresh owner
-  proof. No code assumes an fsync error means the record was not written.
+Final repeated boot qualification is 3/3 full-seal-init and 3/3
+arm-success Oracle 7.0.0-1017 AArch64 QEMU TCG boots. Portable tests pass.
+CP-043 is based on CP-041 (2488216c468dbcabba1c3a9f76060ab37449e064).
 
-## Regression evidence
-
-- arcum-seal-recovery-test: PASS.
-- arcum-seal-recovery-fault-test: PASS.
-- Full AArch64 make test-portable: PASS.
-- git diff --check: PASS.
-
-## Existing broker/owner recovery guest evidence (CP-039)
-
-Seven fresh Oracle 7.0.0-1017 AArch64 QEMU TCG boots passed:
-- Three clean generation-1 sessions reached KEY_HELD and completed authenticated
-  same-channel PUT/GET.
-- Three interrupted ARMED generation-1 sessions required fresh owner proof,
-  advanced to generation 2, reached KEY_HELD, and completed PUT/GET.
-- One corrupt journal was rejected before listener creation and BPF attachment.
-
-## Limits and remaining work
-
-Fault injection does not replace physical crash/power-loss tests. No test here
-cuts power to a persistent block device or qualifies storage-controller cache
-flush semantics. The journal remains host-local and can be rolled back by
-host root or a provider hypervisor; it is not a trusted anti-rollback root.
-Independent storage/kernel review remains open.
-
-ZH-015 remains PARTIAL. No ordinary-host arming, production deployment, push,
-or shared integration checkout modification occurred.
+CP-042 (production broker + owner-signed manifest e2e) is a sibling
+checkpoint on work/zh042-broker-manifest-e2e, not an ancestor. CP-044
+x86-64 QEMU runtime qualification is in progress on a separate worktree.
+ZH-015 remains PARTIAL: normal production outer runtime, physical
+power-loss and trusted anti-rollback, full task/namespace/teardown
+qualification, hardware attestation and independent kernel/BPF review
+remain open. Shared integration checkout remains untouched; no push,
+deployment or ordinary-host arming occurred.

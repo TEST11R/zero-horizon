@@ -3553,7 +3553,8 @@ static int build_sealed_socket(struct bpf_raw_insn *out, int map_fd) {
 }
 
 static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
-    int allow = -1, deny = -1, storage_helper = 0, current_helper = 0;
+    int allow = -1, deny_entry = -1, deny_return = -1;
+    int storage_helper = 0, current_helper = 0;
     int map_lookup = 0, conditional = 0, exits = 0, verity_mask = 0;
     int role_branch = 0;
     if (!ins || n < 40 || n > 192) return -1;
@@ -3563,7 +3564,7 @@ static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
         if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
             ins[i].imm == 0) allow = i;
         if (ins[i].code == 0xb7 && (ins[i].regs & 0x0f) == R0 &&
-            ins[i].imm == -EPERM) deny = i;
+            ins[i].imm == -EPERM) deny_return = i;
         if (ins[i].code == 0x85) {
             if (ins[i].imm == BPF_FUNC_task_storage_get) storage_helper++;
             if (ins[i].imm == BPF_FUNC_get_current_task_btf) current_helper++;
@@ -3575,14 +3576,39 @@ static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
             ins[i].code == 0x1d || ins[i].code == 0x5d)
             conditional++;
     }
-    if (allow < 0 || deny < 0 || allow + 1 >= n || deny + 1 >= n ||
-        ins[allow + 1].code != 0x95 || ins[deny + 1].code != 0x95 ||
+    /* The deny edge lands at the beginning of the diagnostic block, not at
+     * its final -EPERM return. Keep those two labels distinct: treating the
+     * return instruction as the deny entry falsely rejected every correctly
+     * patched DENY_JUMP after the diagnostic block was added. */
+    deny_entry = allow >= 0 ? allow + 2 : -1;
+    if (allow < 0 || deny_return < 0 || allow + 1 >= n ||
+        deny_entry < 0 || deny_entry + 11 >= n ||
+        deny_return != deny_entry + 10 ||
+        ins[allow + 1].code != 0x95 ||
+        ins[deny_entry].code != 0xb4 ||
+        (ins[deny_entry].regs & 0x0f) != R0 ||
+        ins[deny_entry].imm != 0 ||
+        ins[deny_entry + 1].code != 0x63 ||
+        ins[deny_entry + 9].code != 0x85 ||
+        ins[deny_entry + 9].imm != 2 ||
+        ins[deny_return].code != 0xb7 ||
+        ins[deny_return].imm != -EPERM ||
+        ins[deny_return + 1].code != 0x95 ||
         storage_helper != 1 || current_helper != 1 || map_lookup != 3 ||
         exits != 2 || verity_mask != 1 || conditional < 18) {
         fprintf(stderr,
-                "bprm selfcheck shape allow=%d deny=%d storage=%d current=%d map=%d exits=%d verity=%d conditional=%d n=%d\n",
-                allow, deny, storage_helper, current_helper, map_lookup,
-                exits, verity_mask, conditional, n);
+                "bprm selfcheck shape allow=%d deny_entry=%d deny_return=%d storage=%d current=%d map=%d exits=%d verity=%d conditional=%d n=%d\n",
+                allow, deny_entry, deny_return, storage_helper, current_helper,
+                map_lookup, exits, verity_mask, conditional, n);
+        if (deny_entry >= 0 && deny_entry + 11 < n)
+            fprintf(stderr,
+                "bprm deny block: e0=%02x/%d/%d e1=%02x e9=%02x/%d e10=%02x/%d e11=%02x allow_exit=%02x ret_exit=%02x\n",
+                ins[deny_entry].code, ins[deny_entry].regs & 0x0f,
+                ins[deny_entry].imm, ins[deny_entry+1].code,
+                ins[deny_entry+9].code, ins[deny_entry+9].imm,
+                ins[deny_entry+10].code, ins[deny_entry+10].imm,
+                ins[deny_entry+11].code, ins[allow+1].code,
+                ins[deny_return+1].code);
         return -1;
     }
 
@@ -3592,7 +3618,7 @@ static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
             ins[i].code != 0x1d && ins[i].code != 0x5d)
             continue;
         int target = i + 1 + ins[i].off;
-        if (target == allow || target == deny) continue;
+        if (target == allow || target == deny_entry) continue;
         if (ins[i].code == 0x15 &&
             ins[i].imm == SEAL_TASK_ROLE_SUPERVISOR &&
             target == i + 3) {
@@ -3602,7 +3628,7 @@ static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
         fprintf(stderr,
                 "bprm selfcheck unexpected branch i=%d code=0x%x dst=%d imm=%d off=%d target=%d allow=%d deny=%d\n",
                 i, ins[i].code, ins[i].regs & 0x0f, ins[i].imm,
-                ins[i].off, target, allow, deny);
+                ins[i].off, target, allow, deny_entry);
         return -1;
     }
     return role_branch == 1 ? 0 : -1;
