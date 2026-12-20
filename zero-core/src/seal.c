@@ -333,6 +333,7 @@ static pid_t g_protected_pids[SEAL_GROUP_MAX];
 static int g_protected_pidfds[SEAL_GROUP_MAX];
 static size_t g_protected_count;
 static size_t g_supervisor_authorized_count;
+static uint64_t g_supervisor_authorized_slots;
 
 #define SEAL_TASK_ROLE_SUPERVISOR 1U
 #define SEAL_TASK_ROLE_WORKLOAD 2U
@@ -662,6 +663,62 @@ static int bpf_map_update(int fd, const void *key, const void *val, uint64_t fla
  * BPF program writes, link detachment, pin removal, or kernel compromise.
  * Freeze is mandatory before the production broker can release a key. */
 #ifdef ARCUM_LINK_TESTING
+static int g_test_fail_task_storage_update_errno;
+static unsigned int g_test_task_storage_updates_before_failure;
+static int g_test_fail_task_inventory_update_errno;
+
+int arcum_seal_test_fail_next_supervisor_task_storage_update(int error_number) {
+    if (error_number <= 0 || g_test_fail_task_storage_update_errno != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    g_test_fail_task_storage_update_errno = error_number;
+    g_test_task_storage_updates_before_failure = 0;
+    return 0;
+}
+
+int arcum_seal_test_fail_supervisor_task_storage_update_after(
+    unsigned int successful_updates, int error_number) {
+    if (error_number <= 0 || g_test_fail_task_storage_update_errno != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    g_test_fail_task_storage_update_errno = error_number;
+    g_test_task_storage_updates_before_failure = successful_updates;
+    return 0;
+}
+
+int arcum_seal_test_fail_next_supervisor_inventory_update(int error_number) {
+    if (error_number <= 0 || g_test_fail_task_inventory_update_errno != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    g_test_fail_task_inventory_update_errno = error_number;
+    return 0;
+}
+
+int arcum_seal_test_read_supervisor_publication(int pidfd, uint32_t slot,
+                                                 uint32_t *storage_role,
+                                                 uint32_t *indexed_pid,
+                                                 uint32_t *indexed_role) {
+    if (pidfd < 0 || slot < SEAL_GROUP_MAX ||
+        slot >= SEAL_GROUP_MAX * 2 || !storage_role ||
+        !indexed_pid || !indexed_role || g_task_storage_fd < 0 ||
+        g_task_inventory_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct seal_task_record task;
+    struct seal_task_inventory_record indexed;
+    if (bpf_map_lookup(g_task_storage_fd, &pidfd, &task) != 0 ||
+        bpf_map_lookup(g_task_inventory_fd, &slot, &indexed) != 0)
+        return -1;
+    *storage_role = task.role;
+    *indexed_pid = indexed.pid;
+    *indexed_role = indexed.role;
+    return 0;
+}
+
 int arcum_seal_test_prepare_held_fork(uint64_t user_address) {
     const uint32_t key = 0;
     if (user_address == 0 || g_task_admission_usercopy_fd >= 0 ||
@@ -3277,6 +3334,35 @@ int arcum_seal_add_pid(pid_t pid) {
     return rc;
 }
 
+static int update_supervisor_task_storage(int pidfd_key,
+                                            const struct seal_task_record *record) {
+#ifdef ARCUM_LINK_TESTING
+    if (g_test_fail_task_storage_update_errno != 0 &&
+        g_test_task_storage_updates_before_failure == 0) {
+        int saved = g_test_fail_task_storage_update_errno;
+        g_test_fail_task_storage_update_errno = 0;
+        errno = saved;
+        return -1;
+    }
+    if (g_test_fail_task_storage_update_errno != 0)
+        g_test_task_storage_updates_before_failure--;
+#endif
+    return bpf_map_update(g_task_storage_fd, &pidfd_key, record, 0);
+}
+
+static int update_supervisor_inventory(uint32_t slot,
+                                       const struct seal_task_inventory_record *record) {
+#ifdef ARCUM_LINK_TESTING
+    if (g_test_fail_task_inventory_update_errno != 0) {
+        int saved = g_test_fail_task_inventory_update_errno;
+        g_test_fail_task_inventory_update_errno = 0;
+        errno = saved;
+        return -1;
+    }
+#endif
+    return bpf_map_update(g_task_inventory_fd, &slot, record, 0);
+}
+
 int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
                                     uint64_t generation,
                                     uint64_t lease_expires_ns,
@@ -3342,6 +3428,7 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
         errno = EKEYREJECTED;
         return -1;
     }
+    uint64_t slot_bit = UINT64_C(1) << (unsigned)index;
     if (record.role == SEAL_TASK_ROLE_SUPERVISOR) {
         if (record.lease_cookie != cookie ||
             record.lease_expires_ns != lease_expires_ns ||
@@ -3350,38 +3437,72 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
             return -1;
         }
         struct seal_task_inventory_record indexed;
-        if (bpf_map_lookup(g_task_inventory_fd, &inventory_slot, &indexed) == 0 &&
-            indexed.pid == (uint32_t)pid &&
+        if (bpf_map_lookup(g_task_inventory_fd, &inventory_slot, &indexed) != 0)
+            return -1;
+        if (indexed.pid == (uint32_t)pid &&
             indexed.role == SEAL_TASK_ROLE_SUPERVISOR &&
-            indexed.start_time == 0)
+            indexed.start_time == 0) {
+            if ((g_supervisor_authorized_slots & slot_bit) == 0) {
+                g_supervisor_authorized_slots |= slot_bit;
+                g_supervisor_authorized_count++;
+            }
             return 0;
+        }
         indexed.pid = (uint32_t)pid;
         indexed.role = SEAL_TASK_ROLE_SUPERVISOR;
         indexed.start_time = 0; /* TASK_STORAGE group/gen is the stronger identity fence. */
-        return bpf_map_update(g_task_inventory_fd, &inventory_slot, &indexed, 0);
+        if (update_supervisor_inventory(inventory_slot, &indexed) != 0)
+            return -1;
+        if ((g_supervisor_authorized_slots & slot_bit) == 0) {
+            g_supervisor_authorized_slots |= slot_bit;
+            g_supervisor_authorized_count++;
+        }
+        g_task_group_lease_expires_ns = lease_expires_ns;
+        fprintf(stderr, "arcum-seal: repaired supervisor inventory publication pid=%d generation=%llu\\n",
+                (int)pid, (unsigned long long)generation);
+        return 0;
     }
     if (record.role != SEAL_TASK_ROLE_PENDING || record.spawn_permit != 0 ||
         record.lease_cookie != 0) {
         errno = EPERM;
         return -1;
     }
-    struct seal_task_inventory_record inventory = {
-        .pid = (uint32_t)pid,
-        .role = SEAL_TASK_ROLE_SUPERVISOR,
-        .start_time = 0, /* exact TASK_STORAGE group/gen remains the identity fence */
-    };
-    if (bpf_map_update(g_task_inventory_fd, &inventory_slot, &inventory, 0) != 0)
-        return -1;
+    struct seal_task_record pending_record = record;
     record.role = SEAL_TASK_ROLE_SUPERVISOR;
     record.spawn_permit = SEAL_TASK_GROUP_DEFAULT_BUDGET;
     record.lease_cookie = cookie;
     record.lease_expires_ns = lease_expires_ns;
     record.inventory_slot = inventory_slot;
     record.reserved = 0;
-    if (bpf_map_update(g_task_storage_fd, &pidfd_key, &record, 0) != 0)
+
+    /* Publish the task-side identity first. A visible inventory slot must
+     * never point at a still-pending TASK_STORAGE record. If the bounded
+     * inventory write fails, restore the exact pre-authorization record. */
+    if (update_supervisor_task_storage(pidfd_key, &record) != 0)
         return -1;
+    struct seal_task_inventory_record inventory = {
+        .pid = (uint32_t)pid,
+        .role = SEAL_TASK_ROLE_SUPERVISOR,
+        .start_time = 0, /* exact TASK_STORAGE group/gen remains the identity fence */
+    };
+    if (update_supervisor_inventory(inventory_slot, &inventory) != 0) {
+        int saved = errno;
+        if (update_supervisor_task_storage(pidfd_key, &pending_record) != 0) {
+            int rollback_error = errno;
+            fprintf(stderr,
+                    "arcum-seal: supervisor publication rollback failed pid=%d update_errno=%d rollback_errno=%d\\n",
+                    (int)pid, saved, rollback_error);
+            errno = EUCLEAN;
+            return -1;
+        }
+        errno = saved;
+        return -1;
+    }
+    if ((g_supervisor_authorized_slots & slot_bit) == 0) {
+        g_supervisor_authorized_slots |= slot_bit;
+        g_supervisor_authorized_count++;
+    }
     g_task_group_lease_expires_ns = lease_expires_ns;
-    g_supervisor_authorized_count++;
     fprintf(stderr, "arcum-seal: owner lease authorized supervisor pid=%d generation=%llu\n",
             (int)pid, (unsigned long long)generation);
     return 0;

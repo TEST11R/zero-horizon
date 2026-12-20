@@ -861,4 +861,37 @@ for required in (
     if required not in admission_runner:
         raise SystemExit(f"FAIL CP062 supervisor-capacity runner assertions missing {required}")
 
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, 17 owned hooks and TASK_STORAGE custody")
+# CP063: guard the TASK_STORAGE-first supervisor publication transaction and
+# require the real disposable BPF-map fault matrix to cover failed publication,
+# failed rollback, blocked ARM, retry repair and lease-expiry teardown.
+for required in (
+    "update_supervisor_task_storage(pidfd_key, &record)",
+    "update_supervisor_inventory(inventory_slot, &inventory)",
+    "update_supervisor_task_storage(pidfd_key, &pending_record)",
+    "g_supervisor_authorized_slots & slot_bit",
+    "errno = EUCLEAN",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP063 transactional supervisor publication missing {required}")
+for required in (
+    "supervisor_publication_rollback_guest_test",
+    "arcum_seal_test_fail_next_supervisor_task_storage_update",
+    "arcum_seal_test_fail_supervisor_task_storage_update_after",
+    "arcum_seal_test_fail_next_supervisor_inventory_update",
+    "errno != EUCLEAN",
+    "ZH063_SUPERVISOR_PUBLICATION_ROLLBACK_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP063 publication rollback guest regression missing {required}")
+for required in (
+    "supervisor-publication-rollback) marker=ZH063_SUPERVISOR_PUBLICATION_ROLLBACK_PASS",
+    "PASS CP063 TASK_STORAGE update failure leaves PENDING task and empty inventory",
+    "PASS CP063 inventory update failure atomically rolls TASK_STORAGE back to PENDING",
+    "PASS CP063 failed rollback leaves an unindexed supervisor record and ARM blocked",
+    "PASS CP063 retry repairs partial supervisor record once; repeated authorization is idempotent and ARM succeeds",
+    "bounded task index scanned=258 .*matched=1 signaled=1 failed=0",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP063 publication runner assertion missing {required}")
+
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, 17 owned hooks and TASK_STORAGE custody")

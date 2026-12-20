@@ -2238,6 +2238,192 @@ done:
     return rc;
 }
 
+
+/* CP-063: exercise both real BPF-map publication failure points. The
+ * task-side supervisor record is written before its inventory index; a
+ * failed index write must restore the exact PENDING record so ARM remains
+ * impossible until a later complete retry. */
+static int supervisor_publication_rollback_guest_test(void) {
+    pid_t supervisor = -1;
+    int pidfd = -1;
+    int rc = 1;
+    struct arcum_seal_reap_result reap;
+    uint8_t proof[32] = {0};
+    memset(&reap, 0, sizeof reap);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("supervisor-publication subreaper");
+        return 1;
+    }
+    if (arcum_seal_init() != 0) {
+        perror("supervisor-publication arcum_seal_init");
+        return 1;
+    }
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("supervisor-publication fork");
+        goto done;
+    }
+    if (supervisor == 0) {
+        for (;;) pause();
+    }
+    pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (pidfd < 0 || arcum_seal_add_pidfd(pidfd) != 0) {
+        perror("supervisor-publication enrollment");
+        goto done;
+    }
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("supervisor-publication clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(1800000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("supervisor-publication deadline");
+        goto done;
+    }
+    uint64_t expiry_ns = now_ns + ttl_ns;
+    uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                       (uint32_t)supervisor;
+    memset(proof, 0x63, sizeof proof);
+    uint32_t storage_role = 0, indexed_pid = UINT32_MAX, indexed_role = UINT32_MAX;
+    uint32_t sealed = UINT32_MAX;
+
+    if (arcum_seal_test_fail_next_supervisor_task_storage_update(EIO) != 0) {
+        perror("inject TASK_STORAGE failure");
+        goto done;
+    }
+    errno = 0;
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) == 0 ||
+        errno != EIO) {
+        fprintf(stderr, "FAIL CP063 TASK_STORAGE failure rc/errno mismatch errno=%d\\n", errno);
+        goto done;
+    }
+    if (arcum_seal_test_read_supervisor_publication(pidfd, 64, &storage_role,
+                                                     &indexed_pid, &indexed_role) != 0 ||
+        storage_role != 3 || indexed_pid != 0 || indexed_role != 0) {
+        fprintf(stderr,
+                "FAIL CP063 TASK_STORAGE failure mutated publication role=%u pid=%u index_role=%u\\n",
+                storage_role, indexed_pid, indexed_role);
+        goto done;
+    }
+    if (arcum_seal_arm() == 0 ||
+        arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 0) {
+        fprintf(stderr, "FAIL CP063 arm accepted incomplete TASK_STORAGE publication\\n");
+        goto done;
+    }
+    puts("PASS CP063 TASK_STORAGE update failure leaves PENDING task and empty inventory");
+
+    if (arcum_seal_test_fail_next_supervisor_inventory_update(EIO) != 0) {
+        perror("inject inventory failure");
+        goto done;
+    }
+    errno = 0;
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) == 0 ||
+        errno != EIO) {
+        fprintf(stderr, "FAIL CP063 inventory failure rc/errno mismatch errno=%d\\n", errno);
+        goto done;
+    }
+    storage_role = 0;
+    indexed_pid = UINT32_MAX;
+    indexed_role = UINT32_MAX;
+    if (arcum_seal_test_read_supervisor_publication(pidfd, 64, &storage_role,
+                                                     &indexed_pid, &indexed_role) != 0 ||
+        storage_role != 3 || indexed_pid != 0 || indexed_role != 0) {
+        fprintf(stderr,
+                "FAIL CP063 inventory failure rollback incomplete role=%u pid=%u index_role=%u\\n",
+                storage_role, indexed_pid, indexed_role);
+        goto done;
+    }
+    if (arcum_seal_arm() == 0) {
+        fprintf(stderr, "FAIL CP063 arm accepted rolled-back inventory publication\\n");
+        goto done;
+    }
+    puts("PASS CP063 inventory update failure atomically rolls TASK_STORAGE back to PENDING");
+
+    if (arcum_seal_test_fail_supervisor_task_storage_update_after(1, EIO) != 0 ||
+        arcum_seal_test_fail_next_supervisor_inventory_update(EIO) != 0) {
+        perror("inject CP063 rollback failure");
+        goto done;
+    }
+    errno = 0;
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) == 0 ||
+        errno != EUCLEAN) {
+        fprintf(stderr, "FAIL CP063 rollback failure was not surfaced fail-closed errno=%d\\n",
+                errno);
+        goto done;
+    }
+    storage_role = 0;
+    indexed_pid = UINT32_MAX;
+    indexed_role = UINT32_MAX;
+    if (arcum_seal_test_read_supervisor_publication(pidfd, 64, &storage_role,
+                                                     &indexed_pid, &indexed_role) != 0 ||
+        storage_role != 1 || indexed_pid != 0 || indexed_role != 0 ||
+        arcum_seal_arm() == 0) {
+        fprintf(stderr,
+                "FAIL CP063 rollback-failure state not preserved/ARM not blocked role=%u pid=%u index_role=%u\\n",
+                storage_role, indexed_pid, indexed_role);
+        goto done;
+    }
+    puts("PASS CP063 failed rollback leaves an unindexed supervisor record and ARM blocked");
+
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_arm() != 0) {
+        perror("CP063 complete publication/idempotent retry/arm");
+        goto done;
+    }
+    puts("PASS CP063 retry repairs partial supervisor record once; repeated authorization is idempotent and ARM succeeds");
+
+    for (;;) {
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            perror("supervisor-publication expiry clock");
+            goto done;
+        }
+        uint64_t current = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                           (uint64_t)now.tv_nsec;
+        if (current >= expiry_ns + UINT64_C(50000000)) break;
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+    if (arcum_seal_reap_expired_group(1, expiry_ns, &reap) != 0 ||
+        reap.matched != 1 || reap.signaled != 1 || reap.failed != 0) {
+        fprintf(stderr,
+                "FAIL CP063 reaper matched=%llu signaled=%llu failed=%llu errno=%d\\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    {
+        int status = 0;
+        if (waitpid(supervisor, &status, 0) != supervisor ||
+            !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL CP063 supervisor not wait-reaped status=%d errno=%d\\n",
+                    status, errno);
+            goto done;
+        }
+        supervisor = -1;
+    }
+    puts("PASS CP063 recovered publication expires, signals and wait-reaps exactly one supervisor");
+    puts("ZH056_ADMISSION_DRAIN_PASS");
+    puts("ZH063_SUPERVISOR_PUBLICATION_ROLLBACK_PASS");
+    rc = 0;
+
+done:
+    explicit_bzero(proof, sizeof proof);
+    if (pidfd >= 0) close(pidfd);
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    return rc;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (geteuid() != 0) {
@@ -2270,6 +2456,9 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--supervisor-capacity-64") == 0) {
         return supervisor_lease_capacity_64_supervisors_guest_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--supervisor-publication-rollback") == 0) {
+        return supervisor_publication_rollback_guest_test();
     }
     if (argc > 1 && strcmp(argv[1], "--bounded-index-probe") == 0) {
         return arcum_seal_test_probe_bounded_map_iterator() == 0 ? 0 : 1;

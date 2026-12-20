@@ -36,6 +36,7 @@ for mode in $modes; do
         capacity-64) marker=ZH060_CAPACITY_64_PASS ;;
         two-supervisors) marker=ZH061_TWO_SUPERVISORS_PASS ;;
         supervisor-capacity-64) marker=ZH062_SUPERVISOR_CAPACITY_64_PASS ;;
+        supervisor-publication-rollback) marker=ZH063_SUPERVISOR_PUBLICATION_ROLLBACK_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -182,6 +183,33 @@ INIT
             }
             grep -qE 'bounded task index scanned=258 .*matched=64 signaled=64 failed=0' "$work/serial.log" || {
                 echo "FAIL bounded reaper did not signal/reap all 64 supervisor slots run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "supervisor-publication-rollback" ]; then
+            grep -q 'PASS CP063 TASK_STORAGE update failure leaves PENDING task and empty inventory' "$work/serial.log" || {
+                echo "FAIL CP063 TASK_STORAGE failure rollback missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP063 inventory update failure atomically rolls TASK_STORAGE back to PENDING' "$work/serial.log" || {
+                echo "FAIL CP063 inventory failure rollback missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP063 failed rollback leaves an unindexed supervisor record and ARM blocked' "$work/serial.log" || {
+                echo "FAIL CP063 rollback-failure fail-closed state missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP063 retry repairs partial supervisor record once; repeated authorization is idempotent and ARM succeeds' "$work/serial.log" || {
+                echo "FAIL CP063 partial-record repair/idempotency missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -qE 'bounded task index scanned=258 .*matched=1 signaled=1 failed=0' "$work/serial.log" || {
+                echo "FAIL CP063 reaper did not reap exactly one supervisor run $run" >&2
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }

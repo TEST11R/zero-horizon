@@ -1,0 +1,10 @@
+223fc56a04b2d6df458e8daf5c7c92a73d7cd7692c1852c5ff67f5152c111270  ./input-sha256.txt
+17fc682a91fd90a3b2748b58af5435fa7a99c1e545098c46c0bd859caa1050e1  ./supervisor-publication-rollback-run-1/initramfs.cpio.gz
+4f1f0efa9c3e198cc0a69e09b7e68bae62ecc15a64d2e6c17110ffede284b37d  ./supervisor-publication-rollback-run-1/serial.log
+d83187a2a235ec1c7a8989733cf14223bb3de940557ca12978af17dee811dbd4  ./supervisor-publication-rollback-run-1/serial.log.gz
+e549d53b21afc76c9d98caf1e5c92f4fd96e11e0d26cfce78188b2788d872f17  ./supervisor-publication-rollback-run-2/initramfs.cpio.gz
+43284248246e7214dc2b26688cc9f437c8e9cdffb87b1b0ac7e78e5b5c23dc29  ./supervisor-publication-rollback-run-2/serial.log
+f279ddcdfe6ca618a719b1e68a152f8e51727fa2e21167636d8981312799b53f  ./supervisor-publication-rollback-run-2/serial.log.gz
+98d7702ca712ffd0ee783a3f13b815c1c22dbc858c49a6cf8c5f7729b29d137e  ./supervisor-publication-rollback-run-3/initramfs.cpio.gz
+83b7fb380a313245494153dfe16c07ee0ee111b7edce374aced5fa0301bbdc1a  ./supervisor-publication-rollback-run-3/serial.log
+02b730206c71924edd537de9f9ee0019c64bc77b01c33abd1ffb2357e745abe9  ./supervisor-publication-rollback-run-3/serial.log.gz

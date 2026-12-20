@@ -345,6 +345,15 @@ int arcum_seal_test_pin_owned_links(void);
 /* Disposable-only deterministic fork/revoke interleaving support. */
 int arcum_seal_test_prepare_held_fork(uint64_t user_address);
 int arcum_seal_test_read_admission_state(uint64_t *state);
+int arcum_seal_test_fail_next_supervisor_task_storage_update(int error_number);
+int arcum_seal_test_fail_supervisor_task_storage_update_after(
+    unsigned int successful_updates, int error_number);
+int arcum_seal_test_fail_next_supervisor_inventory_update(int error_number);
+int arcum_seal_test_read_supervisor_publication(int pidfd, uint32_t slot,
+                                                 uint32_t *storage_role,
+                                                 uint32_t *indexed_pid,
+                                                 uint32_t *indexed_role);
+int arcum_seal_test_read_sealed(uint32_t *value);
 /* Disposable CP059 verifier probe for map iteration and referenced task lookup. */
 int arcum_seal_test_probe_bounded_map_iterator(void);
 #endif
