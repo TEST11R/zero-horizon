@@ -110,6 +110,14 @@ Choose and document one concrete implementation after inspecting the pinned SSDB
 
 Do not assume SQL triggers alone are sufficient. If the same ordinary principal can alter the trigger, table owner, catalog, file, or server process, the boundary is not independent. Candidate mechanisms to assess include an engine-enforced append-only/immutable record primitive, a separate service-owned custody store/authority, or a separately protected storage object with an independently enforced publisher API. Select only a mechanism actually supported by the pinned SSDB implementation and threat model.
 
+### CP-052 SSDB Batch 402 integration result
+
+A separate SSDB-GRID review branch now implements the append-only row primitive and engine-held publisher provisioning. The row policy is scoped by building + flat + table and uses a distinct publisher principal; the ordinary application connection never receives the publisher seed/grant. The separate Mini Horizon runner pins 190 source files from the review branch without replacing the canonical 8cf908c fixture pin.
+
+The updated Mini Horizon service/recovery test passed against that review branch. It verifies ordinary app insert/update/remove denial, a publisher atomic task-update + witness-insert, publisher rewrite/removal denial, old publisher grant rejection after restore, unchanged witness receipt after service restart, and isolation from the same-numbered row in another app flat. See docs/CP-052-SSDB-BATCH-402-INTEGRATION.md.
+
+This is experimental local integration only. SSDB PR #1 remains draft/unmerged, the canonical pin remains unchanged, ZH-008 remains BLOCKED, and production publisher custody/UID isolation/anti-rollback/fresh V2 reconnect are still open.
+
 ### Required adversarial tests
 
 1. Ordinary grant attempts UPDATE — denied.
