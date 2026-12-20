@@ -797,7 +797,15 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                 NonZeroU32::new(geteuid().as_raw()),
                 NonZeroU32::new(getegid().as_raw()),
             ) {
-                for scenario in ["reverse", "revoked", "disconnected", "replaced"] {
+                for scenario in [
+                    "reverse",
+                    "revoked",
+                    "disconnected",
+                    "replaced",
+                    "linux-live",
+                    "linux-exit",
+                    "linux-withdraw",
+                ] {
                     let duplex_journal = TestJournal::default();
                     let mut duplex = prepare_recovered_host_for_apps(
                         config,
@@ -831,6 +839,83 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             send_checked_add(caller, peer(), request, deadline).unwrap(),
                         )
                     };
+                    if scenario.starts_with("linux-") {
+                        use mini_horizon_v2::host_request::linux_relay::{
+                            ChildLaunchOwner, LinuxRelay,
+                        };
+                        use mini_horizon_v2::host_request::{
+                            CHECKED_ADD_REQUEST_BYTES, linux_peer::LaunchReadback,
+                        };
+                        use std::io::Read;
+                        use std::os::fd::AsFd;
+                        use std::os::fd::BorrowedFd;
+
+                        // Fixture-only association. The SDK request is relayed by this process.
+                        // The parent holds the only relay endpoint and reads this child's pipe.
+                        struct Owner(RegistrationView);
+                        impl ChildLaunchOwner for Owner {
+                            fn approved(
+                                &self,
+                                _: BorrowedFd<'_>,
+                                _: Instant,
+                            ) -> Option<(NonZeroU64, RegistrationView)>
+                            {
+                                Some((NonZeroU64::MIN, self.0.clone()))
+                            }
+                        }
+                        let mut child = Command::new(executable)
+                            .env_clear()
+                            .env("V2_FIXTURE_WAIT_FOR_EOF", "1")
+                            .args(["2", "6", "40"])
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::piped())
+                            .spawn()
+                            .unwrap();
+                        let owner = Owner(first.clone());
+                        let until = Instant::now() + Duration::from_secs(5);
+                        let (relay, client) = LinuxRelay::open(&mut child, &owner, until).unwrap();
+                        assert!(relay.current(client.as_fd(), until).is_none());
+                        let mut bytes = [0; CHECKED_ADD_REQUEST_BYTES];
+                        child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
+                        let request = CheckedAddRequest::decode(&bytes).unwrap();
+                        let caller = send_checked_add(client, peer(), request, until).unwrap();
+                        let target = || RecoveredPilotTarget {
+                            app: first_app(),
+                            resource: &first_resource,
+                            deadline: until,
+                        };
+                        let pending = relay.admit(&mut duplex, target()).unwrap();
+                        assert!(relay.admit(&mut duplex, target()).is_err());
+                        assert_eq!(pending.state(&mut duplex), Ok(TaskState::Queued));
+                        if scenario == "linux-exit" {
+                            assert!(child.wait().unwrap().success());
+                        } else if scenario == "linux-withdraw" {
+                            relay.withdraw();
+                        }
+                        if scenario == "linux-live" {
+                            pending.complete_and_reply(&mut duplex).unwrap();
+                            assert_eq!(caller.receive().unwrap().value, 46);
+                            assert_eq!(duplex_journal.started.borrow().len(), 1);
+                            assert_eq!(duplex_journal.finished.borrow().len(), 1);
+                        } else {
+                            assert!(matches!(
+                                pending.complete_and_reply(&mut duplex),
+                                Err(PilotDeliveryError::Task(TaskError::Binding(
+                                    BindingError::Denied
+                                )))
+                            ));
+                            assert!(duplex_journal.started.borrow().is_empty());
+                            assert!(duplex_journal.finished.borrow().is_empty());
+                            assert_eq!(
+                                caller.receive(),
+                                Err(PilotClientError::Reply(HostReplyError::Length))
+                            );
+                        }
+                        if scenario != "linux-exit" {
+                            assert!(child.wait().unwrap().success());
+                        }
+                        continue;
+                    }
                     let (server_a, caller_a) = setup(a);
                     let (server_b, caller_b) = setup(b);
                     use mini_horizon_v2::host_request::linux_peer::{
