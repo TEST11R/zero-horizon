@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: $0 X86_64_KERNEL_IMAGE OUTPUT_DIR" >&2
+    exit 2
+fi
+
+kernel=$(realpath "$1")
+out=$(realpath -m "$2")
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+zero_core=$(CDPATH= cd -- "$here/.." && pwd)
+qemu=qemu-system-x86_64
+cc=x86_64-linux-gnu-gcc
+runs=3
+if printenv QEMU_SYSTEM_X86_64 >/dev/null 2>&1; then qemu=$(printenv QEMU_SYSTEM_X86_64); fi
+if printenv X86_CC >/dev/null 2>&1; then cc=$(printenv X86_CC); fi
+if printenv E2E_RUNS >/dev/null 2>&1; then runs=$(printenv E2E_RUNS); fi
+
+case "$runs" in ''|*[!0-9]*) echo "invalid E2E_RUNS=$runs" >&2; exit 2 ;; esac
+[ "$runs" -gt 0 ] || { echo "E2E_RUNS must be positive" >&2; exit 2; }
+command -v "$qemu" >/dev/null 2>&1
+command -v "$cc" >/dev/null 2>&1
+command -v cpio >/dev/null 2>&1
+command -v gzip >/dev/null 2>&1
+command -v timeout >/dev/null 2>&1
+test -f "$kernel"
+file "$kernel" | grep -q 'Linux kernel x86 boot executable bzImage' || {
+    echo "kernel must be an x86-64 bzImage" >&2
+    exit 1
+}
+
+make -C "$zero_core" -j2 BIN=bin-x86 CC="$cc" bin-x86/arcum-bpf-command-policy-guest
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.x86-qemu.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+mkdir -p "$tmp/root"
+"$cc" -O2 -Wall -Wextra -Werror -static -o "$tmp/root/init" "$zero_core/tests/x86-qemu-init.c"
+cp "$zero_core/bin-x86/arcum-bpf-command-policy-guest" "$tmp/root/arcum-bpf-command-policy-guest"
+chmod 0755 "$tmp/root/init" "$tmp/root/arcum-bpf-command-policy-guest"
+(cd "$tmp/root" && find . -print0 | sort -z | cpio --null -o -H newc 2>/dev/null | gzip -n -9 > "$tmp/initramfs.cpio.gz")
+
+sha256sum "$kernel" "$zero_core/bin-x86/arcum-bpf-command-policy-guest" \
+    "$tmp/root/init" "$tmp/initramfs.cpio.gz" > "$out/input-sha256.txt"
+
+for mode in full-seal-init arm-success; do
+    case "$mode" in
+        full-seal-init) marker=ZH044_X86_64_FULL_SEAL_INIT_PASS; init_arg=--full-seal-init ;;
+        arm-success) marker=ZH044_X86_64_TASK_STORAGE_ARM_PASS; init_arg=--arm-success ;;
+    esac
+    for run in $(seq 1 "$runs"); do
+        log="$out/$mode-run-$run.serial.log"
+        timeout 240 "$qemu" -machine q35 -cpu max -smp 2 -m 2048 \
+            -accel tcg,thread=multi -nographic -monitor none -no-reboot \
+            -kernel "$kernel" -initrd "$tmp/initramfs.cpio.gz" \
+            -append "console=ttyS0 earlyprintk=serial,ttyS0 loglevel=7 panic=-1 lsm=lockdown,capability,landlock,yama,apparmor,bpf,ima,evm rdinit=/init -- $init_arg" \
+            > "$log" 2>&1 || {
+                echo "FAIL x86 $mode run $run; see $log" >&2
+                tail -160 "$log" >&2
+                exit 1
+            }
+        grep -q "$marker" "$log" || {
+            echo "FAIL x86 marker missing: $mode run $run" >&2
+            tail -160 "$log" >&2
+            exit 1
+        }
+        if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$log"; then
+            echo "FAIL kernel fault signature: $mode run $run" >&2
+            exit 1
+        fi
+        gzip -n -9 -c "$log" > "$log.gz"
+        sha256sum "$log" "$log.gz" >> "$out/input-sha256.txt"
+        echo "PASS x86-64 $mode run $run"
+    done
+done
