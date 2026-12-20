@@ -62,3 +62,24 @@ would need a current app and operation grant, a fresh publication and protected
 recovery floor, and a recheck before releasing bytes. A missing or uncertain
 record returns no result, never a recomputation. Do not extend this to file
 contents or provider effects without their own custody and retention contract.
+
+### Exact local baseline for the next managed-host run
+
+Candidate: `169c292d139c6ea8c1364ca4208edef8ef1774bc`. The following
+observations are from its local ancestry; the SDK and release build inputs
+were unchanged between `3a608d1` and this candidate.
+
+| Gate | Recorded disposition |
+| --- | --- |
+| Generated app and SDK installation | `3a608d1`: two consumer tests and ten installer rejection checks passed with a disposable signing key. SDK archive SHA-256 `c7762f2300c4d0c443d6805526ee1bf75a7952bface16980672d12be75c4562d`. |
+| Same-connection journal integration | `3e22e4e`: three file-backed tests passed with native SSDB `8cf908cdb58191fc8eaae2d98c18da84b4f1ba90`. Fresh SDK result 47, independently reopened completion marker, restored old request refused. No service process. |
+| Reproducible optimized host | `169c292`: `sh ci/check-reproducible.sh`, Rust 1.85, x86-64 Linux. Two fresh relocated builds matched host, library and provider example. Host SHA-256 `466f7af02257bca5dc6d9d8d6936094828396e738a296696f23eb62bd40ff7f7`. Neither build activated a host. |
+| Managed host, live app authority and restart | Not yet qualified. Do not use test relay identity, test signing, or a file reopen to close this gate. |
+
+Keep the tested SDK and journal record together when transitioning to the
+[managed app connection handoff](../adr/0002-installed-app-authority.md).
+Publish no readiness before verifying both the active install-owner decision
+and the supervisor-to-app binding. Run the existing separately frozen live
+restart cases only on an eligible disposable runner; a live test of this
+candidate also needs the actual serving host and app supervisor. Preserve
+the current deployment’s state during any separately authorized rollback.
