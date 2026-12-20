@@ -19,6 +19,7 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
                             char *resp, size_t cap, size_t *reply_len);
 #ifdef ARCUM_TEST_HOOKS
 static int g_e2e_roundtrip;
+static int g_e2e_lock_after_roundtrip;
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
     static const uint8_t plain[] = "arcum-owner-broker-same-session-roundtrip-v1";
@@ -371,6 +372,18 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         fprintf(stderr, "auth-unlock: same-session object round-trip failed\n");
         goto done;
     }
+    if (g_e2e_lock_after_roundtrip) {
+        size_t lock_len = 0;
+        static const char lock_reply[] = "OK state=GATED\n";
+        if (channel_exchange(fd, &ch, "LOCK", resp, sizeof resp,
+                             &lock_len) != 0 ||
+            lock_len != sizeof lock_reply - 1u ||
+            memcmp(resp, lock_reply, sizeof lock_reply - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: owner LOCK receipt rejected\n");
+            goto done;
+        }
+        puts("PASS same-session owner LOCK receipt");
+    }
 #endif
     rc = 0;
 done:
@@ -394,6 +407,50 @@ done:
     arcum_cleanse(resp, sizeof resp);
     arcum_cleanse(message, sizeof message);
     arcum_cleanse(req, sizeof req);
+    return rc;
+}
+
+/* Explicit owner-authenticated key revocation. The broker clears the held
+ * DEK while preserving this encrypted channel long enough to return GATED. */
+static int do_auth_lock(const char *runtime, const char *owner,
+                        const char *broker_pin_hex, const char *expect) {
+    if (!runtime || !owner || !broker_pin_hex || !expect ||
+        arcum_crypto_init() != 0)
+        return 1;
+    uint8_t ed_priv[32] = {0}, ed_pub[32] = {0}, pin[32] = {0};
+    struct arcum_channel ch = {0};
+    int fd = -1, rc = 1;
+    char path[512], response[128];
+    size_t response_len = 0;
+    if (snprintf(path, sizeof path, "%s/ed25519.pub", owner) >=
+            (int)sizeof path ||
+        arcum_owner_read_key32(path, ed_pub, 0) != 0)
+        goto done;
+    if (snprintf(path, sizeof path, "%s/ed25519.priv", owner) >=
+            (int)sizeof path ||
+        arcum_owner_read_key32(path, ed_priv, 1) != 0)
+        goto done;
+    if (arcum_hex_decode_exact(broker_pin_hex, pin, sizeof pin) != 0)
+        goto done;
+    fd = owner_connect(runtime);
+    if (fd < 0 ||
+        arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch) != 0 ||
+        channel_exchange(fd, &ch, "LOCK", response, sizeof response,
+                         &response_len) != 0)
+        goto done;
+    static const char expected[] = "OK state=GATED\n";
+    if (response_len != sizeof expected - 1u ||
+        memcmp(response, expected, sizeof expected - 1u) != 0)
+        goto done;
+    puts("OK state=GATED");
+    rc = 0;
+done:
+    if (fd >= 0) close(fd);
+    arcum_channel_clear(&ch);
+    arcum_cleanse(ed_priv, sizeof ed_priv);
+    arcum_cleanse(ed_pub, sizeof ed_pub);
+    arcum_cleanse(pin, sizeof pin);
+    arcum_cleanse(response, sizeof response);
     return rc;
 }
 
@@ -511,6 +568,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
 #ifdef ARCUM_TEST_HOOKS
         else if (strcmp(argv[i], "--e2e-roundtrip") == 0) g_e2e_roundtrip = 1;
+        else if (strcmp(argv[i], "--e2e-lock-after-roundtrip") == 0)
+            g_e2e_lock_after_roundtrip = 1;
 #endif
         else if (!cmd) cmd = argv[i];
         else {
@@ -519,7 +578,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!cmd) {
-        fprintf(stderr, "usage: arcum-owner keygen|manifest-create|selftest|unlock|auth-unlock|auth-put|auth-get|auth-status ...\n");
+        fprintf(stderr, "usage: arcum-owner keygen|manifest-create|selftest|unlock|auth-unlock|auth-lock|auth-put|auth-get|auth-status ...\n");
         return 1;
     }
     /* T-103: a valid broker signature and a sealed guest LSM are not proof
@@ -572,6 +631,11 @@ int main(int argc, char **argv) {
         if (!runtime || !owner || !volume || !broker_pin || !expect)
             arcum_die("auth-unlock needs --runtime --owner --volume --broker-pin --expect");
         return do_auth_unlock(runtime, owner, volume, expect, broker_pin);
+    }
+    if (strcmp(cmd, "auth-lock") == 0) {
+        if (!runtime || !owner || !broker_pin || !expect)
+            arcum_die("auth-lock needs --runtime --owner --broker-pin --expect");
+        return do_auth_lock(runtime, owner, broker_pin, expect);
     }
     if (strcmp(cmd, "unlock") == 0) {
         if (!runtime || !owner || !volume) arcum_die("unlock needs --runtime --owner --volume");

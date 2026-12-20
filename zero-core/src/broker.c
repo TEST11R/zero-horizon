@@ -1,6 +1,7 @@
 #include "arcum.h"
 #include "nonce_journal.h"
 #include "supervisor_lease.h"
+#include "owner_key_lease.h"
 #include "seal_recovery.h"
 #include "exec_manifest.h"
 #include "measured_exec.h"
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -55,6 +57,10 @@ static struct arcum_broker_identity g_broker_id;
 /* Remote owner-signed supervisor lease authority. It is initialized once and
  * generations are monotonic across authenticated channel reconnects. */
 static struct arcum_supervisor_authority g_supervisor_authority;
+/* Data-key lease is distinct from the frozen TASK_STORAGE admission record.
+ * Each signed owner channel can refresh it; it expires on CLOCK_MONOTONIC. */
+static struct arcum_owner_key_lease g_owner_key_lease;
+static int g_lock_requested;
 static uint64_t g_supervisor_subject_pid_tgid;
 /* Durable session generation and interrupted-arm recovery state. The local
  * journal is evidence against accidental crash/restart, not a trusted
@@ -155,6 +161,73 @@ static void write_state(const char *state) {
 static void wipe_secret(void) {
     if (g_secret) explicit_bzero(g_secret, g_secret_len);
     g_key_held = 0;
+}
+
+/* A channel is stored at g_secret + 256. Expiry/LOCK must wipe the DEK and
+ * ephemeral key material without destroying the channel before its reply is
+ * authenticated and sent. The channel itself is cleared at connection close. */
+static void wipe_held_key_preserve_channel(void) {
+    const size_t channel_offset = 256u;
+    const size_t channel_end = channel_offset + sizeof(struct arcum_channel);
+    if (g_secret) {
+        if (g_secret_len < channel_end) {
+            /* Fail closed if the secretmem layout ever shrinks unexpectedly. */
+            explicit_bzero(g_secret, g_secret_len);
+        } else {
+            explicit_bzero(g_secret, channel_offset);
+            if (channel_end < g_secret_len)
+                explicit_bzero(g_secret + channel_end,
+                               g_secret_len - channel_end);
+        }
+    }
+    g_key_held = 0;
+}
+
+static int monotonic_now_ns(uint64_t *out) {
+    if (!out) { errno = EINVAL; return -1; }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+        ts.tv_nsec >= 1000000000L ||
+        (uint64_t)ts.tv_sec >
+        (UINT64_MAX - (uint64_t)ts.tv_nsec) / UINT64_C(1000000000)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    *out = (uint64_t)ts.tv_sec * UINT64_C(1000000000) +
+           (uint64_t)ts.tv_nsec;
+    if (*out == 0) { errno = EINVAL; return -1; }
+    return 0;
+}
+
+static int refresh_owner_key_lease(uint64_t generation) {
+    uint64_t now = 0;
+    if (monotonic_now_ns(&now) != 0) return -1;
+    return arcum_owner_key_lease_renew(&g_owner_key_lease, generation, now,
+                                      ARCUM_OWNER_KEY_LEASE_DEFAULT_TTL_NS);
+}
+
+/* Safe both between sockets and while a channel is open: the active channel
+ * bytes are preserved so a subsequent LOCK/UNLOCK or ERR reply can be sent. */
+static int expire_owner_key_lease_if_due(void) {
+    uint64_t now = 0;
+    if (monotonic_now_ns(&now) != 0) return -1;
+    int expired = arcum_owner_key_lease_expire(&g_owner_key_lease, now);
+    if (expired < 0) return -1;
+    if (expired) {
+        wipe_held_key_preserve_channel();
+        write_state("GATED");
+        fprintf(stderr,
+                "arcum-broker: owner data-key lease expired after 300 seconds without a signed owner channel; key wiped\n");
+    }
+    return expired;
+}
+
+static int owner_key_lease_poll_timeout_ms(void) {
+    if (expire_owner_key_lease_if_due() < 0) return -2;
+    uint64_t now = 0;
+    if (monotonic_now_ns(&now) != 0) return -2;
+    return arcum_owner_key_lease_remaining_ms(&g_owner_key_lease, now);
 }
 
 static void halt_now(int cfd, const char *why) __attribute__((noreturn));
@@ -425,6 +498,16 @@ static void handle(int cfd, char *line, int authenticated) {
         arcum_cleanse(msg, sizeof msg);
         return;
     }
+    if (strcmp(cmd, "LOCK") == 0) {
+        if (!authenticated) {
+            snprintf(resp, sizeof resp, "ERR owner-channel-required\n");
+            reply_send(cfd, resp);
+            return;
+        }
+        /* The production loop sends the receipt only after wiping the DEK. */
+        g_lock_requested = 1;
+        return;
+    }
     if (strcmp(cmd, "PUT") == 0 || strcmp(cmd, "GET") == 0) {
         if (!g_key_held) {
             snprintf(resp, sizeof resp, "ERR locked\n");
@@ -650,7 +733,9 @@ static int production_recovery_prepare(void) {
  * lease. The local BPF task record is pending until this transition succeeds. */
 static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
     if (!ch || !ch->initialized || !ch->supervisor_lease_verified ||
-        ch->supervisor_pid_tgid == 0 || ch->supervisor_generation == 0) {
+        ch->supervisor_pid_tgid == 0 || ch->supervisor_generation == 0 ||
+        arcum_supervisor_lease_check(&g_supervisor_authority,
+            ch->supervisor_pid_tgid, ch->supervisor_generation) != 0) {
         errno = EKEYREJECTED;
         return -1;
     }
@@ -789,8 +874,14 @@ static void serve_production(int cfd) {
         return;
     }
     arcum_cleanse(owner, sizeof owner);
+    const uint64_t lease_subject = ch->supervisor_pid_tgid;
+    const uint64_t lease_generation = ch->supervisor_generation;
+    if (expire_owner_key_lease_if_due() < 0)
+        halt_now(cfd, "owner-key-lease-clock");
     if (production_arm_after_owner_lease(cfd, ch) != 0)
         halt_now(cfd, "owner-supervisor-lease-arm");
+    if (g_key_held && refresh_owner_key_lease(lease_generation) != 0)
+        halt_now(cfd, "owner-key-lease-refresh");
     g_reply_channel = ch;
     /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
      * stack array silently capped production PUTs to about 4 KiB of
@@ -809,7 +900,28 @@ static void serve_production(int cfd) {
         if (n == 0 || n > ARCUM_CHANNEL_MAX_PLAIN || memchr(cmd, 0, n))
             break;
         cmd[n] = 0;
+        if (expire_owner_key_lease_if_due() < 0)
+            halt_now(cfd, "owner-key-lease-clock");
         handle(cfd, cmd, 1);
+        if (g_lock_requested) {
+            g_lock_requested = 0;
+            if (arcum_owner_key_lease_revoke(&g_owner_key_lease,
+                                             lease_generation) < 0)
+                halt_now(cfd, "owner-key-lease-revoke");
+            wipe_held_key_preserve_channel();
+            write_state("GATED");
+            if (!ch->initialized ||
+                reply_send(cfd, "OK state=GATED\n") != 0) {
+                /* Key is already wiped; a broken reply channel is revoked
+                 * by the normal close path below. */
+                break;
+            }
+            fprintf(stderr,
+                    "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
+        } else if (g_key_held &&
+                   refresh_owner_key_lease(lease_generation) != 0) {
+            halt_now(cfd, "owner-key-lease-refresh");
+        }
         const int healthy = ch->initialized;
         arcum_cleanse(cmd, n + 1);
         if (!healthy) break;
@@ -818,6 +930,14 @@ static void serve_production(int cfd) {
     free(cmd);
     g_reply_channel = NULL;
     arcum_channel_clear(ch);
+    /* Channel authorization ends at socket close. Preserve highest_generation
+     * so a later connection must present a fresh, strictly newer owner proof. */
+    if (arcum_supervisor_lease_revoke(&g_supervisor_authority,
+            lease_subject, lease_generation) != 0)
+        halt_now(-1, "owner-session-revoke");
+    fprintf(stderr,
+            "arcum-broker: owner session lease revoked on channel close generation=%llu\n",
+            (unsigned long long)lease_generation);
 }
 
 static int daemon_main(void) {
@@ -916,6 +1036,7 @@ static int daemon_main(void) {
      * socket before its owner-proof recovery gate is established. */
     if (strcmp(g_profile, "production") == 0) {
         arcum_supervisor_authority_init(&g_supervisor_authority);
+        arcum_owner_key_lease_init(&g_owner_key_lease);
         if (production_recovery_prepare() != 0)
             arcum_die("production recovery journal preparation failed: %s",
                       strerror(errno));
@@ -1023,6 +1144,24 @@ static int daemon_main(void) {
     fprintf(stderr, "arcum-broker: listening %s profile=%s seal=%s\n", g_sock, g_profile, g_sealed ? "sealed" : "unsealed");
 
     for (;;) {
+        if (strcmp(g_profile, "production") == 0) {
+            int timeout_ms = owner_key_lease_poll_timeout_ms();
+            if (timeout_ms == -2)
+                halt_now(-1, "owner-key-lease-clock");
+            struct pollfd listener = {.fd = srv, .events = POLLIN};
+            int ready = poll(&listener, 1, timeout_ms);
+            if (ready < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (ready == 0) continue; /* next pass expires and wipes the key */
+            if (!(listener.revents & POLLIN)) {
+                if (listener.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+                continue;
+            }
+            if (expire_owner_key_lease_if_due() < 0)
+                halt_now(-1, "owner-key-lease-clock");
+        }
         int cfd = accept(srv, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;

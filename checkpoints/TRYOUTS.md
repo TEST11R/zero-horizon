@@ -781,3 +781,13 @@ A test execution and a security result are different claims. A missing prerequis
 - Combined x86-64 compile-only build: `make -C zero-core -j2 BIN=bin-x86 CC=x86_64-linux-gnu-gcc all` PASS.
 - `python3 zero-core/scripts/check-bpf-command-custody.py`: PASS. `git diff --check`: PASS.
 - This validates the combined source tree only. It does not close physical power-loss, trusted anti-rollback, production KVM/Firecracker/jailer, lease lifecycle, native x86 hardware, wider namespace/task teardown, hardware attestation or independent kernel/BPF review.
+
+## ZH-T065 — owner channel revocation and held-key inactivity lease — 2026-12-20
+
+- Added a monotonic 300-second inactivity lease for the held DEK, generation-checked refresh/revoke and strict expiry arithmetic; explicit owner-authenticated LOCK clears the DEK and leaves BPF sealed.
+- Production broker revokes the authenticated per-socket supervisor session on channel close while retaining the highest generation as replay floor. The handshake test proves the revoked generation cannot replay and a fresh higher generation is accepted.
+- Broker/owner binaries and key-lease test compile. Owner key-lease unit tests pass; supervisor lease handshake integration passes. BPF command-custody checker and runner shell syntax pass.
+- Three fresh Oracle 7.0.0-1017 AArch64 QEMU TCG guest runs pass signed-manifest enrollment, actual broker/owner authentication, same-channel PUT/GET and same-channel LOCK. The guest checks final broker state GATED, key_held=0, seal=sealed, and both explicit LOCK and channel-close audit events.
+- Evidence: docs/OWNER-KEY-LEASE-LIFECYCLE.md; zero-core/tests/results/oracle-1017-zh047-owner-key-lease-run-{1,2,3}.serial.log.gz; zero-core/tests/results/oracle-1017-zh047-owner-key-lease-input-sha256.txt.
+- Limits: the five-minute real-time expiry uses deterministic monotonic unit tests rather than a five-minute guest wait. The frozen kernel TASK_STORAGE supervisor admission record is not dynamically revoked/expired by this change; already admitted descendants remain outside this CP's dynamic lease guarantee. No host-root antirollback, power-loss, production KVM/Firecracker/jailer or hardware-attestation claim is made.
+- Final post-review validation: make -C zero-core -j2 all PASS; make -C zero-core -j2 test-portable PASS; make -C zero-core -j2 BIN=bin-x86 CC=x86_64-linux-gnu-gcc all PASS (compile-only); final broker/owner LOCK QEMU matrix 3/3 fresh boots PASS.\n

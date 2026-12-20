@@ -103,10 +103,15 @@ while ! /bin/busybox grep -q 'owner-signed measured-exec manifest accepted entri
 done
 PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
 MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
-echo '[ZH042] actual owner authenticated unlock + same-channel PUT/GET'
-/arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || { echo 'FAIL owner auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
-/bin/busybox grep -q '^state=KEY_HELD$' /run/arcum/state || { echo 'FAIL key-held state'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
-/bin/busybox grep -q '^seal=sealed$' /run/arcum/state || { echo 'FAIL seal state'; /bin/busybox poweroff -f; }
+echo '[ZH047] owner unlock, same-channel PUT/GET, then authenticated LOCK'
+/arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-after-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || { echo 'FAIL owner auth-unlock + same-session LOCK'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q '^state=GATED$' /run/arcum/state || { echo 'FAIL explicit LOCK did not gate broker'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q '^key_held=0$' /run/arcum/state || { echo 'FAIL explicit LOCK retained data key'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q '^seal=sealed$' /run/arcum/state || { echo 'FAIL explicit LOCK unexpectedly unsealed BPF'; /bin/busybox poweroff -f; }
+echo '[ZH047] verified post-lock broker state'
+/bin/busybox cat /run/arcum/state
+/bin/busybox grep -q 'owner-authenticated LOCK revoked the held data key' /run/arcum/daemon.log || { echo 'FAIL lock revocation audit event missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+/bin/busybox grep -q 'owner session lease revoked on channel close' /run/arcum/daemon.log || { echo 'FAIL channel revocation audit event missing'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL supervisor lease promotion'; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'enforcing profile verified' /run/arcum/daemon.log || { echo 'FAIL AppArmor enforcement'; /bin/busybox poweroff -f; }
 /bin/busybox grep -q 'filesystem restricted' /run/arcum/daemon.log || { echo 'FAIL Landlock enforcement'; /bin/busybox poweroff -f; }
