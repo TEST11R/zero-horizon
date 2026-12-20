@@ -1,38 +1,22 @@
-# Zero-Horizon Checkpoint — ZH-CP-044
+# Zero-Horizon Checkpoint — ZH-CP-045
 
-Date: 2026-12-19
+Date: 2026-12-20
 Repository: TEST11R/zero-horizon
-Branch: work/zh044-x86_64-guest-runtime
-Source/evidence commit: 91927ad (Qualify x86-64 BPF and TASK_STORAGE guest runtime).
+Integration branch: integration/mini-horizon-v2-import
+Consolidation merge: 26c3e56af07c4b233a64a7a8ac08ae3bf5849ee9
+Tree: 991c0e882988961586d7731b8adeaad38013f05a
 
-Latest validated result: CP-044 executes the exact CP-043 source and
-TASK_STORAGE lifecycle matrix in an x86-64 Ubuntu guest under QEMU TCG on
-the ARM64 development host. Six fresh boots passed: 3/3 full production
-seal-init and 3/3 TASK_STORAGE arm-success. The guest explicitly enables
-BPF in the LSM order and validates readable kernel BTF before running.
+The integration branch now contains CP-040 through CP-044 evidence and the verified Mini Horizon V2 recovery source (commit 4b695ca13139f2f2f20a6a274f5f171b83a5f2e5; tree e70b86ddc8c365dfcb683c0d305d8237aa8aff76). Consolidation was merged through PR #1. The original `main` branch remains unchanged.
 
-The full-seal-init boots load/pin all 15 BPF LSM hooks and pass the owner
-BPF-command custody matrix. The arm-success boots pass two supervisors
-consuming the shared 64-task budget across fork/vfork/clone3/
-clone3(CLONE_PIDFD)/pthread, nested task denial, exact-owner SIGKILL/reap
-of both descendants and full arm checks.
+Combined-tree validation:
+- Mini Horizon V2 `bash components/mini-horizon/ci/check.sh`: PASS (format, strict Clippy, Rust tests, Python template/restart-verifier tests, optimized offline release build).
+- Zero Core `make -C zero-core -j2 test-portable`: PASS.
+- x86-64 cross-compile `make -C zero-core -j2 BIN=bin-x86 CC=x86_64-linux-gnu-gcc all`: PASS (compile-only).
+- BPF command-custody verifier: PASS.
+- `git diff --check`: PASS.
 
-Evidence:
-- docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md
-- checkpoints/history/ZH-CP-044-2026-12-19.md
-- zero-core/tests/results/ubuntu-6.17.0-42-x86-full-seal-init-run-{1,2,3}.serial.log.gz
-- zero-core/tests/results/ubuntu-6.17.0-42-x86-task-storage-arm-run-{1,2,3}.serial.log.gz
-- zero-core/tests/results/ubuntu-6.17.0-42-x86-qemu-input-sha256.txt
-- zero-core/tests/results/ubuntu-6.17.0-42-x86-kernel-package-sha256.txt
+Zero-Horizon ZH-013 and ZH-015 remain PARTIAL. Open security gates include normal KVM/Firecracker/jailer production qualification, physical power-loss/reboot testing, host-root-resistant anti-rollback, lease expiry/revocation/owner-death lifecycle, wider high-fan-in/task/namespace teardown stress, native x86-64 hardware-host qualification, additional platform matrices, hardware attestation and independent kernel/BPF review. ZH-004 runtime composition remains gated.
 
-Parent: CP-043 (08c58e5). CP-042 (production broker + signed-manifest
-e2e) is an independent sibling branch. CP-043 carries CP-041 recovery
-fault qualification through its component ancestry.
+Mini Horizon V2 recovery code is integrated, but provider isolation/lifecycle, actual enrolled SSDB service restart qualification, Auth/AMF/ANP/Zero adapters, Terminal V4 pilot, multi-host federation and release/operations remain open. See [CP-045](history/ZH-CP-045-2026-12-20.md) for the full calibration and exact boundaries.
 
-This is x86-64 QEMU TCG guest evidence, not native x86 hardware-host
-qualification. Physical power-loss recovery, trusted host-root antirollback,
-normal production KVM/Firecracker/jailer qualification, lease expiry/
-revocation/owner-death handling, the wider task/namespace/teardown matrix,
-hardware attestation and independent kernel/BPF review remain open.
-ZH-013 and ZH-015 remain PARTIAL. Shared integration remains untouched;
-no push, deployment or ordinary-host arming occurred.
+No deployment, production data mutation, service installation or Zero arming occurred.

@@ -772,3 +772,12 @@ A test execution and a security result are different claims. A missing prerequis
 - AppArmor grants file-lock (k) permission only beneath /run/** so the broker can flock/fsync its recovery journal.
 - QEMU evidence: three clean generation-1 boots passed; three seeded interrupted ARMED generation-1 boots required owner-signed generation 2 and passed recovery to ARMED generation 2; one corrupt-journal boot failed before broker socket creation. All successful owner sessions reached KEY_HELD and same-channel authenticated PUT/GET. No kernel panic/BUG/workqueue warnings.
 - The interrupted test seeds a valid ARMED journal fixture; it does not yet physically power-cut/reboot a live VM. The local file is not a host-root-proof anti-rollback anchor. Durable lease reconnect generation, expiry/revocation, owner-death cleanup and a real power-loss matrix remain open.
+
+## ZH-T064 — consolidated integration validation — 2026-12-20
+
+- Merged CP-040/041/042/043/044 feature ancestry and Mini Horizon V2 recovery commit 4b695ca into a dedicated consolidation branch, then merged PR #1 into `integration/mini-horizon-v2-import`. GitHub reports merge commit 26c3e56af07c4b233a64a7a8ac08ae3bf5849ee9 and tree 991c0e882988961586d7731b8adeaad38013f05a. `main` remained unchanged.
+- Combined Mini Horizon V2 CI: `bash components/mini-horizon/ci/check.sh` PASS (Rust fmt, strict Clippy, all Rust tests, client-template tests, SSDB restart-check verifier tests and offline release build).
+- Combined Zero Core portable suite: `make -C zero-core -j2 test-portable` PASS.
+- Combined x86-64 compile-only build: `make -C zero-core -j2 BIN=bin-x86 CC=x86_64-linux-gnu-gcc all` PASS.
+- `python3 zero-core/scripts/check-bpf-command-custody.py`: PASS. `git diff --check`: PASS.
+- This validates the combined source tree only. It does not close physical power-loss, trusted anti-rollback, production KVM/Firecracker/jailer, lease lifecycle, native x86 hardware, wider namespace/task teardown, hardware attestation or independent kernel/BPF review.
