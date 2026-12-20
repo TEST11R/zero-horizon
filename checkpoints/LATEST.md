@@ -15,7 +15,7 @@ CP-052 SSDB result:
 - SSDB-GRID Batch 402 draft branch adds a publisher-bound append-only policy scoped by building + flat + table, enforced in local Desk and remote RegistryCustody before nonce spend.
 - A distinct engine-held publisher principal/seed and epoch-scoped grant are provisioned outside the app connection; backup/restore reuses the principal and refreshes the grant.
 - Batch-402 source is pinned separately in components/mini-horizon/ci/fixtures/ssdb-service-batch402.blobs (190 source files). Canonical ssdb-service-8cf908c.blobs and canonical check-ssdb-service.sh are unchanged.
-- check-ssdb-service-batch402.sh /data/gpt-zero/ssdb-grid-appendonly --restart-only exited 0. The source copier verified/copied 190 files; the Mini Horizon enrolled-client service/recovery test, launch-intent test and restore/replay test passed.
+- check-ssdb-service-batch402.sh /data/gpt-zero/ssdb-grid-appendonly --restart-only and --live both exited 0. Each source copy verified 190 files; the restart cases passed and the full 8-test V2 service smoke completed 6 passed / 2 intentionally ignored, including queued-witness publisher and restore/restart coverage.
 - SSDB-GRID full Authority/Reception suites passed with Rust 1.89; strict Clippy, format and check also passed. Batch 402 review remains draft/unmerged (SSDB PR #1).
 
 Open gates:

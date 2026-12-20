@@ -25,11 +25,12 @@ The original ssdb-service-8cf908c.blobs and canonical check-ssdb-service.sh are 
 
 ## Validation
 
-Command on the AArch64 era build host:
+Commands on the AArch64 era build host:
 
     sh components/mini-horizon/ci/check-ssdb-service-batch402.sh /data/gpt-zero/ssdb-grid-appendonly --restart-only
+    sh components/mini-horizon/ci/check-ssdb-service-batch402.sh /data/gpt-zero/ssdb-grid-appendonly --live
 
-Result: exit code 0. The source copier verified and copied all 190 pinned files. Selected preflight tests passed, and the Mini Horizon service/recovery integration test enrolled_client_updates_only_its_own_disposable_scope passed, together with the adjacent launch-intent and restore/replay recovery tests.
+Both exited 0 and independently verified/copied all 190 pinned files. Restart-only passed the enrolled-client, launch-intent/outcome and restore/replay cases. The full V2 service smoke registered 8 tests: 6 passed and 2 explicitly ignored. The updated enrolled-client test exercised the engine-held publisher, atomic task UPDATE + witness INSERT, ordinary/publisher rewrite and removal denial, stale old publisher grant after restore, exact witness receipt after managed-service restart, and cross-flat row isolation.
 
 The focused SSDB-GRID branch also passed Rust 1.89 formatting, package check, strict Clippy, focused append-only intake and deployment tests, and the complete enabled ssdb-authority + ssdb-reception package test suites.
 
