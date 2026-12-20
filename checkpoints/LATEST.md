@@ -3,7 +3,7 @@
 Date: 2026-12-19
 Repository: TEST11R/zero-horizon
 Branch: work/zh044-x86_64-guest-runtime
-Commit: pending
+Source/evidence commit: 91927ad (Qualify x86-64 BPF and TASK_STORAGE guest runtime).
 
 Latest validated result: CP-044 executes the exact CP-043 source and
 TASK_STORAGE lifecycle matrix in an x86-64 Ubuntu guest under QEMU TCG on
