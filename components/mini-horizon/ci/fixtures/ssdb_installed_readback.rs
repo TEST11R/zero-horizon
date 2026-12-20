@@ -1534,7 +1534,10 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     // Dedicated controller and app stores have separate paths, identities
     // and keys. The fixture independently fixes their approved checkpoints.
     let floor = recheck(&app_path, app_scope, &app_key);
-    let approval = InstallApproval::initial(registration.clone(), floor).unwrap();
+    let approval = InstallApproval::initial(registration.clone(), floor)
+        .unwrap()
+        .with_verified_image([9; 32], nz(73))
+        .unwrap();
     let active = approval.encode_record();
     let row = b"controller/fixture.tenant/fixture.app";
     assert_eq!(
@@ -1579,6 +1582,26 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         combined.read_active(read_scope()).unwrap().registration,
         registration
     );
+
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = read_scope().deadline;
+        let (image, expiry) = combined
+            .controller
+            .read_image(&native, &registration, deadline)
+            .unwrap();
+        assert_eq!(
+            (image.sha256, image.bytes, image.generation),
+            ([9; 32], nz(73), nz(1))
+        );
+        assert!(expiry <= deadline);
+        let mut wrong = registration.clone();
+        wrong.deployment_revision = nz(registration.deployment_revision.get() + 1);
+        assert!(combined
+            .controller
+            .read_image(&native, &wrong, deadline)
+            .is_none());
+    }
 
     // Startup-only fixture. Proof can identify the app, never approve it.
     use mini_horizon_v2::{
@@ -1800,6 +1823,16 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     controller.current_revision.set(nz(2));
     independent.current.set(recheck(&path, scope, &key));
     independent.revision.set(nz(2));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(combined
+            .controller
+            .read_image(&native, &registration, read_scope().deadline)
+            .is_none());
+        assert!(historical_pins
+            .read_image(&historical_native, &registration, read_scope().deadline)
+            .is_none());
+    }
     assert!(matches!(
         historical.read_active(read_scope()),
         Err(BootstrapError::Denied)
@@ -1898,6 +1931,10 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
         ..controller
     };
     let current_pins = ControllerInstalledPins::new(&current_controller, &independent);
+    #[cfg(target_os = "linux")]
+    assert!(current_pins
+        .read_image(&native, &replacement, read_scope().deadline)
+        .is_none());
     let current = NativeInstalledRegistrationSource::new(&current_pins, &native);
     assert_eq!(
         current.read_active(read_scope()).unwrap().registration,

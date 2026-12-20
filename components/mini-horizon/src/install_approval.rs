@@ -10,6 +10,7 @@ use crate::bootstrap::{
 };
 use std::{num::NonZeroU64, time::Instant};
 
+const IMAGE_TAG: &[u8; 8] = b"MHIP0002";
 const RECORD_TAG: &[u8; 8] = b"MHIP0001";
 pub const MAX_INSTALL_APPROVAL_RECORD_BYTES: usize = 512;
 
@@ -80,6 +81,15 @@ impl ProtectedInstalledPins for ControllerInstalledPins<'_> {
         &self,
         scope: &InstalledReadScope<'_>,
     ) -> Result<ProtectedInstalledPin, BootstrapError> {
+        self.checked(scope).map(|(pin, _)| pin)
+    }
+}
+
+impl ControllerInstalledPins<'_> {
+    fn checked(
+        &self,
+        scope: &InstalledReadScope<'_>,
+    ) -> Result<(ProtectedInstalledPin, InstallApproval), BootstrapError> {
         let started = Instant::now();
         if started >= scope.deadline {
             return Err(BootstrapError::Denied);
@@ -97,14 +107,14 @@ impl ProtectedInstalledPins for ControllerInstalledPins<'_> {
         // Only an exact, active candidate can reach the independent
         // recovery authority. This intermediate pin never escapes without
         // the floor check below.
-        let mut pin = InstallApproval::reopen_record(
+        let record = InstallApproval::reopen_record(
             &observed.bytes,
             observed.expected_revision,
             observed.registration,
             observed.floor,
         )
-        .map_err(|_| BootstrapError::Denied)?
-        .pin(scope, observed.valid_until)?;
+        .map_err(|_| BootstrapError::Denied)?;
+        let mut pin = record.pin(scope, observed.valid_until)?;
         let floor_started = Instant::now();
         let floor_cutoff = pin.valid_until;
         if floor_started >= floor_cutoff {
@@ -132,7 +142,7 @@ impl ProtectedInstalledPins for ControllerInstalledPins<'_> {
             return Err(BootstrapError::Denied);
         }
         pin.valid_until = floor_cutoff.min(recovery.valid_until);
-        Ok(pin)
+        Ok((pin, record))
     }
 }
 
@@ -153,6 +163,7 @@ pub struct InstallApproval {
     registration: RegistrationView,
     floor: InstalledPublication,
     active: bool,
+    image: Option<([u8; 32], NonZeroU64)>,
 }
 
 impl InstallApproval {
@@ -170,6 +181,7 @@ impl InstallApproval {
             registration,
             floor,
             active: true,
+            image: None,
         })
     }
 
@@ -218,6 +230,7 @@ impl InstallApproval {
             registration,
             floor,
             active: true,
+            image: None,
         })
     }
 
@@ -232,6 +245,24 @@ impl InstallApproval {
             active: false,
             ..self.clone()
         })
+    }
+
+    /// Only the authenticated installation writer may bind a verified
+    /// artifact before the initial or advancing compare-and-write.
+    /// Never republish a different image at an existing revision.
+    pub fn with_verified_image(
+        mut self,
+        sha256: [u8; 32],
+        bytes: NonZeroU64,
+    ) -> Result<Self, InstallApprovalError> {
+        if !self.active || self.image.is_some() || sha256 == [0; 32] {
+            return Err(InstallApprovalError::RecordMismatch);
+        }
+        self.image = Some((sha256, bytes));
+        if self.encode_record().len() > MAX_INSTALL_APPROVAL_RECORD_BYTES {
+            return Err(InstallApprovalError::RecordMismatch);
+        }
+        Ok(self)
     }
 
     /// Encode a controller record for a trusted compare-and-write store.
@@ -259,6 +290,11 @@ impl InstallApproval {
         bytes.extend_from_slice(&self.floor.rack);
         bytes.extend_from_slice(&self.floor.epoch.get().to_be_bytes());
         bytes.extend_from_slice(&self.floor.generation.get().to_be_bytes());
+        if let Some((digest, length)) = self.image {
+            bytes[..8].copy_from_slice(IMAGE_TAG);
+            bytes.extend_from_slice(&digest);
+            bytes.extend_from_slice(&length.get().to_be_bytes());
+        }
         bytes
     }
 
@@ -280,6 +316,21 @@ impl InstallApproval {
         };
         let mut record = Self::initial(expected_registration, expected_floor)?;
         record.controller_revision = expected_controller_revision;
+        if bytes.starts_with(IMAGE_TAG) {
+            let offset = record.encode_record().len();
+            if bytes.len() != offset + 40 {
+                return Err(InstallApprovalError::RecordMismatch);
+            }
+            let mut digest = [0; 32];
+            digest.copy_from_slice(&bytes[offset..offset + 32]);
+            let mut length = [0; 8];
+            length.copy_from_slice(&bytes[offset + 32..]);
+            record = record.with_verified_image(
+                digest,
+                NonZeroU64::new(u64::from_be_bytes(length))
+                    .ok_or(InstallApprovalError::RecordMismatch)?,
+            )?;
+        }
         record.active = active;
         if record.encode_record() != bytes {
             return Err(InstallApprovalError::RecordMismatch);
@@ -311,3 +362,90 @@ impl InstallApproval {
         })
     }
 }
+
+#[cfg(target_os = "linux")]
+mod images {
+    use super::*;
+    use crate::bootstrap::{
+        InstalledRegistrationSource, NativeInstalledReader, NativeInstalledRegistrationSource,
+    };
+    use crate::host_request::linux_relay::{ImageApprovals, InstalledImage};
+    use std::cell::OnceCell;
+
+    struct CheckedPins<'a> {
+        controller: &'a ControllerInstalledPins<'a>,
+        image: OnceCell<InstalledImage>,
+    }
+
+    impl ProtectedInstalledPins for CheckedPins<'_> {
+        fn lookup(
+            &self,
+            scope: &InstalledReadScope<'_>,
+        ) -> Result<ProtectedInstalledPin, BootstrapError> {
+            let (pin, record) = self.controller.checked(scope)?;
+            let (sha256, bytes) = record.image.ok_or(BootstrapError::Denied)?;
+            let image = InstalledImage {
+                installation: record.registration,
+                generation: record.controller_revision,
+                sha256,
+                bytes,
+            };
+            if self.image.get_or_init(|| image.clone()) != &image {
+                return Err(BootstrapError::Denied);
+            }
+            Ok(pin)
+        }
+    }
+
+    impl ControllerInstalledPins<'_> {
+        /// Require identical image approvals across the fenced ACTIVE read.
+        pub fn read_image(
+            &self,
+            native: &dyn NativeInstalledReader,
+            app: &RegistrationView,
+            deadline: Instant,
+        ) -> Option<(InstalledImage, Instant)> {
+            let pins = CheckedPins {
+                controller: self,
+                image: OnceCell::new(),
+            };
+            let active = NativeInstalledRegistrationSource::new(&pins, native)
+                .read_active(InstalledReadScope {
+                    identity: &app.identity,
+                    manifest_version: app.manifest_version,
+                    manifest_fingerprint: app.manifest_fingerprint,
+                    deadline,
+                })
+                .ok()?;
+            let image = pins.image.into_inner()?;
+            (active.registration == *app
+                && image.installation == *app
+                && Instant::now() < active.valid_until)
+                .then_some((image, active.valid_until))
+        }
+    }
+
+    /// Host-owned authenticated connections only. No cached decisions.
+    pub struct ControllerImages<'a> {
+        pub controller: &'a (dyn InstallationApprovalReadback + Sync),
+        pub recovery: &'a (dyn ControllerRecoveryFloorSource + Sync),
+        pub native: &'a (dyn NativeInstalledReader + Sync),
+    }
+
+    impl ImageApprovals for ControllerImages<'_> {
+        fn current_image(
+            &self,
+            app: &RegistrationView,
+            deadline: Instant,
+        ) -> Option<(InstalledImage, Instant)> {
+            ControllerInstalledPins::new(self.controller, self.recovery).read_image(
+                self.native,
+                app,
+                deadline,
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use images::ControllerImages;
