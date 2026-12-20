@@ -28,18 +28,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Trusted launcher only. Resolve this exact process handle against live
-/// protected launch custody, never a numeric PID/fd or the request. Compare
-/// the verified executable and deployment, return a never-reused launch ID,
-/// and refuse retirement, transfer, missing evidence or timeout.
-pub trait ChildLaunchOwner: Sync {
-    fn approved(
-        &self,
-        process: BorrowedFd<'_>,
-        deadline: Instant,
-    ) -> Option<(NonZeroU64, RegistrationView)>;
-}
-
 /// Image identity from protected host records. The generation changes on
 /// replacement or reapproval, including reinstalling identical bytes.
 #[derive(Clone, PartialEq, Eq)]
@@ -71,7 +59,7 @@ pub trait LaunchCustody: Sync {
     ) -> Option<(InstalledImage, NonZeroU64, Instant)>;
 }
 
-pub struct InstalledImageOwner<'a> {
+struct InstalledImageOwner<'a> {
     approvals: &'a dyn ImageApprovals,
     custody: &'a dyn LaunchCustody,
     image: InstalledImage,
@@ -79,7 +67,7 @@ pub struct InstalledImageOwner<'a> {
 }
 
 impl<'a> InstalledImageOwner<'a> {
-    pub fn bind(
+    fn bind(
         runtime: &mut LocalRuntime<'_>,
         app: crate::host_startup::RecoveredAppInput<'_>,
         approvals: &'a dyn ImageApprovals,
@@ -113,29 +101,27 @@ impl<'a> InstalledImageOwner<'a> {
         let end = end.min(expiry);
         (image == self.image && Instant::now() < end).then_some(end)
     }
-}
 
-impl ChildLaunchOwner for InstalledImageOwner<'_> {
     fn approved(
         &self,
         process: BorrowedFd<'_>,
         deadline: Instant,
-    ) -> Option<(NonZeroU64, RegistrationView)> {
+    ) -> Option<(NonZeroU64, RegistrationView, Instant)> {
         let end = self.recheck(deadline.min(self.expires))?;
         let (measured, instance, expiry) = self.custody.measured(process, end)?;
         (measured == self.image).then_some(())?;
-        self.recheck(end.min(expiry))?;
-        Some((instance, measured.installation))
+        let end = self.recheck(end.min(expiry))?;
+        Some((instance, measured.installation, end))
     }
 }
 
 pub struct LinuxRelay<'a> {
-    owner: &'a dyn ChildLaunchOwner,
+    owner: InstalledImageOwner<'a>,
     process: OwnedFd,
     host: Mutex<Option<UnixStream>>,
     cookie: NonZeroU64,
     launch: SupervisedLaunch,
-    expires: Instant,
+    expires: Mutex<Instant>,
     retired: AtomicBool,
 }
 
@@ -147,12 +133,17 @@ fn live(process: &OwnedFd) -> bool {
 impl<'a> LinuxRelay<'a> {
     /// The launcher exclusively owns wait/reap and preserves confinement.
     /// Return the relay end only to that launcher, never to the app.
+    /// Each connection owns a fresh, single-use installation handoff.
     pub fn open(
         child: &mut Child,
-        owner: &'a dyn ChildLaunchOwner,
+        runtime: &mut LocalRuntime<'_>,
+        app: crate::host_startup::RecoveredAppInput<'_>,
+        approvals: &'a dyn ImageApprovals,
+        custody: &'a dyn LaunchCustody,
         deadline: Instant,
     ) -> Option<(Self, UnixStream)> {
-        let expires = deadline.min(Instant::now().checked_add(Duration::from_secs(5))?);
+        let owner = InstalledImageOwner::bind(runtime, app, approvals, custody, deadline)?;
+        let expires = owner.expires;
         if Instant::now() >= expires || child.try_wait().ok()?.is_some() {
             return None;
         }
@@ -165,7 +156,7 @@ impl<'a> LinuxRelay<'a> {
             uid: NonZeroU32::new(geteuid().as_raw())?,
             gid: NonZeroU32::new(getegid().as_raw())?,
         };
-        let (instance, installation) = owner.approved(process.as_fd(), expires)?;
+        let (instance, installation, expires) = owner.approved(process.as_fd(), expires)?;
         let (host, relay) = UnixStream::pair().ok()?;
         let cookie = NonZeroU64::new(socket_cookie(&host).ok()?)?;
         if !live(&process) || Instant::now() >= expires {
@@ -182,7 +173,7 @@ impl<'a> LinuxRelay<'a> {
                     peer,
                     installation,
                 },
-                expires,
+                expires: Mutex::new(expires),
                 retired: AtomicBool::new(false),
             },
             relay,
@@ -206,14 +197,18 @@ impl<'a> LinuxRelay<'a> {
             .ok_or(PilotSubmissionError::Task(TaskError::Binding(
                 BindingError::Denied,
             )))?;
-        target.deadline = target.deadline.min(self.expires);
+        target.deadline =
+            target.deadline.min(*self.expires.try_lock().map_err(|_| {
+                PilotSubmissionError::Task(TaskError::Binding(BindingError::Denied))
+            })?);
         admit_supervised_reply(runtime, host, self, target)
     }
 }
 
 impl LaunchReadback for LinuxRelay<'_> {
     fn current(&self, stream: BorrowedFd<'_>, deadline: Instant) -> Option<SupervisedLaunch> {
-        let end = deadline.min(self.expires);
+        let mut cutoff = self.expires.try_lock().ok()?;
+        let end = deadline.min(*cutoff);
         if self.retired.load(Ordering::Acquire)
             || Instant::now() >= end
             || socket_cookie(stream).ok()? != self.cookie.get()
@@ -222,12 +217,13 @@ impl LaunchReadback for LinuxRelay<'_> {
             return None;
         }
         let approved = self.owner.approved(self.process.as_fd(), end);
-        if !matches!(approved, Some((instance, ref app))
-            if instance == self.launch.instance && app == &self.launch.installation)
-        {
+        let Some((_, _, end)) = approved.filter(|(instance, app, _)| {
+            *instance == self.launch.instance && app == &self.launch.installation
+        }) else {
             self.withdraw();
             return None;
-        }
+        };
+        *cutoff = end;
         if !live(&self.process) || Instant::now() >= end || self.retired.load(Ordering::Acquire) {
             return None;
         }

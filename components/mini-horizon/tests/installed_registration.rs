@@ -802,6 +802,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     "revoked",
                     "disconnected",
                     "replaced",
+                    "linux-instance",
                     "linux-image",
                     "linux-expired",
                     "linux-reinstall",
@@ -844,8 +845,7 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                     };
                     if scenario.starts_with("linux-") {
                         use mini_horizon_v2::host_request::linux_relay::{
-                            ImageApprovals, InstalledImage, InstalledImageOwner, LaunchCustody,
-                            LinuxRelay,
+                            ImageApprovals, InstalledImage, LaunchCustody, LinuxRelay,
                         };
                         use mini_horizon_v2::host_request::{
                             CHECKED_ADD_REQUEST_BYTES, linux_peer::LaunchReadback,
@@ -880,6 +880,9 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                                 let mut image = self.0.clone();
                                 if self.1.load(Ordering::Acquire) {
                                     match self.2 {
+                                        "linux-instance" => {
+                                            return Some((image, NonZeroU64::new(2).unwrap(), end));
+                                        }
                                         "linux-image" => image.sha256[0] ^= 1,
                                         "linux-expired" => end = Instant::now(),
                                         _ => {}
@@ -908,7 +911,8 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                         );
                         let until = Instant::now() + Duration::from_secs(5);
                         assert!(
-                            InstalledImageOwner::bind(
+                            LinuxRelay::open(
+                                &mut child,
                                 &mut duplex,
                                 second_app(),
                                 &records,
@@ -917,7 +921,8 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             )
                             .is_none()
                         );
-                        let owner = InstalledImageOwner::bind(
+                        let (relay, client) = LinuxRelay::open(
+                            &mut child,
                             &mut duplex,
                             first_app(),
                             &records,
@@ -925,7 +930,6 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             until,
                         )
                         .unwrap();
-                        let (relay, client) = LinuxRelay::open(&mut child, &owner, until).unwrap();
                         assert!(relay.current(client.as_fd(), until).is_none());
                         let mut bytes = [0; CHECKED_ADD_REQUEST_BYTES];
                         child.stdout.take().unwrap().read_exact(&mut bytes).unwrap();
@@ -944,6 +948,34 @@ fn check_shared_recovered_host(executable: Option<&std::ffi::OsStr>) {
                             assert!(child.wait().unwrap().success());
                         } else if scenario == "linux-withdraw" {
                             relay.withdraw();
+                        }
+                        if scenario != "linux-live" {
+                            assert!(pending.state(&mut duplex).is_err());
+                            // Restoring a fixture record cannot reopen a retired relay.
+                            records.1.store(false, Ordering::Release);
+                            if scenario == "linux-expired" {
+                                assert!(
+                                    LinuxRelay::open(
+                                        &mut child,
+                                        &mut duplex,
+                                        first_app(),
+                                        &records,
+                                        &records,
+                                        Instant::now()
+                                    )
+                                    .is_none()
+                                );
+                                let (fresh, _peer) = LinuxRelay::open(
+                                    &mut child,
+                                    &mut duplex,
+                                    first_app(),
+                                    &records,
+                                    &records,
+                                    until,
+                                )
+                                .unwrap();
+                                fresh.withdraw();
+                            }
                         }
                         if scenario == "linux-live" {
                             pending.complete_and_reply(&mut duplex).unwrap();
