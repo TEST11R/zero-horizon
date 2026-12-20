@@ -1,0 +1,214 @@
+# Zero-Horizon — Remaining Work and Acceptance Plan
+
+**Prepared:** 2026-12-20
+**Repository:** TEST11R/zero-horizon
+**Baseline landing branch:** integration/mini-horizon-v2-import
+**Baseline HEAD:** 9137c0012482972699bd72685fb7754e5249b3e9
+**Baseline tree:** 2a1270bfecb15f38f032769ad732bc45e4593687
+
+This is the current work plan for the unified Zero-Horizon workspace. It reconciles the source tree, CP-047/048 evidence, the milestone register, Mini Horizon V2 component roadmap and the live pilot acceptance checklist. It supersedes older handoff summaries when their status or test counts conflict with this document.
+
+## 1. Executive reality
+
+Zero-Horizon has a substantial tested implementation. It is not an empty prototype. But it is also **not a production-ready protected execution platform**, and Mini Horizon V2 is **not yet an installed, isolated, persistent application runtime**.
+
+There are three different completion questions:
+
+1. **Has the development work been merged?** Yes. The final branch ancestry audit found zero unmerged local development branches, zero unmerged remote development branches and zero open PRs at the time of that audit. PRs #1–#5 are merged into the integration branch.
+2. **Does the current source build and pass its recorded tests?** Yes, for the recorded environments. Current Mini Horizon V2 CI was rerun against this merged workspace on 2026-12-20 and passed. Zero Core full-build/portable tests and the CP-047 guest matrix passed on the merged source before the documentation-only CP-048 update.
+3. **Does the platform yet satisfy the intended security and product guarantees in a real deployment?** No. The most important remaining gap is dynamic, kernel-enforced supervisor lease revocation and protected-group lifecycle. The real Zero-managed Mini Horizon process boundary, canonical service/authority integrations and Terminal V4 live pilot are also not complete.
+
+Do not convert a successful compile, QEMU TCG guest, isolated fixture, local SSDB process, owner-signed test manifest or merged PR into a production claim.
+
+## 2. Verified baseline — what is already present
+
+### Arcum Zero Core
+
+- C11 broker/owner/guest implementation, encrypted-volume handling, secret-memory key custody, pinned owner/broker authentication and production plaintext-RPC denial.
+- Production BPF LSM command mediation and exact owner-thread command custody, with the recorded deny-all / owner-mediated command matrix.
+- BTF-typed TASK_STORAGE records, task_alloc child admission, bounded group membership and a shared 64-token spawn budget. The recorded workload includes two concurrent supervisors, one pthread and process descendants across fork/vfork/clone3/clone3(CLONE_PIDFD).
+- fs-verity measured executable enforcement at the BPF bprm hook, strict owner-signed executable manifest creation and production-broker manifest verification.
+- Local append-only seal recovery journal, generation synchronization, owner-proof recovery gate and short-write/fsync ambiguity fault tests.
+- CP-047 userspace owner-channel revocation on socket close, a five-minute monotonic inactivity lease for the broker-held data key and authenticated LOCK.
+- AArch64 Oracle 7.0.0-1017 QEMU TCG qualification, including broker/owner signed-manifest and authenticated object-flow evidence.
+- x86-64 Ubuntu 6.17.0-42 QEMU TCG guest qualification (six boots across full seal-init and TASK_STORAGE arm-success) and x86-64 cross-compilation. This is not native x86 hardware-host qualification.
+
+### Mini Horizon V2
+
+- Rust in-process LocalRuntime/LocalClient foundation, app and provider catalogues, scoped registration, compatibility planning and app-scoped binding checks.
+- Native in-memory task execution with deadlines, quotas, progress/events, cancellation, snapshot custody and stale-completion fencing.
+- Provider package signature/manifest verification, quarantine/staging, health-channel and qualification-generation fences.
+- Host-startup and recovery-planning code, plus a file-backed SSDB task-journal adapter intended to be compiled with the pinned SSDB storage source.
+- V2-owned Rust/Python Client App Template and generator with stable app identity and pre-auth non-secret configuration.
+
+### Current validation snapshot
+
+| Area | Evidence observed | What it proves — and does not prove |
+|---|---|---|
+| Mini Horizon V2 | sh components/mini-horizon/ci/check.sh passed on the current merged workspace with Rust/Cargo 1.85.0: 151 Rust tests passed, 1 ignored; 12 client-template tests and 8 SSDB restart-evidence verifier tests passed; formatting, strict Clippy and optimized locked offline release passed. | The current Rust component and included fixture/verifier checks build and pass. It does not run the full provider isolation preflight, qualify a managed SSDB service restart, connect production Auth/AMF, or constitute a live Terminal pilot. |
+| Zero Core | On CP-047 source: make -C zero-core -j2 all and make -C zero-core -j2 test-portable passed; BPF custody verifier passed. | Native AArch64 build/portable test suite passes in the recorded environment. No ordinary-host Zero arming or deployment occurred. |
+| CP-047 owner/key lease | Three fresh Oracle 7.0.0-1017 AArch64 QEMU TCG runs passed signed-manifest broker/owner authentication, PUT/GET and same-channel LOCK. All reported state=GATED, seal=sealed, key_held=0. | The guest test path works under the documented test-only outer KVM/Firecracker/jailer bypass. The five-minute elapsed expiry is unit-tested deterministically, not waited out in QEMU. |
+| x86-64 | Cross-compile passed; CP-044 recorded six x86-64 Ubuntu QEMU TCG boots. | Compile and emulated guest behavior, not native x86 hardware, accelerated KVM behavior or a broad kernel/distro matrix. |
+| Provider isolation | The unchanged Bubblewrap/isolated-peer probes have passed in a disposable local Linux environment. Some designated VPS attempts failed because that host denied loopback/user-namespace setup. | The fixture's confinement/peer checks can work on an eligible host. They do not prove production provider activation or custody on the intended deployment host. |
+| SSDB | Pinned SSDB file-storage and disposable live-service fixture checks have passed in documented local runs. | The tested engine/storage/service fixtures work. This does not close canonical witness custody, installed-service management, end-to-end V2 recovery or production restart/restore. |
+| Git integration | CP-048 ancestry audit and PR #5 merged; final baseline is the HEAD above. | Development history is consolidated on the integration branch. main remains intentionally unchanged and no deployment occurred. |
+
+## 3. Highest-priority remaining work — Arcum Zero security gates
+
+These are real security blockers, not optional polish. Do not start protected Mini Horizon production composition until the required ZH-015 and ADR gates pass.
+
+### Z0 — close CP-047 lock/session semantics
+
+**Current:** The key is wiped and the broker records GATED before returning the authenticated LOCK receipt. The key lease is revoked. The userspace supervisor session is revoked when the socket closes.
+
+**Remaining code-review item:** In the current broker, after the successful LOCK receipt the command loop does not itself break; it continues receiving from that encrypted channel. The supervisor session authority is cleared by the normal channel-close path. The ordinary owner CLI closes its socket after receiving the receipt, but the broker does not enforce that close as part of LOCK.
+
+**Acceptance:**
+- Decide whether LOCK is only a data-key lock or also an owner-session revocation command.
+- Make broker behavior match that decision. If LOCK promises a fresh signed exchange, close/revoke the current channel immediately after sending the receipt.
+- Add a negative test proving the same channel cannot perform a second UNLOCK or other protected operation after LOCK.
+- Test client disconnect before/after the receipt, duplicate LOCK, LOCK while already gated, and stale channel replay.
+- Ensure the audit log distinguishes key-lock completion from channel-session revocation.
+
+### Z1 — dynamic kernel-side supervisor lease and protected-group revocation
+
+**Current:** BPF TASK_STORAGE admission and the shared group budget are frozen at arm. CP-047 expires/revokes the broker's userspace owner channel and held data key. It does **not** expire or remove the frozen kernel supervisor admission record, nor invalidate descendants already admitted under it.
+
+**This is the most important unfinished Zero Core feature.**
+
+Required work:
+1. Select and review a kernel authority model. The existing design review records three candidates: a pre-authorized bounded spawn budget; a Zero-owned authenticated kernel-mediated admission command; or native Zeromium LSM-owned task records. None should be treated as approved merely because its prototype works.
+2. Define exact group identity, generation, policy epoch, supervisor principal, process/thread identity and lease expiry/revocation semantics.
+3. Make the kernel check valid lease state on every authority-sensitive transition. Do not rely on a userspace-only timer, TGID alone, a map FD held by the supervisor, or a mutable map that violates the frozen-map custody invariant.
+4. Define whether revocation blocks only future task creation or also kills/denies existing descendants and in-flight work. The behavior must be explicit, bounded and race-safe.
+5. Ensure stale supervisors cannot re-arm, renew, delegate or resurrect a revoked group after owner death, process restart, TID/PID reuse or broker restart.
+6. Preserve map-FD custody: inherited, duplicated, transferred, pre-opened and rediscovered descriptors must not restore update/delete/link control.
+7. Add concurrency and teardown coverage for high fan-in, fork/vfork/clone3 flag variants, CLONE_PIDFD, threads, task_free, exit/reap, PID reuse, namespaces and simultaneous revoke/exit/admission races.
+
+**Acceptance:** actual supported-kernel guest tests show pre-revocation permits working, post-revocation child creation denied, revoked descendants handled according to the defined policy, stale generations rejected, no map-FD route can reauthorize the group, and no race leaves an untracked runnable task. Add repeated fresh boots and an independent kernel/BPF review.
+
+### Z2 — durable owner/lease/replay lifecycle
+
+**Current:** The broker has an append-only local seal journal with PREPARING/ARMING/ARMED recovery transitions and an owner-proof gate. CP-047's active supervisor authority object and its current channel state are in memory. The local journal protects against accidental crash ambiguity, not a hostile host rolling it back.
+
+**Remaining work:**
+- Persist/reconstruct the authoritative owner generation and revocation floor across daemon restart, owner death and reconnect; do not rely on process-local highest_generation.
+- Define owner key rotation, owner replacement, delegation, credential revocation and recovery after uncertain disconnect.
+- Tie the broker's lease generation, BPF group generation, app/runtime generation and recovery journal into one explicit transition protocol.
+- Add real storage crash/power-loss and reboot tests, including partial writes, completed-but-unacknowledged writes, fsync failures and restored old snapshots.
+- Introduce an anti-rollback anchor outside attacker-controlled local storage if the threat model includes host root/provider control. The exact trust anchor (for example, a hardware-backed monotonic/attested mechanism) must be selected and reviewed; a local journal or signed file alone is insufficient.
+
+**Acceptance:** after process kill, host reboot, storage restore and ambiguous write, stale owner proof and stale lease generations are denied; recovery requires fresh owner proof; no key or workload is automatically released from an untrusted prior state.
+
+### Z3 — normal production runtime and outer-host trust
+
+**Current:** CP-042/047 QEMU broker-owner guests explicitly use a test-only --e2e-production-test flag that bypasses the outer nested KVM/Firecracker/jailer availability gate. The in-guest primitives are real, but this is not a normal production launch.
+
+**Remaining work:**
+- Run the normal production broker without the test-only outer-runtime bypass on an authorized KVM/Firecracker/jailer host.
+- Qualify the actual image, kernel, initramfs, jailer configuration, cgroups/resource limits, network/filesystem setup, process supervision and shutdown/restart.
+- Verify startup and recovery from fresh state, interrupted ARMING/ARMED, corrupted state, broker crash and machine reboot.
+- Decide whether the claimed adversary includes a malicious VPS/provider root or hypervisor. The current evidence does not prove confidentiality against that layer.
+- The current --require-host-confidential path deliberately blocks release because independent SEV-SNP/TDX attestation and session-bound key release are not implemented. If host-root confidentiality is a product promise, implement and independently verify the actual attestation quote, measurement, policy, freshness, owner binding and key-release flow. Do not treat QEMU TCG, /dev/kvm, a caller-supplied measurement or a self-reported TEE flag as attestation.
+
+**Acceptance:** normal production launch path passes on designated supported hardware; the attestation/key-release policy is verified if required by the threat model; all test-only bypasses are absent from the production path and negative tests prove refusal when any required host proof is missing.
+
+### Z4 — platform and independent security qualification
+
+- Native x86-64 host execution (not just cross-compile or QEMU TCG).
+- Supported kernel/distro/libc/compiler/filesystem matrix, including fs-verity and BTF differences and relevant user-namespace mappings.
+- Physical power-cut/reboot and storage-flush qualification.
+- Remaining BPF FD, pin, procfs, mount, namespace, io_uring and kernel-interface adversarial review.
+- Independent kernel/BPF/LSM security review and explicit threat-model sign-off.
+
+These gates are required before describing Zero as production-ready or claiming the original host-root protection objective has been achieved.
+
+## 4. Zero ↔ Mini Horizon composition
+
+**Current:** ADR-0001 is still marked PROPOSED. It correctly keeps Mini Horizon out of the secret-bearing broker process and says a normal sidecar is not protected merely because it is a separate process. The ZH-014 launcher is a non-production prototype with manager-owned launch, a shared gate, pidfd identity and direct-child lifecycle tests; its kernel callbacks remain test stubs.
+
+**Remaining work:**
+- Review and accept/revise ADR-0001 before implementation.
+- Define a Zero-owned process supervisor and bounded protected runtime group using the accepted ZH-015 kernel interface.
+- Keep the cryptographic broker's address space/TCB separate from Mini Horizon and all provider code.
+- Create a versioned, typed app-facing local transport. It must derive tenant/app/principal/resource context from trusted Zero/Auth enrollment, never caller-supplied fields.
+- Define request/reply framing, caller identity, app-scoped grants, deadlines, task IDs, progress/results, cancellation, replay protection, audit records and failure behavior.
+- Prove broker keys, DEK and owner signing material are not exposed to Mini Horizon or providers.
+- Ensure Zero not-ready, unarmed, revoked, restart or partial startup means no runtime task is admitted; never silently fall back to an unprotected process.
+
+**Acceptance:** two isolated fixture apps use one Zero-managed Mini Horizon runtime without sharing identities, bindings, tasks, events, results, secrets, quotas or authority; a revoked app/provider cannot start or finish protected work; Zero remains the final policy decision-maker.
+
+## 5. Mini Horizon V2 remaining platform work
+
+The V2 local CI is green, but the current component is a library/native in-process runtime with fixture adapters. The remaining work is the transition from local mechanisms to real, authenticated, isolated services.
+
+| Workstream | Already implemented / tested | Still actually missing |
+|---|---|---|
+| Contracts and extensibility | Architecture, capability/provider, app, workforce and extension design documents; Rust contracts and compatibility checks. | Formal review/freeze of V2-002, V2-002E and V2-002W; stable externally versioned wire contracts and approved extension ABI. |
+| Capability/provider registry | In-memory scoped app/provider catalogues, indexed discovery, compatibility and stale revision protections. | Canonical durable registry integration, authenticated publisher/tenant authority and recovery of current signed catalogue state. |
+| Bindings and grants | App/tenant-scoped in-process bindings and proof-gated access checks. | Real canonical Auth/AMF adapters, operation/effect-specific grants, credential rotation/revocation, current deployment/tenant/member/device evidence and destination recheck. |
+| Dependency resolution/bootstrap | Planning, requirement/dependency resolution, host-startup preparation and recovery-input checks. | Actual service-owned bootstrap/provision/rollback pipeline that runs against verified installed providers and canonical persistence without creating partial app authority. |
+| Native async task core | In-memory native task queue, progress/events, deadlines, quotas, cancellation, snapshots and stale completion fencing. | General typed capability invocation across provider transports; process/remote execution lifecycle; durable outcome/result retrieval under current authority after restart. The file journal stores request intent/outcome class, not arbitrary result payloads. |
+| Package verification | Signed package manifest verification, compatibility checks, quarantine/staging and generation-fenced metadata. | Complete publisher trust root, immutable installed artifact custody, signed release chain, install/replace/rollback/uninstall workflow and audited operator approval. |
+| Provider lifecycle/isolation | Health socket custody and qualification fencing; local disposable Bubblewrap and isolated-peer fixture probes passed in recorded environments. | Production supervised provider activation, exact package-to-child identity binding, process/resource/network isolation on the designated host, crash/restart/drain/upgrade/rollback/revocation and external side-effect reconciliation. Some srv22075 probes were explicitly denied by host policy; do not weaken them. |
+| Persistence/recovery (SSDB) | FileTaskJournal adapter and CAS/readback/replay logic; pinned file-backed SSDB tests and disposable live service fixtures. | Canonical installed SSDB service integrated with V2 host startup; trusted insert-only witness custody (Build 006Z proved the ordinary fixture grant can rewrite the witness); managed service restart/restore and fresh authenticated V2 reconnect; durable task result custody if result retrieval across restart is required. |
+| Client SDK and template | V2-owned Rust/Python starter/generator, stable app ID handling and pre-auth non-secret config; Rust in-process SDK examples and fixture reads. | Python V2 transport and general typed capability invocation; stable signed app enrollment, external process transport and independently qualified client authority. Template generation alone is not a working app runtime. |
+| Capability-gap acquisition | Proposal/review/provider acquisition lifecycle specified. | End-to-end authenticated gap report, deduplication, contract review, provider build/qualification, signed registration, controlled enablement, app-specific grants and consumer notification. |
+| Arcum adapters | Proposed boundaries and test fixtures exist. | Real Auth, AMF and SSDB adapters are blocked on their canonical reviewed contracts and service qualifications. ANP is required only for remote/federated execution. |
+| Terminal V4 | Pinned source/fixtures and signed read compatibility labs exist. | Real installed Terminal identity, OAuth registration, verified publisher, signed release, exact V2 manifest/deployment revision, Ship/device FileRead grant, qualified provider/SSDB, approved cross-host route and one independently closed harmless read. |
+| Release and operations | Local build/reproducibility, template/package verification and isolated restore drills. | Signed/version-pinned deployable bundles, managed install/update/rollback, off-host backup/restore, service restart, observability, runbooks, operator approval and production rollout evidence. |
+
+### SSDB is a specific blocker, not a missing database stub
+
+There is real file-backed SSDB adapter/test code. Some pinned SSDB client, storage and service fixtures have passed on disposable Linux. That is useful evidence, but not the same as an enrolled canonical SSDB service controlled by the production Mini Horizon host. The recovery witness must be written under an independently enforced insert-only custody policy; the recorded Build 006Z intentionally demonstrated that the ordinary fixture grant can rewrite it. The managed restart must observe the old service process exit, a new process start with the intended epoch, and fresh authenticated V2 readback. A file reopen, thread restart, marker or CLI stop response is not sufficient.
+
+The task journal currently preserves replay/terminal outcome classification, not arbitrary result bytes. If users need result retrieval across restarts, design a separate read-only, deployment-bound result record with independent publication/authority checks. Do not turn a completion marker into permission to recompute or redispatch an uncertain effect.
+
+### Terminal V4 pilot is a gated acceptance test
+
+Do not call a pinned Terminal fixture a pilot. The first real pilot requires all three:
+1. Stable V2 app ID matched to installed OAuth registration, verified publisher, signed Terminal artifact, exact manifest/version, tenant and deployment revision; independently verify the current Ship/device and exact FileRead grant.
+2. Designated test host proves actual provider isolation and the approved SSDB service recovery/restore path, including stale/revoked denial.
+3. One harmless provisioned file is read through the approved cross-host route and the exact bytes are independently verified and the operation independently closed. An uncertain result is reconciled, never blindly redispatched.
+
+Production readiness after the pilot additionally requires Terminal Console/reconnect/access-revocation integration, signed install/update/rollback for both products, off-host restore and the designated-host rollout/operations checklist.
+
+## 6. External and optional work — keep the boundaries clear
+
+- **Arcum Horizon:** a separate repository/product. Its workforce allocation milestone H07 and the Auth/AMF/ANP contracts are external gates. The remote workforce adapter is optional for the first native-host Terminal pilot; native Mini Horizon execution must work without Horizon.
+- **SSDB GRID:** canonical storage dependency; use the pinned source/contract and independently qualify installed service, witness custody, backup/restore and restart.
+- **Auth / AMF:** canonical identity and operation authorization; do not replace them with V2-local fake production authority.
+- **ANP:** remote/federated transport; not needed for the local-only first pilot, required before claiming multi-host/remote-worker execution.
+- **main:** intentionally unchanged. Integration being complete does not mean mainline promotion or deployment. Promote only after the release/security acceptance gates and explicit approval.
+
+## 7. Recommended execution order
+
+1. **CP-047 hardening and threat-model review.** Resolve LOCK/session semantics and update the lock/reconnect tests. Review ADR-0001 and freeze the host-root/hypervisor adversary boundary.
+2. **ZH-015 kernel authority decision.** Select the post-arm admission/revocation model; implement kernel-enforced generation/expiry/revocation and safe descendant/group teardown. Do not add another userspace-only lease layer as a substitute.
+3. **Durable recovery and outer-host trust.** Persist owner/replay lifecycle, introduce a trusted anti-rollback anchor if required, run real power-loss tests, qualify normal KVM/Firecracker/jailer, and complete hardware attestation/key release if host-root confidentiality is required.
+4. **Real Zero-managed Mini Horizon composition.** Build the process supervisor and typed local transport only after the accepted kernel interface and ADR gate pass.
+5. **V2 platform gates.** Complete production provider lifecycle/isolation, general typed SDK transport, canonical Auth/AMF adapters and SSDB witness/service/restart recovery.
+6. **Terminal V4 first pilot.** Complete actual enrollment/grant/provider/storage/cross-host proof and one independently closed harmless read.
+7. **Release/operations.** Signed versioned bundles, install/update/rollback, off-host backup/restore, observability/runbooks and designated-host acceptance.
+8. **Optional federation.** Arcum Horizon/ANP workforce adapter after its own H07 and trust gates; do not let this block local-first completion.
+
+Parallel work is allowed for non-conflicting V2 template/contract work, test harnesses, platform matrix expansion and external adapter design. Do not parallelize edits to the broker/seal authority model or share a single source file across builders without explicit ownership.
+
+## 8. Do not count these as completion
+
+- Zero Core QEMU TCG tests as hardware isolation or host-root confidentiality.
+- The CP-047 data-key inactivity timer as kernel TASK_STORAGE revocation.
+- Socket-close revocation as descendant cleanup.
+- The local seal journal as anti-rollback against host root/provider control.
+- A compiled broker with --e2e-production-test as normal production launch.
+- Cross-compiling x86-64 or booting an x86 QEMU TCG guest as native x86 hardware qualification.
+- A Bubblewrap health probe as a production provider lifecycle.
+- A file-backed SSDB adapter, fixture thread or test service as the canonical installed SSDB service.
+- A V2 template or signed-read fixture as a Terminal V4 live pilot.
+- A merged integration branch as mainline promotion, deployment or security approval.
+
+## 9. Immediate next engineering batch
+
+Start with the CP-047 LOCK/session hardening and the ZH-015 design decision pack. Those two tasks prevent the plan from building higher-level runtime behavior on top of an ambiguous owner-session lifecycle or a static kernel admission record. In parallel, prepare the anti-rollback/power-loss requirements and current Auth/AMF/SSDB contract inventory. Only after the kernel authority model is approved should production broker/seal changes proceed.
+
+No deployment, production data mutation, service installation, ordinary-host Zero arming or main-branch promotion is authorized by this plan.
