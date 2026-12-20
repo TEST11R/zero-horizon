@@ -16,6 +16,37 @@ use std::{cell::RefCell, collections::BTreeMap, num::NonZeroU64, path::Path, tim
 
 const TAG: &[u8; 8] = b"MHJNL001";
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JournalRecoveryCounts {
+    pub unresolved: usize,
+    pub completed: usize,
+    pub failed: usize,
+}
+
+/// Validated snapshot of retained requests and their stored disposition.
+/// Counts are host diagnostics, not task receipts or readiness evidence.
+pub struct JournalRecovery {
+    counts: JournalRecoveryCounts,
+    history: ConfirmedRequestHistory,
+}
+
+impl JournalRecovery {
+    pub fn counts(&self) -> JournalRecoveryCounts {
+        self.counts
+    }
+
+    pub fn into_history(self) -> ConfirmedRequestHistory {
+        self.history
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SavedState {
+    Unresolved,
+    Completed,
+    Failed,
+}
+
 struct Started {
     version: u64,
     intent: Vec<u8>,
@@ -162,27 +193,19 @@ impl<'a> FileTaskJournal<'a> {
         Ok(version)
     }
 
-    fn valid_saved_record(&self, bytes: &[u8]) -> bool {
-        let Some(fields) = bytes.strip_prefix(TAG) else {
-            return false;
+    fn saved_state(&self, bytes: &[u8]) -> Option<SavedState> {
+        let (&state, mut body) = bytes.strip_prefix(TAG)?.split_first()?;
+        let state = match state {
+            0 => SavedState::Unresolved,
+            1 => SavedState::Completed,
+            2 => SavedState::Failed,
+            _ => return None,
         };
-        let Some((&state, mut body)) = fields.split_first() else {
-            return false;
-        };
-        if state > 2 {
-            return false;
-        }
         for index in 0..5 {
-            let Some((size, tail)) = body.split_at_checked(2) else {
-                return false;
-            };
+            let (size, tail) = body.split_at_checked(2)?;
             let length = u16::from_be_bytes([size[0], size[1]]) as usize;
-            let Some((field, tail)) = tail.split_at_checked(length) else {
-                return false;
-            };
-            let Ok(field) = std::str::from_utf8(field) else {
-                return false;
-            };
+            let (field, tail) = tail.split_at_checked(length)?;
+            let field = std::str::from_utf8(field).ok()?;
             let valid = match index {
                 0 => field == self.installation.identity.publisher.as_str(),
                 1 => mini_horizon_v2::contracts::CapabilityId::new(field).is_ok(),
@@ -192,15 +215,16 @@ impl<'a> FileTaskJournal<'a> {
                 _ => false,
             };
             if !valid {
-                return false;
+                return None;
             }
             body = tail;
         }
-        body.len() == 60
+        (body.len() == 60
             && &body[..32] == self.installation.manifest_fingerprint.as_bytes()
             && body[32..36] != [0; 4]
             && body[44..52] != [0; 8]
-            && body[52..60] != [0; 8]
+            && body[52..60] != [0; 8])
+            .then_some(state)
     }
 
     /// Report every spent request in the trusted deployment scope. The
@@ -211,14 +235,26 @@ impl<'a> FileTaskJournal<'a> {
         independent_floor: RecoveryPublication,
         deadline: Instant,
     ) -> Result<ConfirmedRequestHistory, RequestHistoryError> {
+        self.confirm_recovery(independent_floor, deadline)
+            .map(JournalRecovery::into_history)
+    }
+
+    /// Inspect classifications from the same scoped snapshot that suppresses
+    /// replay. Partial, malformed, or superseded scans yield no report.
+    pub fn confirm_recovery(
+        &self,
+        independent_floor: RecoveryPublication,
+        deadline: Instant,
+    ) -> Result<JournalRecovery, RequestHistoryError> {
         let unavailable = RequestHistoryError::Unavailable;
         Self::check_deadline(deadline).map_err(|_| unavailable)?;
         let prefix = self.prefix();
         let a = self.installation;
-        let (observed, requests) = {
+        let (observed, requests, counts) = {
             let flat = self.open().map_err(|_| unavailable)?;
             let observed = self.publication(&flat).ok_or(unavailable)?;
             let mut requests = Vec::new();
+            let mut counts = JournalRecoveryCounts::default();
             for (row, saved) in flat.entries_with_prefix(&prefix) {
                 if requests.len() == MAX_RESTORED_REQUESTS {
                     return Err(RequestHistoryError::LimitReached);
@@ -228,8 +264,10 @@ impl<'a> FileTaskJournal<'a> {
                     suffix.try_into().map_err(|_| unavailable)?,
                 ))
                 .ok_or(unavailable)?;
-                if !self.valid_saved_record(saved.value()) {
-                    return Err(unavailable);
+                match self.saved_state(saved.value()).ok_or(unavailable)? {
+                    SavedState::Unresolved => counts.unresolved += 1,
+                    SavedState::Completed => counts.completed += 1,
+                    SavedState::Failed => counts.failed += 1,
                 }
                 requests.push(RestoredRequestKey {
                     tenant: a.identity.tenant.clone(),
@@ -238,13 +276,13 @@ impl<'a> FileTaskJournal<'a> {
                     request,
                 });
             }
-            (observed, requests)
+            (observed, requests, counts)
         };
         let current = self
             .publication(&self.open().map_err(|_| unavailable)?)
             .ok_or(unavailable)?;
         Self::check_deadline(deadline).map_err(|_| unavailable)?;
-        confirm_request_history(
+        let history = confirm_request_history(
             (
                 &a.identity.tenant,
                 &a.identity.client,
@@ -254,7 +292,8 @@ impl<'a> FileTaskJournal<'a> {
             observed,
             current,
             Ok(requests),
-        )
+        )?;
+        Ok(JournalRecovery { counts, history })
     }
 }
 

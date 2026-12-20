@@ -1407,8 +1407,15 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             &other_pin,
         )
     };
-    let recovered = |journal: &native_file_task_journal::FileTaskJournal<'_>| {
-        journal.confirm_history(floor, future()).unwrap()
+    let recovered = |journal: &native_file_task_journal::FileTaskJournal<'_>,
+                     expected: (usize, usize, usize)| {
+        let snapshot = journal.confirm_recovery(floor, future()).unwrap();
+        let counts = snapshot.counts();
+        assert_eq!(
+            (counts.unresolved, counts.completed, counts.failed),
+            expected
+        );
+        snapshot.into_history()
     };
     let assert_journal = |writes: u64, rows: usize| {
         let flat = Flat::open_scoped(&journal_path, journal_scope, &journal_key).unwrap();
@@ -1422,7 +1429,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
             &grants,
             NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
             NonZeroUsize::new(8).unwrap(),
-            [recovered(&adapter)],
+            [recovered(&adapter, (0, 0, 0))],
             &adapter,
         )
         .unwrap();
@@ -1459,7 +1466,7 @@ fn native_installed_readback_public_adapter_denies_after_real_retirement() {
         &grants,
         NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
         NonZeroUsize::new(8).unwrap(),
-        [recovered(&adapter)],
+        [recovered(&adapter, (1, 1, 0))],
         &adapter,
     )
     .unwrap();
@@ -2306,7 +2313,22 @@ fn native_task_journal_binds_terminal_to_confirmed_start_and_preserves_spent_ids
         reopened.record_terminal(&request(limit), &op, NativeTerminalOutcome::Failed, now),
         Ok(())
     );
-    let terminal_at = fresh.confirm_history(floor, now).unwrap().publication();
+    let snapshot = fresh.confirm_recovery(floor, now).unwrap();
+    assert_eq!(
+        snapshot.counts(),
+        native_file_task_journal::JournalRecoveryCounts {
+            unresolved: 1,
+            completed: MAX_RESTORED_REQUESTS - 2,
+            failed: 1,
+        }
+    );
+    let terminal_at = snapshot.into_history().publication();
+    let mut ahead = terminal_at;
+    ahead.generation = nz(terminal_at.generation.get() + 1);
+    assert!(matches!(
+        fresh.confirm_recovery(ahead, now),
+        Err(RequestHistoryError::PublicationChanged)
+    ));
     assert_eq!(terminal_at.generation.get(), full.generation.get() + 1);
 
     // Corrupt a fixture entry without enlarging the retained set: full is
