@@ -63,16 +63,45 @@ pub enum RecoveryError {
     DispatchWitnessUnavailable,
 }
 
+/// Identity and epochs of the observation used to construct an inert plan.
+/// Even an empty plan carries these fields. They do not certify that the
+/// snapshot was complete, authenticated, or current when later consumed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryScope {
+    pub tenant: TenantId,
+    pub client: ClientId,
+    pub recovered_epoch: NonZeroU64,
+    pub current_epoch: NonZeroU64,
+}
+
 /// An inert scoped plan. The map is inspectable but cannot be rewritten
 /// before checking an authenticated observation against its source.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecoveryPlan {
+    scope: RecoveryScope,
+    publication: Option<RecoveryPublication>,
     rows: BTreeMap<TaskKey, PlannedRow>,
+    unresolved_without_rows: BTreeSet<TaskKey>,
 }
 
 impl RecoveryPlan {
+    pub(crate) fn publication(&self) -> Option<RecoveryPublication> {
+        self.publication
+    }
+
+    pub fn scope(&self) -> &RecoveryScope {
+        &self.scope
+    }
+
     pub fn rows(&self) -> &BTreeMap<TaskKey, PlannedRow> {
         &self.rows
+    }
+
+    /// Task keys with an unresolved dispatch witness but no task row in
+    /// this recovery snapshot. Keep them visible for custody reconciliation.
+    /// These keys are not rows, receipts, or authority to retry an operation.
+    pub fn unresolved_without_rows(&self) -> &BTreeSet<TaskKey> {
+        &self.unresolved_without_rows
     }
 
     /// Produce only a comparison and a new fence value for a still-queued
@@ -136,6 +165,48 @@ impl RecoveryPlan {
             return Err(WitnessFenceGuardError::UnresolvedDispatch);
         }
         Ok(proposal)
+    }
+
+    /// Produce a compare-only proposal bound to the exact current native
+    /// publication and task row. The storage adapter must include both in
+    /// one native conditional write; this does not admit the task.
+    pub fn guard_queued_fence_at_publication(
+        &self,
+        current: RecoveryPublication,
+        row: &RecoveredRow,
+        unresolved: Result<impl IntoIterator<Item = DispatchIdentity>, WitnessReadUnavailable>,
+    ) -> Result<PublicationQueuedFence, PublicationFenceError> {
+        let planned = self
+            .publication
+            .ok_or(PublicationFenceError::NoPublication)?;
+        if current != planned {
+            return Err(PublicationFenceError::PublicationChanged);
+        }
+        let fence = self
+            .guard_queued_fence_with_dispatch_witnesses(current.epoch, row, unresolved)
+            .map_err(PublicationFenceError::Fence)?;
+        Ok(PublicationQueuedFence { current, fence })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicationFenceError {
+    NoPublication,
+    PublicationChanged,
+    Fence(WitnessFenceGuardError),
+}
+
+/// Exact native publication plus the existing compare-only row proposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicationQueuedFence {
+    current: RecoveryPublication,
+    fence: QueuedFence,
+}
+
+impl PublicationQueuedFence {
+    /// Consume together when making the atomic native compare.
+    pub fn into_condition(self) -> (RecoveryPublication, QueuedFence) {
+        (self.current, self.fence)
     }
 }
 
@@ -295,6 +366,69 @@ pub fn confirm_queued_fence_with_dispatch_witnesses(
     Ok(confirmed)
 }
 
+/// Native receipt with the exact base and committed publications. As with the
+/// inner receipt, the embedding must validate it from the storage authority.
+pub struct PublishedQueuedFenceReceipt {
+    pub base: RecoveryPublication,
+    pub committed: RecoveryPublication,
+    pub receipt: QueuedFenceReceipt,
+}
+
+/// The row and dispatch inventory are separately read, then the native
+/// publication is rechecked. A mixed-generation read cannot confirm a fence.
+pub struct PublishedQueuedFenceObservation<'a, Witnesses> {
+    pub row_at: RecoveryPublication,
+    pub witnesses_at: RecoveryPublication,
+    pub checked_at: RecoveryPublication,
+    pub row: &'a RecoveredRow,
+    pub read_request_id: [u8; 16],
+    pub unresolved: Result<Witnesses, WitnessReadUnavailable>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublishedFenceConfirmationError {
+    MissingReceipt,
+    WrongPublication,
+    Fence(FenceConfirmationError),
+}
+
+/// Confirm custody for the exact conditional write and a fresh observation
+/// pinned to its current committed publication. No dispatch is authorized.
+pub fn confirm_published_queued_fence(
+    proposal: &PublicationQueuedFence,
+    request_id: [u8; 16],
+    receipt: Option<&PublishedQueuedFenceReceipt>,
+    observed: PublishedQueuedFenceObservation<'_, impl IntoIterator<Item = DispatchIdentity>>,
+) -> Result<ConfirmedQueuedFence, PublishedFenceConfirmationError> {
+    let receipt = receipt.ok_or(PublishedFenceConfirmationError::MissingReceipt)?;
+    let base = proposal.current;
+    let committed = receipt.committed;
+    if receipt.base != base
+        || committed != observed.row_at
+        || committed != observed.witnesses_at
+        || committed != observed.checked_at
+        || committed.building != base.building
+        || committed.flat != base.flat
+        || committed.epoch != base.epoch
+        || committed.generation <= base.generation
+    {
+        return Err(PublishedFenceConfirmationError::WrongPublication);
+    }
+    let write = QueuedFenceWrite {
+        proposal: proposal.fence.clone(),
+        request_id,
+    };
+    confirm_queued_fence_with_dispatch_witnesses(
+        &write,
+        Some(&receipt.receipt),
+        committed.epoch,
+        observed.row,
+        observed.read_request_id,
+        observed.unresolved,
+    )
+    .map_err(PublishedFenceConfirmationError::Fence)
+}
+
 /// The trusted adapter could not complete a fresh authenticated witness read.
 /// Permission loss, timeouts and unreadable evidence are not an empty success.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -322,6 +456,75 @@ fn unresolved_dispatch_tasks(
         witnessed.insert(dispatch.scope);
     }
     Ok(witnessed)
+}
+
+/// Native SSDB scope and publication generation. The trusted embedding must
+/// read these with the same authenticated scope as the record inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryPublication {
+    pub building: [u8; 16],
+    pub flat: [u8; 16],
+    pub epoch: NonZeroU64,
+    pub generation: NonZeroU64,
+}
+
+/// Separately observed task and witness inventories. A successful empty
+/// iterator is different from an unavailable read. The embedding must
+/// validate completeness before constructing either observation.
+pub struct ScopedRecoveryRead<Rows, Witnesses> {
+    pub rows_at: RecoveryPublication,
+    pub rows: Rows,
+    pub witnesses_at: RecoveryPublication,
+    pub unresolved: Result<Witnesses, WitnessReadUnavailable>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryPublicationError {
+    ScopeMismatch,
+    BelowTrustedFloor,
+    PublicationChanged,
+    Planning(RecoveryError),
+}
+
+/// Join an exact currently authenticated snapshot. Values alone are not
+/// authority: the embedding must obtain an independent protected floor and
+/// re-read the current publication after reading both complete inventories.
+/// An accepted plan remains inert and cannot authorize a queued retry.
+pub fn plan_current_publication(
+    tenant: &TenantId,
+    client: &ClientId,
+    protected_floor: RecoveryPublication,
+    read: ScopedRecoveryRead<
+        impl IntoIterator<Item = RecoveredRow>,
+        impl IntoIterator<Item = DispatchIdentity>,
+    >,
+    current: RecoveryPublication,
+) -> Result<RecoveryPlan, RecoveryPublicationError> {
+    for publication in [read.rows_at, read.witnesses_at, current] {
+        if publication.building != protected_floor.building
+            || publication.flat != protected_floor.flat
+            || publication.epoch != protected_floor.epoch
+        {
+            return Err(RecoveryPublicationError::ScopeMismatch);
+        }
+        if publication.generation < protected_floor.generation {
+            return Err(RecoveryPublicationError::BelowTrustedFloor);
+        }
+    }
+    if read.rows_at != current || read.witnesses_at != current {
+        return Err(RecoveryPublicationError::PublicationChanged);
+    }
+    let mut plan = plan_scope_with_dispatch_witnesses(
+        tenant,
+        client,
+        current.epoch,
+        current.epoch,
+        read.rows,
+        read.unresolved,
+    )
+    .map_err(RecoveryPublicationError::Planning)?;
+    plan.publication = Some(current);
+    Ok(plan)
 }
 
 pub fn plan_scope(
@@ -396,7 +599,21 @@ pub fn plan_scope_with_dispatch_witnesses(
             }
         }
     }
-    Ok(RecoveryPlan { rows: plan })
+    let unresolved_without_rows = witnessed
+        .into_iter()
+        .filter(|key| !plan.contains_key(key))
+        .collect();
+    Ok(RecoveryPlan {
+        publication: None,
+        scope: RecoveryScope {
+            tenant: tenant.clone(),
+            client: client.clone(),
+            recovered_epoch,
+            current_epoch,
+        },
+        rows: plan,
+        unresolved_without_rows,
+    })
 }
 
 /// Identifies one exact dispatch, not just the logical task or its latest ID.
@@ -604,5 +821,54 @@ pub fn confirm_terminal_update(
         dispatch: current.dispatch.clone(),
         epoch: current.epoch,
         row_revision: current.row_revision,
+    })
+}
+
+/// Terminal metadata write bound to a current native publication. This
+/// comparison cannot replace the independent receipt and closure checks.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicationTerminalUpdate {
+    base: RecoveryPublication,
+    proposal: TerminalUpdate,
+}
+
+impl PublicationTerminalUpdate {
+    pub fn into_condition(self) -> (RecoveryPublication, TerminalUpdate) {
+        (self.base, self.proposal)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublicationTerminalGuardError {
+    WrongPublication,
+    Guard(TerminalGuardError),
+}
+
+/// Require the protected native scope and the independently rechecked
+/// publication before generating a terminal metadata compare. Both the
+/// exact native generation and row revision must reach the same CAS.
+pub fn guard_terminal_update_at_publication(
+    protected_floor: RecoveryPublication,
+    row_at: RecoveryPublication,
+    checked_at: RecoveryPublication,
+    exact: &DispatchIdentity,
+    current: &CurrentDispatchRow,
+    receipt: Option<&CommittedReceipt>,
+    closure: Option<&IndependentClosure>,
+) -> Result<PublicationTerminalUpdate, PublicationTerminalGuardError> {
+    if row_at != checked_at
+        || row_at.building != protected_floor.building
+        || row_at.flat != protected_floor.flat
+        || row_at.epoch != protected_floor.epoch
+        || row_at.epoch != current.epoch
+        || row_at.generation < protected_floor.generation
+    {
+        return Err(PublicationTerminalGuardError::WrongPublication);
+    }
+    let proposal = guard_terminal_update(exact, current, receipt, closure)
+        .map_err(PublicationTerminalGuardError::Guard)?;
+    Ok(PublicationTerminalUpdate {
+        base: row_at,
+        proposal,
     })
 }

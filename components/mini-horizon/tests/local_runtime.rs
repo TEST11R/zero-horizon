@@ -9,8 +9,8 @@ use mini_horizon_v2::contracts::{
 use mini_horizon_v2::local_runtime::{LocalRuntime, PrepareError};
 use mini_horizon_v2::native_host::{HostCapacity, NativeHost};
 use mini_horizon_v2::tasks::{
-    CheckedAdd, NativeCleanup, Start, TaskError, TaskEvent, TaskProgress, TaskSnapshot, TaskState,
-    Ticket,
+    CheckedAdd, NativeCleanup, RequestHistoryError, RestoredRequestKey, Start, TaskError,
+    TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket, confirm_request_history,
 };
 use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
@@ -115,8 +115,13 @@ fn setup_with_host<T: AppVerifier + OperationAuthority>(
     auth: &T,
     host: NativeHost,
 ) -> (LocalRuntime<'_>, Manifest, Manifest) {
-    let mut runtime =
-        LocalRuntime::with_native_host(auth, auth, host, NonZeroUsize::new(8).unwrap());
+    let runtime = LocalRuntime::with_native_host(auth, auth, host, NonZeroUsize::new(8).unwrap());
+    register_fixture_clients(runtime)
+}
+
+fn register_fixture_clients(
+    mut runtime: LocalRuntime<'_>,
+) -> (LocalRuntime<'_>, Manifest, Manifest) {
     let one = manifest("fixture.one");
     let two = manifest("fixture.two");
     let requirement = &one.requirements[0];
@@ -2912,4 +2917,416 @@ fn qualification_loss_while_draining_cleans_up_without_reopening_ids() {
         Err(TaskError::Binding(BindingError::Stale))
     ));
     let _ = submit(&mut runtime, &app, b"app-one", 2, 8);
+}
+
+#[test]
+fn saturated_queue_reclaims_only_expired_records_without_a_reservation() {
+    let authority = FixtureAuthority::enabled();
+    let (mut runtime, one, two) = setup(&authority);
+    let requirement = &one.requirements[0];
+    let request = || BindRequest {
+        capability: &requirement.capability,
+        operation: requirement.operations.first().unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let work = CheckedAdd { left: 5, right: 7 };
+    let mut client = runtime.client(&one, b"app-one").unwrap();
+    let expired_active = client
+        .submit(
+            client.bind(request()).unwrap(),
+            NonZeroU64::MIN,
+            work,
+            deadline,
+        )
+        .unwrap();
+    let short_key = NonZeroU64::new(2).unwrap();
+    let expired_queued = client
+        .submit(client.bind(request()).unwrap(), short_key, work, deadline)
+        .unwrap();
+    let Start::Started(active) = runtime
+        .start_native(&one, b"app-one", &expired_active)
+        .unwrap()
+    else {
+        panic!("fixture must hold its native reservation");
+    };
+    let live: Vec<_> = (1..=6)
+        .map(|key| submit(&mut runtime, &two, b"app-two", key, key))
+        .collect();
+    let mut client = runtime.client(&one, b"app-one").unwrap();
+    let new_key = NonZeroU64::new(3).unwrap();
+    let new_deadline = Instant::now() + Duration::from_secs(15);
+    assert!(matches!(
+        client.submit(client.bind(request()).unwrap(), new_key, work, new_deadline),
+        Err(TaskError::Full)
+    ));
+
+    let new_binding = client.bind(request()).unwrap();
+    authority.on_check.set(Some((1, deadline)));
+    let next = client
+        .submit(new_binding, new_key, work, new_deadline)
+        .unwrap();
+    assert_eq!(runtime.native_usage().active_reservations, 1);
+    let mut client = runtime.client(&one, b"app-one").unwrap();
+    assert_eq!(client.observe(&expired_queued), Err(TaskError::Missing));
+    assert!(matches!(
+        client.submit(client.bind(request()).unwrap(), short_key, work, deadline),
+        Err(TaskError::Deadline)
+    ));
+    assert_eq!(client.observe(&next), Ok((TaskState::Queued, None)));
+    let mut peer = runtime.client(&two, b"app-two").unwrap();
+    for handle in live {
+        assert_eq!(peer.observe(&handle), Ok((TaskState::Queued, None)));
+    }
+    runtime.abandon_native(&active).unwrap();
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+}
+
+fn restored_request(revision: u64, request: u64) -> RestoredRequestKey {
+    RestoredRequestKey {
+        tenant: TenantId::new("fixture.tenant").unwrap(),
+        client: ClientId::new("fixture.one").unwrap(),
+        deployment_revision: NonZeroU64::new(revision).unwrap(),
+        request: NonZeroU64::new(request).unwrap(),
+    }
+}
+
+fn history_publication() -> mini_horizon_v2::recovery::RecoveryPublication {
+    use mini_horizon_v2::recovery::RecoveryPublication;
+    RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch: NonZeroU64::MIN,
+        generation: NonZeroU64::MIN,
+    }
+}
+
+fn confirm_fixture_history(
+    revision: u64,
+    keys: impl IntoIterator<Item = RestoredRequestKey>,
+) -> Result<mini_horizon_v2::tasks::ConfirmedRequestHistory, RequestHistoryError> {
+    let exact = restored_request(revision, 1);
+    let publication = history_publication();
+    confirm_request_history(
+        (&exact.tenant, &exact.client, exact.deployment_revision),
+        publication,
+        publication,
+        publication,
+        Ok(keys),
+    )
+}
+
+#[test]
+fn recovered_request_keys_deny_replay_without_recreating_tasks_or_blocking_other_apps() {
+    let auth = FixtureAuthority::enabled();
+    let runtime = LocalRuntime::with_restored_requests(
+        &auth,
+        &auth,
+        NativeHost::new(
+            HostCapacity {
+                parallelism: Some(NonZeroUsize::MIN),
+                memory_bytes: None,
+                storage_bytes: None,
+            },
+            NonZeroUsize::MIN,
+        ),
+        NonZeroUsize::new(8).unwrap(),
+        [
+            confirm_fixture_history(1, [restored_request(1, 7)]).unwrap(),
+            confirm_fixture_history(2, [restored_request(2, 8)]).unwrap(),
+        ],
+    )
+    .unwrap();
+    let (mut runtime, first, second) = register_fixture_clients(runtime);
+    let req = &first.requirements[0];
+    let mut client = runtime.client(&first, b"app-one").unwrap();
+    let binding = client
+        .bind(BindRequest {
+            capability: &req.capability,
+            operation: req.operations.first().unwrap(),
+        })
+        .unwrap();
+    assert!(matches!(
+        client.submit(
+            binding,
+            NonZeroU64::new(7).unwrap(),
+            CheckedAdd { left: 6, right: 7 },
+            Instant::now() + Duration::from_secs(5)
+        ),
+        Err(TaskError::Conflict)
+    ));
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+    let peer = submit(&mut runtime, &second, b"app-two", 7, 12);
+    let current = submit(&mut runtime, &first, b"app-one", 8, 1);
+    for (manifest, evidence, ticket, answer) in [
+        (&second, &b"app-two"[..], peer, 13),
+        (&first, &b"app-one"[..], current, 2),
+    ] {
+        let Start::Started(attempt) = runtime.start_native(manifest, evidence, &ticket).unwrap()
+        else {
+            panic!("fresh scoped request did not start")
+        };
+        assert_eq!(
+            runtime.finish_native(manifest, evidence, &attempt),
+            Ok(TaskState::Completed)
+        );
+        assert_eq!(
+            runtime.client(manifest, evidence).unwrap().observe(&ticket),
+            Ok((TaskState::Completed, Some(answer)))
+        );
+    }
+}
+
+#[test]
+fn restored_request_history_never_truncates_or_silently_accepts_duplicates() {
+    assert!(matches!(
+        confirm_fixture_history(1, [restored_request(1, 7), restored_request(1, 7)]),
+        Err(RequestHistoryError::Duplicate)
+    ));
+    assert!(matches!(
+        confirm_fixture_history(1, (1..=1025).map(|key| restored_request(1, key))),
+        Err(RequestHistoryError::LimitReached)
+    ));
+    assert!(matches!(
+        confirm_fixture_history(1, [restored_request(2, 7)]),
+        Err(RequestHistoryError::ScopeMismatch)
+    ));
+}
+
+#[test]
+fn unavailable_or_mixed_publication_history_is_not_an_empty_success() {
+    use mini_horizon_v2::tasks::RequestHistoryReadUnavailable;
+    let record = restored_request(1, 9);
+    let scope = (&record.tenant, &record.client, record.deployment_revision);
+    let at = history_publication();
+    let advanced = mini_horizon_v2::recovery::RecoveryPublication {
+        generation: NonZeroU64::new(2).unwrap(),
+        ..at
+    };
+    assert!(matches!(
+        confirm_request_history(
+            scope,
+            at,
+            at,
+            at,
+            Err::<[RestoredRequestKey; 0], _>(RequestHistoryReadUnavailable)
+        ),
+        Err(RequestHistoryError::Unavailable)
+    ));
+    assert!(matches!(
+        confirm_request_history(scope, at, at, advanced, Ok([])),
+        Err(RequestHistoryError::PublicationChanged)
+    ));
+}
+
+#[test]
+fn recovered_empty_histories_are_bounded_without_admitting_work() {
+    let auth = FixtureAuthority::enabled();
+    let histories = (0..1025).map(|_| confirm_fixture_history(1, []).unwrap());
+    assert!(matches!(
+        LocalRuntime::with_restored_requests(
+            &auth,
+            &auth,
+            NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+            NonZeroUsize::MIN,
+            histories,
+        ),
+        Err(RequestHistoryError::LimitReached)
+    ));
+}
+
+#[test]
+fn journal_failure_cannot_publish_or_retry_a_native_start() {
+    use mini_horizon_v2::tasks::{NativeTaskJournal, TaskJournalError};
+
+    struct Unconfirmed(Cell<usize>);
+    impl NativeTaskJournal for Unconfirmed {
+        fn record_start(
+            &self,
+            request: &RestoredRequestKey,
+            scope: &Scope,
+            deadline: Instant,
+        ) -> Result<(), TaskJournalError> {
+            assert_eq!(request.request, NonZeroU64::MIN);
+            assert_eq!(request.client, scope.client);
+            assert_eq!(request.tenant, scope.tenant);
+            assert!(Instant::now() < deadline);
+            self.0.set(self.0.get() + 1);
+            Err(TaskJournalError::Unconfirmed)
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: mini_horizon_v2::tasks::NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("a denied start cannot record a terminal result")
+        }
+    }
+    let auth = FixtureAuthority::enabled();
+    let journal = Unconfirmed(Cell::new(0));
+    let initial = LocalRuntime::with_recovered_task_journal(
+        &auth,
+        &auth,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [],
+        &journal,
+    )
+    .unwrap();
+    let (mut runtime, app, _) = register_fixture_clients(initial);
+    let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Err(TaskError::Journal(TaskJournalError::Unconfirmed))
+    ));
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Ok(Start::Unchanged(TaskState::Cancelled))
+    ));
+    assert_eq!(journal.0.get(), 1);
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+    assert_eq!(
+        runtime
+            .client(&app, b"app-one")
+            .unwrap()
+            .progress(&ticket)
+            .unwrap(),
+        vec![TaskEvent::Queued, TaskEvent::Terminal(TaskState::Cancelled)]
+    );
+}
+
+#[test]
+fn a_journal_receipt_cannot_keep_a_revoked_grant_current() {
+    use mini_horizon_v2::tasks::{NativeTaskJournal, TaskJournalError};
+
+    struct RevokeOnCommit<'a>(&'a Cell<bool>);
+    impl NativeTaskJournal for RevokeOnCommit<'_> {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            self.0.set(false);
+            Ok(())
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: mini_horizon_v2::tasks::NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            panic!("a denied start cannot record a terminal result")
+        }
+    }
+
+    let auth = FixtureAuthority::enabled();
+    let journal = RevokeOnCommit(&auth.enabled);
+    let initial = LocalRuntime::with_recovered_task_journal(
+        &auth,
+        &auth,
+        NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+        NonZeroUsize::new(8).unwrap(),
+        [],
+        &journal,
+    )
+    .unwrap();
+    let (mut runtime, app, _) = register_fixture_clients(initial);
+    let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Err(TaskError::Binding(BindingError::Denied))
+    ));
+    assert_eq!(runtime.native_usage().active_reservations, 0);
+    auth.enabled.set(true);
+    assert!(matches!(
+        runtime.start_native(&app, b"app-one", &ticket),
+        Ok(Start::Unchanged(TaskState::Cancelled))
+    ));
+}
+
+#[test]
+fn a_missing_terminal_receipt_or_revoked_grant_never_reveals_native_results() {
+    use mini_horizon_v2::tasks::{NativeTaskJournal, NativeTerminalOutcome, TaskJournalError};
+
+    struct TerminalFault<'a> {
+        revoke: bool,
+        enabled: &'a Cell<bool>,
+        calls: Cell<usize>,
+    }
+    impl NativeTaskJournal for TerminalFault<'_> {
+        fn record_start(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            Ok(())
+        }
+
+        fn record_terminal(
+            &self,
+            _: &RestoredRequestKey,
+            _: &Scope,
+            outcome: NativeTerminalOutcome,
+            _: Instant,
+        ) -> Result<(), TaskJournalError> {
+            assert_eq!(outcome, NativeTerminalOutcome::Completed);
+            self.calls.set(self.calls.get() + 1);
+            if self.revoke {
+                self.enabled.set(false);
+                Ok(())
+            } else {
+                Err(TaskJournalError::Unconfirmed)
+            }
+        }
+    }
+    for revoke in [false, true] {
+        let auth = FixtureAuthority::enabled();
+        let journal = TerminalFault {
+            revoke,
+            enabled: &auth.enabled,
+            calls: Cell::new(0),
+        };
+        let initial = LocalRuntime::with_recovered_task_journal(
+            &auth,
+            &auth,
+            NativeHost::new(HostCapacity::detect(), NonZeroUsize::MIN),
+            NonZeroUsize::new(8).unwrap(),
+            [],
+            &journal,
+        )
+        .unwrap();
+        let (mut runtime, app, _) = register_fixture_clients(initial);
+        let ticket = submit(&mut runtime, &app, b"app-one", 1, 12);
+        let Start::Started(attempt) = runtime.start_native(&app, b"app-one", &ticket).unwrap()
+        else {
+            panic!("should start after confirmed intent")
+        };
+        let finished = runtime.finish_native(&app, b"app-one", &attempt);
+        if revoke {
+            assert_eq!(finished, Err(TaskError::Binding(BindingError::Denied)));
+            auth.enabled.set(true);
+        } else {
+            assert_eq!(
+                finished,
+                Err(TaskError::Journal(TaskJournalError::Unconfirmed))
+            );
+        }
+        assert_eq!(journal.calls.get(), 1);
+        assert_eq!(runtime.native_usage().active_reservations, 0);
+        assert_eq!(
+            runtime.client(&app, b"app-one").unwrap().observe(&ticket),
+            Ok((TaskState::Failed, None))
+        );
+        assert_eq!(
+            runtime.finish_native(&app, b"app-one", &attempt),
+            Err(TaskError::StaleAttempt)
+        );
+        assert_eq!(journal.calls.get(), 1);
+    }
 }

@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+pub mod connected_peer;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostCapacity {

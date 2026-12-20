@@ -126,7 +126,7 @@ fn v2_signed_ordered_witness_guards_one_exact_terminal_write() {
     let read_policy = TypedPolicy {
         table,
         first_row: id(1),
-        last_row: id(4),
+        last_row: id(5),
         read_columns: 1,
         write_columns: 0,
         remove: false,
@@ -1048,6 +1048,86 @@ fn v2_signed_ordered_witness_guards_one_exact_terminal_write() {
     // This is one backend callback and one audit. There is no launched
     // process, no independent closure and no retry on the ambiguous result.
 
+    // Keep a signed, authorized dispatch witness visible after a fresh
+    // storage reopen even though this task's own row was never committed.
+    let absent_task = TaskKey {
+        task: id(999),
+        ..queued_task.clone()
+    };
+    let absent_key = b"fixture-orphan-task-999";
+    let mut orphan_mark = [0u8; 48];
+    orphan_mark[..32].copy_from_slice(&[124; 32]);
+    orphan_mark[32..40].copy_from_slice(&absent_task.task.get().to_be_bytes());
+    orphan_mark[40..].copy_from_slice(&id(1).get().to_be_bytes());
+    let orphan_append = nsoe::Request {
+        id: [225; 16],
+        target,
+        operation: nsoe::Operation::Insert {
+            row: id(5),
+            values: vec![Value::Bytes(&orphan_mark)],
+        },
+    }
+    .encode()
+    .unwrap();
+    let orphan_version = send(
+        &prove(Operation::OrderedAppend(&orphan_append), writer),
+        &orphan_append,
+    )
+    .unwrap();
+    assert_eq!(orphan_version, late_version + 2);
+    assert_eq!(
+        ssdb_storage::recover_scoped(&path, TARGET, &key).unwrap(),
+        orphan_version
+    );
+    {
+        let storage = Flat::open_scoped(&path, TARGET, &key).unwrap();
+        assert!(storage.get(absent_key).unwrap().is_none());
+    }
+    let orphan_read = nsoe::Request {
+        id: [226; 16],
+        target,
+        operation: nsoe::Operation::Read {
+            row: id(5),
+            projection: &[0],
+        },
+    }
+    .encode()
+    .unwrap();
+    let saved = office
+        .read_nsoe(
+            &desk,
+            &prove(Operation::NsoeRead(&orphan_read), reader),
+            &orphan_read,
+            |_, _, _| true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.version(), orphan_version);
+    let projection = nsoe::decode_projection(saved.value()).unwrap();
+    let [Value::Bytes(bytes)] = projection.as_slice() else {
+        panic!("expected one witness field");
+    };
+    assert_eq!(*bytes, orphan_mark);
+    let witnessed = DispatchIdentity {
+        scope: TaskKey {
+            task: id(u64::from_be_bytes(bytes[32..40].try_into().unwrap())),
+            ..absent_task.clone()
+        },
+        attempt: id(u64::from_be_bytes(bytes[40..48].try_into().unwrap())),
+        dispatch_digest: bytes[..32].try_into().unwrap(),
+    };
+    let recovery = plan_scope_with_dispatch_witnesses(
+        &absent_task.tenant,
+        &absent_task.client,
+        TARGET.epoch,
+        TARGET.epoch,
+        [],
+        Ok([witnessed]),
+    )
+    .unwrap();
+    assert!(recovery.rows().is_empty());
+    assert_eq!(recovery.unresolved_without_rows(), &[absent_task].into());
+
     desk.revoke_stream_membership(writer.id).unwrap();
     assert!(matches!(
         send(&prove(Operation::OrderedAppend(&append), writer), &append),
@@ -1092,6 +1172,6 @@ fn v2_signed_ordered_witness_guards_one_exact_terminal_write() {
     );
     assert_eq!(
         ssdb_storage::recover_scoped(&path, TARGET, &key).unwrap(),
-        late_version + 1
+        orphan_version
     );
 }

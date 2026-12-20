@@ -737,6 +737,9 @@ fn competing_guarded_native_writes_commit_only_one_exact_receipt() {
 
 #[test]
 fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
+    use recovery::{
+        PublicationTerminalGuardError, RecoveryPublication, guard_terminal_update_at_publication,
+    };
     use ssdb_storage::{
         AppendReceiptScope, Column, ColumnType, TableError, TableTransaction, Value,
     };
@@ -883,23 +886,86 @@ fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
     let closure = IndependentClosure {
         dispatch: dispatch.clone(),
     };
-    let proposal =
-        guard_terminal_update(&dispatch, &current, Some(&witness_evidence), Some(&closure))
-            .unwrap();
-    let (_, _, guarded_revision) = proposal.condition();
-    let end = commit_once(
+    let base = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: number(admitted),
+    };
+    let latest = || RecoveryPublication {
+        generation: number(ssdb_storage::recover_scoped(&path, scope, &key).unwrap()),
+        ..base
+    };
+    let proposal = guard_terminal_update_at_publication(
+        base,
+        latest(),
+        latest(),
+        &dispatch,
+        &current,
+        Some(&witness_evidence),
+        Some(&closure),
+    )
+    .unwrap();
+    let (stale_base, _) = proposal.clone().into_condition();
+    let changed = commit_once(
         &path,
         scope,
         &key,
-        RequestId([91; 16]),
-        &[Mutation::CompareAndSet {
-            key: row_key,
-            expected_version: Some(guarded_revision.get()),
-            value: b"terminal",
+        RequestId([93; 16]),
+        &[Mutation::Put {
+            key: b"fixture/unrelated-publication",
+            value: b"new",
         }],
     )
     .unwrap();
-    assert_eq!(end, 4);
+    assert!(changed > stale_base.generation.get());
+    assert_eq!(
+        guard_terminal_update_at_publication(
+            base,
+            stale_base,
+            latest(),
+            &dispatch,
+            &current,
+            Some(&witness_evidence),
+            Some(&closure),
+        ),
+        Err(PublicationTerminalGuardError::WrongPublication)
+    );
+    let (_, stale_proposal) = proposal.into_condition();
+    let (_, _, revision) = stale_proposal.condition();
+    let write_terminal = |publication: RecoveryPublication, revision: NonZeroU64, id| {
+        ssdb_storage::commit_once_at_generation(
+            &path,
+            scope.into(),
+            &key,
+            RequestId([id; 16]),
+            publication.generation.get(),
+            &[Mutation::CompareAndSet {
+                key: row_key,
+                expected_version: Some(revision.get()),
+                value: b"terminal",
+            }],
+        )
+    };
+    assert!(matches!(
+        write_terminal(stale_base, revision, 94),
+        Err(Error::Conflict)
+    ));
+    let fresh = latest();
+    let (guarded_publication, proposal) = guard_terminal_update_at_publication(
+        base,
+        fresh,
+        latest(),
+        &dispatch,
+        &current,
+        Some(&witness_evidence),
+        Some(&closure),
+    )
+    .unwrap()
+    .into_condition();
+    let (_, _, guarded_revision) = proposal.condition();
+    let end = write_terminal(guarded_publication, guarded_revision, 91).unwrap();
+    assert_eq!(end, changed + 1);
     let terminal = Flat::open_scoped(&path, scope, &key).unwrap();
     let saved = terminal.get(row_key).unwrap().unwrap();
     assert_eq!(saved.value(), b"terminal");
@@ -928,5 +994,297 @@ fn ordered_native_witness_binds_dispatch_before_terminal_publication() {
     assert_eq!(
         ssdb_storage::recover_scoped(&path, scope, &key).unwrap(),
         end
+    );
+}
+
+#[test]
+fn native_reopen_preserves_a_witness_without_creating_a_missing_task() {
+    use recovery::{
+        RecoveryPublication, RecoveryPublicationError, ScopedRecoveryRead, plan_current_publication,
+    };
+
+    let lab = TempDir::new().unwrap();
+    let path = lab.path().join("orphan-witness");
+    let identity = Identity {
+        building: [101; 16],
+        flat: [102; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    provision(&path, identity, &key).unwrap();
+
+    let orphan = DispatchIdentity {
+        scope: TaskKey {
+            tenant: TenantId::new("fixture.tenant").unwrap(),
+            client: ClientId::new("fixture.app").unwrap(),
+            task: number(7),
+        },
+        attempt: number(2),
+        dispatch_digest: [103; 32],
+    };
+    let never_started = RecoveredRow {
+        key: TaskKey {
+            task: number(8),
+            ..orphan.scope.clone()
+        },
+        row_revision: number(1),
+        last_attempt: number(1),
+        state: RecordedState::Queued,
+    };
+    let absent_task = b"fixture/task/7";
+    let never_written = b"fixture/task/8";
+    let witness_key = b"fixture/dispatch/7/2";
+    // Model an independent persisted witness, not a product wire format,
+    // a terminal receipt, or proof of any external operation.
+    let version = commit_once(
+        &path,
+        scope,
+        &key,
+        RequestId([104; 16]),
+        &[Mutation::Put {
+            key: witness_key,
+            value: &orphan.dispatch_digest,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        ssdb_storage::recover_scoped(&path, scope, &key).unwrap(),
+        version
+    );
+
+    let reopened = Flat::open_scoped(&path, scope, &key).unwrap();
+    assert!(reopened.get(absent_task).unwrap().is_none());
+    assert!(reopened.get(never_written).unwrap().is_none());
+    let persisted = reopened.get(witness_key).unwrap().unwrap();
+    assert_eq!(persisted.version(), version);
+    assert_eq!(persisted.value(), orphan.dispatch_digest);
+    let observed = DispatchIdentity {
+        dispatch_digest: persisted.value().try_into().unwrap(),
+        ..orphan.clone()
+    };
+    reopened.abort();
+
+    let at = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: number(version),
+    };
+    let floor = RecoveryPublication {
+        generation: number(1),
+        ..at
+    };
+    let read = || ScopedRecoveryRead {
+        rows_at: at,
+        rows: [],
+        witnesses_at: at,
+        unresolved: Ok([observed.clone()]),
+    };
+    let observe_publication = || RecoveryPublication {
+        generation: number(ssdb_storage::recover_scoped(&path, scope, &key).unwrap()),
+        ..at
+    };
+    let plan = plan_current_publication(
+        &orphan.scope.tenant,
+        &orphan.scope.client,
+        floor,
+        read(),
+        observe_publication(),
+    )
+    .unwrap();
+    assert_eq!(plan.scope().tenant, orphan.scope.tenant);
+    assert_eq!(plan.scope().client, orphan.scope.client);
+    assert_eq!(plan.scope().recovered_epoch, scope.epoch);
+    assert_eq!(plan.scope().current_epoch, scope.epoch);
+    assert!(plan.rows().is_empty());
+    assert_eq!(
+        plan.unresolved_without_rows(),
+        &[orphan.scope.clone()].into()
+    );
+    assert!(!plan.unresolved_without_rows().contains(&never_started.key));
+    assert_eq!(
+        plan.guard_queued_fence(scope.epoch, &never_started),
+        Err(QueuedFenceError::Missing)
+    );
+
+    // A logically unrelated publication between reading and rechecking
+    // invalidates this observation; nothing is re-admitted on stale data.
+    let changed = commit_once(
+        &path,
+        scope,
+        &key,
+        RequestId([105; 16]),
+        &[Mutation::Put {
+            key: b"fixture/unrelated",
+            value: b"new publication",
+        }],
+    )
+    .unwrap();
+    assert!(changed > version);
+    assert_eq!(
+        plan_current_publication(
+            &orphan.scope.tenant,
+            &orphan.scope.client,
+            floor,
+            read(),
+            observe_publication(),
+        ),
+        Err(RecoveryPublicationError::PublicationChanged)
+    );
+}
+
+#[test]
+fn recovery_publication_fence_is_enforced_by_the_native_queued_write() {
+    use recovery::{
+        PublishedFenceConfirmationError, PublishedQueuedFenceObservation,
+        PublishedQueuedFenceReceipt, RecoveryPublication, ScopedRecoveryRead,
+        confirm_published_queued_fence, plan_current_publication,
+    };
+    use ssdb_storage::commit_once_at_generation;
+
+    let lab = TempDir::new().unwrap();
+    let path = lab.path().join("published-queued");
+    let identity = Identity {
+        building: [126; 16],
+        flat: [127; 16],
+    };
+    let scope = Scope::initial(identity);
+    let key = FlatKey::generate().unwrap();
+    let row_key = b"fixture/queue/1";
+    let dispatch_key = b"fixture/dispatch/1";
+    provision(&path, identity, &key).unwrap();
+    let put = |name: &[u8], bytes: &[u8], id| {
+        commit_once(
+            &path,
+            scope,
+            &key,
+            RequestId([id; 16]),
+            &[Mutation::Put {
+                key: name,
+                value: bytes,
+            }],
+        )
+        .unwrap()
+    };
+    let initial = put(row_key, &[b'Q', 9], 125);
+    let floor = RecoveryPublication {
+        building: identity.building,
+        flat: identity.flat,
+        epoch: scope.epoch,
+        generation: number(initial),
+    };
+    let task = TaskKey {
+        tenant: TenantId::new("fixture.tenant").unwrap(),
+        client: ClientId::new("fixture.app").unwrap(),
+        task: number(1),
+    };
+    let observe = || RecoveryPublication {
+        generation: number(ssdb_storage::recover_scoped(&path, scope, &key).unwrap()),
+        ..floor
+    };
+    let row = || {
+        let native = Flat::open_scoped(&path, scope, &key).unwrap();
+        assert!(native.get(dispatch_key).unwrap().is_none());
+        let stored = native.get(row_key).unwrap().unwrap();
+        let [b'Q', attempt] = stored.value() else {
+            panic!("expected queued fixture row");
+        };
+        RecoveredRow {
+            key: task.clone(),
+            row_revision: number(stored.version()),
+            state: RecordedState::Queued,
+            last_attempt: number(u64::from(*attempt)),
+        }
+    };
+    let proposal = || {
+        let read_at = observe();
+        let snapshot = row();
+        let plan = plan_current_publication(
+            &task.tenant,
+            &task.client,
+            floor,
+            ScopedRecoveryRead {
+                rows_at: read_at,
+                rows: [snapshot.clone()],
+                witnesses_at: read_at,
+                unresolved: Ok([]),
+            },
+            observe(),
+        )
+        .unwrap();
+        plan.guard_queued_fence_at_publication(observe(), &snapshot, Ok([]))
+            .unwrap()
+    };
+    let (stale_publication, stale_fence) = proposal().into_condition();
+    put(b"fixture/unrelated", b"interleaved", 126);
+    let write = |publication: RecoveryPublication, fence: &recovery::QueuedFence, id| {
+        let (_, epoch, exact_row_revision, _) = fence.condition();
+        assert_eq!(epoch, publication.epoch);
+        let value = [b'Q', u8::try_from(fence.fence().get()).unwrap()];
+        commit_once_at_generation(
+            &path,
+            scope.into(),
+            &key,
+            RequestId([id; 16]),
+            publication.generation.get(),
+            &[Mutation::CompareAndSet {
+                key: row_key,
+                expected_version: Some(exact_row_revision.get()),
+                value: &value,
+            }],
+        )
+    };
+    assert!(matches!(
+        write(stale_publication, &stale_fence, 127),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(row().last_attempt, number(9));
+    assert_eq!(row().row_revision, number(initial));
+    let fresh = proposal();
+    let (fresh_publication, fresh_fence) = fresh.clone().into_condition();
+    assert!(fresh_publication.generation > stale_publication.generation);
+    let committed = write(fresh_publication, &fresh_fence, 128).unwrap();
+    assert_eq!(row().row_revision, number(committed));
+    assert_eq!(row().last_attempt, number(10));
+    assert_eq!(row().state, RecordedState::Queued);
+
+    let published = observe();
+    assert_eq!(published.generation, number(committed));
+    let receipt = PublishedQueuedFenceReceipt {
+        base: fresh_publication,
+        committed: published,
+        receipt: QueuedFenceReceipt {
+            write: QueuedFenceWrite {
+                proposal: fresh_fence,
+                request_id: [128; 16],
+            },
+            written_revision: number(committed),
+        },
+    };
+    let stored = row();
+    let confirm = || {
+        confirm_published_queued_fence(
+            &fresh,
+            [128; 16],
+            Some(&receipt),
+            PublishedQueuedFenceObservation {
+                row_at: published,
+                witnesses_at: published,
+                checked_at: observe(),
+                row: &stored,
+                read_request_id: [130; 16],
+                unresolved: Ok([]),
+            },
+        )
+    };
+    assert_eq!(
+        confirm().unwrap().current_condition(),
+        (&task, scope.epoch, number(committed), number(10))
+    );
+    put(b"fixture/later-publication", b"not a task write", 129);
+    assert_eq!(row(), stored);
+    assert_eq!(
+        confirm(),
+        Err(PublishedFenceConfirmationError::WrongPublication)
     );
 }

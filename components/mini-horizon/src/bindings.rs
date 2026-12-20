@@ -237,6 +237,24 @@ impl BindingManager {
         Ok(())
     }
 
+    /// A provider can report failure, but its own report cannot restore
+    /// service or confer independent qualification. Check the generation
+    /// even for a positive report so delayed reports never target successors.
+    pub(crate) fn observe_reported_status(
+        &mut self,
+        tenant: &TenantId,
+        provider: &ProviderId,
+        expected: NonZeroU64,
+        health: crate::provider_wire::Health,
+    ) -> Result<bool, BindingError> {
+        let record = self.get_mut(tenant, provider, expected)?;
+        if health == crate::provider_wire::Health::Unhealthy && record.healthy {
+            record.healthy = false;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// The trusted runtime uses this boundary when a qualification
     /// observation should fence the current enabled generation immediately.
     pub(crate) fn observe_or_fence(

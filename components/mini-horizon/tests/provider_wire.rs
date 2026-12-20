@@ -1,5 +1,5 @@
 use mini_horizon_v2::provider_wire::{
-    HEADER_BYTES, Header, Kind, MAX_BODY_BYTES, ReplyFence, WireError, decode, encode,
+    HEADER_BYTES, Header, Health, Kind, MAX_BODY_BYTES, ReplyFence, WireError, decode, encode,
 };
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
@@ -7,10 +7,10 @@ use std::time::{Duration, Instant};
 #[test]
 fn rejects_invalid_headers_and_lengths_before_body_allocation() {
     let id = NonZeroU64::MIN;
-    let valid = encode(Kind::HealthReply, id, b"status").unwrap();
+    let valid = Health::Healthy.encode_reply(id).unwrap();
     let frame = decode(&valid).unwrap();
     assert_eq!(frame.header.request_id, id);
-    assert_eq!(frame.body, b"status");
+    assert_eq!(frame.body, &[1]);
     for len in [0, HEADER_BYTES - 1, valid.len() - 1] {
         assert_eq!(decode(&valid[..len]), Err(WireError::Malformed));
     }
@@ -40,7 +40,7 @@ fn wrong_reply_never_consumes_current_request_or_extends_deadline() {
     let first = fence.begin(now, deadline).unwrap();
     assert_eq!(fence.begin(now, deadline), Err(WireError::Busy));
     let request = encode(Kind::HealthRequest, first, &[]).unwrap();
-    let reply = encode(Kind::HealthReply, first, b"ok").unwrap();
+    let reply = Health::Unhealthy.encode_reply(first).unwrap();
     assert_eq!(fence.accept(&request, now), Err(WireError::Unexpected));
     assert_eq!(fence.accept(&reply[..3], now), Err(WireError::Malformed));
     assert_eq!(fence.accept(&reply, deadline), Err(WireError::Expired));
@@ -49,7 +49,37 @@ fn wrong_reply_never_consumes_current_request_or_extends_deadline() {
         .unwrap();
     assert!(second > first);
     assert_eq!(fence.accept(&reply, deadline), Err(WireError::Unexpected));
-    let reply2 = encode(Kind::HealthReply, second, b"ok").unwrap();
-    assert_eq!(fence.accept(&reply2, deadline), Ok(()));
+    let reply2 = Health::Healthy.encode_reply(second).unwrap();
+    assert_eq!(fence.accept_health(&reply2, deadline), Ok(Health::Healthy));
     assert_eq!(fence.accept(&reply2, deadline), Err(WireError::Unexpected));
+}
+
+#[test]
+fn health_value_and_frame_length_cannot_be_bypassed_by_an_inert_embedding() {
+    let now = Instant::now();
+    let limit = now + Duration::from_secs(1);
+    let mut fence = ReplyFence::default();
+    let id = fence.begin(now, limit).unwrap();
+    let good = Health::Unhealthy.encode_reply(id).unwrap();
+    let mut malformed = good.clone();
+    malformed[HEADER_BYTES] = 2;
+    assert_eq!(decode(&malformed), Err(WireError::Malformed));
+    assert_eq!(
+        fence.accept_health(&malformed, now),
+        Err(WireError::Malformed)
+    );
+    assert_eq!(fence.begin(now, limit), Err(WireError::Busy));
+    for body in [b"".as_slice(), b"ok".as_slice(), &[2]] {
+        assert_eq!(
+            encode(Kind::HealthReply, id, body),
+            Err(WireError::Malformed)
+        );
+    }
+    let mut bad_length: [u8; HEADER_BYTES] = good[..HEADER_BYTES].try_into().unwrap();
+    for len in [0_u32, 2] {
+        bad_length[16..].copy_from_slice(&len.to_be_bytes());
+        assert_eq!(Header::parse(&bad_length), Err(WireError::Malformed));
+    }
+    assert_eq!(fence.accept_health(&good, now), Ok(Health::Unhealthy));
+    assert_eq!(fence.accept_health(&good, now), Err(WireError::Unexpected));
 }

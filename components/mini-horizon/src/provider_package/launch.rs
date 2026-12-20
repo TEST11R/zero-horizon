@@ -120,7 +120,21 @@ pub fn with_authorized_image<T>(
     audit: Option<&dyn LaunchAudit>,
     use_image: impl FnOnce(File, LaunchApproval, NonZeroU128, Instant) -> T,
 ) -> Result<T, LaunchError> {
-    with_handoff_clock(package, scope, authority, audit, use_image, Instant::now)
+    with_handoff_clock(
+        package,
+        scope,
+        authority,
+        audit,
+        |image, approved| {
+            use_image(
+                image,
+                approved.approval,
+                approved.intent,
+                approved.scope.deadline,
+            )
+        },
+        Instant::now,
+    )
 }
 
 /// Keep the exact committed audit intent even if the backend reports an
@@ -133,8 +147,63 @@ pub struct AuditedHandoff<T> {
     pub outcome: T,
 }
 
-/// Same guarded handoff, with the acknowledged record retained outside the
-/// backend's result. The original isolation and deadline contract remains.
+/// Exact authorized lineage at the synchronous pre-spawn handoff. Private
+/// construction keeps an independently checked approval joined to the exact
+/// tenant, host, stage and signed manifest that were rechecked after the audit.
+/// This is borrowed during the callback: it is not durable process ownership,
+/// provider qualification, an activation generation or withdrawal authority.
+pub struct ApprovedLaunchScope<'a> {
+    scope: &'a LaunchScope<'a>,
+    manifest: &'a PackageManifest,
+    approval: LaunchApproval,
+    intent: NonZeroU128,
+}
+
+impl<'a> ApprovedLaunchScope<'a> {
+    pub fn scope(&self) -> &LaunchScope<'a> {
+        self.scope
+    }
+
+    pub fn manifest(&self) -> &PackageManifest {
+        self.manifest
+    }
+
+    pub fn approval(&self) -> &LaunchApproval {
+        &self.approval
+    }
+
+    pub fn intent(&self) -> NonZeroU128 {
+        self.intent
+    }
+}
+
+/// The same guarded handoff, retaining exact lineage for a trusted local
+/// backend and returning the acknowledged intent even on uncertain outcomes.
+/// The backend must still enforce the original deadline, exact host and
+/// isolation policy. No registry operation or process observation is performed.
+pub fn with_audited_launch_scope<T>(
+    package: &PackageContext<'_>,
+    scope: &LaunchScope<'_>,
+    authority: Option<&dyn LaunchAuthority>,
+    audit: Option<&dyn LaunchAudit>,
+    use_image: impl FnOnce(File, &ApprovedLaunchScope<'_>) -> T,
+) -> Result<AuditedHandoff<T>, LaunchError> {
+    with_handoff_clock(
+        package,
+        scope,
+        authority,
+        audit,
+        |image, approved| AuditedHandoff {
+            intent: approved.intent,
+            outcome: use_image(image, &approved),
+        },
+        Instant::now,
+    )
+}
+
+/// Compatibility form of the same guarded handoff, with the acknowledged
+/// record retained outside the backend's result. New trusted composition can
+/// use `with_audited_launch_scope` to avoid passing detached coordinates.
 pub fn with_audited_handoff<T>(
     package: &PackageContext<'_>,
     scope: &LaunchScope<'_>,
@@ -159,7 +228,7 @@ fn with_handoff_clock<T>(
     scope: &LaunchScope<'_>,
     authority: Option<&dyn LaunchAuthority>,
     audit: Option<&dyn LaunchAudit>,
-    use_image: impl FnOnce(File, LaunchApproval, NonZeroU128, Instant) -> T,
+    use_image: impl FnOnce(File, ApprovedLaunchScope<'_>) -> T,
     now: impl Fn() -> Instant,
 ) -> Result<T, LaunchError> {
     check_deadline(scope, None, now())?;
@@ -201,7 +270,15 @@ fn with_handoff_clock<T>(
         });
     }
     check_deadline(scope, Some(intent), now())?;
-    Ok(use_image(image, current, intent, scope.deadline))
+    Ok(use_image(
+        image,
+        ApprovedLaunchScope {
+            scope,
+            manifest: verified.manifest(),
+            approval: current,
+            intent,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -357,7 +434,7 @@ mod tests {
                 &scope,
                 Some(&authority),
                 Some(&audit),
-                |_, _, _, _| panic!("expired handoff reached the backend"),
+                |_, _| panic!("expired handoff reached the backend"),
                 || clock.get(),
             );
             assert!(matches!(result, Err(LaunchError::Deadline { intent }) if intent == expected));
@@ -395,7 +472,7 @@ mod tests {
                 &scope,
                 Some(&authority),
                 Some(&audit),
-                |_, _, _, _| panic!("refused handoff reached the backend"),
+                |_, _| panic!("refused handoff reached the backend"),
                 || clock.get(),
             )
             .unwrap_err();
@@ -453,16 +530,30 @@ mod tests {
             deadline: original_deadline,
         };
         let calls = Cell::new(0);
-        let handoff = with_audited_handoff(
+        let handoff = with_audited_launch_scope(
             &package,
             &scope,
             Some(&authority),
             Some(&audit),
-            |_, approval, intent, deadline| {
+            |_, approved| {
                 calls.set(calls.get() + 1);
-                assert_eq!(approval.revision, NonZeroU64::MIN);
-                assert_eq!(intent, NonZeroU128::MIN);
-                assert_eq!(deadline, original_deadline);
+                assert_eq!(approved.scope(), &scope);
+                assert_eq!(approved.scope().deadline, original_deadline);
+                assert_eq!(
+                    approved.approval().installation.as_str(),
+                    "fixture.installation"
+                );
+                assert_eq!(approved.approval().revision, NonZeroU64::MIN);
+                assert_eq!(approved.intent(), NonZeroU128::MIN);
+                assert_eq!(approved.manifest().provider.as_str(), "fixture.provider");
+                assert_eq!(
+                    approved.manifest().capability.as_str(),
+                    "fixture.capability"
+                );
+                assert_eq!(
+                    approved.manifest().sha256,
+                    <[u8; 32]>::from(Sha256::digest(artifact))
+                );
                 Err::<(), _>(io::ErrorKind::TimedOut)
             },
         )
@@ -472,5 +563,31 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(handoff.intent, NonZeroU128::MIN);
         assert_eq!(handoff.outcome, Err(io::ErrorKind::TimedOut));
+
+        // Identical signed bytes in another quarantine are a different stage.
+        // They cannot authorize a typed handoff against this package context.
+        let verified = quarantine.reverify(&stage, core, &trust).unwrap();
+        let mut sibling = Quarantine::new(NonZeroUsize::new(1024).unwrap(), NonZeroUsize::MIN);
+        let foreign_stage = sibling.stage(verified).unwrap();
+        assert_ne!(&stage, &foreign_stage);
+        let foreign_scope = LaunchScope {
+            installation: &foreign_stage,
+            ..scope
+        };
+        let authority_calls = authority.calls.get();
+        audit.called.set(false);
+        let result = with_audited_launch_scope(
+            &package,
+            &foreign_scope,
+            Some(&authority),
+            Some(&audit),
+            |_, _| panic!("another quarantine cannot reach the backend"),
+        );
+        assert!(matches!(
+            result,
+            Err(LaunchError::Stage(StagingError::Stale))
+        ));
+        assert_eq!(authority.calls.get(), authority_calls);
+        assert!(!audit.called.get());
     }
 }

@@ -838,3 +838,226 @@ fn matching_zero_digests_cannot_authorize_a_terminal_update() {
         Err(TerminalGuardError::Evidence(EvidenceMismatch::Dispatch))
     );
 }
+
+#[test]
+fn recovery_keeps_orphan_dispatch_distinct_from_an_unobserved_task() {
+    use mini_horizon_v2::recovery::{
+        DispatchIdentity, QueuedFenceError, plan_scope_with_dispatch_witnesses,
+    };
+    let present = sample(91, RecordedState::Queued);
+    let absent = sample(92, RecordedState::Queued);
+    let never_seen = sample(93, RecordedState::Queued);
+    let witness = |row: &RecoveredRow, attempt| DispatchIdentity {
+        scope: row.key.clone(),
+        attempt: n(attempt),
+        dispatch_digest: [7; 32],
+    };
+    for current_epoch in [3, 4] {
+        let plan = plan_scope_with_dispatch_witnesses(
+            &present.key.tenant,
+            &present.key.client,
+            n(3),
+            n(current_epoch),
+            [present.clone()],
+            Ok([
+                witness(&present, 10),
+                witness(&absent, 7),
+                witness(&absent, 8),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.rows()[&present.key].action,
+            RecoveryAction::ReconcileUnknownOutcome
+        );
+        assert_eq!(plan.unresolved_without_rows(), &[absent.key.clone()].into());
+        assert!(!plan.unresolved_without_rows().contains(&never_seen.key));
+        assert_eq!(plan.rows().len(), 1);
+        assert_eq!(
+            plan.guard_queued_fence(n(current_epoch), &absent),
+            Err(QueuedFenceError::Missing)
+        );
+        assert_eq!(
+            plan.guard_queued_fence(n(current_epoch), &never_seen),
+            Err(QueuedFenceError::Missing)
+        );
+    }
+}
+
+#[test]
+fn empty_recovery_plans_preserve_exact_client_and_epoch_scope() {
+    use mini_horizon_v2::recovery::RecoveryScope;
+
+    let task = sample(91, RecordedState::Queued).key;
+    let other = ClientId::new("app.other").unwrap();
+    let plan = plan_scope(&task.tenant, &task.client, n(3), n(4), []).unwrap();
+    assert!(plan.rows().is_empty());
+    assert!(plan.unresolved_without_rows().is_empty());
+    assert_eq!(
+        plan.scope(),
+        &RecoveryScope {
+            tenant: task.tenant.clone(),
+            client: task.client.clone(),
+            recovered_epoch: n(3),
+            current_epoch: n(4),
+        }
+    );
+    assert_ne!(
+        plan,
+        plan_scope(&task.tenant, &other, n(3), n(4), []).unwrap()
+    );
+    assert_ne!(
+        plan,
+        plan_scope(&task.tenant, &task.client, n(3), n(5), []).unwrap()
+    );
+    assert_ne!(
+        plan,
+        plan_scope(&task.tenant, &task.client, n(4), n(4), []).unwrap()
+    );
+}
+
+#[test]
+fn current_recovery_requires_one_exact_native_publication_even_for_empty_rows() {
+    use mini_horizon_v2::recovery::{
+        DispatchIdentity, RecoveryPublication, RecoveryPublicationError, ScopedRecoveryRead,
+        WitnessReadUnavailable, plan_current_publication,
+    };
+
+    let scope = sample(1, RecordedState::Queued).key;
+    let floor = RecoveryPublication {
+        building: [1; 16],
+        flat: [2; 16],
+        epoch: n(3),
+        generation: n(4),
+    };
+    let fresh = RecoveryPublication {
+        generation: n(5),
+        ..floor
+    };
+    let next = RecoveryPublication {
+        generation: n(6),
+        ..floor
+    };
+    let plan = |rows_at,
+                witnesses_at,
+                current,
+                unresolved: Result<[DispatchIdentity; 0], WitnessReadUnavailable>| {
+        plan_current_publication(
+            &scope.tenant,
+            &scope.client,
+            floor,
+            ScopedRecoveryRead {
+                rows_at,
+                rows: [],
+                witnesses_at,
+                unresolved,
+            },
+            current,
+        )
+    };
+    assert!(plan(fresh, fresh, fresh, Ok([])).unwrap().rows().is_empty());
+    assert_eq!(
+        plan(fresh, next, next, Ok([])),
+        Err(RecoveryPublicationError::PublicationChanged)
+    );
+    assert_eq!(
+        plan(fresh, fresh, next, Ok([])),
+        Err(RecoveryPublicationError::PublicationChanged)
+    );
+    let old = RecoveryPublication {
+        generation: n(3),
+        ..floor
+    };
+    assert_eq!(
+        plan(old, old, old, Ok([])),
+        Err(RecoveryPublicationError::BelowTrustedFloor)
+    );
+    let other = RecoveryPublication {
+        flat: [3; 16],
+        ..fresh
+    };
+    assert_eq!(
+        plan(other, other, other, Ok([])),
+        Err(RecoveryPublicationError::ScopeMismatch)
+    );
+    let restored = RecoveryPublication {
+        epoch: n(4),
+        ..fresh
+    };
+    assert_eq!(
+        plan(restored, restored, restored, Ok([])),
+        Err(RecoveryPublicationError::ScopeMismatch)
+    );
+    assert_eq!(
+        plan(fresh, fresh, fresh, Err(WitnessReadUnavailable)),
+        Err(RecoveryPublicationError::Planning(
+            RecoveryError::DispatchWitnessUnavailable
+        ))
+    );
+}
+
+#[test]
+fn queued_fence_requires_the_same_publication_and_a_fresh_witness_read() {
+    use mini_horizon_v2::recovery::{
+        PublicationFenceError, RecoveryPublication, ScopedRecoveryRead, WitnessFenceGuardError,
+        WitnessReadUnavailable, plan_current_publication,
+    };
+
+    let row = sample(108, RecordedState::Queued);
+    let plan = plan_scope(&row.key.tenant, &row.key.client, n(2), n(2), [row.clone()]).unwrap();
+    let publication = RecoveryPublication {
+        building: [3; 16],
+        flat: [4; 16],
+        epoch: n(2),
+        generation: n(10),
+    };
+    assert_eq!(
+        plan.guard_queued_fence_at_publication(publication, &row, Ok([])),
+        Err(PublicationFenceError::NoPublication)
+    );
+    let plan = plan_current_publication(
+        &row.key.tenant,
+        &row.key.client,
+        publication,
+        ScopedRecoveryRead {
+            rows_at: publication,
+            rows: [row.clone()],
+            witnesses_at: publication,
+            unresolved: Ok([]),
+        },
+        publication,
+    )
+    .unwrap();
+    let next = RecoveryPublication {
+        generation: n(11),
+        ..publication
+    };
+    assert_eq!(
+        plan.guard_queued_fence_at_publication(next, &row, Ok([])),
+        Err(PublicationFenceError::PublicationChanged)
+    );
+    assert_eq!(
+        plan.guard_queued_fence_at_publication(
+            publication,
+            &row,
+            Err::<[mini_horizon_v2::recovery::DispatchIdentity; 0], _>(WitnessReadUnavailable),
+        ),
+        Err(PublicationFenceError::Fence(
+            WitnessFenceGuardError::DispatchWitnessUnavailable
+        ))
+    );
+    let (actual, fence) = plan
+        .guard_queued_fence_at_publication(publication, &row, Ok([]))
+        .unwrap()
+        .into_condition();
+    assert_eq!(actual, publication);
+    assert_eq!(
+        fence.condition(),
+        (
+            &row.key,
+            publication.epoch,
+            row.row_revision,
+            row.last_attempt
+        )
+    );
+}
