@@ -127,6 +127,23 @@ The managed-start, real-authority and running SSDB gates are still open.
 The earlier installed SDK archive below retains its **own** source pin;
 do not relabel it as built from this runtime revision.
 
+### Qualification of the current offline package and rollback
+
+On checkout `70e0be4cfdb61a31b1ab912f71a7a56741522d51`:
+
+- `ci/check-sdk-install.sh` generated two byte-identical SDK 0.1.0
+  archives and verified digest `5456519bfa4dd396cf513a35a34f104fbf9e05e2eeda661272d4b2414a6dce0d`. Both generated Rust apps
+  passed against the installed disposable SDK; all ten invalid install
+  cases were refused. The test key and staging prefix were discarded.
+  This digest is not a publish or production signature.
+- The inactive upgrade rehearsal exercised the current host
+  `910d73f31dda70cdb5872bb873919ad071609698838eea47c2b0ab62a4ea07c7` with the prior artifact
+  `fede9e7bc7958d20054637821e8f37880e32be4fd7cf0b8d8743030baa554c31`. A mismatched config, a repeated rollback stage,
+  and an unconfirmed rollback publication did not change the active
+  selection in the fixture. A verified rollback preserved test state.
+  No candidate was executed, no service started, and no product
+  signature or persistent-data restore was verified.
+
 ### Earlier SDK and managed-host groundwork
 
 Candidate: `169c292d139c6ea8c1364ca4208edef8ef1774bc`. The following
