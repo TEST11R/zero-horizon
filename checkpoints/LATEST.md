@@ -7,6 +7,7 @@ Active work branch: work/cp058-held-fork
 CP-055 baseline: f224f126fa2ab025ae9f65c9fad0a8a0fa435063
 CP-056: 3fddca03f795019c6f038011e860cd708f2a9419
 CP-057: 63718648f34017c9e45e6c374755e4b38d171341
+CP-058: 0c341e043a9a4301caab6528b017730e82f7594b
 
 CP-056 adds an atomic task-admission close/count barrier on top of CP-055's two-pass protected-group teardown.
 
@@ -42,3 +43,5 @@ Qualification boundary:
 - No main merge, deployment, canonical SSDB mutation or ordinary-host Zero arming occurred.
 
 See docs/CP-056-ATOMIC-TASK-ADMISSION-DRAIN.md, docs/CP-057-LIFECYCLE-CHURN-QUALIFICATION.md, docs/CP-058-HELD-FORK-AND-FAN-IN-QUALIFICATION.md, zero-core/tests/results/cp057-lifecycle-churn-20261220/final/ and zero-core/tests/results/cp058-task-admission-races-20261220/final/.
+
+History: `checkpoints/history/ZH-CP-058-2026-12-20.md`.
