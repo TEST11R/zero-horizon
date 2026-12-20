@@ -122,8 +122,21 @@ int main(void) {
                        &authority,2,1)==0,"higher generation rotates");
     CHECK(authority.highest_generation==2&&authority.current.active,
           "authority retains monotonic active generation");
+    uint64_t active_subject = authority.current.subject_pid_tgid;
+    CHECK(arcum_supervisor_lease_revoke(&authority, active_subject, 2) == 0,
+          "channel close revokes active supervisor session");
+    CHECK(!authority.current.active && authority.highest_generation == 2,
+          "channel revoke clears authority but retains replay floor");
+    CHECK(arcum_supervisor_lease_check(&authority, active_subject, 2) == -1,
+          "revoked channel cannot authorize later operations");
+    CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
+                       &authority,2,0)==0,
+          "revoked generation cannot be replayed on a new channel");
+    CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
+                       &authority,3,1)==0,
+          "fresh higher generation accepted after channel revocation");
     arcum_cleanse(owner_priv,sizeof owner_priv);
     arcum_cleanse(broker_priv,sizeof broker_priv);
-    puts("PASS supervisor lease handshake: channel-bound owner signature, exact broker pid_tgid, replay denial and generation rotation");
+    puts("PASS supervisor lease handshake: exact principal, replay denial, channel-close revocation, retained replay floor and higher-generation reconnect");
     return 0;
 }
