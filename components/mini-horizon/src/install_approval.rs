@@ -1,7 +1,7 @@
 //! State transitions for the trusted installation lifecycle controller.
 //! Callers must already authenticate the installation decision and durably
 //! compare-and-write the controller revision. A value made here is not
-//! independent evidence of approval. This module performs no I/O and
+//! independent evidence of approval. The writer delegates I/O and
 //! grants neither app identity nor operations.
 
 use crate::bootstrap::{
@@ -250,7 +250,7 @@ impl InstallApproval {
     /// Only the authenticated installation writer may bind a verified
     /// artifact before the initial or advancing compare-and-write.
     /// Never republish a different image at an existing revision.
-    pub fn with_verified_image(
+    fn with_verified_image(
         mut self,
         sha256: [u8; 32],
         bytes: NonZeroU64,
@@ -449,3 +449,135 @@ mod images {
 
 #[cfg(target_os = "linux")]
 pub use images::ControllerImages;
+
+/// Produced only by the authenticated installation owner after checking
+/// the exact released executable and current independent recovery state.
+/// None means proven never enrolled, never just a missing restored row.
+pub struct VerifiedDeployment {
+    pub registration: RegistrationView,
+    pub previous: Option<InstallApproval>,
+    pub floor: InstalledPublication,
+    pub digest: [u8; 32],
+    pub bytes: NonZeroU64,
+    pub observed_at: Instant,
+    pub valid_until: Instant,
+}
+
+pub enum WriteReceipt {
+    Committed,
+    Conflict,
+    Unknown,
+}
+
+/// Protected installer connection. Revalidate authority at commit and
+/// atomically compare the per-app revision (including first-create absence).
+/// Never upsert, delete history, or retry an uncertain publication.
+pub trait InstallationWriter {
+    fn verify(&self, app: &RegistrationView, deadline: Instant) -> Option<VerifiedDeployment>;
+    fn compare_once(
+        &self,
+        app: &RegistrationView,
+        previous: Option<NonZeroU64>,
+        record: &[u8],
+        deadline: Instant,
+    ) -> WriteReceipt;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublicationResult {
+    Refused,
+    Unresolved,
+    Confirmed(InstallApproval),
+    /// The exact record is current. Attribution to this attempt is unknown.
+    CurrentWithoutReceipt(InstallApproval),
+}
+
+impl ControllerInstalledPins<'_> {
+    pub fn publish_image(
+        &self,
+        writer: &dyn InstallationWriter,
+        native: &dyn crate::bootstrap::NativeInstalledReader,
+        app: &RegistrationView,
+        previous: Option<NonZeroU64>,
+        deadline: Instant,
+    ) -> PublicationResult {
+        use crate::bootstrap::{
+            InstalledRegistrationSource, NativeInstalledRegistrationSource, confirm_installed_row,
+        };
+        use PublicationResult::*;
+        let prepare = || {
+            let start = Instant::now();
+            (start < deadline).then_some(())?;
+            let decision = writer.verify(app, deadline)?;
+            let now = Instant::now();
+            let end = deadline.min(decision.valid_until);
+            if decision.registration != *app
+                || decision.observed_at < start
+                || decision.observed_at > now
+                || now >= end
+            {
+                return None;
+            }
+            let candidate = match (previous, decision.previous) {
+                (None, None) => InstallApproval::initial(app.clone(), decision.floor),
+                (Some(rev), Some(old)) => old.advance(rev, app.clone(), decision.floor),
+                _ => return None,
+            }
+            .ok()?
+            .with_verified_image(decision.digest, decision.bytes)
+            .ok()?;
+            let mut scope = InstalledReadScope {
+                identity: &app.identity,
+                manifest_version: app.manifest_version,
+                manifest_fingerprint: app.manifest_fingerprint,
+                deadline: end,
+            };
+            let pin = candidate.pin(&scope, end).ok()?;
+            let seen = native.read(&scope, &pin).ok()?;
+            scope.deadline = end.min(seen.valid_until);
+            (Instant::now() < scope.deadline).then_some(())?;
+            let fence = native.recheck(&scope, &pin).ok()?;
+            confirm_installed_row(app, decision.floor, seen.row, fence).ok()?;
+            (fence == decision.floor && Instant::now() < scope.deadline)
+                .then_some((candidate, scope))
+        };
+        let Some((candidate, scope)) = prepare() else {
+            return Refused;
+        };
+        let bytes = candidate.encode_record();
+        if Instant::now() >= scope.deadline {
+            return Refused;
+        }
+        let receipt = writer.compare_once(app, previous, &bytes, scope.deadline);
+        if matches!(receipt, WriteReceipt::Conflict) {
+            return Refused;
+        }
+
+        // Read-only reconciliation. Require exact bytes on both sides of
+        // the native fence, including the independently retained floor.
+        struct Exact<'a>(&'a ControllerInstalledPins<'a>, &'a InstallApproval);
+        impl ProtectedInstalledPins for Exact<'_> {
+            fn lookup(
+                &self,
+                scope: &InstalledReadScope<'_>,
+            ) -> Result<ProtectedInstalledPin, BootstrapError> {
+                let (pin, record) = self.0.checked(scope)?;
+                if &record != self.1 {
+                    return Err(BootstrapError::Denied);
+                }
+                Ok(pin)
+            }
+        }
+        if NativeInstalledRegistrationSource::new(&Exact(self, &candidate), native)
+            .read_active(scope)
+            .is_err()
+        {
+            return Unresolved;
+        }
+        match receipt {
+            WriteReceipt::Committed => Confirmed(candidate),
+            WriteReceipt::Unknown => CurrentWithoutReceipt(candidate),
+            WriteReceipt::Conflict => Refused,
+        }
+    }
+}

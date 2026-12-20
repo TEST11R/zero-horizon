@@ -1534,27 +1534,7 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     // Dedicated controller and app stores have separate paths, identities
     // and keys. The fixture independently fixes their approved checkpoints.
     let floor = recheck(&app_path, app_scope, &app_key);
-    let approval = InstallApproval::initial(registration.clone(), floor)
-        .unwrap()
-        .with_verified_image([9; 32], nz(73))
-        .unwrap();
-    let active = approval.encode_record();
     let row = b"controller/fixture.tenant/fixture.app";
-    assert_eq!(
-        commit_once(
-            &path,
-            scope,
-            &key,
-            RequestId([1; 16]),
-            &[Mutation::CompareAndSet {
-                key: row,
-                expected_version: None,
-                value: &active,
-            }]
-        )
-        .unwrap(),
-        1,
-    );
     let controller = ControllerSource {
         store: (&path, scope, &key),
         record_key: row,
@@ -1564,10 +1544,103 @@ fn controller_withdrawal_survives_file_reopen_without_accepting_old_approval() {
     };
     let native = NativeSource((&app_path, app_scope, &app_key));
     let independent = RecoverySource {
-        current: Cell::new(recheck(&path, scope, &key)),
+        current: Cell::new(stamp(scope, 1)),
         revision: Cell::new(nz(1)),
         available: Cell::new(true),
     };
+    use mini_horizon_v2::install_approval::{
+        InstallationWriter, PublicationResult, VerifiedDeployment, WriteReceipt,
+    };
+    // Disposable installer decisions only. Use real file CAS and reopen.
+    struct Writer<'a> {
+        source: &'a ControllerSource<'a>,
+        attempts: Cell<u8>,
+        lose_reply: bool,
+    }
+    impl InstallationWriter for Writer<'_> {
+        fn verify(&self, app: &RegistrationView, deadline: Instant) -> Option<VerifiedDeployment> {
+            (app == self.source.registration).then(|| VerifiedDeployment {
+                registration: self.source.registration.clone(),
+                previous: None,
+                floor: self.source.floor,
+                digest: [9; 32],
+                bytes: nz(73),
+                observed_at: Instant::now(),
+                valid_until: deadline,
+            })
+        }
+        fn compare_once(
+            &self,
+            app: &RegistrationView,
+            previous: Option<NonZeroU64>,
+            record: &[u8],
+            deadline: Instant,
+        ) -> WriteReceipt {
+            assert_eq!(app, self.source.registration);
+            assert!(Instant::now() < deadline);
+            let (path, scope, key) = self.source.store;
+            let id = self.attempts.get() + 1;
+            self.attempts.set(id);
+            match commit_once(
+                path,
+                scope,
+                key,
+                RequestId([90 + id; 16]),
+                &[Mutation::CompareAndSet {
+                    key: self.source.record_key,
+                    expected_version: previous.map(NonZeroU64::get),
+                    value: record,
+                }],
+            ) {
+                Ok(1) if self.lose_reply => WriteReceipt::Unknown,
+                Ok(1) => WriteReceipt::Committed,
+                Err(ssdb_storage::Error::Conflict) => WriteReceipt::Conflict,
+                _ => panic!("unexpected fixture CAS result"),
+            }
+        }
+    }
+    let publish = |source: &ControllerSource<'_>, lose_reply| {
+        let writer = Writer {
+            source,
+            attempts: Cell::new(0),
+            lose_reply,
+        };
+        let pins = ControllerInstalledPins::new(source, &independent);
+        let submit = |previous| {
+            pins.publish_image(
+                &writer,
+                &native,
+                &registration,
+                previous,
+                Instant::now() + Duration::from_secs(2),
+            )
+        };
+        assert_eq!(submit(Some(nz(1))), PublicationResult::Refused);
+        assert_eq!(writer.attempts.get(), 0);
+        let approval = match (lose_reply, submit(None)) {
+            (true, PublicationResult::CurrentWithoutReceipt(record))
+            | (false, PublicationResult::Confirmed(record)) => record,
+            _ => panic!("missing exact readback"),
+        };
+        assert_eq!(writer.attempts.get(), 1);
+        assert_eq!(submit(None), PublicationResult::Refused);
+        assert_eq!(writer.attempts.get(), 2);
+        approval
+    };
+    let other = temp.path().join("lost-reply");
+    let other_key = FlatKey::generate().unwrap();
+    provision(&other, identity, &other_key).unwrap();
+    let uncertain = ControllerSource {
+        store: (&other, scope, &other_key),
+        record_key: row,
+        registration: &registration,
+        floor,
+        current_revision: Cell::new(nz(1)),
+    };
+    let recovered = publish(&uncertain, true);
+    let approval = publish(&controller, false);
+    assert_eq!(approval, recovered);
+    let active = approval.encode_record();
     let combined = mini_horizon_v2::host_startup::ManagedInstallations {
         controller: ControllerInstalledPins::new(&controller, &independent),
         native: &native,
