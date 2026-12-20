@@ -48,6 +48,10 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-014 | Zero protected-process lifecycle prototype | **PARTIAL — manager-owned launcher prototype only** | Shared-gate launcher, opened-ELF exec, pidfd identity/reaping, descriptor hygiene and 12-scenario native/sanitizer/analyzer evidence exist. Callbacks remain test stubs, it is not wired to the production kernel admission API, and no protected Mini Horizon process has been launched. |
 | ZH-015 | Kernel-backed protected-process group admission | **PARTIAL — kernel TASK_STORAGE, broker/owner, manifest, recovery and bounded task pilots pass** | Production BPF command mediation, BTF TASK_STORAGE admission, bounded shared 64-token group, signed broker/owner lease, fs-verity manifest, local recovery journal and mixed AArch64/x86 QEMU pilots exist. Still open: dynamic kernel supervisor lease expiry/revocation and descendant teardown; CP-047 lock/session closure semantics; durable owner/replay lifecycle; trusted host-root anti-rollback; physical power-loss; normal production KVM/Firecracker/jailer and host attestation; high-fan-in/task_free/exit/namespace races; native x86 host and independent kernel/BPF review. ZH-015 must pass before ZH-004. |
 
+## CP-050 focused engineering handoff
+
+The focused next batch is recorded in [CP-050 LOCK and SSDB witness custody acceptance](docs/CP-050-LOCK-AND-SSDB-WITNESS-ACCEPTANCE.md) on `work/zh050-lock-witness-authority`. It is a separate branch from the CP-049 baseline; no source fix or milestone closure is claimed yet.
+
 ## Dependency order — refreshed at CP-049
 
 1. Reconcile the threat model and accept/revise ADR-0001; close CP-047 LOCK/session semantics.
