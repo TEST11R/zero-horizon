@@ -918,6 +918,10 @@ static void serve_production(int cfd) {
             }
             fprintf(stderr,
                     "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
+            /* LOCK is also the owner-session revocation boundary. The GATED
+             * receipt is the final frame on this channel: do not accept a
+             * second command (including another UNLOCK) before peer close. */
+            break;
         } else if (g_key_held &&
                    refresh_owner_key_lease(lease_generation) != 0) {
             halt_now(cfd, "owner-key-lease-refresh");

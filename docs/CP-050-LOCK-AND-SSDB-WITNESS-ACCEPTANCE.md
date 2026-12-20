@@ -3,7 +3,7 @@
 **Date:** 2026-12-20  
 **Base:** `integration/mini-horizon-v2-import` at CP-049 (`9137c0012482972699bd72685fb7754e5249b3e9`)  
 **Work branch:** `work/zh050-lock-witness-authority`  
-**Scope:** executable design/implementation handoff only; this document does not claim either security fix is implemented.
+**Scope:** CP-051 implements and verifies the LOCK/session boundary in this branch. SSDB recovery-witness custody remains an open production blocker; this document does not claim that fix is implemented.
 
 ## Guardrails
 
@@ -30,14 +30,24 @@ This makes the API semantics explicit. Sending a successful LOCK receipt is the 
 - Perform the key lock/wipe and persist/record the gated transition according to the existing broker ordering.
 - Send exactly one authenticated success receipt only after the lock transition is durably represented to the degree promised by the current journal contract.
 - Immediately mark that channel generation unusable; do not dispatch another request from it.
-- Close the channel after the receipt is flushed. If delivery/flush fails, keep the broker gated and revoke the channel anyway.
+- Implemented: leave the receive loop immediately after the final GATED receipt; common teardown clears the channel and revokes the supervisor session. A receipt-send failure also falls through the same teardown path while the key is already wiped and broker GATED.
 - Never let a duplicate LOCK or subsequent UNLOCK/PUT/GET/other protected request on that channel revive the state.
 - A new channel must perform the complete signed owner exchange and satisfy the current generation/replay policy.
+
+### CP-051 implementation and observed result
+
+Implemented in zero-core/src/broker.c: after key-lease revocation, key wipe, GATED state write and authenticated OK state=GATED receipt, the production receive loop now breaks. Normal teardown clears the channel and revokes the supervisor session generation. No second encrypted command is dispatched on that channel.
+
+Implemented in zero-core/src/owner.c under ARCUM_TEST_HOOKS: the E2E owner sends PUT name=after-lock pt=00 on the exact same authenticated socket after accepting the LOCK receipt. Any response is treated as a failure; a closed/revoked channel is required.
+
+The guest runner now requires ZH050_SAME_CHANNEL_AFTER_LOCK_DENIED_PASS in every QEMU serial log. Exact focused result: broker and owner E2E binaries compiled; 3/3 fresh AArch64 QEMU TCG boots passed. Each log records the LOCK receipt, same-channel denial, state=GATED, seal=sealed, key_held=0, and both key-lock and channel-close audit events. See zero-core/tests/results/zh050-lock-session-20261220/evidence.md.
+
+This closes only the tested same-channel PUT case. The remaining negative/race cases below are still required before declaring the full LOCK lifecycle qualified.
 
 ### Required negative and race tests
 
 1. LOCK succeeds; same channel attempts UNLOCK — denied/no dispatch.
-2. LOCK succeeds; same channel attempts PUT and GET — denied/no dispatch.
+2. LOCK succeeds; same-channel PUT — PASS CP-051, 3/3 QEMU boots. Same-channel GET has not been separately exercised.
 3. LOCK succeeds; duplicate LOCK — denied/no second success receipt.
 4. Disconnect before LOCK authentication — no false success; existing state remains governed by the pre-existing owner/session rules.
 5. Disconnect after lock transition but before receipt — broker remains GATED and channel revoked.
@@ -66,6 +76,18 @@ Do not report channel revocation merely because the client normally closes its s
 - Preserve previous evidence as baseline; do not rerun unrelated Mini Horizon template/provider suites unless shared interfaces changed.
 
 ## Workstream B — SSDB recovery witness custody
+
+### Existing SSDB witness implementation reviewed
+
+The pinned SSDB source (8cf908cdb58191fc8eaae2d98c18da84b4f1ba90) contains ssdb_authority::FileWitness (crates/ssdb-authority/src/witness.rs) and ADR-016. This is a useful signed, monotonic laboratory file witness for SSDB authority-audit checkpoints, but it is not the same object as Mini Horizon's row-9 queued-dispatch witness in ssdb_service_smoke.rs.
+
+Important limits in the pinned source:
+- FileWitness is an out-of-ledger filesystem object. Its directory must be outside the authority-storage rollback domain.
+- Its separate-UID reader test is ignored by default and explicitly a Linux lab test. ADR-016 says lab tests use separate directories and keys on one host under one UID, the file provider does not implement an intake/publisher service for untrusted peers, and rolling back both stores can defeat freshness.
+- It does not enforce insert-only on the Mini Horizon SSDB table row or make the queued task update and external file publication one atomic SSDB transaction.
+- ADR-015 leaves independent witness custody, monotonic updates and provider authentication to the production adapter/deployment.
+
+Therefore, do not treat FileWitness, Unix mode bits, SQL convention, or a fixture-only separate grant as the production fix. Production needs an engine/service-enforced publication capability with a distinct custodian principal, ordinary-client denial for UPDATE/DELETE and policy/catalog mutation, and a reviewed crash/uncertain-commit protocol at the atomic task-write boundary. If anti-rollback against provider/root is in scope, the custody epoch must be anchored outside that host/storage rollback domain.
 
 ### Security finding
 

@@ -57,18 +57,13 @@ Do not convert a successful compile, QEMU TCG guest, isolated fixture, local SSD
 
 These are real security blockers, not optional polish. Do not start protected Mini Horizon production composition until the required ZH-015 and ADR gates pass.
 
-### Z0 — close CP-047 lock/session semantics
+### Z0 — CP-047 LOCK/session boundary
 
-**Current:** The key is wiped and the broker records GATED before returning the authenticated LOCK receipt. The key lease is revoked. The userspace supervisor session is revoked when the socket closes.
+**Current:** CP-051 implements LOCK as both data-key lock and owner-session revocation. After revoking the key lease, wiping the key, writing GATED and sending the authenticated OK state=GATED receipt, the production broker exits the receive loop. Common channel teardown clears the channel and revokes the supervisor session generation.
 
-**Remaining code-review item:** In the current broker, after the successful LOCK receipt the command loop does not itself break; it continues receiving from that encrypted channel. The supervisor session authority is cleared by the normal channel-close path. The ordinary owner CLI closes its socket after receiving the receipt, but the broker does not enforce that close as part of LOCK.
+**Evidence:** The owner E2E test attempted a protected PUT on the exact same authenticated socket after the LOCK receipt. Any response fails the test. The affected broker/owner E2E binaries compiled, and the focused signed-manifest QEMU TCG guest passed 3/3 fresh AArch64 boots. Each log confirms same-channel denial, state=GATED, seal=sealed, key_held=0, and both key-lock and channel-close audit events. Evidence: zero-core/tests/results/zh050-lock-session-20261220/.
 
-**Acceptance:**
-- Decide whether LOCK is only a data-key lock or also an owner-session revocation command.
-- Make broker behavior match that decision. If LOCK promises a fresh signed exchange, close/revoke the current channel immediately after sending the receipt.
-- Add a negative test proving the same channel cannot perform a second UNLOCK or other protected operation after LOCK.
-- Test client disconnect before/after the receipt, duplicate LOCK, LOCK while already gated, and stale channel replay.
-- Ensure the audit log distinguishes key-lock completion from channel-session revocation.
+**Still open:** same-channel GET/UNLOCK and duplicate LOCK negatives; disconnect before/after receipt; receipt-write fault; repeated reconnect/LOCK races; queued command race; fresh-generation reconnect acceptance. CP-051 closes the previously identified same-channel PUT gap, not the complete lifecycle qualification.
 
 ### Z1 — dynamic kernel-side supervisor lease and protected-group revocation
 
@@ -159,6 +154,8 @@ The V2 local CI is green, but the current component is a library/native in-proce
 | Release and operations | Local build/reproducibility, template/package verification and isolated restore drills. | Signed/version-pinned deployable bundles, managed install/update/rollback, off-host backup/restore, service restart, observability, runbooks, operator approval and production rollout evidence. |
 
 ### SSDB is a specific blocker, not a missing database stub
+
+The pinned SSDB-GRID FileWitness/ADR-016 implementation is a laboratory signed file checkpoint for the authority audit, not the Mini Horizon queued-fence witness row. It depends on a separately protected filesystem directory and explicitly does not supply a production publisher/intake service or a same-transaction SSDB write boundary. It is not sufficient to close Build 006Z. Keep ZH-008 blocked until the canonical engine/service supplies independent ordinary-grant-resistant witness publication, policy custody and restart/rollback evidence.
 
 There is real file-backed SSDB adapter/test code. Some pinned SSDB client, storage and service fixtures have passed on disposable Linux. That is useful evidence, but not the same as an enrolled canonical SSDB service controlled by the production Mini Horizon host. The recovery witness must be written under an independently enforced insert-only custody policy; the recorded Build 006Z intentionally demonstrated that the ordinary fixture grant can rewrite it. The managed restart must observe the old service process exit, a new process start with the intended epoch, and fresh authenticated V2 readback. A file reopen, thread restart, marker or CLI stop response is not sufficient.
 

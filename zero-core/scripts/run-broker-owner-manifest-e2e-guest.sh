@@ -103,8 +103,9 @@ while ! /bin/busybox grep -q 'owner-signed measured-exec manifest accepted entri
 done
 PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
 MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
-echo '[ZH047] owner unlock, same-channel PUT/GET, then authenticated LOCK'
+echo '[ZH050] owner unlock, same-channel PUT/GET, authenticated LOCK, and post-LOCK channel denial'
 /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-after-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || { echo 'FAIL owner auth-unlock + same-session LOCK'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
+echo 'ZH050_SAME_CHANNEL_AFTER_LOCK_DENIED_PASS'
 /bin/busybox grep -q '^state=GATED$' /run/arcum/state || { echo 'FAIL explicit LOCK did not gate broker'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q '^key_held=0$' /run/arcum/state || { echo 'FAIL explicit LOCK retained data key'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox poweroff -f; }
 /bin/busybox grep -q '^seal=sealed$' /run/arcum/state || { echo 'FAIL explicit LOCK unexpectedly unsealed BPF'; /bin/busybox poweroff -f; }
@@ -130,6 +131,7 @@ INIT
         -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' \
         > "$work/serial.log" 2>&1 || { echo "FAIL broker-owner manifest QEMU run $run" >&2; tail -220 "$work/serial.log" >&2; exit 1; }
     grep -q 'ZH042_PRODUCTION_BROKER_SIGNED_MANIFEST_E2E_PASS' "$work/serial.log" || { echo "FAIL signed-manifest marker run $run" >&2; tail -220 "$work/serial.log" >&2; exit 1; }
+    grep -q 'ZH050_SAME_CHANNEL_AFTER_LOCK_DENIED_PASS' "$work/serial.log" || { echo "FAIL same-channel-after-LOCK denial marker run $run" >&2; tail -220 "$work/serial.log" >&2; exit 1; }
     if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then echo "FAIL kernel fault signature run $run" >&2; exit 1; fi
     gzip -n -9 -c "$work/serial.log" > "$work/serial.log.gz"
     sha256sum "$work/verity.ext4" "$work/initramfs.cpio.gz" "$work/serial.log" "$work/serial.log.gz" >> "$out/input-sha256.txt"

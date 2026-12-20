@@ -383,6 +383,20 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
             goto done;
         }
         puts("PASS same-session owner LOCK receipt");
+
+        /* The broker must close/revoke this exact authenticated channel after
+         * the LOCK receipt. A still-live channel would answer this protected
+         * PUT with "ERR locked"; even that is a failure because the caller
+         * must reconnect and prove fresh owner authority after LOCK. */
+        size_t after_lock_len = 0;
+        if (channel_exchange(fd, &ch, "PUT name=after-lock pt=00",
+                             resp, sizeof resp, &after_lock_len) == 0) {
+            fprintf(stderr,
+                    "auth-unlock: same channel remained usable after LOCK "
+                    "(reply length=%zu)\n", after_lock_len);
+            goto done;
+        }
+        puts("PASS same-channel protected request denied after LOCK");
     }
 #endif
     rc = 0;
