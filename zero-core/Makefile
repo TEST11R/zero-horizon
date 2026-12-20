@@ -343,3 +343,10 @@ all: $(BIN)/arcum-measured-exec-manifest-guest
 
 $(BIN)/arcum-measured-exec-manifest-init: tests/guest-init-measured-exec-manifest.c | $(BIN)
 	$(CC) $(CFLAGS) -static -o $@ tests/guest-init-measured-exec-manifest.c
+
+# Guest-side fs-verity fixture setup for the production broker manifest pilot.
+.PHONY: broker-manifest-guest-tools
+broker-manifest-guest-tools: $(BIN)/arcum-enable-fsverity $(BIN)/exec-verity-target
+
+$(BIN)/arcum-enable-fsverity: tests/guest-enable-fsverity.c | $(BIN)
+	$(CC) $(CFLAGS) -static -o $@ tests/guest-enable-fsverity.c
