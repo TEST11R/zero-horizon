@@ -1154,4 +1154,50 @@ if 'revoke_reason = "both-guardians-lost"' not in broker or \
    'session_locked ? "owner-lock" : revoke_reason' not in broker:
     raise SystemExit("FAIL CP075 dual-Guardian loss must immediately invoke broker-owned group revoke")
 
+# CP081: final task_free retirement uses an independently published exact
+# (PID,start_time) key. Do not regress to TASK_STORAGE lookup at final-free.
+for required in (
+    "struct seal_task_inventory_identity_key",
+    "static int create_task_inventory_identity_map(void)",
+    "g_task_inventory_identity_fd = create_task_inventory_identity_map()",
+    "BPF_MAP_TYPE_HASH",
+    "I_STX_DW(R10, R0, -32)",  # start_time in identity key
+    "I_STX_W(R10, R0, -40)",   # PID in identity key
+    "I_CALL(BPF_FUNC_map_lookup_elem)",
+    "I_CALL(BPF_FUNC_map_delete_elem)",
+    "bpf_map_freeze(g_task_inventory_identity_fd)",
+    'bpf_obj_pin(g_task_inventory_identity_fd,',
+    '"/sys/fs/bpf/arcum/task-inventory-identities"',
+    "SEAL_REAP_PROGRESS_UNTOUCHED",
+    "SEAL_REAP_PROGRESS_ACCEPTED",
+    "arcum_seal_test_inventory_snapshot",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP081 exact task_free identity retirement missing {required}")
+if "BPF_FUNC_task_storage_get" in seal[seal.find("static int build_task_admission_complete_prog"):seal.find("/* Enforce fs-verity-measured executables")]:
+    raise SystemExit("FAIL CP081 task_free completion must not depend on TASK_STORAGE lifetime")
+for required in (
+    "task_free_inventory_cleanup_guest_test",
+    "CP081_EXIT_REPORT_CAPACITY 33",
+    "pthread_join(thread, NULL)",
+    "for (int i = 0; i < 16; i++)",
+    "fanin_count",
+    "arcum_seal_test_inventory_snapshot",
+    "active_still_present",
+    "ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS",
+    "reap.matched != 2",
+    "WTERMSIG(status) != SIGKILL",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP081 guest exit/reap regression missing {required}")
+if "task-free-cleanup) marker=ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS ;;" not in admission_runner:
+    raise SystemExit("FAIL CP081 AArch64 runner does not require the task-free marker")
+x86_runner = (Path(__file__).resolve().parent / "run-x86-qemu-runtime-qualification.sh").read_text(encoding="utf-8")
+x86_init = (Path(__file__).resolve().parents[1] / "tests" / "x86-qemu-init.c").read_text(encoding="utf-8")
+if "task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_runner:
+    raise SystemExit("FAIL CP081 x86_64 runner does not require its task-free marker")
+if "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_init:
+    raise SystemExit("FAIL CP081 x86_64 init does not publish the task-free marker")
 print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 17 owned hooks and TASK_STORAGE custody")
+
+print("PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring")

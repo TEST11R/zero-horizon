@@ -1,0 +1,11 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh029-production-bpf-command/Image
+f664508abcb104b2029c8f047b8182fcc65971795159ac6b2d7a0bdeb16c64ea  /data/gpt-zero/zero-horizon-cp081/zero-core/bin/arcum-bpf-command-policy-guest
+60c3d9173be6b6cefae4b18e012cd27fadb3b8ed0114959c3b829292072323fe  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-1/initramfs.cpio.gz
+4b592b286b9670117e4a8c37c315f31649f77a2983ee247b55f6c58f61e9e744  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-1/serial.log
+2121ed167a093e9cb48c4ba2851b77402097a8f776acf40c64eb1da0018b0945  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-1/serial.log.gz
+620be0d7afd949f481077136241dbc50b55b1533a8df08fd1b3b9861408cbc05  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-2/initramfs.cpio.gz
+05de190992e2acec561875f95534dd308f9441447a7904a2d188f5ea6b9d05f6  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-2/serial.log
+e0dee41cf2a79d7115820f7b7253d0d9648f65bd93b9d3bd3ab7b75549ac2af4  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-2/serial.log.gz
+e459d74899d876d4be645522adfd54baf4e9ec7646a4cb7b9153e6aae75dad99  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-3/initramfs.cpio.gz
+e129e2fc8badf2779361bb10662fe70ff976e72ed5695f15b65659f3896cca3b  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-3/serial.log
+9d9c86d9e011a2ac9eda9f362892ef10004718a6b8c76c4189022d7124426986  /tmp/cp081-task-free-cleanup-aarch64-final/task-free-cleanup-run-3/serial.log.gz

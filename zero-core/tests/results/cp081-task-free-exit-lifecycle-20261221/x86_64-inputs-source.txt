@@ -1,0 +1,10 @@
+ef9494908532987be2e4089ea53cc3ab754e2f42fd2f079a7f265a7df551e128  /tmp/zh044-kernel-deb/extracted/boot/vmlinuz-6.17.0-42-generic
+47120ed8648c98096630b71cc88b206d0c775625158e3dfef13ebe1e44c08541  /data/gpt-zero/zero-horizon-cp081/zero-core/bin-x86/arcum-bpf-command-policy-guest
+ef2b2babdf906a1b67000bf9f6123dd45b1d862a7634047f2eb57c1b75b40aa5  /tmp/cp081-x86-task-free-final/.x86-qemu.PwrfvD/root/init
+64d32d1a9c56720aaf40ce900b6243506457f3d39edb5214780952fb3f778534  /tmp/cp081-x86-task-free-final/.x86-qemu.PwrfvD/initramfs.cpio.gz
+fc3aea47987712376893d5a81fb8897f09c0c7fd83c618ceb6fef551ca40016f  /tmp/cp081-x86-task-free-final/task-free-cleanup-run-1.serial.log
+fca5ad4d1e257550659711c484656e7c4f1a6344ab840d8c306b7c7279ee1aa4  /tmp/cp081-x86-task-free-final/task-free-cleanup-run-1.serial.log.gz
+ad950ddc0f8ab507d40ab10d1c7b6bfeaa4ac2465bde6733211fc3b3da1762ed  /tmp/cp081-x86-task-free-final/task-free-cleanup-run-2.serial.log
+f65aa34bf53895d0ef6c23b6a9cc5a825d79b98bef92e87bb9d9665d1808b617  /tmp/cp081-x86-task-free-final/task-free-cleanup-run-2.serial.log.gz
+862dff405808e0215c6d760f790a86a1b9ddaf3e044faf4970243250c9edf01e  /tmp/cp081-x86-task-free-final/task-free-cleanup-run-3.serial.log
+ad42ece37ae7364ad8cc757c142ba04647a5c9a3c45d0bee566543ab022b5a1c  /tmp/cp081-x86-task-free-final/task-free-cleanup-run-3.serial.log.gz

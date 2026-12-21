@@ -1267,3 +1267,12 @@ The seccomp blindfold separately denies unshare(2) and setns(2). Both architectu
 The Guardian-backed production guest acceptance checks the arming owner, Guardian, and one pre-existing foreign process for unshare/setns denial; then checks legacy clone, all eight clone3 namespace flags, all seven CLONE_NEWUSER pairings, and an ordinary-fork positive control from an enrolled supervisor whose spawn budget remains available. The full matrix passed 3/3 fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots and 3/3 fresh x86_64 Ubuntu 6.17.0-42 QEMU TCG boots. Evidence and SHA256SUMS are under zero-core/tests/results/cp080-namespace-transition-denial-20261221/.
 
 This closes the tested namespace-transition paths in those guest configurations only. It does not establish native hardware/KVM/Firecracker/jailer qualification, hostile outer-host/provider-root containment, host reboot/power-loss anti-rollback, broad kernel/distro compatibility, or independent kernel/BPF/LSM review. ZH-015 remains PARTIAL.
+
+
+## CP-081 implementation note — exact final-task identity retirement
+
+The production implementation now has a bounded BPF hash index keyed by the exact task PID/TID plus start_time, with the stable inventory slot as its value. Successful sched_process_fork publication updates the fixed inventory slot and then the identity index before releasing the in-flight admission reservation. Both maps are pinned, and the identity index is frozen against userspace mutation before ARM.
+
+The task_free path uses this independent identity index because TASK_STORAGE lifetime is not assumed to extend through final task release. It verifies the inventory entry's PID, workload role and start_time, preserves reaper progress while it is INFLIGHT or explicitly test-held, resets eligible progress before freeing the slot, and removes the exact identity entry. Missing identity, lookup failure or failed map mutation does not authorize clearing a potentially live or reused slot. Failed-fork completion remains on the pending-ticket path and releases one reservation only.
+
+CP-081 guest qualification passed 3/3 fresh AArch64 and 3/3 fresh x86_64 QEMU TCG boots. The stress fixture covered one pthread TID, 16 sequential exits, 16 high-fan-in exits, one active sibling, and normal group reaping. This validates the named successful-workload retirement cases; it does not establish all reaper races, supervisor-slot retirement, reboot recovery or native hardware security.

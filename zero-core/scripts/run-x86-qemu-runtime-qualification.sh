@@ -13,6 +13,8 @@ zero_core=$(CDPATH= cd -- "$here/.." && pwd)
 qemu=qemu-system-x86_64
 cc=x86_64-linux-gnu-gcc
 runs=3
+modes="full-seal-init arm-success task-free-cleanup"
+if printenv X86_QEMU_MODES >/dev/null 2>&1; then modes=$(printenv X86_QEMU_MODES); fi
 if printenv QEMU_SYSTEM_X86_64 >/dev/null 2>&1; then qemu=$(printenv QEMU_SYSTEM_X86_64); fi
 if printenv X86_CC >/dev/null 2>&1; then cc=$(printenv X86_CC); fi
 if printenv E2E_RUNS >/dev/null 2>&1; then runs=$(printenv E2E_RUNS); fi
@@ -43,10 +45,11 @@ chmod 0755 "$tmp/root/init" "$tmp/root/arcum-bpf-command-policy-guest"
 sha256sum "$kernel" "$zero_core/bin-x86/arcum-bpf-command-policy-guest" \
     "$tmp/root/init" "$tmp/initramfs.cpio.gz" > "$out/input-sha256.txt"
 
-for mode in full-seal-init arm-success; do
+for mode in $modes; do
     case "$mode" in
         full-seal-init) marker=ZH044_X86_64_FULL_SEAL_INIT_PASS; init_arg=--full-seal-init ;;
         arm-success) marker=ZH044_X86_64_TASK_STORAGE_ARM_PASS; init_arg=--arm-success ;;
+        task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS; init_arg=--task-free-cleanup ;;
     esac
     for run in $(seq 1 "$runs"); do
         log="$out/$mode-run-$run.serial.log"
