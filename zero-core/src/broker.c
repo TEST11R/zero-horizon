@@ -1175,8 +1175,27 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
                 strerror(errno));
         return -1;
     }
-    fprintf(stderr, "arcum-broker: recovery journal ARMED generation=%llu\n",
-            (unsigned long long)g_recovery_generation);
+    /* The append path fsyncs the journal and its parent when first created.
+     * Re-open and validate the durable chain before reporting the session
+     * armed; a write success alone is not a sufficient recovery checkpoint. */
+    struct arcum_seal_recovery_status armed_status;
+    if (arcum_seal_recovery_read(g_runtime, &armed_status) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal ARMED readback I/O/validation failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (armed_status.state != ARCUM_RECOVERY_ARMED ||
+        armed_status.generation != g_recovery_generation ||
+        armed_status.sequence == 0) {
+        errno = EKEYREJECTED;
+        fprintf(stderr, "arcum-broker: recovery journal ARMED readback mismatch: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-broker: recovery journal ARMED generation=%llu sequence=%llu readback=verified\n",
+            (unsigned long long)armed_status.generation,
+            (unsigned long long)armed_status.sequence);
     g_supervisor_subject_pid_tgid = ch->supervisor_pid_tgid;
     g_sealed = 1;
     g_seccomp = 1;

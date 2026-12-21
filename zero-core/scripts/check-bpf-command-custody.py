@@ -306,6 +306,8 @@ if "g_supervisor_authority.highest_generation + 1" not in broker:
     raise SystemExit("FAIL broker lease generation is not monotonic")
 # CP036: verify concurrent shared-budget coverage across fork/vfork/clone3.
 guest = (Path(__file__).resolve().parents[1] / "tests" / "guest-bpf-command-policy.c").read_text(encoding="utf-8")
+pidfd_test = (Path(__file__).resolve().parents[1] / "tests" / "pidfd-liveness-test.c").read_text(encoding="utf-8")
+broker = (Path(__file__).resolve().parents[1] / "src" / "broker.c").read_text(encoding="utf-8")
 for required in (
     "#include <linux/sched.h>",
     "#define SYS_clone3 435",
@@ -378,7 +380,7 @@ for required in (
     "auth-unlock",
     "ZH038_OWNER_BROKER_RECOVERY_E2E_PASS",
     "ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS",
-    "BPF LSM hooks loaded and pinned (15 links)",
+    "BPF hooks loaded and pinned (17 links)",
     "enforcing profile verified",
     "filesystem restricted",
     "E2E_RUNS",
@@ -1109,7 +1111,19 @@ for required in (
     "CP073_REAP_TEST_HOLD 8U",
     "arcum_seal_revoke_group_now(handoff.generation, &reap)",
     "ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS",
+    "static int pidfd_alive(int pidfd)",
+    "poll(&descriptor, 1, 0)",
+    "arcum_seal_test_pidfd_alive",
+    "PASS pidfd liveness: poll detects live/exited tasks without signal-0",
+    "ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS",
+    "owner session lease revoked on channel close",
+    "state=HALTED",
+    "key_held=0",
+    "recovery journal ARMED generation=1 sequence=3 readback=verified",
+    "recovery journal ARMED generation=2 sequence=7 readback=verified",
+    "arcum_seal_recovery_read(g_runtime, &armed_status)",
+    "armed_status.state != ARCUM_RECOVERY_ARMED",
 ):
-    if required not in seal and required not in guest and required not in runner and required not in admission_runner:
-        raise SystemExit(f"FAIL CP067–CP073 security regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, 17 owned hooks and TASK_STORAGE custody")
+    if required not in seal and required not in guest and required not in runner and required not in admission_runner and required not in pidfd_test and required not in broker:
+        raise SystemExit(f"FAIL CP067–CP074 security/recovery regression missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, 17 owned hooks and TASK_STORAGE custody")

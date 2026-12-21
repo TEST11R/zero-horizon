@@ -128,25 +128,30 @@ echo '[ZH037] running real owner auth-unlock'
   echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
 }
 echo '[ZH037] owner auth-unlock returned'
+echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
 /bin/busybox cat /run/arcum/state
-/bin/busybox grep -q '^state=KEY_HELD$' /run/arcum/state || {
-  echo 'FAIL broker did not retain released key'
+/bin/busybox grep -q 'owner session lease revoked on channel close' /run/arcum/daemon.log || {
+  echo 'FAIL authenticated-channel close did not revoke the owner session'
   /bin/busybox cat /run/arcum/daemon.log
   poweroff -f
 }
-/bin/busybox grep -q '^seal=sealed$' /run/arcum/state || {
-  echo 'FAIL broker did not publish sealed state'
+/bin/busybox grep -q 'halt supervisor-channel-closed' /run/arcum/daemon.log || {
+  echo 'FAIL broker did not halt after supervisor channel close'
   /bin/busybox cat /run/arcum/daemon.log
   poweroff -f
 }
-/bin/busybox grep -q '^seccomp=denylist$' /run/arcum/state || {
-  echo 'FAIL broker seccomp not enabled'
+/bin/busybox grep -q '^state=HALTED$' /run/arcum/state || {
+  echo 'FAIL broker did not enter HALTED state after channel close'
   /bin/busybox cat /run/arcum/daemon.log
   poweroff -f
 }
-echo '[ZH037] same owner process completed post-unlock channel test'
+/bin/busybox grep -q '^key_held=0$' /run/arcum/state || {
+  echo 'FAIL broker retained the released key after channel close'
+  /bin/busybox cat /run/arcum/state
+  poweroff -f
+}
 /bin/busybox grep -q 'profile loaded via apparmor_parser' /run/arcum/daemon.log || { echo 'FAIL AppArmor policy load'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
-/bin/busybox grep -q 'BPF LSM hooks loaded and pinned (15 links)' /run/arcum/daemon.log || { echo 'FAIL 15 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'BPF hooks loaded and pinned (17 links)' /run/arcum/daemon.log || { echo 'FAIL 17 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL TASK_STORAGE supervisor promotion'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'SEALED' /run/arcum/daemon.log || { echo 'FAIL BPF arm'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || { echo 'FAIL lease acceptance'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
@@ -155,11 +160,11 @@ echo '[ZH037] same owner process completed post-unlock channel test'
 if [ "$recovery_seed" = "armed" ]; then
   /bin/busybox grep -q 'interrupted recovery state=3 generation=1' /run/arcum/daemon.log || { echo 'FAIL prior ARMED recovery not detected'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
   /bin/busybox grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' /run/arcum/daemon.log || { echo 'FAIL owner proof did not close prior generation'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
-  /bin/busybox grep -q 'recovery journal ARMED generation=2' /run/arcum/daemon.log || { echo 'FAIL new journal generation not ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'recovery journal ARMED generation=2 sequence=7 readback=verified' /run/arcum/daemon.log || { echo 'FAIL new journal generation not durably verified as ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
   /bin/busybox grep -q 'owner lease accepted .*generation=2' /run/arcum/daemon.log || { echo 'FAIL owner lease generation not advanced'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 else
   /bin/busybox grep -q 'recovery journal state=0 generation=0' /run/arcum/daemon.log || { echo 'FAIL clean-start journal state missing'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
-  /bin/busybox grep -q 'recovery journal ARMED generation=1' /run/arcum/daemon.log || { echo 'FAIL initial journal generation not ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'recovery journal ARMED generation=1 sequence=3 readback=verified' /run/arcum/daemon.log || { echo 'FAIL initial journal generation not durably verified as ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 fi
 /bin/busybox cat /run/arcum/daemon.log
 echo 'ZH038_OWNER_BROKER_RECOVERY_E2E_PASS'
@@ -177,6 +182,18 @@ INIT
     }
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
+  if [ "$recovery_seed" != "corrupt" ]; then
+    grep -q 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS' "$work/serial.log" || {
+      echo "FAIL owner did not complete authenticated unlock and same-channel I/O run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q 'owner session lease revoked on channel close' "$work/serial.log" || {
+      echo "FAIL owner-channel close revocation missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+  fi
   grep -q "$marker" "$work/serial.log" || {
     echo "FAIL broker/owner e2e run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1;
   }

@@ -313,6 +313,15 @@ test-portable: test-measured-exec
 test-measured-exec: $(BIN)/arcum-measured-exec-test
 	$(BIN)/arcum-measured-exec-test
 
+$(BIN)/arcum-pidfd-liveness-test: tests/pidfd-liveness-test.c src/seal.c src/measured_exec.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -Isrc -static -o $@ tests/pidfd-liveness-test.c src/seal.c src/measured_exec.c src/util.c
+
+.PHONY: test-pidfd-liveness
+all: $(BIN)/arcum-pidfd-liveness-test
+test-portable: test-pidfd-liveness
+test-pidfd-liveness: $(BIN)/arcum-pidfd-liveness-test
+	$(BIN)/arcum-pidfd-liveness-test
+
 $(BIN)/arcum-seal-recovery-test: tests/seal-recovery-test.c src/seal_recovery.c src/seal_recovery.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/seal-recovery-test.c src/seal_recovery.c
 

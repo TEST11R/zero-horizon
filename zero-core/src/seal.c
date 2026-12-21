@@ -482,15 +482,45 @@ static int pidfd_read_target(int pidfd, pid_t *pid_out) {
     errno = EINVAL;
     return -1;
 }
+/* A pidfd is directly pollable. Do not use pidfd_send_signal(0) here:
+ * liveness checks must not depend on AppArmor signal permissions and must
+ * continue to work after the Guardian's signal-0 seccomp blindfold. */
 static int pidfd_alive(int pidfd) {
-#if defined(SYS_pidfd_send_signal)
-    return syscall(SYS_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 ? 0 : -1;
-#elif defined(__NR_pidfd_send_signal)
-    return syscall(__NR_pidfd_send_signal, pidfd, 0, NULL, 0) == 0 ? 0 : -1;
-#else
-    (void)pidfd; errno = ENOSYS; return -1;
-#endif
+    if (pidfd < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    struct pollfd descriptor = {
+        .fd = pidfd,
+        .events = POLLIN,
+        .revents = 0,
+    };
+    int rc;
+    do {
+        rc = poll(&descriptor, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0)
+        return -1;
+    if (rc == 0)
+        return 0;
+    if (descriptor.revents & POLLNVAL) {
+        errno = EBADF;
+        return -1;
+    }
+    if (descriptor.revents & POLLIN) {
+        errno = ESRCH;
+        return -1;
+    }
+    /* HUP/ERR or unknown readiness is not proof that the referenced task exited. */
+    errno = EIO;
+    return -1;
 }
+#ifdef ARCUM_LINK_TESTING
+int arcum_seal_test_pidfd_alive(int pidfd) {
+    return pidfd_alive(pidfd);
+}
+#endif
+
 static int pidfd_open_target(pid_t pid) {
 #if defined(SYS_pidfd_open)
     return (int)syscall(SYS_pidfd_open, pid, 0);
@@ -5430,8 +5460,8 @@ int arcum_seal_arm(void) {
             return -1;
         }
     }
-    /* Verify every enrolled member before installing seccomp blindfolds:
-     * the owner still needs pidfd_send_signal(0) for this preflight. */
+    /* Verify every enrolled member before installing seccomp blindfolds.
+     * pidfd_alive uses poll readiness, not a signal-0 permission check. */
     for (size_t i = 0; i < g_protected_count; i++) {
         uint32_t pid_key = (uint32_t)g_protected_pids[i];
         pid_val = 0;
