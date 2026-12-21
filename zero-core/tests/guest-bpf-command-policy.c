@@ -3293,15 +3293,17 @@ struct guardian_failover_result {
     pid_t workload;
     pid_t primary;
     pid_t standby;
+    uint64_t expiry;
 };
 
 static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_state,
-                                                        int crash_primary) {
+                                                        int guardian_crash_mode) {
     uint32_t progress_seed_state = seed_progress_state & 3U;
     int target_exiting = (seed_progress_state & CP067_REAP_TEST_TARGET_EXITING) != 0;
     int results[2] = {-1, -1};
+    int probe[2] = {-1, -1};
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 ||
-        pipe(results) != 0) {
+        pipe(results) != 0 || pipe(probe) != 0) {
         perror("CP066 subreaper/results");
         return 1;
     }
@@ -3312,6 +3314,7 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
     }
     if (owner == 0) {
         close(results[0]);
+        close(probe[1]);
         int gate[2] = {-1, -1}, ready[2] = {-1, -1};
         int primary_socket = -1, standby_socket = -1;
         int primary_pidfd = -1, standby_pidfd = -1, owner_pidfd = -1;
@@ -3341,7 +3344,8 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             do { n = read(gate[0], &reap_mode, 1); }
             while (n < 0 && errno == EINTR);
             close(gate[0]);
-            if (n != 1 || (reap_mode != 'r' && reap_mode != 'n'))
+            if (n != 1 || (reap_mode != 'r' && reap_mode != 'n' &&
+                           reap_mode != 'f'))
                 _exit(120);
             if (reap_mode == 'r')
                 signal(SIGCHLD, SIG_IGN);
@@ -3349,14 +3353,36 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             if (workload < 0) _exit(121);
             if (workload == 0) {
                 close(ready[1]);
+                close(probe[0]);
+                close(results[1]);
                 for (;;) pause();
             }
             do { n = write(ready[1], &workload, sizeof workload); }
             while (n < 0 && errno == EINTR);
             close(ready[1]);
             if (n != (ssize_t)sizeof workload) _exit(122);
+            if (reap_mode == 'f') {
+                char trigger = 0;
+                do { n = read(probe[0], &trigger, 1); }
+                while (n < 0 && errno == EINTR);
+                if (n != 1 || trigger != 'P') _exit(125);
+                errno = 0;
+                pid_t late_child = fork();
+                int late_errno = late_child < 0 ? errno : 0;
+                if (late_child >= 0) {
+                    (void)kill(late_child, SIGKILL);
+                    (void)waitpid(late_child, NULL, 0);
+                }
+                int workload_status = 0;
+                pid_t workload_wait = waitpid(workload, &workload_status, WNOHANG);
+                int report_values[2] = {late_errno, (int)workload_wait};
+                do { n = write(results[1], report_values, sizeof report_values); }
+                while (n < 0 && errno == EINTR);
+                if (n != (ssize_t)sizeof report_values) _exit(126);
+            }
             for (;;) pause();
         }
+        close(probe[0]);
         int supervisor_pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
         if (supervisor_pidfd < 0 ||
             arcum_seal_add_pidfd(supervisor_pidfd) != 0) {
@@ -3390,7 +3416,8 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
         do { n = write(gate[1], &expiry, sizeof expiry); }
         while (n < 0 && errno == EINTR);
         if (n != (ssize_t)sizeof expiry) goto fail;
-        char reap_mode = (progress_seed_state == 1U && target_exiting) ? 'r' : 'n';
+        char reap_mode = guardian_crash_mode == 2 ? 'f' :
+                         ((progress_seed_state == 1U && target_exiting) ? 'r' : 'n');
         do { n = write(gate[1], &reap_mode, 1); }
         while (n < 0 && errno == EINTR);
         if (n != 1) goto fail;
@@ -3538,8 +3565,8 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             goto fail;
         }
         puts("PASS CP066 broker owner cannot kill either Guardian by PID or pidfd");
-        char standby_mode = crash_primary ? 'S' : 'X';
-        char primary_mode = crash_primary ? 'X' : 'Q';
+        char standby_mode = guardian_crash_mode == 1 ? 'S' : 'X';
+        char primary_mode = guardian_crash_mode == 0 ? 'Q' : 'X';
         do { n = send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL); }
         while (n < 0 && errno == EINTR);
         if (n != 1) goto fail;
@@ -3553,6 +3580,7 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             .workload = workload,
             .primary = primary,
             .standby = standby,
+            .expiry = expiry,
         };
         do { n = write(results[1], &report, sizeof report); }
         while (n < 0 && errno == EINTR);
@@ -3586,18 +3614,20 @@ fail:
     ssize_t got;
     do { got = read(results[0], &report, sizeof report); }
     while (got < 0 && errno == EINTR);
-    close(results[0]);
+    close(probe[0]);
     int status = 0;
     if (got != (ssize_t)sizeof report ||
         waitpid(owner, &status, 0) != owner ||
         !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "FAIL CP066 owner setup status=%d errno=%d\n", status, errno);
+        if (probe[1] >= 0) close(probe[1]);
+        close(results[0]);
         return 1;
     }
     puts("PASS CP066 both Guardians registered in frozen slots before ARM");
 
     pid_t waited;
-    if (crash_primary) {
+    if (guardian_crash_mode == 1) {
         do { waited = waitpid(report.primary, &status, 0); }
         while (waited < 0 && errno == EINTR);
         if (waited != report.primary || !WIFSIGNALED(status) ||
@@ -3615,6 +3645,67 @@ fail:
                     status, errno);
             return 1;
         }
+    } else if (guardian_crash_mode == 2) {
+        do { waited = waitpid(report.standby, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != report.standby || !WIFSIGNALED(status) ||
+            WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL CP069 standby Guardian did not self-crash status=%d\n", status);
+            return 1;
+        }
+        do { waited = waitpid(report.primary, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != report.primary || !WIFSIGNALED(status) ||
+            WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL CP069 primary Guardian did not self-crash status=%d\n", status);
+            return 1;
+        }
+        puts("PASS CP069 both Guardians self-crashed after ARM");
+        struct timespec now;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 1;
+        uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                          (uint64_t)now.tv_nsec;
+        if (now_ns < report.expiry) {
+            uint64_t remaining = report.expiry - now_ns;
+            struct timespec pause = {
+                .tv_sec = (time_t)(remaining / UINT64_C(1000000000)),
+                .tv_nsec = (long)(remaining % UINT64_C(1000000000)),
+            };
+            while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+        }
+        char trigger = 'P';
+        do { waited = (pid_t)write(probe[1], &trigger, 1); }
+        while (waited < 0 && errno == EINTR);
+        close(probe[1]); probe[1] = -1;
+        if (waited != 1) {
+            perror("CP069 late supervisor admission trigger");
+            return 1;
+        }
+        int report_values[2] = {0, -1};
+        ssize_t late_n;
+        do { late_n = read(results[0], report_values, sizeof report_values); }
+        while (late_n < 0 && errno == EINTR);
+        if (late_n != (ssize_t)sizeof report_values || report_values[0] != EPERM) {
+            fprintf(stderr, "FAIL CP069 expired supervisor fork was not denied errno=%d read=%zd\n",
+                    report_values[0], late_n);
+            return 1;
+        }
+        if (report_values[1] != 0) {
+            fprintf(stderr, "FAIL CP069 supervisor did not observe existing workload alive waitpid=%d\n",
+                    report_values[1]);
+            return 1;
+        }
+        int supervisor_state = 0;
+        waited = waitpid(report.supervisor, &supervisor_state, WNOHANG);
+        if (waited != 0) {
+            fprintf(stderr, "FAIL CP069 supervisor did not remain alive after lease expiry wait=%d status=%d errno=%d\n",
+                    waited, supervisor_state, errno);
+            return 1;
+        }
+        puts("PASS CP069 expired supervisor fork denied with EPERM while existing workload remained alive");
+        puts("ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS");
+        close(results[0]);
+        return 0;
     } else {
         do { waited = waitpid(report.standby, &status, 0); }
         while (waited < 0 && errno == EINTR);
@@ -3635,6 +3726,8 @@ fail:
         }
     }
 
+    close(probe[1]); probe[1] = -1;
+    close(results[0]);
     do { waited = waitpid(report.supervisor, &status, 0); }
     while (waited < 0 && errno == EINTR);
     if (waited != report.supervisor || !WIFSIGNALED(status) ||
@@ -3653,19 +3746,19 @@ fail:
             return 1;
         }
     }
-    if (crash_primary)
+    if (guardian_crash_mode == 1)
         puts("PASS CP066 standby Guardian detected primary pidfd death and reaped both protected members");
     else {
         puts("PASS CP068 primary Guardian reaped both protected members after standby loss");
         puts("ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS");
     }
-    if (crash_primary && progress_seed_state == CP067_REAP_PROGRESS_ACCEPTED)
+    if (guardian_crash_mode == 1 && progress_seed_state == CP067_REAP_PROGRESS_ACCEPTED)
         puts("ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS");
-    else if (crash_primary && progress_seed_state == 1U && target_exiting)
+    else if (guardian_crash_mode == 1 && progress_seed_state == 1U && target_exiting)
         puts("ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS");
-    else if (crash_primary && progress_seed_state == 1U)
+    else if (guardian_crash_mode == 1 && progress_seed_state == 1U)
         puts("ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS");
-    else if (crash_primary)
+    else if (guardian_crash_mode == 1)
         puts("ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS");
     return 0;
 }
@@ -3687,6 +3780,8 @@ int main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-failover") == 0)
         return guardian_primary_crash_failover_guest_test(0, 1);
+    if (argc > 1 && strcmp(argv[1], "--guardian-both-crash-expiry-failclosed") == 0)
+        return guardian_primary_crash_failover_guest_test(0, 2);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-partial-progress") == 0)
         return guardian_primary_crash_failover_guest_test(CP067_REAP_PROGRESS_ACCEPTED | CP067_REAP_TEST_TARGET_EXITING, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-inflight-progress") == 0)

@@ -45,6 +45,7 @@ for mode in $modes; do
         guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS ;;
         guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS ;;
         guardian-standby-crash-primary-active) marker=ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS ;;
+        guardian-both-crash-expiry-failclosed) marker=ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -351,6 +352,23 @@ INIT
             }
             grep -q 'ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS' "$work/serial.log" || {
                 echo "FAIL CP068 standby-loss completion marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-both-crash-expiry-failclosed" ]; then
+            grep -q 'PASS CP069 both Guardians self-crashed after ARM' "$work/serial.log" || {
+                echo "FAIL CP069 both Guardians did not self-crash after ARM run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP069 expired supervisor fork denied with EPERM while existing workload remained alive' "$work/serial.log" || {
+                echo "FAIL CP069 expired lease did not deny new supervisor admission while preserving existing workload run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS' "$work/serial.log" || {
+                echo "FAIL CP069 dual-Guardian-loss marker missing run $run" >&2
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }

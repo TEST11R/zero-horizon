@@ -1063,7 +1063,13 @@ for required in (
     "ZH068_PRIMARY_REAPER_AFTER_STANDBY_LOSS_PASS",
     "ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS",
     "arcum-guardian: revoke complete reason=owner-dead matched=2 signaled=2 failed=0",
+    "guardian-both-crash-expiry-failclosed",
+    "guardian_primary_crash_failover_guest_test(0, 2)",
+    "reap_mode == 'f'",
+    "ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS",
+    "report_values[0] != EPERM",
+    "workload_wait = waitpid(workload, &workload_status, WNOHANG)",
 ):
     if required not in guest and required not in admission_runner:
-        raise SystemExit(f"FAIL CP067 partial-progress regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, 17 owned hooks and TASK_STORAGE custody")
+        raise SystemExit(f"FAIL CP067–CP069 Guardian regression missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, 17 owned hooks and TASK_STORAGE custody")

@@ -1,0 +1,13 @@
+ZH-CP-069 — simultaneous dual-Guardian loss / fixed-lease admission fail-closed
+Date: 2026-12-21
+Repository: TEST11R/zero-horizon
+Branch: work/cp069-dual-guardian-loss
+Parent CP-068 evidence checkpoint: f1dbfeaf4ca0db1a7055e74a4e90f7e57798a4f9
+Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
+Guest rootfs source: /tmp/cp067-rootfs-template
+Runner: zero-core/scripts/run-production-bpf-guest.sh
+QEMU: qemu-system-aarch64; virt/gic-v3; cortex-a72; 2 vCPU; 1024 MiB; TCG
+Fresh-boot matrix: guardian-both-crash-expiry-failclosed, 3/3 passed.
+Every run: both Guardians registered before ARM; broker-owner kill and pidfd-send-signal denied; both Guardians self-crashed and were wait-reaped; fixed 12-second test lease expired; supervisor's new fork denied with EPERM; supervisor remained alive; supervisor observed its existing workload alive using waitpid(WNOHANG); guest exit status 0.
+Validation: make all PASS; make test-portable PASS; BPF custody checker PASS; checker Python compilation PASS; guest runner shell syntax PASS; git diff --check PASS.
+Boundary: this is fail-closed admission only. With both Guardians gone, no reaper remains to terminate already-running protected members. Recovery after dual-Guardian loss remains open.

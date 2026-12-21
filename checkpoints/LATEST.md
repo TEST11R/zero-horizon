@@ -1,39 +1,32 @@
-# Zero-Horizon Checkpoint — ZH-CP-068
+# Zero-Horizon Checkpoint — ZH-CP-069
 
 Date: 2026-12-21
-Active engineering branch: work/cp068-guardian-standby-loss
-Parent CP-067 evidence checkpoint: 38c3691b207b7bcc8d38eb701b64dbe0fb4a641d
-Engineering commit: 7b116fa1a00230a6e3f4ed9bf7aaefa6254a6798.
+Active engineering branch: work/cp069-dual-guardian-loss
+Parent CP-068 evidence checkpoint: f1dbfeaf4ca0db1a7055e74a4e90f7e57798a4f9
+Engineering commit: pending final commit.
 
 ## Result
 
-CP-068 adds a dual-Guardian standby-loss test. After both Guardians are registered and the group is armed, the standby Guardian self-crashes while the primary remains active. The broker owner then exits. The primary detects owner death, closes admission, performs the bounded group revoke and reaps the protected supervisor and workload.
+CP-069 tests simultaneous loss of both Guardians after ARM. The supervisor and workload remain running. Once the fixed 12-second test lease expires, a new fork from the supervisor is denied with EPERM. The supervisor confirms from inside its own process that the pre-existing workload remains alive.
 
 ## Validation
 
 Fresh AArch64 QEMU TCG: 3 independent boots, 3/3 passed.
 
-Every run:
+Each run:
 - both Guardian identities registered before ARM;
-- broker owner denied kill and pidfd-send-signal against both Guardians;
-- standby self-crashed and was wait-reaped;
-- primary remained active and detected owner death;
-- admission drain closed;
-- bounded iterator callbacks: 258;
-- exact matches: 2;
-- accepted signals: 2;
-- failed signals: 0;
-- supervisor and workload wait-reaped;
+- broker-owner PID and pidfd kill attempts denied;
+- both Guardians self-crashed and were wait-reaped;
+- post-expiry supervisor fork denied with EPERM;
+- existing workload remained alive as observed by its supervisor;
 - guest exit status: 0.
 
-Full build, portable tests, BPF custody checker, Python/shell syntax and diff checks passed.
+The CP-069 runner mode and source-custody checker include required assertions. Full make all and make test-portable passed; BPF custody checker, Python compilation, guest-runner shell syntax and git diff checks passed.
 
-Evidence: zero-core/tests/results/cp068-standby-crash-primary-active-20261221/final/
+Evidence: zero-core/tests/results/cp069-dual-guardian-loss-20261221/final/
 
 ## Remaining boundaries
 
-Simultaneous loss of both Guardians and recovery after both Guardians disappear remain unqualified. Guardian restart/re-enrollment and durable reconstruction of Guardian identity/map/link custody remain open. CP-067's actual primary death between a real signal helper return and the ACCEPTED progress write remains open. Host/provider anti-rollback and the signed-owner-channel production broker e2e with production AppArmor/Landlock remain open.
+This is fail-closed admission, not automatic teardown. With both Guardians gone, no reaper remains to terminate already-running members. Recovery after dual-Guardian loss, Guardian restart/re-enrollment, durable Guardian identity/map/link custody and anti-rollback remain open. CP-067's real mid-reaper interruption window remains open. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked. No deployment or main/integration merge occurred.
 
-ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked. No deployment or main/integration merge occurred.
-
-History: checkpoints/history/ZH-CP-068-2026-12-21.md
+History: checkpoints/history/ZH-CP-069-2026-12-21.md
