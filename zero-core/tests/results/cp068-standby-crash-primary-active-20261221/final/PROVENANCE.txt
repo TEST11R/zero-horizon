@@ -3,6 +3,7 @@ Date: 2026-12-21
 Repository: TEST11R/zero-horizon
 Branch: work/cp068-guardian-standby-loss
 Parent: CP-067 evidence checkpoint 38c3691b207b7bcc8d38eb701b64dbe0fb4a641d
+Engineering commit: 7b116fa1a00230a6e3f4ed9bf7aaefa6254a6798
 Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
 Guest rootfs source: /tmp/cp067-rootfs-template
 Runner: zero-core/scripts/run-production-bpf-guest.sh
