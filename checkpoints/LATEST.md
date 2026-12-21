@@ -4,6 +4,7 @@ Date: 2026-12-21
 Active engineering branch: work/cp073-mid-reaper-interruption
 Parent CP-072 evidence: 202ff486de4a2f003cd6798fa9e923dfe3f02efa
 Engineering commit: 4fbd2f643c1afdc5361226c42f5e4c76b55cc44b
+Final cleanup commit: 13e23c78990394ca4e3c2838de207f16d9aa57a5 (unused instruction-label metadata only; no BPF instruction change)
 
 ## Result
 
