@@ -768,6 +768,21 @@ int arcum_seal_test_guardian_reenrollment_denied(
         return -1;
     return 0;
 }
+
+int arcum_seal_test_guardian_slot_empty(uint32_t slot) {
+    if (slot == 0 || slot > SEAL_GUARDIAN_MAX || g_owner_tid_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t identity = UINT64_MAX;
+    if (bpf_map_lookup(g_owner_tid_fd, &slot, &identity) != 0)
+        return -1;
+    if (identity != 0) {
+        errno = EBUSY;
+        return -1;
+    }
+    return 0;
+}
 #endif
 
 #ifdef ARCUM_LINK_TESTING
@@ -3834,6 +3849,92 @@ int arcum_seal_register_guardian_pidfd_slot(int pidfd,
 int arcum_seal_register_guardian_pidfd(int pidfd, uint64_t guardian_pid_tgid) {
     return arcum_seal_register_guardian_pidfd_slot(pidfd,
                                                    guardian_pid_tgid, 1);
+}
+
+/*
+ * Remove only the last registered Guardian, and only before ARM, after its
+ * pidfd proves the process is dead. This is a bounded pre-ARM replacement
+ * operation; it cannot revoke a live Guardian or mutate frozen identity maps.
+ * Map cleanup is retryable: ENOENT from an earlier partial attempt is benign,
+ * and the in-memory slot is cleared only after every map transition succeeds.
+ */
+int arcum_seal_unregister_guardian_pidfd_slot(uint32_t slot) {
+    uint64_t caller = 0;
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (slot == 0 || slot > SEAL_GUARDIAN_MAX ||
+        slot != g_guardian_count || g_guardian_pidfds[slot - 1] < 0 ||
+        g_guardian_pids[slot - 1] <= 0 ||
+        g_guardian_pid_tgids[slot - 1] == 0 ||
+        g_sealed_fd < 0 || g_owner_tid_fd < 0 || g_pids_fd < 0 ||
+        g_task_storage_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t sealed_key = 0;
+    uint32_t sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &sealed_key, &sealed) != 0)
+        return -1;
+    if (sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+
+    uint64_t current_identity = 0;
+    if (bpf_map_lookup(g_owner_tid_fd, &slot, &current_identity) != 0)
+        return -1;
+    if (current_identity != 0 &&
+        current_identity != g_guardian_pid_tgids[slot - 1]) {
+        errno = ESTALE;
+        return -1;
+    }
+    int retained_pidfd = g_guardian_pidfds[slot - 1];
+    struct pollfd guardian_exit = {
+        .fd = retained_pidfd,
+        .events = POLLIN,
+    };
+    int ready;
+    do { ready = poll(&guardian_exit, 1, 0); }
+    while (ready < 0 && errno == EINTR);
+    if (ready == 0) {
+        errno = EBUSY;
+        return -1;
+    }
+    if (ready < 0)
+        return -1;
+    if ((guardian_exit.revents & POLLIN) == 0) {
+        errno = EIO;
+        return -1;
+    }
+
+    pid_t guardian_pid = g_guardian_pids[slot - 1];
+    if (guardian_pid <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t pid_key = (uint32_t)guardian_pid;
+    uint64_t zero_identity = 0;
+    /* Revoke the identity first; later cleanup is idempotent and retryable. */
+    if (bpf_map_update(g_owner_tid_fd, &slot, &zero_identity, 0) != 0)
+        return -1;
+    if (bpf_map_delete(g_task_storage_fd, &retained_pidfd) != 0 &&
+        errno != ENOENT)
+        return -1;
+    if (bpf_map_delete(g_pids_fd, &pid_key) != 0 && errno != ENOENT)
+        return -1;
+
+    g_guardian_pids[slot - 1] = 0;
+    g_guardian_pid_tgids[slot - 1] = 0;
+    g_guardian_pidfds[slot - 1] = -1;
+    g_guardian_count--;
+    close(retained_pidfd);
+    fprintf(stderr,
+            "arcum-seal: removed dead pre-ARM Guardian slot=%u pid=%d; replacement allowed before ARM only\n",
+            slot, (int)guardian_pid);
+    return 0;
 }
 
 int arcum_seal_add_pid(pid_t pid) {

@@ -1,0 +1,8 @@
+a80374435686d79e1befdb7f924c388c09ca1e3b5e19da4475f959bd7550fa6e  ./PROVENANCE.txt
+5ea451d6d8fbb761c09293ae84314df8bbda4b371cb939c0fce1d7d6f1713378  ./input-sha256.txt
+55b75c1cf6e354ea17f6e7b71e163107cb00a48a2f0b0bf50cbe08b9e5f0bbd6  ./map-fd-custody-run-1/initramfs.cpio.gz
+0b85ffb4f89fb6869260f69287fc40183afc209bbe93664843fa1c61f45ac059  ./map-fd-custody-run-1/serial.log.gz
+0f28c5449f594016a32a5668c9912a723972a43656f56d1f5248f14b2076571a  ./map-fd-custody-run-2/initramfs.cpio.gz
+97a9f7ea28b87755071c1460353377d87b1fbc4ca371950d053ed5cac2e96145  ./map-fd-custody-run-2/serial.log.gz
+67226bca972427e29d8c120d9739f5c9059ddea24b47740dea426fe0cdd3e451  ./map-fd-custody-run-3/initramfs.cpio.gz
+16b56ef0e04877f43fbb94903111d8667e4357309567591bb98c6f83a03ab4dc  ./map-fd-custody-run-3/serial.log.gz

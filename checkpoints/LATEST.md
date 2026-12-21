@@ -1,32 +1,26 @@
-# Zero-Horizon Checkpoint — ZH-CP-071
+# Zero-Horizon Checkpoint — ZH-CP-072
 
 Date: 2026-12-21
-Active engineering branch: work/cp071-map-fd-custody
-Parent CP-070 evidence checkpoint: 3f54eeb64caaf7cab86a3191a62110833bb33f47
-Engineering commit: 936c78c61231fcb5b45551aed5c2f8b03f85bc96.
+Active engineering branch: work/cp072-prearm-guardian-replacement
+Parent CP-071 evidence checkpoint: 1b615bfa723cdd95cc5fd3c94ee7b8d1a57c7e1e
+Engineering commit: pending final commit.
 
 ## Result
 
-CP-071 adds a dedicated live-Guardian guest test for BPF map-FD custody. A foreign pre-existing process holds an original map FD and a duplicate created before ARM. After ARM, the owner transfers a third descriptor through SCM_RIGHTS. BPF map lookup through all three descriptors is denied with EPERM. Pinned-map BPF_OBJ_GET, BPF_OBJ_PIN and BPF_MAP_CREATE are also denied, while the owner retains legitimate map lookup.
+CP-072 adds controlled pre-ARM Guardian replacement. The owner may unregister only the last registered Guardian slot, and only after its pidfd proves the Guardian has died. A live Guardian is rejected with EBUSY. A dead Guardian's identity slot is zeroed, task-storage and PID inventory cleanup is performed idempotently, and the slot can be reused by a replacement Guardian. After ARM, unregister is rejected with EPERM.
 
-The runner's default smoke matrix now includes full-seal-init, map-fd-custody and guardian-lease-expiry, replacing the legacy arm-success mode that did not enroll a Guardian after the Guardian requirement was introduced.
+The guest test kills a pre-ARM Guardian, unregisters it, checks the slot is empty, registers a replacement in the same slot, attaches the replacement's descriptor handoff and arms. It then verifies post-ARM replacement lockout.
 
 ## Validation
 
-Fresh AArch64 QEMU TCG: 3 independent boots, 3/3 passed.
+Fresh AArch64 QEMU TCG: 3 independent boots, 3/3 passed. Live Guardian unregister returned EBUSY; pidfd POLLIN was observed before waitpid; dead pre-ARM Guardian cleanup and slot reuse succeeded; post-ARM unregister returned EPERM. CP-071 map-FD custody checks also passed in all three boots.
 
-- Guardian registered and attached before ARM.
-- Inherited, duplicated and SCM_RIGHTS-transferred map FDs all denied.
-- Pinned map rediscovery, new pin and map creation denied.
-- Owner lookup retained.
-- All guest exits: 0.
+Full make all and make test-portable passed. The CP056–CP072 source-custody checker, Python compilation, guest-runner shell syntax and git diff checks passed.
 
-Full make all and make test-portable passed; BPF custody checker, Python compilation, guest-runner shell syntax and git diff checks passed. Updated default smoke matrix passed 9/9 boots: full-seal-init 3/3, map-fd-custody 3/3 and guardian-lease-expiry 3/3.
-
-Evidence: zero-core/tests/results/cp071-map-fd-custody-20261221/final/
+Evidence: zero-core/tests/results/cp072-prearm-guardian-replacement-20261221/final/
 
 ## Remaining boundaries
 
-The test covers one representative BPF map and these descriptor routes; it does not exhaustively prove every map/link type or every kernel/provider privileged path. CP-067's actual mid-reaper interruption window remains open. Controlled Guardian restart/re-enrollment and durable identity/map/link reconstruction remain open. Simultaneous Guardian loss still leaves existing workloads without a reaper, although new admission is denied after lease expiry. Host/provider anti-rollback and the signed-owner-channel production broker e2e with production AppArmor/Landlock remain incomplete. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked. No deployment or main/integration merge occurred.
+CP-072 is pre-ARM replacement only. It does not recover Guardian authority after ARM or reconstruct Guardian identity/map/link custody across broker restart. Simultaneous Guardian loss still leaves existing workloads without a reaper, although new admission is denied after lease expiry. CP-067's actual mid-reaper interruption window remains open. Host/provider anti-rollback and the signed-owner-channel production broker e2e with production AppArmor/Landlock remain incomplete. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked. No deployment or main/integration merge occurred.
 
-History: checkpoints/history/ZH-CP-071-2026-12-21.md
+History: checkpoints/history/ZH-CP-072-2026-12-21.md

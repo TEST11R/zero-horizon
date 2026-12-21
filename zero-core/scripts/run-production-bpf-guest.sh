@@ -88,6 +88,21 @@ INIT
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }
+            grep -q 'PASS CP072 live Guardian unregister rejected with EBUSY' "$work/serial.log" || {
+                echo "FAIL CP072 live Guardian unregister check missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH072_PREARM_GUARDIAN_REPLACEMENT_PASS' "$work/serial.log" || {
+                echo "FAIL CP072 pre-ARM dead Guardian replacement missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH072_POSTARM_GUARDIAN_REPLACEMENT_DENIED_PASS' "$work/serial.log" || {
+                echo "FAIL CP072 post-ARM Guardian replacement denial missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
         fi
         if [ "$mode" = "held-fork-race" ]; then
             grep -q 'PASS real task_alloc held after reservation: closed=0 in_flight=1' "$work/serial.log" || {

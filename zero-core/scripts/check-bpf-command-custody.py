@@ -1082,7 +1082,16 @@ for required in (
     "arcum_seal_guardian_export_fds(exported)",
     "guardian_send_fds(guardian_sock, &handoff, guardian_fds, 8)",
     "ZH071_MAP_FD_CUSTODY_PASS",
+    "arcum_seal_unregister_guardian_pidfd_slot",
+    "arcum_seal_test_guardian_slot_empty",
+    "current_identity != g_guardian_pid_tgids[slot - 1]",
+    "errno = ESTALE",
+    "poll(&guardian_exit, 1, 0)",
+    "stale_exit.revents & POLLIN",
+    "PASS CP072 live Guardian unregister rejected with EBUSY",
+    "ZH072_PREARM_GUARDIAN_REPLACEMENT_PASS",
+    "ZH072_POSTARM_GUARDIAN_REPLACEMENT_DENIED_PASS",
 ):
-    if required not in guest and required not in admission_runner:
-        raise SystemExit(f"FAIL CP067–CP071 security regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, 17 owned hooks and TASK_STORAGE custody")
+    if required not in seal and required not in guest and required not in runner and required not in admission_runner:
+        raise SystemExit(f"FAIL CP067–CP072 security regression missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, 17 owned hooks and TASK_STORAGE custody")

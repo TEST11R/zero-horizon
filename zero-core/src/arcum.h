@@ -306,6 +306,7 @@ int arcum_seal_add_pidfd(int pidfd);
  * role is not part of the kill inventory and it receives only reaper BPF commands. */
 int arcum_seal_register_guardian_pidfd(int pidfd, uint64_t guardian_pid_tgid);
 int arcum_seal_register_guardian_pidfd_slot(int pidfd, uint64_t guardian_pid_tgid, uint32_t slot);
+int arcum_seal_unregister_guardian_pidfd_slot(uint32_t slot);
 /* Guardian child: attach only the five inherited reaper descriptors, then
  * bind reaper authority to its own exact pid_tgid. */
 int arcum_seal_guardian_attach(int revoke_link_fd, int kill_link_fd,
@@ -367,6 +368,7 @@ int arcum_seal_test_set_reaper_progress(uint32_t slot, uint32_t state);
 int arcum_seal_test_get_reaper_progress(uint32_t slot, uint32_t *state);
 int arcum_seal_test_guardian_reenrollment_denied(uint32_t slot,
                                                    uint64_t replacement_pid_tgid);
+int arcum_seal_test_guardian_slot_empty(uint32_t slot);
 
 int arcum_seal_test_fail_next_supervisor_task_storage_update(int error_number);
 int arcum_seal_test_fail_supervisor_task_storage_update_after(

@@ -3786,7 +3786,10 @@ static int map_fd_custody_guest_test(void) {
     int transfer_sock[2] = {-1, -1};
     int data_fd = -1, duplicate_fd = -1;
     pid_t protected_pid = -1, foreign_pid = -1, guardian_pid = -1;
+    pid_t stale_guardian_pid = -1;
     int guardian_sock = -1, guardian_pidfd = -1;
+    int stale_guardian_sock = -1, stale_guardian_pidfd = -1;
+    uint64_t stale_guardian_identity = 0;
     int owner_pidfd = -1, exported[5] = {-1, -1, -1, -1, -1};
     int peer_control[2] = {-1, -1};
     uint64_t guardian_identity = 0;
@@ -3868,6 +3871,54 @@ static int map_fd_custody_guest_test(void) {
         return 1;
     }
     memset(lease_digest, 0, sizeof lease_digest);
+
+    if (guardian_launch(&stale_guardian_pid, &stale_guardian_sock,
+                        &stale_guardian_identity) != 0) {
+        perror("CP072 launch pre-ARM stale Guardian");
+        return 1;
+    }
+    stale_guardian_pidfd = (int)syscall(SYS_pidfd_open, stale_guardian_pid, 0);
+    if (stale_guardian_pidfd < 0 ||
+        arcum_seal_register_guardian_pidfd_slot(stale_guardian_pidfd,
+                                                 stale_guardian_identity, 1) != 0) {
+        perror("CP072 register pre-ARM stale Guardian");
+        return 1;
+    }
+    errno = 0;
+    if (arcum_seal_unregister_guardian_pidfd_slot(1) == 0 || errno != EBUSY) {
+        fprintf(stderr, "FAIL CP072 live Guardian unregister was not rejected errno=%d\\n",
+                errno);
+        return 1;
+    }
+    puts("PASS CP072 live Guardian unregister rejected with EBUSY");
+    if (kill(stale_guardian_pid, SIGKILL) != 0) {
+        perror("CP072 kill stale pre-ARM Guardian");
+        return 1;
+    }
+    struct pollfd stale_exit = {.fd = stale_guardian_pidfd, .events = POLLIN};
+    int stale_ready;
+    do { stale_ready = poll(&stale_exit, 1, 5000); }
+    while (stale_ready < 0 && errno == EINTR);
+    if (stale_ready != 1 || (stale_exit.revents & POLLIN) == 0) {
+        fprintf(stderr, "FAIL CP072 stale Guardian pidfd did not signal exit ready=%d events=0x%x errno=%d\\n",
+                stale_ready, stale_exit.revents, errno);
+        return 1;
+    }
+    if (arcum_seal_unregister_guardian_pidfd_slot(1) != 0 ||
+        arcum_seal_test_guardian_slot_empty(1) != 0) {
+        perror("CP072 remove dead Guardian and clear identity slot before PID reap");
+        return 1;
+    }
+    if (waitpid(stale_guardian_pid, &status, 0) != stale_guardian_pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP072 stale Guardian did not reap after slot cleanup status=%d errno=%d\\n",
+                status, errno);
+        return 1;
+    }
+    close(stale_guardian_pidfd); stale_guardian_pidfd = -1;
+    close(stale_guardian_sock); stale_guardian_sock = -1;
+    puts("PASS CP072 dead pre-ARM Guardian removed; slot and task storage cleared for replacement");
+    puts("ZH072_PREARM_GUARDIAN_REPLACEMENT_PASS");
 
     if (guardian_launch(&guardian_pid, &guardian_sock, &guardian_identity) != 0) {
         perror("CP071 launch Guardian");
@@ -4025,6 +4076,14 @@ static int map_fd_custody_guest_test(void) {
         perror("CP071 arm with enrolled Guardian");
         return 1;
     }
+    errno = 0;
+    if (arcum_seal_unregister_guardian_pidfd_slot(1) == 0 || errno != EPERM) {
+        fprintf(stderr, "FAIL CP072 post-ARM Guardian replacement was not denied errno=%d\\n",
+                errno);
+        return 1;
+    }
+    puts("PASS CP072 post-ARM Guardian slot replacement denied with EPERM");
+    puts("ZH072_POSTARM_GUARDIAN_REPLACEMENT_DENIED_PASS");
     char control[CMSG_SPACE(sizeof(int))];
     char transfer_byte = 'M';
     struct iovec iov = {.iov_base = &transfer_byte, .iov_len = 1};
