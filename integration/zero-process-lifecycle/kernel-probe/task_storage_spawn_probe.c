@@ -3790,7 +3790,7 @@ static int zh_expect_clone3_denied(void)
         uint64_t flags;
         uint64_t exit_signal;
         const char *label;
-    } variants[] = {
+    } variants[16] = {
         {0, SIGCHLD, "clone3"},
         {CLONE_VM, SIGCHLD, "clone3 CLONE_VM"},
         {CLONE_FS, SIGCHLD, "clone3 CLONE_FS"},
@@ -3799,7 +3799,59 @@ static int zh_expect_clone3_denied(void)
          "clone3 CLONE_SIGHAND|CLONE_VM"},
         {CLONE_SYSVSEM, SIGCHLD, "clone3 CLONE_SYSVSEM"},
     };
-    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+    size_t variant_count = 6;
+    /* Exercise namespace creation through the same task_alloc boundary.
+     * These are disposable-guest negative tests: namespace creation must be
+     * rejected before a new task can be published into an unpermitted group. */
+#ifdef CLONE_NEWNS
+    variants[variant_count].flags = CLONE_NEWNS;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWNS";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWCGROUP
+    variants[variant_count].flags = CLONE_NEWCGROUP;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWCGROUP";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWUTS
+    variants[variant_count].flags = CLONE_NEWUTS;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWUTS";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWIPC
+    variants[variant_count].flags = CLONE_NEWIPC;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWIPC";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWUSER
+    variants[variant_count].flags = CLONE_NEWUSER;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWUSER";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWPID
+    variants[variant_count].flags = CLONE_NEWPID;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWPID";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWNET
+    variants[variant_count].flags = CLONE_NEWNET;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWNET";
+    variant_count++;
+#endif
+#ifdef CLONE_NEWTIME
+    variants[variant_count].flags = CLONE_NEWTIME;
+    variants[variant_count].exit_signal = SIGCHLD;
+    variants[variant_count].label = "clone3 CLONE_NEWTIME";
+    variant_count++;
+#endif
+    for (size_t i = 0; i < variant_count; i++) {
         struct clone_args args = {};
         args.flags = variants[i].flags;
         args.exit_signal = variants[i].exit_signal;

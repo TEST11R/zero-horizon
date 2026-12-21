@@ -887,3 +887,13 @@ A test execution and a security result are different claims. A missing prerequis
 - Evidence and SHA256SUMS: `zero-core/tests/results/cp077-terminal-loss-recovery-20261221/final/`.
 - **Limits:** seeded persisted terminal record, not in-place Guardian restart; old BPF identity maps/links remain frozen. QEMU TCG/test-only outer-runtime bypass only; provider-root anti-rollback, physical power loss, native KVM/Firecracker/jailer, x86 and independent security review remain open.
 - **Verdict:** VALIDATED for broker startup recovery from a terminal Guardian-loss journal in the recorded guest environment.
+
+
+## ZH-CP-078 — namespace clone3 task_alloc denial matrix (2026-12-21)
+
+- Extended the disposable `task_storage_spawn_probe.c` clone3 negative matrix with `CLONE_NEWNS`, `CLONE_NEWCGROUP`, `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`, `CLONE_NEWPID`, `CLONE_NEWNET` and `CLONE_NEWTIME`. All are expected to be denied by `bpf_lsm_task_alloc` with EPERM when no spawn permit exists.
+- Strict static AArch64 build (`-Wall -Wextra -Werror -static -pthread`) passed; exact 36-command BPF enum source check passed.
+- Three independent fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots passed. Every serial log was individually checked for the guest PASS marker and all eight distinct namespace-denial markers. Previous clone3/fork/vfork/CLONE_THREAD, PID-reuse and concurrent TASK_STORAGE exit/lookup checks ran in the same probe and passed.
+- Evidence, exact serial logs and hashes: `integration/zero-process-lifecycle/kernel-probe/results/cp078-namespace-clone3-20261221/`.
+- Limits: selected `clone3` namespace flags only; not `unshare`, `setns`, all task creation interfaces or production loader/authority. QEMU TCG only, not native x86/production hardware or hostile-host-root review.
+- Verdict: PASS for the selected namespace clone3-denial matrix on the recorded guest.

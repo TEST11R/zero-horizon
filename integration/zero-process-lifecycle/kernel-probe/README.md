@@ -96,6 +96,8 @@ The ZH-T029 probe binary SHA256 is
 2a7f3eff7321febb9c1ce4fb839861a73bc1679d1f893fc0580bb4286b42935d.
 The ZH-T030 race-stress probe binary SHA256 is
 3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
+The CP-078 follow-up extends the selected `clone3` negative matrix to eight namespace flags (`CLONE_NEWNS`, `CLONE_NEWCGROUP`, `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`, `CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWTIME`). Three fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots passed all eight as EPERM denials from `task_alloc`; full evidence is in `results/cp078-namespace-clone3-20261221/`. This remains a disposable prototype and does not cover `unshare`, `setns`, every clone flag or production policy.
+
 The ZH-T031 clone3 matrix probe binary SHA256 is
 4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
 The corresponding ZH-T031 initramfs SHA256 is

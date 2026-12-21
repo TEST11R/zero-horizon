@@ -1,0 +1,2 @@
+62fa77ee68b6e3811f7aad4854028efdb281710410149efffd9e73695d132aa0  /tmp/cp078-namespace-clone3-20261221/run-3/initramfs.cpio.gz
+6b23eddf2ffdec02f97376ca27d2d0b190aec4ef07f0b7caf90914d405ddb53d  /tmp/cp078-namespace-clone3-20261221/run-3/root/bin/task-storage-spawn-probe
