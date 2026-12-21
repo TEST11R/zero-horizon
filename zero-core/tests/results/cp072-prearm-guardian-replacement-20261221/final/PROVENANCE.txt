@@ -3,6 +3,7 @@ Date: 2026-12-21
 Repository: TEST11R/zero-horizon
 Branch: work/cp072-prearm-guardian-replacement
 Parent CP-071 evidence checkpoint: 1b615bfa723cdd95cc5fd3c94ee7b8d1a57c7e1e
+Engineering commit: 7af5f221c69add7ae5693c7d54becd738608cc9e
 Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
 Guest rootfs source: /tmp/cp067-rootfs-template
 Runner: zero-core/scripts/run-production-bpf-guest.sh

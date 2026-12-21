@@ -3,7 +3,7 @@
 Date: 2026-12-21
 Active engineering branch: work/cp072-prearm-guardian-replacement
 Parent CP-071 evidence checkpoint: 1b615bfa723cdd95cc5fd3c94ee7b8d1a57c7e1e
-Engineering commit: pending final commit.
+Engineering commit: 7af5f221c69add7ae5693c7d54becd738608cc9e.
 
 ## Result
 
