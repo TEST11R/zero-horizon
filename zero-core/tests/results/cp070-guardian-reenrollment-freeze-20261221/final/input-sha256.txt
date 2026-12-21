@@ -1,0 +1,8 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh015-bpf-command-custody-qualified/Image
+91c86bf5e3123a3ea151cf517151800dd4d504d5f744d96ed32904764ad54b49  /data/gpt-zero/zero-horizon-cp070/zero-core/bin/arcum-bpf-command-policy-guest
+72fad267dc754bcb5815bb45be6de1eb696bd48bf2eb54a127d621d3b87f57c0  /data/gpt-zero/zero-horizon-cp070/zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/guardian-both-crash-expiry-failclosed-run-1/initramfs.cpio.gz
+2d53536d7b48d8e5d56e04b5ab6af52547115154626e58a9ac244236ae583715  /data/gpt-zero/zero-horizon-cp070/zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/guardian-both-crash-expiry-failclosed-run-1/serial.log.gz
+bb966ff32695b65ef7c2aabd89c38ef9b8ef95551b1874b3a210b755830af939  /data/gpt-zero/zero-horizon-cp070/zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/guardian-both-crash-expiry-failclosed-run-2/initramfs.cpio.gz
+a84d0b49cdbbfbfb0141949bc7ad7d1c623124bb3d4dd3f92a30247e3a8418b7  /data/gpt-zero/zero-horizon-cp070/zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/guardian-both-crash-expiry-failclosed-run-2/serial.log.gz
+b82b1b96cd5c58d490028a276e2682755112bf817dc1d37bbd2ba5a4d0175897  /data/gpt-zero/zero-horizon-cp070/zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/guardian-both-crash-expiry-failclosed-run-3/initramfs.cpio.gz
+ed26a33f6f63f92857460594146ae07517f5c6be91f9e88f16eddc3b018676a2  /data/gpt-zero/zero-horizon-cp070/zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/guardian-both-crash-expiry-failclosed-run-3/serial.log.gz

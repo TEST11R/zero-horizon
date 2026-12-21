@@ -1069,7 +1069,10 @@ for required in (
     "ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS",
     "report_values[0] != EPERM",
     "workload_wait = waitpid(workload, &workload_status, WNOHANG)",
+    "arcum_seal_test_guardian_reenrollment_denied",
+    "ZH070_GUARDIAN_REENROLLMENT_FROZEN_PASS",
+    "frozen Guardian slots reject post-ARM re-enrollment with EPERM",
 ):
     if required not in guest and required not in admission_runner:
-        raise SystemExit(f"FAIL CP067–CP069 Guardian regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, 17 owned hooks and TASK_STORAGE custody")
+        raise SystemExit(f"FAIL CP067–CP070 Guardian regression missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, 17 owned hooks and TASK_STORAGE custody")

@@ -372,6 +372,16 @@ INIT
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
+            grep -q 'PASS CP070 frozen Guardian slots reject post-ARM re-enrollment with EPERM' "$work/serial.log" || {
+                echo "FAIL CP070 post-ARM Guardian re-enrollment was not denied run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH070_GUARDIAN_REENROLLMENT_FROZEN_PASS' "$work/serial.log" || {
+                echo "FAIL CP070 Guardian re-enrollment marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
         fi
         if [ "$mode" = "guardian-lease-expiry" ]; then
             grep -q 'PASS CP065 exec-separated Guardian lease-expiry path killed/reaped supervisor and workload' "$work/serial.log" || {

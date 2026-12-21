@@ -740,6 +740,34 @@ int arcum_seal_test_get_reaper_progress(uint32_t slot, uint32_t *state) {
     }
     return bpf_map_lookup(g_task_reap_progress_fd, &slot, state);
 }
+
+int arcum_seal_test_guardian_reenrollment_denied(
+    uint32_t slot, uint64_t replacement_pid_tgid) {
+    if (slot == 0 || slot > SEAL_GUARDIAN_MAX ||
+        replacement_pid_tgid == 0 || g_owner_tid_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint64_t existing_pid_tgid = 0;
+    if (bpf_map_lookup(g_owner_tid_fd, &slot, &existing_pid_tgid) != 0)
+        return -1;
+    if (existing_pid_tgid == 0) {
+        errno = ENOENT;
+        return -1;
+    }
+    errno = 0;
+    if (bpf_map_update(g_owner_tid_fd, &slot, &replacement_pid_tgid, 0) == 0) {
+        /* Restore the original identity before reporting a broken freeze. */
+        if (bpf_map_update(g_owner_tid_fd, &slot, &existing_pid_tgid, 0) != 0)
+            errno = EIO;
+        else
+            errno = EACCES;
+        return -1;
+    }
+    if (errno != EPERM)
+        return -1;
+    return 0;
+}
 #endif
 
 #ifdef ARCUM_LINK_TESTING

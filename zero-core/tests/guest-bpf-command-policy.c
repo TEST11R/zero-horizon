@@ -3542,6 +3542,18 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             perror("CP066 dual Guardian ARM/seccomp");
             goto fail;
         }
+        if (guardian_crash_mode == 2) {
+            uint64_t replacement_primary = primary_identity ^ (UINT64_C(1) << 32);
+            uint64_t replacement_standby = standby_identity ^ (UINT64_C(1) << 32);
+            if (replacement_primary == 0 || replacement_standby == 0 ||
+                arcum_seal_test_guardian_reenrollment_denied(1, replacement_primary) != 0 ||
+                arcum_seal_test_guardian_reenrollment_denied(2, replacement_standby) != 0) {
+                perror("CP070 frozen Guardian identity map accepted re-enrollment");
+                goto fail;
+            }
+            puts("PASS CP070 frozen Guardian slots reject post-ARM re-enrollment with EPERM");
+            puts("ZH070_GUARDIAN_REENROLLMENT_FROZEN_PASS");
+        }
         errno = 0;
         if (kill(primary, SIGKILL) != -1 || errno != EPERM) {
             fprintf(stderr, "FAIL CP066 broker owner killed primary Guardian errno=%d\n", errno);

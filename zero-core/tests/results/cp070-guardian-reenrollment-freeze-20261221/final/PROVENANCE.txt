@@ -1,0 +1,13 @@
+ZH-CP-070 — frozen Guardian identity slots reject post-ARM re-enrollment
+Date: 2026-12-21
+Repository: TEST11R/zero-horizon
+Branch: work/cp070-guardian-reenrollment-freeze
+Parent CP-069 evidence checkpoint: 4ed9ccff7628fa06c28978cf6df48a8aed1213ea
+Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
+Guest rootfs source: /tmp/cp067-rootfs-template
+Runner: zero-core/scripts/run-production-bpf-guest.sh
+QEMU: qemu-system-aarch64; virt/gic-v3; cortex-a72; 2 vCPU; 1024 MiB; TCG
+Fresh-boot matrix: guardian-both-crash-expiry-failclosed with CP-070 identity-slot probes, 3/3 passed.
+Every run: Guardian slots 1 and 2 populated before ARM; userspace replacement pid_tgid writes to both frozen owner-TID map slots denied with EPERM; both Guardians self-crashed; post-expiry supervisor fork denied with EPERM; existing workload remained alive as observed by its supervisor; guest exit status 0.
+Validation: make all PASS; make test-portable PASS; BPF custody checker PASS; checker Python compilation PASS; guest runner shell syntax PASS; git diff --check PASS.
+Boundary: this tests post-ARM map immutability only. It does not implement Guardian restart/re-enrollment or durable reconstruction. Dual-Guardian loss still leaves existing workloads without an automatic reaper.

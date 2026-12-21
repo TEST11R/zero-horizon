@@ -1,32 +1,26 @@
-# Zero-Horizon Checkpoint — ZH-CP-069
+# Zero-Horizon Checkpoint — ZH-CP-070
 
 Date: 2026-12-21
-Active engineering branch: work/cp069-dual-guardian-loss
-Parent CP-068 evidence checkpoint: f1dbfeaf4ca0db1a7055e74a4e90f7e57798a4f9
-Engineering commit: 0789b5af5276218b255e19c11011cc5e3b0c557e.
+Active engineering branch: work/cp070-guardian-reenrollment-freeze
+Parent CP-069 evidence checkpoint: 4ed9ccff7628fa06c28978cf6df48a8aed1213ea
+Engineering commit: pending final commit.
 
 ## Result
 
-CP-069 tests simultaneous loss of both Guardians after ARM. The supervisor and workload remain running. Once the fixed 12-second test lease expires, a new fork from the supervisor is denied with EPERM. The supervisor confirms from inside its own process that the pre-existing workload remains alive.
+CP-070 adds a disposable-only probe for the Guardian identity map. After ARM, the test attempts to replace the registered pid_tgid values in Guardian slots 1 and 2. Both writes must fail with EPERM. This verifies that the owner-TID map's freeze covers the Guardian slots, not just owner slot zero.
+
+The same scenario also rechecks CP-069: after both Guardians self-crash and the fixed lease expires, a new supervisor fork is denied with EPERM while the pre-existing workload remains alive.
 
 ## Validation
 
 Fresh AArch64 QEMU TCG: 3 independent boots, 3/3 passed.
 
-Each run:
-- both Guardian identities registered before ARM;
-- broker-owner PID and pidfd kill attempts denied;
-- both Guardians self-crashed and were wait-reaped;
-- post-expiry supervisor fork denied with EPERM;
-- existing workload remained alive as observed by its supervisor;
-- guest exit status: 0.
+Full make all and make test-portable passed; BPF custody checker, Python compilation, guest-runner shell syntax and git diff checks passed.
 
-The CP-069 runner mode and source-custody checker include required assertions. Full make all and make test-portable passed; BPF custody checker, Python compilation, guest-runner shell syntax and git diff checks passed.
-
-Evidence: zero-core/tests/results/cp069-dual-guardian-loss-20261221/final/
+Evidence: zero-core/tests/results/cp070-guardian-reenrollment-freeze-20261221/final/
 
 ## Remaining boundaries
 
-This is fail-closed admission, not automatic teardown. With both Guardians gone, no reaper remains to terminate already-running members. Recovery after dual-Guardian loss, Guardian restart/re-enrollment, durable Guardian identity/map/link custody and anti-rollback remain open. CP-067's real mid-reaper interruption window remains open. ZH-015 remains PARTIAL; ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked. No deployment or main/integration merge occurred.
+CP-070 does not implement controlled Guardian restart/re-enrollment or durable reconstruction of Guardian identity/map/link custody. Simultaneous Guardian loss still leaves existing tasks without a reaper, although new admission is denied after lease expiry. CP-067's real mid-reaper interruption window remains open. Host/provider anti-rollback, production broker signed-channel/AppArmor/Landlock e2e and the protected Mini Horizon / SSDB / Auth / AMF / Terminal integration remain incomplete. ZH-015 remains PARTIAL and ADR-0001 remains PROPOSED. No deployment or main/integration merge occurred.
 
-History: checkpoints/history/ZH-CP-069-2026-12-21.md
+History: checkpoints/history/ZH-CP-070-2026-12-21.md
