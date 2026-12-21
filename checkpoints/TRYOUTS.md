@@ -870,3 +870,11 @@ A test execution and a security result are different claims. A missing prerequis
 - All nine guests exit 0. Evidence and SHA256SUMS: zero-core/tests/results/cp066-guardian-pair-failover-20261220/final/.
 - Production broker Guardian worker/pair bootstrap is integrated after signed owner lease authorization and before ARM. The production broker build, full make all, full make test-portable, CP056–CP066 source-custody checker, runner syntax, checker Python compile and git diff check passed.
 - Boundary: production broker live owner-signed-channel daemon/AppArmor/Landlock e2e remains untested. Primary death mid-reaper after partial signal delivery, standby crash, simultaneous dual-Guardian loss, restart/re-enrollment, durable anti-rollback and host reboot remain open. ZH-015 remains PARTIAL.
+
+## ZH-CP-076 — durable terminal dual-Guardian-loss journal (2026-12-21)
+
+- **Implementation:** recovery journal adds `GUARDIAN_LOST=5`, legal only from the exact ARMED generation after both Guardian pidfds are confirmed exited. Broker appends/fsyncs and reopens the record, verifies state/generation/sequence, then invokes the CP-075 emergency reaper. A lost generation cannot resume; recovery requires fresh owner proof and a strictly higher generation.
+- **Focused validation:** `arcum-seal-recovery-test`, `arcum-seal-recovery-fault-test`, broker build, CP-056–CP-076 source-custody checker and `make test-portable` passed. The initial missing-prototype warnings were fixed and affected targets rebuilt.
+- **Guest validation:** three independent fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots with `E2E_GUARDIAN_LOSS=both` passed. Each serial log contains durable state=5/generation=1/sequence=4 readback, `matched=1 signaled=1 failed=0 self=1`, `state=HALTED`, `key_held=0` and `ZH075_BROKER_EMERGENCY_REAPER_PASS`. Evidence and hashes: `zero-core/tests/results/cp076-guardian-loss-journal-20261221/final/`.
+- **Limits:** test-only outer-runtime bypass; not native hardware/KVM/Firecracker/jailer, x86 host, physical power-loss, provider-root anti-rollback, hardware attestation or post-ARM Guardian restart/re-enrollment. ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.
+- **Verdict:** VALIDATED for this checkpoint's stated AArch64 QEMU TCG acceptance scope only; not production release acceptance.
