@@ -897,3 +897,13 @@ A test execution and a security result are different claims. A missing prerequis
 - Evidence, exact serial logs and hashes: `integration/zero-process-lifecycle/kernel-probe/results/cp078-namespace-clone3-20261221/`.
 - Limits: selected `clone3` namespace flags only; not `unshare`, `setns`, all task creation interfaces or production loader/authority. QEMU TCG only, not native x86/production hardware or hostile-host-root review.
 - Verdict: PASS for the selected namespace clone3-denial matrix on the recorded guest.
+
+
+## ZH-CP-079 — pairwise clone3 namespace denial matrix — 2026-12-21
+
+- Strict static AArch64 probe build: make -C integration/zero-process-lifecycle/kernel-probe clean all and explicit cc -std=c11 -O2 -Wall -Wextra -Werror -pthread -static: PASS.
+- BPF UAPI enum custody check: 36 distinct enum bpf_cmd values represented exactly once: PASS.
+- Three independent fresh AArch64 Oracle 7.0.0-1017 QEMU TCG guest boots: PASS 3/3. Every boot individually asserts seven CLONE_NEWUSER namespace pairs (NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWPID, NEWNET, NEWTIME) return EPERM from task_alloc, all eight CP-078 individual namespace flags return EPERM, and the probe emits ZH079_NAMESPACE_CLONE3_PAIRS_PASS.
+- Existing probe regression matrix also passes in each boot: clone3/fork/vfork/thread behavior, PIDFD reuse/identity, concurrent TASK_STORAGE lookup/exit stress, typed record inheritance, frozen supervisor/group budgets, multi-supervisor overspend prevention and BPF command custody.
+- Evidence: integration/zero-process-lifecycle/kernel-probe/results/cp079-namespace-clone3-pairs-20261221/. Raw and gzip logs, per-run probe/kernel/initramfs hashes and SHA256SUMS are retained.
+- Limits: disposable AArch64 QEMU TCG prototype only. Does not qualify unshare, setns, all clone flag combinations, production loader/policy, native hardware/KVM/Firecracker/jailer, provider-root anti-rollback or independent review.
