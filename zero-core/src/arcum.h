@@ -362,6 +362,10 @@ int arcum_seal_test_pin_owned_links(void);
 /* Disposable-only deterministic fork/revoke interleaving support. */
 int arcum_seal_test_prepare_held_fork(uint64_t user_address);
 int arcum_seal_test_read_admission_state(uint64_t *state);
+int arcum_seal_test_find_inventory_slot(uint32_t pid, uint32_t *slot);
+int arcum_seal_test_set_reaper_progress(uint32_t slot, uint32_t state);
+int arcum_seal_test_get_reaper_progress(uint32_t slot, uint32_t *state);
+
 int arcum_seal_test_fail_next_supervisor_task_storage_update(int error_number);
 int arcum_seal_test_fail_supervisor_task_storage_update_after(
     unsigned int successful_updates, int error_number);

@@ -1,0 +1,18 @@
+ZH-CP-067 — Guardian reaper signal-progress takeover
+Date: 2026-12-21
+Repository: TEST11R/zero-horizon
+Branch: work/cp067-reaper-progress-idempotency
+Parent baseline: CP-066, cc919c852be58d00a0001323b6bf2ddfb415f257
+Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
+Guest rootfs source: CP-066 Guardian failover initramfs archive
+Runner: zero-core/scripts/run-production-bpf-guest.sh
+QEMU: qemu-system-aarch64; virt/gic-v3; cortex-a72; 2 vCPU; 1024 MiB; TCG
+Fresh-boot matrix: ACCEPTED 3/3; live INFLIGHT 3/3; already-reaped INFLIGHT 3/3 (9/9 total).
+Every run reports 258 bounded iterator callbacks and zero failed signals.
+ACCEPTED/live cases: matched=2, signaled=2, failed=0.
+Already-reaped case: matched=1, signaled=1, failed=0; stale workload inventory slot skipped.
+ARM self-check verifies that userspace update of the frozen progress map fails with EPERM; the BPF reaper continues to write progress after ARM.
+Validation: make all PASS; make test-portable PASS; BPF custody checker PASS; Python/shell syntax PASS; git diff --check PASS; runner input checksums PASS.
+The portable SHA256SUMS covers the retained initramfs and serial evidence. input-sha256.txt records the external kernel image, exact guest binary and run artifacts.
+Boundary: progress states are pre-seeded before Guardian launch. These runs do not force primary death between a real send_signal_task helper return and the subsequent ACCEPTED map write. The zombie/EPERM terminal-state classification path is not qualified; the third case is an already-auto-reaped workload and stale inventory slot. Actual primary death during a live partial reaper remains open.
+No deployment or main/integration merge occurred.

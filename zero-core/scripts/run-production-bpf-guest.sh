@@ -41,6 +41,9 @@ for mode in $modes; do
         guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS ;;
         guardian-lease-expiry) marker=ZH065_GUARDIAN_LEASE_EXPIRY_REAPER_PASS ;;
         guardian-primary-crash-failover) marker=ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS ;;
+        guardian-primary-crash-partial-progress) marker=ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS ;;
+        guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS ;;
+        guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -239,6 +242,68 @@ INIT
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
+            grep -q 'PASS CP067 repeated reaper after accepted signals returned with zero failures' "$work/serial.log" || {
+                echo "FAIL CP067 repeated reaper was not idempotent in guardian-owner-death run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+
+        fi
+        if [ "$mode" = "guardian-primary-crash-inflight-exiting-progress" ]; then
+            grep -q 'PASS CP067 pre-seeded progress state=1 slot=.*target_exiting=1' "$work/serial.log" || {
+                echo "FAIL CP067 exiting INFLIGHT slot was not seeded run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP067 exiting workload auto-reaped before Guardian takeover' "$work/serial.log" || {
+                echo "FAIL CP067 exiting workload was not auto-reaped before takeover run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=1 signaled=1 failed=0' "$work/serial.log" || {
+                echo "FAIL CP067 standby did not safely skip the reaped INFLIGHT target run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS' "$work/serial.log" || {
+                echo "FAIL CP067 reaped-target marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-primary-crash-inflight-progress" ]; then
+            grep -q 'PASS CP067 pre-seeded progress state=1 slot=.*target_exiting=0' "$work/serial.log" || {
+                echo "FAIL CP067 INFLIGHT progress state was not seeded run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL CP067 standby did not recover INFLIGHT exiting target run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS' "$work/serial.log" || {
+                echo "FAIL CP067 INFLIGHT recovery marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-primary-crash-partial-progress" ]; then
+            grep -q 'PASS CP067 pre-seeded progress state=2 slot=' "$work/serial.log" || {
+                echo "FAIL CP067 accepted-progress slot was not seeded before ARM run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL CP067 standby did not resume around accepted progress run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS' "$work/serial.log" || {
+                echo "FAIL CP067 partial-progress failover marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
         fi
         if [ "$mode" = "guardian-primary-crash-failover" ]; then
             grep -q 'PASS CP066 both Guardians registered in frozen slots before ARM' "$work/serial.log" || {
@@ -278,6 +343,12 @@ INIT
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
+            grep -q 'PASS CP067 repeated reaper after accepted signals returned with zero failures' "$work/serial.log" || {
+                echo "FAIL CP067 repeated reaper was not idempotent in guardian-lease-expiry run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+
         fi
         if [ "$mode" = "owner-death-reaper-gap" ]; then
             grep -q 'PASS CP064 broker/owner process exited after arming' "$work/serial.log" || {

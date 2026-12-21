@@ -1,46 +1,43 @@
-# Zero-Horizon Checkpoint — ZH-CP-066
+# Zero-Horizon Checkpoint — ZH-CP-067
 
-Date: 2026-12-20
-Active engineering branch: work/cp066-guardian-failover
-CP-065 parent: 8e1e999
+Date: 2026-12-21
+Active engineering branch: work/cp067-reaper-progress-idempotency
+CP-066 parent: cc919c852be58d00a0001323b6bf2ddfb415f257
 Engineering commit: pending final git commit.
 
 ## Result
 
-CP-066 provisions two independently exec-separated Guardians in frozen exact pid_tgid slots 1 and 2. Production ARM requires both active Guardian records. The primary performs broker-loss/lease-expiry reaping and sends a completion token only after full success; the standby exits cleanly on that token or takes over after primary pidfd death. The BPF command allowlist remains limited to MAP_LOOKUP_ELEM and ITER_CREATE for either Guardian, and task_kill is constrained by exact group/generation/policy.
-
-The production arcum-broker contains a Guardian worker entrypoint and launches/registers both Guardians after the signed owner lease is authorized and before arcum_seal_arm(). It passes only the owner pidfd, five reaper descriptors, peer pidfd and completion-channel endpoint and requires both worker acknowledgements. Startup failure fails closed.
+CP-067 adds a fixed 128-slot signal-progress map keyed by the sealed task-inventory slot. The BPF kill pass persists INFLIGHT before signal delivery and ACCEPTED after a successful signal or verified terminal-state result. A repeated pass skips ACCEPTED slots, retries live INFLIGHT slots and fails closed when signal acceptance cannot be established. The map is pinned and its userspace update path is frozen at ARM; an ARM self-check requires a userspace update to fail with EPERM while the BPF reaper retains program-write access.
 
 ## Validation
 
-Fresh Oracle 7.0.0-1017 AArch64 QEMU TCG:
-- broker-owner-death dual Guardian: 3/3 passed;
-- fixed-lease-expiry dual Guardian: 3/3 passed;
-- primary Guardian crash / standby takeover: 3/3 passed.
+Fresh Oracle 7.0.0-1017 AArch64 QEMU TCG, three independent boots per case:
+- pre-seeded ACCEPTED progress: 3/3 passed;
+- pre-seeded live INFLIGHT progress: 3/3 passed;
+- pre-seeded INFLIGHT with workload already auto-reaped: 3/3 passed.
 
-The nine runs report 258 bounded iterator callbacks, two matches/signals and zero failures per reaper action; both protected members are wait-reaped and guest exit is 0. In normal cases the primary completion token prevents standby duplicate signalling. In failover cases the standby observes primary pidfd death and reaps.
+All nine runs report 258 bounded iterator callbacks and zero failed signals. ACCEPTED/live cases report two matches and two accepted signals. The already-reaped case reports one remaining supervisor match and one accepted signal; the stale workload slot is skipped.
 
-All production/native checks passed:
-- make -j2 all;
-- make -j2 test-portable;
-- CP056–CP066 BPF source-custody checker;
-- guest runner shell syntax;
+Final checks passed:
+- make all;
+- make test-portable;
+- CP067 BPF source-custody checker;
 - checker Python compilation;
-- git diff --check.
+- guest-runner shell syntax;
+- git diff --check;
+- input-sha256.txt verification and portable SHA256SUMS verification.
 
-Evidence + SHA256SUMS:
-- zero-core/tests/results/cp066-guardian-pair-failover-20261220/final/owner-death/
-- zero-core/tests/results/cp066-guardian-pair-failover-20261220/final/lease-expiry/
-- zero-core/tests/results/cp066-guardian-pair-failover-20261220/final/primary-crash-failover/
+Evidence:
+- zero-core/tests/results/cp067-guardian-reaper-progress-20261221/final/
 
 ## Remaining boundaries
 
-ZH-015 remains PARTIAL. This does not prove standby crash, simultaneous dual Guardian loss, primary death mid-reaper after partial signaling, Guardian restart/re-registration, durable recovery/map custody, durable anti-replay across host reboot, production KVM/Firecracker/jailer/attestation or independent kernel/BPF/LSM review.
+The tests pre-seed the progress states before Guardian launch. They do not force the primary to die between a real send_signal_task helper return and the subsequent ACCEPTED map write. The zombie/EPERM terminal-state classification path is not qualified; the third scenario covers an already-auto-reaped workload and stale inventory slot. Actual primary death during a live partial reaper therefore remains open.
 
-The production broker worker/registration path is implemented, compiled and statically checked, but has not yet been exercised as a deployed daemon through a live owner-signed channel. Production AppArmor/Landlock behavior and the full installed service handoff need a designated-host e2e test.
+Standby crash while primary is active, simultaneous loss of both Guardians, Guardian restart/re-enrollment, durable reconstruction of Guardian identity/map/link custody, host-reboot anti-rollback and the deployed signed-owner-channel broker e2e with production AppArmor/Landlock remain open. ZH-015 remains PARTIAL.
 
-ADR-0001 remains PROPOSED; protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked; release operations remain planned and Arcum Horizon federation deferred.
+ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked; release operations remain planned and Arcum Horizon federation deferred.
 
 No deployment, ordinary-host Zero arming, canonical SSDB mutation or main/integration merge occurred.
 
-History: checkpoints/history/ZH-CP-066-2026-12-20.md.
+History: checkpoints/history/ZH-CP-067-2026-12-21.md

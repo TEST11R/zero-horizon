@@ -299,7 +299,8 @@ static uint64_t g_guardian_pid_tgids[SEAL_GUARDIAN_MAX];
 static size_t g_guardian_count;
 static uint64_t g_guardian_local_pid_tgid;
 static int g_task_storage_fd = -1; /* typed BPF_MAP_TYPE_TASK_STORAGE for enrolled tasks and descendants */
-static int g_task_reap_stats_fd = -1; /* BPF-written, userspace-read immutable-surface counters */
+static int g_task_reap_stats_fd = -1; /* BPF-written, userspace-read reaper counters */
+static int g_task_reap_progress_fd = -1; /* fixed 128-slot BPF-written signal progress */
 static int g_task_reap_iter_link_fd = -1; /* pinned BPF task iterator kill pass */
 static int g_task_reap_revoke_link_fd = -1; /* pinned BPF task iterator admission-revoke pass */
 static int g_task_admission_state_fd = -1; /* closed bit + in-flight fork count */
@@ -334,8 +335,15 @@ static int g_nowned = 0;
 static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) */
 static int g_pid_offset = -1;   /* offset of pid in struct task_struct (bytes) */
 static int g_start_time_offset = -1; /* offset of start_time in struct task_struct (bytes) */
+static int g_task_flags_offset = -1; /* task_struct.flags for PF_EXITING retry classification */
+static int g_task_exit_state_offset = -1; /* task_struct.exit_state for zombie/dead retry classification */
 static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
 #define SEAL_GROUP_MAX 64
+#define SEAL_TASK_INVENTORY_CAPACITY (SEAL_GROUP_MAX * 2)
+#define SEAL_REAP_PROGRESS_UNTOUCHED 0U
+#define SEAL_REAP_PROGRESS_INFLIGHT 1U
+#define SEAL_REAP_PROGRESS_ACCEPTED 2U
+#define SEAL_PF_EXITING 0x00000004U
 static pid_t g_protected_pids[SEAL_GROUP_MAX];
 static int g_protected_pidfds[SEAL_GROUP_MAX];
 static size_t g_protected_count;
@@ -676,6 +684,64 @@ static int bpf_map_update(int fd, const void *key, const void *val, uint64_t fla
  * even if another privileged process obtains its fd. It does NOT stop
  * BPF program writes, link detachment, pin removal, or kernel compromise.
  * Freeze is mandatory before the production broker can release a key. */
+#ifdef ARCUM_LINK_TESTING
+static int seal_test_progress_mutation_allowed(void) {
+    if (g_sealed_fd < 0 || g_task_reap_progress_fd < 0 ||
+        g_task_inventory_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t zero = 0, sealed = 0;
+    if (bpf_map_lookup(g_sealed_fd, &zero, &sealed) != 0)
+        return -1;
+    if (sealed != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
+int arcum_seal_test_find_inventory_slot(uint32_t pid, uint32_t *slot) {
+    if (pid == 0 || !slot) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (seal_test_progress_mutation_allowed() != 0)
+        return -1;
+    for (uint32_t i = 0; i < SEAL_TASK_INVENTORY_CAPACITY; i++) {
+        struct seal_task_inventory_record record;
+        if (bpf_map_lookup(g_task_inventory_fd, &i, &record) != 0)
+            return -1;
+        if (record.pid == pid && record.role != 0) {
+            *slot = i;
+            return 0;
+        }
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+int arcum_seal_test_set_reaper_progress(uint32_t slot, uint32_t state) {
+    if (slot >= SEAL_TASK_INVENTORY_CAPACITY ||
+        state > SEAL_REAP_PROGRESS_ACCEPTED) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (seal_test_progress_mutation_allowed() != 0)
+        return -1;
+    return bpf_map_update(g_task_reap_progress_fd, &slot, &state, 0);
+}
+
+int arcum_seal_test_get_reaper_progress(uint32_t slot, uint32_t *state) {
+    if (slot >= SEAL_TASK_INVENTORY_CAPACITY || !state ||
+        g_task_reap_progress_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return bpf_map_lookup(g_task_reap_progress_fd, &slot, state);
+}
+#endif
+
 #ifdef ARCUM_LINK_TESTING
 static int g_test_fail_task_storage_update_errno;
 static unsigned int g_test_task_storage_updates_before_failure;
@@ -1645,6 +1711,8 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
                                          int task_storage_fd, int owner_tid_fd,
                                          int tgid_off, int start_time_off,
                                          int stats_fd, int admission_state_fd,
+                                         int progress_fd, int task_flags_off,
+                                         int task_exit_state_off,
                                          uint64_t group_id, uint64_t generation,
                                          uint32_t policy_id, int revoke_only,
                                          int task_from_pid_btf,
@@ -1658,6 +1726,14 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     int owner_read_fail_jump = -1, owner_equal_jump = -1, storage_null_jump = -1;
     int role_match_jump = -1, release_label = -1, exit_label = -1;
     int signal_not_attempted_jump = -1, signal_failed_jump = -1, signal_skip_success_jump = -1;
+    int progress_lookup_null_jump = -1, progress_already_jump = -1;
+    int signal_result_error_jump = -1, signal_error_label = -1, signal_success_jump = -1, signal_not_eperm_jump = -1, signal_not_esrch_jump = -1, signal_eperm_to_flags_jump = -1;
+    int flags_probe_label = -1, flags_read_fail_jump = -1, flags_not_exiting_jump = -1;
+    int exit_state_read_fail_jump = -1, exit_state_zero_jump = -1;
+    int progress_store_null_jump = -1, progress_already_label = -1;
+    int progress_accept_done_jump = -1, progress_already_done_jump = -1;
+    int progress_store_failed_label = -1;
+    int progress_accept_label = -1, progress_failure_label = -1;
 #define E(...) do { if (n >= max) { errno = E2BIG; return -1; } out[n++] = __VA_ARGS__; } while (0)
 #define EARLY(x) do { if (early_n >= 12) { errno = E2BIG; return -1; } early_skip[early_n++] = n; E(x); } while (0)
 #define REL(x) do { if (release_n >= 32) { errno = E2BIG; return -1; } release_skip[release_n++] = n; E(x); } while (0)
@@ -1673,6 +1749,7 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     E(I_MOV64_IMM(R1, 1)); \
     E(I_STX_ATOMIC_ADD_DW(R0, R1, (off))); \
 } while (0)
+
 
     E(I_MOV64_REG(R8, R1));                    /* bpf_iter__bpf_map_elem */
     if (revoke_only) {
@@ -1807,15 +1884,155 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         E(I_ST_W(R10, -52, 1));               /* exact live member */
     } else {
         E(I_ST_W(R10, -52, 1));               /* exact live member */
+        E(I_MOV64_IMM(R0, -EIO));
+        E(I_STX_W(R10, R0, -48));             /* fail closed until accepted */
+
+        /* Inventory slot is the stable idempotency key; PID reuse cannot
+         * inherit progress from another slot or group generation. */
+        E(I_LDX_W(R0, R10, -28));
+        E(I_STX_W(R10, R0, -8));
+        E(I_LD_MAP_FD_LO(R1, progress_fd));
+        E(I_LD_MAP_FD_HI());
+        E(I_MOV64_REG(R2, R10));
+        E(I_ADD64_IMM(R2, -8));
+        E(I_CALL(BPF_FUNC_map_lookup_elem));
+        progress_lookup_null_jump = n;
+        E(I_JEQ_IMM(R0, 0, 0));
+        E(I_MOV64_REG(R9, R0));               /* progress map value pointer */
+        E(I_LDX_W(R0, R9, 0));
+        progress_already_jump = n;
+        E(I_JEQ_IMM(R0, SEAL_REAP_PROGRESS_ACCEPTED, 0));
+        E(I_MOV32_IMM(R0, SEAL_REAP_PROGRESS_INFLIGHT));
+        E(I_STX_W(R9, R0, 0));                /* persist INFLIGHT before signal */
+
         E(I_MOV64_REG(R1, R6));
         E(I_MOV64_IMM(R2, 9));                /* SIGKILL */
         E(I_MOV64_IMM(R3, 0));                /* PIDTYPE_PID */
         E(I_MOV64_IMM(R4, 0));
         E(I_CALL_KFUNC(send_signal_task_btf));
         E(I_STX_W(R10, R0, -48));             /* signal result */
+        signal_result_error_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));
+        signal_success_jump = n;
+        E(I_JA(0));                            /* helper success -> persist ACCEPTED */
+        signal_error_label = n;
+
+        /* A retry may race the target entering PF_EXITING after the primary
+         * successfully queued SIGKILL but before it persisted ACCEPTED. In
+         * that exact state -EPERM means the task is already terminating. */
+        E(I_LDX_W(R0, R10, -48));
+        signal_not_eperm_jump = n;
+        E(I_JNE_IMM(R0, -EPERM, 0));
+        signal_eperm_to_flags_jump = n;
+        E(I_JA(0));
+        signal_not_esrch_jump = n;
+        E(I_JNE_IMM(R0, -ESRCH, 0));
+        flags_probe_label = n;
+        E(I_MOV64_REG(R1, R10));
+        E(I_ADD64_IMM(R1, -56));
+        E(I_MOV64_IMM(R2, 4));
+        E(I_MOV64_REG(R3, R6));
+        E(I_ADD64_IMM(R3, task_flags_off));
+        E(I_CALL(BPF_FUNC_probe_read_kernel));
+        flags_read_fail_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_W(R0, R10, -56));
+        E(I_AND64_IMM(R0, SEAL_PF_EXITING));
+        flags_not_exiting_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));               /* PF_EXITING -> accepted */
+
+        /* Some kernels clear PF_EXITING before the zombie/dead task is
+         * finally removed. exit_state independently covers that terminal
+         * state; neither error code alone is enough to mark a slot accepted. */
+        E(I_MOV64_REG(R1, R10));
+        E(I_ADD64_IMM(R1, -56));
+        E(I_MOV64_IMM(R2, 4));
+        E(I_MOV64_REG(R3, R6));
+        E(I_ADD64_IMM(R3, task_exit_state_off));
+        E(I_CALL(BPF_FUNC_probe_read_kernel));
+        exit_state_read_fail_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_W(R0, R10, -56));
+        exit_state_zero_jump = n;
+        E(I_JEQ_IMM(R0, 0, 0));
+
+        progress_accept_label = n;
+        E(I_LDX_W(R0, R10, -28));
+        E(I_STX_W(R10, R0, -8));
+        E(I_LD_MAP_FD_LO(R1, progress_fd));
+        E(I_LD_MAP_FD_HI());
+        E(I_MOV64_REG(R2, R10));
+        E(I_ADD64_IMM(R2, -8));
+        E(I_CALL(BPF_FUNC_map_lookup_elem));
+        progress_store_null_jump = n;
+        E(I_JEQ_IMM(R0, 0, 0));
+        E(I_MOV32_IMM(R1, SEAL_REAP_PROGRESS_ACCEPTED));
+        E(I_STX_W(R0, R1, 0));
+        E(I_MOV64_IMM(R0, 0));
+        E(I_STX_W(R10, R0, -48));
+        progress_accept_done_jump = n;
+        E(I_JA(0));
+
+        progress_already_label = n;
+        E(I_MOV64_IMM(R0, 0));
+        E(I_STX_W(R10, R0, -48));
+        progress_already_done_jump = n;
+        E(I_JA(0));
+
+        progress_store_failed_label = n;
+        E(I_MOV64_IMM(R0, -EIO));
+        E(I_STX_W(R10, R0, -48));
+        E(I_JA(0));
+        progress_failure_label = n;
+        /* Preserve the helper error; initial map lookup was preloaded with EIO. */
+        E(I_JA(0));
     }
 
     release_label = n;
+    if (!revoke_only) {
+        if (progress_lookup_null_jump >= 0)
+            out[progress_lookup_null_jump].off =
+                (int16_t)(progress_failure_label - progress_lookup_null_jump - 1);
+        if (progress_already_jump >= 0)
+            out[progress_already_jump].off =
+                (int16_t)(progress_already_label - progress_already_jump - 1);
+        if (signal_result_error_jump >= 0)
+            out[signal_result_error_jump].off =
+                (int16_t)(signal_error_label - signal_result_error_jump - 1);
+        if (signal_success_jump >= 0)
+            out[signal_success_jump].off =
+                (int16_t)(progress_accept_label - signal_success_jump - 1);
+        if (signal_not_eperm_jump >= 0)
+            out[signal_not_eperm_jump].off =
+                (int16_t)(signal_not_esrch_jump - signal_not_eperm_jump - 1);
+        if (signal_eperm_to_flags_jump >= 0)
+            out[signal_eperm_to_flags_jump].off =
+                (int16_t)(flags_probe_label - signal_eperm_to_flags_jump - 1);
+        if (signal_not_esrch_jump >= 0)
+            out[signal_not_esrch_jump].off =
+                (int16_t)(progress_failure_label - signal_not_esrch_jump - 1);
+        if (flags_read_fail_jump >= 0)
+            out[flags_read_fail_jump].off =
+                (int16_t)(progress_failure_label - flags_read_fail_jump - 1);
+        if (flags_not_exiting_jump >= 0)
+            out[flags_not_exiting_jump].off =
+                (int16_t)(progress_accept_label - flags_not_exiting_jump - 1);
+        if (exit_state_read_fail_jump >= 0)
+            out[exit_state_read_fail_jump].off =
+                (int16_t)(progress_failure_label - exit_state_read_fail_jump - 1);
+        if (exit_state_zero_jump >= 0)
+            out[exit_state_zero_jump].off =
+                (int16_t)(progress_failure_label - exit_state_zero_jump - 1);
+        if (progress_store_null_jump >= 0)
+            out[progress_store_null_jump].off =
+                (int16_t)(progress_store_failed_label - progress_store_null_jump - 1);
+        if (progress_accept_done_jump >= 0)
+            out[progress_accept_done_jump].off =
+                (int16_t)(release_label - progress_accept_done_jump - 1);
+        if (progress_already_done_jump >= 0)
+            out[progress_already_done_jump].off =
+                (int16_t)(release_label - progress_already_done_jump - 1);
+    }
     E(I_MOV64_REG(R1, R6));
     E(I_CALL_KFUNC(task_release_btf));        /* all map values are dead now */
     E(I_LDX_W(R0, R10, -52));
@@ -2732,8 +2949,12 @@ int arcum_seal_init(void) {
     g_tgid_offset = btf_struct_member_offset(&btf, "task_struct", "tgid");
     g_pid_offset = btf_struct_member_offset(&btf, "task_struct", "pid");
     g_start_time_offset = btf_struct_member_offset(&btf, "task_struct", "start_time");
+    g_task_flags_offset = btf_struct_member_offset(&btf, "task_struct", "flags");
+    g_task_exit_state_offset = btf_struct_member_offset(&btf, "task_struct", "exit_state");
     if (g_tgid_offset < 0 || g_pid_offset < 0 || g_start_time_offset < 0 ||
-        g_pid_offset > 32767 || g_start_time_offset > 32767) {
+        g_task_flags_offset < 0 || g_task_exit_state_offset < 0 ||
+        g_pid_offset > 32767 || g_start_time_offset > 32767 ||
+        g_task_flags_offset > 32767 || g_task_exit_state_offset > 32767) {
         fprintf(stderr, "arcum-seal: cannot find bounded-index task identity fields in BTF\n");
         btf_free(&btf);
         return -1;
@@ -2867,6 +3088,13 @@ int arcum_seal_init(void) {
                                            sizeof(struct seal_reap_stats), 1, 0);
     if (g_task_reap_stats_fd < 0) {
         fprintf(stderr, "arcum-seal: task reaper stats map: %s\\n", strerror(errno));
+        return -1;
+    }
+    g_task_reap_progress_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, 4, 4,
+                                              SEAL_TASK_INVENTORY_CAPACITY, 0);
+    if (g_task_reap_progress_fd < 0) {
+        fprintf(stderr, "arcum-seal: task reaper progress map creation failed: %s\n",
+                strerror(errno));
         return -1;
     }
     g_exec_allow_fd = create_seal_exec_allow_map();
@@ -3177,7 +3405,8 @@ int arcum_seal_init(void) {
             g_task_storage_fd, g_owner_tid_fd,
             g_tgid_offset, g_start_time_offset,
             g_task_reap_stats_fd, g_task_admission_state_fd,
-            g_task_group_id, g_task_group_generation,
+            g_task_reap_progress_fd, g_task_flags_offset,
+            g_task_exit_state_offset, g_task_group_id, g_task_group_generation,
             g_task_policy_id, 1, task_from_pid_btf,
             send_signal_task_btf, task_release_btf);
         if (iter_n < 0) {
@@ -3205,7 +3434,8 @@ int arcum_seal_init(void) {
             g_task_storage_fd, g_owner_tid_fd,
             g_tgid_offset, g_start_time_offset,
             g_task_reap_stats_fd, g_task_admission_state_fd,
-            g_task_group_id, g_task_group_generation,
+            g_task_reap_progress_fd, g_task_flags_offset,
+            g_task_exit_state_offset, g_task_group_id, g_task_group_generation,
             g_task_policy_id, 0, task_from_pid_btf,
             send_signal_task_btf, task_release_btf);
         if (iter_n < 0) {
@@ -3228,7 +3458,8 @@ int arcum_seal_init(void) {
             fprintf(stderr, "arcum-seal: pin bounded task reaper kill link: %s\n", strerror(errno));
             return -1;
         }
-        if (bpf_obj_pin(g_task_inventory_fd, "/sys/fs/bpf/arcum/task-inventory") != 0) {
+        if (bpf_obj_pin(g_task_inventory_fd, "/sys/fs/bpf/arcum/task-inventory") != 0 ||
+            bpf_obj_pin(g_task_reap_progress_fd, "/sys/fs/bpf/arcum/task-reap-progress") != 0) {
             fprintf(stderr, "arcum-seal: pin bounded task inventory: %s\n", strerror(errno));
             return -1;
         }
@@ -4895,7 +5126,7 @@ int arcum_seal_revoke_group_now(uint64_t generation,
 int arcum_seal_arm(void) {
     uint64_t current_owner;
     if (g_sealed_fd < 0 || g_pids_fd < 0 || g_owner_fd < 0 || g_owner_tid_fd < 0 ||
-        g_task_reap_stats_fd < 0 || g_task_reap_iter_link_fd < 0 || g_task_reap_revoke_link_fd < 0 ||
+        g_task_reap_stats_fd < 0 || g_task_reap_progress_fd < 0 || g_task_reap_iter_link_fd < 0 || g_task_reap_revoke_link_fd < 0 ||
         g_task_admission_state_fd < 0 || g_task_admission_pending_fd < 0 ||
         g_task_inventory_fd < 0 ||
         g_task_free_link < 0 || g_task_fork_link < 0 || g_nowned != SEAL_LINK_COUNT ||
@@ -4982,11 +5213,21 @@ int arcum_seal_arm(void) {
         bpf_map_freeze(g_task_admission_state_fd) != 0 ||
         bpf_map_freeze(g_task_admission_pending_fd) != 0 ||
         bpf_map_freeze(g_task_inventory_fd) != 0 ||
+        bpf_map_freeze(g_task_reap_progress_fd) != 0 ||
         bpf_map_freeze(g_exec_allow_fd) != 0 ||
         bpf_map_freeze(g_task_reap_stats_fd) != 0) {
         fprintf(stderr, "arcum-seal: freeze TASK_STORAGE/group budget: %s\\n",
                 strerror(errno));
         return -1;
+    }
+    {
+        uint32_t progress_probe_key = 0;
+        uint32_t progress_probe_value = SEAL_REAP_PROGRESS_UNTOUCHED;
+        if (bpf_map_update(g_task_reap_progress_fd, &progress_probe_key,
+                           &progress_probe_value, 0) == 0 || errno != EPERM) {
+            fprintf(stderr, "arcum-seal: reaper progress map was not frozen against userspace updates\n");
+            return -1;
+        }
     }
     {
         uint32_t probe_key = (uint32_t)g_protected_pids[0];

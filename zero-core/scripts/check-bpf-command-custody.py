@@ -1028,4 +1028,36 @@ for required in (
 ):
     if required not in pair:
         raise SystemExit(f"FAIL CP066 production Guardian pair bootstrap missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, 17 owned hooks and TASK_STORAGE custody")
+# CP067: signal-progress is a bounded inventory-slot map, not TASK_STORAGE.reserved.
+for required in (
+    "g_task_reap_progress_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY",
+    "SEAL_REAP_PROGRESS_UNTOUCHED 0U",
+    "SEAL_REAP_PROGRESS_INFLIGHT 1U",
+    "SEAL_REAP_PROGRESS_ACCEPTED 2U",
+    "task-reap-progress",
+    "bpf_map_freeze(g_task_reap_progress_fd)",
+    "reaper progress map was not frozen against userspace updates",
+    "I_MOV32_IMM(R0, SEAL_REAP_PROGRESS_INFLIGHT)",
+    "I_MOV32_IMM(R1, SEAL_REAP_PROGRESS_ACCEPTED)",
+    "I_AND64_IMM(R0, SEAL_PF_EXITING)",
+    "int arcum_seal_test_set_reaper_progress",
+    "int arcum_seal_test_find_inventory_slot",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP067 signal progress implementation missing {required}")
+for required in (
+    "guardian_primary_crash_failover_guest_test(1U)",
+    "guardian-primary-crash-partial-progress",
+    "guardian-primary-crash-inflight-progress",
+    "guardian-primary-crash-inflight-exiting-progress",
+    "PASS CP067 pre-seeded progress state=2 slot=",
+    "PASS CP067 pre-seeded progress state=1 slot=",
+    "target_exiting=1",
+    "ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS",
+    "ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS",
+    "ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS",
+    "PASS CP067 repeated reaper after accepted signals returned with zero failures",
+):
+    if required not in guest and required not in admission_runner:
+        raise SystemExit(f"FAIL CP067 partial-progress regression missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, 17 owned hooks and TASK_STORAGE custody")
