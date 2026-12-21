@@ -12,7 +12,7 @@ CP-082 adds an owned `sched_process_exit` raw-tracepoint publisher. It obtains a
 
 The CP-081 final `task_free` hook now accepts both workload and supervisor inventory roles. It resolves the exact identity hash entry, revalidates the inventory PID/role/start_time, preserves in-flight/test-held reaper progress, retires eligible progress and the inventory record, and removes the identity entry. A missing/mismatched identity or failed map operation never authorizes freeing a possibly live/reused slot.
 
-The Guardian-backed guest proves the supervisor occupied the supervisor partition before exit; workload churn first retires 33 earlier exits; a live sibling remains during the pre-teardown identity count; the identity map contains exactly one entry while that sibling is alive; normal group revocation kills the supervisor and sibling; final task_free removes both inventory records and leaves the identity map empty. This prevents both stale supervisor slots and stale exact-identity hash entries from consuming the bounded 128-slot inventory/map capacity.
+The Guardian-backed guest proves two independently enrolled supervisors occupied distinct upper-half inventory slots before exit; workload churn first retires 33 earlier exits; a live sibling remains during the pre-teardown identity count; the identity map contains exactly one entry while that sibling is alive; normal group revocation reports three matches/signals and kills both supervisors plus the sibling; final task_free removes both supervisor records, the workload record and the remaining identity-map entry. This prevents both stale supervisor slots and stale exact-identity hash entries from consuming the bounded 128-slot inventory/map capacity.
 
 ## Validation
 

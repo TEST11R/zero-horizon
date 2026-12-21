@@ -1253,6 +1253,12 @@ for required in (
 for required in (
     "identity_count != 1",
     "identity_count != 0",
+    "pid_t supervisor = -1, supervisor2 = -1, guardian = -1",
+    "supervisor2_slot = UINT32_MAX",
+    "supervisor_slot == supervisor2_slot",
+    "supervisor2_slot_remaining",
+    "reap.matched != 3",
+    "supervisor2 = -1;",
     "ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS",
 ):
     if required not in guest:

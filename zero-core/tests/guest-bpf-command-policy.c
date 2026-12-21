@@ -1042,8 +1042,8 @@ static int supervisor_lease_expiry_guest_test(void) {
 static int task_free_inventory_cleanup_guest_test(void) {
     int request[2] = {-1, -1}, report_pipe[2] = {-1, -1};
     int guardian_ready[2] = {-1, -1}, guardian_stop[2] = {-1, -1};
-    pid_t supervisor = -1, guardian = -1;
-    int supervisor_pidfd = -1, guardian_pidfd = -1;
+    pid_t supervisor = -1, supervisor2 = -1, guardian = -1;
+    int supervisor_pidfd = -1, supervisor2_pidfd = -1, guardian_pidfd = -1;
     pid_t active_pid = -1;
     int rc = 1;
     struct cp081_exit_report report;
@@ -1150,6 +1150,22 @@ static int task_free_inventory_cleanup_guest_test(void) {
         for (;;) pause();
     }
 
+    /* A second independently enrolled supervisor stays idle. The reaper must
+     * retire both supervisor slots without confusing their PID/start_time
+     * identity entries or touching Guardian state. */
+    supervisor2 = fork();
+    if (supervisor2 < 0) {
+        perror("CP082 fork second supervisor");
+        goto done;
+    }
+    if (supervisor2 == 0) {
+        close(request[0]); close(request[1]);
+        close(report_pipe[0]); close(report_pipe[1]);
+        close(guardian_ready[0]); close(guardian_ready[1]);
+        close(guardian_stop[0]); close(guardian_stop[1]);
+        for (;;) pause();
+    }
+
     close(request[0]); request[0] = -1;
     close(report_pipe[1]); report_pipe[1] = -1;
     supervisor_pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
@@ -1159,6 +1175,14 @@ static int task_free_inventory_cleanup_guest_test(void) {
     }
     close(supervisor_pidfd);
     supervisor_pidfd = -1;
+    supervisor2_pidfd = (int)syscall(SYS_pidfd_open, supervisor2, 0);
+    if (supervisor2_pidfd < 0 ||
+        arcum_seal_add_pidfd(supervisor2_pidfd) != 0) {
+        perror("CP082 second supervisor enrollment");
+        goto done;
+    }
+    close(supervisor2_pidfd);
+    supervisor2_pidfd = -1;
 
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
@@ -1171,9 +1195,12 @@ static int task_free_inventory_cleanup_guest_test(void) {
     const uint64_t expiry_ns = now_ns + UINT64_C(60000000000);
     const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
                              (uint32_t)supervisor;
+    const uint64_t subject2 = ((uint64_t)(uint32_t)supervisor2 << 32) |
+                              (uint32_t)supervisor2;
     uint8_t proof[32];
     memset(proof, 0x81, sizeof proof);
-    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0) {
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0 ||
+        arcum_seal_authorize_supervisor(subject2, 1, expiry_ns, proof) != 0) {
         explicit_bzero(proof, sizeof proof);
         perror("CP081 supervisor authorization");
         goto done;
@@ -1261,21 +1288,23 @@ static int task_free_inventory_cleanup_guest_test(void) {
                 active_slot);
         goto done;
     }
-    uint32_t supervisor_slot = UINT32_MAX;
+    uint32_t supervisor_slot = UINT32_MAX, supervisor2_slot = UINT32_MAX;
     for (uint32_t slot = 0; slot < 128; slot++) {
-        if (inventory_pids[slot] == (uint32_t)supervisor &&
-            inventory_roles[slot] == 1U) {
+        if (inventory_roles[slot] != 1U) continue;
+        if (inventory_pids[slot] == (uint32_t)supervisor)
             supervisor_slot = slot;
-            break;
-        }
+        if (inventory_pids[slot] == (uint32_t)supervisor2)
+            supervisor2_slot = slot;
     }
-    if (supervisor_slot < 64 || supervisor_slot >= 128) {
-        fprintf(stderr, "FAIL CP082 enrolled supervisor inventory missing or outside supervisor partition slot=%u\\n",
-                supervisor_slot);
+    if (supervisor_slot < 64 || supervisor_slot >= 128 ||
+        supervisor2_slot < 64 || supervisor2_slot >= 128 ||
+        supervisor_slot == supervisor2_slot) {
+        fprintf(stderr, "FAIL CP082 supervisors do not occupy distinct reserved slots: first=%u second=%u\\n",
+                supervisor_slot, supervisor2_slot);
         goto done;
     }
-    dprintf(2, "CP081_INITIAL_INVENTORY_SNAPSHOT_DONE supervisor_slot=%u\\n",
-            supervisor_slot);
+    dprintf(2, "CP082_INITIAL_SUPERVISOR_SLOTS first=%u second=%u\\n",
+            supervisor_slot, supervisor2_slot);
 
     int pending[CP081_EXIT_REPORT_CAPACITY];
     for (int i = 0; i < report.count; i++) pending[i] = 1;
@@ -1344,7 +1373,7 @@ static int task_free_inventory_cleanup_guest_test(void) {
     puts("ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS");
 
     if (arcum_seal_revoke_group_now(1, &reap) != 0 ||
-        reap.matched != 2 || reap.signaled != 2 || reap.failed != 0) {
+        reap.matched != 3 || reap.signaled != 3 || reap.failed != 0) {
         fprintf(stderr, "FAIL CP081 reaper after inventory retirement matched=%llu signaled=%llu failed=%llu errno=%d\n",
                 (unsigned long long)reap.matched,
                 (unsigned long long)reap.signaled,
@@ -1358,6 +1387,12 @@ static int task_free_inventory_cleanup_guest_test(void) {
                 status, errno);
         goto done;
     }
+    if (waitpid(supervisor2, &status, 0) != supervisor2 ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP082 second supervisor was not reaped status=%d errno=%d\\n",
+                status, errno);
+        goto done;
+    }
     if (waitpid(active_pid, &status, 0) != active_pid ||
         !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
         fprintf(stderr, "FAIL CP081 live workload was not adopted/reaped status=%d errno=%d\\n",
@@ -1368,9 +1403,11 @@ static int task_free_inventory_cleanup_guest_test(void) {
     /* waitpid can complete before final task_struct release. Wait for the
      * supervisor exit hook to publish its exact identity and task_free to
      * retire both the supervisor and the active workload inventory entries. */
-    int supervisor_slot_remaining = 1, workload_slot_remaining = 1;
+    int supervisor_slot_remaining = 1, supervisor2_slot_remaining = 1;
+    int workload_slot_remaining = 1;
     for (int attempt = 0; attempt < 500 &&
-         (supervisor_slot_remaining || workload_slot_remaining); attempt++) {
+         (supervisor_slot_remaining || supervisor2_slot_remaining ||
+          workload_slot_remaining); attempt++) {
         inventory_count = arcum_seal_test_inventory_snapshot(
             inventory_pids, inventory_roles, 128);
         if (inventory_count != 128) {
@@ -1379,23 +1416,30 @@ static int task_free_inventory_cleanup_guest_test(void) {
             goto done;
         }
         supervisor_slot_remaining = 0;
+        supervisor2_slot_remaining = 0;
         workload_slot_remaining = 0;
         for (uint32_t slot = 0; slot < 128; slot++) {
             if (inventory_pids[slot] == (uint32_t)supervisor &&
                 inventory_roles[slot] != 0)
                 supervisor_slot_remaining = 1;
+            if (inventory_pids[slot] == (uint32_t)supervisor2 &&
+                inventory_roles[slot] != 0)
+                supervisor2_slot_remaining = 1;
             if (inventory_pids[slot] == (uint32_t)active_pid &&
                 inventory_roles[slot] != 0)
                 workload_slot_remaining = 1;
         }
-        if (supervisor_slot_remaining || workload_slot_remaining) {
+        if (supervisor_slot_remaining || supervisor2_slot_remaining ||
+            workload_slot_remaining) {
             struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
             while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
         }
     }
-    if (supervisor_slot_remaining || workload_slot_remaining) {
-        fprintf(stderr, "FAIL CP082 final task_free did not retire supervisor=%d workload=%d identity entries\\n",
-                supervisor_slot_remaining, workload_slot_remaining);
+    if (supervisor_slot_remaining || supervisor2_slot_remaining ||
+        workload_slot_remaining) {
+        fprintf(stderr, "FAIL CP082 final task_free did not retire supervisors=%d/%d workload=%d identity entries\\n",
+                supervisor_slot_remaining, supervisor2_slot_remaining,
+                workload_slot_remaining);
         goto done;
     }
     identity_count = SIZE_MAX;
@@ -1405,9 +1449,10 @@ static int task_free_inventory_cleanup_guest_test(void) {
                 identity_count, errno);
         goto done;
     }
-    puts("PASS CP082 sched_process_exit published exact supervisor identity and task_free retired the reserved supervisor inventory slot");
+    puts("PASS CP082 sched_process_exit published exact identities for both supervisors; task_free retired both distinct reserved supervisor slots");
     puts("ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS");
     supervisor = -1;
+    supervisor2 = -1;
     active_pid = -1;
     if (cp081_write_all(guardian_stop[1], "G", 1) != 0 ||
         waitpid(guardian, &status, 0) != guardian ||
@@ -1425,6 +1470,10 @@ done:
         (void)kill(supervisor, SIGKILL);
         (void)waitpid(supervisor, NULL, 0);
     }
+    if (supervisor2 > 0) {
+        (void)kill(supervisor2, SIGKILL);
+        (void)waitpid(supervisor2, NULL, 0);
+    }
     if (active_pid > 0) {
         (void)kill(active_pid, SIGKILL);
         (void)waitpid(active_pid, NULL, 0);
@@ -1435,6 +1484,7 @@ done:
         (void)waitpid(guardian, NULL, 0);
     }
     if (supervisor_pidfd >= 0) close(supervisor_pidfd);
+    if (supervisor2_pidfd >= 0) close(supervisor2_pidfd);
     if (guardian_pidfd >= 0) close(guardian_pidfd);
     if (request[0] >= 0) close(request[0]);
     if (request[1] >= 0) close(request[1]);
