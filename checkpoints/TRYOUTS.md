@@ -907,3 +907,14 @@ A test execution and a security result are different claims. A missing prerequis
 - Existing probe regression matrix also passes in each boot: clone3/fork/vfork/thread behavior, PIDFD reuse/identity, concurrent TASK_STORAGE lookup/exit stress, typed record inheritance, frozen supervisor/group budgets, multi-supervisor overspend prevention and BPF command custody.
 - Evidence: integration/zero-process-lifecycle/kernel-probe/results/cp079-namespace-clone3-pairs-20261221/. Raw and gzip logs, per-run probe/kernel/initramfs hashes and SHA256SUMS are retained.
 - Limits: disposable AArch64 QEMU TCG prototype only. Does not qualify unshare, setns, all clone flag combinations, production loader/policy, native hardware/KVM/Firecracker/jailer, provider-root anti-rollback or independent review.
+
+
+## ZH-CP-080 — production namespace-transition denial — 2026-12-21
+
+- Production implementation: seccomp self-filters and injected filters deny unshare(2)/setns(2) with EPERM on x86_64 and AArch64; BPF LSM task_alloc rejects all eight namespace-bearing clone flags from clone_flags before spawn quota checks.
+- Enrolled-supervisor positive/negative matrix: legacy clone(CLONE_NEWNS) denied; eight individual clone3 namespace flags and seven CLONE_NEWUSER namespace pairs denied with EPERM; ordinary fork succeeds and is reaped while ordinary spawn quota remains.
+- Protected contexts: arming owner, Guardian self-installed filter, and pre-existing foreign process receiving the ptrace-injected filter each deny unshare/setns with EPERM.
+- Production guest matrix: Oracle 7.0.0-1017 AArch64 QEMU TCG PASS 3/3; Ubuntu 6.17.0-42 x86_64 QEMU TCG PASS 3/3. All six runs individually checked the CP080 clone flags, CP080 seccomp and CP071 BPF-FD custody markers; no kernel panic/BUG/workqueue warning signatures.
+- Build/validation: make -C zero-core -j2 all PASS; native AArch64 guest build PASS; x86_64 cross-build with x86_64-linux-gnu-gcc PASS; python3 zero-core/scripts/check-bpf-command-custody.py PASS; make -C zero-core -j2 test-portable PASS; make -C integration/zero-process-lifecycle clean test PASS; git diff --check PASS.
+- Evidence: zero-core/tests/results/cp080-namespace-transition-denial-20261221/ contains six gzip-compressed serial captures, per-architecture kernel/guest/init/initramfs SHA-256 manifests, README and SHA256SUMS. SHA256SUMS verified.
+- Limits: QEMU TCG guest qualification only; not native hardware/KVM/Firecracker/jailer, hostile provider-root containment, hypervisor/kernel exploit protection, host reboot/power-loss anti-rollback, attestation, broad distro/kernel matrix or independent kernel/BPF/LSM review. ZH-015 remains PARTIAL.

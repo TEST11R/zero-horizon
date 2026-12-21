@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/magic.h>
+#include <linux/sched.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -76,6 +77,13 @@
 #define BPF_ITER_CREATE 33
 #endif
 #define BPF_PSEUDO_KFUNC_CALL 2
+
+/* Namespace creation is never an admitted Zero workload operation. The
+ * task_alloc LSM hook receives clone_flags as argument 1, so reject all
+ * namespace-producing clone/clone3 variants before consulting spawn quota. */
+#define ARCUM_CLONE_NAMESPACE_FLAGS \
+    (CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | \
+     CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWTIME)
 
 #ifndef BPF_LSM_MAC
 /* uapi enum value. 10 is BPF_CGROUP_INET4_CONNECT; that made the 6.1
@@ -1532,6 +1540,12 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
 #define ADMISSION_JUMP(x) do { if (admission_n >= 8) { errno=E2BIG; return -1; } admission_jumps[admission_n++]=n; EMIT(x); } while (0)
     EMIT(I_MOV64_REG(R8, R1));                         /* LSM ctx */
     EMIT(I_LDX_DW(R7, R8, 0));                        /* child task */
+    /* task_alloc(task, clone_flags): namespace flags are forbidden even
+     * while a supervisor still has spawn permits. This covers clone(2) and
+     * clone3(2); unshare/setns are separately denied by seccomp blindfold. */
+    EMIT(I_LDX_DW(R0, R8, 8));                        /* clone_flags */
+    EMIT(I_AND64_IMM(R0, ARCUM_CLONE_NAMESPACE_FLAGS));
+    DENY_JUMP(I_JNE_IMM(R0, 0, 0));                   /* no new namespaces */
     EMIT(I_CALL(BPF_FUNC_get_current_task_btf));       /* current parent */
     EMIT(I_MOV64_REG(R2, R0));
     EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
@@ -4289,20 +4303,24 @@ static int install_pidfd_blindfold(void) {
         {0x15, 1, 0, 0xc000003eu},  /* 1 jeq x86_64 -> 3 else 2 */
         {0x06, 0, 0, 0x7fff0000u},  /* 2 ret ALLOW */
         {0x20, 0, 0, 0},            /* 3 A = nr */
-        {0x15, 12, 0, 434},         /* 4 pidfd_open -> 17 */
-        {0x15, 11, 0, 438},         /* 5 pidfd_getfd -> 17 */
-        {0x15, 4, 0, 62},           /* 6 kill -> 11 */
-        {0x15, 3, 0, 200},          /* 7 tkill -> 11 */
-        {0x15, 2, 0, 424},          /* 8 pidfd_send_signal -> 11 */
-        {0x15, 4, 0, 234},          /* 9 tgkill -> 14 */
-        {0x06, 0, 0, 0x7fff0000u},  /* 10 ret ALLOW */
-        {0x20, 0, 0, 24},           /* 11 A = args[1] signal */
-        {0x15, 4, 0, 0},            /* 12 jeq 0 -> 17 else 13 */
-        {0x06, 0, 0, 0x7fff0000u},  /* 13 ret ALLOW */
-        {0x20, 0, 0, 32},           /* 14 A = args[2] */
-        {0x15, 1, 0, 0},            /* 15 jeq 0 -> 17 else 16 */
-        {0x06, 0, 0, 0x7fff0000u},  /* 16 ret ALLOW */
-        {0x06, 0, 0, 0x00050003u},  /* 17 ret ERRNO ESRCH */
+        {0x15, 0, 1, 272},          /* 4 unshare -> 5 */
+        {0x06, 0, 0, 0x00050001u},  /* 5 ret ERRNO EPERM */
+        {0x15, 0, 1, 308},          /* 6 setns -> 7 */
+        {0x06, 0, 0, 0x00050001u},  /* 7 ret ERRNO EPERM */
+        {0x15, 12, 0, 434},         /* 8 pidfd_open -> 21 */
+        {0x15, 11, 0, 438},         /* 9 pidfd_getfd -> 21 */
+        {0x15, 4, 0, 62},           /* 10 kill -> 15 */
+        {0x15, 3, 0, 200},          /* 11 tkill -> 15 */
+        {0x15, 2, 0, 424},          /* 12 pidfd_send_signal -> 15 */
+        {0x15, 4, 0, 234},          /* 13 tgkill -> 18 */
+        {0x06, 0, 0, 0x7fff0000u},  /* 14 ret ALLOW */
+        {0x20, 0, 0, 24},           /* 15 A = args[1] signal */
+        {0x15, 4, 0, 0},            /* 16 jeq 0 -> 21 else 17 */
+        {0x06, 0, 0, 0x7fff0000u},  /* 17 ret ALLOW */
+        {0x20, 0, 0, 32},           /* 18 A = args[2] */
+        {0x15, 1, 0, 0},            /* 19 jeq 0 -> 21 else 20 */
+        {0x06, 0, 0, 0x7fff0000u},  /* 20 ret ALLOW */
+        {0x06, 0, 0, 0x00050003u},  /* 21 ret ERRNO ESRCH */
     };
     struct {
         unsigned short len;
@@ -4452,6 +4470,10 @@ static int inject_blindfold(pid_t pid, const struct user_regs_struct *saved,
         {0x15, 1, 0, 0xc000003eu},
         {0x06, 0, 0, 0x7fff0000u},
         {0x20, 0, 0, 0},
+        {0x15, 0, 1, 272}, /* unshare -> EPERM */
+        {0x06, 0, 0, 0x00050001u},
+        {0x15, 0, 1, 308}, /* setns -> EPERM */
+        {0x06, 0, 0, 0x00050001u},
         {0x15, 12, 0, 434},
         {0x15, 11, 0, 438},
         {0x15, 4, 0, 62},
@@ -4475,7 +4497,7 @@ static int inject_blindfold(pid_t pid, const struct user_regs_struct *saved,
     unsigned long filt_addr = data;
     memcpy(rawp, &len, sizeof len);
     memcpy(rawp + 8, &filt_addr, sizeof filt_addr);
-    if (poke_bytes(pid, data + 160, rawp, sizeof rawp) != 0) return -1;
+    if (poke_bytes(pid, data + 256, rawp, sizeof rawp) != 0) return -1;
 
     unsigned char stub[128];
     unsigned char backup[128];
@@ -4492,7 +4514,7 @@ static int inject_blindfold(pid_t pid, const struct user_regs_struct *saved,
     stub[n++] = 0x48; stub[n++] = 0xb8; v = 157; memcpy(stub + n, &v, 8); n += 8;
     stub[n++] = 0x48; stub[n++] = 0xbf; v = 22; memcpy(stub + n, &v, 8); n += 8;
     stub[n++] = 0x48; stub[n++] = 0xbe; v = 2; memcpy(stub + n, &v, 8); n += 8;
-    stub[n++] = 0x48; stub[n++] = 0xba; v = data + 160; memcpy(stub + n, &v, 8); n += 8;
+    stub[n++] = 0x48; stub[n++] = 0xba; v = data + 256; memcpy(stub + n, &v, 8); n += 8;
     stub[n++] = 0x4d; stub[n++] = 0x31; stub[n++] = 0xd2;
     stub[n++] = 0x4d; stub[n++] = 0x31; stub[n++] = 0xc0;
     stub[n++] = 0x0f; stub[n++] = 0x05;
@@ -4806,6 +4828,10 @@ static int inject_blindfold(pid_t pid, const struct user_pt_regs *saved,
         {0x15, 1, 0, 0xc00000b7u}, /* AUDIT_ARCH_AARCH64 */
         {0x06, 0, 0, 0x7fff0000u},
         {0x20, 0, 0, 0},
+        {0x15, 0, 1, 97},          /* unshare -> EPERM */
+        {0x06, 0, 0, 0x00050001u},
+        {0x15, 0, 1, 268},         /* setns -> EPERM */
+        {0x06, 0, 0, 0x00050001u},
         {0x15, 12, 0, 434},        /* pidfd_open */
         {0x15, 11, 0, 438},        /* pidfd_getfd */
         {0x15, 4, 0, 129},         /* kill */
@@ -4829,7 +4855,7 @@ static int inject_blindfold(pid_t pid, const struct user_pt_regs *saved,
     unsigned long filt_addr = data;
     memcpy(rawp, &len, sizeof len);
     memcpy(rawp + 8, &filt_addr, sizeof filt_addr);
-    if (poke_bytes(pid, data + 160, rawp, sizeof rawp) != 0) return -1;
+    if (poke_bytes(pid, data + 256, rawp, sizeof rawp) != 0) return -1;
 
     static const unsigned char stub[8] = {
         0x01, 0x00, 0x00, 0xd4, /* svc #0 */
@@ -4844,7 +4870,7 @@ static int inject_blindfold(pid_t pid, const struct user_pt_regs *saved,
     if (run_arm64_syscall(pid, saved, code, 167, PR_SET_NO_NEW_PRIVS,
                           1, 0, 0, 0, &result) == 0 && result == 0 &&
         run_arm64_syscall(pid, saved, code, 167, PR_SET_SECCOMP,
-                          2, data + 160, 0, 0, &result) == 0 && result == 0)
+                          2, data + 256, 0, 0, &result) == 0 && result == 0)
         rc = 0;
     if (poke_bytes(pid, code, backup, sizeof backup) != 0) rc = -1;
     if (rc != 0)
@@ -4964,6 +4990,10 @@ static int install_pidfd_blindfold(void) {
         {0x15, 1, 0, 0xc00000b7u},
         {0x06, 0, 0, 0x7fff0000u},
         {0x20, 0, 0, 0},
+        {0x15, 0, 1, 97}, /* unshare -> EPERM */
+        {0x06, 0, 0, 0x00050001u},
+        {0x15, 0, 1, 268}, /* setns -> EPERM */
+        {0x06, 0, 0, 0x00050001u},
         {0x15, 12, 0, 434},
         {0x15, 11, 0, 438},
         {0x15, 4, 0, 129},

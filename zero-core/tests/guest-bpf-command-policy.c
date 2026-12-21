@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/bpf.h>
 #include <linux/sched.h>
+#include <sched.h>
 #include <linux/userfaultfd.h>
 #include <poll.h>
 #include <pthread.h>
@@ -43,6 +44,122 @@ static int call_bpf(enum bpf_cmd command, union bpf_attr *attr) {
 }
 
 
+struct namespace_clone_result {
+    int clone_denied;
+    int clone3_namespace_matrix_denied;
+    int normal_fork_allowed;
+    unsigned int clone3_denials;
+};
+
+static int namespace_clone_child(void *unused) {
+    (void)unused;
+    _exit(98);
+}
+
+static int check_namespace_clone_flags_denied(
+    const char *actor, struct namespace_clone_result *result) {
+    const size_t stack_size = 64U * 1024U;
+    void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    if (stack == MAP_FAILED) {
+        fprintf(stderr, "FAIL %s namespace clone stack: %s\n",
+                actor, strerror(errno));
+        return -1;
+    }
+
+    errno = 0;
+    pid_t child = clone(namespace_clone_child,
+                        (char *)stack + stack_size,
+                        CLONE_NEWNS | SIGCHLD, NULL);
+    result->clone_denied = child == -1 && errno == EPERM;
+    if (child == 0) _exit(98);
+    if (child > 0) {
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
+    }
+    if (!result->clone_denied) {
+        fprintf(stderr, "FAIL %s clone(CLONE_NEWNS) pid=%ld errno=%d expected EPERM\n",
+                actor, (long)child, errno);
+        munmap(stack, stack_size);
+        return -1;
+    }
+
+    const struct {
+        uint64_t flags;
+        const char *name;
+    } cases[] = {
+        {CLONE_NEWNS, "CLONE_NEWNS"},
+        {CLONE_NEWCGROUP, "CLONE_NEWCGROUP"},
+        {CLONE_NEWUTS, "CLONE_NEWUTS"},
+        {CLONE_NEWIPC, "CLONE_NEWIPC"},
+        {CLONE_NEWUSER, "CLONE_NEWUSER"},
+        {CLONE_NEWPID, "CLONE_NEWPID"},
+        {CLONE_NEWNET, "CLONE_NEWNET"},
+        {CLONE_NEWTIME, "CLONE_NEWTIME"},
+        {CLONE_NEWUSER | CLONE_NEWNS, "CLONE_NEWUSER|CLONE_NEWNS"},
+        {CLONE_NEWUSER | CLONE_NEWCGROUP, "CLONE_NEWUSER|CLONE_NEWCGROUP"},
+        {CLONE_NEWUSER | CLONE_NEWUTS, "CLONE_NEWUSER|CLONE_NEWUTS"},
+        {CLONE_NEWUSER | CLONE_NEWIPC, "CLONE_NEWUSER|CLONE_NEWIPC"},
+        {CLONE_NEWUSER | CLONE_NEWPID, "CLONE_NEWUSER|CLONE_NEWPID"},
+        {CLONE_NEWUSER | CLONE_NEWNET, "CLONE_NEWUSER|CLONE_NEWNET"},
+        {CLONE_NEWUSER | CLONE_NEWTIME, "CLONE_NEWUSER|CLONE_NEWTIME"},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct clone_args args;
+        memset(&args, 0, sizeof args);
+        args.flags = cases[i].flags;
+        args.exit_signal = SIGCHLD;
+        errno = 0;
+        long clone3_child = syscall(SYS_clone3, &args, sizeof args);
+        if (clone3_child == 0) _exit(99);
+        if (clone3_child > 0) {
+            (void)kill((pid_t)clone3_child, SIGKILL);
+            (void)waitpid((pid_t)clone3_child, NULL, 0);
+        }
+        if (clone3_child != -1 || errno != EPERM) {
+            fprintf(stderr,
+                    "FAIL %s clone3(%s) pid=%ld errno=%d expected EPERM\n",
+                    actor, cases[i].name, clone3_child, errno);
+            munmap(stack, stack_size);
+            return -1;
+        }
+        result->clone3_denials++;
+    }
+    result->clone3_namespace_matrix_denied =
+        result->clone3_denials == sizeof(cases) / sizeof(cases[0]);
+    if (!result->clone3_namespace_matrix_denied) {
+        fprintf(stderr, "FAIL %s clone3 namespace denial count=%u expected=%zu\n",
+                actor, result->clone3_denials,
+                sizeof(cases) / sizeof(cases[0]));
+        munmap(stack, stack_size);
+        return -1;
+    }
+
+    /* Prove the namespace attempts were not rejected because the supervisor
+     * had exhausted its ordinary spawn budget: a normal fork must still work. */
+    pid_t ordinary = fork();
+    if (ordinary == 0) _exit(0);
+    if (ordinary > 0) {
+        int status = 0;
+        pid_t waited;
+        do { waited = waitpid(ordinary, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        result->normal_fork_allowed =
+            waited == ordinary && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    munmap(stack, stack_size);
+    if (!result->normal_fork_allowed) {
+        fprintf(stderr, "FAIL %s normal fork was not admitted after namespace denials errno=%d\n",
+                actor, errno);
+        return -1;
+    }
+
+    printf("PASS %s production task_alloc namespace gate: legacy clone denied; all 8 clone3 namespace flags and 7 NEWUSER pairs denied; normal fork still admitted\n",
+           actor);
+    return 0;
+}
+
 struct task_spawn_result {
     int children_created;
     int child_fork_denied;
@@ -59,7 +176,33 @@ struct task_spawn_result {
     int spawn_clone3_pidfd_count;
     int thread_created;
     int thread_spawn_denied;
+    int namespace_unshare_denied;
+    int namespace_setns_denied;
 };
+
+static int check_namespace_syscalls_denied(const char *actor,
+                                           int *unshare_denied,
+                                           int *setns_denied) {
+    errno = 0;
+    long unshare_rc = syscall(SYS_unshare, 0);
+    *unshare_denied = unshare_rc == -1 && errno == EPERM;
+    if (!*unshare_denied) {
+        fprintf(stderr, "FAIL %s unshare(0) rc=%ld errno=%d expected EPERM\n",
+                actor, unshare_rc, errno);
+        return -1;
+    }
+    errno = 0;
+    long setns_rc = syscall(SYS_setns, -1, 0);
+    *setns_denied = setns_rc == -1 && errno == EPERM;
+    if (!*setns_denied) {
+        fprintf(stderr, "FAIL %s setns(-1,0) rc=%ld errno=%d expected EPERM\n",
+                actor, setns_rc, errno);
+        return -1;
+    }
+    printf("PASS %s seccomp namespace blindfold: unshare and setns denied with EPERM\n",
+           actor);
+    return 0;
+}
 
 static int descendant_fork_is_denied(void) {
     errno = 0;
@@ -138,7 +281,13 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd, int barr
         int held_gate[2] = {-1, -1};
         pid_t held_child = -1;
         memset(&result, 0, sizeof result);
-        if (request == 'p') {
+        if (request == 'n') {
+            if (check_namespace_syscalls_denied("injected protected supervisor",
+                                                &result.namespace_unshare_denied,
+                                                &result.namespace_setns_denied) != 0) {
+                result.unexpected_child++;
+            }
+        } else if (request == 'p') {
             errno = 0;
             pid_t pending_child = fork();
             if (pending_child < 0) {
@@ -2869,9 +3018,17 @@ static int guardian_recv_fds(int fd, struct guardian_wire_message *m,
 static int guardian_worker_main(void) {
     int fds[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
     const int sock = 3;
-    if (arcum_seal_guardian_prepare() != 0 ||
-        arcum_seccomp_deny_dangerous() != 0) {
-        perror("CP065 Guardian confinement"); return 91;
+    if (arcum_seal_guardian_prepare() != 0) {
+        perror("CP065 Guardian pidfd confinement"); return 91;
+    }
+    int guardian_unshare_denied = 0, guardian_setns_denied = 0;
+    if (check_namespace_syscalls_denied("Guardian",
+                                        &guardian_unshare_denied,
+                                        &guardian_setns_denied) != 0) {
+        return 90;
+    }
+    if (arcum_seccomp_deny_dangerous() != 0) {
+        perror("CP065 Guardian dangerous-syscall confinement"); return 91;
     }
     uint64_t identity = ((uint64_t)(uint32_t)getpid() << 32) |
                         (uint32_t)syscall(SYS_gettid);
@@ -3881,6 +4038,7 @@ static int map_fd_custody_guest_test(void) {
     static const char pinned_map[] = "/sys/fs/bpf/arcum/zh071-map-fd-custody";
     static const char denied_pin[] = "/sys/fs/bpf/arcum/zh071-map-fd-custody-denied";
     int protected_gate[2] = {-1, -1};
+    int protected_result[2] = {-1, -1};
     int foreign_gate[2] = {-1, -1};
     int foreign_result[2] = {-1, -1};
     int transfer_sock[2] = {-1, -1};
@@ -3929,7 +4087,8 @@ static int map_fd_custody_guest_test(void) {
     }
     duplicate_fd = fcntl(data_fd, F_DUPFD_CLOEXEC, 3);
     if (duplicate_fd < 0 ||
-        pipe(protected_gate) != 0 || pipe(foreign_gate) != 0 ||
+        pipe(protected_gate) != 0 || pipe(protected_result) != 0 ||
+        pipe(foreign_gate) != 0 ||
         pipe(foreign_result) != 0 ||
         socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, transfer_sock) != 0) {
         perror("CP071 descriptor custody setup");
@@ -3943,6 +4102,7 @@ static int map_fd_custody_guest_test(void) {
     }
     if (protected_pid == 0) {
         close(protected_gate[1]);
+        close(protected_result[0]);
         close(foreign_gate[0]); close(foreign_gate[1]);
         close(foreign_result[0]); close(foreign_result[1]);
         close(transfer_sock[0]); close(transfer_sock[1]);
@@ -3952,9 +4112,19 @@ static int map_fd_custody_guest_test(void) {
         ssize_t n;
         do { n = read(protected_gate[0], &byte, 1); }
         while (n < 0 && errno == EINTR);
+        if (n == 1 && byte == 'C') {
+            struct namespace_clone_result result = {0};
+            if (check_namespace_clone_flags_denied("enrolled supervisor",
+                                                   &result) != 0)
+                _exit(97);
+            do { n = write(protected_result[1], &result, sizeof result); }
+            while (n < 0 && errno == EINTR);
+            if (n != (ssize_t)sizeof result) _exit(96);
+        }
         for (;;) pause();
     }
     close(protected_gate[0]); protected_gate[0] = -1;
+    close(protected_result[1]); protected_result[1] = -1;
     int protected_pidfd = (int)syscall(SYS_pidfd_open, protected_pid, 0);
     if (protected_pidfd < 0 || arcum_seal_add_pidfd(protected_pidfd) != 0) {
         perror("CP071 register protected supervisor");
@@ -4109,7 +4279,9 @@ static int map_fd_custody_guest_test(void) {
             int objget_denied;
             int objpin_denied;
             int create_denied;
-        } result = {0, 0, 0, 0, 0, 0};
+            int namespace_unshare_denied;
+            int namespace_setns_denied;
+        } result = {0};
         union bpf_attr denied;
         memset(&denied, 0, sizeof denied);
         denied.map_fd = (uint32_t)data_fd;
@@ -4160,12 +4332,17 @@ static int map_fd_custody_guest_test(void) {
         rc = call_bpf(BPF_MAP_CREATE, &denied);
         result.create_denied = rc == -1 && errno == EPERM;
         if (rc >= 0) close(rc);
+        if (check_namespace_syscalls_denied("injected foreign process",
+                                            &result.namespace_unshare_denied,
+                                            &result.namespace_setns_denied) != 0)
+            result.create_denied = 0;
 
         ssize_t wrote = write(foreign_result[1], &result, sizeof result);
         _exit(wrote == (ssize_t)sizeof result &&
               result.original_denied && result.duplicate_denied &&
               result.transferred_denied && result.objget_denied &&
-              result.objpin_denied && result.create_denied ? 0 : 1);
+              result.objpin_denied && result.create_denied &&
+              result.namespace_unshare_denied && result.namespace_setns_denied ? 0 : 1);
     }
     close(foreign_gate[0]); foreign_gate[0] = -1;
     close(foreign_result[1]); foreign_result[1] = -1;
@@ -4176,6 +4353,39 @@ static int map_fd_custody_guest_test(void) {
         perror("CP071 arm with enrolled Guardian");
         return 1;
     }
+    int owner_unshare_denied = 0, owner_setns_denied = 0;
+    if (check_namespace_syscalls_denied("ARM owner",
+                                        &owner_unshare_denied,
+                                        &owner_setns_denied) != 0)
+        return 1;
+
+    /* The enrolled supervisor still owns its full spawn quota here. The
+     * production task_alloc hook must reject namespace-bearing clone paths
+     * before the ordinary permit-consumption path can authorize a child. */
+    if (write(protected_gate[1], "C", 1) != 1) {
+        perror("CP080 trigger namespace clone checks in protected supervisor");
+        return 1;
+    }
+    struct namespace_clone_result clone_checks = {0};
+    ssize_t clone_result_n;
+    do {
+        clone_result_n = read(protected_result[0], &clone_checks,
+                              sizeof clone_checks);
+    } while (clone_result_n < 0 && errno == EINTR);
+    if (clone_result_n != (ssize_t)sizeof clone_checks ||
+        !clone_checks.clone_denied ||
+        !clone_checks.clone3_namespace_matrix_denied ||
+        !clone_checks.normal_fork_allowed ||
+        clone_checks.clone3_denials != 15) {
+        fprintf(stderr, "FAIL CP080 active supervisor namespace clone checks clone=%d clone3_matrix=%d clone3_denials=%u normal_fork=%d read=%zd\n",
+                clone_checks.clone_denied,
+                clone_checks.clone3_namespace_matrix_denied,
+                clone_checks.clone3_denials, clone_checks.normal_fork_allowed,
+                clone_result_n);
+        return 1;
+    }
+    puts("ZH080_NAMESPACE_CLONE_FLAGS_PASS");
+
     errno = 0;
     if (arcum_seal_unregister_guardian_pidfd_slot(1) == 0 || errno != EPERM) {
         fprintf(stderr, "FAIL CP072 post-ARM Guardian replacement was not denied errno=%d\\n",
@@ -4218,6 +4428,8 @@ static int map_fd_custody_guest_test(void) {
         int objget_denied;
         int objpin_denied;
         int create_denied;
+        int namespace_unshare_denied;
+        int namespace_setns_denied;
     } checks;
     memset(&checks, 0, sizeof checks);
     ssize_t got;
@@ -4226,7 +4438,8 @@ static int map_fd_custody_guest_test(void) {
     if (got != (ssize_t)sizeof checks ||
         !checks.original_denied || !checks.duplicate_denied ||
         !checks.transferred_denied || !checks.objget_denied ||
-        !checks.objpin_denied || !checks.create_denied) {
+        !checks.objpin_denied || !checks.create_denied ||
+        !checks.namespace_unshare_denied || !checks.namespace_setns_denied) {
         fprintf(stderr,
                 "FAIL CP071 map-FD custody original=%d dup=%d scm=%d objget=%d objpin=%d create=%d read=%zd\n",
                 checks.original_denied, checks.duplicate_denied,
@@ -4268,7 +4481,11 @@ static int map_fd_custody_guest_test(void) {
     close(foreign_gate[1]);
     close(foreign_result[0]);
     close(protected_gate[1]);
+    close(protected_result[0]);
+    puts("PASS CP080 injected pre-existing task: unshare/setns denied with EPERM");
     puts("PASS CP071 pre-opened, duplicated and SCM_RIGHTS-transferred BPF map FDs denied after ARM; pinned-map rediscovery, map create and pin denied; owner map lookup retained");
+    puts("ZH080_NAMESPACE_SYSCALL_SECCOMP_PASS");
+    puts("PASS CP080 namespace-bearing clone/clone3 rejected by production task_alloc before permit consumption");
     puts("ZH071_MAP_FD_CUSTODY_PASS");
     return 0;
 }
@@ -4544,6 +4761,11 @@ int main(int argc, char **argv) {
         if (arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 1) {
             fprintf(stderr, "FAIL arm did not publish sealed=1 (sealed=%u)\n", sealed); return 1;
         }
+        int owner_unshare_denied = 0, owner_setns_denied = 0;
+        if (check_namespace_syscalls_denied("ARM owner",
+                                            &owner_unshare_denied,
+                                            &owner_setns_denied) != 0)
+            return 1;
         if (write(protected_gate[1], "H", 1) != 1 ||
             write(second_gate[1], "h", 1) != 1 ||
             write(spawn_barrier[1], "ss", 2) != 2) {
@@ -4593,6 +4815,30 @@ int main(int argc, char **argv) {
                second_spawn_batch.spawn_clone3_count, second_spawn_batch.spawn_clone3_pidfd_count,
                second_spawn_batch.thread_created, second_spawn_batch.thread_spawn_denied);
         puts("PASS concurrent TASK_STORAGE admission: two supervisors consumed 64 shared permits across fork/vfork/clone3/clone3-pidfd/pthread; nested task creation denied for all workload roles; no CAS admission loss");
+
+        if (write(protected_gate[1], "n", 1) != 1 ||
+            write(second_gate[1], "n", 1) != 1) {
+            perror("request namespace seccomp checks from existing supervisors");
+            return 1;
+        }
+        struct task_spawn_result namespace_a, namespace_b;
+        memset(&namespace_a, 0, sizeof namespace_a);
+        memset(&namespace_b, 0, sizeof namespace_b);
+        if (read(protected_result[0], &namespace_a, sizeof namespace_a) != sizeof namespace_a ||
+            read(second_result[0], &namespace_b, sizeof namespace_b) != sizeof namespace_b ||
+            !namespace_a.namespace_unshare_denied ||
+            !namespace_a.namespace_setns_denied ||
+            !namespace_b.namespace_unshare_denied ||
+            !namespace_b.namespace_setns_denied ||
+            namespace_a.unexpected_child != 0 || namespace_b.unexpected_child != 0) {
+            fprintf(stderr, "FAIL injected supervisor namespace blindfold: A=%d/%d B=%d/%d unexpected=%d/%d\n",
+                    namespace_a.namespace_unshare_denied, namespace_a.namespace_setns_denied,
+                    namespace_b.namespace_unshare_denied, namespace_b.namespace_setns_denied,
+                    namespace_a.unexpected_child, namespace_b.unexpected_child);
+            return 1;
+        }
+        puts("PASS existing TASK_STORAGE supervisors: unshare/setns denied by injected seccomp filter");
+        puts("ZH080_NAMESPACE_SYSCALL_SECCOMP_PASS");
 
         errno = 0;
         if (getpgid((pid_t)spawn_result.first_child_pid) != -1 || errno != ESRCH) {

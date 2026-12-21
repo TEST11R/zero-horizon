@@ -1,0 +1,5 @@
+architecture=x86_64
+kernel=/tmp/zh044-kernel-deb/extracted/boot/vmlinuz-6.17.0-42-generic sha256=ef9494908532987be2e4089ea53cc3ab754e2f42fd2f079a7f265a7df551e128
+guest_binary=zero-core/bin-x86/arcum-bpf-command-policy-guest sha256=4445e52feb65cb5b8855595c4ce32680bcd5af42ba7d422318b3bdebaa8f69f3
+static_init=/tmp/cp080-x86-final4-full-namespace-matrix-20261221/init sha256=b6312e99f26fea206d4486d620443a5127cf3c53d9ccb7e8f6c11c72c82f83dd
+initramfs=/tmp/cp080-x86-final4-full-namespace-matrix-20261221/initramfs.cpio.gz sha256=dbcaef5e78eeae7b1a217b3b763c8f0edb631366abe1930e283ef9da484e5dc7

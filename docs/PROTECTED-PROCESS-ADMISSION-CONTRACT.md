@@ -1256,3 +1256,14 @@ broker/runtime enrollment wiring remains open. BPF relies on fs-verity for
 content immutability rather than recomputing the digest during exec. ZH-015
 remains PARTIAL; hardware attestation, hostile-hypervisor resistance and
 independent kernel/BPF review are not established.
+
+
+## CP-080 production namespace-transition gate — 2026-12-21
+
+The production BPF LSM task_alloc implementation now consumes the second hook argument, clone_flags, before reading the parent TASK_STORAGE record or consulting the shared spawn budget. It ANDs the flags with the complete supported namespace mask (CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET and CLONE_NEWTIME) and returns EPERM for any namespace-bearing clone/clone3 task allocation. This makes namespace creation a policy denial independent of remaining supervisor quota.
+
+The seccomp blindfold separately denies unshare(2) and setns(2). Both architecture-specific self-installation paths (owner and Guardian) and both pre-existing-task injection paths contain those rules. Children created after installation inherit the filter through normal seccomp inheritance.
+
+The Guardian-backed production guest acceptance checks the arming owner, Guardian, and one pre-existing foreign process for unshare/setns denial; then checks legacy clone, all eight clone3 namespace flags, all seven CLONE_NEWUSER pairings, and an ordinary-fork positive control from an enrolled supervisor whose spawn budget remains available. The full matrix passed 3/3 fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots and 3/3 fresh x86_64 Ubuntu 6.17.0-42 QEMU TCG boots. Evidence and SHA256SUMS are under zero-core/tests/results/cp080-namespace-transition-denial-20261221/.
+
+This closes the tested namespace-transition paths in those guest configurations only. It does not establish native hardware/KVM/Firecracker/jailer qualification, hostile outer-host/provider-root containment, host reboot/power-loss anti-rollback, broad kernel/distro compatibility, or independent kernel/BPF/LSM review. ZH-015 remains PARTIAL.
