@@ -1,0 +1,8 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh015-bpf-command-custody-qualified/Image
+75d44b8ee298f09d6609b0dfff0bb8ebbde866143de972e5a056d7920ca0c0ef  /data/gpt-zero/zero-horizon-cp071/zero-core/bin/arcum-bpf-command-policy-guest
+dd6d3adeb3acdf59ac0a4914531f6e8f8264310fef08fef93f3f8528c1f9de76  /data/gpt-zero/zero-horizon-cp071/zero-core/tests/results/cp071-map-fd-custody-20261221/final/map-fd-custody-run-1/initramfs.cpio.gz
+37350367cf345cb9b79c80c500b0509b77c5817226f9c0357025585f39c6586f  /data/gpt-zero/zero-horizon-cp071/zero-core/tests/results/cp071-map-fd-custody-20261221/final/map-fd-custody-run-1/serial.log.gz
+b668db88312d8a8b75a3d4acb637ac8bf247c0ec7608799df476db1ad3b48908  /data/gpt-zero/zero-horizon-cp071/zero-core/tests/results/cp071-map-fd-custody-20261221/final/map-fd-custody-run-2/initramfs.cpio.gz
+095424edd2309bda7dcc75a9cc293a0597ae0397ce7e06fe07a09ea86f267097  /data/gpt-zero/zero-horizon-cp071/zero-core/tests/results/cp071-map-fd-custody-20261221/final/map-fd-custody-run-2/serial.log.gz
+a7ec050d44807d2bbd88fb1ba0f405cdf79dc95f947f3a8a8d31e329af3eef9d  /data/gpt-zero/zero-horizon-cp071/zero-core/tests/results/cp071-map-fd-custody-20261221/final/map-fd-custody-run-3/initramfs.cpio.gz
+008c98950506f34b548e7f2cf4f98ebd113e364f234ed013126004733568f7ff  /data/gpt-zero/zero-horizon-cp071/zero-core/tests/results/cp071-map-fd-custody-20261221/final/map-fd-custody-run-3/serial.log.gz

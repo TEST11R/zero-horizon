@@ -3776,6 +3776,345 @@ fail:
 }
 
 
+
+static int map_fd_custody_guest_test(void) {
+    static const char pinned_map[] = "/sys/fs/bpf/arcum/zh071-map-fd-custody";
+    static const char denied_pin[] = "/sys/fs/bpf/arcum/zh071-map-fd-custody-denied";
+    int protected_gate[2] = {-1, -1};
+    int foreign_gate[2] = {-1, -1};
+    int foreign_result[2] = {-1, -1};
+    int transfer_sock[2] = {-1, -1};
+    int data_fd = -1, duplicate_fd = -1;
+    pid_t protected_pid = -1, foreign_pid = -1, guardian_pid = -1;
+    int guardian_sock = -1, guardian_pidfd = -1;
+    int owner_pidfd = -1, exported[5] = {-1, -1, -1, -1, -1};
+    int peer_control[2] = {-1, -1};
+    uint64_t guardian_identity = 0;
+    int status = 0;
+
+    if (arcum_seal_init() != 0) {
+        perror("CP071 arcum_seal_init");
+        return 1;
+    }
+
+    uint32_t key = 0, value = UINT32_C(0x71c0ffee), observed = 0;
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof attr);
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = sizeof key;
+    attr.value_size = sizeof value;
+    attr.max_entries = 1;
+    data_fd = call_bpf(BPF_MAP_CREATE, &attr);
+    if (data_fd < 0) {
+        perror("CP071 create pre-opened data map");
+        return 1;
+    }
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)data_fd;
+    attr.key = (uint64_t)(uintptr_t)&key;
+    attr.value = (uint64_t)(uintptr_t)&value;
+    if (call_bpf(BPF_MAP_UPDATE_ELEM, &attr) != 0) {
+        perror("CP071 seed data map");
+        return 1;
+    }
+    memset(&attr, 0, sizeof attr);
+    attr.bpf_fd = (uint32_t)data_fd;
+    attr.pathname = (uint64_t)(uintptr_t)pinned_map;
+    if (call_bpf(BPF_OBJ_PIN, &attr) != 0) {
+        perror("CP071 pin data map before ARM");
+        return 1;
+    }
+    duplicate_fd = fcntl(data_fd, F_DUPFD_CLOEXEC, 3);
+    if (duplicate_fd < 0 ||
+        pipe(protected_gate) != 0 || pipe(foreign_gate) != 0 ||
+        pipe(foreign_result) != 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, transfer_sock) != 0) {
+        perror("CP071 descriptor custody setup");
+        return 1;
+    }
+
+    protected_pid = fork();
+    if (protected_pid < 0) {
+        perror("CP071 fork protected supervisor");
+        return 1;
+    }
+    if (protected_pid == 0) {
+        close(protected_gate[1]);
+        close(foreign_gate[0]); close(foreign_gate[1]);
+        close(foreign_result[0]); close(foreign_result[1]);
+        close(transfer_sock[0]); close(transfer_sock[1]);
+        close(guardian_sock);
+        close(data_fd); close(duplicate_fd);
+        char byte;
+        ssize_t n;
+        do { n = read(protected_gate[0], &byte, 1); }
+        while (n < 0 && errno == EINTR);
+        for (;;) pause();
+    }
+    close(protected_gate[0]); protected_gate[0] = -1;
+    int protected_pidfd = (int)syscall(SYS_pidfd_open, protected_pid, 0);
+    if (protected_pidfd < 0 || arcum_seal_add_pidfd(protected_pidfd) != 0) {
+        perror("CP071 register protected supervisor");
+        return 1;
+    }
+    close(protected_pidfd);
+    uint8_t lease_digest[32];
+    memset(lease_digest, 0x71, sizeof lease_digest);
+    uint64_t supervisor_identity = ((uint64_t)(uint32_t)protected_pid << 32) |
+                                   (uint32_t)protected_pid;
+    if (arcum_seal_authorize_supervisor(supervisor_identity, 1, UINT64_MAX,
+                                        lease_digest) != 0) {
+        perror("CP071 authorize protected supervisor");
+        return 1;
+    }
+    memset(lease_digest, 0, sizeof lease_digest);
+
+    if (guardian_launch(&guardian_pid, &guardian_sock, &guardian_identity) != 0) {
+        perror("CP071 launch Guardian");
+        return 1;
+    }
+    guardian_pidfd = (int)syscall(SYS_pidfd_open, guardian_pid, 0);
+    if (guardian_pidfd < 0 ||
+        arcum_seal_register_guardian_pidfd_slot(guardian_pidfd,
+                                                 guardian_identity, 1) != 0) {
+        perror("CP071 register Guardian");
+        return 1;
+    }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peer_control) != 0 ||
+        (owner_pidfd = arcum_seal_guardian_export_owner_pidfd()) < 0 ||
+        arcum_seal_guardian_export_fds(exported) != 0) {
+        perror("CP071 export Guardian handoff descriptors");
+        return 1;
+    }
+    struct guardian_wire_message handoff = {
+        .magic = GUARDIAN_WIRE_MAGIC,
+        .generation = 1,
+        .lease_expires_ns = UINT64_MAX,
+    };
+    int guardian_fds[8] = {
+        owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+        exported[4], guardian_pidfd, peer_control[0]
+    };
+    if (guardian_send_fds(guardian_sock, &handoff, guardian_fds, 8) != 0) {
+        perror("CP071 send Guardian handoff");
+        return 1;
+    }
+    for (size_t i = 0; i < 5; i++) {
+        close(exported[i]);
+        exported[i] = -1;
+    }
+    close(owner_pidfd); owner_pidfd = -1;
+    close(peer_control[0]); peer_control[0] = -1;
+    close(peer_control[1]); peer_control[1] = -1;
+    close(guardian_pidfd); guardian_pidfd = -1;
+    char guardian_ack = 0;
+    ssize_t guardian_ack_n;
+    do { guardian_ack_n = recv(guardian_sock, &guardian_ack, 1, 0); }
+    while (guardian_ack_n < 0 && errno == EINTR);
+    if (guardian_ack_n != 1 || guardian_ack != 'A') {
+        fprintf(stderr, "FAIL CP071 Guardian did not acknowledge descriptor attach errno=%d\\n",
+                errno);
+        return 1;
+    }
+
+    foreign_pid = fork();
+    if (foreign_pid < 0) {
+        perror("CP071 fork foreign descriptor holder");
+        return 1;
+    }
+    if (foreign_pid == 0) {
+        close(foreign_gate[1]);
+        close(foreign_result[0]);
+        close(transfer_sock[0]);
+        close(guardian_sock);
+        close(protected_gate[1]);
+        char gate_byte = 0;
+        ssize_t n;
+        do { n = read(foreign_gate[0], &gate_byte, 1); }
+        while (n < 0 && errno == EINTR);
+        char control[CMSG_SPACE(sizeof(int))];
+        char transfer_byte = 0;
+        struct iovec iov = {.iov_base = &transfer_byte, .iov_len = 1};
+        struct msghdr message;
+        memset(&message, 0, sizeof message);
+        memset(control, 0, sizeof control);
+        message.msg_iov = &iov;
+        message.msg_iovlen = 1;
+        message.msg_control = control;
+        message.msg_controllen = sizeof control;
+        do { n = recvmsg(transfer_sock[1], &message, MSG_CMSG_CLOEXEC); }
+        while (n < 0 && errno == EINTR);
+        int transferred_fd = -1;
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+        if (n == 1 && cmsg && cmsg->cmsg_level == SOL_SOCKET &&
+            cmsg->cmsg_type == SCM_RIGHTS &&
+            cmsg->cmsg_len == CMSG_LEN(sizeof(int)))
+            memcpy(&transferred_fd, CMSG_DATA(cmsg), sizeof transferred_fd);
+
+        struct custody_result {
+            int original_denied;
+            int duplicate_denied;
+            int transferred_denied;
+            int objget_denied;
+            int objpin_denied;
+            int create_denied;
+        } result = {0, 0, 0, 0, 0, 0};
+        union bpf_attr denied;
+        memset(&denied, 0, sizeof denied);
+        denied.map_fd = (uint32_t)data_fd;
+        denied.key = (uint64_t)(uintptr_t)&key;
+        denied.value = (uint64_t)(uintptr_t)&observed;
+        errno = 0;
+        int rc = call_bpf(BPF_MAP_LOOKUP_ELEM, &denied);
+        result.original_denied = rc == -1 && errno == EPERM;
+
+        memset(&denied, 0, sizeof denied);
+        denied.map_fd = (uint32_t)duplicate_fd;
+        denied.key = (uint64_t)(uintptr_t)&key;
+        denied.value = (uint64_t)(uintptr_t)&observed;
+        errno = 0;
+        rc = call_bpf(BPF_MAP_LOOKUP_ELEM, &denied);
+        result.duplicate_denied = rc == -1 && errno == EPERM;
+
+        memset(&denied, 0, sizeof denied);
+        denied.map_fd = (uint32_t)transferred_fd;
+        denied.key = (uint64_t)(uintptr_t)&key;
+        denied.value = (uint64_t)(uintptr_t)&observed;
+        errno = 0;
+        rc = transferred_fd >= 0 ? call_bpf(BPF_MAP_LOOKUP_ELEM, &denied) : 0;
+        result.transferred_denied = transferred_fd >= 0 && rc == -1 && errno == EPERM;
+        if (transferred_fd >= 0) close(transferred_fd);
+
+        memset(&denied, 0, sizeof denied);
+        denied.pathname = (uint64_t)(uintptr_t)pinned_map;
+        errno = 0;
+        rc = call_bpf(BPF_OBJ_GET, &denied);
+        result.objget_denied = rc == -1 && errno == EPERM;
+        if (rc >= 0) close(rc);
+
+        memset(&denied, 0, sizeof denied);
+        denied.pathname = (uint64_t)(uintptr_t)denied_pin;
+        denied.bpf_fd = (uint32_t)data_fd;
+        errno = 0;
+        rc = call_bpf(BPF_OBJ_PIN, &denied);
+        result.objpin_denied = rc == -1 && errno == EPERM;
+        if (rc >= 0) close(rc);
+
+        memset(&denied, 0, sizeof denied);
+        denied.map_type = BPF_MAP_TYPE_ARRAY;
+        denied.key_size = sizeof(uint32_t);
+        denied.value_size = sizeof(uint32_t);
+        denied.max_entries = 1;
+        errno = 0;
+        rc = call_bpf(BPF_MAP_CREATE, &denied);
+        result.create_denied = rc == -1 && errno == EPERM;
+        if (rc >= 0) close(rc);
+
+        ssize_t wrote = write(foreign_result[1], &result, sizeof result);
+        _exit(wrote == (ssize_t)sizeof result &&
+              result.original_denied && result.duplicate_denied &&
+              result.transferred_denied && result.objget_denied &&
+              result.objpin_denied && result.create_denied ? 0 : 1);
+    }
+    close(foreign_gate[0]); foreign_gate[0] = -1;
+    close(foreign_result[1]); foreign_result[1] = -1;
+    close(transfer_sock[1]); transfer_sock[1] = -1;
+    close(duplicate_fd); duplicate_fd = -1;
+
+    if (arcum_seal_arm() != 0) {
+        perror("CP071 arm with enrolled Guardian");
+        return 1;
+    }
+    char control[CMSG_SPACE(sizeof(int))];
+    char transfer_byte = 'M';
+    struct iovec iov = {.iov_base = &transfer_byte, .iov_len = 1};
+    struct msghdr message;
+    memset(&message, 0, sizeof message);
+    memset(control, 0, sizeof control);
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof control;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&message);
+    if (!cmsg) {
+        fprintf(stderr, "CP071 SCM_RIGHTS control allocation failed\n");
+        return 1;
+    }
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &data_fd, sizeof data_fd);
+    ssize_t sent;
+    do { sent = sendmsg(transfer_sock[0], &message, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    close(transfer_sock[0]); transfer_sock[0] = -1;
+    if (sent != 1 || write(foreign_gate[1], "x", 1) != 1) {
+        perror("CP071 transfer pre-opened map FD after ARM");
+        return 1;
+    }
+    struct custody_result {
+        int original_denied;
+        int duplicate_denied;
+        int transferred_denied;
+        int objget_denied;
+        int objpin_denied;
+        int create_denied;
+    } checks;
+    memset(&checks, 0, sizeof checks);
+    ssize_t got;
+    do { got = read(foreign_result[0], &checks, sizeof checks); }
+    while (got < 0 && errno == EINTR);
+    if (got != (ssize_t)sizeof checks ||
+        !checks.original_denied || !checks.duplicate_denied ||
+        !checks.transferred_denied || !checks.objget_denied ||
+        !checks.objpin_denied || !checks.create_denied) {
+        fprintf(stderr,
+                "FAIL CP071 map-FD custody original=%d dup=%d scm=%d objget=%d objpin=%d create=%d read=%zd\n",
+                checks.original_denied, checks.duplicate_denied,
+                checks.transferred_denied, checks.objget_denied,
+                checks.objpin_denied, checks.create_denied, got);
+        return 1;
+    }
+    if (waitpid(foreign_pid, &status, 0) != foreign_pid ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL CP071 foreign descriptor holder status=%d\n", status);
+        return 1;
+    }
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)data_fd;
+    attr.key = (uint64_t)(uintptr_t)&key;
+    attr.value = (uint64_t)(uintptr_t)&observed;
+    if (call_bpf(BPF_MAP_LOOKUP_ELEM, &attr) != 0 || observed != value) {
+        perror("CP071 owner lost access to its map");
+        return 1;
+    }
+
+    char stop = 'X';
+    if (send(guardian_sock, &stop, 1, MSG_NOSIGNAL) != 1 ||
+        waitpid(guardian_pid, &status, 0) != guardian_pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP071 Guardian self-stop status=%d errno=%d\n",
+                status, errno);
+        return 1;
+    }
+    close(guardian_sock);
+    if (kill(protected_pid, SIGKILL) != 0 ||
+        waitpid(protected_pid, &status, 0) != protected_pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP071 owner teardown of protected supervisor status=%d\n",
+                status);
+        return 1;
+    }
+    close(data_fd);
+    close(foreign_gate[1]);
+    close(foreign_result[0]);
+    close(protected_gate[1]);
+    puts("PASS CP071 pre-opened, duplicated and SCM_RIGHTS-transferred BPF map FDs denied after ARM; pinned-map rediscovery, map create and pin denied; owner map lookup retained");
+    puts("ZH071_MAP_FD_CUSTODY_PASS");
+    return 0;
+}
+
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && strcmp(argv[1], "--guardian-worker") == 0)
@@ -3790,6 +4129,8 @@ int main(int argc, char **argv) {
     }
     puts("PASS production seal selfcheck: BTF offsets, ptrace/kill/BPF-command branches, socket-filter and frozen-map checks");
 
+    if (argc > 1 && strcmp(argv[1], "--map-fd-custody") == 0)
+        return map_fd_custody_guest_test();
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-failover") == 0)
         return guardian_primary_crash_failover_guest_test(0, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-both-crash-expiry-failclosed") == 0)

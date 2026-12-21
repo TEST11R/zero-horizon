@@ -1,0 +1,11 @@
+ZH-CP-071 — BPF map descriptor custody
+Date: 2026-12-21
+Repository: TEST11R/zero-horizon
+Branch: work/cp071-map-fd-custody
+Parent CP-070 evidence checkpoint: 3f54eeb64caaf7cab86a3191a62110833bb33f47
+Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
+Guest rootfs source: /tmp/cp067-rootfs-template
+Runner: zero-core/scripts/run-production-bpf-guest.sh
+QEMU: qemu-system-aarch64; virt/gic-v3; cortex-a72; 2 vCPU; 1024 MiB; TCG
+Fresh-boot matrix: map-fd-custody, 3/3 passed.
+Each run: a live Guardian registered and attached before ARM; foreign process inherited the original pre-opened map FD and a F_DUPFD_CLOEXEC duplicate; owner transferred a third descriptor with SCM_RIGHTS after ARM; BPF_MAP_LOOKUP_ELEM via all three descriptors denied with EPERM; pinned-map BPF_OBJ_GET, BPF_OBJ_PIN and BPF_MAP_CREATE denied; owner map lookup remained allowed; guest exit 0.

@@ -22,7 +22,7 @@ make -C "$zero_core" bin/arcum-bpf-command-policy-guest
 mkdir -p "$out"
 sha256sum "$kernel_image" "$zero_core/bin/arcum-bpf-command-policy-guest" > "$out/input-sha256.txt"
 
-modes=${BPF_GUEST_MODES:-"full-seal-init arm-success lease-expiry"}
+modes=${BPF_GUEST_MODES:-"full-seal-init map-fd-custody guardian-lease-expiry"}
 runs=${BPF_GUEST_RUNS:-3}
 case "$runs" in 1|2|3) ;; *) echo "BPF_GUEST_RUNS must be 1, 2 or 3" >&2; exit 2 ;; esac
 for mode in $modes; do
@@ -47,6 +47,7 @@ for mode in $modes; do
         guardian-standby-crash-primary-active) marker=ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS ;;
         guardian-both-crash-expiry-failclosed) marker=ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
+        map-fd-custody) marker=ZH071_MAP_FD_CUSTODY_PASS ;;
     esac
     for run in 1 2 3; do
         [ "$run" -le "$runs" ] || continue
@@ -81,6 +82,13 @@ INIT
             tail -100 "$work/serial.log" >&2
             exit 1
         }
+        if [ "$mode" = "map-fd-custody" ]; then
+            grep -q 'PASS CP071 pre-opened, duplicated and SCM_RIGHTS-transferred BPF map FDs denied after ARM; pinned-map rediscovery, map create and pin denied; owner map lookup retained' "$work/serial.log" || {
+                echo "FAIL CP071 descriptor custody assertions missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
         if [ "$mode" = "held-fork-race" ]; then
             grep -q 'PASS real task_alloc held after reservation: closed=0 in_flight=1' "$work/serial.log" || {
                 echo "FAIL held-fork in-flight reservation marker missing run $run" >&2
@@ -394,12 +402,6 @@ INIT
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
-            grep -q 'PASS CP067 repeated reaper after accepted signals returned with zero failures' "$work/serial.log" || {
-                echo "FAIL CP067 repeated reaper was not idempotent in guardian-lease-expiry run $run" >&2
-                tail -120 "$work/serial.log" >&2
-                exit 1
-            }
-
         fi
         if [ "$mode" = "owner-death-reaper-gap" ]; then
             grep -q 'PASS CP064 broker/owner process exited after arming' "$work/serial.log" || {

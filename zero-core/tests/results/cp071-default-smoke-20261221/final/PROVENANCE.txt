@@ -1,0 +1,12 @@
+ZH-CP-071 — updated default smoke matrix
+Date: 2026-12-21
+Repository: TEST11R/zero-horizon
+Branch: work/cp071-map-fd-custody
+Parent CP-070 evidence checkpoint: 3f54eeb64caaf7cab86a3191a62110833bb33f47
+Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
+Runner default modes: full-seal-init, map-fd-custody, guardian-lease-expiry
+Fresh-boot matrix: 3 independent boots per mode; 9/9 passed.
+- full-seal-init: 3/3 production BPF command policy checks.
+- map-fd-custody: 3/3 inherited, duplicated and SCM_RIGHTS-transferred map FD denial.
+- guardian-lease-expiry: 3/3 Guardian owner-loss/lease-expiry reaper tests.
+The legacy arm-success default was replaced because it does not enroll a Guardian and no longer satisfies the post-CP065 ARM prerequisite. The runner also no longer applies the CP067 repeated-reaper assertion to guardian-lease-expiry; that assertion remains on its correct owner-death scenario.

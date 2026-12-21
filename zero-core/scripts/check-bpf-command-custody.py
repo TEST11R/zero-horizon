@@ -1072,7 +1072,17 @@ for required in (
     "arcum_seal_test_guardian_reenrollment_denied",
     "ZH070_GUARDIAN_REENROLLMENT_FROZEN_PASS",
     "frozen Guardian slots reject post-ARM re-enrollment with EPERM",
+    "F_DUPFD_CLOEXEC",
+    "SCM_RIGHTS",
+    "--map-fd-custody",
+    "full-seal-init map-fd-custody guardian-lease-expiry",
+    "result.original_denied",
+    "result.duplicate_denied",
+    "result.transferred_denied",
+    "arcum_seal_guardian_export_fds(exported)",
+    "guardian_send_fds(guardian_sock, &handoff, guardian_fds, 8)",
+    "ZH071_MAP_FD_CUSTODY_PASS",
 ):
     if required not in guest and required not in admission_runner:
-        raise SystemExit(f"FAIL CP067–CP070 Guardian regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, 17 owned hooks and TASK_STORAGE custody")
+        raise SystemExit(f"FAIL CP067–CP071 security regression missing {required}")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, 17 owned hooks and TASK_STORAGE custody")
