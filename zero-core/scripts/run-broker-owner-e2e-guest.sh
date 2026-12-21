@@ -10,10 +10,18 @@ qemu=qemu-system-aarch64
 runs=3
 recovery_seed=fresh
 guardian_loss=none
+lock_after_roundtrip=0
 [ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
 [ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
+[ -n "$(printenv E2E_LOCK_AFTER_ROUNDTRIP 2>/dev/null || true)" ] && lock_after_roundtrip=$(printenv E2E_LOCK_AFTER_ROUNDTRIP)
 case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
+case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRIP=$lock_after_roundtrip" >&2; exit 2 ;; esac
+if [ "$lock_after_roundtrip" = "1" ] &&
+   { [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ]; }; then
+  echo "LOCK-after-roundtrip scenario requires fresh recovery and no Guardian loss" >&2
+  exit 2
+fi
 [ "$guardian_loss" != "both" ] || [ "$recovery_seed" = "fresh" ] || {
   echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
 }
@@ -67,6 +75,9 @@ PYSEED
   cp "$zero/enforcement/policy.manifest" "$root/arcum/policy.manifest"
   cp "$zero/enforcement/apparmor/arcum-broker" "$root/arcum/apparmor/arcum-broker"
   cp "$parser" "$root/usr/bin/apparmor_parser"
+  if [ "$lock_after_roundtrip" = "1" ]; then
+    : > "$root/e2e-lock-after-roundtrip"
+  fi
   # crypto.c loads OpenSSL with dlopen(), so ldd cannot discover this runtime dependency.
   mkdir -p "$root/usr/lib/aarch64-linux-gnu"
   cp /usr/lib/aarch64-linux-gnu/libcrypto.so.3 "$root/usr/lib/aarch64-linux-gnu/libcrypto.so.3"
@@ -228,34 +239,74 @@ if [ "$guardian_loss" = "both" ]; then
 fi
 
 echo '[ZH037] running real owner auth-unlock'
-/arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
-  echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
-}
+if [ -f /e2e-lock-after-roundtrip ]; then
+  /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-after-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+    echo 'FAIL real auth-unlock plus LOCK negative matrix'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+  }
+  echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
+  echo 'ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS'
+  /bin/busybox grep -q 'owner-authenticated LOCK revoked the held data key' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not process owner-authenticated LOCK'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q 'retiring self after LOCK group revoke' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not retire after LOCK group revoke'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q '^state=GATED$' /run/arcum/state || {
+    echo 'FAIL broker did not persist GATED state after LOCK'
+    /bin/busybox cat /run/arcum/state
+    poweroff -f
+  }
+  /bin/busybox grep -q '^key_held=0$' /run/arcum/state || {
+    echo 'FAIL broker retained the key after LOCK'
+    /bin/busybox cat /run/arcum/state
+    poweroff -f
+  }
+  BROKER_STATUS=0
+  if wait "$BPID"; then BROKER_STATUS=0; else BROKER_STATUS=$?; fi
+  [ "$BROKER_STATUS" -eq 0 ] || {
+    echo "FAIL broker did not exit cleanly after LOCK retirement (status=$BROKER_STATUS)"
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  if /bin/busybox kill -0 "$BPID" 2>/dev/null; then
+    echo 'FAIL broker PID remained live after successful wait following LOCK'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  fi
+else
+  /arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+    echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+  }
+  echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
+  /bin/busybox grep -q 'halt supervisor-channel-closed' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not halt after supervisor channel close'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q '^state=HALTED$' /run/arcum/state || {
+    echo 'FAIL broker did not enter HALTED state after channel close'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q '^key_held=0$' /run/arcum/state || {
+    echo 'FAIL broker retained the released key after channel close'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+fi
 echo '[ZH037] owner auth-unlock returned'
-echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
 /bin/busybox cat /run/arcum/state
 /bin/busybox grep -q 'owner session lease revoked on channel close' /run/arcum/daemon.log || {
   echo 'FAIL authenticated-channel close did not revoke the owner session'
   /bin/busybox cat /run/arcum/daemon.log
   poweroff -f
 }
-/bin/busybox grep -q 'halt supervisor-channel-closed' /run/arcum/daemon.log || {
-  echo 'FAIL broker did not halt after supervisor channel close'
-  /bin/busybox cat /run/arcum/daemon.log
-  poweroff -f
-}
-/bin/busybox grep -q '^state=HALTED$' /run/arcum/state || {
-  echo 'FAIL broker did not enter HALTED state after channel close'
-  /bin/busybox cat /run/arcum/daemon.log
-  poweroff -f
-}
-/bin/busybox grep -q '^key_held=0$' /run/arcum/state || {
-  echo 'FAIL broker retained the released key after channel close'
-  /bin/busybox cat /run/arcum/state
-  poweroff -f
-}
 /bin/busybox grep -q 'profile loaded via apparmor_parser' /run/arcum/daemon.log || { echo 'FAIL AppArmor policy load'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
-/bin/busybox grep -q 'BPF hooks loaded and pinned (17 links)' /run/arcum/daemon.log || { echo 'FAIL 17 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+/bin/busybox grep -q 'BPF hooks loaded and pinned (18 links)' /run/arcum/daemon.log || { echo 'FAIL 18 BPF LSM links'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'owner lease authorized supervisor' /run/arcum/daemon.log || { echo 'FAIL TASK_STORAGE supervisor promotion'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'SEALED' /run/arcum/daemon.log || { echo 'FAIL BPF arm'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 /bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || { echo 'FAIL lease acceptance'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
@@ -294,6 +345,29 @@ INIT
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
   if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi
+  if [ "$lock_after_roundtrip" = "1" ]; then
+    marker=ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS
+    grep -q 'owner-authenticated LOCK revoked the held data key' "$work/serial.log" || {
+      echo "FAIL LOCK key-revoke audit missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q 'retiring self after LOCK group revoke' "$work/serial.log" || {
+      echo "FAIL LOCK group self-retirement audit missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q '^state=GATED' "$work/serial.log" || {
+      echo "FAIL LOCK did not persist GATED state run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q '^key_held=0' "$work/serial.log" || {
+      echo "FAIL LOCK did not wipe held key run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+  fi
   if [ "$recovery_seed" != "corrupt" ] && [ "$guardian_loss" = "none" ]; then
     grep -q 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS' "$work/serial.log" || {
       echo "FAIL owner did not complete authenticated unlock and same-channel I/O run $run" >&2

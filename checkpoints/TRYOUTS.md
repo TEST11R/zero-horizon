@@ -946,3 +946,17 @@ A test execution and a security result are different claims. A missing prerequis
 - **Evidence:** zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/ contains six compressed serial logs, runner-generated input SHA-256 records, README and SHA256SUMS.
 - **Verdict:** PASS for the tested two-supervisor leader exit/final-free inventory retirement scope only.
 - **Does not prove:** all task-exit/reaper interleavings, post-ARM Guardian restart/re-enrollment, real host reboot/power-loss, provider anti-rollback, measured attestation, native hardware/KVM/Firecracker/jailer, hostile hypervisor/provider-root resistance or independent kernel/BPF/LSM review.
+
+
+## CP-083 — authenticated LOCK final-channel negative matrix (2026-12-21)
+
+- **Target:** /data/gpt-zero/zero-horizon-cp083, branch work/cp083-lock-channel-negative-matrix-20261221, based on CP082 d8d4616253436ca6715adde31126d26ee1bc7c2e.
+- **Production path:** real signed owner handshake and owner lease; actual production broker test binary with BPF LSM, TASK_STORAGE, AppArmor, Landlock and seccomp setup in the disposable AArch64 QEMU guest.
+- **Behavior:** owner receives and exactly validates the authenticated OK state=GATED LOCK receipt, then makes four independent attempts on the same socket/channel: PUT name=after-lock, GET name=after-lock, UNLOCK, and duplicate LOCK. Each channel exchange must fail at transport without returning an authenticated or plaintext response. Even ERR locked is a failure because LOCK is a channel/session boundary, not only a data-key gate.
+- **Guest/runner:** E2E_LOCK_AFTER_ROUNDTRIP=1 E2E_RUNS=3 bash zero-core/scripts/run-broker-owner-e2e-guest.sh /tmp/zh029-production-bpf-command/Image /tmp/zh029-production-bpf-command/root /tmp/cp083-lock-aarch64-final.
+- **Observed:** fresh Oracle Linux 7.0.0-1017 AArch64 QEMU TCG 3/3 PASS; each run has four per-probe PASS records and ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS, owner-authenticated key-revoke audit, owner-session-revocation audit, broker self-retirement audit, state=GATED, key_held=0, successful broker wait/exit, the 18-link seal marker and no kernel fault signature.
+- **Normal-path regression:** E2E_RUNS=1 bash zero-core/scripts/run-broker-owner-e2e-guest.sh /tmp/zh029-production-bpf-command/Image /tmp/zh029-production-bpf-command/root /tmp/cp083-normal-regression-v2 passed 1/1. Existing signed UNLOCK, same-channel PUT/GET, normal channel-close revocation, HALTED and key wipe remain intact.
+- **Build/regression:** full make -C zero-core -j2 all, make -C zero-core -j2 test-portable, make -C integration/zero-process-lifecycle clean test, production source-custody checker with CP081/CP082/CP083 assertions, exact 36-command BPF UAPI enum check, broker/owner guest build, shell/Python syntax, git diff --check and evidence SHA256SUMS: PASS.
+- **Evidence:** zero-core/tests/results/cp083-lock-channel-negative-matrix-20261221/ includes three compressed LOCK guest logs, one compressed normal-mode regression log, runner-generated input manifests, README and SHA256SUMS.
+- **Verdict:** PASS for the four tested post-receipt same-channel command classes and broker LOCK self-retirement on the stated QEMU TCG guest scope.
+- **Does not prove:** LOCK-before-receipt races, receipt loss/partial frame flush, disconnect interleavings, queued/in-flight command ordering, replay/reconnect races, process-crash edges, native hardware/KVM/Firecracker/jailer, provider anti-rollback or independent kernel/BPF/LSM review.

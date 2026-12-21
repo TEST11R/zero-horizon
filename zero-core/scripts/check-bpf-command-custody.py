@@ -385,7 +385,7 @@ for required in (
     "auth-unlock",
     "ZH038_OWNER_BROKER_RECOVERY_E2E_PASS",
     "ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS",
-    "BPF hooks loaded and pinned (17 links)",
+    "BPF hooks loaded and pinned (18 links)",
     "enforcing profile verified",
     "filesystem restricted",
     "E2E_RUNS",
@@ -1278,8 +1278,47 @@ if "supervisor-exit-cleanup) marker=ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PAS
 if "ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS" not in x86_init:
     raise SystemExit("FAIL CP082 x86_64 init lacks supervisor retirement marker")
 
+# CP083: LOCK's authenticated GATED receipt terminates that exact channel.
+# The real owner/broker guest probes all protected follow-on command classes.
+lock_start = owner.find("if (g_e2e_lock_after_roundtrip)")
+lock_end = owner.find("\n    }\n#endif", lock_start)
+if lock_start < 0 or lock_end < 0:
+    raise SystemExit("FAIL CP083 owner LOCK e2e block missing")
+lock_block = owner[lock_start:lock_end]
+for required in (
+    'channel_exchange(fd, &ch, "LOCK"',
+    '"PUT name=after-lock pt=00"',
+    '"GET name=after-lock"',
+    '"UNLOCK nonce=after-lock"',
+    '{"LOCK", "duplicate LOCK"}',
+    "ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS",
+    "PASS same-channel PUT/GET/UNLOCK/duplicate-LOCK denial after LOCK",
+):
+    if required not in lock_block:
+        raise SystemExit(f"FAIL CP083 owner post-LOCK negative matrix missing {required}")
+for required in (
+    "E2E_LOCK_AFTER_ROUNDTRIP",
+    "e2e-lock-after-roundtrip",
+    "--e2e-lock-after-roundtrip",
+    "ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS",
+    "owner-authenticated LOCK revoked the held data key",
+    "retiring self after LOCK group revoke",
+    "^state=GATED$",
+    "^key_held=0$",
+    'wait "$BPID"',
+    "BPF hooks loaded and pinned (18 links)",
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP083 production broker/owner guest mode missing {required}")
+if 'case "$lock_after_roundtrip" in 0|1' not in runner:
+    raise SystemExit("FAIL CP083 lock runner does not strictly validate its selector")
+if '[ "$recovery_seed" != "fresh" ]' not in runner or '[ "$guardian_loss" != "none" ]' not in runner:
+    raise SystemExit("FAIL CP083 LOCK mode must be isolated to a fresh, normal-Guardian broker boot")
+
+
 print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody")
 
 print("PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring")
 
 print("PASS CP082 supervisor sched_process_exit identity publication, exact reserved-slot task_free retirement and AArch64/x86_64 guest marker wiring")
+print("PASS CP083 signed owner LOCK receipt closes its authenticated channel against same-channel PUT/GET/UNLOCK/duplicate-LOCK probes")
