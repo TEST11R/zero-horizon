@@ -1046,7 +1046,7 @@ for required in (
     if required not in seal:
         raise SystemExit(f"FAIL CP067 signal progress implementation missing {required}")
 for required in (
-    "guardian_primary_crash_failover_guest_test(1U)",
+    "guardian_primary_crash_failover_guest_test(1U, 1)",
     "guardian-primary-crash-partial-progress",
     "guardian-primary-crash-inflight-progress",
     "guardian-primary-crash-inflight-exiting-progress",
@@ -1057,7 +1057,13 @@ for required in (
     "ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS",
     "ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS",
     "PASS CP067 repeated reaper after accepted signals returned with zero failures",
+    "guardian-standby-crash-primary-active",
+    "guardian_primary_crash_failover_guest_test(0, 0)",
+    "guardian_mode == 'Q'",
+    "ZH068_PRIMARY_REAPER_AFTER_STANDBY_LOSS_PASS",
+    "ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS",
+    "arcum-guardian: revoke complete reason=owner-dead matched=2 signaled=2 failed=0",
 ):
     if required not in guest and required not in admission_runner:
         raise SystemExit(f"FAIL CP067 partial-progress regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, 17 owned hooks and TASK_STORAGE custody")
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, 17 owned hooks and TASK_STORAGE custody")

@@ -1,0 +1,12 @@
+ZH-CP-068 — Guardian standby-loss / primary-survival
+Date: 2026-12-21
+Repository: TEST11R/zero-horizon
+Branch: work/cp068-guardian-standby-loss
+Parent: CP-067 evidence checkpoint 38c3691b207b7bcc8d38eb701b64dbe0fb4a641d
+Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
+Guest rootfs source: /tmp/cp067-rootfs-template
+Runner: zero-core/scripts/run-production-bpf-guest.sh
+QEMU: qemu-system-aarch64; virt/gic-v3; cortex-a72; 2 vCPU; 1024 MiB; TCG
+Fresh-boot matrix: guardian-standby-crash-primary-active, 3/3 passed.
+Every run: both Guardians registered before ARM; broker-owner kill and pidfd-send-signal denied; standby self-crashed and was wait-reaped; primary remained active; owner death triggered admission drain; 258 bounded iterator callbacks; 2 exact matches; 2 accepted signals; 0 failed signals; supervisor and workload wait-reaped; guest exit status 0.
+Boundary: this tests standby loss while primary remains active and subsequent broker-owner loss. It does not test simultaneous loss of both Guardians or durable Guardian restart/re-enrollment. CP-067's real mid-reaper interruption window remains open.

@@ -2927,6 +2927,10 @@ static int guardian_worker_main(void) {
                (unsigned long long)reap.matched,
                (unsigned long long)reap.signaled);
         puts("ZH066_GUARDIAN_STANDBY_CLEAN_EXIT");
+    } else if (guardian_mode == 'Q') {
+        printf("PASS CP068 primary Guardian reaped %llu task(s) after standby crash and owner death\n",
+               (unsigned long long)reap.matched);
+        puts("ZH068_PRIMARY_REAPER_AFTER_STANDBY_LOSS_PASS");
     } else {
         printf("PASS CP065 exec-separated Guardian reaped %llu task(s) after owner death\n",
                (unsigned long long)reap.matched);
@@ -3291,7 +3295,8 @@ struct guardian_failover_result {
     pid_t standby;
 };
 
-static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_state) {
+static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_state,
+                                                        int crash_primary) {
     uint32_t progress_seed_state = seed_progress_state & 3U;
     int target_exiting = (seed_progress_state & CP067_REAP_TEST_TARGET_EXITING) != 0;
     int results[2] = {-1, -1};
@@ -3533,7 +3538,8 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             goto fail;
         }
         puts("PASS CP066 broker owner cannot kill either Guardian by PID or pidfd");
-        char standby_mode = 'S', primary_mode = 'X';
+        char standby_mode = crash_primary ? 'S' : 'X';
+        char primary_mode = crash_primary ? 'X' : 'Q';
         do { n = send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL); }
         while (n < 0 && errno == EINTR);
         if (n != 1) goto fail;
@@ -3591,22 +3597,42 @@ fail:
     puts("PASS CP066 both Guardians registered in frozen slots before ARM");
 
     pid_t waited;
-    do { waited = waitpid(report.primary, &status, 0); }
-    while (waited < 0 && errno == EINTR);
-    if (waited != report.primary || !WIFSIGNALED(status) ||
-        WTERMSIG(status) != SIGKILL) {
-        fprintf(stderr, "FAIL CP066 primary Guardian did not crash status=%d\n", status);
-        return 1;
-    }
-    puts("PASS CP066 primary Guardian self-crashed after ARM");
+    if (crash_primary) {
+        do { waited = waitpid(report.primary, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != report.primary || !WIFSIGNALED(status) ||
+            WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL CP066 primary Guardian did not crash status=%d\n", status);
+            return 1;
+        }
+        puts("PASS CP066 primary Guardian self-crashed after ARM");
 
-    do { waited = waitpid(report.standby, &status, 0); }
-    while (waited < 0 && errno == EINTR);
-    if (waited != report.standby || !WIFEXITED(status) ||
-        WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "FAIL CP066 standby Guardian failover status=%d errno=%d\n",
-                status, errno);
-        return 1;
+        do { waited = waitpid(report.standby, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != report.standby || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL CP066 standby Guardian failover status=%d errno=%d\n",
+                    status, errno);
+            return 1;
+        }
+    } else {
+        do { waited = waitpid(report.standby, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != report.standby || !WIFSIGNALED(status) ||
+            WTERMSIG(status) != SIGKILL) {
+            fprintf(stderr, "FAIL CP068 standby Guardian did not self-crash status=%d\n", status);
+            return 1;
+        }
+        puts("PASS CP068 standby Guardian self-crashed while primary remained active");
+
+        do { waited = waitpid(report.primary, &status, 0); }
+        while (waited < 0 && errno == EINTR);
+        if (waited != report.primary || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "FAIL CP068 primary Guardian did not survive standby loss status=%d errno=%d\n",
+                    status, errno);
+            return 1;
+        }
     }
 
     do { waited = waitpid(report.supervisor, &status, 0); }
@@ -3627,14 +3653,19 @@ fail:
             return 1;
         }
     }
-    puts("PASS CP066 standby Guardian detected primary pidfd death and reaped both protected members");
-    if (progress_seed_state == CP067_REAP_PROGRESS_ACCEPTED)
+    if (crash_primary)
+        puts("PASS CP066 standby Guardian detected primary pidfd death and reaped both protected members");
+    else {
+        puts("PASS CP068 primary Guardian reaped both protected members after standby loss");
+        puts("ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS");
+    }
+    if (crash_primary && progress_seed_state == CP067_REAP_PROGRESS_ACCEPTED)
         puts("ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS");
-    else if (progress_seed_state == 1U && target_exiting)
+    else if (crash_primary && progress_seed_state == 1U && target_exiting)
         puts("ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS");
-    else if (progress_seed_state == 1U)
+    else if (crash_primary && progress_seed_state == 1U)
         puts("ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS");
-    else
+    else if (crash_primary)
         puts("ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS");
     return 0;
 }
@@ -3655,13 +3686,15 @@ int main(int argc, char **argv) {
     puts("PASS production seal selfcheck: BTF offsets, ptrace/kill/BPF-command branches, socket-filter and frozen-map checks");
 
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-failover") == 0)
-        return guardian_primary_crash_failover_guest_test(0);
+        return guardian_primary_crash_failover_guest_test(0, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-partial-progress") == 0)
-        return guardian_primary_crash_failover_guest_test(CP067_REAP_PROGRESS_ACCEPTED | CP067_REAP_TEST_TARGET_EXITING);
+        return guardian_primary_crash_failover_guest_test(CP067_REAP_PROGRESS_ACCEPTED | CP067_REAP_TEST_TARGET_EXITING, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-inflight-progress") == 0)
-        return guardian_primary_crash_failover_guest_test(1U);
+        return guardian_primary_crash_failover_guest_test(1U, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-inflight-exiting-progress") == 0)
-        return guardian_primary_crash_failover_guest_test(1U | CP067_REAP_TEST_TARGET_EXITING);
+        return guardian_primary_crash_failover_guest_test(1U | CP067_REAP_TEST_TARGET_EXITING, 1);
+    if (argc > 1 && strcmp(argv[1], "--guardian-standby-crash-primary-active") == 0)
+        return guardian_primary_crash_failover_guest_test(0, 0);
     if (argc > 1 && strcmp(argv[1], "--guardian-owner-death") == 0)
         return guardian_owner_death_guest_test(0);
     if (argc > 1 && strcmp(argv[1], "--guardian-lease-expiry") == 0)

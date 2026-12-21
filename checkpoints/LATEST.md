@@ -1,43 +1,39 @@
-# Zero-Horizon Checkpoint — ZH-CP-067
+# Zero-Horizon Checkpoint — ZH-CP-068
 
 Date: 2026-12-21
-Active engineering branch: work/cp067-reaper-progress-idempotency
-CP-066 parent: cc919c852be58d00a0001323b6bf2ddfb415f257
-Engineering commit: fff50e0d9a4585460e54cde85fc6c2ae77d2c214.
+Active engineering branch: work/cp068-guardian-standby-loss
+Parent CP-067 evidence checkpoint: 38c3691b207b7bcc8d38eb701b64dbe0fb4a641d
+Engineering commit: pending final commit.
 
 ## Result
 
-CP-067 adds a fixed 128-slot signal-progress map keyed by the sealed task-inventory slot. The BPF kill pass persists INFLIGHT before signal delivery and ACCEPTED after a successful signal or verified terminal-state result. A repeated pass skips ACCEPTED slots, retries live INFLIGHT slots and fails closed when signal acceptance cannot be established. The map is pinned and its userspace update path is frozen at ARM; an ARM self-check requires a userspace update to fail with EPERM while the BPF reaper retains program-write access.
+CP-068 adds a dual-Guardian standby-loss test. After both Guardians are registered and the group is armed, the standby Guardian self-crashes while the primary remains active. The broker owner then exits. The primary detects owner death, closes admission, performs the bounded group revoke and reaps the protected supervisor and workload.
 
 ## Validation
 
-Fresh Oracle 7.0.0-1017 AArch64 QEMU TCG, three independent boots per case:
-- pre-seeded ACCEPTED progress: 3/3 passed;
-- pre-seeded live INFLIGHT progress: 3/3 passed;
-- pre-seeded INFLIGHT with workload already auto-reaped: 3/3 passed.
+Fresh AArch64 QEMU TCG: 3 independent boots, 3/3 passed.
 
-All nine runs report 258 bounded iterator callbacks and zero failed signals. ACCEPTED/live cases report two matches and two accepted signals. The already-reaped case reports one remaining supervisor match and one accepted signal; the stale workload slot is skipped.
+Every run:
+- both Guardian identities registered before ARM;
+- broker owner denied kill and pidfd-send-signal against both Guardians;
+- standby self-crashed and was wait-reaped;
+- primary remained active and detected owner death;
+- admission drain closed;
+- bounded iterator callbacks: 258;
+- exact matches: 2;
+- accepted signals: 2;
+- failed signals: 0;
+- supervisor and workload wait-reaped;
+- guest exit status: 0.
 
-Final checks passed:
-- make all;
-- make test-portable;
-- CP067 BPF source-custody checker;
-- checker Python compilation;
-- guest-runner shell syntax;
-- git diff --check;
-- input-sha256.txt verification and portable SHA256SUMS verification.
+Full build, portable tests, BPF custody checker, Python/shell syntax and diff checks passed.
 
-Evidence:
-- zero-core/tests/results/cp067-guardian-reaper-progress-20261221/final/
+Evidence: zero-core/tests/results/cp068-standby-crash-primary-active-20261221/final/
 
 ## Remaining boundaries
 
-The tests pre-seed the progress states before Guardian launch. They do not force the primary to die between a real send_signal_task helper return and the subsequent ACCEPTED map write. The zombie/EPERM terminal-state classification path is not qualified; the third scenario covers an already-auto-reaped workload and stale inventory slot. Actual primary death during a live partial reaper therefore remains open.
+Simultaneous loss of both Guardians and recovery after both Guardians disappear remain unqualified. Guardian restart/re-enrollment and durable reconstruction of Guardian identity/map/link custody remain open. CP-067's actual primary death between a real signal helper return and the ACCEPTED progress write remains open. Host/provider anti-rollback and the signed-owner-channel production broker e2e with production AppArmor/Landlock remain open.
 
-Standby crash while primary is active, simultaneous loss of both Guardians, Guardian restart/re-enrollment, durable reconstruction of Guardian identity/map/link custody, host-reboot anti-rollback and the deployed signed-owner-channel broker e2e with production AppArmor/Landlock remain open. ZH-015 remains PARTIAL.
+ZH-015 remains PARTIAL. ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked. No deployment or main/integration merge occurred.
 
-ADR-0001 remains PROPOSED. Protected Mini Horizon runtime, canonical SSDB custody, Auth/AMF and Terminal V4 remain blocked; release operations remain planned and Arcum Horizon federation deferred.
-
-No deployment, ordinary-host Zero arming, canonical SSDB mutation or main/integration merge occurred.
-
-History: checkpoints/history/ZH-CP-067-2026-12-21.md
+History: checkpoints/history/ZH-CP-068-2026-12-21.md

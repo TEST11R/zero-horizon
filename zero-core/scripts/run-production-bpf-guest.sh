@@ -44,6 +44,7 @@ for mode in $modes; do
         guardian-primary-crash-partial-progress) marker=ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS ;;
         guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS ;;
         guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS ;;
+        guardian-standby-crash-primary-active) marker=ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
     esac
     for run in 1 2 3; do
@@ -328,6 +329,28 @@ INIT
             }
             grep -q 'ZH066_GUARDIAN_PRIMARY_CRASH_FAILOVER_PASS' "$work/serial.log" || {
                 echo "FAIL CP066 failover completion marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-standby-crash-primary-active" ]; then
+            grep -q 'PASS CP068 standby Guardian self-crashed while primary remained active' "$work/serial.log" || {
+                echo "FAIL CP068 standby did not self-crash while primary was active run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian: revoke complete reason=owner-dead matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL CP068 primary did not reap both protected members after owner death run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH068_PRIMARY_REAPER_AFTER_STANDBY_LOSS_PASS' "$work/serial.log" || {
+                echo "FAIL CP068 primary Guardian reaper marker missing run $run" >&2
+                tail -120 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS' "$work/serial.log" || {
+                echo "FAIL CP068 standby-loss completion marker missing run $run" >&2
                 tail -120 "$work/serial.log" >&2
                 exit 1
             }
