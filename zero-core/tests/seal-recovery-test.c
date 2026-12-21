@@ -10,6 +10,87 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #define CHECK(x,m) do{if(!(x)){fprintf(stderr,"FAIL seal-recovery: %s line=%d errno=%d\n",m,__LINE__,errno);return 1;}}while(0)
+
+static uint32_t test_crc32(const uint8_t *p, size_t n) {
+    uint32_t c = UINT32_C(0xffffffff);
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (unsigned j = 0; j < 8; j++)
+            c = (c >> 1) ^ (UINT32_C(0xedb88320) & (uint32_t)-(int32_t)(c & 1));
+    }
+    return ~c;
+}
+
+static void test_put16(uint8_t *p, uint16_t value) {
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+static void test_put64(uint8_t *p, uint64_t value) {
+    for (unsigned i = 0; i < 8; i++)
+        p[i] = (uint8_t)(value >> (8 * i));
+}
+
+static int rewrite_valid_record(const char *dir, unsigned index,
+                                size_t field_offset, const void *field,
+                                size_t field_size) {
+    char path[512];
+    int n = snprintf(path, sizeof path, "%s/seal-recovery.log", dir);
+    if (n < 0 || (size_t)n >= sizeof path || field_offset + field_size > 24) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    uint8_t record[32];
+    off_t offset = (off_t)index * 32;
+    size_t have = 0;
+    while (have < sizeof record) {
+        ssize_t got = pread(fd, record + have, sizeof record - have,
+                            offset + (off_t)have);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) {
+            int saved = got == 0 ? EBADMSG : errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        have += (size_t)got;
+    }
+    memcpy(record + field_offset, field, field_size);
+    uint32_t crc = test_crc32(record, 24);
+    record[24] = (uint8_t)crc;
+    record[25] = (uint8_t)(crc >> 8);
+    record[26] = (uint8_t)(crc >> 16);
+    record[27] = (uint8_t)(crc >> 24);
+    have = 0;
+    while (have < sizeof record) {
+        ssize_t wrote = pwrite(fd, record + have, sizeof record - have,
+                               offset + (off_t)have);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) {
+            int saved = wrote == 0 ? EIO : errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+        have += (size_t)wrote;
+    }
+    int rc = fsync(fd);
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return rc;
+}
+
+static int remove_test_journal_dir(const char *dir) {
+    char path[512];
+    int n = snprintf(path, sizeof path, "%s/seal-recovery.log", dir);
+    if (n < 0 || (size_t)n >= sizeof path) return -1;
+    if (unlink(path) != 0 && errno != ENOENT) return -1;
+    return rmdir(dir);
+}
+
 int main(void){
     char dir[]="/tmp/arcum-seal-recovery-XXXXXX";CHECK(mkdtemp(dir)!=NULL,"mkdtemp");CHECK(chmod(dir,0700)==0,"private mode");
     struct arcum_seal_recovery_status s;
@@ -25,6 +106,44 @@ int main(void){
     CHECK(arcum_seal_recovery_mark_armed(dir,2)==-1,"invalid skipped transition denied");
     CHECK(arcum_seal_recovery_mark_arming(dir,2)==0,"new generation enters arming");
     CHECK(arcum_seal_recovery_mark_armed(dir,2)==0,"new generation armed");
+
+    /* A valid CRC must not make a duplicate sequence number replayable. */
+    char sequence_dir[]="/tmp/arcum-seal-sequence-XXXXXX";
+    CHECK(mkdtemp(sequence_dir)!=NULL,"mkdtemp sequence journal");
+    CHECK(chmod(sequence_dir,0700)==0,"sequence journal private mode");
+    CHECK(arcum_seal_recovery_begin(sequence_dir,1)==0,"sequence gen1 preparing");
+    CHECK(arcum_seal_recovery_mark_arming(sequence_dir,1)==0,"sequence gen1 arming");
+    CHECK(arcum_seal_recovery_mark_armed(sequence_dir,1)==0,"sequence gen1 armed");
+    CHECK(arcum_seal_recovery_complete(sequence_dir,1,1)==0,"sequence gen1 recovered");
+    CHECK(arcum_seal_recovery_begin(sequence_dir,2)==0,"sequence gen2 preparing");
+    CHECK(arcum_seal_recovery_mark_arming(sequence_dir,2)==0,"sequence gen2 arming");
+    CHECK(arcum_seal_recovery_mark_armed(sequence_dir,2)==0,"sequence gen2 armed");
+    uint8_t duplicate_sequence[8];
+    test_put64(duplicate_sequence,6);
+    CHECK(rewrite_valid_record(sequence_dir,6,16,duplicate_sequence,
+                               sizeof duplicate_sequence)==0,
+          "forge duplicate sequence with a valid CRC");
+    errno=0;
+    CHECK(arcum_seal_recovery_read(sequence_dir,&s)==-1&&errno==EBADMSG,
+          "valid-CRC duplicate sequence rejected");
+    CHECK(remove_test_journal_dir(sequence_dir)==0,"remove sequence journal");
+
+    /* A valid CRC cannot skip the mandatory ARMING transition. */
+    char transition_dir[]="/tmp/arcum-seal-transition-XXXXXX";
+    CHECK(mkdtemp(transition_dir)!=NULL,"mkdtemp transition journal");
+    CHECK(chmod(transition_dir,0700)==0,"transition journal private mode");
+    CHECK(arcum_seal_recovery_begin(transition_dir,1)==0,"transition gen1 preparing");
+    CHECK(arcum_seal_recovery_mark_arming(transition_dir,1)==0,"transition gen1 arming");
+    CHECK(arcum_seal_recovery_mark_armed(transition_dir,1)==0,"transition gen1 armed");
+    uint8_t skipped_arming[2];
+    test_put16(skipped_arming,ARCUM_RECOVERY_ARMED);
+    CHECK(rewrite_valid_record(transition_dir,1,6,skipped_arming,
+                               sizeof skipped_arming)==0,
+          "forge skipped transition with a valid CRC");
+    errno=0;
+    CHECK(arcum_seal_recovery_read(transition_dir,&s)==-1&&errno==EBADMSG,
+          "valid-CRC skipped state transition rejected");
+    CHECK(remove_test_journal_dir(transition_dir)==0,"remove transition journal");
 
     char path[512],alias[512],outside[512];snprintf(path,sizeof path,"%s/seal-recovery.log",dir);
     snprintf(alias,sizeof alias,"%s/alias",dir);snprintf(outside,sizeof outside,"%s/outside",dir);
@@ -43,6 +162,6 @@ int main(void){
     CHECK(arcum_seal_recovery_read(dir,&s)==-1,"symlink refused");
     CHECK(unlink(path)==0&&unlink(outside)==0,"cleanup symlink fixtures");
     CHECK(rmdir(dir)==0,"cleanup directory");
-    puts("PASS seal recovery: durable ordered transitions, monotonic generations, owner-proof gate, corruption and alias rejection");
+    puts("PASS seal recovery: ordered transitions, monotonic generations, valid-CRC sequence/state tampering, owner-proof gate, corruption and alias rejection");
     return 0;
 }
