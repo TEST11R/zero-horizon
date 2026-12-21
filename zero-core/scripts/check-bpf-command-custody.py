@@ -1105,7 +1105,6 @@ for required in (
     "pre_flags_read_fail_jump",
     "unreadable flags -> fail closed",
     "already exiting: no new signal needed",
-    "exit_state_probe_label",
     "guardian-primary-crash-after-signal",
     "CP073_REAP_TEST_HOLD 8U",
     "arcum_seal_revoke_group_now(handoff.generation, &reap)",

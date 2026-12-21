@@ -1788,7 +1788,7 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     int state_read_fail_jump = -1, state_not_dead_jump = -1, state_dead_jump = -1;
     int pre_signal_not_exiting_jump = -1, pre_signal_exit_accept_jump = -1;
     int pre_flags_read_fail_jump = -1;
-    int signal_call_label = -1, exit_state_probe_label = -1;
+    int signal_call_label = -1;
     int progress_store_null_jump = -1, progress_already_label = -1;
     int progress_accept_done_jump = -1, progress_already_done_jump = -1;
     int progress_store_failed_label = -1;
@@ -2033,7 +2033,6 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         /* Some kernels clear PF_EXITING before the zombie/dead task is
          * finally removed. exit_state independently covers that terminal
          * state; neither error code alone is enough to mark a slot accepted. */
-        exit_state_probe_label = n;
         E(I_MOV64_REG(R1, R10));
         E(I_ADD64_IMM(R1, -56));
         E(I_MOV64_IMM(R2, 4));
