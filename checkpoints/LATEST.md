@@ -1,49 +1,40 @@
-# Zero-Horizon Checkpoint — ZH-CP-073
+# Zero-Horizon Checkpoint — ZH-CP-074
 
 Date: 2026-12-21
-Active engineering branch: work/cp073-mid-reaper-interruption
-Parent CP-072 evidence: 202ff486de4a2f003cd6798fa9e923dfe3f02efa
-Engineering commit: 4fbd2f643c1afdc5361226c42f5e4c76b55cc44b
-Final cleanup commit: 13e23c78990394ca4e3c2838de207f16d9aa57a5 (unused instruction-label metadata only; no BPF instruction change)
+Branch: work/cp074-recovery-journal-qualification
+Parent CP-073 final checkpoint: bfb475d96d4114bbda51b6be40e83aeec8e19f01
+CP-074 recovery-journal tamper test commit: 0a9cd5a (rebased)
+Engineering commit: 505071625cafebd0b9c567cbc098ae4fcfdbdb8a
+Evidence commit: 61a2a5577cc26502308c8b5a322cdae11926960a
 
 ## Result
 
-CP-073 closes the real signal-helper interruption window. The primary may
-successfully queue SIGKILL and die before persisting the target member's
-ACCEPTED progress state. The standby reuses the same frozen group,
-generation and inventory slot and finishes the protected-group revoke.
+CP-074 adds three related qualifications.
 
-The reaper now snapshots task flags before the helper. A verified pre-call
-PF_EXITING state means that a duplicate SIGKILL is unnecessary; the member
-can be marked accepted. Failure to read those flags is fail-closed. Retry
-errors are not accepted by errno alone: PF_EXITING, non-zero exit_state,
-or TASK_DEAD must prove terminal state. The BPF signal helper's own
-EAGAIN path is therefore not conflated with successful signal acceptance.
+1. **Pidfd liveness without signal-0.** The internal pidfd liveness helper now uses zero-timeout poll() on the retained pidfd. A live descriptor is not ready; an exit-ready POLLIN is reported as ESRCH; invalid descriptors are EBADF; unknown readiness fails closed as EIO. This avoids requiring AppArmor signal permission or the Guardian's signal-0 seccomp exception just to observe task exit. A focused portable test covers live, exited and invalid pidfds.
 
-The fault-injection HOLD state is test-only. It leaves progress INFLIGHT
-after the helper returns success, allowing the test to kill the primary in
-the exact helper-return/ACCEPTED-write interval.
+2. **Recovery-journal tamper rejection.** The seal recovery tests now mutate a record while recomputing its valid CRC. A duplicated sequence number and a skipped state transition are both rejected as EBADMSG. This verifies that a valid record checksum cannot bypass monotonic sequence or legal state-transition validation.
+
+3. **Durable broker ARMED readback and owner recovery e2e.** After appending and fsyncing ARMED, the broker reopens the journal and checks state, generation and nonzero sequence before publishing a live armed session. A read error or mismatch fails closed. The authenticated broker/owner e2e covers fresh startup, interrupted ARMED recovery requiring new owner proof, and corrupt-journal refusal. It also checks successful owner authentication, the KEY_HELD receipt, same-channel authenticated PUT/GET and terminal HALTED/key_held=0 after the owner channel closes.
 
 ## Validation
 
-Fresh AArch64 QEMU TCG guest: 3 independent boots, 3/3 passed.
-Each standby takeover completed with matched=2 signaled=2 failed=0,
-persisted ACCEPTED, and exited the guest with status 0.
+**9/9 independent AArch64 QEMU TCG boots passed:**
+- Fresh journal startup: 3/3; readback ARMED generation 1, sequence 3.
+- Interrupted ARMED generation 1: 3/3; fresh owner proof closes generation 1, then readback ARMED generation 2, sequence 7.
+- Corrupt journal: 3/3; startup refused before broker socket creation.
 
-Full make all and make test-portable passed. The CP056–CP073 BPF
-source-custody checker, Python compilation, guest-runner shell syntax and
-git diff --check passed.
+The final source tree also passed make all, make test-portable, the CP056–CP074 BPF source-custody checker, Python compilation, both guest runner syntax checks and git diff --check. The focused pidfd liveness test passed.
 
-Evidence:
-zero-core/tests/results/cp073-signal-accepted-inflight-20261221/final-qualified/
+Evidence and SHA256SUMS:
+zero-core/tests/results/cp074-broker-recovery-20261221/final-release-candidate/
 
 ## Remaining boundaries
 
-CP-073 does not provide automatic teardown when both Guardians are gone
-(CP-069 remains fail-closed for admission only), durable post-ARM Guardian
-re-enrollment/restart, hostile-provider-root confidentiality, production
-KVM/Firecracker/jailer qualification, physical reboot/power-cut testing, or
-independent kernel/BPF/LSM review. ZH-015 and ADR-0001 retain their previously
-recorded incomplete status. Protected Mini Horizon composition, canonical
-SSDB/Auth/AMF integration and the Terminal V4 live pilot remain separate gates.
+The recovery journal is local integrity/consistency state. CRC, sequence checks and fsync readback do not provide rollback resistance against malicious provider root that can restore an older filesystem snapshot. If hostile host root is in scope, use an independently verified hardware-backed monotonic/attestation/key-release design; do not claim local journal integrity is anti-rollback protection.
+
+This is AArch64 QEMU TCG guest evidence, not native host, accelerated KVM, Firecracker/jailer or production deployment qualification. The test-only production-e2e runner bypasses nested runtime packaging only while retaining in-guest secretmem, BPF LSM/BTF, AppArmor and Landlock checks.
+
+Still open: automatic teardown when both Guardians are gone (CP-069 remains fail-closed for admission only), durable post-ARM Guardian restart/re-enrollment and reconstruction of map/link custody, native x86/kernel/distro matrix, physical power-cut/reboot tests, hardware attestation if host-root confidentiality is promised, Zero↔Mini Horizon protected runtime composition, canonical SSDB/Auth/AMF integration, Terminal V4 live pilot and independent kernel/BPF/LSM review.
+
 No deployment or main merge occurred.
