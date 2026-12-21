@@ -2780,8 +2780,11 @@ done:
 
 
 #define GUARDIAN_WIRE_MAGIC UINT32_C(0x5a475731)
+#define CP067_REAP_PROGRESS_INFLIGHT 1U
 #define CP067_REAP_PROGRESS_ACCEPTED 2U
 #define CP067_REAP_TEST_TARGET_EXITING 4U
+#define CP073_REAP_TEST_HOLD 8U
+#define CP073_REAP_PROGRESS_INFLIGHT_HOLD 5U
 struct guardian_wire_message {
     uint32_t magic;
     uint32_t status;
@@ -2898,6 +2901,27 @@ static int guardian_worker_main(void) {
         return 97;
     }
     struct arcum_seal_reap_result reap;
+    if (guardian_mode == 'I') {
+        memset(&reap, 0, sizeof reap);
+        int rc = arcum_seal_revoke_group_now(handoff.generation, &reap);
+        fprintf(stderr,
+                "CP073 primary one-pass rc=%d errno=%d matched=%llu signaled=%llu failed=%llu\\n",
+                rc, errno, (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed);
+        char ready = (rc != 0 && reap.failed != 0) ? 'I' : 'F';
+        do { n = send(sock, &ready, 1, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1 || ready != 'I')
+            return 97;
+        char release = 0;
+        do { n = recv(sock, &release, 1, 0); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1 || release != 'K')
+            return 97;
+        (void)kill(getpid(), SIGKILL);
+        return 97;
+    }
     memset(&reap, 0, sizeof reap);
     int monitor_rc = guardian_mode == 'S'
         ? arcum_seal_guardian_monitor_standby(fds[6], fds[7], &reap)
@@ -3294,11 +3318,16 @@ struct guardian_failover_result {
     pid_t primary;
     pid_t standby;
     uint64_t expiry;
+    int primary_status;
+    int standby_status;
+    uint32_t final_progress_state;
 };
 
 static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_state,
                                                         int guardian_crash_mode) {
     uint32_t progress_seed_state = seed_progress_state & 3U;
+    if (seed_progress_state & CP073_REAP_TEST_HOLD)
+        progress_seed_state = CP073_REAP_PROGRESS_INFLIGHT_HOLD;
     int target_exiting = (seed_progress_state & CP067_REAP_TEST_TARGET_EXITING) != 0;
     int results[2] = {-1, -1};
     int probe[2] = {-1, -1};
@@ -3321,6 +3350,7 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
         int peer_control[2] = {-1, -1};
         int exported[5] = {-1, -1, -1, -1, -1};
         pid_t supervisor = -1, primary = -1, standby = -1;
+        uint32_t workload_slot = UINT32_MAX;
         if (arcum_seal_selfcheck() != 0 || arcum_seal_init() != 0 ||
             pipe(gate) != 0 || pipe(ready) != 0) {
             perror("CP066 init/pipes");
@@ -3464,7 +3494,6 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
                     puts("PASS CP067 exiting workload auto-reaped before Guardian takeover");
                 }
             }
-            uint32_t workload_slot = UINT32_MAX;
             if (arcum_seal_test_find_inventory_slot((uint32_t)workload,
                                                      &workload_slot) != 0 ||
                 arcum_seal_test_set_reaper_progress(
@@ -3577,8 +3606,10 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             goto fail;
         }
         puts("PASS CP066 broker owner cannot kill either Guardian by PID or pidfd");
-        char standby_mode = guardian_crash_mode == 1 ? 'S' : 'X';
-        char primary_mode = guardian_crash_mode == 0 ? 'Q' : 'X';
+        char standby_mode = (guardian_crash_mode == 1 ||
+                             guardian_crash_mode == 3) ? 'S' : 'X';
+        char primary_mode = guardian_crash_mode == 0 ? 'Q' :
+                            (guardian_crash_mode == 3 ? 'I' : 'X');
         do { n = send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL); }
         while (n < 0 && errno == EINTR);
         if (n != 1) goto fail;
@@ -3594,6 +3625,60 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             .standby = standby,
             .expiry = expiry,
         };
+        if (guardian_crash_mode == 3) {
+            char primary_progress_ready = 0;
+            do { n = recv(primary_socket, &primary_progress_ready, 1, 0); }
+            while (n < 0 && errno == EINTR);
+            if (n != 1 || primary_progress_ready != 'I') {
+                fprintf(stderr, "FAIL CP073 primary did not stop after signal-helper interruption rc-marker=%c errno=%d\\n",
+                        primary_progress_ready, errno);
+                goto fail;
+            }
+            uint32_t interrupted_state = 0;
+            if (arcum_seal_test_get_reaper_progress(workload_slot,
+                                                     &interrupted_state) != 0 ||
+                interrupted_state != CP067_REAP_PROGRESS_INFLIGHT) {
+                fprintf(stderr, "FAIL CP073 primary did not leave workload INFLIGHT state=%u errno=%d\\n",
+                        interrupted_state, errno);
+                goto fail;
+            }
+            puts("PASS CP073 primary returned after SIGKILL acceptance while workload progress remained INFLIGHT");
+            char release_primary = 'K';
+            do { n = send(primary_socket, &release_primary, 1, MSG_NOSIGNAL); }
+            while (n < 0 && errno == EINTR);
+            if (n != 1) goto fail;
+
+            int primary_status = 0, standby_status = 0;
+            pid_t waited;
+            do { waited = waitpid(primary, &primary_status, 0); }
+            while (waited < 0 && errno == EINTR);
+            if (waited != primary || !WIFSIGNALED(primary_status) ||
+                WTERMSIG(primary_status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP073 primary did not die before completion token status=%d\\n",
+                        primary_status);
+                goto fail;
+            }
+            do { waited = waitpid(standby, &standby_status, 0); }
+            while (waited < 0 && errno == EINTR);
+            if (waited != standby || !WIFEXITED(standby_status) ||
+                WEXITSTATUS(standby_status) != 0) {
+                fprintf(stderr, "FAIL CP073 standby did not recover interrupted reaper status=%d errno=%d\\n",
+                        standby_status, errno);
+                goto fail;
+            }
+            uint32_t final_state = 0;
+            if (arcum_seal_test_get_reaper_progress(workload_slot,
+                                                     &final_state) != 0 ||
+                final_state != CP067_REAP_PROGRESS_ACCEPTED) {
+                fprintf(stderr, "FAIL CP073 standby did not persist ACCEPTED after takeover state=%u errno=%d\\n",
+                        final_state, errno);
+                goto fail;
+            }
+            report.primary_status = primary_status;
+            report.standby_status = standby_status;
+            report.final_progress_state = final_state;
+            puts("PASS CP073 standby resumed INFLIGHT slot and persisted ACCEPTED after primary death");
+        }
         do { n = write(results[1], &report, sizeof report); }
         while (n < 0 && errno == EINTR);
         if (n != (ssize_t)sizeof report) _exit(123);
@@ -3718,6 +3803,18 @@ fail:
         puts("ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS");
         close(results[0]);
         return 0;
+    } else if (guardian_crash_mode == 3) {
+        if (!WIFSIGNALED(report.primary_status) ||
+            WTERMSIG(report.primary_status) != SIGKILL ||
+            !WIFEXITED(report.standby_status) ||
+            WEXITSTATUS(report.standby_status) != 0 ||
+            report.final_progress_state != CP067_REAP_PROGRESS_ACCEPTED) {
+            fprintf(stderr, "FAIL CP073 interrupted reaper report primary=%d standby=%d progress=%u\\n",
+                    report.primary_status, report.standby_status,
+                    report.final_progress_state);
+            return 1;
+        }
+        puts("PASS CP073 standby takeover completed after primary died between signal acceptance and ACCEPTED persistence");
     } else {
         do { waited = waitpid(report.standby, &status, 0); }
         while (waited < 0 && errno == EINTR);
@@ -3760,7 +3857,10 @@ fail:
     }
     if (guardian_crash_mode == 1)
         puts("PASS CP066 standby Guardian detected primary pidfd death and reaped both protected members");
-    else {
+    else if (guardian_crash_mode == 3) {
+        puts("PASS CP073 standby Guardian resumed actual signal-helper interruption and reaped both protected members");
+        puts("ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS");
+    } else {
         puts("PASS CP068 primary Guardian reaped both protected members after standby loss");
         puts("ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS");
     }
@@ -4190,6 +4290,8 @@ int main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--map-fd-custody") == 0)
         return map_fd_custody_guest_test();
+    if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-after-signal") == 0)
+        return guardian_primary_crash_failover_guest_test(1U | CP073_REAP_TEST_HOLD, 3);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-failover") == 0)
         return guardian_primary_crash_failover_guest_test(0, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-both-crash-expiry-failclosed") == 0)

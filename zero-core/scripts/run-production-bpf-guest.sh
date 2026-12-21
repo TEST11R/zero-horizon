@@ -44,6 +44,7 @@ for mode in $modes; do
         guardian-primary-crash-partial-progress) marker=ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS ;;
         guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS ;;
         guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS ;;
+        guardian-primary-crash-after-signal) marker=ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS ;;
         guardian-standby-crash-primary-active) marker=ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS ;;
         guardian-both-crash-expiry-failclosed) marker=ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
@@ -273,6 +274,28 @@ INIT
                 exit 1
             }
 
+        fi
+        if [ "$mode" = "guardian-primary-crash-after-signal" ]; then
+            grep -q 'PASS CP073 primary returned after SIGKILL acceptance while workload progress remained INFLIGHT' "$work/serial.log" || {
+                echo "FAIL CP073 primary did not expose the signal/ACCEPTED interruption window run $run" >&2
+                tail -140 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP073 standby resumed INFLIGHT slot and persisted ACCEPTED after primary death' "$work/serial.log" || {
+                echo "FAIL CP073 standby did not complete interrupted slot run $run" >&2
+                tail -140 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL CP073 standby did not complete exactly two protected revocations run $run" >&2
+                tail -140 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS' "$work/serial.log" || {
+                echo "FAIL CP073 actual signal interruption marker missing run $run" >&2
+                tail -140 "$work/serial.log" >&2
+                exit 1
+            }
         fi
         if [ "$mode" = "guardian-primary-crash-inflight-exiting-progress" ]; then
             grep -q 'PASS CP067 pre-seeded progress state=1 slot=.*target_exiting=1' "$work/serial.log" || {

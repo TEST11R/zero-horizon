@@ -336,6 +336,7 @@ static int g_tgid_offset = -1;  /* offset of tgid in struct task_struct (bytes) 
 static int g_pid_offset = -1;   /* offset of pid in struct task_struct (bytes) */
 static int g_start_time_offset = -1; /* offset of start_time in struct task_struct (bytes) */
 static int g_task_flags_offset = -1; /* task_struct.flags for PF_EXITING retry classification */
+static int g_task_state_offset = -1; /* task_struct.__state for TASK_DEAD retry classification */
 static int g_task_exit_state_offset = -1; /* task_struct.exit_state for zombie/dead retry classification */
 static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
 #define SEAL_GROUP_MAX 64
@@ -343,6 +344,8 @@ static int g_ptrace_btf = -1;    /* BTF id of bpf_lsm_ptrace_access_check */
 #define SEAL_REAP_PROGRESS_UNTOUCHED 0U
 #define SEAL_REAP_PROGRESS_INFLIGHT 1U
 #define SEAL_REAP_PROGRESS_ACCEPTED 2U
+#define SEAL_REAP_PROGRESS_TEST_HOLD 4U
+#define SEAL_TASK_DEAD 0x00000080U
 #define SEAL_PF_EXITING 0x00000004U
 static pid_t g_protected_pids[SEAL_GROUP_MAX];
 static int g_protected_pidfds[SEAL_GROUP_MAX];
@@ -723,7 +726,10 @@ int arcum_seal_test_find_inventory_slot(uint32_t pid, uint32_t *slot) {
 
 int arcum_seal_test_set_reaper_progress(uint32_t slot, uint32_t state) {
     if (slot >= SEAL_TASK_INVENTORY_CAPACITY ||
-        state > SEAL_REAP_PROGRESS_ACCEPTED) {
+        (state != SEAL_REAP_PROGRESS_UNTOUCHED &&
+         state != SEAL_REAP_PROGRESS_INFLIGHT &&
+         state != SEAL_REAP_PROGRESS_ACCEPTED &&
+         state != (SEAL_REAP_PROGRESS_INFLIGHT | SEAL_REAP_PROGRESS_TEST_HOLD))) {
         errno = EINVAL;
         return -1;
     }
@@ -1755,7 +1761,7 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
                                          int tgid_off, int start_time_off,
                                          int stats_fd, int admission_state_fd,
                                          int progress_fd, int task_flags_off,
-                                         int task_exit_state_off,
+                                         int task_state_off, int task_exit_state_off,
                                          uint64_t group_id, uint64_t generation,
                                          uint32_t policy_id, int revoke_only,
                                          int task_from_pid_btf,
@@ -1770,9 +1776,19 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     int role_match_jump = -1, release_label = -1, exit_label = -1;
     int signal_not_attempted_jump = -1, signal_failed_jump = -1, signal_skip_success_jump = -1;
     int progress_lookup_null_jump = -1, progress_already_jump = -1;
-    int signal_result_error_jump = -1, signal_error_label = -1, signal_success_jump = -1, signal_not_eperm_jump = -1, signal_not_esrch_jump = -1, signal_eperm_to_flags_jump = -1;
+    int progress_preserve_hold_jump = -1, progress_after_seed_label = -1;
+    int progress_hold_jump = -1, progress_hold_done_jump = -1;
+    int progress_after_signal_label = -1;
+    int signal_result_error_jump = -1, signal_error_label = -1, signal_success_jump = -1;
+    int signal_not_eperm_jump = -1, signal_not_esrch_jump = -1;
+    int signal_not_eagain_jump = -1, signal_eperm_to_flags_jump = -1;
+    int signal_esrch_to_flags_jump = -1, signal_eagain_to_flags_jump = -1;
     int flags_probe_label = -1, flags_read_fail_jump = -1, flags_not_exiting_jump = -1;
-    int exit_state_read_fail_jump = -1, exit_state_zero_jump = -1;
+    int exit_state_read_fail_jump = -1, exit_state_nonzero_jump = -1;
+    int state_read_fail_jump = -1, state_not_dead_jump = -1, state_dead_jump = -1;
+    int pre_signal_not_exiting_jump = -1, pre_signal_exit_accept_jump = -1;
+    int pre_flags_read_fail_jump = -1;
+    int signal_call_label = -1, exit_state_probe_label = -1;
     int progress_store_null_jump = -1, progress_already_label = -1;
     int progress_accept_done_jump = -1, progress_already_done_jump = -1;
     int progress_store_failed_label = -1;
@@ -1792,8 +1808,6 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     E(I_MOV64_IMM(R1, 1)); \
     E(I_STX_ATOMIC_ADD_DW(R0, R1, (off))); \
 } while (0)
-
-
     E(I_MOV64_REG(R8, R1));                    /* bpf_iter__bpf_map_elem */
     if (revoke_only) {
         /* Close admission before processing any bounded inventory slot. */
@@ -1945,8 +1959,33 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         E(I_LDX_W(R0, R9, 0));
         progress_already_jump = n;
         E(I_JEQ_IMM(R0, SEAL_REAP_PROGRESS_ACCEPTED, 0));
+        E(I_AND64_IMM(R0, SEAL_REAP_PROGRESS_TEST_HOLD));
+        progress_preserve_hold_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));               /* test hold survives until helper returns */
         E(I_MOV32_IMM(R0, SEAL_REAP_PROGRESS_INFLIGHT));
         E(I_STX_W(R9, R0, 0));                /* persist INFLIGHT before signal */
+        progress_after_seed_label = n;
+
+        /* Snapshot target flags immediately before helper entry. The helper
+         * itself rejects PF_KTHREAD/PF_EXITING before it attempts delivery. */
+        E(I_MOV32_IMM(R0, -1));
+        E(I_ST_W(R10, -56, -1));
+        E(I_MOV64_REG(R1, R10));
+        E(I_ADD64_IMM(R1, -56));
+        E(I_MOV64_IMM(R2, 4));
+        E(I_MOV64_REG(R3, R6));
+        E(I_ADD64_IMM(R3, task_flags_off));
+        E(I_CALL(BPF_FUNC_probe_read_kernel));
+        pre_flags_read_fail_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));               /* unreadable flags -> fail closed */
+        E(I_LDX_W(R0, R10, -56));
+        E(I_STX_W(R10, R0, -60));             /* preserve pre-helper flags */
+        E(I_AND64_IMM(R0, SEAL_PF_EXITING));
+        pre_signal_not_exiting_jump = n;
+        E(I_JEQ_IMM(R0, 0, 0));
+        pre_signal_exit_accept_jump = n;
+        E(I_JA(0));                            /* already exiting: no new signal needed */
+        signal_call_label = n;
 
         E(I_MOV64_REG(R1, R6));
         E(I_MOV64_IMM(R2, 9));                /* SIGKILL */
@@ -1961,8 +2000,9 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         signal_error_label = n;
 
         /* A retry may race the target entering PF_EXITING after the primary
-         * successfully queued SIGKILL but before it persisted ACCEPTED. In
-         * that exact state -EPERM means the task is already terminating. */
+         * successfully queued SIGKILL but before it persisted ACCEPTED.
+         * -EPERM, -ESRCH and -EAGAIN enter the terminal-state probe below;
+         * no errno is accepted without a verified terminal task state. */
         E(I_LDX_W(R0, R10, -48));
         signal_not_eperm_jump = n;
         E(I_JNE_IMM(R0, -EPERM, 0));
@@ -1970,6 +2010,12 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         E(I_JA(0));
         signal_not_esrch_jump = n;
         E(I_JNE_IMM(R0, -ESRCH, 0));
+        signal_esrch_to_flags_jump = n;
+        E(I_JA(0));
+        signal_not_eagain_jump = n;
+        E(I_JNE_IMM(R0, -EAGAIN, 0));
+        signal_eagain_to_flags_jump = n;
+        E(I_JA(0));
         flags_probe_label = n;
         E(I_MOV64_REG(R1, R10));
         E(I_ADD64_IMM(R1, -56));
@@ -1982,11 +2028,12 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         E(I_LDX_W(R0, R10, -56));
         E(I_AND64_IMM(R0, SEAL_PF_EXITING));
         flags_not_exiting_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));               /* PF_EXITING -> accepted */
+        E(I_JNE_IMM(R0, 0, 0));               /* post-call PF_EXITING -> accepted */
 
         /* Some kernels clear PF_EXITING before the zombie/dead task is
          * finally removed. exit_state independently covers that terminal
          * state; neither error code alone is enough to mark a slot accepted. */
+        exit_state_probe_label = n;
         E(I_MOV64_REG(R1, R10));
         E(I_ADD64_IMM(R1, -56));
         E(I_MOV64_IMM(R2, 4));
@@ -1996,8 +2043,40 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         exit_state_read_fail_jump = n;
         E(I_JNE_IMM(R0, 0, 0));
         E(I_LDX_W(R0, R10, -56));
-        exit_state_zero_jump = n;
+        exit_state_nonzero_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));
+
+        /* A final TASK_DEAD check covers kernels where exit_state and
+         * PF_EXITING are cleared/transitioned before the task is unlinked. */
+        E(I_MOV64_REG(R1, R10));
+        E(I_ADD64_IMM(R1, -56));
+        E(I_MOV64_IMM(R2, 4));
+        E(I_MOV64_REG(R3, R6));
+        E(I_ADD64_IMM(R3, task_state_off));
+        E(I_CALL(BPF_FUNC_probe_read_kernel));
+        state_read_fail_jump = n;
+        E(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_W(R0, R10, -56));
+        E(I_AND64_IMM(R0, SEAL_TASK_DEAD));
+        state_not_dead_jump = n;
         E(I_JEQ_IMM(R0, 0, 0));
+        state_dead_jump = n;
+        E(I_JA(0));
+
+        /* Test-only interruption point: the helper has accepted SIGKILL,
+         * but the primary exits before writing ACCEPTED. Consume the hold
+         * bit while retaining INFLIGHT so the standby must resume this slot. */
+        progress_after_signal_label = n;
+        E(I_LDX_W(R0, R9, 0));
+        E(I_AND64_IMM(R0, SEAL_REAP_PROGRESS_TEST_HOLD));
+        progress_hold_jump = n;
+        E(I_JEQ_IMM(R0, 0, 0));
+        E(I_MOV32_IMM(R0, SEAL_REAP_PROGRESS_INFLIGHT));
+        E(I_STX_W(R9, R0, 0));
+        E(I_MOV64_IMM(R0, -EINTR));
+        E(I_STX_W(R10, R0, -48));
+        progress_hold_done_jump = n;
+        E(I_JA(0));
 
         progress_accept_label = n;
         E(I_LDX_W(R0, R10, -28));
@@ -2044,7 +2123,25 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
                 (int16_t)(signal_error_label - signal_result_error_jump - 1);
         if (signal_success_jump >= 0)
             out[signal_success_jump].off =
-                (int16_t)(progress_accept_label - signal_success_jump - 1);
+                (int16_t)(progress_after_signal_label - signal_success_jump - 1);
+        if (progress_preserve_hold_jump >= 0)
+            out[progress_preserve_hold_jump].off =
+                (int16_t)(progress_after_seed_label - progress_preserve_hold_jump - 1);
+        if (pre_signal_not_exiting_jump >= 0)
+            out[pre_signal_not_exiting_jump].off =
+                (int16_t)(signal_call_label - pre_signal_not_exiting_jump - 1);
+        if (pre_signal_exit_accept_jump >= 0)
+            out[pre_signal_exit_accept_jump].off =
+                (int16_t)(progress_accept_label - pre_signal_exit_accept_jump - 1);
+        if (pre_flags_read_fail_jump >= 0)
+            out[pre_flags_read_fail_jump].off =
+                (int16_t)(progress_failure_label - pre_flags_read_fail_jump - 1);
+        if (progress_hold_jump >= 0)
+            out[progress_hold_jump].off =
+                (int16_t)(progress_accept_label - progress_hold_jump - 1);
+        if (progress_hold_done_jump >= 0)
+            out[progress_hold_done_jump].off =
+                (int16_t)(progress_failure_label - progress_hold_done_jump - 1);
         if (signal_not_eperm_jump >= 0)
             out[signal_not_eperm_jump].off =
                 (int16_t)(signal_not_esrch_jump - signal_not_eperm_jump - 1);
@@ -2053,7 +2150,16 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
                 (int16_t)(flags_probe_label - signal_eperm_to_flags_jump - 1);
         if (signal_not_esrch_jump >= 0)
             out[signal_not_esrch_jump].off =
-                (int16_t)(progress_failure_label - signal_not_esrch_jump - 1);
+                (int16_t)(signal_not_eagain_jump - signal_not_esrch_jump - 1);
+        if (signal_esrch_to_flags_jump >= 0)
+            out[signal_esrch_to_flags_jump].off =
+                (int16_t)(flags_probe_label - signal_esrch_to_flags_jump - 1);
+        if (signal_not_eagain_jump >= 0)
+            out[signal_not_eagain_jump].off =
+                (int16_t)(progress_failure_label - signal_not_eagain_jump - 1);
+        if (signal_eagain_to_flags_jump >= 0)
+            out[signal_eagain_to_flags_jump].off =
+                (int16_t)(flags_probe_label - signal_eagain_to_flags_jump - 1);
         if (flags_read_fail_jump >= 0)
             out[flags_read_fail_jump].off =
                 (int16_t)(progress_failure_label - flags_read_fail_jump - 1);
@@ -2063,9 +2169,18 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         if (exit_state_read_fail_jump >= 0)
             out[exit_state_read_fail_jump].off =
                 (int16_t)(progress_failure_label - exit_state_read_fail_jump - 1);
-        if (exit_state_zero_jump >= 0)
-            out[exit_state_zero_jump].off =
-                (int16_t)(progress_failure_label - exit_state_zero_jump - 1);
+        if (exit_state_nonzero_jump >= 0)
+            out[exit_state_nonzero_jump].off =
+                (int16_t)(progress_accept_label - exit_state_nonzero_jump - 1);
+        if (state_read_fail_jump >= 0)
+            out[state_read_fail_jump].off =
+                (int16_t)(progress_failure_label - state_read_fail_jump - 1);
+        if (state_not_dead_jump >= 0)
+            out[state_not_dead_jump].off =
+                (int16_t)(progress_failure_label - state_not_dead_jump - 1);
+        if (state_dead_jump >= 0)
+            out[state_dead_jump].off =
+                (int16_t)(progress_accept_label - state_dead_jump - 1);
         if (progress_store_null_jump >= 0)
             out[progress_store_null_jump].off =
                 (int16_t)(progress_store_failed_label - progress_store_null_jump - 1);
@@ -2993,11 +3108,14 @@ int arcum_seal_init(void) {
     g_pid_offset = btf_struct_member_offset(&btf, "task_struct", "pid");
     g_start_time_offset = btf_struct_member_offset(&btf, "task_struct", "start_time");
     g_task_flags_offset = btf_struct_member_offset(&btf, "task_struct", "flags");
+    g_task_state_offset = btf_struct_member_offset(&btf, "task_struct", "__state");
     g_task_exit_state_offset = btf_struct_member_offset(&btf, "task_struct", "exit_state");
     if (g_tgid_offset < 0 || g_pid_offset < 0 || g_start_time_offset < 0 ||
-        g_task_flags_offset < 0 || g_task_exit_state_offset < 0 ||
+        g_task_flags_offset < 0 || g_task_state_offset < 0 ||
+        g_task_exit_state_offset < 0 ||
         g_pid_offset > 32767 || g_start_time_offset > 32767 ||
-        g_task_flags_offset > 32767 || g_task_exit_state_offset > 32767) {
+        g_task_flags_offset > 32767 || g_task_state_offset > 32767 ||
+        g_task_exit_state_offset > 32767) {
         fprintf(stderr, "arcum-seal: cannot find bounded-index task identity fields in BTF\n");
         btf_free(&btf);
         return -1;
@@ -3449,7 +3567,8 @@ int arcum_seal_init(void) {
             g_tgid_offset, g_start_time_offset,
             g_task_reap_stats_fd, g_task_admission_state_fd,
             g_task_reap_progress_fd, g_task_flags_offset,
-            g_task_exit_state_offset, g_task_group_id, g_task_group_generation,
+            g_task_state_offset, g_task_exit_state_offset,
+            g_task_group_id, g_task_group_generation,
             g_task_policy_id, 1, task_from_pid_btf,
             send_signal_task_btf, task_release_btf);
         if (iter_n < 0) {
@@ -3478,7 +3597,8 @@ int arcum_seal_init(void) {
             g_tgid_offset, g_start_time_offset,
             g_task_reap_stats_fd, g_task_admission_state_fd,
             g_task_reap_progress_fd, g_task_flags_offset,
-            g_task_exit_state_offset, g_task_group_id, g_task_group_generation,
+            g_task_state_offset, g_task_exit_state_offset,
+            g_task_group_id, g_task_group_generation,
             g_task_policy_id, 0, task_from_pid_btf,
             send_signal_task_btf, task_release_btf);
         if (iter_n < 0) {
