@@ -132,6 +132,9 @@
 #ifndef BPF_MAP_LOOKUP_ELEM
 #define BPF_MAP_LOOKUP_ELEM 1
 #endif
+#ifndef BPF_MAP_GET_NEXT_KEY
+#define BPF_MAP_GET_NEXT_KEY 4
+#endif
 #ifndef BPF_MAP_FREEZE
 #define BPF_MAP_FREEZE 22
 #endif
@@ -319,6 +322,7 @@ static int g_task_inventory_identity_fd = -1; /* exact (PID,start_time) -> slot 
 static int g_task_admission_usercopy_fd = -1;
 static int g_task_free_link = -1;
 static int g_task_fork_link = -1;
+static int g_task_exit_link = -1;
 static int g_group_budget_fd = -1; /* HASH map: group ID -> generation/policy/remaining spawn budget */
 static int g_exec_allow_fd = -1; /* HASH map: fs-verity device/inode -> measured executable record */
 static int g_exec_diag_fd = -1; /* one-element denial-stage map for guest diagnostics */
@@ -337,7 +341,7 @@ static int g_kill_link   = -1;  /* BPF link fd for task_kill hook */
  * unless that same link is pinned; T-098 showed that. Pins are removable
  * unless a sealed hook denies unlink; T-099 showed that. Both are held. */
 #define SEAL_LINK_MAX 24
-#define SEAL_LINK_COUNT 17
+#define SEAL_LINK_COUNT 18
 static int g_owned_links[SEAL_LINK_MAX];
 static const char *g_owned_pin[SEAL_LINK_MAX];
 static int g_nowned = 0;
@@ -796,6 +800,41 @@ int arcum_seal_test_inventory_snapshot(uint32_t *pids, uint32_t *roles,
     return (int)SEAL_TASK_INVENTORY_CAPACITY;
 }
 
+int arcum_seal_test_inventory_identity_count(size_t *count) {
+    if (!count || g_task_inventory_identity_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct {
+        uint32_t map_fd;
+        uint32_t pad;
+        uint64_t key;
+        uint64_t next_key;
+    } attr;
+    struct seal_task_inventory_identity_key key, next_key;
+    int have_key = 0;
+    size_t entries = 0;
+    memset(&key, 0, sizeof key);
+    memset(&next_key, 0, sizeof next_key);
+    for (;;) {
+        memset(&attr, 0, sizeof attr);
+        attr.map_fd = (uint32_t)g_task_inventory_identity_fd;
+        attr.key = have_key ? (uint64_t)(uintptr_t)&key : 0;
+        attr.next_key = (uint64_t)(uintptr_t)&next_key;
+        if (sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr, sizeof attr) != 0) {
+            if (errno == ENOENT) break;
+            return -1;
+        }
+        key = next_key;
+        have_key = 1;
+        if (++entries > SEAL_TASK_INVENTORY_CAPACITY) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+    }
+    *count = entries;
+    return 0;
+}
 int arcum_seal_test_set_reaper_progress(uint32_t slot, uint32_t state) {
     if (slot >= SEAL_TASK_INVENTORY_CAPACITY ||
         (state != SEAL_REAP_PROGRESS_UNTOUCHED &&
@@ -2341,6 +2380,153 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     return n;
 }
 
+/* sched_process_exit runs while the exiting supervisor's TASK_STORAGE is
+ * still attached. Publish the exact PID/start_time identity here so the later
+ * task_free hook can retire its fixed supervisor slot without relying on
+ * TASK_STORAGE at final release. Workload identities are already published
+ * by sched_process_fork and are intentionally ignored here. */
+static int build_task_exit_identity_prog(struct bpf_raw_insn *out, int max,
+                                         int task_storage_fd, int inventory_fd,
+                                         int identity_fd, int pid_off,
+                                         int start_time_off, uint64_t group_id,
+                                         uint64_t generation, uint32_t policy_id) {
+    int n = 0, skip[24], skip_n = 0;
+    int active_jump = -1, revoked_jump = -1, lifecycle_label = -1;
+    int slot_lower_jump = -1, slot_lower_label = -1;
+    int exit_label = -1;
+#define E(...) do { if (n >= max) { errno = E2BIG; return -1; } out[n++] = __VA_ARGS__; } while (0)
+#define SKIP(x) do { if (skip_n >= 24) { errno = E2BIG; return -1; } skip[skip_n++] = n; E(x); } while (0)
+    (void)R8;                                  /* the tracepoint's current task is authoritative */
+    E(I_CALL(BPF_FUNC_get_current_task_btf));
+    E(I_MOV64_REG(R7, R0));                    /* verifier-trusted current task_struct */
+    SKIP(I_JEQ_IMM(R7, 0, 0));
+    E(I_LD_MAP_FD_LO(R1, task_storage_fd));
+    E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2, R7));
+    E(I_MOV64_IMM(R3, 0));
+    E(I_MOV64_IMM(R4, 0));
+    E(I_CALL(BPF_FUNC_task_storage_get));
+    SKIP(I_JEQ_IMM(R0, 0, 0));
+    E(I_MOV64_REG(R5, R0));                    /* TASK_STORAGE value */
+    E(I_LDX_DW(R0, R5, 0));
+    E(I_MOV32_IMM(R1, (int32_t)(uint32_t)group_id));
+    E(I_MOV32_IMM(R2, (int32_t)(uint32_t)(group_id >> 32)));
+    E(I_LSH64_IMM(R2, 32));
+    E(I_OR64_REG(R1, R2));
+    SKIP(I_JNE_REG(R0, R1, 0));
+    E(I_LDX_DW(R0, R5, 8));
+    E(I_MOV32_IMM(R1, (int32_t)(uint32_t)generation));
+    E(I_MOV32_IMM(R2, (int32_t)(uint32_t)(generation >> 32)));
+    E(I_LSH64_IMM(R2, 32));
+    E(I_OR64_REG(R1, R2));
+    SKIP(I_JNE_REG(R0, R1, 0));
+    E(I_LDX_W(R0, R5, 28));
+    SKIP(I_JNE32_IMM(R0, (int32_t)policy_id, 0));
+    E(I_LDX_W(R0, R5, 16));
+    E(I_MOV32_IMM(R1, SEAL_TASK_ROLE_SUPERVISOR));
+    SKIP(I_JNE_REG(R0, R1, 0));                /* only supervisor leaders */
+    E(I_LDX_W(R0, R5, 20));
+    active_jump = n;
+    E(I_JEQ32_IMM(R0, SEAL_TASK_LIFECYCLE_ACTIVE, 0));
+    revoked_jump = n;
+    E(I_JEQ32_IMM(R0, SEAL_TASK_LIFECYCLE_REVOKED, 0));
+    SKIP(I_JA(0));                             /* not live */
+    lifecycle_label = n;
+
+    E(I_LDX_W(R0, R5, 48));                    /* immutable supervisor slot */
+    E(I_STX_W(R10, R0, -12));
+    E(I_MOV64_IMM(R1, SEAL_GROUP_MAX));
+    slot_lower_jump = n;
+    E(I_JGE_REG(R0, R1, 0));
+    SKIP(I_JA(0));                             /* not in supervisor partition */
+    slot_lower_label = n;
+    out[slot_lower_jump].off =
+        (int16_t)(slot_lower_label - slot_lower_jump - 1);
+    E(I_MOV64_IMM(R1, SEAL_TASK_INVENTORY_CAPACITY));
+    SKIP(I_JGE_REG(R0, R1, 0));                /* outside 64..127 */
+
+    /* Capture exact kernel identity before any further helper call. */
+    E(I_MOV64_REG(R1, R10));
+    E(I_ADD64_IMM(R1, -16));
+    E(I_MOV64_IMM(R2, 4));
+    E(I_MOV64_REG(R3, R7));
+    E(I_ADD64_IMM(R3, pid_off));
+    E(I_CALL(BPF_FUNC_probe_read_kernel));
+    SKIP(I_JNE_IMM(R0, 0, 0));
+    E(I_MOV64_REG(R1, R10));
+    E(I_ADD64_IMM(R1, -24));
+    E(I_MOV64_IMM(R2, 8));
+    E(I_MOV64_REG(R3, R7));
+    E(I_ADD64_IMM(R3, start_time_off));
+    E(I_CALL(BPF_FUNC_probe_read_kernel));
+    SKIP(I_JNE_IMM(R0, 0, 0));
+
+    /* Revalidate that the fixed slot still belongs to this supervisor. */
+    E(I_MOV32_IMM(R0, 0));
+    E(I_ST_W(R10, -4, 0));
+    E(I_LD_MAP_FD_LO(R1, inventory_fd));
+    E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2, R10));
+    E(I_ADD64_IMM(R2, -12));
+    E(I_CALL(BPF_FUNC_map_lookup_elem));
+    SKIP(I_JEQ_IMM(R0, 0, 0));
+    E(I_MOV64_REG(R6, R0));
+    E(I_LDX_W(R0, R6, 0));
+    E(I_LDX_W(R1, R10, -16));
+    SKIP(I_JNE_REG(R0, R1, 0));
+    E(I_LDX_W(R0, R6, 4));
+    E(I_MOV32_IMM(R1, SEAL_TASK_ROLE_SUPERVISOR));
+    SKIP(I_JNE_REG(R0, R1, 0));
+    E(I_LDX_DW(R0, R6, 8));
+    SKIP(I_JNE_IMM(R0, 0, 0));                 /* first exit publication only */
+
+    /* Inventory record = exact { PID, SUPERVISOR, start_time }. */
+    E(I_LDX_W(R0, R10, -16));
+    E(I_STX_W(R10, R0, -56));
+    E(I_ST_W(R10, -52, SEAL_TASK_ROLE_SUPERVISOR));
+    E(I_LDX_DW(R0, R10, -24));
+    E(I_STX_DW(R10, R0, -48));
+    E(I_MOV32_IMM(R0, 0));
+    E(I_ST_W(R10, -4, 0));
+    E(I_LD_MAP_FD_LO(R1, inventory_fd));
+    E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2, R10));
+    E(I_ADD64_IMM(R2, -12));
+    E(I_MOV64_REG(R3, R10));
+    E(I_ADD64_IMM(R3, -56));
+    E(I_MOV64_IMM(R4, 0));
+    E(I_CALL(BPF_FUNC_map_update_elem));
+    SKIP(I_JNE_IMM(R0, 0, 0));
+
+    /* Publish exact (PID,start_time)->slot for the later task_free hook. */
+    E(I_LDX_W(R0, R10, -16));
+    E(I_STX_W(R10, R0, -40));
+    E(I_ST_W(R10, -36, 0));
+    E(I_LDX_DW(R0, R10, -24));
+    E(I_STX_DW(R10, R0, -32));
+    E(I_MOV32_IMM(R0, 0));
+    E(I_ST_W(R10, -4, 0));
+    E(I_LD_MAP_FD_LO(R1, identity_fd));
+    E(I_LD_MAP_FD_HI());
+    E(I_MOV64_REG(R2, R10));
+    E(I_ADD64_IMM(R2, -40));
+    E(I_MOV64_REG(R3, R10));
+    E(I_ADD64_IMM(R3, -12));
+    E(I_MOV64_IMM(R4, 0));                     /* BPF_ANY; exit hook is one-shot */
+    E(I_CALL(BPF_FUNC_map_update_elem));
+
+    exit_label = n;
+    E(I_MOV64_IMM(R0, 0));
+    E(I_EXIT());
+#undef SKIP
+#undef E
+    out[active_jump].off = (int16_t)(lifecycle_label - active_jump - 1);
+    out[revoked_jump].off = (int16_t)(lifecycle_label - revoked_jump - 1);
+    for (int i = 0; i < skip_n; i++)
+        out[skip[i]].off = (int16_t)(exit_label - skip[i] - 1);
+    return n;
+}
+
 /* Complete one pending task admission, publish a stable task identity for
  * task_free, and retire only the exact inventory record on final task exit.
  * The successful-fork tracepoint receives { parent, child }; task_free
@@ -2416,7 +2602,11 @@ static int build_task_admission_complete_prog(struct bpf_raw_insn *out, int max,
         CLEANUP_SKIP(I_JNE_REG(R0, R1, 0));
         E(I_LDX_W(R0, R6, 4));
         E(I_MOV32_IMM(R1, SEAL_TASK_ROLE_WORKLOAD));
+        int workload_role_jump = n;
+        E(I_JEQ_REG(R0, R1, 0));
+        E(I_MOV32_IMM(R1, SEAL_TASK_ROLE_SUPERVISOR));
         CLEANUP_SKIP(I_JNE_REG(R0, R1, 0));
+        int valid_role_label = n;
         E(I_LDX_DW(R0, R6, 8));
         E(I_LDX_DW(R1, R10, -24));
         CLEANUP_SKIP(I_JNE_REG(R0, R1, 0));
@@ -2484,6 +2674,8 @@ static int build_task_admission_complete_prog(struct bpf_raw_insn *out, int max,
             (int16_t)(pending_label - identity_missing_jump - 1);
         out[progress_untouched_jump].off =
             (int16_t)(progress_valid_label - progress_untouched_jump - 1);
+        out[workload_role_jump].off =
+            (int16_t)(valid_role_label - workload_role_jump - 1);
         for (int i = 0; i < cleanup_skip_n; i++)
             out[cleanup_skip[i]].off =
                 (int16_t)(cleanup_done_label - cleanup_skip[i] - 1);
@@ -3603,6 +3795,33 @@ int arcum_seal_init(void) {
             return -1;
         }
         if (remember_link(g_task_fork_link, "task-admission-fork-link") != 0)
+            return -1;
+    }
+
+    /* A supervisor is pre-existing when enrolled, so sched_process_fork did
+     * not publish its exact task identity. Publish it on sched_process_exit,
+     * while its TASK_STORAGE is still attached; task_free then retires it. */
+    {
+        struct bpf_raw_insn exit_insns[160];
+        int exit_n = build_task_exit_identity_prog(
+            exit_insns, 160, g_task_storage_fd, g_task_inventory_fd,
+            g_task_inventory_identity_fd, g_pid_offset, g_start_time_offset,
+            g_task_group_id, g_task_group_generation, g_task_policy_id);
+        if (exit_n < 0) return -1;
+        int exit_prog = bpf_prog_load_raw_tracepoint(exit_insns, exit_n,
+                                                    "arcum_exitid");
+        if (exit_prog < 0) return -1;
+        g_task_exit_link = bpf_raw_tracepoint_open("sched_process_exit",
+                                                   exit_prog);
+        int exit_errno = errno;
+        close(exit_prog);
+        if (g_task_exit_link < 0) {
+            errno = exit_errno;
+            fprintf(stderr, "arcum-seal: sched_process_exit identity link: %s\\n",
+                    strerror(errno));
+            return -1;
+        }
+        if (remember_link(g_task_exit_link, "task-exit-identity-link") != 0)
             return -1;
     }
 

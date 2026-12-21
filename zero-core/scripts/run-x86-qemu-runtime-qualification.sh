@@ -50,6 +50,7 @@ for mode in $modes; do
         full-seal-init) marker=ZH044_X86_64_FULL_SEAL_INIT_PASS; init_arg=--full-seal-init ;;
         arm-success) marker=ZH044_X86_64_TASK_STORAGE_ARM_PASS; init_arg=--arm-success ;;
         task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS; init_arg=--task-free-cleanup ;;
+        supervisor-exit-cleanup) marker=ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS; init_arg=--supervisor-exit-cleanup ;;
     esac
     for run in $(seq 1 "$runs"); do
         log="$out/$mode-run-$run.serial.log"

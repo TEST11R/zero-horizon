@@ -375,6 +375,7 @@ int arcum_seal_test_read_admission_state(uint64_t *state);
 int arcum_seal_test_find_inventory_slot(uint32_t pid, uint32_t *slot);
 int arcum_seal_test_inventory_snapshot(uint32_t *pids, uint32_t *roles,
                                        size_t capacity);
+int arcum_seal_test_inventory_identity_count(size_t *count);
 int arcum_seal_test_set_reaper_progress(uint32_t slot, uint32_t state);
 int arcum_seal_test_get_reaper_progress(uint32_t slot, uint32_t *state);
 int arcum_seal_test_guardian_reenrollment_denied(uint32_t slot,
