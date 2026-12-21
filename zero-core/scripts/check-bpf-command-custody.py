@@ -1139,6 +1139,9 @@ for required in (
     "recovery journal ARMED generation=1 sequence=3 readback=verified",
     "recovery journal ARMED generation=2 sequence=7 readback=verified",
     "arcum_seal_recovery_read(g_runtime, &armed_status)",
+    "ARCUM_RECOVERY_GUARDIAN_LOST",
+    "arcum_seal_recovery_guardians_lost",
+    "guardian-loss-journal-readback",
     "armed_status.state != ARCUM_RECOVERY_ARMED",
 ):
     if (required not in seal and required not in guest and required not in runner and

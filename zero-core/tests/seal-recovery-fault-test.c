@@ -81,8 +81,17 @@ int main(void) {
           status.state == ARCUM_RECOVERY_ARMING &&
           status.generation == 1 && status.sequence == 2,
           "ambiguous fully-written transition is visible as ARMING");
+    CHECK(arcum_seal_recovery_mark_armed(sync_dir, 1) == 0,
+          "finish recovery fixture through ARMED");
+    inject_fsync_error = 1;
+    CHECK(arcum_seal_recovery_guardians_lost(sync_dir, 1, 1) == -1 && errno == EIO,
+          "Guardian-loss fsync error is surfaced");
+    CHECK(arcum_seal_recovery_read(sync_dir, &status) == 0 &&
+          status.state == ARCUM_RECOVERY_GUARDIAN_LOST &&
+          status.generation == 1 && status.sequence == 4,
+          "ambiguous Guardian-loss commit remains terminal and visible");
     CHECK(remove_journal_dir(sync_dir) == 0, "cleanup fsync directory");
 
-    puts("PASS seal recovery faults: partial append fails closed; fsync ambiguity remains an interrupted state requiring owner proof");
+    puts("PASS seal recovery faults: partial append fails closed; ARMING and dual-Guardian-loss fsync ambiguity remain owner-proof gated");
     return 0;
 }

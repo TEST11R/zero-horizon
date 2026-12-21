@@ -6,7 +6,8 @@ enum arcum_seal_recovery_state {
     ARCUM_RECOVERY_PREPARING = 1,
     ARCUM_RECOVERY_ARMING = 2,
     ARCUM_RECOVERY_ARMED = 3,
-    ARCUM_RECOVERY_RECOVERED = 4
+    ARCUM_RECOVERY_RECOVERED = 4,
+    ARCUM_RECOVERY_GUARDIAN_LOST = 5
 };
 struct arcum_seal_recovery_status {
     uint32_t state;
@@ -24,4 +25,11 @@ int arcum_seal_recovery_mark_armed(const char *runtime, uint64_t generation);
  * integration contract, not cryptographic verification performed here. */
 int arcum_seal_recovery_complete(const char *runtime, uint64_t generation,
                                  int owner_proof_verified);
+/* Record a terminal dual-Guardian-loss event only after the broker's
+ * retained pidfds have both reported exit-ready. The current generation
+ * cannot be re-armed or resumed; the next broker start requires fresh owner
+ * proof and a strictly higher generation. */
+int arcum_seal_recovery_guardians_lost(const char *runtime,
+                                       uint64_t generation,
+                                       int both_pidfds_confirmed_dead);
 #endif

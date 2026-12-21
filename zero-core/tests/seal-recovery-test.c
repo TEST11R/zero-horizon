@@ -107,6 +107,24 @@ int main(void){
     CHECK(arcum_seal_recovery_mark_arming(dir,2)==0,"new generation enters arming");
     CHECK(arcum_seal_recovery_mark_armed(dir,2)==0,"new generation armed");
 
+    /* Both Guardian losses are terminal for the active generation. */
+    CHECK(arcum_seal_recovery_guardians_lost(dir,2,0)==-1 && errno==EACCES,
+          "dual Guardian loss requires trusted pidfd confirmation");
+    CHECK(arcum_seal_recovery_guardians_lost(dir,1,1)==-1,
+          "stale generation cannot record Guardian loss");
+    CHECK(arcum_seal_recovery_guardians_lost(dir,2,1)==0,
+          "record dual Guardian loss after ARMED");
+    CHECK(arcum_seal_recovery_read(dir,&s)==0 &&
+          s.state==ARCUM_RECOVERY_GUARDIAN_LOST && s.generation==2 &&
+          s.sequence==8,"terminal Guardian-loss record persists");
+    CHECK(arcum_seal_recovery_complete(dir,2,1)==0,
+          "fresh owner proof closes terminal Guardian-loss generation");
+    CHECK(arcum_seal_recovery_begin(dir,3)==0,
+          "new generation starts after Guardian-loss proof");
+    CHECK(arcum_seal_recovery_mark_arming(dir,3)==0 &&
+          arcum_seal_recovery_mark_armed(dir,3)==0,
+          "next generation follows normal transitions");
+
     /* A valid CRC must not make a duplicate sequence number replayable. */
     char sequence_dir[]="/tmp/arcum-seal-sequence-XXXXXX";
     CHECK(mkdtemp(sequence_dir)!=NULL,"mkdtemp sequence journal");
@@ -162,6 +180,6 @@ int main(void){
     CHECK(arcum_seal_recovery_read(dir,&s)==-1,"symlink refused");
     CHECK(unlink(path)==0&&unlink(outside)==0,"cleanup symlink fixtures");
     CHECK(rmdir(dir)==0,"cleanup directory");
-    puts("PASS seal recovery: ordered transitions, monotonic generations, valid-CRC sequence/state tampering, owner-proof gate, corruption and alias rejection");
+    puts("PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection");
     return 0;
 }

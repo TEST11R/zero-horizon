@@ -5,7 +5,7 @@
 **Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last reviewed:** 2026-12-21 (CP-075 broker-owned emergency teardown after dual-Guardian loss passed 3/3 fresh AArch64 QEMU TCG boots)
+**Last reviewed:** 2026-12-21 (CP-076 terminal Guardian-loss journal implemented; focused tests pass; broker-level repeatable 3/3 guest acceptance remains open)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
@@ -92,3 +92,8 @@ Dots and the ChatGPT builder use GitHub as the shared coordination boundary; the
 **Status: VALIDATED (3/3 fresh AArch64 QEMU TCG broker-level boots).** The production broker now monitors both Guardian pidfds during authenticated channel receive. A single Guardian exit leaves the other peer monitored; simultaneous loss fails closed before queued application data is accepted and invokes immediate group revocation from the broker owner thread. The test-only guest fixture creates a protected child from the authorized broker supervisor, holds an authenticated owner channel, and lets both Guardians exit after ARM. Each run reports one non-self workload matched/signaled with zero failures and `self=1` for the broker supervisor, then verifies workload termination, `state=HALTED`, and `key_held=0`. The focused receive watchdog also passed 3/3 fresh boots. Evidence: `zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/`.
 
 **Still not a project release:** post-ARM Guardian restart/re-enrollment and durable map/link custody reconstruction, provider-root anti-rollback/hardware attestation, physical power-loss, native KVM/Firecracker/jailer and x86 qualification, independent kernel/BPF/LSM review, and cross-project Horizon/SSDB/Auth/AMF/Terminal integration remain open.
+
+
+## CP-076 — durable terminal Guardian-loss journal
+
+**Status: PARTIAL.** A terminal journal state (`GUARDIAN_LOST=5`) is now legal only after the active ARMED generation and trusted dual-pidfd-loss confirmation. The production broker fsyncs and re-reads the terminal record before continuing CP-075 emergency teardown. Startup requires a fresh owner proof and strictly higher generation; the old generation cannot be resumed. Recovery transition/CRC/fsync fault tests, broker compilation, source-custody checking and portable suite pass. One AArch64 QEMU guest trace confirms durable state=5/generation=1/sequence=4 followed by reaper completion, HALTED and key wipe. The requested repeatable 3/3 broker-level guest matrix is not yet proven: later run logs in attempted batches were incomplete/stalled. Do not treat the wrapper's success line alone as qualification. See `checkpoints/history/ZH-CP-076-2026-12-21.md`.

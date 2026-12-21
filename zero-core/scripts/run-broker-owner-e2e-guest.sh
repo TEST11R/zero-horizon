@@ -192,6 +192,11 @@ if [ "$guardian_loss" = "both" ]; then
     /bin/busybox cat /run/arcum/daemon.log
     poweroff -f
   }
+  /bin/busybox grep -q 'durable Guardian-loss journal state=5 generation=1 sequence=4 readback=verified' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not persist/read back terminal Guardian-loss journal state'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
   /bin/busybox grep -q 'protected-group revoke reason=both-guardians-lost matched=1 signaled=1 failed=0 self=1' /run/arcum/daemon.log || {
     echo 'FAIL emergency reaper did not terminate both protected members'
     /bin/busybox cat /run/arcum/daemon.log

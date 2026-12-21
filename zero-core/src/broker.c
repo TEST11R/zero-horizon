@@ -754,6 +754,7 @@ static int production_recovery_prepare(void) {
     case ARCUM_RECOVERY_PREPARING:
     case ARCUM_RECOVERY_ARMING:
     case ARCUM_RECOVERY_ARMED:
+    case ARCUM_RECOVERY_GUARDIAN_LOST:
         g_recovery_owner_proof_required = 1;
         fprintf(stderr,
                 "arcum-broker: interrupted recovery state=%u generation=%llu; fresh owner proof required for generation=%llu\n",
@@ -1341,6 +1342,26 @@ static void serve_production(int cfd) {
                 revoke_reason = "both-guardians-lost";
                 fprintf(stderr,
                         "arcum-broker: both Guardian pidfds exited; activating broker owner-thread emergency reaper\n");
+                fflush(stderr);
+                if (arcum_seal_recovery_guardians_lost(g_runtime,
+                        g_recovery_generation, 1) != 0) {
+                    fprintf(stderr,
+                            "arcum-broker: durable dual-Guardian-loss record failed: %s\n",
+                            strerror(errno));
+                    halt_now(cfd, "guardian-loss-journal-failed");
+                }
+                struct arcum_seal_recovery_status lost_status;
+                if (arcum_seal_recovery_read(g_runtime, &lost_status) != 0 ||
+                    lost_status.state != ARCUM_RECOVERY_GUARDIAN_LOST ||
+                    lost_status.generation != g_recovery_generation ||
+                    lost_status.sequence == 0) {
+                    halt_now(cfd, "guardian-loss-journal-readback");
+                }
+                fprintf(stderr,
+                        "arcum-broker: durable Guardian-loss journal state=%u generation=%llu sequence=%llu readback=verified\n",
+                        lost_status.state,
+                        (unsigned long long)lost_status.generation,
+                        (unsigned long long)lost_status.sequence);
                 fflush(stderr);
             }
             if (arcum_supervisor_lease_check(&g_supervisor_authority,
