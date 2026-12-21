@@ -1,0 +1,9 @@
+838f1d21275e95b136dd08e3f1428f6e5b30e725fdb177633698d568863ab14c  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/README.md
+cf9788a22e4b62d8b84308486f8d2437c18d4cedde8a2040155404fd2c62c196  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/broker-e2e-input-sha256.txt
+4cfaaaac8947b5603dde2e602d1fa600a133b301d77f75d483b64cd056613784  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/input-sha256.txt
+b3553dbb89cc0d281b04629eebee5066fa620e362cb5dcba7aa90a1d6dba3758  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/broker-dual-guardian-loss-run-1.serial.log.gz
+6053c96349e5308ff6fc817dd9f7c7df3207f2c48a49fad7d12dffd01f7d25dd  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/broker-dual-guardian-loss-run-2.serial.log.gz
+7edf53fdf2931031496fda0add98e0f2e0ccb0e4f32512d43c24bc2da1ea74dd  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/broker-dual-guardian-loss-run-3.serial.log.gz
+3b1d717af820ab2bcab523cffa0d61f4d4f8160d912703cefe7c85635ab16dd1  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/watchdog-qemu-run-1.serial.log.gz
+d8b572ad706fb08f0ccdf6c551f45b6abf21cfaa3af56348edefc62f77bb336f  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/watchdog-qemu-run-2.serial.log.gz
+5cfad220cb5681d77949cf950e5dcccda2dc249a6b3b3db07311b71222b281be  zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/watchdog-qemu-run-3.serial.log.gz

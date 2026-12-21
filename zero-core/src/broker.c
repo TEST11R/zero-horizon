@@ -80,6 +80,10 @@ static int g_recovery_owner_proof_required;
 /* Only the disposable QEMU e2e binary may waive KVM/Firecracker/jailer
  * availability. All in-guest security primitives remain hard requirements. */
 static int g_e2e_production_test;
+static int e2e_dual_guardian_loss_enabled(void) {
+    const char *value = getenv("ARCUM_E2E_DUAL_GUARDIAN_LOSS");
+    return value && strcmp(value, "1") == 0;
+}
 #endif
 
 
@@ -786,6 +790,8 @@ struct broker_guardian_wire {
 };
 
 static int g_guardian_pair_ready;
+static int g_guardian_primary_pidfd = -1;
+static int g_guardian_standby_pidfd = -1;
 static int g_guardian_pair_starting;
 
 static int broker_guardian_send_fds(int sock,
@@ -957,7 +963,11 @@ static int broker_guardian_worker_main(void) {
     char mode = 0;
     do { n = recv(sock, &mode, 1, 0); }
     while (n < 0 && errno == EINTR);
-    if (n != 1 || (mode != 'P' && mode != 'S')) return 96;
+    if (n != 1 || (mode != 'P' && mode != 'S'
+#ifdef ARCUM_TEST_HOOKS
+                   && !(mode == 'X' && e2e_dual_guardian_loss_enabled())
+#endif
+                   )) return 96;
 
     /* Enter the same mandatory AppArmor profile used by the broker after
      * successful attachment; the pre-opened descriptors are the worker's
@@ -967,6 +977,18 @@ static int broker_guardian_worker_main(void) {
         fprintf(stderr, "arcum-guardian: AppArmor transition failed\n");
         return 97;
     }
+#ifdef ARCUM_TEST_HOOKS
+    if (mode == 'X' && e2e_dual_guardian_loss_enabled()) {
+        /* Test-only autonomous Guardian crash after ARM. The delay lets the
+         * owner complete an authenticated round-trip and hold the channel;
+         * the broker must then notice both pidfds and run its own reaper. */
+        fprintf(stderr, "arcum-guardian: test-only dual-loss self-exit armed\n");
+        fflush(stderr);
+        struct timespec delay = {.tv_sec = 5, .tv_nsec = 0};
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+        _exit(0);
+    }
+#endif
     struct arcum_seal_reap_result result;
     memset(&result, 0, sizeof result);
     int rc = mode == 'S'
@@ -1058,12 +1080,23 @@ static int production_guardian_pair_start(void) {
     while (n < 0 && errno == EINTR);
     if (n != 1 || standby_ack != 'A') goto out;
     char standby_mode = 'S', primary_mode = 'P';
+#ifdef ARCUM_TEST_HOOKS
+    if (e2e_dual_guardian_loss_enabled())
+        standby_mode = primary_mode = 'X';
+#endif
     do { n = send(standby_sock, &standby_mode, 1, MSG_NOSIGNAL); }
     while (n < 0 && errno == EINTR);
     if (n != 1) goto out;
     do { n = send(primary_sock, &primary_mode, 1, MSG_NOSIGNAL); }
     while (n < 0 && errno == EINTR);
     if (n != 1) goto out;
+    /* Keep broker-owned pidfd references only after both Guardian workers
+     * have attached and accepted their monitor modes. The workers receive
+     * separate SCM_RIGHTS copies. */
+    g_guardian_primary_pidfd = primary_pidfd;
+    primary_pidfd = -1;
+    g_guardian_standby_pidfd = standby_pidfd;
+    standby_pidfd = -1;
     g_guardian_pair_ready = 1;
     rc = 0;
     fprintf(stderr, "arcum-broker: two Guardians registered and attached before ARM generation=%llu\n",
@@ -1262,10 +1295,27 @@ static void serve_production(int cfd) {
         halt_now(cfd, "owner-key-lease-clock");
     if (production_arm_after_owner_lease(cfd, ch) != 0)
         halt_now(cfd, "owner-supervisor-lease-arm");
+#ifdef ARCUM_TEST_HOOKS
+    if (e2e_dual_guardian_loss_enabled()) {
+        /* The broker is the authorized supervisor in this fixture. Create a
+         * real protected descendant after ARM so the emergency fallback must
+         * revoke both the workload and its supervisor, not just clear state. */
+        pid_t workload = fork();
+        if (workload < 0)
+            halt_now(cfd, "e2e-protected-workload-fork");
+        if (workload == 0) {
+            for (;;) pause();
+            _exit(0);
+        }
+        fprintf(stderr, "ZH075_PROTECTED_WORKLOAD_PID=%d\n", (int)workload);
+        fflush(stderr);
+    }
+#endif
     if (g_key_held && refresh_owner_key_lease(lease_generation) != 0)
         halt_now(cfd, "owner-key-lease-refresh");
     g_reply_channel = ch;
     int session_locked = 0;
+    const char *revoke_reason = "channel-close";
     /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
      * stack array silently capped production PUTs to about 4 KiB of
      * hex-decoded data. Allocate the defined maximum once and wipe it
@@ -1283,9 +1333,16 @@ static void serve_production(int cfd) {
                                         0, "lease-expired-before-receive");
             halt_now(cfd, "owner-supervisor-lease-expired");
         }
-        if (arcum_channel_socket_recv_until(cfd, ch, (uint8_t *)cmd,
-                    ARCUM_CHANNEL_MAX_PLAIN, &n,
-                    lease_expires_ns) != 0) {
+        if (arcum_channel_socket_recv_until_guardians(cfd, ch,
+                    (uint8_t *)cmd, ARCUM_CHANNEL_MAX_PLAIN, &n,
+                    lease_expires_ns, &g_guardian_primary_pidfd,
+                    &g_guardian_standby_pidfd) != 0) {
+            if (errno == EOWNERDEAD) {
+                revoke_reason = "both-guardians-lost";
+                fprintf(stderr,
+                        "arcum-broker: both Guardian pidfds exited; activating broker owner-thread emergency reaper\n");
+                fflush(stderr);
+            }
             if (arcum_supervisor_lease_check(&g_supervisor_authority,
                     lease_subject, lease_generation) != 0) {
                 log_supervisor_group_revoke(lease_generation, lease_expires_ns,
@@ -1352,7 +1409,15 @@ static void serve_production(int cfd) {
             (unsigned long long)lease_generation);
     int broker_is_group_supervisor =
         log_supervisor_group_revoke(lease_generation, lease_expires_ns, 1,
-                                    session_locked ? "owner-lock" : "channel-close");
+                                    session_locked ? "owner-lock" : revoke_reason);
+    if (strcmp(revoke_reason, "both-guardians-lost") == 0) {
+        /* Both independent reapers are gone. The original owner thread has
+         * just completed emergency group revoke; now retire the broker and
+         * wipe its DEK/private identity instead of returning to accept(). */
+        fprintf(stderr, "arcum-broker: dual-Guardian emergency revoke complete; halting broker\n");
+        fflush(stderr);
+        halt_now(-1, "both-guardians-lost-emergency-reaper-complete");
+    }
     if (broker_is_group_supervisor) {
         if (session_locked) {
             /* LOCK has already revoked/wiped the held data key and delivered

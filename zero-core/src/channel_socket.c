@@ -220,3 +220,147 @@ int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,
     }
     return 0;
 }
+
+
+/* CP-075: keep both Guardian pidfds in the broker receive wait set. A single
+ * Guardian exit is a failover event; loss of both is owner death. Guardian
+ * readiness is always processed before socket readability so queued commands
+ * cannot cross the dual-loss boundary. POLLNVAL is descriptor corruption, not
+ * proof that a Guardian exited, and therefore fails closed as EBADF. */
+static int recv_exact_until_watch(int fd, uint8_t *p, size_t n,
+                                      uint64_t deadline_ns,
+                                      int *primary_pidfd,
+                                      int *standby_pidfd) {
+    if (!primary_pidfd || !standby_pidfd) {
+        errno = EINVAL;
+        return -1;
+    }
+    while (n) {
+        uint64_t now_ns = 0;
+        if (monotonic_now_ns(&now_ns) != 0)
+            return -1;
+        if (now_ns >= deadline_ns) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (*primary_pidfd < 0 && *standby_pidfd < 0) {
+            errno = EOWNERDEAD;
+            return -1;
+        }
+        uint64_t remaining_ns = deadline_ns - now_ns;
+        uint64_t wait_ms = remaining_ns / UINT64_C(1000000) +
+                           (remaining_ns % UINT64_C(1000000) != 0);
+        int timeout_ms = wait_ms > INT_MAX ? INT_MAX : (int)wait_ms;
+        struct pollfd watched[3] = {
+            { .fd = fd, .events = POLLIN, .revents = 0 },
+            { .fd = *primary_pidfd, .events = POLLIN, .revents = 0 },
+            { .fd = *standby_pidfd, .events = POLLIN, .revents = 0 },
+        };
+        nfds_t count = 3;
+        int ready = poll(watched, count, timeout_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (ready == 0) continue;
+
+        /* Do not reinterpret an invalid local fd as a dead Guardian. */
+        if (((*primary_pidfd >= 0) && (watched[1].revents & POLLNVAL)) ||
+            ((*standby_pidfd >= 0) && (watched[2].revents & POLLNVAL))) {
+            errno = EBADF;
+            return -1;
+        }
+        if ((*primary_pidfd >= 0) && watched[1].revents != 0 &&
+            !(watched[1].revents & POLLIN)) {
+            errno = EIO;
+            return -1;
+        }
+        if ((*standby_pidfd >= 0) && watched[2].revents != 0 &&
+            !(watched[2].revents & POLLIN)) {
+            errno = EIO;
+            return -1;
+        }
+        if (*primary_pidfd >= 0 && (watched[1].revents & POLLIN)) {
+            close(*primary_pidfd);
+            *primary_pidfd = -1;
+        }
+        if (*standby_pidfd >= 0 && (watched[2].revents & POLLIN)) {
+            close(*standby_pidfd);
+            *standby_pidfd = -1;
+        }
+        if (*primary_pidfd < 0 && *standby_pidfd < 0) {
+            errno = EOWNERDEAD;
+            return -1;
+        }
+        if (watched[0].revents & POLLNVAL) {
+            errno = EBADF;
+            return -1;
+        }
+        if (watched[0].revents & (POLLERR | POLLHUP)) {
+            errno = ECONNRESET;
+            return -1;
+        }
+        if (!(watched[0].revents & POLLIN))
+            continue;
+        ssize_t got = recv(fd, p, n, MSG_DONTWAIT);
+        if (got < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+            return -1;
+        }
+        if (got == 0) {
+            errno = ECONNRESET;
+            return -1;
+        }
+        p += (size_t)got;
+        n -= (size_t)got;
+    }
+    return 0;
+}
+
+int arcum_channel_socket_recv_until_guardians(
+        int fd, struct arcum_channel *s, uint8_t *plain, size_t capacity,
+        size_t *written, uint64_t deadline_ns,
+        int *guardian_primary_pidfd, int *guardian_standby_pidfd) {
+    if (written) *written = 0;
+    if (!s) return -1;
+    if (fd < 0 || !s->initialized || !plain || !written || deadline_ns == 0 ||
+        !guardian_primary_pidfd || !guardian_standby_pidfd) {
+        arcum_channel_clear(s);
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t header[ARCUM_WIRE_HDR];
+    if (recv_exact_until_watch(fd, header, sizeof header, deadline_ns,
+                                   guardian_primary_pidfd,
+                                   guardian_standby_pidfd) != 0) {
+        arcum_channel_clear(s);
+        return -1;
+    }
+    uint32_t n = read_be32(header + 9);
+    if (n > ARCUM_CHANNEL_MAX_PLAIN || (size_t)n > capacity) {
+        arcum_channel_clear(s);
+        errno = EMSGSIZE;
+        return -1;
+    }
+    const size_t total = ARCUM_WIRE_HDR + (size_t)n + ARCUM_WIRE_TAG;
+    uint8_t *frame = malloc(total);
+    if (!frame) {
+        arcum_channel_clear(s);
+        return -1;
+    }
+    memcpy(frame, header, sizeof header);
+    int ok = recv_exact_until_watch(fd, frame + ARCUM_WIRE_HDR,
+                                        (size_t)n + ARCUM_WIRE_TAG,
+                                        deadline_ns, guardian_primary_pidfd,
+                                        guardian_standby_pidfd) == 0 &&
+             arcum_channel_open(s, frame, total, plain, capacity, written) == 0;
+    arcum_cleanse(frame, total);
+    free(frame);
+    if (!ok) {
+        arcum_channel_clear(s);
+        *written = 0;
+        return -1;
+    }
+    return 0;
+}

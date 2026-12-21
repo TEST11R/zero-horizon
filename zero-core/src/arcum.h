@@ -227,6 +227,15 @@ int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
 int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,
                                     uint8_t *plain, size_t capacity,
                                     size_t *written, uint64_t deadline_ns);
+/* Production broker receive path: monitor both Guardian pidfds while waiting
+ * for an authenticated frame. One dead peer is removed for standby failover;
+ * both dead peers return EOWNERDEAD to the exact owner thread. */
+int arcum_channel_socket_recv_until_guardians(
+                                    int fd, struct arcum_channel *s,
+                                    uint8_t *plain, size_t capacity,
+                                    size_t *written, uint64_t deadline_ns,
+                                    int *guardian_primary_pidfd,
+                                    int *guardian_standby_pidfd);
 
 /* Experimental owner Ed25519 authorization, with both ephemeral
  * X25519 public keys and the pinned broker Ed25519 identity in transcript. */

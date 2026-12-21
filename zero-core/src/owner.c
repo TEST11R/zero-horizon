@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -20,6 +21,7 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
 #ifdef ARCUM_TEST_HOOKS
 static int g_e2e_roundtrip;
 static int g_e2e_lock_after_roundtrip;
+static unsigned int g_e2e_hold_after_roundtrip_ms;
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
     static const uint8_t plain[] = "arcum-owner-broker-same-session-roundtrip-v1";
@@ -367,10 +369,20 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         goto done;
     }
     puts("OK state=KEY_HELD");
+    fflush(stdout);
 #ifdef ARCUM_TEST_HOOKS
     if (g_e2e_roundtrip && owner_e2e_channel_roundtrip(fd, &ch) != 0) {
         fprintf(stderr, "auth-unlock: same-session object round-trip failed\n");
         goto done;
+    }
+    if (g_e2e_hold_after_roundtrip_ms != 0) {
+        struct timespec delay = {
+            .tv_sec = (time_t)(g_e2e_hold_after_roundtrip_ms / 1000U),
+            .tv_nsec = (long)(g_e2e_hold_after_roundtrip_ms % 1000U) * 1000000L,
+        };
+        puts("ZH075_OWNER_CHANNEL_HELD");
+        fflush(stdout);
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
     }
     if (g_e2e_lock_after_roundtrip) {
         size_t lock_len = 0;
@@ -582,6 +594,18 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
 #ifdef ARCUM_TEST_HOOKS
         else if (strcmp(argv[i], "--e2e-roundtrip") == 0) g_e2e_roundtrip = 1;
+        else if (strcmp(argv[i], "--e2e-hold-after-roundtrip-ms") == 0 &&
+                 i + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long value = strtoul(argv[++i], &end, 10);
+            if (errno != 0 || !end || *end != '\0' || value == 0 ||
+                value > 30000UL) {
+                fprintf(stderr, "invalid --e2e-hold-after-roundtrip-ms\n");
+                return 2;
+            }
+            g_e2e_hold_after_roundtrip_ms = (unsigned int)value;
+        }
         else if (strcmp(argv[i], "--e2e-lock-after-roundtrip") == 0)
             g_e2e_lock_after_roundtrip = 1;
 #endif

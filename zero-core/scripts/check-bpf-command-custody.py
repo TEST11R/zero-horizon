@@ -216,9 +216,13 @@ for required in (
 
 for required in (
     "arcum_channel_socket_recv_until",
-    "recv_exact_until",
+    "arcum_channel_socket_recv_until_guardians",
+    "recv_exact_until_watch",
     "CLOCK_MONOTONIC",
-    "poll(&pfd, 1, timeout_ms)",
+    "poll(watched, count, timeout_ms)",
+    "guardian_primary_pidfd",
+    "guardian_standby_pidfd",
+    "EOWNERDEAD",
     "MSG_DONTWAIT",
 ):
     if required not in channel_socket:
@@ -264,14 +268,14 @@ if serve_start < 0 or serve_end < 0:
     raise SystemExit("FAIL production serve path missing")
 handshake_at = serve.find("arcum_handshake_broker_lease(")
 arm_at = serve.find("production_arm_after_owner_lease(cfd, ch)")
-command_at = serve.find("arcum_channel_socket_recv_until(cfd, ch")
+command_at = serve.find("arcum_channel_socket_recv_until_guardians(cfd, ch")
 if handshake_at < 0 or arm_at < 0 or command_at < 0 or not handshake_at < arm_at < command_at:
     raise SystemExit("FAIL production broker must verify owner lease and arm before accepting encrypted commands")
 for required in (
     "arcum_supervisor_lease_check(&g_supervisor_authority",
     '"owner-supervisor-lease-expired"',
     "g_supervisor_authority.current.expires_at_ns",
-    "arcum_channel_socket_recv_until(cfd, ch",
+    "arcum_channel_socket_recv_until_guardians(cfd, ch",
 ):
     if required not in serve + broker:
         raise SystemExit(f"FAIL finite supervisor lease enforcement missing {required}")
@@ -307,6 +311,7 @@ if "g_supervisor_authority.highest_generation + 1" not in broker:
 # CP036: verify concurrent shared-budget coverage across fork/vfork/clone3.
 guest = (Path(__file__).resolve().parents[1] / "tests" / "guest-bpf-command-policy.c").read_text(encoding="utf-8")
 pidfd_test = (Path(__file__).resolve().parents[1] / "tests" / "pidfd-liveness-test.c").read_text(encoding="utf-8")
+guardian_watch_test = (Path(__file__).resolve().parents[1] / "tests" / "channel-guardian-watchdog-test.c").read_text(encoding="utf-8")
 broker = (Path(__file__).resolve().parents[1] / "src" / "broker.c").read_text(encoding="utf-8")
 for required in (
     "#include <linux/sched.h>",
@@ -1115,6 +1120,18 @@ for required in (
     "poll(&descriptor, 1, 0)",
     "arcum_seal_test_pidfd_alive",
     "PASS pidfd liveness: poll detects live/exited tasks without signal-0",
+    "arcum_channel_socket_recv_until_guardians",
+    "primary_pidfd == -1 && standby_pidfd >= 0",
+    "surviving standby permits authenticated receive",
+    "both Guardian pidfds lost yields EOWNERDEAD",
+    "PASS Guardian watchdog: invalid pidfd fails closed, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD",
+    "g_guardian_primary_pidfd",
+    "g_guardian_standby_pidfd",
+    "both-guardians-lost",
+    "broker owner-thread emergency reaper",
+    "ZH075_PROTECTED_WORKLOAD_PID=",
+    "protected-group revoke reason=both-guardians-lost matched=1 signaled=1 failed=0 self=1",
+    "ZH075_BROKER_EMERGENCY_REAPER_PASS",
     "ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS",
     "owner session lease revoked on channel close",
     "state=HALTED",
@@ -1124,6 +1141,14 @@ for required in (
     "arcum_seal_recovery_read(g_runtime, &armed_status)",
     "armed_status.state != ARCUM_RECOVERY_ARMED",
 ):
-    if required not in seal and required not in guest and required not in runner and required not in admission_runner and required not in pidfd_test and required not in broker:
-        raise SystemExit(f"FAIL CP067–CP074 security/recovery regression missing {required}")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, 17 owned hooks and TASK_STORAGE custody")
+    if (required not in seal and required not in guest and required not in runner and
+        required not in admission_runner and required not in pidfd_test and
+        required not in broker and required not in channel_socket and
+        required not in guardian_watch_test):
+        raise SystemExit(f"FAIL CP067–CP075 security/recovery regression missing {required}")
+if 'revoke_reason = "both-guardians-lost"' not in broker or \
+   'log_supervisor_group_revoke(lease_generation, lease_expires_ns, 1,' not in broker or \
+   'session_locked ? "owner-lock" : revoke_reason' not in broker:
+    raise SystemExit("FAIL CP075 dual-Guardian loss must immediately invoke broker-owned group revoke")
+
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 17 owned hooks and TASK_STORAGE custody")

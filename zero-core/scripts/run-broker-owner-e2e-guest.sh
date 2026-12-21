@@ -9,8 +9,14 @@ zero=$(CDPATH= cd -- "$here/.." && pwd)
 qemu=qemu-system-aarch64
 runs=3
 recovery_seed=fresh
+guardian_loss=none
 [ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
+[ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
 case "$recovery_seed" in fresh|armed|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
+case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
+[ "$guardian_loss" != "both" ] || [ "$recovery_seed" = "fresh" ] || {
+  echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
+}
 [ -n "$(printenv QEMU_SYSTEM_AARCH64 2>/dev/null || true)" ] && qemu=$(printenv QEMU_SYSTEM_AARCH64)
 [ -n "$(printenv E2E_RUNS 2>/dev/null || true)" ] && runs=$(printenv E2E_RUNS)
 command -v "$qemu" >/dev/null 2>&1
@@ -74,6 +80,7 @@ PYSEED
   cat > "$root/init" <<'INIT'
 #!/bin/sh
 recovery_seed=fresh
+guardian_loss=none
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
@@ -88,7 +95,11 @@ echo "[ZH037] apparmor=$(/bin/busybox test -d /sys/kernel/security/apparmor && e
 ED=$(/bin/busybox tr -d '\\n' </arcum/owner/ed25519.pub)
 XPUB=$(/bin/busybox tr -d '\\n' </arcum/owner/x25519.pub)
 /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol init --ed-pub "$ED" --x-pub "$XPUB" || { echo 'FAIL volume init'; poweroff -f; }
-/arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
+if [ "$guardian_loss" = "both" ]; then
+  ARCUM_E2E_DUAL_GUARDIAN_LOSS=1 /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
+else
+  /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
+fi
 BPID=$!
 if [ -f /run/arcum/recovery-corrupt-marker ]; then
   i=0
@@ -123,6 +134,93 @@ while [ ! -S /run/arcum/broker.sock ] || [ ! -f /run/arcum/broker-identity.pub ]
 done
 PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
 MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
+if [ "$guardian_loss" = "both" ]; then
+  echo '[ZH075] holding authenticated owner channel while broker runs a protected child'
+  /arcum/arcum-owner-e2e-test --e2e-roundtrip \
+    --e2e-hold-after-roundtrip-ms 20000 \
+    --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol \
+    --broker-pin "$PIN" --expect "$MEAS" auth-unlock \
+    >/run/arcum/owner.log 2>&1 &
+  OPID=$!
+  i=0
+  while ! /bin/busybox grep -q '^ZH075_OWNER_CHANNEL_HELD$' /run/arcum/owner.log 2>/dev/null; do
+    if ! /bin/busybox kill -0 "$OPID" 2>/dev/null; then
+      echo 'FAIL owner client exited before channel hold'
+      /bin/busybox cat /run/arcum/owner.log
+      /bin/busybox cat /run/arcum/daemon.log
+      poweroff -f
+    fi
+    i=$((i+1))
+    if [ "$i" -ge 15 ]; then
+      echo 'FAIL owner channel hold timeout'
+      /bin/busybox cat /run/arcum/owner.log
+      /bin/busybox cat /run/arcum/daemon.log
+      poweroff -f
+    fi
+    /bin/busybox sleep 1
+  done
+  WORKLOAD_PID=$(/bin/busybox sed -n 's/^ZH075_PROTECTED_WORKLOAD_PID=\([0-9][0-9]*\)$/\1/p' /run/arcum/daemon.log)
+  [ -n "$WORKLOAD_PID" ] || {
+    echo 'FAIL owner did not publish protected workload pid'
+    /bin/busybox cat /run/arcum/owner.log
+    poweroff -f
+  }
+  echo "[ZH075] owner_client=$OPID protected_workload=$WORKLOAD_PID"
+  i=0
+  while ! /bin/busybox grep -q '^state=HALTED$' /run/arcum/state 2>/dev/null; do
+    i=$((i+1))
+    if [ "$i" -ge 20 ]; then
+      echo 'FAIL broker did not halt after both Guardians exited'
+      /bin/busybox cat /run/arcum/owner.log
+      /bin/busybox cat /run/arcum/daemon.log
+      /bin/busybox cat /run/arcum/state 2>/dev/null
+      poweroff -f
+    fi
+    /bin/busybox sleep 1
+  done
+  OWNER_STATUS=0
+  if wait "$OPID"; then OWNER_STATUS=0; else OWNER_STATUS=$?; fi
+  [ "$OWNER_STATUS" -eq 0 ] || {
+    echo 'FAIL owner client did not finish after broker channel closure'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox cat /run/arcum/owner.log
+  /bin/busybox cat /run/arcum/state
+  /bin/busybox grep -q 'both Guardian pidfds exited; activating broker owner-thread emergency reaper' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not detect simultaneous Guardian loss'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q 'protected-group revoke reason=both-guardians-lost matched=1 signaled=1 failed=0 self=1' /run/arcum/daemon.log || {
+    echo 'FAIL emergency reaper did not terminate both protected members'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q 'dual-Guardian emergency revoke complete; halting broker' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not retire after emergency reaper'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q '^key_held=0$' /run/arcum/state || {
+    echo 'FAIL broker did not wipe held key after emergency reaper'
+    /bin/busybox cat /run/arcum/state
+    poweroff -f
+  }
+  if [ -r "/proc/$WORKLOAD_PID/stat" ]; then
+    WORKLOAD_STATE=$(/bin/busybox awk '{print $3}' "/proc/$WORKLOAD_PID/stat")
+    [ "$WORKLOAD_STATE" = "Z" ] || {
+      echo 'FAIL protected child remains executable after emergency reaper'
+      /bin/busybox cat "/proc/$WORKLOAD_PID/status"
+      poweroff -f
+    }
+  fi
+  echo 'ZH075_BROKER_EMERGENCY_REAPER_PASS'
+  /bin/busybox cat /run/arcum/daemon.log
+  /bin/busybox sync
+  /bin/busybox poweroff -f
+fi
+
 echo '[ZH037] running real owner auth-unlock'
 /arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
   echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
@@ -171,7 +269,9 @@ echo 'ZH038_OWNER_BROKER_RECOVERY_E2E_PASS'
 /bin/busybox sync
 /bin/busybox poweroff -f
 INIT
-  sed "s/^recovery_seed=fresh$/recovery_seed=$recovery_seed/" "$root/init" > "$root/init.tmp"
+  sed -e "s/^recovery_seed=fresh$/recovery_seed=$recovery_seed/" \
+      -e "s/^guardian_loss=none$/guardian_loss=$guardian_loss/" \
+      "$root/init" > "$root/init.tmp"
   mv "$root/init.tmp" "$root/init"
   chmod 755 "$root/init"
   (cd "$root" && find . -print0 | sort -z | cpio --owner=0:0 --null -o -H newc 2>/dev/null | gzip -n -9 > "$work/initramfs.cpio.gz")
@@ -182,7 +282,8 @@ INIT
     }
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
-  if [ "$recovery_seed" != "corrupt" ]; then
+  if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi
+  if [ "$recovery_seed" != "corrupt" ] && [ "$guardian_loss" = "none" ]; then
     grep -q 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS' "$work/serial.log" || {
       echo "FAIL owner did not complete authenticated unlock and same-channel I/O run $run" >&2
       tail -180 "$work/serial.log" >&2

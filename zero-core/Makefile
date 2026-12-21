@@ -112,6 +112,15 @@ $(BIN)/arcum-broker-identity-test: tests/broker-identity-test.c src/broker_ident
 $(BIN)/arcum-secure-handshake-test: tests/secure-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/secure-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
+$(BIN)/arcum-channel-guardian-watchdog-test: tests/channel-guardian-watchdog-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/channel-guardian-watchdog-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+
+.PHONY: test-channel-guardian-watchdog
+all: $(BIN)/arcum-channel-guardian-watchdog-test
+test-portable: test-channel-guardian-watchdog
+test-channel-guardian-watchdog: $(BIN)/arcum-channel-guardian-watchdog-test
+	$(BIN)/arcum-channel-guardian-watchdog-test
+
 $(BIN)/arcum-channel-socket-test: tests/channel-socket-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/channel-socket-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 

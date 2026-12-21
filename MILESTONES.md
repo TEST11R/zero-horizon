@@ -5,7 +5,7 @@
 **Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last reviewed:** 2026-12-20 (CP-066 dual-Guardian crash failover and broker bootstrap passed)
+**Last reviewed:** 2026-12-21 (CP-075 broker-owned emergency teardown after dual-Guardian loss passed 3/3 fresh AArch64 QEMU TCG boots)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
@@ -85,3 +85,10 @@ The latest checkpoint is the handoff authority for current workspace state. Hist
 ## Builder coordination
 
 Dots and the ChatGPT builder use GitHub as the shared coordination boundary; their local disks are not assumed to be shared. Before work, each must synchronize. Assign one owner per file/feature slice or coordinate explicitly. Small focused commits are preferred. Do not merge to `main`, deploy, install services, change SSH access, arm Zero, or modify production data without explicit approval.
+
+
+## CP-075 — Guardian-aware broker emergency teardown
+
+**Status: VALIDATED (3/3 fresh AArch64 QEMU TCG broker-level boots).** The production broker now monitors both Guardian pidfds during authenticated channel receive. A single Guardian exit leaves the other peer monitored; simultaneous loss fails closed before queued application data is accepted and invokes immediate group revocation from the broker owner thread. The test-only guest fixture creates a protected child from the authorized broker supervisor, holds an authenticated owner channel, and lets both Guardians exit after ARM. Each run reports one non-self workload matched/signaled with zero failures and `self=1` for the broker supervisor, then verifies workload termination, `state=HALTED`, and `key_held=0`. The focused receive watchdog also passed 3/3 fresh boots. Evidence: `zero-core/tests/results/cp075-dual-guardian-broker-fallback-20261221/final/`.
+
+**Still not a project release:** post-ARM Guardian restart/re-enrollment and durable map/link custody reconstruction, provider-root anti-rollback/hardware attestation, physical power-loss, native KVM/Firecracker/jailer and x86 qualification, independent kernel/BPF/LSM review, and cross-project Horizon/SSDB/Auth/AMF/Terminal integration remain open.
