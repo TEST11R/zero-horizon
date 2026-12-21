@@ -1,0 +1,11 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh029-production-bpf-command/Image
+cd7d4cf2e804430457e2d9b29ad18fdac402de2a918882aa58347486ba8e17cc  /data/gpt-zero/zero-horizon-cp082/zero-core/bin/arcum-bpf-command-policy-guest
+f8a30e49f62220d890b03b540d9212d8a21d67c92cf0894ba7b6f5ead42beb98  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-1/initramfs.cpio.gz
+09d47f5cea67c8c4e7b7d96d84276cdc6e0cfd48add81070bda06a968d82fc8a  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-1/serial.log
+54003eace917ec93b3950de0fc48910e8297ccc90b2c8f228a53e87d66ec3185  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-1/serial.log.gz
+8a67e945b1428874ab66018a160582b9c7fe7a3d40e14033631541229c5a6959  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-2/initramfs.cpio.gz
+c848c5333a4b9e82139bd16f551790d0715be9ba5bc8ae380cab84724a5120ac  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-2/serial.log
+2b5a6fe1ba8b245f0777eae9b24ba8e8fcb2cf6356773330a3bf307658ec4256  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-2/serial.log.gz
+ee05cfad56972d3e9603941b050e8daa9c6741ced11855405c44c12dc7b9d24d  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-3/initramfs.cpio.gz
+fa23cf7d000ed04db3d3e91853708f05e52c06145798d27a2163f97eaadbf5d7  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-3/serial.log
+5aee2b79f2d5d1b466a8d0668765aad0e5a4dc524663422a70105a7ae439bf2f  /tmp/cp082-supervisor-exit-aarch64-final-v2/supervisor-exit-cleanup-run-3/serial.log.gz

@@ -1,0 +1,9 @@
+54003eace917ec93b3950de0fc48910e8297ccc90b2c8f228a53e87d66ec3185  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/aarch64-run-1.serial.log.gz
+2b5a6fe1ba8b245f0777eae9b24ba8e8fcb2cf6356773330a3bf307658ec4256  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/aarch64-run-2.serial.log.gz
+5aee2b79f2d5d1b466a8d0668765aad0e5a4dc524663422a70105a7ae439bf2f  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/aarch64-run-3.serial.log.gz
+42f48a24d0481c0f06c6cbdf2e06e31b86683c952893084fd34c66e1a741bbc8  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/x86_64-run-1.serial.log.gz
+82aaaa8173c0952fa80c36bc8cf5ebde2fac4a65b110f92a4afb8e332019a4ad  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/x86_64-run-2.serial.log.gz
+95f05a6a7adbf1d2495e24b20f776343bdf936efc8a3066ace0b2bfbacb9b98a  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/x86_64-run-3.serial.log.gz
+a3719d7458d22b2b7834321abb3499c90b5a26279cc6cc714377eb5fc82c8a27  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/aarch64-inputs-source.txt
+269d6c9382a2b1e3d93ccd9b6a478b13005344a5587c7b89bcecc878908390af  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/x86_64-inputs-source.txt
+2f21518eb14e9fefbe400b7bb6b2937660ea0e1b3e9b42e985140e58c734c56b  zero-core/tests/results/cp082-supervisor-slot-retirement-20261221/README.md

@@ -127,7 +127,7 @@ if seal.count('strstr(target, "bpf_link")') != 2 or seal.count('strstr(target, "
 # the disposable prototype. Check the BTF map, hook, owner record, shared
 # atomic budget and descendant-aware guards together.
 for required in (
-    "#define SEAL_LINK_COUNT 17",
+    "#define SEAL_LINK_COUNT 18",
     "static int load_seal_task_record_btf(void)",
     "static int create_seal_task_storage_map(int btf_fd)",
     "BPF_MAP_TYPE_TASK_STORAGE",
@@ -499,7 +499,7 @@ for required in (
 # descriptors and enforced on the actual bprm LSM hook for TASK_STORAGE tasks.
 for required in (
     '#include "measured_exec.h"',
-    "#define SEAL_LINK_COUNT 17",
+    "#define SEAL_LINK_COUNT 18",
     "static int create_seal_exec_allow_map(void)",
     "BPF_MAP_TYPE_HASH",
     "static int build_bprm_exec_deny(",
@@ -574,8 +574,8 @@ if 'remember_link(g_bprm_link, "bprm-measured-exec-link")' not in seal:
     raise SystemExit("FAIL bprm LSM link is not retained as an owned link")
 if "BPF hooks loaded and pinned (%d links)" not in seal:
     raise SystemExit("FAIL broker has not adopted 17-owned-hook production seal")
-if "arcum-bpf-command-policy-guest" in runner and "17-link" not in guest:
-    raise SystemExit("FAIL guest runner/test does not assert the 17-link seal inventory")
+if "arcum-bpf-command-policy-guest" in runner and "18-link" not in guest:
+    raise SystemExit("FAIL guest runner/test does not assert the 18-link seal inventory")
 # Only BPF_ITER_CREATE survives the syscall filter so a sealed broker can
 # instantiate the already-pinned task-reaper iterator. The BPF LSM command
 # hook applies the second, exact-owner pid_tgid gate to this non-denied command.
@@ -1198,6 +1198,82 @@ if "task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not
     raise SystemExit("FAIL CP081 x86_64 runner does not require its task-free marker")
 if "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_init:
     raise SystemExit("FAIL CP081 x86_64 init does not publish the task-free marker")
-print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 17 owned hooks and TASK_STORAGE custody")
+# CP082: pre-existing supervisor tasks receive an exact exit identity while
+# TASK_STORAGE is still attached; final task_free then retires the supervisor
+# slot only after outstanding iterator references have drained.
+exit_start = seal.find("static int build_task_exit_identity_prog(")
+exit_end = seal.find("static int build_task_admission_complete_prog(", exit_start)
+if exit_start < 0 or exit_end < 0:
+    raise SystemExit("FAIL CP082 supervisor exit identity publisher missing")
+exit_prog = seal[exit_start:exit_end]
+for required in (
+    "BPF_FUNC_get_current_task_btf",
+    "BPF_FUNC_task_storage_get",
+    "group_id",
+    "generation",
+    "SEAL_TASK_ROLE_SUPERVISOR",
+    "SEAL_TASK_LIFECYCLE_ACTIVE",
+    "SEAL_TASK_LIFECYCLE_REVOKED",
+    "SEAL_GROUP_MAX",
+    "SEAL_TASK_INVENTORY_CAPACITY",
+    "start_time_off",
+    "BPF_FUNC_probe_read_kernel",
+    "BPF_FUNC_map_update_elem",
+):
+    if required not in exit_prog:
+        raise SystemExit(f"FAIL CP082 exit publisher identity/authority check missing {required}")
+if "I_LDX_W(R0, R5, 48)" not in exit_prog:
+    raise SystemExit("FAIL CP082 exit publisher does not use the immutable TASK_STORAGE supervisor slot")
+if 'bpf_raw_tracepoint_open("sched_process_exit",' not in seal:
+    raise SystemExit("FAIL CP082 production sched_process_exit raw tracepoint is not attached")
+if 'remember_link(g_task_exit_link, "task-exit-identity-link")' not in seal:
+    raise SystemExit("FAIL CP082 sched_process_exit link is not retained in owned-link revocation custody")
+if "#define SEAL_LINK_COUNT 18" not in seal:
+    raise SystemExit("FAIL CP082 owned-link inventory was not increased for the exit publisher")
+completion_start = seal.find("static int build_task_admission_complete_prog(")
+completion_end = seal.find("/* Enforce fs-verity-measured executables", completion_start)
+completion_prog = seal[completion_start:completion_end]
+if "SEAL_TASK_ROLE_WORKLOAD" not in completion_prog or "SEAL_TASK_ROLE_SUPERVISOR" not in completion_prog:
+    raise SystemExit("FAIL CP082 task_free does not support both exact workload and supervisor inventory roles")
+if ("SEAL_REAP_PROGRESS_UNTOUCHED" not in completion_prog or
+        "SEAL_REAP_PROGRESS_ACCEPTED" not in completion_prog or
+        "Preserve a reaper's in-flight/held progress" not in completion_prog):
+    raise SystemExit("FAIL CP082 task_free no longer preserves in-flight/test-held reaper state")
+if "I_STX_W(R10, R0, -28)" in completion_prog:
+    raise SystemExit("FAIL CP082 task_free scratch overlaps the exact identity key start_time word")
+if "arcum_seal_test_inventory_identity_count" not in seal:
+    raise SystemExit("FAIL CP082 identity-map leak/count test helper missing")
+for required in (
+    "struct seal_task_inventory_identity_key key, next_key",
+    "BPF_MAP_GET_NEXT_KEY",
+    "sizeof(struct seal_task_inventory_identity_key) == 16",
+):
+    if required not in seal:
+        raise SystemExit(f"FAIL CP082 exact identity-key iteration/ABI guard missing {required}")
+for required in (
+    "identity_count != 1",
+    "identity_count != 0",
+    "ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP082 guest does not assert exact identity-index retirement: {required}")
+
+for required in (
+    "supervisor-exit-cleanup) marker=ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS",
+    "supervisor_slot < 64 || supervisor_slot >= 128",
+    "supervisor_slot_remaining",
+    "workload_slot_remaining",
+    "ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS",
+):
+    if required not in admission_runner and required not in guest:
+        raise SystemExit(f"FAIL CP082 supervisor retirement guest/runner check missing {required}")
+if "supervisor-exit-cleanup) marker=ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS" not in x86_runner:
+    raise SystemExit("FAIL CP082 x86_64 QEMU runner lacks supervisor retirement mode")
+if "ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS" not in x86_init:
+    raise SystemExit("FAIL CP082 x86_64 init lacks supervisor retirement marker")
+
+print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody")
 
 print("PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring")
+
+print("PASS CP082 supervisor sched_process_exit identity publication, exact reserved-slot task_free retirement and AArch64/x86_64 guest marker wiring")
