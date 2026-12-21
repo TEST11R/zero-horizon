@@ -18,6 +18,8 @@ Execution: three independent fresh AArch64 QEMU TCG boots, using the CP-074 kern
 
 The focused channel watchdog test also passed 3/3 fresh AArch64 QEMU TCG boots, covering invalid pidfd fail-closed behavior, single-Guardian survival and dual-loss rejection of queued application data. Its logs are retained alongside the broker e2e logs.
 
+A timing-hardened rerun of the broker-level dual-loss case also passed 3/3 fresh boots. The test-only Guardian self-exit delay is now 12 seconds, and the held-channel owner test timeout is 20 seconds; neither changes production timing. Supplemental raw/compressed serial logs and SHA256SUMS are in timing-hardened-rerun/.
+
 ## Scope boundary
 
 This is AArch64 QEMU TCG guest evidence under the existing test-only outer-runtime bypass; it is not native KVM/Firecracker/jailer, hardware, x86, distro-matrix or malicious-host-root anti-rollback qualification. The dual-loss fixture uses autonomous test-only Guardian exits after ARM; production code has no such mode. No main merge or production deployment occurred.
