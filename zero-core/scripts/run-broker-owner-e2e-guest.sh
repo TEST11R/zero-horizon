@@ -12,7 +12,7 @@ recovery_seed=fresh
 guardian_loss=none
 [ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
 [ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
-case "$recovery_seed" in fresh|armed|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
+case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
 [ "$guardian_loss" != "both" ] || [ "$recovery_seed" = "fresh" ] || {
   echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
@@ -36,7 +36,7 @@ for run in $(seq 1 "$runs"); do
   root="$work/root"
   mkdir -p "$root/arcum/owner" "$root/arcum/apparmor" "$root/vol" "$root/run/arcum" "$root/usr/bin" "$root/var/cache/apparmor" "$root/etc/apparmor"
   chmod 0700 "$root/arcum/owner" "$root/run/arcum"
-  if [ "$recovery_seed" = "armed" ] || [ "$recovery_seed" = "corrupt" ]; then
+  if [ "$recovery_seed" = "armed" ] || [ "$recovery_seed" = "guardian_lost" ] || [ "$recovery_seed" = "corrupt" ]; then
     python3 - "$root/run/arcum" "$recovery_seed" <<'PYSEED'
 import pathlib, struct, sys, zlib
 runtime = pathlib.Path(sys.argv[1])
@@ -47,7 +47,8 @@ if mode == "corrupt":
     (runtime / "recovery-corrupt-marker").write_text("1")
 else:
     records = []
-    for state, sequence in ((1, 1), (2, 2), (3, 3)):
+    states = ((1, 1), (2, 2), (3, 3), (5, 4)) if mode == "guardian_lost" else ((1, 1), (2, 2), (3, 3))
+    for state, sequence in states:
         record = bytearray(32)
         record[0:4] = b"AZSR"
         struct.pack_into("<H", record, 4, 1)
@@ -265,6 +266,11 @@ if [ "$recovery_seed" = "armed" ]; then
   /bin/busybox grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' /run/arcum/daemon.log || { echo 'FAIL owner proof did not close prior generation'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
   /bin/busybox grep -q 'recovery journal ARMED generation=2 sequence=7 readback=verified' /run/arcum/daemon.log || { echo 'FAIL new journal generation not durably verified as ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
   /bin/busybox grep -q 'owner lease accepted .*generation=2' /run/arcum/daemon.log || { echo 'FAIL owner lease generation not advanced'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+elif [ "$recovery_seed" = "guardian_lost" ]; then
+  /bin/busybox grep -q 'interrupted recovery state=5 generation=1' /run/arcum/daemon.log || { echo 'FAIL terminal Guardian-loss recovery not detected'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' /run/arcum/daemon.log || { echo 'FAIL fresh owner proof did not close terminal Guardian-loss generation'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'recovery journal ARMED generation=2 sequence=8 readback=verified' /run/arcum/daemon.log || { echo 'FAIL higher generation after Guardian loss not durably verified as ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'owner lease accepted .*generation=2' /run/arcum/daemon.log || { echo 'FAIL owner lease generation did not advance after Guardian loss'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 else
   /bin/busybox grep -q 'recovery journal state=0 generation=0' /run/arcum/daemon.log || { echo 'FAIL clean-start journal state missing'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
   /bin/busybox grep -q 'recovery journal ARMED generation=1 sequence=3 readback=verified' /run/arcum/daemon.log || { echo 'FAIL initial journal generation not durably verified as ARMED'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }

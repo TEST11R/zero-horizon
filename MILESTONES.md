@@ -5,7 +5,7 @@
 **Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last reviewed:** 2026-12-21 (CP-076 terminal Guardian-loss journal and 3/3 broker-level guest acceptance validated)
+**Last reviewed:** 2026-12-21 (CP-077 broker recovery from terminal Guardian-loss journal validated 3/3)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
@@ -97,3 +97,8 @@ Dots and the ChatGPT builder use GitHub as the shared coordination boundary; the
 ## CP-076 — durable terminal Guardian-loss journal
 
 **Status: VALIDATED (recorded AArch64 QEMU TCG scope).** A terminal journal state (`GUARDIAN_LOST=5`) is legal only after the active ARMED generation and confirmed dual-pidfd loss. The production broker fsyncs and re-reads the terminal record before CP-075 emergency teardown. Startup requires fresh owner proof and a strictly higher generation; the old generation cannot resume. Recovery transition/CRC/fsync fault tests, broker compilation, source-custody checking and portable suite pass. Three independent fresh AArch64 QEMU TCG boots each contain durable state=5/generation=1/sequence=4 readback, exact emergency-reaper accounting, HALTED, key wipe and the guest PASS marker. Raw/compressed logs and hashes: `zero-core/tests/results/cp076-guardian-loss-journal-20261221/final/`. This is not native hardware/KVM/Firecracker, hostile-provider-root anti-rollback, or post-ARM Guardian restart qualification. See `checkpoints/history/ZH-CP-076-2026-12-21.md`.
+
+
+## CP-077 — broker recovery from terminal Guardian-loss journal
+
+**Status: VALIDATED (recorded AArch64 QEMU TCG scope).** The broker-owner guest runner now supports a valid `GUARDIAN_LOST=5` recovery seed. Three independent fresh boots each prove the production broker detects interrupted generation 1, requires fresh owner proof, closes generation 1, prepares and arms generation 2, and verifies `ARMED generation=2 sequence=8` by journal readback. Each run completes owner authentication and same-channel I/O, then halts with key wiped. Evidence and hashes: `zero-core/tests/results/cp077-terminal-loss-recovery-20261221/final/`. This is not in-place Guardian resurrection or hostile-provider-root anti-rollback and remains QEMU TCG/test-only outer-runtime scope. See `checkpoints/history/ZH-CP-077-2026-12-21.md`.

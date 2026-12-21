@@ -878,3 +878,12 @@ A test execution and a security result are different claims. A missing prerequis
 - **Guest validation:** three independent fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots with `E2E_GUARDIAN_LOSS=both` passed. Each serial log contains durable state=5/generation=1/sequence=4 readback, `matched=1 signaled=1 failed=0 self=1`, `state=HALTED`, `key_held=0` and `ZH075_BROKER_EMERGENCY_REAPER_PASS`. Evidence and hashes: `zero-core/tests/results/cp076-guardian-loss-journal-20261221/final/`.
 - **Limits:** test-only outer-runtime bypass; not native hardware/KVM/Firecracker/jailer, x86 host, physical power-loss, provider-root anti-rollback, hardware attestation or post-ARM Guardian restart/re-enrollment. ADR-0001 remains PROPOSED and ZH-015 remains PARTIAL.
 - **Verdict:** VALIDATED for this checkpoint's stated AArch64 QEMU TCG acceptance scope only; not production release acceptance.
+
+
+## ZH-CP-077 — broker startup from terminal Guardian-loss journal (2026-12-21)
+
+- Added `E2E_RECOVERY_SEED=guardian_lost` to the broker-owner guest runner. It seeds a valid journal ending at `GUARDIAN_LOST=5`, generation 1, sequence 4.
+- **3/3 fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots passed.** Each broker detects terminal loss, requires fresh owner proof, closes generation 1, arms generation 2, and verifies `ARMED generation=2 sequence=8` by journal readback. Each run completes owner auth/unlock and same-channel PUT/GET, then reaches HALTED/key_held=0 on channel close.
+- Evidence and SHA256SUMS: `zero-core/tests/results/cp077-terminal-loss-recovery-20261221/final/`.
+- **Limits:** seeded persisted terminal record, not in-place Guardian restart; old BPF identity maps/links remain frozen. QEMU TCG/test-only outer-runtime bypass only; provider-root anti-rollback, physical power loss, native KVM/Firecracker/jailer, x86 and independent security review remain open.
+- **Verdict:** VALIDATED for broker startup recovery from a terminal Guardian-loss journal in the recorded guest environment.
