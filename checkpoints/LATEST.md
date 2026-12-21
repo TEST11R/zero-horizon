@@ -1,6 +1,6 @@
-# Zero-Horizon latest checkpoint — ZH-CP-079
+# Zero-Horizon latest checkpoint — ZH-CP-080
 
-**CP-075 through CP-077: VALIDATED for their recorded AArch64 QEMU TCG scopes. CP-078: VALIDATED for selected individual clone3 namespace flags; CP-079: VALIDATED for seven pairwise namespace combinations in the disposable probe.** CP-076 adds a durable terminal Guardian-loss state to the recovery journal and broker. The focused journal and fsync-fault tests pass; three independent fresh AArch64 QEMU dual-loss boots each verify state=5, generation=1, sequence=4, emergency reaping, HALTED and key wipe. The production receive path watches both Guardian pidfds, rejects queued application data on dual loss, and invokes immediate broker-owned group revocation. Each run confirms the protected child is terminated, the broker reaches `state=HALTED`, and `key_held=0`.
+**CP-075 through CP-079: VALIDATED for their recorded checkpoint scopes. CP-080: VALIDATED for production namespace-transition denial on AArch64 and x86_64 QEMU TCG (3/3 boots per architecture).** CP-076 adds a durable terminal Guardian-loss state to the recovery journal and broker. The focused journal and fsync-fault tests pass; three independent fresh AArch64 QEMU dual-loss boots each verify state=5, generation=1, sequence=4, emergency reaping, HALTED and key wipe. The production receive path watches both Guardian pidfds, rejects queued application data on dual loss, and invokes immediate broker-owned group revocation. Each run confirms the protected child is terminated, the broker reaches `state=HALTED`, and `key_held=0`.
 
 CP-078 additionally verifies eight selected clone3 namespace-creation flags are denied by task_alloc (3/3 guest boots); see [CP-078 evidence](../integration/zero-process-lifecycle/kernel-probe/results/cp078-namespace-clone3-20261221/README.md). CP-077 additionally proves 3/3 broker startups from a persisted GUARDIAN_LOST generation: fresh owner proof closes generation 1 and arms generation 2 at journal sequence 8. See [CP-077 guest evidence](../zero-core/tests/results/cp077-terminal-loss-recovery-20261221/final/README.md).
 
@@ -17,3 +17,15 @@ See [ZH-CP-077 history](history/ZH-CP-077-2026-12-21.md), [ZH-CP-076 history](hi
 - Exact raw/compressed guest serial captures, per-run input hashes and SHA256SUMS: integration/zero-process-lifecycle/kernel-probe/results/cp079-namespace-clone3-pairs-20261221/.
 - Limits: disposable prototype only. No unshare/setns, complete clone flag space, production loader/policy, native hardware/KVM/Firecracker/jailer, provider-root anti-rollback or independent kernel/BPF review.
 - Verdict: VALIDATED for the stated pairwise clone3 denial experiment; ZH-015 remains PARTIAL.
+
+
+## ZH-CP-080 — production namespace-transition denial — 2026-12-21
+
+- Production seccomp filters on AArch64 and x86_64 now return EPERM for unshare(2) and setns(2), both in the arming owner and Guardian self-installation path, and in pre-existing tasks receiving the injected blindfold.
+- The production BPF LSM task_alloc hook checks its second argument (clone_flags) before ordinary supervisor admission/quota processing and rejects the namespace mask: CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWUSER, CLONE_NEWPID, CLONE_NEWNET and CLONE_NEWTIME.
+- Guardian-backed guest acceptance additionally proves legacy clone(CLONE_NEWNS), all eight individual clone3 namespace flags and seven CLONE_NEWUSER pairings return EPERM from an enrolled supervisor with spawn quota remaining. An ordinary fork succeeds afterwards as a positive control.
+- Fresh guest matrix: AArch64 Oracle 7.0.0-1017 QEMU TCG PASS 3/3; x86_64 Ubuntu 6.17.0-42 QEMU TCG PASS 3/3. Every run passed the owner, Guardian and injected-task seccomp assertions, CP080 clone-flag assertions, and CP071/CP072 Guardian/BPF FD custody checks.
+- Native AArch64 and x86_64 guest builds, BPF source-custody check, Zero portable suite and native zero-process-lifecycle suite passed.
+- Evidence and SHA256SUMS: zero-core/tests/results/cp080-namespace-transition-denial-20261221/.
+- Limits: QEMU TCG only. Native hardware/KVM/Firecracker/jailer, hostile outer-host/provider-root, hypervisor/kernel exploit, reboot/power-loss anti-rollback, attestation, broad distro/kernel coverage and independent kernel/BPF/LSM review remain open. ZH-015 remains PARTIAL.
+- Verdict: VALIDATED for the stated production namespace-transition denial guest scope; not full Zero production release qualification.
