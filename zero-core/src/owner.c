@@ -403,19 +403,34 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         }
         puts("PASS same-session owner LOCK receipt");
 
-        /* The broker must close/revoke this exact authenticated channel after
-         * the LOCK receipt. A still-live channel would answer this protected
-         * PUT with "ERR locked"; even that is a failure because the caller
-         * must reconnect and prove fresh owner authority after LOCK. */
-        size_t after_lock_len = 0;
-        if (channel_exchange(fd, &ch, "PUT name=after-lock pt=00",
-                             resp, sizeof resp, &after_lock_len) == 0) {
-            fprintf(stderr,
-                    "auth-unlock: same channel remained usable after LOCK "
-                    "(reply length=%zu)\n", after_lock_len);
-            goto done;
+        /* LOCK closes this exact authenticated channel. Prove no further
+         * command can obtain a response; even "ERR locked" means the session
+         * was left usable and is therefore a failure. */
+        static const struct {
+            const char *command;
+            const char *description;
+        } post_lock_probes[] = {
+            {"PUT name=after-lock pt=00", "PUT"},
+            {"GET name=after-lock", "GET"},
+            {"UNLOCK nonce=after-lock", "UNLOCK"},
+            {"LOCK", "duplicate LOCK"},
+        };
+        for (size_t i = 0;
+             i < sizeof post_lock_probes / sizeof post_lock_probes[0]; i++) {
+            size_t after_lock_len = 0;
+            if (channel_exchange(fd, &ch, post_lock_probes[i].command,
+                                 resp, sizeof resp, &after_lock_len) == 0) {
+                fprintf(stderr,
+                        "auth-unlock: same channel accepted %s after LOCK "
+                        "(reply length=%zu)\\\n",
+                        post_lock_probes[i].description, after_lock_len);
+                goto done;
+            }
+            printf("PASS same-channel %s denied after LOCK\\\n",
+                   post_lock_probes[i].description);
         }
-        puts("PASS same-channel protected request denied after LOCK");
+        puts("PASS same-channel PUT/GET/UNLOCK/duplicate-LOCK denial after LOCK");
+        puts("ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS");
     }
 #endif
     rc = 0;
