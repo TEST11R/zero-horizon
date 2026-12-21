@@ -3,7 +3,7 @@
 Date: 2026-12-21
 Active engineering branch: work/cp070-guardian-reenrollment-freeze
 Parent CP-069 evidence checkpoint: 4ed9ccff7628fa06c28978cf6df48a8aed1213ea
-Engineering commit: pending final commit.
+Engineering commit: 163500e75220dbfa84472ae6c931c43541055a73.
 
 ## Result
 
