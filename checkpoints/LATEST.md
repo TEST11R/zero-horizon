@@ -3,7 +3,7 @@
 Date: 2026-12-21
 Active engineering branch: work/cp069-dual-guardian-loss
 Parent CP-068 evidence checkpoint: f1dbfeaf4ca0db1a7055e74a4e90f7e57798a4f9
-Engineering commit: pending final commit.
+Engineering commit: 0789b5af5276218b255e19c11011cc5e3b0c557e.
 
 ## Result
 

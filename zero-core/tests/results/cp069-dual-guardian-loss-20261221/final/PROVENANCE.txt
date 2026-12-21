@@ -3,6 +3,7 @@ Date: 2026-12-21
 Repository: TEST11R/zero-horizon
 Branch: work/cp069-dual-guardian-loss
 Parent CP-068 evidence checkpoint: f1dbfeaf4ca0db1a7055e74a4e90f7e57798a4f9
+Engineering commit: 0789b5af5276218b255e19c11011cc5e3b0c557e
 Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
 Guest rootfs source: /tmp/cp067-rootfs-template
 Runner: zero-core/scripts/run-production-bpf-guest.sh
