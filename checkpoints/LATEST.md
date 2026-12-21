@@ -3,7 +3,7 @@
 Date: 2026-12-21
 Active engineering branch: work/cp071-map-fd-custody
 Parent CP-070 evidence checkpoint: 3f54eeb64caaf7cab86a3191a62110833bb33f47
-Engineering commit: pending final commit.
+Engineering commit: 936c78c61231fcb5b45551aed5c2f8b03f85bc96.
 
 ## Result
 
