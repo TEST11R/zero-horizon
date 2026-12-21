@@ -984,7 +984,7 @@ static int broker_guardian_worker_main(void) {
          * the broker must then notice both pidfds and run its own reaper. */
         fprintf(stderr, "arcum-guardian: test-only dual-loss self-exit armed\n");
         fflush(stderr);
-        struct timespec delay = {.tv_sec = 5, .tv_nsec = 0};
+        struct timespec delay = {.tv_sec = 12, .tv_nsec = 0};
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
         _exit(0);
     }

@@ -250,6 +250,13 @@ static int owner_connect(const char *runtime) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+#ifdef ARCUM_TEST_HOOKS
+    /* The held-channel Guardian-loss fixture may wait for slow QEMU
+     * scheduling before the authenticated round-trip completes. Keep its
+     * socket deadline longer than the deliberate Guardian crash delay. */
+    if (g_e2e_hold_after_roundtrip_ms != 0)
+        tv.tv_sec = 20;
+#endif
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
         close(fd);

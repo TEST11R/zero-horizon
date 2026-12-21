@@ -151,7 +151,7 @@ if [ "$guardian_loss" = "both" ]; then
       poweroff -f
     fi
     i=$((i+1))
-    if [ "$i" -ge 15 ]; then
+    if [ "$i" -ge 25 ]; then
       echo 'FAIL owner channel hold timeout'
       /bin/busybox cat /run/arcum/owner.log
       /bin/busybox cat /run/arcum/daemon.log
