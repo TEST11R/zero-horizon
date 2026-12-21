@@ -70,8 +70,16 @@ int main(int argc, char **argv) {
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     dprintf(1, "[ZH044] guest mode %s exit=%d status=0x%x\n", mode, rc, status);
-    if (rc == 0) dprintf(1, "ZH044_X86_64_%s_PASS\n", strcmp(mode, "--arm-success") == 0 ? "TASK_STORAGE_ARM" : "FULL_SEAL_INIT");
-    else dprintf(1, "ZH044_X86_64_GUEST_FAIL\n");
+    if (rc == 0) {
+        if (strcmp(mode, "--arm-success") == 0)
+            dprintf(1, "ZH044_X86_64_TASK_STORAGE_ARM_PASS\n");
+        else if (strcmp(mode, "--task-free-cleanup") == 0)
+            dprintf(1, "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS\n");
+        else
+            dprintf(1, "ZH044_X86_64_FULL_SEAL_INIT_PASS\n");
+    } else {
+        dprintf(1, "ZH044_X86_64_GUEST_FAIL\n");
+    }
     sync();
     (void)reboot(RB_POWER_OFF);
     for (;;) pause();

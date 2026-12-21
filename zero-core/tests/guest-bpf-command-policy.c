@@ -225,6 +225,49 @@ static void *task_storage_thread_entry(void *context) {
     return NULL;
 }
 
+#define CP081_EXIT_REPORT_CAPACITY 33
+struct cp081_exit_report {
+    int count;
+    pid_t task_ids[CP081_EXIT_REPORT_CAPACITY];
+    pid_t active_pid;
+};
+
+struct cp081_exit_thread_context {
+    int nested_fork_denied;
+    pid_t tid;
+};
+
+static void *cp081_exit_thread_entry(void *opaque) {
+    struct cp081_exit_thread_context *context = opaque;
+    context->tid = (pid_t)syscall(SYS_gettid);
+    context->nested_fork_denied = descendant_fork_is_denied() == 0;
+    return NULL;
+}
+
+static int cp081_write_all(int fd, const void *buffer, size_t length) {
+    const uint8_t *cursor = buffer;
+    while (length != 0) {
+        ssize_t written = write(fd, cursor, length);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        cursor += (size_t)written;
+        length -= (size_t)written;
+    }
+    return 0;
+}
+
+static int cp081_read_all(int fd, void *buffer, size_t length) {
+    uint8_t *cursor = buffer;
+    while (length != 0) {
+        ssize_t got = read(fd, cursor, length);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -1;
+        cursor += (size_t)got;
+        length -= (size_t)got;
+    }
+    return 0;
+}
+
 static pid_t task_storage_spawn_variant(int variant) {
     switch (variant % 4) {
     case 0:
@@ -991,6 +1034,354 @@ static int supervisor_lease_expiry_guest_test(void) {
     return 0;
 }
 
+
+/* CP081: the task_free LSM hook must retire the exact TASK_STORAGE-backed
+ * inventory slot after successful fork publication, including CLONE_THREAD
+ * TIDs, without erasing a live sibling or leaving stale inventory to the
+ * group reaper. This runs only in the disposable PID-1 guest. */
+static int task_free_inventory_cleanup_guest_test(void) {
+    int request[2] = {-1, -1}, report_pipe[2] = {-1, -1};
+    int guardian_ready[2] = {-1, -1}, guardian_stop[2] = {-1, -1};
+    pid_t supervisor = -1, guardian = -1;
+    int supervisor_pidfd = -1, guardian_pidfd = -1;
+    pid_t active_pid = -1;
+    int rc = 1;
+    struct cp081_exit_report report;
+    struct arcum_seal_reap_result reap;
+    memset(&report, 0, sizeof report);
+    memset(&reap, 0, sizeof reap);
+
+    (void)signal(SIGPIPE, SIG_IGN);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("CP081 subreaper");
+        return 1;
+    }
+    if (arcum_seal_init() != 0) {
+        perror("CP081 arcum_seal_init");
+        return 1;
+    }
+    if (pipe(request) != 0 || pipe(report_pipe) != 0 ||
+        pipe(guardian_ready) != 0 || pipe(guardian_stop) != 0) {
+        perror("CP081 pipes");
+        goto done;
+    }
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("CP081 fork supervisor");
+        goto done;
+    }
+    if (supervisor == 0) {
+        close(request[1]);
+        close(report_pipe[0]);
+        /* The supervisor is created before the Guardian. It must not retain
+         * either end of the later Guardian rendezvous pipes. */
+        close(guardian_ready[0]);
+        close(guardian_ready[1]);
+        close(guardian_stop[0]);
+        close(guardian_stop[1]);
+        char command = 0;
+        if (cp081_read_all(request[0], &command, 1) != 0 || command != 'x')
+            _exit(100);
+
+        dprintf(2, "CP081_CHILD_REQUEST_RECEIVED\n");
+        struct cp081_exit_report child_report;
+        memset(&child_report, 0, sizeof child_report);
+
+        /* A pthread owns a distinct TID and TASK_STORAGE record. Its nested
+         * fork must be denied before the thread exits and task_free runs. */
+        struct cp081_exit_thread_context thread_context = {0, 0};
+        pthread_t thread;
+        int thread_rc = pthread_create(&thread, NULL, cp081_exit_thread_entry,
+                                       &thread_context);
+        if (thread_rc != 0 || pthread_join(thread, NULL) != 0 ||
+            !thread_context.nested_fork_denied || thread_context.tid <= 0)
+            _exit(101);
+        child_report.task_ids[child_report.count++] = thread_context.tid;
+        dprintf(2, "CP081_THREAD_EXITED tid=%d\n", (int)thread_context.tid);
+
+        /* Sequential exit/reap exercises task_free after each successful
+         * sched_process_fork publication. */
+        for (int i = 0; i < 16; i++) {
+            pid_t child = fork();
+            if (child == 0) _exit(0);
+            if (child < 0 || child_report.count >= CP081_EXIT_REPORT_CAPACITY)
+                _exit(102);
+            int status = 0;
+            if (waitpid(child, &status, 0) != child ||
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                _exit(103);
+            child_report.task_ids[child_report.count++] = child;
+        }
+        dprintf(2, "CP081_SEQUENTIAL_EXITS_DONE\n");
+
+        /* High fan-in creates a burst of live records before the parent
+         * waits/reaps them, then verifies all 16 inventory slots retire. */
+        pid_t fanin[16];
+        int fanin_count = 0;
+        for (int i = 0; i < 16; i++) {
+            pid_t child = fork();
+            if (child == 0) _exit(0);
+            if (child < 0) _exit(104);
+            fanin[fanin_count++] = child;
+        }
+        for (int i = 0; i < fanin_count; i++) {
+            int status = 0;
+            if (waitpid(fanin[i], &status, 0) != fanin[i] ||
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
+                child_report.count >= CP081_EXIT_REPORT_CAPACITY)
+                _exit(105);
+            child_report.task_ids[child_report.count++] = fanin[i];
+        }
+        dprintf(2, "CP081_FANIN_EXITS_DONE\n");
+
+        /* Keep one workload alive as a positive control: cleanup must not
+         * accidentally erase a sibling's active inventory slot. */
+        pid_t live = fork();
+        if (live == 0) {
+            for (;;) pause();
+        }
+        if (live < 0) _exit(106);
+        child_report.active_pid = live;
+        if (child_report.count != CP081_EXIT_REPORT_CAPACITY ||
+            cp081_write_all(report_pipe[1], &child_report,
+                            sizeof child_report) != 0)
+            _exit(107);
+        dprintf(2, "CP081_CHILD_REPORT_SENT count=%d\n", child_report.count);
+        for (;;) pause();
+    }
+
+    close(request[0]); request[0] = -1;
+    close(report_pipe[1]); report_pipe[1] = -1;
+    supervisor_pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (supervisor_pidfd < 0 || arcum_seal_add_pidfd(supervisor_pidfd) != 0) {
+        perror("CP081 supervisor enrollment");
+        goto done;
+    }
+    close(supervisor_pidfd);
+    supervisor_pidfd = -1;
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 || now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("CP081 clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t expiry_ns = now_ns + UINT64_C(60000000000);
+    const uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                             (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0x81, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0) {
+        explicit_bzero(proof, sizeof proof);
+        perror("CP081 supervisor authorization");
+        goto done;
+    }
+    explicit_bzero(proof, sizeof proof);
+
+    guardian = fork();
+    if (guardian < 0) {
+        perror("CP081 Guardian fork");
+        goto done;
+    }
+    if (guardian == 0) {
+        close(guardian_ready[0]);
+        close(guardian_stop[1]);
+        if (arcum_seal_guardian_prepare() != 0 ||
+            cp081_write_all(guardian_ready[1], "R", 1) != 0)
+            _exit(108);
+        char stop = 0;
+        if (cp081_read_all(guardian_stop[0], &stop, 1) != 0 || stop != 'G')
+            _exit(109);
+        _exit(0);
+    }
+    close(guardian_ready[1]); guardian_ready[1] = -1;
+    close(guardian_stop[0]); guardian_stop[0] = -1;
+    char guardian_ack = 0;
+    if (cp081_read_all(guardian_ready[0], &guardian_ack, 1) != 0 ||
+        guardian_ack != 'R') {
+        fprintf(stderr, "FAIL CP081 Guardian failed its pre-ARM blindfold\n");
+        goto done;
+    }
+    uint64_t guardian_identity = ((uint64_t)(uint32_t)guardian << 32) |
+                                (uint32_t)guardian;
+    guardian_pidfd = (int)syscall(SYS_pidfd_open, guardian, 0);
+    if (guardian_pidfd < 0 ||
+        arcum_seal_register_guardian_pidfd(guardian_pidfd,
+                                           guardian_identity) != 0) {
+        perror("CP081 Guardian registration");
+        goto done;
+    }
+    close(guardian_pidfd);
+    guardian_pidfd = -1;
+
+    if (arcum_seal_arm() != 0) {
+        perror("CP081 ARM after Guardian enrollment");
+        goto done;
+    }
+
+    dprintf(2, "CP081_ARM_DONE sending workload request\n");
+    if (cp081_write_all(request[1], "x", 1) != 0 ||
+        cp081_read_all(report_pipe[0], &report, sizeof report) != 0 ||
+        report.count != CP081_EXIT_REPORT_CAPACITY || report.active_pid <= 0) {
+        fprintf(stderr, "FAIL CP081 supervisor did not return complete exit report errno=%d\n",
+                errno);
+        goto done;
+    }
+    active_pid = report.active_pid;
+    dprintf(2, "CP081_OWNER_REPORT_RECEIVED count=%d\n", report.count);
+
+    uint64_t admission_state = UINT64_MAX;
+    dprintf(2, "CP081_CHECKING_ADMISSION_AND_INVENTORY\n");
+    if (arcum_seal_test_read_admission_state(&admission_state) != 0 ||
+        admission_state != 0) {
+        fprintf(stderr, "FAIL CP081 completed task admissions left state=%llu errno=%d\n",
+                (unsigned long long)admission_state, errno);
+        goto done;
+    }
+    uint32_t inventory_pids[128], inventory_roles[128];
+    int inventory_count = arcum_seal_test_inventory_snapshot(
+        inventory_pids, inventory_roles, 128);
+    if (inventory_count != 128) {
+        fprintf(stderr, "FAIL CP081 inventory snapshot count=%d errno=%d\n",
+                inventory_count, errno);
+        goto done;
+    }
+    uint32_t active_slot = UINT32_MAX;
+    for (uint32_t slot = 0; slot < 128; slot++) {
+        if (inventory_pids[slot] == (uint32_t)active_pid &&
+            inventory_roles[slot] != 0) {
+            active_slot = slot;
+            break;
+        }
+    }
+    if (active_slot >= 64) {
+        fprintf(stderr, "FAIL CP081 live workload inventory missing or outside workload partition slot=%u\n",
+                active_slot);
+        goto done;
+    }
+    dprintf(2, "CP081_INITIAL_INVENTORY_SNAPSHOT_DONE\n");
+
+    int pending[CP081_EXIT_REPORT_CAPACITY];
+    for (int i = 0; i < report.count; i++) pending[i] = 1;
+    int remaining = report.count;
+    for (int attempt = 0; attempt < 20 && remaining != 0; attempt++) {
+        inventory_count = arcum_seal_test_inventory_snapshot(
+            inventory_pids, inventory_roles, 128);
+        if (inventory_count != 128) {
+            fprintf(stderr, "FAIL CP081 inventory snapshot attempt=%d count=%d errno=%d\n",
+                    attempt, inventory_count, errno);
+            goto done;
+        }
+        remaining = 0;
+        for (int i = 0; i < report.count; i++) {
+            int found = 0;
+            for (uint32_t slot = 0; slot < 128; slot++) {
+                if (inventory_pids[slot] == (uint32_t)report.task_ids[i] &&
+                    inventory_roles[slot] != 0) {
+                    found = 1;
+                    break;
+                }
+            }
+            pending[i] = found;
+            if (found) remaining++;
+        }
+        if (remaining != 0) {
+            struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+            while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+        }
+    }
+    if (remaining != 0) {
+        fprintf(stderr, "FAIL CP081 task_free left %d/%d exited TID/PID inventory slots: ",
+                remaining, report.count);
+        for (int i = 0; i < report.count; i++)
+            if (pending[i]) fprintf(stderr, "%d ", (int)report.task_ids[i]);
+        fputc('\n', stderr);
+        goto done;
+    }
+    inventory_count = arcum_seal_test_inventory_snapshot(
+        inventory_pids, inventory_roles, 128);
+    if (inventory_count != 128) {
+        fprintf(stderr, "FAIL CP081 final inventory snapshot count=%d errno=%d\n",
+                inventory_count, errno);
+        goto done;
+    }
+    int active_still_present = 0;
+    for (uint32_t slot = 0; slot < 128; slot++)
+        if (inventory_pids[slot] == (uint32_t)active_pid &&
+            inventory_roles[slot] != 0)
+            active_still_present = 1;
+    if (!active_still_present) {
+        fprintf(stderr, "FAIL CP081 cleanup erased a still-live workload slot\n");
+        goto done;
+    }
+    dprintf(2, "CP081_EXITED_INVENTORY_CLEARED\n");
+    puts("PASS CP081 task_free retired all 33 successful-exit inventory entries: one CLONE_THREAD TID, 16 sequential children, 16 high-fan-in children");
+    puts("PASS CP081 active workload inventory survived sibling task_free cleanup");
+    puts("PASS CP081 admission reservations returned to zero after successful fork publication");
+    puts("ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS");
+
+    if (arcum_seal_revoke_group_now(1, &reap) != 0 ||
+        reap.matched != 2 || reap.signaled != 2 || reap.failed != 0) {
+        fprintf(stderr, "FAIL CP081 reaper after inventory retirement matched=%llu signaled=%llu failed=%llu errno=%d\n",
+                (unsigned long long)reap.matched,
+                (unsigned long long)reap.signaled,
+                (unsigned long long)reap.failed, errno);
+        goto done;
+    }
+    int status = 0;
+    if (waitpid(supervisor, &status, 0) != supervisor ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP081 supervisor was not reaped status=%d errno=%d\n",
+                status, errno);
+        goto done;
+    }
+    supervisor = -1;
+    if (waitpid(active_pid, &status, 0) != active_pid ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP081 live workload was not adopted/reaped status=%d errno=%d\n",
+                status, errno);
+        goto done;
+    }
+    active_pid = -1;
+    if (cp081_write_all(guardian_stop[1], "G", 1) != 0 ||
+        waitpid(guardian, &status, 0) != guardian ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL CP081 Guardian did not exit cleanly status=%d errno=%d\n",
+                status, errno);
+        goto done;
+    }
+    guardian = -1;
+    puts("PASS CP081 bounded group reaper still found and reaped the two live records after 33 exits");
+    rc = 0;
+
+done:
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    if (active_pid > 0) {
+        (void)kill(active_pid, SIGKILL);
+        (void)waitpid(active_pid, NULL, 0);
+    }
+    if (guardian > 0) {
+        if (guardian_stop[1] >= 0)
+            (void)cp081_write_all(guardian_stop[1], "G", 1);
+        (void)waitpid(guardian, NULL, 0);
+    }
+    if (supervisor_pidfd >= 0) close(supervisor_pidfd);
+    if (guardian_pidfd >= 0) close(guardian_pidfd);
+    if (request[0] >= 0) close(request[0]);
+    if (request[1] >= 0) close(request[1]);
+    if (report_pipe[0] >= 0) close(report_pipe[0]);
+    if (report_pipe[1] >= 0) close(report_pipe[1]);
+    if (guardian_ready[0] >= 0) close(guardian_ready[0]);
+    if (guardian_ready[1] >= 0) close(guardian_ready[1]);
+    if (guardian_stop[0] >= 0) close(guardian_stop[0]);
+    if (guardian_stop[1] >= 0) close(guardian_stop[1]);
+    return rc;
+}
 
 static volatile sig_atomic_t held_fork_release_state;
 static int held_fork_release_uffd = -1;
@@ -4525,6 +4916,9 @@ int main(int argc, char **argv) {
         return guardian_owner_death_guest_test(0);
     if (argc > 1 && strcmp(argv[1], "--guardian-lease-expiry") == 0)
         return guardian_owner_death_guest_test(1);
+    if (argc > 1 && strcmp(argv[1], "--task-free-cleanup") == 0) {
+        return task_free_inventory_cleanup_guest_test();
+    }
     if (argc > 1 && strcmp(argv[1], "--lease-expiry") == 0) {
         return supervisor_lease_expiry_guest_test();
     }

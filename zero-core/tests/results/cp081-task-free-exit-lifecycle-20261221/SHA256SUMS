@@ -1,0 +1,9 @@
+2121ed167a093e9cb48c4ba2851b77402097a8f776acf40c64eb1da0018b0945  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/aarch64-run-1.serial.log.gz
+e0dee41cf2a79d7115820f7b7253d0d9648f65bd93b9d3bd3ab7b75549ac2af4  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/aarch64-run-2.serial.log.gz
+9d9c86d9e011a2ac9eda9f362892ef10004718a6b8c76c4189022d7124426986  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/aarch64-run-3.serial.log.gz
+fca5ad4d1e257550659711c484656e7c4f1a6344ab840d8c306b7c7279ee1aa4  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/x86_64-run-1.serial.log.gz
+f65aa34bf53895d0ef6c23b6a9cc5a825d79b98bef92e87bb9d9665d1808b617  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/x86_64-run-2.serial.log.gz
+ad42ece37ae7364ad8cc757c142ba04647a5c9a3c45d0bee566543ab022b5a1c  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/x86_64-run-3.serial.log.gz
+92f8411fbb0dffd3e9fa8244808d8fa42b2342aceb0cc7572fed2730d17eb2be  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/aarch64-inputs-source.txt
+b9db562d7e9efa8d16f6d01771b69a4268ee4615b0f772d99321c037b91bc3e7  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/x86_64-inputs-source.txt
+ae879811be972d0cb2ed7a45d84c56ba8b603d4f39888faf860b87312b8a9c57  zero-core/tests/results/cp081-task-free-exit-lifecycle-20261221/README.md
