@@ -3894,6 +3894,57 @@ static int zh_expect_clone3_denied(void)
 #endif
 }
 
+static int zh_expect_clone3_namespace_pairs_denied(void)
+{
+#ifdef SYS_clone3
+    /* Pair the new-user namespace with each other namespace type. Linux
+     * creates the user namespace first for this combined form, so the
+     * remaining namespace setup is valid for a privileged disposable guest.
+     * Every attempted child must still be rejected by task_alloc because
+     * this supervisor has no remaining admission permit. */
+    const struct {
+        uint64_t flags;
+        const char *label;
+    } variants[] = {
+        {CLONE_NEWUSER | CLONE_NEWNS, "CLONE_NEWUSER|CLONE_NEWNS"},
+        {CLONE_NEWUSER | CLONE_NEWCGROUP, "CLONE_NEWUSER|CLONE_NEWCGROUP"},
+        {CLONE_NEWUSER | CLONE_NEWUTS, "CLONE_NEWUSER|CLONE_NEWUTS"},
+        {CLONE_NEWUSER | CLONE_NEWIPC, "CLONE_NEWUSER|CLONE_NEWIPC"},
+        {CLONE_NEWUSER | CLONE_NEWPID, "CLONE_NEWUSER|CLONE_NEWPID"},
+        {CLONE_NEWUSER | CLONE_NEWNET, "CLONE_NEWUSER|CLONE_NEWNET"},
+#ifdef CLONE_NEWTIME
+        {CLONE_NEWUSER | CLONE_NEWTIME, "CLONE_NEWUSER|CLONE_NEWTIME"},
+#endif
+    };
+
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        struct clone_args args = {};
+        args.flags = variants[i].flags;
+        args.exit_signal = SIGCHLD;
+        errno = 0;
+        long result = syscall(SYS_clone3, &args, sizeof(args));
+        if (result == 0)
+            _exit(93);
+        if (result < 0 && errno == EPERM) {
+            printf("PASS: task_alloc denied clone3 namespace pair %s without a permit\n",
+                   variants[i].label);
+            continue;
+        }
+        if (result > 0)
+            waitpid((pid_t)result, NULL, 0);
+        fprintf(stderr,
+                "clone3 namespace pair %s denial expected EPERM, result=%ld errno=%d (%s)\n",
+                variants[i].label, result, errno, strerror(errno));
+        return -1;
+    }
+    puts("PASS: clone3 namespace pair matrix denied every valid NEWUSER combination");
+    return 0;
+#else
+    fprintf(stderr, "clone3 syscall number is unavailable in build headers\n");
+    return -1;
+#endif
+}
+
 static int zh_expect_vfork_denied(void)
 {
     errno = 0;
@@ -4148,6 +4199,7 @@ int main(int argc, char **argv)
 
     if (zh_expect_legacy_clone_denied() != 0 ||
         zh_expect_clone3_denied() != 0 ||
+        zh_expect_clone3_namespace_pairs_denied() != 0 ||
         zh_expect_vfork_denied() != 0 ||
         zh_expect_clone_thread_denied() != 0)
         goto out;

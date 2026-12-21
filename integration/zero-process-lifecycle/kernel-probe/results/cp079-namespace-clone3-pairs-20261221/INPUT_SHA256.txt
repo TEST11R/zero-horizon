@@ -1,0 +1,3 @@
+probe c4ab95f5e7bcb09d0682b447d33139019367016ef6be50952c207db95bde088b  integration/zero-process-lifecycle/kernel-probe/build/task-storage-spawn-probe
+kernel 1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh015-bpf-command-custody-ownerlink/Image
+guest probe c4ab95f5e7bcb09d0682b447d33139019367016ef6be50952c207db95bde088b  (all three guest copies)

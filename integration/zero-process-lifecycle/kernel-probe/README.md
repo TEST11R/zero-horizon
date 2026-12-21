@@ -98,6 +98,13 @@ The ZH-T030 race-stress probe binary SHA256 is
 3678f93c8c6635012a83fe543415e94ee361870c93802b095e1a1e70dd348813.
 The CP-078 follow-up extends the selected `clone3` negative matrix to eight namespace flags (`CLONE_NEWNS`, `CLONE_NEWCGROUP`, `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWUSER`, `CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWTIME`). Three fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots passed all eight as EPERM denials from `task_alloc`; full evidence is in `results/cp078-namespace-clone3-20261221/`. This remains a disposable prototype and does not cover `unshare`, `setns`, every clone flag or production policy.
 
+The CP-079 follow-up adds seven valid pairwise clone3 namespace combinations, each pairing CLONE_NEWUSER with CLONE_NEWNS, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWPID, CLONE_NEWNET or CLONE_NEWTIME. Three independent fresh AArch64 Oracle 7.0.0-1017 QEMU TCG boots passed each combination as an EPERM denial from the task_alloc hook, with all eight individual CP-078 namespace-flag denials and the preceding TASK_STORAGE regression matrix also passing. Exact compressed raw serial captures and hashes: results/cp079-namespace-clone3-pairs-20261221/. This remains a disposable prototype; it does not test unshare, setns, every clone flag or production policy.
+
+The CP-079 probe binary SHA256 is
+c4ab95f5e7bcb09d0682b447d33139019367016ef6be50952c207db95bde088b.
+The corresponding Oracle 7.0.0-1017 kernel Image SHA256 is
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a.
+
 The ZH-T031 clone3 matrix probe binary SHA256 is
 4feff759c474b7aab7bb08f16f41361df7ff8767467bda29d9e92dba335a22fe.
 The corresponding ZH-T031 initramfs SHA256 is
