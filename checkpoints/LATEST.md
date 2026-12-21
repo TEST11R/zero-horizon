@@ -3,7 +3,7 @@
 Date: 2026-12-21
 Active engineering branch: work/cp067-reaper-progress-idempotency
 CP-066 parent: cc919c852be58d00a0001323b6bf2ddfb415f257
-Engineering commit: pending final git commit.
+Engineering commit: fff50e0d9a4585460e54cde85fc6c2ae77d2c214.
 
 ## Result
 

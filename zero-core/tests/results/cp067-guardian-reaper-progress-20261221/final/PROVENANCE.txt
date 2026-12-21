@@ -3,6 +3,7 @@ Date: 2026-12-21
 Repository: TEST11R/zero-horizon
 Branch: work/cp067-reaper-progress-idempotency
 Parent baseline: CP-066, cc919c852be58d00a0001323b6bf2ddfb415f257
+Engineering commit: fff50e0d9a4585460e54cde85fc6c2ae77d2c214
 Kernel: /tmp/zh015-bpf-command-custody-qualified/Image (AArch64)
 Guest rootfs source: CP-066 Guardian failover initramfs archive
 Runner: zero-core/scripts/run-production-bpf-guest.sh
