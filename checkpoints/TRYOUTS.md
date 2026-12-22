@@ -1008,3 +1008,16 @@ A test execution and a security result are different claims. A missing prerequis
 - **Evidence:** zero-core/tests/results/cp086-lock-pipelined-command-close-20261222/ has three pipeline logs, four compatibility logs, five input manifests, README and SHA256SUMS.
 - **Verdict:** PASS for one authenticated connection with four complete command frames queued after LOCK.
 - **Does not prove:** concurrent owner connections, cross-connection order, arbitrary socket queue pressure, other partial-frame cuts, flush/ack ambiguity, FIN/RST/half-close, LOCK-before-acceptance, replay/reconnect, crashes/power loss, anti-rollback, native hardware/runtime or independent review.
+
+
+## CP-087 — stale BPF pin namespace recovery denial (2026-12-22)
+
+- Target: /data/gpt-zero/zero-horizon-cp087, branch work/cp087-stale-bpf-pin-recovery-denial-20261222, based on CP086 66f3f22977b1c217c85c9f4e7492a76a2dd66da2.
+- Production change: arcum_seal_init() now claims /sys/fs/bpf/arcum with exclusive mkdir(0700) before BTF loading or BPF object creation. It verifies directory ownership/mode, bpffs type and emptiness. It refuses every pre-existing path with EEXIST; it does not adopt or delete stale pins.
+- Disposable test: root child of PID 1 plus a mode-specific kernel command-line token; create/seed/pin a real BPF map, prove seal init refusal, reopen the exact pin and verify the seeded value survives, then prove an empty pre-existing namespace is rejected.
+- Exact guest command: BPF_GUEST_MODES=stale-bpf-pin-recovery BPF_GUEST_RUNS=3 scripts/run-production-bpf-guest.sh /tmp/zh029-production-bpf-command/Image /data/gpt-zero/zero-horizon-cp073/zero-core/tests/results/cp073-signal-accepted-inflight-20261221/final-qualified/guardian-primary-crash-after-signal-run-1/root tests/results/cp087-stale-bpf-pin-recovery-20261222.
+- Observed: Oracle Linux 7.0.0-1017 AArch64 QEMU TCG PASS 3/3. Every run reports stale map/value preservation, empty pre-existing namespace rejection, ZH087_STALE_BPF_PIN_RECOVERY_DENIED_PASS and guest exit 0.
+- Regression: make -j2 all test-portable PASS; make -C integration/zero-process-lifecycle clean test PASS; exact 36-command bpf_cmd UAPI enum check PASS; CP056–CP087 production source-custody checker PASS; runner shell syntax, Python checker compilation and git diff --check PASS.
+- Evidence: zero-core/tests/results/cp087-stale-bpf-pin-recovery-20261222/ contains three compressed serial logs, three generated initramfs inputs, the runner hash manifest, README and SHA256SUMS.
+- Verdict: PASS for same-boot refusal of a pre-existing bpffs namespace in the stated AArch64 QEMU TCG scope.
+- Does not prove: persisted/custom bpffs behavior across reboot, BPF map/link reconstruction, Guardian restart/re-enrollment, provider anti-rollback, physical power loss, native hardware/KVM/Firecracker/jailer, x86-64 runtime qualification for CP087, wider OS/kernel coverage or independent kernel/BPF/LSM review. Automatic stale-object cleanup is intentionally not implemented. ZH-015 and overall Zero Horizon remain PARTIAL.

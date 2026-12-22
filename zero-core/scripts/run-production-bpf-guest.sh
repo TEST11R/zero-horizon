@@ -22,7 +22,7 @@ make -C "$zero_core" bin/arcum-bpf-command-policy-guest
 mkdir -p "$out"
 sha256sum "$kernel_image" "$zero_core/bin/arcum-bpf-command-policy-guest" > "$out/input-sha256.txt"
 
-modes=${BPF_GUEST_MODES:-"full-seal-init map-fd-custody guardian-lease-expiry"}
+modes=${BPF_GUEST_MODES:-"full-seal-init map-fd-custody guardian-lease-expiry stale-bpf-pin-recovery"}
 runs=${BPF_GUEST_RUNS:-3}
 case "$runs" in 1|2|3) ;; *) echo "BPF_GUEST_RUNS must be 1, 2 or 3" >&2; exit 2 ;; esac
 for mode in $modes; do
@@ -51,7 +51,12 @@ for mode in $modes; do
         guardian-both-crash-expiry-failclosed) marker=ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
         map-fd-custody) marker=ZH071_MAP_FD_CUSTODY_PASS ;;
+        stale-bpf-pin-recovery) marker=ZH087_STALE_BPF_PIN_RECOVERY_DENIED_PASS ;;
     esac
+    boot_extra=
+    if [ "$mode" = "stale-bpf-pin-recovery" ]; then
+        boot_extra=' arcum.cp087-stale-pin-disposable=1'
+    fi
     for run in 1 2 3; do
         [ "$run" -le "$runs" ] || continue
         work="$out/$mode-run-$run"
@@ -78,13 +83,25 @@ INIT
         timeout 120 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 \
             -nographic -monitor none -no-reboot -kernel "$kernel_image" \
             -initrd "$work/initramfs.cpio.gz" \
-            -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' \
+            -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1$boot_extra" \
             > "$work/serial.log" 2>&1
         grep -q "$marker" "$work/serial.log" || {
             echo "FAIL $mode run $run; see $work/serial.log" >&2
             tail -100 "$work/serial.log" >&2
             exit 1
         }
+        if [ "$mode" = "stale-bpf-pin-recovery" ]; then
+            grep -q 'PASS CP087 stale pinned BPF map remains intact after fail-closed recovery denial' "$work/serial.log" || {
+                echo "FAIL CP087 stale map preservation assertion missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP087 empty pre-existing BPF namespace is rejected without adoption' "$work/serial.log" || {
+                echo "FAIL CP087 empty namespace denial assertion missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
         if [ "$mode" = "map-fd-custody" ]; then
             grep -q 'PASS CP071 pre-opened, duplicated and SCM_RIGHTS-transferred BPF map FDs denied after ARM; pinned-map rediscovery, map create and pin denied; owner map lookup retained' "$work/serial.log" || {
                 echo "FAIL CP071 descriptor custody assertions missing run $run" >&2

@@ -1546,3 +1546,69 @@ print("PASS CP084 deterministic owner disconnect before LOCK GATED receipt; brok
 print("PASS CP085 correctly encrypted but truncated GATED receipt is rejected by owner and broker continues session/group revoke")
 
 print("PASS CP086 commands pipelined behind LOCK remain unanswered; broker sends exactly one GATED receipt and closes the session")
+
+
+# CP087: startup must claim a new bpffs namespace exclusively and refuse all
+# pre-existing state. It must not adopt, unlink or "clean up" unknown pins.
+pin_guard_start = seal.find("static int prepare_bpf_pin_namespace(void)")
+pin_guard_end = seal.find("\nint arcum_seal_probe(", pin_guard_start)
+if pin_guard_start < 0 or pin_guard_end < 0:
+    raise SystemExit("FAIL CP087 exclusive BPF pin namespace guard missing")
+pin_guard = seal[pin_guard_start:pin_guard_end]
+for required in (
+    'mkdir(path, 0700)',
+    'O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW',
+    'fstatfs(dirfd, &fs)',
+    'fs.f_type != (long)BPF_FS_MAGIC',
+    'st.st_uid != geteuid()',
+    'fdopendir(scanfd)',
+    'readdir(directory)',
+    'errno = EEXIST',
+    'refusing pre-existing BPF pin namespace',
+):
+    if required not in pin_guard:
+        raise SystemExit(f"FAIL CP087 pin namespace guard lacks {required}")
+for forbidden in (
+    'unlink(',
+    'rmdir(',
+    'BPF_OBJ_GET',
+    'BPF_OBJ_PIN',
+):
+    if forbidden in pin_guard:
+        raise SystemExit(f"FAIL CP087 guard must not mutate/adopt stale pins: {forbidden}")
+
+init_start = seal.find("int arcum_seal_init(void)")
+init_end = seal.find("\nint arcum_seal_set_group_generation", init_start)
+if init_start < 0 or init_end < 0:
+    raise SystemExit("FAIL CP087 production seal init range missing")
+init_body = seal[init_start:init_end]
+if init_body.find("prepare_bpf_pin_namespace()") < 0 or \
+   init_body.find("prepare_bpf_pin_namespace()") > init_body.find("btf_load(&btf)"):
+    raise SystemExit("FAIL CP087 stale namespace check must precede BTF/BPF initialization")
+if 'arcum_mkdir_p("/sys/fs/bpf/arcum"' in init_body:
+    raise SystemExit("FAIL CP087 production init still adopts an existing pin directory")
+
+for required in (
+    "stale_bpf_pin_recovery_denial_guest_test",
+    "cp087_disposable_boot_token_present",
+    "getppid() != 1",
+    "arcum.cp087-stale-pin-disposable=1",
+    "cp087-stale-generation-map",
+    "BPF_OBJ_PIN",
+    "BPF_OBJ_GET",
+    "BPF_MAP_LOOKUP_ELEM",
+    "cp087_expect_stale_namespace_denied",
+    "ZH087_STALE_BPF_PIN_RECOVERY_DENIED_PASS",
+    "PASS CP087 stale pinned BPF map remains intact after fail-closed recovery denial",
+    "PASS CP087 empty pre-existing BPF namespace is rejected without adoption",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP087 disposable stale-pin test missing {required}")
+if "arcum.cp087-stale-pin-disposable=1" not in admission_runner:
+    raise SystemExit("FAIL CP087 QEMU runner omits disposable kernel boot token")
+if "stale-bpf-pin-recovery) marker=ZH087_STALE_BPF_PIN_RECOVERY_DENIED_PASS" not in admission_runner:
+    raise SystemExit("FAIL CP087 AArch64 production runner does not wire the stale-pin denial mode")
+if "stale-bpf-pin-recovery" not in admission_runner or "stale-bpf-pin-recovery" not in admission_runner[admission_runner.find("modes="):]:
+    raise SystemExit("FAIL CP087 mode is not included in the production guest matrix")
+
+print("PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial")

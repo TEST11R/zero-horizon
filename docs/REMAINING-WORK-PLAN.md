@@ -1,5 +1,12 @@
 # Zero-Horizon — Remaining Work and Acceptance Plan
 
+## 2026-12-22 continuation status — CP087
+
+The Zero Core checkpoint stream has progressed through CP087 after the baseline snapshot below. CP081 and CP082 qualify exact task-free identity and supervisor-slot retirement; CP083–CP086 cover LOCK channel closure, abandoned/truncated receipts and queued post-LOCK commands; CP087 refuses any pre-existing bpffs pin namespace before BTF/BPF initialization and proves a stale pinned map remains unchanged after rejection (3/3 fresh AArch64 QEMU TCG boots). The current tracker and acceptance evidence are MILESTONES.md, checkpoints/LATEST.md and zero-core/tests/results/cp087-stale-bpf-pin-recovery-20261222/.
+
+The new checkpoint does not close the larger gates below. ZH-015 remains PARTIAL: no qualified real-reboot Guardian/map/link reconstruction or host/provider anti-rollback floor, no physical power-loss qualification, no native hardware/KVM/Firecracker/jailer or independent kernel/BPF/LSM review. The production Zero-managed Mini Horizon process/IPC composition, canonical SSDB/Auth/AMF adapters, Terminal V4 live pilot and signed operational release remain incomplete. Treat the baseline sections below as prior planning context where they conflict with the newer CP081–CP087 evidence.
+
+
 **Prepared:** 2026-12-20
 **Repository:** TEST11R/zero-horizon
 **Baseline landing branch:** integration/mini-horizon-v2-import

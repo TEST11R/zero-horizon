@@ -1,5 +1,12 @@
 # ZERO-HORIZON — CONTINUATION HANDOFF
 
+## Current continuation addendum — 2026-12-22
+
+The historical handoff below records the original CP-025-era integration setup and is not the current source of truth for checkpoint status. Current Zero-Horizon work is in /data/gpt-zero/zero-horizon-cp087, branch work/cp087-stale-bpf-pin-recovery-denial-20261222, based on CP086 66f3f22. CP081–CP086 are separately committed. CP087 is validated 3/3 on fresh AArch64 Oracle Linux 7.0.0-1017 QEMU TCG boots: a stale pinned BPF map and its contents survive the production initializer's fail-closed refusal, and even an empty pre-existing pin namespace is rejected. Full Zero build/portable suite and native process-lifecycle tests pass. See checkpoints/LATEST.md, checkpoints/history/ZH-CP-087-2026-12-22.md and zero-core/tests/results/cp087-stale-bpf-pin-recovery-20261222/.
+
+This does not mean Zero Horizon is release-complete. ZH-015 remains PARTIAL, and canonical Auth/AMF/SSDB integration, protected Mini Horizon production composition, Terminal V4 pilot, reboot reconstruction/anti-rollback, native runtime qualification and independent kernel/BPF/LSM review remain open.
+
+
 **Prepared:** 2026-12-19
 **Shared workspace:** `/data/zero-horizon` (read-only during this lifecycle slice)
 **Isolated lifecycle worktree:** `/var/lib/sentinelx/zero-horizon-dot-lifecycle-b5a2fe6`

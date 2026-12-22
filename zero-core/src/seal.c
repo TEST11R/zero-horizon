@@ -3491,6 +3491,92 @@ static int ensure_bpffs(void) {
     return 0;
 }
 
+
+/* A fresh seal owns a fresh bpffs namespace. Never adopt, unlink, replace or
+ * infer ownership of an object left by an earlier broker generation. The
+ * exclusive mkdir is also the process-race barrier: exactly one initializer
+ * can own this namespace in a boot. A pre-existing directory (even empty),
+ * stale pin, symlink or concurrent initializer is a hard failure. */
+static int prepare_bpf_pin_namespace(void) {
+    static const char path[] = "/sys/fs/bpf/arcum";
+    if (ensure_bpffs() != 0) return -1;
+
+    if (mkdir(path, 0700) != 0) {
+        int saved = errno;
+        if (saved == EEXIST) {
+            fprintf(stderr,
+                    "arcum-seal: refusing pre-existing BPF pin namespace "
+                    "(stale pins or concurrent initializer)\n");
+        } else {
+            fprintf(stderr, "arcum-seal: create exclusive BPF pin namespace: %s\n",
+                    strerror(saved));
+        }
+        errno = saved;
+        return -1;
+    }
+
+    int dirfd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dirfd < 0) return -1;
+
+    struct stat st;
+    struct statfs fs;
+    if (fstat(dirfd, &st) != 0 || fstatfs(dirfd, &fs) != 0) {
+        int saved = errno;
+        close(dirfd);
+        errno = saved;
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 0077) != 0 || fs.f_type != (long)BPF_FS_MAGIC) {
+        close(dirfd);
+        errno = EPERM;
+        fprintf(stderr, "arcum-seal: BPF pin namespace ownership/mount check failed\n");
+        return -1;
+    }
+
+    int scanfd = fcntl(dirfd, F_DUPFD_CLOEXEC, 3);
+    if (scanfd < 0) {
+        int saved = errno;
+        close(dirfd);
+        errno = saved;
+        return -1;
+    }
+    DIR *directory = fdopendir(scanfd);
+    if (!directory) {
+        int saved = errno;
+        close(scanfd);
+        close(dirfd);
+        errno = saved;
+        return -1;
+    }
+
+    int unexpected_entry = 0;
+    int scan_error = 0;
+    errno = 0;
+    struct dirent *entry;
+    while ((entry = readdir(directory)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0)
+            continue;
+        unexpected_entry = 1;
+        break;
+    }
+    if (!unexpected_entry && errno != 0) scan_error = errno;
+    (void)closedir(directory);
+    (void)close(dirfd);
+
+    if (unexpected_entry) {
+        errno = EEXIST;
+        fprintf(stderr, "arcum-seal: unexpected entry in new BPF pin namespace\n");
+        return -1;
+    }
+    if (scan_error) {
+        errno = scan_error;
+        return -1;
+    }
+    return 0;
+}
+
 int arcum_seal_probe(int *err_out) {
     struct btf_blob btf;
     if (btf_load(&btf) != 0) {
@@ -3517,6 +3603,11 @@ int arcum_seal_probe(int *err_out) {
 }
 
 int arcum_seal_init(void) {
+    /* Refuse all stale or concurrent pin namespaces before loading hooks or
+     * creating maps. Recovery is a reboot/new-bpffs operation, not adoption. */
+    if (prepare_bpf_pin_namespace() != 0) return -1;
+
+
     struct btf_blob btf;
     if (btf_load(&btf) != 0) {
         fprintf(stderr, "arcum-seal: cannot read /sys/kernel/btf/vmlinux\n");
@@ -4001,15 +4092,10 @@ int arcum_seal_init(void) {
         return -1;
     }
 
-    /* Pins are part of the seal. T-098: an unpinned link dies when its fd
-     * closes. T-099: a pin guest-root can unlink dies too. Fail closed if
-     * either the bpffs pin or the later unlink/mount denial cannot be
-     * installed. The denial programs are inert until arcum_seal_arm. */
-    if (ensure_bpffs() != 0) return -1;
-    if (arcum_mkdir_p("/sys/fs/bpf/arcum", 0700) != 0) {
-        fprintf(stderr, "arcum-seal: mkdir pin dir: %s\n", strerror(errno));
-        return -1;
-    }
+    /* Pins are part of the seal. The exclusive, empty namespace was claimed
+     * at the start of arcum_seal_init, before any BPF object was created.
+     * T-098/T-099: an unpinned link dies on fd close; a pin can be removed
+     * unless the sealed hooks deny unlink. */
     {
         struct bpf_raw_insn iter_insns[512];
         int iter_n = build_task_reap_map_iter_prog(iter_insns, 512,

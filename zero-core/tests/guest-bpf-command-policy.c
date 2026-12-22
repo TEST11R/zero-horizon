@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/magic.h>
 #include <linux/sched.h>
 #include <sched.h>
 #include <linux/userfaultfd.h>
@@ -16,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/ptrace.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -4996,10 +5000,158 @@ static int map_fd_custody_guest_test(void) {
 }
 
 
+
+/* CP087: a previous broker generation's bpffs namespace is not recoverable.
+ * This runs only as a root child of PID 1 in a disposable QEMU guest. The production
+ * initializer must fail before it creates/adopts any new object and must not
+ * delete or replace the stale pin. */
+static int cp087_mount_bpffs(void) {
+    if (mkdir("/sys/fs/bpf", 0755) != 0 && errno != EEXIST) return -1;
+    if (mount("bpf", "/sys/fs/bpf", "bpf", 0, NULL) != 0 && errno != EBUSY)
+        return -1;
+    struct statfs fs;
+    if (statfs("/sys/fs/bpf", &fs) != 0 ||
+        fs.f_type != (long)BPF_FS_MAGIC) {
+        errno = ENODEV;
+        return -1;
+    }
+    return 0;
+}
+
+static int cp087_expect_stale_namespace_denied(void) {
+    errno = 0;
+    int rc = arcum_seal_init();
+    int got = errno;
+    if (rc == 0 || got != EEXIST) {
+        fprintf(stderr,
+                "FAIL CP087 stale namespace was not rejected rc=%d errno=%d expected=%d\n",
+                rc, got, EEXIST);
+        return -1;
+    }
+    return 0;
+}
+
+static int cp087_disposable_boot_token_present(void) {
+    static const char marker[] = "arcum.cp087-stale-pin-disposable=1";
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    char buffer[4096] = {0};
+    ssize_t count;
+    do { count = read(fd, buffer, sizeof buffer - 1U); }
+    while (count < 0 && errno == EINTR);
+    close(fd);
+    if (count <= 0) return 0;
+    buffer[count] = 0;
+    const char *at = buffer;
+    while ((at = strstr(at, marker)) != NULL) {
+        int left = at == buffer || at[-1] == ' ' || at[-1] == '\t' ||
+                   at[-1] == '\n';
+        char right = at[sizeof marker - 1U];
+        if (left && (right == 0 || right == ' ' || right == '\t' ||
+                     right == '\n'))
+            return 1;
+        at++;
+    }
+    return 0;
+}
+
+static int stale_bpf_pin_recovery_denial_guest_test(void) {
+    if (geteuid() != 0 || getppid() != 1 ||
+        !cp087_disposable_boot_token_present()) {
+        fprintf(stderr, "BLOCKED CP087: disposable root guest child/token guard failed pid=%ld ppid=%ld\\n",
+                (long)getpid(), (long)getppid());
+        return 77;
+    }
+    if (cp087_mount_bpffs() != 0) {
+        fprintf(stderr, "BLOCKED CP087 bpffs setup errno=%d\n", errno);
+        return 77;
+    }
+
+    static const char namespace[] = "/sys/fs/bpf/arcum";
+    static const char pin[] = "/sys/fs/bpf/arcum/cp087-stale-generation-map";
+    if (mkdir(namespace, 0700) != 0) {
+        fprintf(stderr, "FAIL CP087 create stale namespace errno=%d\n", errno);
+        return 1;
+    }
+
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof attr);
+    attr.map_type = BPF_MAP_TYPE_ARRAY;
+    attr.key_size = sizeof(uint32_t);
+    attr.value_size = sizeof(uint32_t);
+    attr.max_entries = 1;
+    int original = call_bpf(BPF_MAP_CREATE, &attr);
+    if (original < 0) {
+        fprintf(stderr, "BLOCKED CP087 BPF_MAP_CREATE errno=%d\n", errno);
+        return 77;
+    }
+
+    uint32_t key = 0, expected = UINT32_C(0xc0872026), observed = 0;
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)original;
+    attr.key = (uint64_t)(uintptr_t)&key;
+    attr.value = (uint64_t)(uintptr_t)&expected;
+    if (call_bpf(BPF_MAP_UPDATE_ELEM, &attr) != 0) {
+        fprintf(stderr, "FAIL CP087 seed stale map errno=%d\n", errno);
+        close(original);
+        return 1;
+    }
+
+    memset(&attr, 0, sizeof attr);
+    attr.bpf_fd = (uint32_t)original;
+    attr.pathname = (uint64_t)(uintptr_t)pin;
+    if (call_bpf(BPF_OBJ_PIN, &attr) != 0) {
+        fprintf(stderr, "FAIL CP087 pin stale map errno=%d\n", errno);
+        close(original);
+        return 1;
+    }
+    close(original);
+
+    if (cp087_expect_stale_namespace_denied() != 0) return 1;
+
+    /* Recovery denial must be non-destructive: the exact old object remains
+     * pinned, openable and readable with its original contents. */
+    memset(&attr, 0, sizeof attr);
+    attr.pathname = (uint64_t)(uintptr_t)pin;
+    int recovered = call_bpf(BPF_OBJ_GET, &attr);
+    if (recovered < 0) {
+        fprintf(stderr, "FAIL CP087 stale pin disappeared after denial errno=%d\n",
+                errno);
+        return 1;
+    }
+    memset(&attr, 0, sizeof attr);
+    attr.map_fd = (uint32_t)recovered;
+    attr.key = (uint64_t)(uintptr_t)&key;
+    attr.value = (uint64_t)(uintptr_t)&observed;
+    if (call_bpf(BPF_MAP_LOOKUP_ELEM, &attr) != 0 || observed != expected) {
+        fprintf(stderr,
+                "FAIL CP087 stale map changed after rejection observed=%08x errno=%d\n",
+                observed, errno);
+        close(recovered);
+        return 1;
+    }
+    close(recovered);
+    puts("PASS CP087 stale pinned BPF map remains intact after fail-closed recovery denial");
+
+    /* An empty but pre-existing namespace is also not adopted. */
+    if (unlink(pin) != 0 || rmdir(namespace) != 0 ||
+        mkdir(namespace, 0700) != 0) {
+        fprintf(stderr, "FAIL CP087 prepare empty stale namespace errno=%d\n", errno);
+        return 1;
+    }
+    if (cp087_expect_stale_namespace_denied() != 0) return 1;
+    puts("PASS CP087 empty pre-existing BPF namespace is rejected without adoption");
+    puts("ZH087_STALE_BPF_PIN_RECOVERY_DENIED_PASS");
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && strcmp(argv[1], "--guardian-worker") == 0)
         return guardian_worker_main();
+    if (argc > 1 && strcmp(argv[1], "--stale-bpf-pin-recovery") == 0)
+        return stale_bpf_pin_recovery_denial_guest_test();
     if (geteuid() != 0) {
         fprintf(stderr, "must run as root in disposable guest\n");
         return 77;

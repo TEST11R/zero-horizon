@@ -1,5 +1,5 @@
-# Zero-Horizon latest checkpoint — ZH-CP-086
-
+# Zero-Horizon latest checkpoint — ZH-CP-087
+**CP-075 through CP-086: VALIDATED for their recorded scopes. CP-087: VALIDATED for refusal of a pre-existing BPF pin namespace on AArch64 QEMU TCG (3/3 fresh boots).** The production seal initializer now claims /sys/fs/bpf/arcum exclusively before BTF loading or BPF object creation. A real stale pinned map survives rejection with its original value intact, and an empty pre-existing namespace is rejected too. Full Zero build/portable tests, native process-lifecycle tests and the exact 36-command BPF UAPI enum check pass. This does not qualify real reboot reconstruction, provider anti-rollback or the overall Zero Horizon release; ZH-015 remains PARTIAL.
 **CP-075 through CP-085: VALIDATED for their recorded checkpoint scopes. CP-086: VALIDATED for queued commands behind LOCK on AArch64 QEMU TCG (3/3 fresh boots); default, delivered, abandoned and partial-receipt compatibility runs 1/1 each.** CP-076 adds a durable terminal Guardian-loss state to the recovery journal and broker. The focused journal and fsync-fault tests pass; three independent fresh AArch64 QEMU dual-loss boots each verify state=5, generation=1, sequence=4, emergency reaping, HALTED and key wipe. The production receive path watches both Guardian pidfds, rejects queued application data on dual loss, and invokes immediate broker-owned group revocation. Each run confirms the protected child is terminated, the broker reaches `state=HALTED`, and `key_held=0`.
 
 CP-078 additionally verifies eight selected clone3 namespace-creation flags are denied by task_alloc (3/3 guest boots); see [CP-078 evidence](../integration/zero-process-lifecycle/kernel-probe/results/cp078-namespace-clone3-20261221/README.md). CP-077 additionally proves 3/3 broker startups from a persisted GUARDIAN_LOST generation: fresh owner proof closes generation 1 and arms generation 2 at journal sequence 8. See [CP-077 guest evidence](../zero-core/tests/results/cp077-terminal-loss-recovery-20261221/final/README.md).
@@ -87,3 +87,16 @@ The owner then must receive exactly one authenticated OK state=GATED frame and a
 Fresh Oracle Linux 7.0.0-1017 AArch64 QEMU TCG pipeline matrix: PASS 3/3. Expanded runner compatibility regressions pass 1/1 each for default signed UNLOCK/close, CP083 delivered receipt, CP084 abandoned receipt and CP085 partial receipt. Full Zero build, portable suite, native lifecycle suite, source-custody checks through CP086, exact 36-command BPF UAPI enum and evidence SHA256SUMS passed. Evidence: zero-core/tests/results/cp086-lock-pipelined-command-close-20261222/.
 
 **Boundary:** this proves the tested single-channel pipeline ordering only. Concurrent clients, cross-connection sequencing, arbitrary receive-queue pressure, other partial-frame cut points, transport flush/ack ambiguity, FIN/RST/half-close, LOCK-before-acceptance, replay/reconnect, process crashes, power loss, provider anti-rollback, native hardware/KVM/Firecracker/jailer and independent kernel/BPF/LSM review remain open. ZH-015 and overall Zero Horizon release remain PARTIAL.
+
+
+## ZH-CP-087 — stale BPF pin namespace recovery denial — 2026-12-22
+
+- Production arcum_seal_init() claims the bpffs namespace exclusively before BTF loading or BPF object creation. Existing directories, pins, symlinks and concurrent initialization attempts fail closed with EEXIST; no old object is adopted or removed.
+- Disposable QEMU guest uses a dedicated kernel command-line token, root identity and PID-1 parent guard.
+- Three fresh Oracle Linux 7.0.0-1017 AArch64 QEMU TCG boots passed. Each creates a real seeded BPF map pin under the stale namespace, observes initialization denial, reopens the pin and verifies the map value is unchanged, then confirms an empty existing namespace is also denied.
+- make -j2 all test-portable, native zero-process-lifecycle tests, source-custody checker, exact 36-command BPF UAPI enum and runner/Python syntax checks passed.
+- Evidence and SHA256SUMS: ../zero-core/tests/results/cp087-stale-bpf-pin-recovery-20261222/.
+- Limits: no real reboot reconstruction, persistent bpffs, BPF map/link restoration, Guardian restart, provider anti-rollback, physical power-loss, native hardware/KVM/Firecracker/jailer, x86-64 CP087 guest or independent kernel/BPF/LSM review.
+- Verdict: VALIDATED for this stale-namespace refusal slice only. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+See [ZH-CP-087 history](history/ZH-CP-087-2026-12-22.md), [CP-087 implementation contract](../zero-core/docs/CP087-STALE-BPF-PIN-RECOVERY-DENIAL.md), and [CP-087 guest evidence](../zero-core/tests/results/cp087-stale-bpf-pin-recovery-20261222/README.md).
