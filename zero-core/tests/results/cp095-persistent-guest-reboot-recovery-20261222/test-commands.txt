@@ -1,0 +1,14 @@
+E2E_REBOOT_CYCLE=1 E2E_RUNS=3 zero-core/scripts/run-broker-owner-e2e-guest.sh \
+  /tmp/zh029-production-bpf-command/Image \
+  /data/gpt-zero/zero-horizon-cp073/zero-core/tests/results/cp073-signal-accepted-inflight-20261221/final-qualified/guardian-primary-crash-after-signal-run-1/root \
+  /tmp/cp095-persistent-reboot-recovery-3x
+
+make -C zero-core -j2 all test-portable
+make -C integration/zero-process-lifecycle clean test
+for i in 1..10: integration/zero-process-lifecycle/build/test-lifecycle
+python3 integration/zero-process-lifecycle/kernel-probe/check_bpf_command_enum.py --source integration/zero-process-lifecycle/kernel-probe/task_storage_spawn_probe.c
+python3 -m py_compile zero-core/scripts/check-bpf-command-custody.py
+python3 zero-core/scripts/check-bpf-command-custody.py
+sh -n zero-core/scripts/run-broker-owner-e2e-guest.sh
+sh -n zero-core/scripts/run-production-bpf-guest.sh
+components/mini-horizon: sh ci/check.sh

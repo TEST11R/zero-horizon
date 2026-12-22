@@ -1,0 +1,4 @@
+20de904f588fd04336246400ef0374e45f0002133ac1f26ce001b576a5852bfb  zero-core/scripts/run-broker-owner-e2e-guest.sh
+4d7da50c206d2f718455e440ccc0227d73b668e2c6dd69ffdc3868f9695f6ee7  zero-core/scripts/check-bpf-command-custody.py
+ee505c38d6bb2a495031da2e89799c77b14415378f3fc0ae48c903dcc1c3567a  zero-core/src/broker.c
+8f651ab912f4b12d89a482f92ee8399084da937687444ec351818a227d96f35c  zero-core/src/seal_recovery.c

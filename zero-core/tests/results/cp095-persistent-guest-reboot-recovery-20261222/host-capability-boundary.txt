@@ -1,0 +1,10 @@
+Host: era
+Kernel: Linux 7.0.0-1017-oracle, AArch64
+/dev/kvm: absent
+/dev/tpm0: absent
+/dev/tpmrm0: absent
+/sys/kernel/security/tpm0: absent
+/dev/vhost-vsock: present
+CPU architecture: ARM64; no vmx/svm host flags
+Guest execution used QEMU TCG software emulation, not KVM acceleration.
+Hardware TPM-backed monotonic counter qualification is unavailable on this host.

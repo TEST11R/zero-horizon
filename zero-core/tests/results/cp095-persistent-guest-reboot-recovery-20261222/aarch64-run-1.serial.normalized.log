@@ -1,0 +1,738 @@
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd083]
+[    0.000000] Linux version 7.0.0-1017-oracle (buildd@bos03-arm64-022) (aarch64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #21~24.04.1-Ubuntu SMP PREEMPT Mon Nov 16 17:28:05 UTC 2026 (Ubuntu 7.0.0-1017.21~24.04.1-oracle 7.0.14)
+[    0.000000] KASLR enabled
+[    0.000000] random: crng init done
+[    0.000000] Machine model: linux,dummy-virt
+[    0.000000] earlycon: pl11 at MMIO 0x0000000009000000 (options '')
+[    0.000000] printk: legacy bootconsole [pl11] enabled
+[    0.000000] efi: UEFI not found.
+[    0.000000] OF: reserved mem: Reserved memory: No reserved-memory node in the DT
+[    0.000000] NUMA: Faking a node at [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] NODE_DATA(0) allocated [mem 0x7fe02fc0-0x7fe08b7f]
+[    0.000000] cma: Reserved 32 MiB at 0x000000007de00000
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.1 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: Trusted OS migration not required
+[    0.000000] psci: SMC Calling Convention v1.0
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000]   DMA32    empty
+[    0.000000]   Normal   empty
+[    0.000000]   Device   empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] percpu: Embedded 57 pages/cpu s110488 r8192 d114792 u233472
+[    0.000000] Detected PIPT I-cache on CPU0
+[    0.000000] CPU features: detected: GICv3 CPU interface
+[    0.000000] CPU features: detected: Spectre-v2
+[    0.000000] CPU features: detected: Spectre-v3a
+[    0.000000] CPU features: detected: Spectre-v4
+[    0.000000] CPU features: detected: Spectre-BHB
+[    0.000000] CPU features: kernel page table isolation forced ON by KASLR
+[    0.000000] CPU features: detected: Kernel page table isolation (KPTI)
+[    0.000000] CPU features: detected: ARM erratum 1742098
+[    0.000000] CPU features: detected: ARM errata 1165522, 1319367, or 1530923
+[    0.000000] alternatives: applying boot alternatives
+[    0.000000] Kernel command line: console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1
+[    0.000000] printk: log buffer data + meta data: 262144 + 1114112 = 1376256 bytes
+[    0.000000] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size adjusted to 1MB
+[    0.000000] software IO TLB: area num 2.
+[    0.000000] software IO TLB: mapped [mem 0x000000007ca80000-0x000000007cb80000] (1MB)
+[    0.000000] Fallback order for Node 0: 0
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 262144
+[    0.000000] Policy zone: DMA
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:on, heap free:off
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    0.000000] ftrace: allocating 70813 entries in 278 pages
+[    0.000000] ftrace: allocated 278 pages with 4 groups
+[    0.000000] rcu: Hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=512 to nr_cpu_ids=2.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Rude variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+[    0.000000] RCU Tasks: Setting shift to 1 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=2.
+[    0.000000] RCU Tasks Rude: Setting shift to 1 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=2.
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] GICv3: 256 SPIs implemented
+[    0.000000] GICv3: 0 Extended SPIs implemented
+[    0.000000] Root IRQ handler: gic_handle_irq
+[    0.000000] GICv3: GICv3 features: 16 PPIs
+[    0.000000] GICv3: GICD_CTLR.DS=1, SCR_EL3.FIQ=0
+[    0.000000] GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000
+[    0.000000] ITS [mem 0x08080000-0x0809ffff]
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Devices @462f0000 (indirect, esz 8, psz 64K, shr 1)
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Interrupt Collections @46300000 (flat, esz 8, psz 64K, shr 1)
+[    0.000000] GICv3: using LPI property table @0x0000000046310000
+[    0.000000] GICv3: CPU0: using allocated LPI pending table @0x0000000046320000
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1911260446275000 ns
+[    0.000000] arch_timer: cp15 timer running at 62.50MHz (virt).
+[    0.000000] clocksource: arch_sys_counter: mask: 0x1ffffffffffffff max_cycles: 0x1cd42e208c, max_idle_ns: 881590405314 ns
+[    0.000148] sched_clock: 57 bits at 63MHz, resolution 16ns, wraps every 4398046511096ns
+[    0.044977] Console: colour dummy device 80x25
+[    0.052019] Calibrating delay loop (skipped), value calculated using timer frequency.. 125.00 BogoMIPS (lpj=62500)
+[    0.053221] pid_max: default: 32768 minimum: 301
+[    0.061260] landlock: Up and running.
+[    0.061757] Yama: becoming mindful.
+[    0.073785] AppArmor: AppArmor initialized
+[    0.074276] AppArmor: AppArmor secmark mediation reserved: ready to be enabled
+[    0.077346] LSM support for eBPF active
+[    0.094422] Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.095688] Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.135793] VFS: Finished mounting rootfs on nullfs
+[    0.243272] rcu: Hierarchical SRCU implementation.
+[    0.244267] rcu: 	Max phase no-delay instances is 400.
+[    0.249008] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    0.262563] fsl-mc MSI: its@8080000 domain created
+[    0.267174] EFI services will not be available.
+[    0.276073] smp: Bringing up secondary CPUs ...
+[    0.305158] Detected PIPT I-cache on CPU1
+[    0.306962] GICv3: CPU1: found redistributor 1 region 0:0x00000000080c0000
+[    0.307322] GICv3: CPU1: using allocated LPI pending table @0x0000000046330000
+[    0.308056] CPU1: Booted secondary processor 0x0000000001 [0x410fd083]
+[    0.321921] smp: Brought up 1 node, 2 CPUs
+[    0.324558] SMP: Total of 2 processors activated.
+[    0.325070] CPU: All CPU(s) started at EL1
+[    0.326637] CPU features: detected: 32-bit EL0 Support
+[    0.327267] CPU features: detected: 32-bit EL1 Support
+[    0.327767] CPU features: detected: CRC32 instructions
+[    0.328700] CPU features: detected: PMUv3
+[    0.362794] alternatives: applying system-wide alternatives
+[    0.384418] CPU features: emulated: Privileged Access Never (PAN) using TTBR0_EL1 switching
+[    0.443338] Memory: 760008K/1048576K available (26240K kernel code, 6282K rwdata, 19700K rodata, 15232K init, 1303K bss, 248212K reserved, 32768K cma-reserved)
+[    0.568660] devtmpfs: initialized
+[    0.709540] posixtimers hash table entries: 1024 (order: 2, 16384 bytes, linear)
+[    0.711337] futex hash table entries: 512 (32768 bytes on 1 NUMA nodes, total 32 KiB, linear).
+[    0.722790] 2G module region forced by RANDOMIZE_MODULE_REGION_FULL
+[    0.723302] 0 pages in range for non-PLT usage
+[    0.723684] 507040 pages in range for PLT usage
+[    0.761337] DMI not present or invalid.
+[    0.817464] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.861641] DMA: preallocated 128 KiB GFP_KERNEL|GFP_DMA pool for atomic allocations
+[    0.863199] audit: initializing netlink subsys (disabled)
+[    0.874983] audit: type=2000 audit(0.549:1): state=initialized audit_enabled=0 res=1
+[    0.899152] thermal_sys: Registered thermal governor 'fair_share'
+[    0.899284] thermal_sys: Registered thermal governor 'bang_bang'
+[    0.899843] thermal_sys: Registered thermal governor 'step_wise'
+[    0.900179] thermal_sys: Registered thermal governor 'user_space'
+[    0.900649] thermal_sys: Registered thermal governor 'power_allocator'
+[    0.907786] cpuidle: using governor ladder
+[    0.910565] cpuidle: using governor menu
+[    0.914262] hw-breakpoint: found 6 breakpoint and 4 watchpoint registers.
+[    0.917564] ASID allocator initialised with 32768 entries
+[    0.931313] Serial: AMBA PL011 UART driver
+[    1.066857] 9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 13, base_baud = 0) is a PL011 rev1
+[    1.075127] printk: console [ttyAMA0] enabled
+[    1.075127] printk: console [ttyAMA0] enabled
+[    1.078561] printk: legacy bootconsole [pl11] disabled
+[    1.078561] printk: legacy bootconsole [pl11] disabled
+[    1.212237] HugeTLB: registered 1.00 GiB page size, pre-allocated 0 pages
+[    1.212556] HugeTLB: 0 KiB vmemmap can be freed for a 1.00 GiB page
+[    1.212634] HugeTLB: registered 32.0 MiB page size, pre-allocated 0 pages
+[    1.212646] HugeTLB: 0 KiB vmemmap can be freed for a 32.0 MiB page
+[    1.212661] HugeTLB: registered 2.00 MiB page size, pre-allocated 0 pages
+[    1.212671] HugeTLB: 0 KiB vmemmap can be freed for a 2.00 MiB page
+[    1.212687] HugeTLB: registered 64.0 KiB page size, pre-allocated 0 pages
+[    1.212696] HugeTLB: 0 KiB vmemmap can be freed for a 64.0 KiB page
+[    1.318458] ACPI: Interpreter disabled.
+[    1.342153] iommu: Default domain type: Translated
+[    1.342260] iommu: DMA domain TLB invalidation policy: strict mode
+[    1.366662] SCSI subsystem initialized
+[    1.381083] usbcore: registered new interface driver usbfs
+[    1.383358] usbcore: registered new interface driver hub
+[    1.386077] usbcore: registered new device driver usb
+[    1.390624] pps_core: LinuxPPS API ver. 1 registered
+[    1.390663] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    1.390787] PTP clock support registered
+[    1.407145] EDAC MC: Ver: 3.0.0
+[    1.417871] scmi_core: SCMI protocol bus registered
+[    1.487234] NetLabel: Initializing
+[    1.487301] NetLabel:  domain hash size = 128
+[    1.487324] NetLabel:  protocols = UNLABELED CIPSOv4 CALIPSO
+[    1.494333] NetLabel:  unlabeled traffic allowed by default
+[    1.503077] mctp: management component transport protocol core
+[    1.503143] NET: Registered PF_MCTP protocol family
+[    1.513310] vgaarb: loaded
+[    1.540270] clocksource: Switched to clocksource arch_sys_counter
+[    1.578047] VFS: Disk quotas dquot_6.6.0
+[    1.578457] VFS: Dquot-cache hash table entries: 512 (order 0, 4096 bytes)
+[    1.612718] AppArmor: AppArmor Filesystem Enabled
+[    1.616069] pnp: PnP ACPI: disabled
+[    1.736191] NET: Registered PF_INET protocol family
+[    1.741300] IP idents hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    2.041793] tcp_listen_portaddr_hash hash table entries: 512 (order: 1, 8192 bytes, linear)
+[    2.042168] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    2.042383] TCP established hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    2.043174] TCP bind hash table entries: 8192 (order: 6, 262144 bytes, linear)
+[    2.043640] TCP: Hash tables configured (established 8192 bind 8192)
+[    2.055257] MPTCP token hash table entries: 1024 (order: 3, 24576 bytes, linear)
+[    2.059601] UDP hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    2.060195] UDP-Lite hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    2.069232] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    2.073673] NET: Registered PF_XDP protocol family
+[    2.074471] PCI: CLS 0 bytes, default 64
+[    2.085679] kvm [1]: HYP mode not available
+[    2.101230] Trying to unpack rootfs image as initramfs...
+[    2.144774] Initialise system trusted keyrings
+[    2.158672] Key type blacklist registered
+[    2.165695] workingset: timestamp_bits=40 max_order=18 bucket_order=0
+[    2.192497] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[    2.198271] fuse: init (API version 7.45)
+[    2.216691] integrity: Platform Keyring initialized
+[    2.221425] integrity: Machine keyring initialized
+[    2.432288] Key type asymmetric registered
+[    2.432556] Asymmetric key parser 'x509' registered
+[    2.434611] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 241)
+[    2.442625] io scheduler mq-deadline registered
+[    2.558669] pl061_gpio 9030000.pl061: PL061 GPIO chip registered
+[    2.571786] ledtrig-cpu: registered to indicate activity on CPUs
+[    2.589458] pci-host-generic 4010000000.pcie: host bridge /pcie@10000000 ranges:
+[    2.595788] pci-host-generic 4010000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
+[    2.602141] pci-host-generic 4010000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
+[    2.602268] pci-host-generic 4010000000.pcie:      MEM 0x8000000000..0xffffffffff -> 0x8000000000
+[    2.612765] pci-host-generic 4010000000.pcie: Memory resource size exceeds max for 32 bits
+[    2.617251] pci-host-generic 4010000000.pcie: ECAM at [mem 0x4010000000-0x401fffffff] for [bus 00-ff]
+[    2.629370] pci-host-generic 4010000000.pcie: PCI host bridge to bus 0000:00
+[    2.630087] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    2.630267] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
+[    2.630349] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
+[    2.630369] pci_bus 0000:00: root bus resource [mem 0x8000000000-0xffffffffff]
+[    2.649126] pci 0000:00:00.0: [1b36:0008] type 00 class 0x060000 conventional PCI endpoint
+[    2.679613] pci 0000:00:01.0: [1af4:1000] type 00 class 0x020000 conventional PCI endpoint
+[    2.684645] pci 0000:00:01.0: BAR 0 [io  0x0000-0x001f]
+[    2.687679] pci 0000:00:01.0: BAR 1 [mem 0x00000000-0x00000fff]
+[    2.687801] pci 0000:00:01.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+[    2.692759] pci 0000:00:01.0: ROM [mem 0x00000000-0x0007ffff pref]
+[    2.706711] pci 0000:00:01.0: ROM [mem 0x10000000-0x1007ffff pref]: assigned
+[    2.708450] pci 0000:00:01.0: BAR 4 [mem 0x8000000000-0x8000003fff 64bit pref]: assigned
+[    2.719330] pci 0000:00:01.0: BAR 1 [mem 0x10080000-0x10080fff]: assigned
+[    2.719498] pci 0000:00:01.0: BAR 0 [io  0x1000-0x101f]: assigned
+[    2.723779] pci_bus 0000:00: resource 4 [io  0x0000-0xffff]
+[    2.723981] pci_bus 0000:00: resource 5 [mem 0x10000000-0x3efeffff]
+[    2.724012] pci_bus 0000:00: resource 6 [mem 0x8000000000-0xffffffffff]
+[    2.803834] Freeing initrd memory: 5104K
+[    2.924523] virtio-pci 0000:00:01.0: enabling device (0000 -> 0003)
+[    2.959073] Serial: 8250/16550 driver, 32 ports, IRQ sharing enabled
+[    3.057270] hrtimer: interrupt took 26656832 ns
+[    3.139417] msm_serial: driver initialized
+[    3.141690] SuperH (H)SCI(F) driver initialized
+[    3.222141] loop: module loaded
+[    3.224990] virtio_blk virtio0: 1/0/0 default/read/poll queues
+[    3.236553] virtio_blk virtio0: [vda] 262144 512-byte logical blocks (134 MB/128 MiB)
+[    3.313284] tun: Universal TUN/TAP device driver, 1.6
+[    3.358649] PPP generic driver version 2.4.2
+[    3.370099] mousedev: PS/2 mouse device common for all mice
+[    3.381685] i2c_dev: i2c /dev entries driver
+[    3.392638] device-mapper: core: CONFIG_IMA_DISABLE_HTABLE is disabled. Duplicate IMA measurements will not be recorded in the IMA log.
+[    3.394154] device-mapper: uevent: version 1.0.3
+[    3.398201] device-mapper: ioctl: 4.50.0-ioctl (2025-04-28) initialised: dm-devel@lists.linux.dev
+[    3.446137] hw perfevents: enabled with armv8_pmuv3 PMU driver, 7 (0,8000003f) counters available
+[    3.451965] watchdog: NMI not fully supported
+[    3.452044] watchdog: Hard watchdog permanently disabled
+[    3.461244] drop_monitor: Initializing network drop monitor service
+[    3.465782] NET: Registered PF_INET6 protocol family
+[    3.499879] Segment Routing with IPv6
+[    3.500513] In-situ OAM (IOAM) with IPv6
+[    3.503162] NET: Registered PF_PACKET protocol family
+[    3.507035] Key type dns_resolver registered
+[    3.678885] registered taskstats version 1
+[    3.692752] Loading compiled-in X.509 certificates
+[    3.778377] Loaded X.509 cert 'Build time autogenerated kernel key: beab7b48f2703bafdf6f922081c283e7ff0cb5db'
+[    3.791015] Loaded X.509 cert 'Canonical Ltd. Live Patch Signing 2025 Kmod: d541cef61dc7e793b7eb7e899970a2eef0b5dc8c'
+[    3.796594] Loaded X.509 cert 'Canonical Ltd. Live Patch Signing: 14df34d1a87cf37625abec039ef2bf521249b969'
+[    3.808653] Loaded X.509 cert 'Canonical Ltd. Kernel Module Signing 2025 Kmod: 4627603d2357a2a3f81006370894c221175893e9'
+[    3.818029] Loaded X.509 cert 'Canonical Ltd. Kernel Module Signing: 88f752e560a1e0737e31163a466ad7b70a850c19'
+[    3.818186] blacklist: Loading compiled-in revocation X.509 certificates
+[    3.828769] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing: 61482aa2830d0ab2ad5af10b7250da9033ddcef0'
+[    3.854734] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2017): 242ade75ac4a15e50d50c84b0d45ff3eae707a03'
+[    3.859655] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (ESM 2018): 365188c1d374d6b07c3c8f240f8ef722433d6a8b'
+[    3.860246] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2019): c0746fd6c5da3ae827864651ad66ae47fe24b3e8'
+[    3.862762] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v1): a8d54bbb3825cfb94fa13c9f8a594a195c107b8d'
+[    3.863214] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v2): 4cf046892d6fd3c9a5b03f98d845f90851dc6a8c'
+[    3.863442] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v3): 100437bb6de6e469b581e61cd66bce3ef4ed53af'
+[    3.863746] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (Ubuntu Core 2019): c1d57b8f6b743f23ee41f4f7ee292f06eecadfb9'
+[    3.984556] Demotion targets for Node 0: null
+[    3.987779] Key type .fscrypt registered
+[    3.988262] Key type fscrypt-provisioning registered
+[    3.994223] Key type big_key registered
+[    4.075772] Key type encrypted registered
+[    4.076705] AppArmor: AppArmor sha256 policy hashing enabled
+[    4.082272] ima: No TPM chip found, activating TPM-bypass!
+[    4.082544] Loading compiled-in module X.509 certificates
+[    4.089506] Loaded X.509 cert 'Build time autogenerated kernel key: beab7b48f2703bafdf6f922081c283e7ff0cb5db'
+[    4.089724] ima: Allocated hash algorithm: sha256
+[    4.105364] ima: No architecture policies found
+[    4.108541] evm: Initialising EVM extended attributes:
+[    4.108649] evm: security.selinux
+[    4.108755] evm: security.SMACK64
+[    4.108770] evm: security.SMACK64EXEC
+[    4.108782] evm: security.SMACK64TRANSMUTE
+[    4.108793] evm: security.SMACK64MMAP
+[    4.108802] evm: security.apparmor
+[    4.109975] evm: security.ima
+[    4.110002] evm: security.capability
+[    4.110040] evm: HMAC attrs: 0x1
+[    4.155783] clk: Disabling unused clocks
+[    4.157157] PM: genpd: Disabling unused power domains
+[    4.306651] Freeing unused kernel memory: 15232K
+[    4.402268] Checked W+X mappings: passed, no W+X pages found
+[    4.403265] Run /init as init process
+[    5.116498] EXT4-fs (vda): mounted filesystem 24b5b643-82b7-4a58-9595-b8b344f1a24b r/w with ordered data mode. Quota mode: none.
+CP095_PERSISTENT_GUEST_BOOT=1
+CP095_PHASE1_INITIAL_OWNER_ARM_AND_DUAL_GUARDIAN_LOSS
+[ZH038] actual production broker/owner recovery e2e start
+[ZH037] lsm=lockdown,capability,landlock,yama,apparmor,bpf,ima,evm
+[ZH037] apparmor=present
+OK owner=/arcum/owner
+OK volume=/vol/arcum.vol
+CP095_OWNER_MATERIAL ed=65 x=65 edpub=65 vol=4096
+/arcum/owner:
+total 16
+-rw-------    1 0        0               65 Jan  1 00:00 ed25519.priv
+-rw-------    1 0        0               65 Jan  1 00:00 ed25519.pub
+-rw-------    1 0        0               65 Jan  1 00:00 x25519.priv
+-rw-------    1 0        0               65 Jan  1 00:00 x25519.pub
+
+/run/arcum:
+total 24
+-rw-r--r--    1 0        0               64 Jan  1 00:00 broker-identity.pub
+-rw-r--r--    1 0        0               64 Jan  1 00:00 broker-measurement.hex
+-rw-------    1 0        0                0 Jan  1 00:00 broker.lock
+-rw-------    1 0        0                4 Jan  1 00:00 broker.pid
+srw-------    1 0        0                0 Jan  1 00:00 broker.sock
+-rw-r--r--    1 0        0              377 Jan  1 00:00 daemon.log
+-rw-------    1 0        0               32 Jan  1 00:00 seal-recovery.log
+-rw-------    1 0        0              101 Jan  1 00:00 state
+-rw-------    1 0        0                0 Jan  1 00:00 wiped
+
+/vol:
+total 4
+-rw-------    1 0        0             4096 Jan  1 00:00 arcum.vol
+[ZH075] holding authenticated owner channel while broker runs a protected child
+[   10.784655] audit: type=1400 audit(10.170:2): apparmor="STATUS" operation="profile_load" profile="unconfined" name="arcum-broker" pid=113 comm="apparmor_parser"
+[ZH075] owner_client=117 protected_workload=134
+OK state=KEY_HELD
+PASS same-session authenticated PUT/GET round-trip after KEY_HELD
+ZH075_OWNER_CHANNEL_HELD
+state=HALTED
+profile=production
+seal=sealed
+seccomp=denylist
+key_held=0
+claim=sealed-required
+ZH075_BROKER_EMERGENCY_REAPER_PASS
+arcum: TEST-ONLY production e2e: bypassing nested KVM/Firecracker/jailer; secretmem, BPF LSM, BTF, AppArmor and Landlock verified
+arcum-broker: TEST-ONLY measured-exec manifest bypass (initramfs has no fs-verity fixture)
+arcum-broker: enrolled public identity (private key is secretmem-only)
+arcum-broker: recovery journal state=0 generation=0 sequence=0; session generation=1
+arcum-apparmor: profile loaded via apparmor_parser
+arcum-seal: task_struct identity offsets pid=1872 tgid=1876 start_time=2216 bytes
+arcum-seal: btf ptrace=109653 kill=109729 attach_type=27
+arcum-seal: BPF hooks loaded and pinned (18 links)
+arcum-seal: group generation synchronized before enrollment: 1
+arcum-seal: protected group member pid=101 members=1
+arcum-broker: listening /run/arcum/broker.sock profile=production seal=unsealed
+arcum-seal: owner lease authorized supervisor pid=101 generation=1
+arcum-seal: arm64 pidfd and signal-0 blindfold installed
+arcum-seal: arm64 pidfd and signal-0 blindfold installed
+arcum-seal: registered Guardian slot=1 pid=131 generation=1
+arcum-seal: registered Guardian slot=2 pid=132 generation=1
+arcum-broker: two Guardians registered and attached before ARM generation=1
+arcum-apparmor: enforcing profile verified: arcum-broker (enforce)
+
+arcum-guardian: test-only dual-loss self-exit armed
+arcum-apparmor: enforcing profile verified: arcum-broker (enforce)
+
+arcum-guardian: test-only dual-loss self-exit armed
+arcum-seal: arm64 revoked 0 foreign bpf-link fd(s)
+arcum-seal: arm64 blindfolded 3 existing task(s)
+arcum-seal: arm64 pidfd and signal-0 blindfold installed
+arcum-seal: SEALED — LSM links active; map state frozen
+arcum-apparmor: enforcing profile verified: arcum-broker (enforce)
+
+arcum-landlock: filesystem restricted to runtime, volume inode and read-only policy
+arcum-broker: recovery journal ARMED generation=1 sequence=3 readback=verified
+arcum-broker: owner lease accepted pid_tgid=433791696997 generation=1; BPF/AppArmor/Landlock/seccomp armed
+ZH075_PROTECTED_WORKLOAD_PID=134
+arcum-broker: both Guardian pidfds exited; activating broker owner-thread emergency reaper
+arcum-broker: durable Guardian-loss journal state=5 generation=1 sequence=4 readback=verified
+arcum-broker: owner session lease revoked on channel close generation=1
+arcum-broker: protected-group revoke begin reason=both-guardians-lost immediate=1 generation=1
+arcum-seal: task-reaper pass=0 read=0 errno=130
+arcum-seal: task-admission-drain closed=1 in_flight=0
+arcum-seal: task-reaper pass=1 read=0 errno=130
+arcum-seal: bounded task index scanned=258 storage=2 group=2 role=2 lifecycle=2 revoked=1 identity=2 matched=1 signaled=1 failed=0\narcum-seal: revoked group scan matched=1 sent-SIGKILL=1 failed=0\narcum-broker: protected-group revoke reason=both-guardians-lost matched=1 signaled=1 failed=0 self=1
+arcum-broker: dual-Guardian emergency revoke complete; halting broker
+arcum-broker: halt both-guardians-lost-emergency-reaper-complete
+CP095_REBOOT_GATE reboot_cycle=1 count=1
+CP095_FIRST_BOOT_OWNER_AND_VOLUME_DIGESTS_PERSISTED
+CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS
+[   36.989717] reboot: Restarting system
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd083]
+[    0.000000] Linux version 7.0.0-1017-oracle (buildd@bos03-arm64-022) (aarch64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #21~24.04.1-Ubuntu SMP PREEMPT Mon Nov 16 17:28:05 UTC 2026 (Ubuntu 7.0.0-1017.21~24.04.1-oracle 7.0.14)
+[    0.000000] KASLR enabled
+[    0.000000] random: crng init done
+[    0.000000] Machine model: linux,dummy-virt
+[    0.000000] earlycon: pl11 at MMIO 0x0000000009000000 (options '')
+[    0.000000] printk: legacy bootconsole [pl11] enabled
+[    0.000000] efi: UEFI not found.
+[    0.000000] OF: reserved mem: Reserved memory: No reserved-memory node in the DT
+[    0.000000] NUMA: Faking a node at [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] NODE_DATA(0) allocated [mem 0x7fe02fc0-0x7fe08b7f]
+[    0.000000] cma: Reserved 32 MiB at 0x000000007de00000
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.1 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: Trusted OS migration not required
+[    0.000000] psci: SMC Calling Convention v1.0
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000]   DMA32    empty
+[    0.000000]   Normal   empty
+[    0.000000]   Device   empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000040000000-0x000000007fffffff]
+[    0.000000] percpu: Embedded 57 pages/cpu s110488 r8192 d114792 u233472
+[    0.000000] Detected PIPT I-cache on CPU0
+[    0.000000] CPU features: detected: GICv3 CPU interface
+[    0.000000] CPU features: detected: Spectre-v2
+[    0.000000] CPU features: detected: Spectre-v3a
+[    0.000000] CPU features: detected: Spectre-v4
+[    0.000000] CPU features: detected: Spectre-BHB
+[    0.000000] CPU features: kernel page table isolation forced ON by KASLR
+[    0.000000] CPU features: detected: Kernel page table isolation (KPTI)
+[    0.000000] CPU features: detected: ARM erratum 1742098
+[    0.000000] CPU features: detected: ARM errata 1165522, 1319367, or 1530923
+[    0.000000] alternatives: applying boot alternatives
+[    0.000000] Kernel command line: console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1
+[    0.000000] printk: log buffer data + meta data: 262144 + 1114112 = 1376256 bytes
+[    0.000000] Dentry cache hash table entries: 131072 (order: 8, 1048576 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size adjusted to 1MB
+[    0.000000] software IO TLB: area num 2.
+[    0.000000] software IO TLB: mapped [mem 0x000000007ca80000-0x000000007cb80000] (1MB)
+[    0.000000] Fallback order for Node 0: 0
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 262144
+[    0.000000] Policy zone: DMA
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:on, heap free:off
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=2, Nodes=1
+[    0.000000] ftrace: allocating 70813 entries in 278 pages
+[    0.000000] ftrace: allocated 278 pages with 4 groups
+[    0.000000] rcu: Hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU restricting CPUs from NR_CPUS=512 to nr_cpu_ids=2.
+[    0.000000] 	Trampoline variant of Tasks RCU enabled.
+[    0.000000] 	Rude variant of Tasks RCU enabled.
+[    0.000000] 	Tracing variant of Tasks RCU enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 100 jiffies.
+[    0.000000] rcu: Adjusting geometry for rcu_fanout_leaf=16, nr_cpu_ids=2
+[    0.000000] RCU Tasks: Setting shift to 1 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=2.
+[    0.000000] RCU Tasks Rude: Setting shift to 1 and lim to 1 rcu_task_cb_adjust=1 rcu_task_cpu_ids=2.
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] GICv3: 256 SPIs implemented
+[    0.000000] GICv3: 0 Extended SPIs implemented
+[    0.000000] Root IRQ handler: gic_handle_irq
+[    0.000000] GICv3: GICv3 features: 16 PPIs
+[    0.000000] GICv3: GICD_CTLR.DS=1, SCR_EL3.FIQ=0
+[    0.000000] GICv3: CPU0: found redistributor 0 region 0:0x00000000080a0000
+[    0.000000] ITS [mem 0x08080000-0x0809ffff]
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Devices @462f0000 (indirect, esz 8, psz 64K, shr 1)
+[    0.000000] ITS@0x0000000008080000: allocated 8192 Interrupt Collections @46300000 (flat, esz 8, psz 64K, shr 1)
+[    0.000000] GICv3: using LPI property table @0x0000000046310000
+[    0.000000] GICv3: CPU0: using allocated LPI pending table @0x0000000046320000
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1911260446275000 ns
+[    0.000000] arch_timer: cp15 timer running at 62.50MHz (virt).
+[    0.000000] clocksource: arch_sys_counter: mask: 0x1ffffffffffffff max_cycles: 0x1cd42e208c, max_idle_ns: 881590405314 ns
+[    0.000170] sched_clock: 57 bits at 63MHz, resolution 16ns, wraps every 4398046511096ns
+[    0.027955] Console: colour dummy device 80x25
+[    0.038505] Calibrating delay loop (skipped), value calculated using timer frequency.. 125.00 BogoMIPS (lpj=62500)
+[    0.040023] pid_max: default: 32768 minimum: 301
+[    0.051914] landlock: Up and running.
+[    0.052364] Yama: becoming mindful.
+[    0.064080] AppArmor: AppArmor initialized
+[    0.064562] AppArmor: AppArmor secmark mediation reserved: ready to be enabled
+[    0.072228] LSM support for eBPF active
+[    0.085467] Mount-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.086313] Mountpoint-cache hash table entries: 2048 (order: 2, 16384 bytes, linear)
+[    0.114121] VFS: Finished mounting rootfs on nullfs
+[    0.246367] rcu: Hierarchical SRCU implementation.
+[    0.247092] rcu: 	Max phase no-delay instances is 400.
+[    0.251891] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    0.266032] fsl-mc MSI: its@8080000 domain created
+[    0.270902] EFI services will not be available.
+[    0.280223] smp: Bringing up secondary CPUs ...
+[    0.300429] Detected PIPT I-cache on CPU1
+[    0.305762] GICv3: CPU1: found redistributor 1 region 0:0x00000000080c0000
+[    0.306164] GICv3: CPU1: using allocated LPI pending table @0x0000000046330000
+[    0.307014] CPU1: Booted secondary processor 0x0000000001 [0x410fd083]
+[    0.331104] smp: Brought up 1 node, 2 CPUs
+[    0.333644] SMP: Total of 2 processors activated.
+[    0.334184] CPU: All CPU(s) started at EL1
+[    0.335784] CPU features: detected: 32-bit EL0 Support
+[    0.336321] CPU features: detected: 32-bit EL1 Support
+[    0.336945] CPU features: detected: CRC32 instructions
+[    0.337998] CPU features: detected: PMUv3
+[    0.386981] alternatives: applying system-wide alternatives
+[    0.439661] CPU features: emulated: Privileged Access Never (PAN) using TTBR0_EL1 switching
+[    0.513483] Memory: 760012K/1048576K available (26240K kernel code, 6282K rwdata, 19700K rodata, 15232K init, 1303K bss, 248212K reserved, 32768K cma-reserved)
+[    0.610847] devtmpfs: initialized
+[    0.707257] posixtimers hash table entries: 1024 (order: 2, 16384 bytes, linear)
+[    0.708532] futex hash table entries: 512 (32768 bytes on 1 NUMA nodes, total 32 KiB, linear).
+[    0.718908] 2G module region forced by RANDOMIZE_MODULE_REGION_FULL
+[    0.719427] 0 pages in range for non-PLT usage
+[    0.719540] 507040 pages in range for PLT usage
+[    0.754005] DMI not present or invalid.
+[    0.850329] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.922357] DMA: preallocated 128 KiB GFP_KERNEL|GFP_DMA pool for atomic allocations
+[    0.928349] audit: initializing netlink subsys (disabled)
+[    0.937604] audit: type=2000 audit(0.547:1): state=initialized audit_enabled=0 res=1
+[    0.974269] thermal_sys: Registered thermal governor 'fair_share'
+[    0.974410] thermal_sys: Registered thermal governor 'bang_bang'
+[    0.974862] thermal_sys: Registered thermal governor 'step_wise'
+[    0.977110] thermal_sys: Registered thermal governor 'user_space'
+[    0.977455] thermal_sys: Registered thermal governor 'power_allocator'
+[    0.980112] cpuidle: using governor ladder
+[    0.984319] cpuidle: using governor menu
+[    0.989985] hw-breakpoint: found 6 breakpoint and 4 watchpoint registers.
+[    0.994414] ASID allocator initialised with 32768 entries
+[    1.017340] Serial: AMBA PL011 UART driver
+[    1.157861] 9000000.pl011: ttyAMA0 at MMIO 0x9000000 (irq = 13, base_baud = 0) is a PL011 rev1
+[    1.170513] printk: console [ttyAMA0] enabled
+[    1.170513] printk: console [ttyAMA0] enabled
+[    1.174003] printk: legacy bootconsole [pl11] disabled
+[    1.174003] printk: legacy bootconsole [pl11] disabled
+[    1.324114] HugeTLB: registered 1.00 GiB page size, pre-allocated 0 pages
+[    1.324388] HugeTLB: 0 KiB vmemmap can be freed for a 1.00 GiB page
+[    1.324459] HugeTLB: registered 32.0 MiB page size, pre-allocated 0 pages
+[    1.324470] HugeTLB: 0 KiB vmemmap can be freed for a 32.0 MiB page
+[    1.324486] HugeTLB: registered 2.00 MiB page size, pre-allocated 0 pages
+[    1.324496] HugeTLB: 0 KiB vmemmap can be freed for a 2.00 MiB page
+[    1.324511] HugeTLB: registered 64.0 KiB page size, pre-allocated 0 pages
+[    1.324521] HugeTLB: 0 KiB vmemmap can be freed for a 64.0 KiB page
+[    1.435072] ACPI: Interpreter disabled.
+[    1.452783] iommu: Default domain type: Translated
+[    1.452904] iommu: DMA domain TLB invalidation policy: strict mode
+[    1.481054] SCSI subsystem initialized
+[    1.496367] usbcore: registered new interface driver usbfs
+[    1.496907] usbcore: registered new interface driver hub
+[    1.497225] usbcore: registered new device driver usb
+[    1.505303] pps_core: LinuxPPS API ver. 1 registered
+[    1.505355] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    1.505486] PTP clock support registered
+[    1.519365] EDAC MC: Ver: 3.0.0
+[    1.525831] scmi_core: SCMI protocol bus registered
+[    1.604163] NetLabel: Initializing
+[    1.604230] NetLabel:  domain hash size = 128
+[    1.604253] NetLabel:  protocols = UNLABELED CIPSOv4 CALIPSO
+[    1.612666] NetLabel:  unlabeled traffic allowed by default
+[    1.621279] mctp: management component transport protocol core
+[    1.621346] NET: Registered PF_MCTP protocol family
+[    1.629141] vgaarb: loaded
+[    1.656154] clocksource: Switched to clocksource arch_sys_counter
+[    1.684453] VFS: Disk quotas dquot_6.6.0
+[    1.688180] VFS: Dquot-cache hash table entries: 512 (order 0, 4096 bytes)
+[    1.726491] AppArmor: AppArmor Filesystem Enabled
+[    1.732952] pnp: PnP ACPI: disabled
+[    1.875128] NET: Registered PF_INET protocol family
+[    1.880615] IP idents hash table entries: 16384 (order: 5, 131072 bytes, linear)
+[    2.176647] tcp_listen_portaddr_hash hash table entries: 512 (order: 1, 8192 bytes, linear)
+[    2.177150] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    2.177370] TCP established hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    2.178153] TCP bind hash table entries: 8192 (order: 6, 262144 bytes, linear)
+[    2.180264] TCP: Hash tables configured (established 8192 bind 8192)
+[    2.188248] MPTCP token hash table entries: 1024 (order: 3, 24576 bytes, linear)
+[    2.191272] UDP hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    2.192029] UDP-Lite hash table entries: 512 (order: 3, 32768 bytes, linear)
+[    2.203177] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    2.204430] NET: Registered PF_XDP protocol family
+[    2.208885] PCI: CLS 0 bytes, default 64
+[    2.225507] kvm [1]: HYP mode not available
+[    2.251990] Trying to unpack rootfs image as initramfs...
+[    2.280440] Initialise system trusted keyrings
+[    2.296571] Key type blacklist registered
+[    2.300406] workingset: timestamp_bits=40 max_order=18 bucket_order=0
+[    2.332715] squashfs: version 4.0 (2009/01/31) Phillip Lougher
+[    2.347328] fuse: init (API version 7.45)
+[    2.383612] integrity: Platform Keyring initialized
+[    2.386162] integrity: Machine keyring initialized
+[    2.647343] Key type asymmetric registered
+[    2.647563] Asymmetric key parser 'x509' registered
+[    2.653494] Block layer SCSI generic (bsg) driver version 0.4 loaded (major 241)
+[    2.658932] io scheduler mq-deadline registered
+[    2.795936] pl061_gpio 9030000.pl061: PL061 GPIO chip registered
+[    2.810472] ledtrig-cpu: registered to indicate activity on CPUs
+[    2.830285] pci-host-generic 4010000000.pcie: host bridge /pcie@10000000 ranges:
+[    2.833960] pci-host-generic 4010000000.pcie:       IO 0x003eff0000..0x003effffff -> 0x0000000000
+[    2.838402] pci-host-generic 4010000000.pcie:      MEM 0x0010000000..0x003efeffff -> 0x0010000000
+[    2.839714] pci-host-generic 4010000000.pcie:      MEM 0x8000000000..0xffffffffff -> 0x8000000000
+[    2.841733] pci-host-generic 4010000000.pcie: Memory resource size exceeds max for 32 bits
+[    2.845327] pci-host-generic 4010000000.pcie: ECAM at [mem 0x4010000000-0x401fffffff] for [bus 00-ff]
+[    2.856098] pci-host-generic 4010000000.pcie: PCI host bridge to bus 0000:00
+[    2.857140] pci_bus 0000:00: root bus resource [bus 00-ff]
+[    2.857445] pci_bus 0000:00: root bus resource [io  0x0000-0xffff]
+[    2.857540] pci_bus 0000:00: root bus resource [mem 0x10000000-0x3efeffff]
+[    2.857562] pci_bus 0000:00: root bus resource [mem 0x8000000000-0xffffffffff]
+[    2.864467] pci 0000:00:00.0: [1b36:0008] type 00 class 0x060000 conventional PCI endpoint
+[    2.898717] pci 0000:00:01.0: [1af4:1000] type 00 class 0x020000 conventional PCI endpoint
+[    2.902588] pci 0000:00:01.0: BAR 0 [io  0x0000-0x001f]
+[    2.903919] pci 0000:00:01.0: BAR 1 [mem 0x00000000-0x00000fff]
+[    2.904015] pci 0000:00:01.0: BAR 4 [mem 0x00000000-0x00003fff 64bit pref]
+[    2.904192] pci 0000:00:01.0: ROM [mem 0x00000000-0x0007ffff pref]
+[    2.922901] pci 0000:00:01.0: ROM [mem 0x10000000-0x1007ffff pref]: assigned
+[    2.923513] pci 0000:00:01.0: BAR 4 [mem 0x8000000000-0x8000003fff 64bit pref]: assigned
+[    2.924120] pci 0000:00:01.0: BAR 1 [mem 0x10080000-0x10080fff]: assigned
+[    2.924202] pci 0000:00:01.0: BAR 0 [io  0x1000-0x101f]: assigned
+[    2.926505] pci_bus 0000:00: resource 4 [io  0x0000-0xffff]
+[    2.926589] pci_bus 0000:00: resource 5 [mem 0x10000000-0x3efeffff]
+[    2.926612] pci_bus 0000:00: resource 6 [mem 0x8000000000-0xffffffffff]
+[    3.150191] virtio-pci 0000:00:01.0: enabling device (0000 -> 0003)
+[    3.183604] Serial: 8250/16550 driver, 32 ports, IRQ sharing enabled
+[    3.374266] msm_serial: driver initialized
+[    3.375915] SuperH (H)SCI(F) driver initialized
+[    3.524778] loop: module loaded
+[    3.533710] virtio_blk virtio0: 1/0/0 default/read/poll queues
+[    3.554737] virtio_blk virtio0: [vda] 262144 512-byte logical blocks (134 MB/128 MiB)
+[    3.712854] tun: Universal TUN/TAP device driver, 1.6
+[    3.816986] PPP generic driver version 2.4.2
+[    3.837868] mousedev: PS/2 mouse device common for all mice
+[    3.850282] i2c_dev: i2c /dev entries driver
+[    3.871241] device-mapper: core: CONFIG_IMA_DISABLE_HTABLE is disabled. Duplicate IMA measurements will not be recorded in the IMA log.
+[    3.871731] device-mapper: uevent: version 1.0.3
+[    3.877766] device-mapper: ioctl: 4.50.0-ioctl (2025-04-28) initialised: dm-devel@lists.linux.dev
+[    3.955283] hw perfevents: enabled with armv8_pmuv3 PMU driver, 7 (0,8000003f) counters available
+[    3.958331] watchdog: NMI not fully supported
+[    3.958393] watchdog: Hard watchdog permanently disabled
+[    3.972288] drop_monitor: Initializing network drop monitor service
+[    3.981388] NET: Registered PF_INET6 protocol family
+[    3.986975] Freeing initrd memory: 5104K
+[    4.020185] Segment Routing with IPv6
+[    4.021513] In-situ OAM (IOAM) with IPv6
+[    4.024312] NET: Registered PF_PACKET protocol family
+[    4.027053] Key type dns_resolver registered
+[    4.093659] registered taskstats version 1
+[    4.107898] Loading compiled-in X.509 certificates
+[    4.154446] Loaded X.509 cert 'Build time autogenerated kernel key: beab7b48f2703bafdf6f922081c283e7ff0cb5db'
+[    4.166628] Loaded X.509 cert 'Canonical Ltd. Live Patch Signing 2025 Kmod: d541cef61dc7e793b7eb7e899970a2eef0b5dc8c'
+[    4.175454] Loaded X.509 cert 'Canonical Ltd. Live Patch Signing: 14df34d1a87cf37625abec039ef2bf521249b969'
+[    4.183910] Loaded X.509 cert 'Canonical Ltd. Kernel Module Signing 2025 Kmod: 4627603d2357a2a3f81006370894c221175893e9'
+[    4.194837] Loaded X.509 cert 'Canonical Ltd. Kernel Module Signing: 88f752e560a1e0737e31163a466ad7b70a850c19'
+[    4.196287] blacklist: Loading compiled-in revocation X.509 certificates
+[    4.197111] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing: 61482aa2830d0ab2ad5af10b7250da9033ddcef0'
+[    4.197442] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2017): 242ade75ac4a15e50d50c84b0d45ff3eae707a03'
+[    4.197627] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (ESM 2018): 365188c1d374d6b07c3c8f240f8ef722433d6a8b'
+[    4.197886] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2019): c0746fd6c5da3ae827864651ad66ae47fe24b3e8'
+[    4.198158] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v1): a8d54bbb3825cfb94fa13c9f8a594a195c107b8d'
+[    4.198394] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v2): 4cf046892d6fd3c9a5b03f98d845f90851dc6a8c'
+[    4.198592] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (2021 v3): 100437bb6de6e469b581e61cd66bce3ef4ed53af'
+[    4.203670] Loaded X.509 cert 'Canonical Ltd. Secure Boot Signing (Ubuntu Core 2019): c1d57b8f6b743f23ee41f4f7ee292f06eecadfb9'
+[    4.316702] Demotion targets for Node 0: null
+[    4.318964] Key type .fscrypt registered
+[    4.319036] Key type fscrypt-provisioning registered
+[    4.327584] Key type big_key registered
+[    4.416503] Key type encrypted registered
+[    4.416760] AppArmor: AppArmor sha256 policy hashing enabled
+[    4.418890] ima: No TPM chip found, activating TPM-bypass!
+[    4.419910] Loading compiled-in module X.509 certificates
+[    4.425753] Loaded X.509 cert 'Build time autogenerated kernel key: beab7b48f2703bafdf6f922081c283e7ff0cb5db'
+[    4.425952] ima: Allocated hash algorithm: sha256
+[    4.436813] ima: No architecture policies found
+[    4.441605] evm: Initialising EVM extended attributes:
+[    4.441734] evm: security.selinux
+[    4.441805] evm: security.SMACK64
+[    4.441815] evm: security.SMACK64EXEC
+[    4.441824] evm: security.SMACK64TRANSMUTE
+[    4.441833] evm: security.SMACK64MMAP
+[    4.441843] evm: security.apparmor
+[    4.441853] evm: security.ima
+[    4.441864] evm: security.capability
+[    4.441889] evm: HMAC attrs: 0x1
+[    4.475165] clk: Disabling unused clocks
+[    4.475810] PM: genpd: Disabling unused power domains
+[    4.671875] Freeing unused kernel memory: 15232K
+[    4.776111] Checked W+X mappings: passed, no W+X pages found
+[    4.776972] Run /init as init process
+[    5.782324] EXT4-fs (vda): recovery complete
+[    5.790664] EXT4-fs (vda): mounted filesystem 24b5b643-82b7-4a58-9595-b8b344f1a24b r/w with ordered data mode. Quota mode: none.
+CP095_PERSISTENT_GUEST_BOOT=2
+CP095_PHASE2_FRESH_KERNEL_RECOVERING_PERSISTED_GUARDIAN_LOSS
+[ZH038] actual production broker/owner recovery e2e start
+[ZH037] lsm=lockdown,capability,landlock,yama,apparmor,bpf,ima,evm
+[ZH037] apparmor=present
+CP095_REUSING_PERSISTED_OWNER_KEYS
+CP095_REUSING_PERSISTED_ENCRYPTED_VOLUME
+ed25519.priv: OK
+x25519.priv: OK
+/vol/arcum.vol: OK
+CP095_OWNER_KEYS_BYTE_IDENTICAL_AFTER_REBOOT
+CP095_ENCRYPTED_VOLUME_BYTE_IDENTICAL_AFTER_REBOOT
+[    8.806257] hrtimer: interrupt took 13075392 ns
+[ZH037] running real owner auth-unlock
+[    9.872310] audit: type=1400 audit(9.099:2): apparmor="STATUS" operation="profile_load" profile="unconfined" name="arcum-broker" pid=120 comm="apparmor_parser"
+OK state=KEY_HELD
+PASS same-session authenticated PUT/GET round-trip after KEY_HELD
+ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS
+[ZH037] owner auth-unlock returned
+state=HALTED
+profile=production
+seal=sealed
+seccomp=denylist
+key_held=0
+claim=sealed-required
+arcum: TEST-ONLY production e2e: bypassing nested KVM/Firecracker/jailer; secretmem, BPF LSM, BTF, AppArmor and Landlock verified
+arcum-broker: TEST-ONLY measured-exec manifest bypass (initramfs has no fs-verity fixture)
+arcum-broker: enrolled public identity (private key is secretmem-only)
+arcum-broker: interrupted recovery state=5 generation=1; fresh owner proof required for generation=2
+arcum-broker: recovery journal state=5 generation=1 sequence=4; session generation=2 owner-proof-required
+arcum-apparmor: profile loaded via apparmor_parser
+arcum-seal: task_struct identity offsets pid=1872 tgid=1876 start_time=2216 bytes
+arcum-seal: btf ptrace=109653 kill=109729 attach_type=27
+arcum-seal: BPF hooks loaded and pinned (18 links)
+arcum-seal: group generation synchronized before enrollment: 2
+arcum-seal: protected group member pid=111 members=1
+arcum-broker: listening /run/arcum/broker.sock profile=production seal=unsealed
+arcum-broker: owner proof accepted; interrupted generation 1 closed, next generation 2 prepared
+arcum-seal: owner lease authorized supervisor pid=111 generation=2
+arcum-seal: arm64 pidfd and signal-0 blindfold installed
+arcum-seal: arm64 pidfd and signal-0 blindfold installed
+arcum-seal: registered Guardian slot=1 pid=125 generation=2
+arcum-seal: registered Guardian slot=2 pid=126 generation=2
+arcum-broker: two Guardians registered and attached before ARM generation=2
+arcum-apparmor: enforcing profile verified: arcum-broker (enforce)
+
+arcum-apparmor: enforcing profile verified: arcum-broker (enforce)
+
+arcum-seal: arm64 revoked 0 foreign bpf-link fd(s)
+arcum-seal: arm64 blindfolded 2 existing task(s)
+arcum-seal: arm64 pidfd and signal-0 blindfold installed
+arcum-seal: SEALED — LSM links active; map state frozen
+arcum-apparmor: enforcing profile verified: arcum-broker (enforce)
+
+arcum-landlock: filesystem restricted to runtime, volume inode and read-only policy
+arcum-broker: recovery journal ARMED generation=2 sequence=8 readback=verified
+arcum-broker: owner lease accepted pid_tgid=476741369967 generation=2; BPF/AppArmor/Landlock/seccomp armed
+arcum-broker: owner session lease revoked on channel close generation=2
+arcum-broker: protected-group revoke begin reason=channel-close immediate=1 generation=2
+arcum-seal: task-reaper pass=0 read=0 errno=104
+arcum-seal: task-admission-drain closed=1 in_flight=0
+arcum-seal: task-reaper pass=1 read=0 errno=104
+arcum-seal: bounded task index scanned=258 storage=0 group=0 role=0 lifecycle=0 revoked=0 identity=0 matched=0 signaled=0 failed=0\narcum-seal: revoked group scan matched=0 sent-SIGKILL=0 failed=0\narcum-broker: protected-group revoke reason=channel-close matched=0 signaled=0 failed=0 self=1
+arcum-broker: halt supervisor-channel-closed
+arcum-guardian: owner pidfd event revents=0x11
+arcum-seal: task-reaper pass=0 read=0 errno=0
+arcum-seal: task-admission-drain closed=1 in_flight=0
+arcum-seal: task-reaper pass=1 read=0 errno=0
+arcum-seal: bounded task index scanned=258 storage=0 group=0 role=0 lifecycle=0 revoked=0 identity=0 matched=0 signaled=0 failed=0\narcum-seal: revoked group scan matched=0 sent-SIGKILL=0 failed=0\narcum-guardian: revoke complete reason=owner-dead matched=0 signaled=0 failed=0\narcum-guardian-standby: primary completed reaper; clean standby exit
+arcum-guardian: worker exit mode=P matched=0 signaled=0 failed=0
+arcum-guardian: worker exit mode=S matched=0 signaled=0 failed=0
+ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
+CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT
+[   16.907808] reboot: Power down

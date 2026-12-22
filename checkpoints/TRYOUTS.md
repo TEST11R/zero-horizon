@@ -1099,3 +1099,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the exact close-during-progress-reset race in the stated AArch64 QEMU TCG scope.
 - **Does not prove:** native KVM (host has no /dev/kvm), TPM/hardware anti-rollback (no TPM device), actual reboot/power-loss, provider snapshot rollback resistance or independent review.
 - **Evidence:** zero-core/tests/results/cp094-guardian-close-during-reset-20261222/.
+
+
+## ZH-T079 — CP095 persistent guest reboot and broker recovery (2026-12-22)
+
+- **Target:** era host; work/cp095-persistent-guest-reboot-recovery-20261222.
+- **Method:** E2E_REBOOT_CYCLE=1 E2E_RUNS=3 with the actual broker/owner test fixture, a persistent ext4 virtio disk, QEMU TCG, fresh initramfs on each guest kernel boot; then full Zero Core/native lifecycle and Mini Horizon CI.
+- **Observed:** 3/3 independent disks each survived a guest kernel reboot in the same QEMU process. Boot 1 durably recorded state 5 / generation 1 / sequence 4 after dual-Guardian loss. Boot 2 reused the owner keys and encrypted volume, loaded 18 fresh BPF hooks, registered both Guardians, accepted fresh owner proof, closed generation 1 and durably armed generation 2 / sequence 8. Each ext4 disk was clean after shutdown. Full Zero Core, native lifecycle 13 scenarios plus 10 repeats, BPF UAPI/custody and Mini Horizon CI passed.
+- **Verdict:** PASS for persistent guest-kernel reboot recovery in the stated QEMU TCG and broker-test scope.
+- **Does not prove:** physical power removal, host reboot, controller write-cache loss, provider snapshot anti-rollback, hardware TPM/KVM, nested Firecracker/jailer production flow or independent security review.
+- **Evidence:** zero-core/tests/results/cp095-persistent-guest-reboot-recovery-20261222/.

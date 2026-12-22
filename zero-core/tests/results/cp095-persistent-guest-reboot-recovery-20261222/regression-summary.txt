@@ -1,0 +1,17 @@
+PASS: 3/3 persistent-disk QEMU TCG cycles; six guest kernel boots total
+PASS: state 5 / generation 1 / sequence 4 journal survived a guest kernel reboot in each cycle
+PASS: original owner Ed25519/X25519 private-key bytes verified identical by SHA-256 before second broker startup in every cycle
+PASS: original encrypted-volume bytes verified identical by SHA-256 before second broker startup in every cycle
+PASS: fresh second-boot BPF initialization (18 hooks) and Guardian slot 1/2 registration
+PASS: fresh owner proof accepted, interrupted generation 1 closed, generation 2 prepared
+PASS: generation 2 / sequence 8 ARMED with fsync/readback verification in all cycles
+PASS: three ext4 disk images report clean state after guest shutdown
+PASS: Zero Core full/portable suite and CP095-enhanced production source-custody checker
+PASS: native lifecycle suite (13 scenarios) plus 10 additional consecutive repeat runs
+PASS: exact 36-command BPF UAPI enum check
+PASS: Python checker compilation and production guest runner shell syntax
+PASS: full Mini Horizon CI including Python/Rust AF_UNIX interop and optimized release build
+LIMIT: one pre-existing Mini Horizon recovered-client-process fixture remains explicitly ignored by checked-in contract
+LIMIT: QEMU TCG software emulation only; no /dev/kvm or TPM hardware on host
+LIMIT: no physical power-loss, storage-cache loss, provider snapshot anti-rollback or independent kernel/BPF/LSM review
+LIMIT: production test path bypasses nested Firecracker/jailer and fs-verity measured-exec fixture
