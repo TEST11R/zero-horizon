@@ -1316,9 +1316,80 @@ if '[ "$recovery_seed" != "fresh" ]' not in runner or '[ "$guardian_loss" != "no
     raise SystemExit("FAIL CP083 LOCK mode must be isolated to a fresh, normal-Guardian broker boot")
 
 
+# CP084: deterministic receipt loss must be isolated to ARCUM_TEST_HOOKS.
+# The owner closes the authenticated socket before releasing the broker's
+# post-GATED/pre-receipt FIFO gate, and the broker must continue common revoke.
+drop_start = owner.find("if (g_e2e_lock_drop_receipt)")
+drop_end = owner.find("} else if (g_e2e_lock_after_roundtrip)", drop_start)
+if drop_start < 0 or drop_end < 0:
+    raise SystemExit("FAIL CP084 owner receipt-abandonment mode missing")
+drop_block = owner[drop_start:drop_end]
+for required in (
+    'arcum_channel_socket_send(fd, &ch, lock_command',
+    'open("/run/arcum/lock-receipt-gate"',
+    "shutdown(fd, SHUT_RDWR)",
+    "close(fd)",
+    "arcum_channel_clear(&ch)",
+    "write(gatefd, &released, 1)",
+    "ZH084_LOCK_RECEIPT_ABANDONED_PASS",
+):
+    if required not in drop_block:
+        raise SystemExit(f"FAIL CP084 owner does not disconnect before releasing gate: {required}")
+gate_start = broker.find("static int e2e_wait_for_lock_receipt_disconnect(")
+gate_end = broker.find("\n#endif", gate_start)
+if gate_start < 0 or gate_end < 0:
+    raise SystemExit("FAIL CP084 broker receipt gate missing or not test-only")
+gate_block = broker[gate_start:gate_end]
+for required in (
+    "ARCUM_E2E_LOCK_RECEIPT_GATE",
+    'open(path, O_RDONLY | O_CLOEXEC)',
+    "marker != 'D'",
+    "CP084 owner disconnected before GATED receipt attempt",
+):
+    if required not in gate_block:
+        raise SystemExit(f"FAIL CP084 broker FIFO barrier contract missing {required}")
+lock_start = broker.find("if (g_lock_requested)")
+lock_end = broker.find("} else if (g_key_held", lock_start)
+if lock_start < 0 or lock_end < 0:
+    raise SystemExit("FAIL CP084 broker LOCK transition block missing")
+lock_block = broker[lock_start:lock_end]
+for required in (
+    "arcum_owner_key_lease_revoke",
+    "wipe_held_key_preserve_channel()",
+    'write_state("GATED")',
+    "e2e_wait_for_lock_receipt_disconnect()",
+    'reply_send(cfd, "OK state=GATED',
+    "LOCK GATED receipt delivery failed after peer disconnect; continuing revoke",
+    "break;",
+):
+    if required not in lock_block:
+        raise SystemExit(f"FAIL CP084 broker failed-receipt path missing {required}")
+for required in (
+    "E2E_LOCK_DROP_RECEIPT",
+    "e2e-lock-drop-receipt",
+    "ARCUM_E2E_LOCK_RECEIPT_GATE=/run/arcum/lock-receipt-gate",
+    "mkfifo /run/arcum/lock-receipt-gate",
+    "--e2e-lock-drop-receipt",
+    "ZH084_LOCK_RECEIPT_ABANDONED_PASS",
+    "CP084 owner disconnected before GATED receipt attempt",
+    "LOCK GATED receipt delivery failed after peer disconnect; continuing revoke",
+    "retiring self after LOCK group revoke",
+    "^state=GATED",
+    "^key_held=0",
+    'wait "$BPID"',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP084 production guest mode is incomplete: {required}")
+if 'case "$lock_drop_receipt" in 0|1' not in runner:
+    raise SystemExit("FAIL CP084 selector lacks strict boolean validation")
+if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ]; }' not in runner:
+    raise SystemExit("FAIL CP084 must remain isolated from recovery/Guardian-loss modes")
+
 print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody")
 
 print("PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring")
 
 print("PASS CP082 supervisor sched_process_exit identity publication, exact reserved-slot task_free retirement and AArch64/x86_64 guest marker wiring")
 print("PASS CP083 signed owner LOCK receipt closes its authenticated channel against same-channel PUT/GET/UNLOCK/duplicate-LOCK probes")
+
+print("PASS CP084 deterministic owner disconnect before LOCK GATED receipt; broker fails receipt delivery and continues revoke/self-retirement")

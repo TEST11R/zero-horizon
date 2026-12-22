@@ -21,6 +21,7 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
 #ifdef ARCUM_TEST_HOOKS
 static int g_e2e_roundtrip;
 static int g_e2e_lock_after_roundtrip;
+static int g_e2e_lock_drop_receipt;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
@@ -391,7 +392,40 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         fflush(stdout);
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
     }
-    if (g_e2e_lock_after_roundtrip) {
+    if (g_e2e_lock_drop_receipt) {
+        static const uint8_t lock_command[] = "LOCK";
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: unable to send LOCK before receipt-abandonment\n");
+            goto done;
+        }
+        puts("PASS owner sent authenticated LOCK frame before receipt abandonment");
+        int gatefd = open("/run/arcum/lock-receipt-gate",
+                          O_WRONLY | O_CLOEXEC);
+        if (gatefd < 0) {
+            perror("auth-unlock: open CP084 receipt gate");
+            goto done;
+        }
+        /* Opening the FIFO rendezvous proves broker has processed LOCK and
+         * is waiting immediately before reply_send. Disconnect before release. */
+        (void)shutdown(fd, SHUT_RDWR);
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        const char released = 'D';
+        ssize_t gate_n;
+        do { gate_n = write(gatefd, &released, 1); }
+        while (gate_n < 0 && errno == EINTR);
+        int gate_errno = errno;
+        close(gatefd);
+        if (gate_n != 1) {
+            errno = gate_errno;
+            perror("auth-unlock: release CP084 receipt gate");
+            goto done;
+        }
+        puts("PASS owner disconnected before receiving the GATED receipt");
+        puts("ZH084_LOCK_RECEIPT_ABANDONED_PASS");
+    } else if (g_e2e_lock_after_roundtrip) {
         size_t lock_len = 0;
         static const char lock_reply[] = "OK state=GATED\n";
         if (channel_exchange(fd, &ch, "LOCK", resp, sizeof resp,
@@ -630,6 +664,8 @@ int main(int argc, char **argv) {
         }
         else if (strcmp(argv[i], "--e2e-lock-after-roundtrip") == 0)
             g_e2e_lock_after_roundtrip = 1;
+        else if (strcmp(argv[i], "--e2e-lock-drop-receipt") == 0)
+            g_e2e_lock_drop_receipt = 1;
 #endif
         else if (!cmd) cmd = argv[i];
         else {

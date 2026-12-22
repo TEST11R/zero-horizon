@@ -84,6 +84,26 @@ static int e2e_dual_guardian_loss_enabled(void) {
     const char *value = getenv("ARCUM_E2E_DUAL_GUARDIAN_LOSS");
     return value && strcmp(value, "1") == 0;
 }
+
+/* Disposable-guest barrier: wait until the owner has closed the LOCK channel
+ * before attempting the final GATED receipt, making receipt-loss deterministic. */
+static int e2e_wait_for_lock_receipt_disconnect(void) {
+    const char *path = getenv("ARCUM_E2E_LOCK_RECEIPT_GATE");
+    if (!path || !*path) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char marker = 0;
+    ssize_t n;
+    do { n = read(fd, &marker, 1); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (n != 1 || marker != 'D') {
+        errno = n < 0 ? saved : EPROTO;
+        return -1;
+    }
+    fprintf(stderr, "arcum-broker: CP084 owner disconnected before GATED receipt attempt\n");
+    return 0;
+}
 #endif
 
 
@@ -1392,14 +1412,26 @@ static void serve_production(int cfd) {
                 halt_now(cfd, "owner-key-lease-revoke");
             wipe_held_key_preserve_channel();
             write_state("GATED");
+            fprintf(stderr,
+                    "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
+#ifdef ARCUM_TEST_HOOKS
+            if (e2e_wait_for_lock_receipt_disconnect() != 0) {
+                fprintf(stderr,
+                        "arcum-broker: CP084 receipt-disconnect test gate failed: %s\n",
+                        strerror(errno));
+                fflush(stderr);
+                break; /* common session/group revoke still runs */
+            }
+#endif
             if (!ch->initialized ||
-                reply_send(cfd, "OK state=GATED\n") != 0) {
-                /* Key is already wiped; a broken reply channel is revoked
-                 * by the normal close path below. */
+                reply_send(cfd, "OK state=GATED\\n") != 0) {
+                fprintf(stderr,
+                        "arcum-broker: LOCK GATED receipt delivery failed after peer disconnect; continuing revoke\n");
+                fflush(stderr);
                 break;
             }
             fprintf(stderr,
-                    "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
+                    "arcum-broker: LOCK GATED receipt delivered; channel closing\n");
             /* LOCK is also the owner-session revocation boundary. The GATED
              * receipt is the final frame on this channel: do not accept a
              * second command (including another UNLOCK) before peer close. */
