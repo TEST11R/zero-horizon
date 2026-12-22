@@ -80,6 +80,7 @@ static int g_recovery_owner_proof_required;
 /* Only the disposable QEMU e2e binary may waive KVM/Firecracker/jailer
  * availability. All in-guest security primitives remain hard requirements. */
 static int g_e2e_production_test;
+static int g_e2e_partial_receipt_injected;
 static int e2e_dual_guardian_loss_enabled(void) {
     const char *value = getenv("ARCUM_E2E_DUAL_GUARDIAN_LOSS");
     return value && strcmp(value, "1") == 0;
@@ -104,6 +105,61 @@ static int e2e_wait_for_lock_receipt_disconnect(void) {
     fprintf(stderr, "arcum-broker: CP084 owner disconnected before GATED receipt attempt\n");
     return 0;
 }
+/* Fault-inject a truncated but correctly encrypted GATED frame. The owner
+ * receives a valid length header and only a prefix of ciphertext/tag; socket
+ * close then exercises the real strict-frame receive failure path. */
+static int e2e_send_partial_gated_receipt(int fd, struct arcum_channel *ch,
+                                         const char *resp) {
+    const char *value = getenv("ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES");
+    if (!value || !*value || strcmp(resp, "OK state=GATED\n") != 0)
+        return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long requested = strtoul(value, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || requested == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t frame[64];
+    size_t written = 0;
+    size_t plain_len = strlen(resp);
+    if (arcum_channel_seal(ch, (const uint8_t *)resp, plain_len,
+                           frame, sizeof frame, &written) != 0 ||
+        written == 0 || requested >= written) {
+        arcum_cleanse(frame, sizeof frame);
+        errno = EINVAL;
+        return -1;
+    }
+    size_t sent = 0;
+    while (sent < (size_t)requested) {
+        ssize_t n = send(fd, frame + sent, (size_t)requested - sent,
+                         MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            arcum_cleanse(frame, sizeof frame);
+            arcum_channel_clear(ch);
+            errno = saved;
+            return -1;
+        }
+        if (n == 0) {
+            arcum_cleanse(frame, sizeof frame);
+            arcum_channel_clear(ch);
+            errno = EIO;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    arcum_cleanse(frame, sizeof frame);
+    arcum_channel_clear(ch);
+    g_e2e_partial_receipt_injected = 1;
+    fprintf(stderr,
+            "arcum-broker: CP085 transmitted partial GATED receipt bytes=%zu total=%zu; terminating framed channel\n",
+            sent, written);
+    fflush(stderr);
+    errno = EIO;
+    return 1;
+}
 #endif
 
 
@@ -116,6 +172,11 @@ static int reply_send(int cfd, const char *resp) {
     size_t n = strlen(resp);
     if (g_reply_channel) {
         if (!g_reply_channel->initialized) return -1;
+#ifdef ARCUM_TEST_HOOKS
+        int partial = e2e_send_partial_gated_receipt(cfd, g_reply_channel,
+                                                     resp);
+        if (partial != 0) return -1;
+#endif
         return arcum_channel_socket_send(cfd, g_reply_channel,
                                          (const uint8_t *)resp, n);
     }
@@ -1424,9 +1485,15 @@ static void serve_production(int cfd) {
             }
 #endif
             if (!ch->initialized ||
-                reply_send(cfd, "OK state=GATED\\n") != 0) {
-                fprintf(stderr,
-                        "arcum-broker: LOCK GATED receipt delivery failed after peer disconnect; continuing revoke\n");
+                reply_send(cfd, "OK state=GATED\n") != 0) {
+#ifdef ARCUM_TEST_HOOKS
+                if (g_e2e_partial_receipt_injected)
+                    fprintf(stderr,
+                            "arcum-broker: LOCK GATED receipt delivery failed after partial frame; continuing revoke\n");
+                else
+#endif
+                    fprintf(stderr,
+                            "arcum-broker: LOCK GATED receipt delivery failed after peer disconnect; continuing revoke\n");
                 fflush(stderr);
                 break;
             }
