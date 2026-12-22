@@ -1021,3 +1021,21 @@ A test execution and a security result are different claims. A missing prerequis
 - Evidence: zero-core/tests/results/cp087-stale-bpf-pin-recovery-20261222/ contains three compressed serial logs, three generated initramfs inputs, the runner hash manifest, README and SHA256SUMS.
 - Verdict: PASS for same-boot refusal of a pre-existing bpffs namespace in the stated AArch64 QEMU TCG scope.
 - Does not prove: persisted/custom bpffs behavior across reboot, BPF map/link reconstruction, Guardian restart/re-enrollment, provider anti-rollback, physical power loss, native hardware/KVM/Firecracker/jailer, x86-64 runtime qualification for CP087, wider OS/kernel coverage or independent kernel/BPF/LSM review. Automatic stale-object cleanup is intentionally not implemented. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+
+## ZH-T071 — CP088 complete authenticated LOCK receipt truncation-prefix matrix (2026-12-22)
+
+- **Target:** era host; zero-horizon feature branch; implementation commit 4a4e87635b41c83030459b941e7efb619f6f4f98.
+- **Method:** make -C zero-core -j2 all test-portable; make -C integration/zero-process-lifecycle clean test; exact 36-command BPF UAPI enum check.
+- **Observed:** the 44-byte authenticated GATED frame was truncated at every prefix from 0 through 43 bytes on a fresh AF_UNIX channel pair. All 44 receive attempts failed, cleared receiver channel state and returned zero plaintext bytes. Full Zero Core and lifecycle suites exited 0.
+- **Verdict:** PASS for portable transport-level incomplete-frame rejection.
+- **Does not prove:** full production broker/owner teardown at every non-empty cut point, socket backpressure/flush ambiguity, hardware, reboot or release readiness.
+- **Evidence:** zero-core/tests/results/cp088-lock-receipt-prefix-matrix-20261222/.
+
+## ZH-T072 — Mini Horizon full CI on CP088 workspace (2026-12-22)
+
+- **Target:** era host; components/mini-horizon in the CP088 workspace.
+- **Method:** sh ci/check.sh.
+- **Observed:** exit 0 in 91.69 seconds. Rust unit/integration and doctest suites passed (one existing test remains ignored); Python helper suites reported 12 and 8 tests passed; optimized release build completed.
+- **Verdict:** PASS for the Mini Horizon component local CI/build/test contract.
+- **Does not prove:** protected Zero-managed process composition, canonical SSDB/Auth/AMF integration, production provider isolation, Terminal V4 pilot or production release.
