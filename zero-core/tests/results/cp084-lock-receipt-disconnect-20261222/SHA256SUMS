@@ -1,0 +1,7 @@
+efc6f35b1895de6678a70105b4379e487cc84330bdcd433d5103fb08eb6202ae  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/aarch64-disconnect-run-1.serial.log.gz
+c802e267f3eb458e492d911fe5cd1883b9b1110291eaf7edea12a69ab513a81c  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/aarch64-disconnect-run-2.serial.log.gz
+3d533ab991e5c625f20f2fd341a763236206b5abcf2ab090f68baf62333a9338  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/aarch64-disconnect-run-3.serial.log.gz
+7675246fbd5e71a1c8a944b2cc325d815b4a73472a14a4f8ed35d6e86c9eaf2b  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/aarch64-normal-mode-regression.serial.log.gz
+3131a0ab4b1561f6b7ff7aedb9b3fde62fef48b6288ebfddec13687a94941b6c  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/aarch64-inputs-source.txt
+2b5512d49898e66e6236963b44175cdb73d6d4d780f497385ff8d5f27da61df9  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/normal-mode-inputs-source.txt
+4c9cb6135be8d10983d881c23745648417a656578bc1ee55d834343700dca478  zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/README.md
