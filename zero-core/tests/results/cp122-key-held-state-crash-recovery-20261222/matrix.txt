@@ -1,0 +1,10 @@
+CP122 post-KEY_HELD/pre-ACK recovery matrix
+==========================================
+Run 1: state file KEY_HELD/key_held=1 before crash; exit 98; restart GATED/key_held=0; replay ERR replay; PASS
+Run 2: state file KEY_HELD/key_held=1 before crash; exit 98; restart GATED/key_held=0; replay ERR replay; PASS
+Run 3: state file KEY_HELD/key_held=1 before crash; exit 98; restart GATED/key_held=0; replay ERR replay; PASS
+
+Production hook audit:
+- CP121 marker is present in arcum-broker-test; absent from arcum-broker.
+- CP122 marker is present in arcum-broker-test; absent from arcum-broker.
+- PASS

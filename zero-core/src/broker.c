@@ -520,6 +520,18 @@ static void e2e_crash_after_nonce_claim_if_enabled(void) {
         _exit(97);
     }
 }
+
+/* CP122: model loss of the owner ACK after KEY_HELD was written to the
+ * non-authoritative status file. Restart must rebuild GATED with no DEK. */
+static void e2e_crash_after_key_state_if_enabled(void) {
+    const char *value = getenv("ARCUM_E2E_CRASH_AFTER_KEY_STATE");
+    if (value && strcmp(value, "1") == 0) {
+        fprintf(stderr,
+                "CP122_CRASH_AFTER_KEY_HELD_STATE before_owner_ack\n");
+        fflush(stderr);
+        _exit(98);
+    }
+}
 #endif
 
 static void handle(int cfd, char *line, int authenticated) {
@@ -651,6 +663,9 @@ static void handle(int cfd, char *line, int authenticated) {
         g_key_held = 1;
         g_secret[64] = 1;
         write_state("KEY_HELD");
+#ifdef ARCUM_TEST_HOOKS
+        e2e_crash_after_key_state_if_enabled();
+#endif
         snprintf(resp, sizeof resp, "OK state=KEY_HELD\n");
         reply_send(cfd, resp);
         arcum_cleanse(nonce, sizeof nonce);

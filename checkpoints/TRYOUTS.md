@@ -1364,3 +1364,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for same-host process death/restart after claim and before ACK.
 - **Does not prove:** physical power-loss/controller-cache persistence, provider snapshot rollback resistance or hardware anti-rollback.
 - **Evidence:** zero-core/tests/results/cp121-unlock-ack-loss-crash-recovery-20261222/.
+
+
+## ZH-T105 — CP122 stale KEY_HELD status after ACK-loss crash (2026-12-22)
+
+- **Target:** restart after in-memory DEK acceptance and KEY_HELD status-file write, but before owner acknowledgement.
+- **Method:** test-only hook exits with code 98 after g_key_held=1, secret marker publication and write_state(KEY_HELD), before reply_send. The first process leaves an observable state file with state=KEY_HELD/key_held=1 and the atomic nonce claim in the journal. Restart on the same runtime and volume must overwrite the stale status and remain gated.
+- **Observed:** 3/3 real owner/broker runs passed. Restart status is GATED/key_held=0; exact captured signed request returns ERR replay; daemon remains alive.
+- **Production boundary:** unique CP121 and CP122 crash-marker strings are present only in arcum-broker-test and absent from production arcum-broker.
+- **Verdict:** PASS for the post-status/pre-ACK process-restart case.
+- **Does not prove:** physical power-loss/controller-cache persistence, provider snapshot rollback resistance or hardware anti-rollback.
+- **Evidence:** zero-core/tests/results/cp122-key-held-state-crash-recovery-20261222/.

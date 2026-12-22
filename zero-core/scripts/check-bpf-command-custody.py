@@ -2313,3 +2313,30 @@ for required in (
     if required not in recovery_script:
         raise SystemExit(f"FAIL CP121 owner-ACK-loss recovery scenario missing {required}")
 print("PASS CP121 test-only crash cutpoint follows durable claim and precedes KEY_HELD/owner ACK; restart replay denial is wired")
+
+# CP122: crash after status publication but before ACK; restart must ignore stale
+# KEY_HELD status and reconstruct GATED with no in-memory key.
+key_state_call = broker_source.find("e2e_crash_after_key_state_if_enabled();")
+state_write = broker_source.find('write_state("KEY_HELD");')
+reply_call = broker_source.find('reply_send(cfd, resp);', state_write)
+if min(state_write, key_state_call, reply_call) < 0 or not state_write < key_state_call < reply_call:
+    raise SystemExit("FAIL CP122 key-state crash cutpoint must be after KEY_HELD status write and before ACK")
+if "CP122_CRASH_AFTER_KEY_HELD_STATE" not in broker_source or "_exit(98)" not in broker_source:
+    raise SystemExit("FAIL CP122 test-only key-state crash hook marker missing")
+if "#ifdef ARCUM_TEST_HOOKS" not in broker_source[key_state_call-100:key_state_call]:
+    raise SystemExit("FAIL CP122 key-state crash hook call is not compile-time test-gated")
+key_recovery_script = (Path(__file__).resolve().parents[1] / "tests" / "nonce-key-state-crash-recovery-test.sh").read_text()
+for required in (
+    "ARCUM_E2E_CRASH_AFTER_KEY_STATE=1",
+    "CP122_CRASH_AFTER_KEY_HELD_STATE",
+    "state=KEY_HELD",
+    "key_held=1",
+    "state=GATED",
+    "key_held=0",
+    "ERR replay",
+):
+    if required not in key_recovery_script:
+        raise SystemExit(f"FAIL CP122 stale KEY_HELD recovery test missing {required}")
+if "test-nonce-key-state-recovery" not in nonce_makefile:
+    raise SystemExit("FAIL CP122 dedicated make target missing")
+print("PASS CP122 crash after KEY_HELD status but before ACK; restart rebuilds GATED and denies replay")

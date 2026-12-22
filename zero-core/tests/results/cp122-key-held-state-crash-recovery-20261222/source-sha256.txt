@@ -1,0 +1,4 @@
+48764a4b44507b45d2a1a94035f1d58a5d41decab33b74757aa3459a4e0db6ef  zero-core/src/broker.c
+949effcbb40b1685df757e2827984a7e74f08e996556eb1b54ed4ee764083a71  zero-core/Makefile
+3bf3cb4ec11eb3e3d3d81e0d25ca0922327ea86a4ecf37cb91a0c32042391277  zero-core/scripts/check-bpf-command-custody.py
+840acf8a5448fb073165067a553cddcaa03bace94fbfd5c63f9dd7bbe465556d  zero-core/tests/nonce-key-state-crash-recovery-test.sh
