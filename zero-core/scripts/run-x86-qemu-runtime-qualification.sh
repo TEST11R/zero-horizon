@@ -54,6 +54,7 @@ for mode in $modes; do
         task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS; init_arg=--task-free-cleanup ;;
         task-free-capacity-cleanup) marker=ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS; init_arg=--task-free-capacity-cleanup ;;
         task-free-concurrent-reaper) marker=ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS; init_arg=--task-free-concurrent-reaper ;;
+        task-free-capacity-primary-crash-after-signal) marker=ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS; init_arg=--task-free-capacity-primary-crash-after-signal ;;
         supervisor-exit-cleanup) marker=ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS; init_arg=--supervisor-exit-cleanup ;;
     esac
     for run in $(seq 1 "$runs"); do
@@ -74,11 +75,26 @@ for mode in $modes; do
         }
         if [ "$mode" = "task-free-cleanup" ] ||
            [ "$mode" = "task-free-capacity-cleanup" ] ||
-           [ "$mode" = "task-free-concurrent-reaper" ]; then
+           [ "$mode" = "task-free-concurrent-reaper" ] ||
+           [ "$mode" = "task-free-capacity-primary-crash-after-signal" ]; then
             grep -q 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' "$log" || {
                 echo "FAIL x86 CP082 supervisor task_free retirement marker missing run $run" >&2
                 tail -160 "$log" >&2
                 exit 1
+            }
+        fi
+        if [ "$mode" = "task-free-capacity-primary-crash-after-signal" ]; then
+            grep -q 'bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1' "$log" || {
+                echo "FAIL x86 CP102 primary did not prove exact accepted-signal interruption run $run" >&2; tail -160 "$log" >&2; exit 1;
+            }
+            grep -q 'PASS CP102 primary returned after SIGKILL acceptance with selected full-capacity workload progress still INFLIGHT' "$log" || {
+                echo "FAIL x86 CP102 primary never returned with INFLIGHT progress run $run" >&2; tail -160 "$log" >&2; exit 1;
+            }
+            grep -q 'PASS CP102 standby resumed interrupted full-capacity INFLIGHT slot and persisted ACCEPTED' "$log" || {
+                echo "FAIL x86 CP102 standby did not resume INFLIGHT progress run $run" >&2; tail -160 "$log" >&2; exit 1;
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=66 signaled=66 failed=0' "$log" || {
+                echo "FAIL x86 CP102 standby did not reap all 66 members run $run" >&2; tail -160 "$log" >&2; exit 1;
             }
         fi
         if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$log"; then

@@ -1,0 +1,11 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh029-production-bpf-command/Image
+f97ded692494565766d075196e971314ec1820b1e13a8639541f6e9839e4df36  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/arcum-bpf-command-policy-guest
+16d616b97ff014ff8322cc09cb3a232ecb8b2ed44b41a9cc2730ddb5170a6c69  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-1/initramfs.cpio.gz
+624d04c1e8d9cead4a56a34e41722cc6e198b09ee885a96cd9c1687d63c02d0d  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-1/serial.log
+b481b02818c848c7d4f8e937a24441d4fe768a7c9d481c06dcd67aaa4905ea6c  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-1/serial.log.gz
+405eda205f64e2b150f84fb0085305d248aa6a4fa3aceba8eb1404329c7803a2  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-2/initramfs.cpio.gz
+25de086f89c02365551136f1d598a4925562f0b014d882bf0604003473e08583  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-2/serial.log
+00979b394645ff4cbc21580dfe5c698dde72df230a3537ca9122037db2c565e4  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-2/serial.log.gz
+a865bd4976ef3e8656e6e4733ca6eaa333b4e245123da137244affd98a5ecf72  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-3/initramfs.cpio.gz
+0598e2ef4979914478a6525f0d6898af773c4a5577288b6e20e1e7dff2eee24b  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-3/serial.log
+a84935ebd24805ef5eda685406539687f39d1fa4992d5357c6805c1fa8bf0c8d  /tmp/cp102-aarch64-full-capacity-failover-20261222/task-free-capacity-primary-crash-after-signal-run-3/serial.log.gz

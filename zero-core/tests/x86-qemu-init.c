@@ -79,6 +79,8 @@ int main(int argc, char **argv) {
             dprintf(1, "ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS\n");
         else if (strcmp(mode, "--task-free-concurrent-reaper") == 0)
             dprintf(1, "ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS\n");
+        else if (strcmp(mode, "--task-free-capacity-primary-crash-after-signal") == 0)
+            dprintf(1, "ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS\n");
         else if (strcmp(mode, "--supervisor-exit-cleanup") == 0)
             dprintf(1, "ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS\n");
         else

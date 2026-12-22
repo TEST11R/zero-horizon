@@ -1843,7 +1843,7 @@ for required in (
     "guardian_mode == 'R' || guardian_mode == 'C'",
     "guardian_mode == 'C' ? 66U : 2U",
     "task_free_inventory_cleanup_guest_test(2)",
-    "CP101's disposable owner retains the read-only BPF inventory",
+    "The disposable owner retains read-only BPF inventory inspection",
     "CP101 concurrent Guardian reaper ack",
     "ZH101_TASK_FREE_DURING_REAPER_PASS",
     "CP101 concurrent task_free/reaper removed all 64 workload entries",
@@ -1857,3 +1857,30 @@ if "task-free-concurrent-reaper) marker=ZH101_X86_64_TASK_FREE_DURING_REAPER_PAS
         "ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS" not in x86_init:
     raise SystemExit("FAIL CP101 x86_64 runner/init marker wiring missing")
 print("PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch64/x86_64 marker wiring")
+
+
+# CP102: full 64-workload inventory is created before ARM, one workload's
+# signal-helper success is held at INFLIGHT, the primary Guardian is killed,
+# and the standby must resume that slot and finish the entire group.
+for required in (
+    "task_free_inventory_cleanup_guest_test(3)",
+    "CP073_REAP_PROGRESS_INFLIGHT_HOLD",
+    "CP102 pre-ARM full-capacity workload set created",
+    "capacity_mode == 3 ? 'I' : 'C'",
+    "CP102 primary returned after SIGKILL acceptance",
+    "CP102 standby resumed interrupted full-capacity INFLIGHT slot",
+    "ZH102_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP102 full-capacity Guardian failover source contract missing {required}")
+if "task-free-capacity-primary-crash-after-signal) marker=ZH102_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in admission_runner:
+    raise SystemExit("FAIL CP102 AArch64 runner marker wiring missing")
+if "task-free-capacity-primary-crash-after-signal) marker=ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in x86_runner or \
+        "ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in x86_init:
+    raise SystemExit("FAIL CP102 x86_64 runner/init marker wiring missing")
+if "bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1" not in admission_runner:
+    raise SystemExit("FAIL CP102 AArch64 runner does not require exact primary interruption counts")
+if "bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1" not in x86_runner or \
+        "arcum-guardian-standby: failover revoke complete matched=66 signaled=66 failed=0" not in x86_runner:
+    raise SystemExit("FAIL CP102 x86_64 runner does not enforce primary/standby failover counts")
+print("PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers")

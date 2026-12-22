@@ -35,6 +35,7 @@ for mode in $modes; do
         task-free-cleanup) marker=ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS ;;
         task-free-capacity-cleanup) marker=ZH100_TASK_FREE_FULL_CAPACITY_PASS ;;
         task-free-concurrent-reaper) marker=ZH101_TASK_FREE_DURING_REAPER_PASS ;;
+        task-free-capacity-primary-crash-after-signal) marker=ZH102_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS ;;
         supervisor-exit-cleanup) marker=ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS ;;
         pid-reuse-foreign) marker=ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS ;;
         capacity-64) marker=ZH060_CAPACITY_64_PASS ;;
@@ -319,6 +320,23 @@ INIT
                 exit 1
             }
 
+        fi
+        if [ "$mode" = "task-free-capacity-primary-crash-after-signal" ]; then
+            grep -q 'PASS CP102 pre-ARM full-capacity workload set created; signal-acceptance hold seeded slot=' "$work/serial.log" || {
+                echo "FAIL CP102 did not seed a real workload INFLIGHT hold before ARM run $run" >&2; tail -160 "$work/serial.log" >&2; exit 1;
+            }
+            grep -q 'bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1' "$work/serial.log" || {
+                echo "FAIL CP102 primary did not prove the exact single accepted-signal interruption at full occupancy run $run" >&2; tail -160 "$work/serial.log" >&2; exit 1;
+            }
+            grep -q 'PASS CP102 primary returned after SIGKILL acceptance with selected full-capacity workload progress still INFLIGHT' "$work/serial.log" || {
+                echo "FAIL CP102 primary did not stop in the accepted-signal/INFLIGHT window run $run" >&2; tail -160 "$work/serial.log" >&2; exit 1;
+            }
+            grep -q 'PASS CP102 standby resumed interrupted full-capacity INFLIGHT slot and persisted ACCEPTED' "$work/serial.log" || {
+                echo "FAIL CP102 standby did not complete the interrupted full-capacity slot run $run" >&2; tail -160 "$work/serial.log" >&2; exit 1;
+            }
+            grep -q 'arcum-guardian-standby: failover revoke complete matched=66 signaled=66 failed=0' "$work/serial.log" || {
+                echo "FAIL CP102 standby did not reaper-complete all 66 protected members run $run" >&2; tail -160 "$work/serial.log" >&2; exit 1;
+            }
         fi
         if [ "$mode" = "guardian-primary-crash-after-signal" ]; then
             grep -q 'PASS CP073 primary returned after SIGKILL acceptance while workload progress remained INFLIGHT' "$work/serial.log" || {

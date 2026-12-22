@@ -1,0 +1,11 @@
+AArch64:
+  BPF_GUEST_MODES=task-free-capacity-primary-crash-after-signal BPF_GUEST_RUNS=3
+  Kernel: Oracle 7.0.0-1017 AArch64, QEMU TCG
+x86_64:
+  X86_QEMU_MODES=task-free-capacity-primary-crash-after-signal E2E_RUNS=3
+  Kernel: Ubuntu 6.17.0-42-generic x86_64, QEMU TCG
+Acceptance per run:
+  Primary: 258 callbacks, 66 matched, 65 signalled, 1 intentional INFLIGHT/test-held interruption.
+  Standby: 258 callbacks, 66 matched, 66 signalled, 0 failures.
+  Final: target progress ACCEPTED; all 66 protected identities retired; closed=1 and in_flight=0.
+Combined total: six fresh guest boots, 6/6 pass.

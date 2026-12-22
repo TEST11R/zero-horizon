@@ -1159,11 +1159,21 @@ A test execution and a security result are different claims. A missing prerequis
 - **Evidence:** `zero-core/tests/results/cp100-task-free-at-64-workload-capacity-20261222/`.
 
 
-## ZH-T085 — CP101 full-capacity concurrent task_free and Guardian reaper (2026-12-22)
+## ZH-T085 — CP101 full-capacity Guardian reaper followed by task_free retirement (2026-12-22)
 
 - **Target:** era host; AArch64 Oracle 7.0.0-1017 and x86_64 Ubuntu 6.17.0-42 guest kernels under QEMU TCG.
-- **Method:** three fresh guest boots per architecture. At full 64-workload occupancy, a real primary/standby Guardian pair attaches before ARM. The owner triggers the primary Guardian's production `arcum_seal_revoke_group_now()` while 63 held child workloads, one live sibling and two supervisors remain in the protected group. Verify reaper statistics, task_free/supervisor retirement, standby completion-token exit and empty final maps.
-- **Observed:** 6/6 boots passed. Each reaper scan reports 258 iterator callbacks, 66 matches, 66 signalled, zero failures. All 64 workload entries and both supervisor identities are retired; both Guardians exit cleanly after the standby receives the completion token. CP082 supervisor marker and CP101 terminal marker appear in every log. Zero Core full/portable, native lifecycle clean test, exact 36-command BPF UAPI enum and source-custody checks passed.
-- **Verdict:** PASS for this bounded concurrent task_free/Guardian-reaper scenario on both QEMU TCG guest architectures.
+- **Method:** three fresh guest boots per architecture. At full 64-workload occupancy, a real primary/standby Guardian pair attaches before ARM. The owner triggers the primary Guardian's production `arcum_seal_revoke_group_now()` while 63 held child workloads, one live sibling and two supervisors remain in the protected group. Verify reaper statistics and standby completion-token exit; after Guardian completion, the owner wait-reaps the protected PIDs and confirms task_free/supervisor retirement and empty final maps.
+- **Observed:** 6/6 boots passed. Each reaper scan reports 258 iterator callbacks, 66 matches, 66 signalled, zero failures while the group is live. Both Guardians exit cleanly after the standby receives the completion token. The owner then wait-reaps all protected PIDs; all 64 workload entries and both supervisor identities are retired, and CP082/CP101 markers appear in every log. Zero Core full/portable, native lifecycle clean test, exact 36-command BPF UAPI enum and source-custody checks passed.
+- **Verdict:** PASS for the bounded full-capacity Guardian reaper scenario followed by exact task_free retirement on both QEMU TCG guest architectures. It is not an in-iterator task_free deletion race test.
 - **Does not prove:** every possible BPF iterator/delete interleaving, complete task lifecycle race space, native hardware/KVM, physical power-loss, provider-root anti-rollback or independent kernel/BPF/LSM review.
 - **Evidence:** `zero-core/tests/results/cp101-task-free-during-guardian-reaper-20261222/`.
+
+
+## ZH-T086 — CP102 full-capacity primary interruption and standby takeover (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 and x86_64 Ubuntu 6.17.0-42 guest kernels under QEMU TCG.
+- **Method:** three fresh guest boots per architecture. Before ARM, create 63 held child workloads plus one live sibling, verify all 64 workload identities, and seed one exact task slot `INFLIGHT|TEST_HOLD`. After ARM, allow the primary Guardian to run the production bounded reaper, stop only after the signal helper accepts SIGKILL but before `ACCEPTED` persistence, kill the primary, and require the standby to resume the same slot and complete the full group.
+- **Observed:** 6/6 boots passed. Each primary reports 66 matched, 65 signalled and one deliberate `INFLIGHT` interruption; each standby detects primary pidfd death, persists `ACCEPTED` for the interrupted slot and completes 66/66 with zero failures. All 64 workloads and both supervisors are wait-reaped; inventory/identity state is empty and admission remains closed with no in-flight tickets.
+- **Verdict:** PASS for this bounded full-capacity primary-crash/standby-takeover scenario on both QEMU TCG guest architectures.
+- **Does not prove:** every possible BPF iterator/delete interleaving, complete task lifecycle race space, native hardware/KVM, physical power-loss, provider-root anti-rollback or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp102-full-capacity-inflight-primary-failover-20261222/`.

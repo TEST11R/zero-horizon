@@ -232,6 +232,12 @@ static void *task_storage_thread_entry(void *context) {
 #define CP081_SEQUENTIAL_EXIT_COUNT 16
 #define CP081_FANIN_EXIT_COUNT 16
 #define CP100_FANIN_EXIT_COUNT 63
+#define CP067_REAP_PROGRESS_UNTOUCHED 0U
+#define CP067_REAP_PROGRESS_INFLIGHT 1U
+#define CP067_REAP_PROGRESS_ACCEPTED 2U
+#define CP067_REAP_TEST_TARGET_EXITING 4U
+#define CP073_REAP_TEST_HOLD 8U
+#define CP073_REAP_PROGRESS_INFLIGHT_HOLD 5U
 #define CP081_BASE_EXIT_REPORT_CAPACITY \
     (1 + CP081_SEQUENTIAL_EXIT_COUNT + CP081_FANIN_EXIT_COUNT)
 #define CP081_EXIT_REPORT_CAPACITY CP100_FANIN_EXIT_COUNT
@@ -1082,6 +1088,7 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
     uint64_t primary_identity = 0, standby_identity = 0;
     int supervisor_pidfd = -1, supervisor2_pidfd = -1, guardian_pidfd = -1;
     pid_t active_pid = -1;
+    int workload_report_ready = 0;
     int rc = 1;
     struct cp081_exit_report report;
     struct arcum_seal_reap_result reap;
@@ -1333,7 +1340,7 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
     }
     explicit_bzero(proof, sizeof proof);
 
-    if (capacity_mode == 2) {
+    if (capacity_mode == 2 || capacity_mode == 3) {
         if (guardian_launch(&primary, &primary_socket, &primary_identity) != 0 ||
             guardian_launch(&standby, &standby_socket, &standby_identity) != 0) {
             perror("CP101 launch primary/standby Guardian pair");
@@ -1397,18 +1404,52 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
             fprintf(stderr, "FAIL CP101 standby Guardian attach acknowledgement\n");
             goto done;
         }
-        /* CP101's disposable owner retains the read-only BPF inventory
-         * inspection helpers used by the test assertions. Each real Guardian
-         * worker independently installs the production dangerous-syscall
-         * blindfold before announcing READY. */
+        if (capacity_mode == 3) {
+            /* CP102 must seed the BPF progress test hold before ARM freezes
+             * userspace map mutation. All 63 child workloads and the live
+             * sibling are created first while their inventory is observable. */
+            if (cp081_write_all(request[1], "x", 1) != 0 ||
+                cp081_read_all(report_pipe[0], &report, sizeof report) != 0 ||
+                report.count != CP100_FANIN_EXIT_COUNT ||
+                report.active_pid <= 0 || report.live_start != 0 ||
+                report.live_count != CP100_FANIN_EXIT_COUNT) {
+                fprintf(stderr, "FAIL CP102 pre-ARM full workload report errno=%d\n", errno);
+                goto done;
+            }
+            active_pid = report.active_pid;
+            uint32_t target_slot = UINT32_MAX;
+            uint32_t initial_progress = UINT32_MAX;
+            if (arcum_seal_test_find_inventory_slot(
+                    (uint32_t)report.task_ids[0], &target_slot) != 0 ||
+                target_slot >= 64 ||
+                arcum_seal_test_get_reaper_progress(target_slot,
+                                                       &initial_progress) != 0 ||
+                initial_progress != CP067_REAP_PROGRESS_UNTOUCHED ||
+                arcum_seal_test_set_reaper_progress(
+                    target_slot, CP073_REAP_PROGRESS_INFLIGHT_HOLD) != 0) {
+                fprintf(stderr,
+                        "FAIL CP102 could not seed exact first child slot pid=%d slot=%u progress=%u errno=%d\n",
+                        (int)report.task_ids[0], target_slot,
+                        initial_progress, errno);
+                goto done;
+            }
+            workload_report_ready = 1;
+            printf("PASS CP102 pre-ARM full-capacity workload set created; signal-acceptance hold seeded slot=%u pid=%d\n",
+                   target_slot, (int)report.task_ids[0]);
+        }
+        /* The disposable owner retains read-only BPF inventory inspection for
+         * assertions. Each real Guardian worker independently installs the
+         * production dangerous-syscall blindfold before announcing READY. */
         if (arcum_seal_arm() != 0) {
             perror("CP101 ARM with both Guardian slots attached");
             goto done;
         }
-        char standby_mode = 'S', primary_mode = 'C';
+        char standby_mode = 'S';
+        char primary_mode = capacity_mode == 3 ? 'I' : 'C';
         if (send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL) != 1 ||
-            send(primary_socket, &primary_mode, 1, MSG_NOSIGNAL) != 1) {
-            perror("CP101 start concurrent Guardian reaper modes");
+            (capacity_mode != 3 &&
+             send(primary_socket, &primary_mode, 1, MSG_NOSIGNAL) != 1)) {
+            perror("CP101/CP102 start Guardian standby/reaper modes");
             goto done;
         }
         puts("PASS CP101 real primary and standby Guardian processes attached before ARM");
@@ -1458,8 +1499,9 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
     dprintf(2, "CP081_ARM_DONE sending workload request\n");
     const int expected_exit_count = capacity_mode ? CP100_FANIN_EXIT_COUNT :
                                                       CP081_BASE_EXIT_REPORT_CAPACITY;
-    if (cp081_write_all(request[1], "x", 1) != 0 ||
-        cp081_read_all(report_pipe[0], &report, sizeof report) != 0 ||
+    if ((!workload_report_ready && cp081_write_all(request[1], "x", 1) != 0) ||
+        (!workload_report_ready &&
+         cp081_read_all(report_pipe[0], &report, sizeof report) != 0) ||
         report.count != expected_exit_count || report.active_pid <= 0) {
         fprintf(stderr, "FAIL CP081 supervisor did not return complete exit report errno=%d\n",
                 errno);
@@ -1646,6 +1688,134 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
             puts("ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS");
             puts("PASS CP101 concurrent task_free/reaper removed all 64 workload entries and both supervisor identities");
             puts("ZH101_TASK_FREE_DURING_REAPER_PASS");
+            close(primary_socket); primary_socket = -1;
+            close(standby_socket); standby_socket = -1;
+            rc = 0;
+            goto done;
+        }
+        if (capacity_mode == 3) {
+            struct timeval recv_timeout = {.tv_sec = 30, .tv_usec = 0};
+            char primary_mode = 'I';
+            if (send(primary_socket, &primary_mode, 1, MSG_NOSIGNAL) != 1) {
+                perror("CP102 start primary after exact 64-slot confirmation");
+                goto done;
+            }
+            char interrupted = 0;
+            if (setsockopt(primary_socket, SOL_SOCKET, SO_RCVTIMEO,
+                           &recv_timeout, sizeof recv_timeout) != 0) {
+                perror("CP102 primary interruption timeout");
+                goto done;
+            }
+            ssize_t interrupted_bytes;
+            do { interrupted_bytes = recv(primary_socket, &interrupted, 1, 0); }
+            while (interrupted_bytes < 0 && errno == EINTR);
+            if (interrupted_bytes != 1 || interrupted != 'I') {
+                fprintf(stderr, "FAIL CP102 primary did not stop after accepted signal bytes=%zd marker=%c errno=%d\n",
+                        interrupted_bytes, interrupted, errno);
+                goto done;
+            }
+            uint32_t target_slot = UINT32_MAX, interrupted_state = UINT32_MAX;
+            if (arcum_seal_test_find_inventory_slot(
+                    (uint32_t)report.task_ids[0], &target_slot) != 0 ||
+                arcum_seal_test_get_reaper_progress(target_slot,
+                                                       &interrupted_state) != 0 ||
+                interrupted_state != CP067_REAP_PROGRESS_INFLIGHT) {
+                fprintf(stderr, "FAIL CP102 primary did not leave selected child INFLIGHT slot=%u state=%u errno=%d\n",
+                        target_slot, interrupted_state, errno);
+                goto done;
+            }
+            puts("PASS CP102 primary returned after SIGKILL acceptance with selected full-capacity workload progress still INFLIGHT");
+            char release_primary = 'K';
+            if (send(primary_socket, &release_primary, 1, MSG_NOSIGNAL) != 1) {
+                perror("CP102 authorize controlled primary self-termination");
+                goto done;
+            }
+            int status = 0;
+            if (waitpid(primary, &status, 0) != primary ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP102 primary did not die before standby takeover status=%d errno=%d\n",
+                        status, errno);
+                goto done;
+            }
+            primary = -1;
+            if (waitpid(standby, &status, 0) != standby ||
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "FAIL CP102 standby did not complete interrupted full-capacity reaper status=%d errno=%d\n",
+                        status, errno);
+                goto done;
+            }
+            standby = -1;
+            uint32_t final_progress = UINT32_MAX;
+            if (arcum_seal_test_get_reaper_progress(target_slot,
+                                                     &final_progress) != 0 ||
+                final_progress != CP067_REAP_PROGRESS_ACCEPTED) {
+                fprintf(stderr, "FAIL CP102 standby did not persist ACCEPTED for interrupted slot=%u state=%u errno=%d\n",
+                        target_slot, final_progress, errno);
+                goto done;
+            }
+            puts("PASS CP102 standby resumed interrupted full-capacity INFLIGHT slot and persisted ACCEPTED");
+            if (waitpid(supervisor, &status, 0) != supervisor ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP102 primary supervisor not reaped status=%d errno=%d\n",
+                        status, errno);
+                goto done;
+            }
+            supervisor = -1;
+            if (waitpid(supervisor2, &status, 0) != supervisor2 ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP102 second supervisor not reaped status=%d errno=%d\n",
+                        status, errno);
+                goto done;
+            }
+            supervisor2 = -1;
+            if (waitpid(active_pid, &status, 0) != active_pid ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP102 active sibling not reaped status=%d errno=%d\n",
+                        status, errno);
+                goto done;
+            }
+            active_pid = -1;
+            for (int i = 0; i < report.count; i++) {
+                if (waitpid(report.task_ids[i], &status, 0) != report.task_ids[i] ||
+                    !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                    fprintf(stderr, "FAIL CP102 child workload not reaped pid=%d status=%d errno=%d\n",
+                            (int)report.task_ids[i], status, errno);
+                    goto done;
+                }
+            }
+            int all_empty = 0;
+            size_t identities = SIZE_MAX;
+            for (int attempt = 0; attempt < 500 && !all_empty; attempt++) {
+                if (arcum_seal_test_inventory_snapshot(inventory_pids,
+                                                        inventory_roles, 128) != 128 ||
+                    arcum_seal_test_inventory_identity_count(&identities) != 0) {
+                    perror("CP102 final inventory snapshot");
+                    goto done;
+                }
+                all_empty = identities == 0;
+                for (uint32_t slot = 0; slot < 128; slot++)
+                    if (inventory_roles[slot] != 0) all_empty = 0;
+                if (!all_empty) {
+                    struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+                    while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+                }
+            }
+            if (!all_empty) {
+                fprintf(stderr, "FAIL CP102 task_free did not drain final inventory identities=%zu\n",
+                        identities);
+                goto done;
+            }
+            uint64_t admission_after = UINT64_MAX;
+            if (arcum_seal_test_read_admission_state(&admission_after) != 0 ||
+                admission_after != 1U) {
+                fprintf(stderr, "FAIL CP102 admission did not remain closed with zero in-flight tickets state=%llu errno=%d\n",
+                        (unsigned long long)admission_after, errno);
+                goto done;
+            }
+            puts("PASS CP082 sched_process_exit/task_free retired both supervisor slots after standby takeover");
+            puts("ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS");
+            puts("PASS CP102 standby takeover retired all 64 workload entries and both supervisor identities");
+            puts("ZH102_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS");
             close(primary_socket); primary_socket = -1;
             close(standby_socket); standby_socket = -1;
             rc = 0;
@@ -3852,12 +4022,6 @@ done:
 }
 
 
-#define CP067_REAP_PROGRESS_UNTOUCHED 0U
-#define CP067_REAP_PROGRESS_INFLIGHT 1U
-#define CP067_REAP_PROGRESS_ACCEPTED 2U
-#define CP067_REAP_TEST_TARGET_EXITING 4U
-#define CP073_REAP_TEST_HOLD 8U
-#define CP073_REAP_PROGRESS_INFLIGHT_HOLD 5U
 #define CP091_PRESEED_NEXT_SLOT_ACCEPTED (1U << 8)
 struct guardian_test_result {
     pid_t owner;
@@ -6089,6 +6253,9 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--task-free-concurrent-reaper") == 0) {
         return task_free_inventory_cleanup_guest_test(2);
+    }
+    if (argc > 1 && strcmp(argv[1], "--task-free-capacity-primary-crash-after-signal") == 0) {
+        return task_free_inventory_cleanup_guest_test(3);
     }
     if (argc > 1 && strcmp(argv[1], "--supervisor-exit-cleanup") == 0) {
         return task_free_inventory_cleanup_guest_test(0);
