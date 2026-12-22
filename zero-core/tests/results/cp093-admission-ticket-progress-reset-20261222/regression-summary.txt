@@ -1,0 +1,7 @@
+PASS full Zero Core build and portable suite
+PASS native lifecycle suite (13 scenarios)
+PASS 10 additional native lifecycle suite repeats
+PASS exact 36-command BPF UAPI enum check
+PASS CP093 source-custody checker
+PASS production shell runner syntax
+PASS full Mini Horizon CI, including cross-process Python/Rust pilot transport; one existing recovered-client-process test remains ignored

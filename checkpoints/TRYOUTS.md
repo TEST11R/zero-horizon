@@ -1079,3 +1079,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for cross-process pilot protocol interoperability.
 - **Does not prove:** production host service, installed app authentication, tenant/member/device authority, grants, provider execution, Zero protected process composition, Terminal pilot or production release.
 - **Evidence:** components/mini-horizon/docs/build-log/cp092-python-rust-pilot-interop-20261222/.
+
+
+## ZH-T077 — CP093 admission-ticket ordering for progress reset (2026-12-22)
+
+- **Target:** era host; work/cp093-admission-ticket-covers-progress-reset-20261222.
+- **Method:** static production source-custody ordering check; three fresh Guardian-backed AArch64 QEMU TCG runs with slot 63 pre-seeded as ACCEPTED; full Zero Core portable suite; native lifecycle suite plus 10 repeats; exact BPF UAPI enum; Mini Horizon full CI.
+- **Observed:** source and checker place progress lookup/reset after successful in-flight CAS and before child TASK_STORAGE publication; lookup failure branches through the admission ticket-release path. Three fresh guest runs reset slot 63, then primary-Guardian loss triggered standby reaping of both protected members. Full suites passed.
+- **Verdict:** PASS for post-CAS reset ordering, ticket-release source contract and Guardian-backed stale-slot guest behavior.
+- **Does not prove:** a dedicated Guardian-close-during-reset userfaultfd interleaving. The legacy held-fork fixture lacks the current Guardian pair and was not bypassed. Real reboot, anti-rollback, power loss, native hardware or independent review are also not proven.
+- **Evidence:** zero-core/tests/results/cp093-admission-ticket-progress-reset-20261222/.

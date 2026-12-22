@@ -1,0 +1,2 @@
+461425abd7f55e9404e1e9ed51739147b87c40effea5b904fd558c4537242cfb  zero-core/src/seal.c
+485faad56aefdf3782720e2b392b9f196c6b84cb07747a652c28f66ab98eed5e  zero-core/scripts/check-bpf-command-custody.py
