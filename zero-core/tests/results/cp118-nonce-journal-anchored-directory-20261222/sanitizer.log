@@ -1,0 +1,6 @@
+PASS nonce journal exact records, durable append, corruption, symlink, alias and mode rejection
+PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection
+PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append
+PASS nonce journal accepts the largest record-aligned file below 8 MiB and rejects oversized journals
+PASS 16 simultaneous nonce-journal writer processes serialize complete records and sync file/directory
+BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim

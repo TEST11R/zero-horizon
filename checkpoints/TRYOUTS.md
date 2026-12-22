@@ -1320,3 +1320,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the named FIFO substitution case.
 - **Does not prove:** resistance to arbitrary kernel device behavior or denial-of-service by host root; the runtime directory remains outside the local journal's anti-rollback trust boundary.
 - **Evidence:** zero-core/tests/results/cp117-nonce-journal-fifo-nonblocking-guard-20261222/.
+
+
+## ZH-T101 — CP118 nonce journal anchored runtime directory (2026-12-22)
+
+- **Target:** production nonce-journal reader/writer path resolution and directory sync.
+- **Method:** open and validate the runtime directory once (real directory, expected effective UID, mode 0700/private); open the journal through openat on that descriptor; fsync the same descriptor after file fsync. Add negative tests for 0755 runtime permissions and symlinked runtime path.
+- **Observed:** integrity and fault suites passed 3/3. ASan+UBSan passed both binaries. CP112 crash cuts, CP113 all 64 short writes, CP114 size cap, CP115 16 concurrent writers, CP116 all digest lengths and CP117 FIFO rejection remain green.
+- **Verdict:** PASS for the named local path-custody and same-directory-fsync cases.
+- **Does not prove:** hostile host-root resistance, directory rename denial by a privileged adversary, physical power-loss or provider snapshot anti-rollback.
+- **Evidence:** zero-core/tests/results/cp118-nonce-journal-anchored-directory-20261222/.

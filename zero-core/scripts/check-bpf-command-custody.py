@@ -2169,8 +2169,8 @@ nonce_source = (Path(__file__).resolve().parents[1] / "src" / "nonce_journal.c")
 for required in (
     "flock(fd, LOCK_SH)",
     "flock(fd, LOCK_EX)",
-    "Always sync the parent directory",
-    "int synced = fsync(dir);",
+    "Always sync the anchored parent directory",
+    "if (fsync(dirfd) != 0)",
 ):
     if required not in nonce_source:
         raise SystemExit(f"FAIL CP115 nonce journal synchronization contract missing {required}")
@@ -2208,7 +2208,8 @@ print("PASS CP116 nonce digest length is bounded before indexing; malformed 0..6
 # CP117: reject special-file journal substitutions without blocking in open().
 for required in (
     "O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW",
-    "O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC",
+    "O_CREAT | O_WRONLY | O_APPEND | O_NONBLOCK |",
+    "O_NOFOLLOW | O_CLOEXEC, 0600",
 ):
     if required not in nonce_source:
         raise SystemExit(f"FAIL CP117 nonblocking journal open flag missing {required}")
@@ -2220,3 +2221,24 @@ for required in (
     if required not in nonce_input_test:
         raise SystemExit(f"FAIL CP117 FIFO substitution test missing {required}")
 print("PASS CP117 nonce journal rejects FIFO substitution without blocking read or write open")
+
+# CP118: anchor journal file and directory fsync to one validated runtime dirfd.
+for required in (
+    "static int open_runtime_dir(const char *runtime)",
+    "st.st_uid != geteuid()",
+    'openat(dirfd, "nonces"',
+    "O_RDONLY | O_DIRECTORY | O_NONBLOCK |",
+    "O_NOFOLLOW | O_CLOEXEC)",
+    "if (fsync(dirfd) != 0)",
+):
+    if required not in nonce_source:
+        raise SystemExit(f"FAIL CP118 anchored runtime-directory custody missing {required}")
+for required in (
+    "reject group/world-accessible runtime directory read",
+    "reject group/world-accessible runtime directory append",
+    "reject symlinked runtime directory read",
+    "reject symlinked runtime directory append",
+):
+    if required not in nonce_input_test:
+        raise SystemExit(f"FAIL CP118 runtime-directory custody test missing {required}")
+print("PASS CP118 nonce journal anchors openat/file fsync/directory fsync to a private validated runtime dirfd")

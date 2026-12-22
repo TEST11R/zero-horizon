@@ -16,7 +16,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -36,11 +35,44 @@ static int valid_hex(const char *hex) {
     }
     return hex[64] == 0;
 }
-static int journal_path(char path[512], const char *runtime) {
-    if (!runtime || !*runtime) return -1;
-    int n = snprintf(path, 512, "%s/nonces", runtime);
-    return n > 0 && n < 512 ? 0 : -1;
+
+static int open_runtime_dir(const char *runtime) {
+    if (!runtime || !*runtime) {
+        errno = EINVAL;
+        return -1;
+    }
+    int dirfd = open(runtime, O_RDONLY | O_DIRECTORY | O_NONBLOCK |
+                     O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) return -1;
+    struct stat st;
+    if (fstat(dirfd, &st) != 0) {
+        int saved = errno;
+        close(dirfd);
+        errno = saved;
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+        (st.st_mode & 077) != 0) {
+        close(dirfd);
+        errno = EPERM;
+        return -1;
+    }
+    return dirfd;
 }
+
+static int close_journal(int fd, int dirfd, int result) {
+    int saved = errno;
+    int close_error = 0;
+    if (close(fd) != 0) close_error = errno;
+    if (close(dirfd) != 0 && close_error == 0) close_error = errno;
+    if (close_error != 0) {
+        errno = close_error;
+        return -1;
+    }
+    errno = saved;
+    return result;
+}
+
 static int check_fd(int fd, struct stat *st) {
     if (fstat(fd, st) != 0) return -1;
     if (!S_ISREG(st->st_mode) || st->st_nlink != 1 ||
@@ -52,53 +84,80 @@ static int check_fd(int fd, struct stat *st) {
     }
     return 0;
 }
+
 int arcum_nonce_journal_seen(const char *runtime, const char *digest_hex) {
-    char path[512];
-    if (journal_path(path, runtime) || !valid_hex(digest_hex)) return -1;
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    if (!valid_hex(digest_hex)) return -1;
+    int dirfd = open_runtime_dir(runtime);
+    if (dirfd < 0) return errno == ENOENT ? 0 : -1;
+
+    int fd = openat(dirfd, "nonces",
+                    O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        int saved = errno;
+        if (close(dirfd) != 0) return -1;
+        errno = saved;
+        return saved == ENOENT ? 0 : -1;
+    }
+
     struct stat st;
     int result = -1;
     /* Readers must not observe an in-progress append from another process. */
-    if (flock(fd, LOCK_SH) != 0 || check_fd(fd, &st) != 0) goto done;
+    if (flock(fd, LOCK_SH) != 0 || check_fd(fd, &st) != 0)
+        return close_journal(fd, dirfd, -1);
+
     result = 0;
     for (off_t offset = 0; offset < st.st_size; offset += RECORD_BYTES) {
         char record[RECORD_BYTES];
         size_t n = 0;
         while (n < RECORD_BYTES) {
-            ssize_t got = read(fd, record + n, RECORD_BYTES - n);
+            ssize_t got = pread(fd, record + n, RECORD_BYTES - n,
+                                offset + (off_t)n);
             if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) { result = -1; goto done; }
+            if (got <= 0) {
+                errno = EBADMSG;
+                return close_journal(fd, dirfd, -1);
+            }
             n += (size_t)got;
         }
-        if (record[64] != '\n') { result = -1; goto done; }
+        if (record[64] != '\n') {
+            errno = EBADMSG;
+            return close_journal(fd, dirfd, -1);
+        }
         for (size_t i = 0; i < 64; i++) {
             char x = record[i];
             if (!((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f'))) {
-                result = -1;
-                goto done;
+                errno = EBADMSG;
+                return close_journal(fd, dirfd, -1);
             }
         }
         if (memcmp(record, digest_hex, 64) == 0) result = 1;
     }
-done:
-    if (close(fd) != 0) return -1;
-    return result;
+    return close_journal(fd, dirfd, result);
 }
+
 int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {
-    char path[512];
-    if (journal_path(path, runtime) || !valid_hex(digest_hex)) return -1;
-    /* Use an exclusive open-file-description lock so concurrent writers
-     * cannot interleave records and readers cannot inspect a partial append.
-     * Always sync the parent directory: a previous creator may have returned
-     * failure after file fsync but before its directory fsync. */
-    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND |
-                  O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
+    if (!valid_hex(digest_hex)) return -1;
+    int dirfd = open_runtime_dir(runtime);
+    if (dirfd < 0) return -1;
+
+    /* Use openat against the one validated directory fd, then an exclusive
+     * file lock. This binds the append and directory fsync to the same
+     * directory inode even if the runtime pathname is renamed concurrently. */
+    int fd = openat(dirfd, "nonces",
+                    O_CREAT | O_WRONLY | O_APPEND | O_NONBLOCK |
+                    O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int saved = errno;
+        if (close(dirfd) != 0) return -1;
+        errno = saved;
+        return -1;
+    }
+
     struct stat st;
-    int result = -1;
     if (flock(fd, LOCK_EX) != 0 || check_fd(fd, &st) != 0 ||
-        (uint64_t)st.st_size > MAX_JOURNAL_BYTES - RECORD_BYTES) goto done;
+        (uint64_t)st.st_size > MAX_JOURNAL_BYTES - RECORD_BYTES)
+        return close_journal(fd, dirfd, -1);
+
     char record[RECORD_BYTES];
     memcpy(record, digest_hex, 64);
     record[64] = '\n';
@@ -107,15 +166,13 @@ int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {
     while (n < 0 && errno == EINTR);
     /* A short write leaves a truncated record. Fail closed; a later
      * read rejects the malformed length. This is not a silent success. */
-    if (n != (ssize_t)sizeof record) goto done;
-    if (fsync(fd) != 0) goto done;
-    int dir = open(runtime, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (dir < 0) goto done;
-    int synced = fsync(dir);
-    int closed = close(dir);
-    if (synced != 0 || closed != 0) goto done;
-    result = 0;
-done:
-    if (close(fd) != 0) return -1;
-    return result;
+    if (n != (ssize_t)sizeof record)
+        return close_journal(fd, dirfd, -1);
+    if (fsync(fd) != 0)
+        return close_journal(fd, dirfd, -1);
+    /* Always sync the anchored parent directory, including existing-file
+     * appends, so a prior failed creator's directory sync is retried. */
+    if (fsync(dirfd) != 0)
+        return close_journal(fd, dirfd, -1);
+    return close_journal(fd, dirfd, 0);
 }

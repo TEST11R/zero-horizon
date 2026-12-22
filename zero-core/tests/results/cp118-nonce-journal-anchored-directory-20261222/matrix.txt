@@ -1,0 +1,14 @@
+CP118 anchored runtime-directory matrix
+=======================================
+1. Runtime directory 0700, owned by effective UID: read/write normal path PASS.
+2. Runtime directory changed to 0755: seen() rejects; commit() rejects.
+3. Runtime restored to 0700: normal journal path works.
+4. Symlinked runtime pathname: seen() rejects; commit() rejects.
+5. Journal accessed via openat on the anchored directory descriptor.
+6. Parent-directory fsync uses the same descriptor used for openat.
+
+Integrity test: 3/3 PASS
+Fault test: 3/3 PASS
+ASan+UBSan integrity binary: PASS
+ASan+UBSan fault binary: PASS
+Source-custody checker CP112–CP118: PASS

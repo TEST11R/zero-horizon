@@ -100,6 +100,22 @@ int main(void) {
     CHECK(arcum_nonce_journal_commit(home, b) == -1,
           "reject world-readable append");
     CHECK(chmod(path, 0600) == 0, "restore private journal permissions");
+    CHECK(chmod(home, 0755) == 0, "broaden runtime directory permissions");
+    CHECK(arcum_nonce_journal_seen(home, a) == -1,
+          "reject group/world-accessible runtime directory read");
+    CHECK(arcum_nonce_journal_commit(home, b) == -1,
+          "reject group/world-accessible runtime directory append");
+    CHECK(chmod(home, 0700) == 0, "restore private runtime directory");
+
+    char dir_alias[512];
+    CHECK(snprintf(dir_alias, sizeof dir_alias, "%s/dir-alias", home) <
+          (int)sizeof dir_alias, "runtime directory alias path");
+    CHECK(symlink(home, dir_alias) == 0, "create runtime directory symlink");
+    CHECK(arcum_nonce_journal_seen(dir_alias, a) == -1,
+          "reject symlinked runtime directory read");
+    CHECK(arcum_nonce_journal_commit(dir_alias, b) == -1,
+          "reject symlinked runtime directory append");
+    CHECK(unlink(dir_alias) == 0, "remove runtime directory symlink");
 
     CHECK(unlink(path) == 0, "remove journal before FIFO substitution");
     CHECK(mkfifo(path, 0600) == 0, "replace journal with FIFO");
