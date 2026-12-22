@@ -75,6 +75,8 @@ int main(int argc, char **argv) {
             dprintf(1, "ZH044_X86_64_TASK_STORAGE_ARM_PASS\n");
         else if (strcmp(mode, "--task-free-cleanup") == 0)
             dprintf(1, "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS\n");
+        else if (strcmp(mode, "--task-free-capacity-cleanup") == 0)
+            dprintf(1, "ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS\n");
         else if (strcmp(mode, "--supervisor-exit-cleanup") == 0)
             dprintf(1, "ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS\n");
         else

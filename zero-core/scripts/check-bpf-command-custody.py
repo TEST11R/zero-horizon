@@ -1178,10 +1178,19 @@ if "BPF_FUNC_task_storage_get" in seal[seal.find("static int build_task_admissio
     raise SystemExit("FAIL CP081 task_free completion must not depend on TASK_STORAGE lifetime")
 for required in (
     "task_free_inventory_cleanup_guest_test",
-    "CP081_EXIT_REPORT_CAPACITY 33",
+    "CP081_EXIT_REPORT_CAPACITY",
+    "(1 + CP081_SEQUENTIAL_EXIT_COUNT + CP081_FANIN_EXIT_COUNT)",
+    "CP081_EXIT_REPORT_CAPACITY CP100_FANIN_EXIT_COUNT",
+    "CP100_FANIN_EXIT_COUNT 63",
     "pthread_join(thread, NULL)",
     "for (int i = 0; i < 16; i++)",
     "fanin_count",
+    "workload_slots == 64",
+    "live_identity_count == 64",
+    "CP100_ALL_64_WORKLOADS_HELD",
+    "release_command != 'r'",
+    "release_tokens[CP100_FANIN_EXIT_COUNT]",
+    "ZH100_TASK_FREE_FULL_CAPACITY_PASS",
     "arcum_seal_test_inventory_snapshot",
     "active_still_present",
     "ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS",
@@ -1192,6 +1201,8 @@ for required in (
         raise SystemExit(f"FAIL CP081 guest exit/reap regression missing {required}")
 if "task-free-cleanup) marker=ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS ;;" not in admission_runner:
     raise SystemExit("FAIL CP081 AArch64 runner does not require the task-free marker")
+if "task-free-capacity-cleanup) marker=ZH100_TASK_FREE_FULL_CAPACITY_PASS ;;" not in admission_runner:
+    raise SystemExit("FAIL CP100 AArch64 runner does not require full-capacity task_free marker")
 x86_runner = (Path(__file__).resolve().parent / "run-x86-qemu-runtime-qualification.sh").read_text(encoding="utf-8")
 x86_init = (Path(__file__).resolve().parents[1] / "tests" / "x86-qemu-init.c").read_text(encoding="utf-8")
 if "task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_runner:
@@ -1203,6 +1214,12 @@ if 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' not in x86_runner:
     raise SystemExit("FAIL x86 task_free runner does not require CP082 supervisor retirement")
 if "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_init:
     raise SystemExit("FAIL CP081 x86_64 init does not publish the task-free marker")
+if "task-free-capacity-cleanup) marker=ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS" not in x86_runner or \
+        "ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS" not in x86_init:
+    raise SystemExit("FAIL CP100 x86_64 guest/init marker wiring missing")
+if '[ "$mode" = "task-free-capacity-cleanup" ]' not in x86_runner or \
+        "ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS" not in x86_runner:
+    raise SystemExit("FAIL CP100 x86_64 runner omits supervisor retirement assertion")
 # CP082: pre-existing supervisor tasks receive an exact exit identity while
 # TASK_STORAGE is still attached; final task_free then retires the supervisor
 # slot only after outstanding iterator references have drained.

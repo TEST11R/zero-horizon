@@ -229,9 +229,16 @@ static void *task_storage_thread_entry(void *context) {
     return NULL;
 }
 
-#define CP081_EXIT_REPORT_CAPACITY 33
+#define CP081_SEQUENTIAL_EXIT_COUNT 16
+#define CP081_FANIN_EXIT_COUNT 16
+#define CP100_FANIN_EXIT_COUNT 63
+#define CP081_BASE_EXIT_REPORT_CAPACITY \
+    (1 + CP081_SEQUENTIAL_EXIT_COUNT + CP081_FANIN_EXIT_COUNT)
+#define CP081_EXIT_REPORT_CAPACITY CP100_FANIN_EXIT_COUNT
 struct cp081_exit_report {
     int count;
+    int live_start;
+    int live_count;
     pid_t task_ids[CP081_EXIT_REPORT_CAPACITY];
     pid_t active_pid;
 };
@@ -1043,8 +1050,9 @@ static int supervisor_lease_expiry_guest_test(void) {
  * inventory slot after successful fork publication, including CLONE_THREAD
  * TIDs, without erasing a live sibling or leaving stale inventory to the
  * group reaper. This runs only in the disposable PID-1 guest. */
-static int task_free_inventory_cleanup_guest_test(void) {
+static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
     int request[2] = {-1, -1}, report_pipe[2] = {-1, -1};
+    int task_gate[2] = {-1, -1};
     int guardian_ready[2] = {-1, -1}, guardian_stop[2] = {-1, -1};
     pid_t supervisor = -1, supervisor2 = -1, guardian = -1;
     int supervisor_pidfd = -1, supervisor2_pidfd = -1, guardian_pidfd = -1;
@@ -1064,7 +1072,8 @@ static int task_free_inventory_cleanup_guest_test(void) {
         perror("CP081 arcum_seal_init");
         return 1;
     }
-    if (pipe(request) != 0 || pipe(report_pipe) != 0 ||
+    if ((capacity_mode && pipe(task_gate) != 0) ||
+        pipe(request) != 0 || pipe(report_pipe) != 0 ||
         pipe(guardian_ready) != 0 || pipe(guardian_stop) != 0) {
         perror("CP081 pipes");
         goto done;
@@ -1091,67 +1100,154 @@ static int task_free_inventory_cleanup_guest_test(void) {
         struct cp081_exit_report child_report;
         memset(&child_report, 0, sizeof child_report);
 
-        /* A pthread owns a distinct TID and TASK_STORAGE record. Its nested
-         * fork must be denied before the thread exits and task_free runs. */
-        struct cp081_exit_thread_context thread_context = {0, 0};
-        pthread_t thread;
-        int thread_rc = pthread_create(&thread, NULL, cp081_exit_thread_entry,
-                                       &thread_context);
-        if (thread_rc != 0 || pthread_join(thread, NULL) != 0 ||
-            !thread_context.nested_fork_denied || thread_context.tid <= 0)
-            _exit(101);
-        child_report.task_ids[child_report.count++] = thread_context.tid;
-        dprintf(2, "CP081_THREAD_EXITED tid=%d\n", (int)thread_context.tid);
+        if (!capacity_mode) {
+            /* A pthread owns a distinct TID and TASK_STORAGE record. Its nested
+             * fork must be denied before the thread exits and task_free runs. */
+            struct cp081_exit_thread_context thread_context = {0, 0};
+            pthread_t thread;
+            int thread_rc = pthread_create(&thread, NULL, cp081_exit_thread_entry,
+                                           &thread_context);
+            if (thread_rc != 0 || pthread_join(thread, NULL) != 0 ||
+                !thread_context.nested_fork_denied || thread_context.tid <= 0)
+                _exit(101);
+            child_report.task_ids[child_report.count++] = thread_context.tid;
+            dprintf(2, "CP081_THREAD_EXITED tid=%d\n", (int)thread_context.tid);
 
-        /* Sequential exit/reap exercises task_free after each successful
-         * sched_process_fork publication. */
-        for (int i = 0; i < 16; i++) {
-            pid_t child = fork();
-            if (child == 0) _exit(0);
-            if (child < 0 || child_report.count >= CP081_EXIT_REPORT_CAPACITY)
-                _exit(102);
-            int status = 0;
-            if (waitpid(child, &status, 0) != child ||
-                !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-                _exit(103);
-            child_report.task_ids[child_report.count++] = child;
+            /* Sequential exit/reap exercises task_free after each successful
+             * sched_process_fork publication. */
+            for (int i = 0; i < CP081_SEQUENTIAL_EXIT_COUNT; i++) {
+                pid_t child = fork();
+                if (child == 0) _exit(0);
+                if (child < 0 || child_report.count >= CP081_EXIT_REPORT_CAPACITY)
+                    _exit(102);
+                int status = 0;
+                if (waitpid(child, &status, 0) != child ||
+                    !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                    _exit(103);
+                child_report.task_ids[child_report.count++] = child;
+            }
+            dprintf(2, "CP081_SEQUENTIAL_EXITS_DONE\n");
+        } else {
+            dprintf(2, "CP100_CAPACITY_SCENARIO_NO_PRIOR_FORKS\n");
         }
-        dprintf(2, "CP081_SEQUENTIAL_EXITS_DONE\n");
 
         /* High fan-in creates a burst of live records before the parent
-         * waits/reaps them, then verifies all 16 inventory slots retire. */
-        pid_t fanin[16];
+         * waits/reaps them. CP100 holds 63 children and one live sibling at
+         * once, filling the exact 64-slot workload partition. */
+        const int fanin_target = capacity_mode ? CP100_FANIN_EXIT_COUNT :
+                                                  CP081_FANIN_EXIT_COUNT;
+        pid_t fanin[CP100_FANIN_EXIT_COUNT];
         int fanin_count = 0;
-        for (int i = 0; i < 16; i++) {
+        if (capacity_mode) child_report.live_start = child_report.count;
+        for (int i = 0; i < fanin_target; i++) {
             pid_t child = fork();
-            if (child == 0) _exit(0);
-            if (child < 0) _exit(104);
+            if (child == 0) {
+                if (capacity_mode) {
+                    char token = 0;
+                    close(request[0]);
+                    close(report_pipe[1]);
+                    if (task_gate[1] >= 0) close(task_gate[1]);
+                    if (task_gate[0] < 0 ||
+                        cp081_read_all(task_gate[0], &token, 1) != 0 ||
+                        token != 'R')
+                        _exit(104);
+                    close(task_gate[0]);
+                }
+                _exit(0);
+            }
+            if (child < 0) _exit(105);
+            if (capacity_mode) {
+                if (child_report.count >= CP081_EXIT_REPORT_CAPACITY)
+                    _exit(106);
+                child_report.task_ids[child_report.count++] = child;
+            }
             fanin[fanin_count++] = child;
         }
+
+        pid_t live = -1;
+        if (capacity_mode) {
+            live = fork();
+            if (live == 0) {
+                close(request[0]);
+                close(report_pipe[1]);
+                if (task_gate[0] >= 0) close(task_gate[0]);
+                if (task_gate[1] >= 0) close(task_gate[1]);
+                for (;;) pause();
+            }
+            if (live < 0) _exit(106);
+            child_report.active_pid = live;
+            child_report.live_count = fanin_count;
+            /* Every fan-in child inherited the read end; the supervisor
+             * itself must not keep a reader alive while the owner releases. */
+            if (task_gate[0] >= 0) {
+                close(task_gate[0]);
+                task_gate[0] = -1;
+            }
+            if (child_report.count != CP100_FANIN_EXIT_COUNT ||
+                cp081_write_all(report_pipe[1], &child_report,
+                                sizeof child_report) != 0)
+                _exit(107);
+            dprintf(2, "CP100_ALL_64_WORKLOADS_HELD live=%d fanin=%d exited_before=%d\n",
+                    fanin_count + 1, fanin_count, child_report.live_start);
+            char release_command = 0;
+            if (cp081_read_all(request[0], &release_command, 1) != 0 ||
+                release_command != 'r')
+                _exit(108);
+            char release_tokens[CP100_FANIN_EXIT_COUNT];
+            memset(release_tokens, 'R', sizeof release_tokens);
+            if (task_gate[1] < 0 ||
+                cp081_write_all(task_gate[1], release_tokens,
+                                sizeof release_tokens) != 0)
+                _exit(109);
+            close(task_gate[1]);
+            task_gate[1] = -1;
+        }
+
         for (int i = 0; i < fanin_count; i++) {
             int status = 0;
             if (waitpid(fanin[i], &status, 0) != fanin[i] ||
-                !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
-                child_report.count >= CP081_EXIT_REPORT_CAPACITY)
-                _exit(105);
-            child_report.task_ids[child_report.count++] = fanin[i];
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+                _exit(110);
+            if (!capacity_mode) {
+                if (child_report.count >= CP081_EXIT_REPORT_CAPACITY)
+                    _exit(111);
+                child_report.task_ids[child_report.count++] = fanin[i];
+            }
         }
-        dprintf(2, "CP081_FANIN_EXITS_DONE\n");
+        dprintf(2, "CP081_FANIN_EXITS_DONE count=%d\n", fanin_count);
 
-        /* Keep one workload alive as a positive control: cleanup must not
-         * accidentally erase a sibling's active inventory slot. */
-        pid_t live = fork();
-        if (live == 0) {
-            for (;;) pause();
+        if (!capacity_mode) {
+            live = fork();
+            if (live == 0) {
+                for (;;) pause();
+            }
+            if (live < 0) _exit(111);
+            child_report.active_pid = live;
+            child_report.live_start = 0;
+            child_report.live_count = 0;
+            if (child_report.count != CP081_BASE_EXIT_REPORT_CAPACITY ||
+                cp081_write_all(report_pipe[1], &child_report,
+                                sizeof child_report) != 0)
+                _exit(112);
+        } else {
+            if (cp081_write_all(report_pipe[1], "D", 1) != 0)
+                _exit(113);
         }
-        if (live < 0) _exit(106);
-        child_report.active_pid = live;
-        if (child_report.count != CP081_EXIT_REPORT_CAPACITY ||
-            cp081_write_all(report_pipe[1], &child_report,
-                            sizeof child_report) != 0)
-            _exit(107);
         dprintf(2, "CP081_CHILD_REPORT_SENT count=%d\n", child_report.count);
         for (;;) pause();
+    }
+
+    /* The capacity test's children inherited their own gate readers from the
+     * first supervisor; the owner must not keep an extra reader open. */
+    if (capacity_mode) {
+        if (task_gate[0] >= 0) {
+            close(task_gate[0]);
+            task_gate[0] = -1;
+        }
+        if (task_gate[1] >= 0) {
+            close(task_gate[1]);
+            task_gate[1] = -1;
+        }
     }
 
     /* A second independently enrolled supervisor stays idle. The reaper must
@@ -1165,6 +1261,7 @@ static int task_free_inventory_cleanup_guest_test(void) {
     if (supervisor2 == 0) {
         close(request[0]); close(request[1]);
         close(report_pipe[0]); close(report_pipe[1]);
+        if (task_gate[1] >= 0) close(task_gate[1]);
         close(guardian_ready[0]); close(guardian_ready[1]);
         close(guardian_stop[0]); close(guardian_stop[1]);
         for (;;) pause();
@@ -1217,6 +1314,7 @@ static int task_free_inventory_cleanup_guest_test(void) {
         goto done;
     }
     if (guardian == 0) {
+        if (task_gate[1] >= 0) close(task_gate[1]);
         close(guardian_ready[0]);
         close(guardian_stop[1]);
         if (arcum_seal_guardian_prepare() != 0 ||
@@ -1253,15 +1351,92 @@ static int task_free_inventory_cleanup_guest_test(void) {
     }
 
     dprintf(2, "CP081_ARM_DONE sending workload request\n");
+    const int expected_exit_count = capacity_mode ? CP100_FANIN_EXIT_COUNT :
+                                                      CP081_BASE_EXIT_REPORT_CAPACITY;
     if (cp081_write_all(request[1], "x", 1) != 0 ||
         cp081_read_all(report_pipe[0], &report, sizeof report) != 0 ||
-        report.count != CP081_EXIT_REPORT_CAPACITY || report.active_pid <= 0) {
+        report.count != expected_exit_count || report.active_pid <= 0) {
         fprintf(stderr, "FAIL CP081 supervisor did not return complete exit report errno=%d\n",
                 errno);
         goto done;
     }
     active_pid = report.active_pid;
     dprintf(2, "CP081_OWNER_REPORT_RECEIVED count=%d\n", report.count);
+    uint32_t inventory_pids[128], inventory_roles[128];
+    int inventory_count = 0;
+
+    if (capacity_mode) {
+        if (report.live_start != 0 ||
+            report.live_count != CP100_FANIN_EXIT_COUNT ||
+            report.live_start + report.live_count != report.count) {
+            fprintf(stderr, "FAIL CP100 live report boundaries start=%d live=%d count=%d\n",
+                    report.live_start, report.live_count, report.count);
+            goto done;
+        }
+        int capacity_observed = 0;
+        size_t live_identity_count = 0;
+        for (int attempt = 0; attempt < 200 && !capacity_observed; attempt++) {
+            inventory_count = arcum_seal_test_inventory_snapshot(
+                inventory_pids, inventory_roles, 128);
+            if (inventory_count != 128) {
+                fprintf(stderr, "FAIL CP100 pre-release inventory snapshot count=%d errno=%d\n",
+                        inventory_count, errno);
+                goto done;
+            }
+            int workload_slots = 0;
+            for (uint32_t slot = 0; slot < 64; slot++)
+                if (inventory_roles[slot] != 0) workload_slots++;
+            int exited_entries_absent = 1;
+            for (int i = 0; i < report.live_start; i++) {
+                for (uint32_t slot = 0; slot < 128; slot++) {
+                    if (inventory_pids[slot] == (uint32_t)report.task_ids[i] &&
+                        inventory_roles[slot] != 0)
+                        exited_entries_absent = 0;
+                }
+            }
+            int live_children_present = 1;
+            for (int i = report.live_start; i < report.count; i++) {
+                int found = 0;
+                for (uint32_t slot = 0; slot < 64; slot++) {
+                    if (inventory_pids[slot] == (uint32_t)report.task_ids[i] &&
+                        inventory_roles[slot] != 0) {
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found) live_children_present = 0;
+            }
+            int active_present = 0;
+            for (uint32_t slot = 0; slot < 64; slot++)
+                if (inventory_pids[slot] == (uint32_t)active_pid &&
+                    inventory_roles[slot] != 0)
+                    active_present = 1;
+            live_identity_count = SIZE_MAX;
+            if (workload_slots == 64 && exited_entries_absent &&
+                live_children_present && active_present &&
+                arcum_seal_test_inventory_identity_count(&live_identity_count) == 0 &&
+                live_identity_count == 64)
+                capacity_observed = 1;
+            if (!capacity_observed) {
+                struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+                while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+            }
+        }
+        if (!capacity_observed) {
+            fprintf(stderr, "FAIL CP100 did not observe 64 live workload slots and 64 identity entries\n");
+            goto done;
+        }
+        puts("PASS CP100 exact 64-slot workload inventory and identity index observed before releasing 63 held children");
+        if (cp081_write_all(request[1], "r", 1) != 0) {
+            perror("CP100 release command");
+            goto done;
+        }
+        char completed = 0;
+        if (cp081_read_all(report_pipe[0], &completed, 1) != 0 || completed != 'D') {
+            fprintf(stderr, "FAIL CP100 supervisor did not finish reaping released fan-in children\n");
+            goto done;
+        }
+    }
 
     uint64_t admission_state = UINT64_MAX;
     dprintf(2, "CP081_CHECKING_ADMISSION_AND_INVENTORY\n");
@@ -1271,8 +1446,7 @@ static int task_free_inventory_cleanup_guest_test(void) {
                 (unsigned long long)admission_state, errno);
         goto done;
     }
-    uint32_t inventory_pids[128], inventory_roles[128];
-    int inventory_count = arcum_seal_test_inventory_snapshot(
+    inventory_count = arcum_seal_test_inventory_snapshot(
         inventory_pids, inventory_roles, 128);
     if (inventory_count != 128) {
         fprintf(stderr, "FAIL CP081 inventory snapshot count=%d errno=%d\n",
@@ -1371,10 +1545,16 @@ static int task_free_inventory_cleanup_guest_test(void) {
         goto done;
     }
     dprintf(2, "CP081_EXITED_INVENTORY_CLEARED\n");
-    puts("PASS CP081 task_free retired all 33 successful-exit inventory entries: one CLONE_THREAD TID, 16 sequential children, 16 high-fan-in children");
-    puts("PASS CP081 active workload inventory survived sibling task_free cleanup");
-    puts("PASS CP081 admission reservations returned to zero after successful fork publication");
-    puts("ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS");
+    if (capacity_mode) {
+        puts("PASS CP100 task_free retired all 63 held children after the 64-workload capacity boundary");
+        puts("PASS CP100 exact 64 live workload slots drained to one live sibling without identity leaks");
+        puts("ZH100_TASK_FREE_FULL_CAPACITY_PASS");
+    } else {
+        puts("PASS CP081 task_free retired all 33 successful-exit inventory entries: one CLONE_THREAD TID, 16 sequential children, 16 high-fan-in children");
+        puts("PASS CP081 active workload inventory survived sibling task_free cleanup");
+        puts("PASS CP081 admission reservations returned to zero after successful fork publication");
+        puts("ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS");
+    }
 
     if (arcum_seal_revoke_group_now(1, &reap) != 0 ||
         reap.matched != 3 || reap.signaled != 3 || reap.failed != 0) {
@@ -1466,7 +1646,7 @@ static int task_free_inventory_cleanup_guest_test(void) {
         goto done;
     }
     guardian = -1;
-    puts("PASS CP081 bounded group reaper still found and reaped the two live records after 33 exits");
+    puts("PASS CP081 bounded group reaper still found and reaped both supervisors and the live workload after task_free stress");
     rc = 0;
 
 done:
@@ -1498,6 +1678,8 @@ done:
     if (guardian_ready[1] >= 0) close(guardian_ready[1]);
     if (guardian_stop[0] >= 0) close(guardian_stop[0]);
     if (guardian_stop[1] >= 0) close(guardian_stop[1]);
+    if (task_gate[0] >= 0) close(task_gate[0]);
+    if (task_gate[1] >= 0) close(task_gate[1]);
     return rc;
 }
 
@@ -5676,10 +5858,13 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--guardian-lease-expiry") == 0)
         return guardian_owner_death_guest_test(1);
     if (argc > 1 && strcmp(argv[1], "--task-free-cleanup") == 0) {
-        return task_free_inventory_cleanup_guest_test();
+        return task_free_inventory_cleanup_guest_test(0);
+    }
+    if (argc > 1 && strcmp(argv[1], "--task-free-capacity-cleanup") == 0) {
+        return task_free_inventory_cleanup_guest_test(1);
     }
     if (argc > 1 && strcmp(argv[1], "--supervisor-exit-cleanup") == 0) {
-        return task_free_inventory_cleanup_guest_test();
+        return task_free_inventory_cleanup_guest_test(0);
     }
     if (argc > 1 && strcmp(argv[1], "--lease-expiry") == 0) {
         return supervisor_lease_expiry_guest_test();

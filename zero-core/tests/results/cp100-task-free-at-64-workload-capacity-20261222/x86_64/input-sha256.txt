@@ -1,0 +1,16 @@
+ef9494908532987be2e4089ea53cc3ab754e2f42fd2f079a7f265a7df551e128  /tmp/zh044-kernel-deb/extracted/boot/vmlinuz-6.17.0-42-generic
+e5bd174b30685e04d7a1f6b689d86411835d45fd3706dfce6eff8ca225f91714  /data/gpt-zero/zero-horizon-cp087/zero-core/bin-x86/arcum-bpf-command-policy-guest
+a7712857bd7762ae1203e7b601c8b3bcc9196a57bfecb09a056c82662f205ff2  /tmp/cp100-x86-current-source-20261222/.x86-qemu.HpiIU1/root/init
+6eed88bd880445ac07a1e3f4a5632c6a0b3a2c8610194d5a8767412d6e371f9b  /tmp/cp100-x86-current-source-20261222/.x86-qemu.HpiIU1/initramfs.cpio.gz
+f071a2da57a1a0bff5c37082a9369ef520df13101a66f1886d1d1093a7cf7e05  /tmp/cp100-x86-current-source-20261222/task-free-cleanup-run-1.serial.log
+11514e753f73b6f59d53e850be8043954736ddbc7168c3c51481883b03237b78  /tmp/cp100-x86-current-source-20261222/task-free-cleanup-run-1.serial.log.gz
+12d29a3482d9163e45316a589357c368a59d84b0b9dbafe57cd5203a5629fd47  /tmp/cp100-x86-current-source-20261222/task-free-cleanup-run-2.serial.log
+051f9195009b29ef9aeda572567b78e8e1b6d72f55a32e373536504f6d2e10fc  /tmp/cp100-x86-current-source-20261222/task-free-cleanup-run-2.serial.log.gz
+832f2fa7f6e28d93a5b43a3b748e9c38373a706c9f22104c15ea3383d9d2c0e1  /tmp/cp100-x86-current-source-20261222/task-free-cleanup-run-3.serial.log
+95f58b581c7f0885ba55b9e44d3698eb6b41c884113b093f5436c8e891928fee  /tmp/cp100-x86-current-source-20261222/task-free-cleanup-run-3.serial.log.gz
+0cdff1da6798dccc1254a571578d8857d9d4e41fd50045d44e3c240590936c30  /tmp/cp100-x86-current-source-20261222/task-free-capacity-cleanup-run-1.serial.log
+e561b8c7cbccc038e34d32212aee776c7b9411bd803219366c0839aaacb312bb  /tmp/cp100-x86-current-source-20261222/task-free-capacity-cleanup-run-1.serial.log.gz
+e632759ad2c563cb0a9103443052237578bd11cb656257ceabcd8b43c75cb8ee  /tmp/cp100-x86-current-source-20261222/task-free-capacity-cleanup-run-2.serial.log
+8c944f5c9a8d73386a1d955b0e091423e3a03d8a7d31d46fbf9a76e9320d9a68  /tmp/cp100-x86-current-source-20261222/task-free-capacity-cleanup-run-2.serial.log.gz
+64ccb5e64a8617713948c46b903940890025bb51ccdd24c5658dbf73762e2c35  /tmp/cp100-x86-current-source-20261222/task-free-capacity-cleanup-run-3.serial.log
+2386627cb60daeac6b9a479022dcb3169ca885e29e4c79b194b9d003cca6a156  /tmp/cp100-x86-current-source-20261222/task-free-capacity-cleanup-run-3.serial.log.gz

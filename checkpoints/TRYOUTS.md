@@ -1147,3 +1147,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for abrupt QEMU-process crash/restart recovery from the same persistent guest disk in the recorded TCG scenario.
 - **Does not prove:** physical power removal, host reboot, controller write-cache loss, malicious provider snapshot rollback, hardware monotonic anti-rollback, native KVM/Firecracker/jailer, or independent kernel/BPF/LSM review.
 - **Evidence:** `zero-core/tests/results/cp099-qemu-process-crash-recovery-20261222/`.
+
+
+## ZH-T084 — CP100 task-free identity retirement at full workload capacity (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 and x86_64 Ubuntu 6.17.0-42 guest kernels under QEMU TCG.
+- **Method:** run CP081 baseline `task-free-cleanup` and new `task-free-capacity-cleanup` modes three times on each architecture. In CP100, create 63 pipe-held children plus one live sibling from a fresh scenario with no earlier workload forks; owner must inspect the full inventory and identity map before authorizing the children to exit; verify task_free cleanup, active sibling preservation, Guardian reaping and CP082 supervisor-slot retirement.
+- **Observed:** 12/12 boots passed. AArch64 baseline 3/3 and capacity 3/3; x86_64 baseline 3/3 and capacity 3/3. All six capacity boots emitted exact 64-slot/64-identity pre-release evidence, retired all 63 child identities, preserved one live sibling and completed CP082 supervisor retirement. A combined independent log scan rechecked all 12 logs.
+- **Verdict:** PASS for the bounded full-capacity task_free scenario on both QEMU TCG guest architectures.
+- **Does not prove:** native x86 hardware/KVM, every task_free/reaper/TID/namespace race, physical power-loss, anti-rollback or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp100-task-free-at-64-workload-capacity-20261222/`.

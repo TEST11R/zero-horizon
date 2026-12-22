@@ -1,0 +1,7 @@
+AArch64:
+  BPF_GUEST_MODES='task-free-cleanup task-free-capacity-cleanup' BPF_GUEST_RUNS=3
+  Kernel: Oracle 7.0.0-1017 AArch64, QEMU TCG
+x86_64:
+  X86_QEMU_MODES='task-free-cleanup task-free-capacity-cleanup' E2E_RUNS=3
+  Kernel: Ubuntu 6.17.0-42-generic x86_64, QEMU TCG
+Each architecture runs three independent fresh guests per mode. Total: 12 boot logs.

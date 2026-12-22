@@ -52,6 +52,7 @@ for mode in $modes; do
         full-seal-init) marker=ZH044_X86_64_FULL_SEAL_INIT_PASS; init_arg=--full-seal-init ;;
         arm-success) marker=ZH044_X86_64_TASK_STORAGE_ARM_PASS; init_arg=--arm-success ;;
         task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS; init_arg=--task-free-cleanup ;;
+        task-free-capacity-cleanup) marker=ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS; init_arg=--task-free-capacity-cleanup ;;
         supervisor-exit-cleanup) marker=ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS; init_arg=--supervisor-exit-cleanup ;;
     esac
     for run in $(seq 1 "$runs"); do
@@ -70,7 +71,8 @@ for mode in $modes; do
             tail -160 "$log" >&2
             exit 1
         }
-        if [ "$mode" = "task-free-cleanup" ]; then
+        if [ "$mode" = "task-free-cleanup" ] ||
+           [ "$mode" = "task-free-capacity-cleanup" ]; then
             grep -q 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' "$log" || {
                 echo "FAIL x86 CP082 supervisor task_free retirement marker missing run $run" >&2
                 tail -160 "$log" >&2

@@ -1,0 +1,9 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh029-production-bpf-command/Image
+ef9494908532987be2e4089ea53cc3ab754e2f42fd2f079a7f265a7df551e128  /tmp/zh044-kernel-deb/extracted/boot/vmlinuz-6.17.0-42-generic
+b9cd5d0e78069abe4af5490e7fb7d91a82cab815c3f40bbe48591de6754ed884  zero-core/bin/arcum-bpf-command-policy-guest
+e5bd174b30685e04d7a1f6b689d86411835d45fd3706dfce6eff8ca225f91714  zero-core/bin-x86/arcum-bpf-command-policy-guest
+f7db570485ce3951871f422f8d5276a7ead18afbd59e6b02b3568878f2cf4eb4  zero-core/tests/guest-bpf-command-policy.c
+dd3d167b11b4b199a2464a24f5ebef85d8127be2e1ad72345c107b837edf4976  zero-core/scripts/run-production-bpf-guest.sh
+52b47429bae0bd1ec17f522fea85f61ae69279511cf66b26cdec67cb00a55aee  zero-core/scripts/run-x86-qemu-runtime-qualification.sh
+3cd3a73ce623b3d3def15cb1c86bc4708377796631834b9b589c589fa42497d5  zero-core/tests/x86-qemu-init.c
+2c9f4a2dd3179108a377f2c1b0e544cdddae141b9135749a995bf2b8f1eb8f6c  zero-core/scripts/check-bpf-command-custody.py
