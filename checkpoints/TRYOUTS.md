@@ -1039,3 +1039,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Observed:** exit 0 in 91.69 seconds. Rust unit/integration and doctest suites passed (one existing test remains ignored); Python helper suites reported 12 and 8 tests passed; optimized release build completed.
 - **Verdict:** PASS for the Mini Horizon component local CI/build/test contract.
 - **Does not prove:** protected Zero-managed process composition, canonical SSDB/Auth/AMF integration, production provider isolation, Terminal V4 pilot or production release.
+
+
+## ZH-T073 — CP089 concurrent recovery generation serialization (2026-12-22)
+
+- **Target:** era host; zero-horizon CP089 feature branch.
+- **Method:** make -C zero-core -j2 all test-portable; make -C integration/zero-process-lifecycle clean test; exact 36-command BPF UAPI enum check.
+- **Observed:** five rounds of 16 independent processes each competed to begin the same next journal generation. Exactly one append succeeded per round; 75 losing attempts returned the expected EINVAL transition conflict. The resulting journal read back PREPARING/generation 2/sequence 5 and advanced through ARMING and ARMED.
+- **Verdict:** PASS for local process-level journal transition serialization.
+- **Does not prove:** an independent anti-rollback trust anchor, host-root-resistant rollback protection, power-loss or reboot durability, production host qualification or independent security review.
+- **Evidence:** zero-core/tests/results/cp089-recovery-generation-concurrency-20261222/.
