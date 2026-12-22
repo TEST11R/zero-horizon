@@ -1,0 +1,24 @@
+test_every_incomplete_reply_prefix_is_rejected (test_client.CheckedAddTransportTests.test_every_incomplete_reply_prefix_is_rejected) ... ok
+test_exact_request_and_reply_golden_bytes (test_client.CheckedAddTransportTests.test_exact_request_and_reply_golden_bytes) ... ok
+test_expired_deadline_rejected_before_write (test_client.CheckedAddTransportTests.test_expired_deadline_rejected_before_write) ... ok
+test_slow_drip_cannot_extend_the_absolute_five_second_call_cap (test_client.CheckedAddTransportTests.test_slow_drip_cannot_extend_the_absolute_five_second_call_cap) ... ok
+test_slow_reply_is_bounded_and_never_retried (test_client.CheckedAddTransportTests.test_slow_reply_is_bounded_and_never_retried) ... ok
+test_trailing_byte_rejected (test_client.CheckedAddTransportTests.test_trailing_byte_rejected) ... ok
+test_truncated_reply_rejected (test_client.CheckedAddTransportTests.test_truncated_reply_rejected) ... ok
+test_wrong_peer_is_rejected_before_any_request_bytes (test_client.CheckedAddTransportTests.test_wrong_peer_is_rejected_before_any_request_bytes) ... ok
+test_wrong_request_id_rejected (test_client.CheckedAddTransportTests.test_wrong_request_id_rejected) ... ok
+test_wrong_tag_rejected (test_client.CheckedAddTransportTests.test_wrong_tag_rejected) ... ok
+test_zero_request_id_and_out_of_range_operands_rejected (test_client.CheckedAddTransportTests.test_zero_request_id_and_out_of_range_operands_rejected) ... ok
+test_arcum_existing_env_maps_to_separate_tenant_and_platform_realms (test_config.PreAuthConfigurationTests.test_arcum_existing_env_maps_to_separate_tenant_and_platform_realms) ... ok
+test_bootstrap_config_loads_before_any_login (test_config.PreAuthConfigurationTests.test_bootstrap_config_loads_before_any_login) ... ok
+test_local_development_auth_is_not_allowed_in_production (test_config.PreAuthConfigurationTests.test_local_development_auth_is_not_allowed_in_production) ... ok
+test_oidc_realm_requires_resource_audience_distinct_from_client_id (test_config.PreAuthConfigurationTests.test_oidc_realm_requires_resource_audience_distinct_from_client_id) ... ok
+test_oidc_state_cookie_must_be_secure_in_production (test_config.PreAuthConfigurationTests.test_oidc_state_cookie_must_be_secure_in_production) ... ok
+test_production_auth_requires_secure_httponly_unique_cookies (test_config.PreAuthConfigurationTests.test_production_auth_requires_secure_httponly_unique_cookies) ... ok
+test_public_config_rejects_secret_values (test_config.PreAuthConfigurationTests.test_public_config_rejects_secret_values) ... ok
+test_string_boolean_is_rejected_in_pre_auth_config (test_config.PreAuthConfigurationTests.test_string_boolean_is_rejected_in_pre_auth_config) ... ok
+
+----------------------------------------------------------------------
+Ran 19 tests in 0.240s
+
+OK

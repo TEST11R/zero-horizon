@@ -1,0 +1,4 @@
+f28f3b935abb4acf81c85eff869156931a147952561bdcf48352b15940db97d7  components/mini-horizon/templates/client-app/python/src/{{PACKAGE_NAME}}/client.py.template
+05cee7310c8d70063e69f3466845f82c15d430441b3cd3e02af540206d499c49  components/mini-horizon/templates/client-app/python/tests/test_client.py.template
+ab42c7ade7e601eb41f690269bc48c4aa8a9cd9755f7debbe755519d59e4780a  components/mini-horizon/tools/create_client_app.py
+71ea9d70e59139f58c1d127185e06160a2e63e99163ca05d4379c20ce7c185b1  components/mini-horizon/tools/test_client_app_template.py

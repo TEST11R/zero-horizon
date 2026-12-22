@@ -1049,3 +1049,12 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for local process-level journal transition serialization.
 - **Does not prove:** an independent anti-rollback trust anchor, host-root-resistant rollback protection, power-loss or reboot durability, production host qualification or independent security review.
 - **Evidence:** zero-core/tests/results/cp089-recovery-generation-concurrency-20261222/.
+
+## ZH-T074 — CP090 generated Python checked-add transport (2026-12-22)
+
+- **Target:** era host; components/mini-horizon in the CP090 workspace.
+- **Method:** generate a Python client app with tools/create_client_app.py; run compileall; run python3 -W error::ResourceWarning -m unittest discover -s tests -v; run sh ci/check.sh.
+- **Observed:** generator produced 10 files; generated app compiled; 19 Python tests passed, 0 failed. Tests include exact request/reply bytes, every incomplete 24-byte reply prefix, peer credential mismatch, wrong tag/request ID, trailing data, numeric bounds, expiry and slow-drip absolute deadline. Full Mini Horizon CI exited 0; Rust suites, Python helpers, formatting/lint and optimized release build passed. One existing recovered-client-process test remains ignored.
+- **Verdict:** PASS for the narrow generated Python checked-add pilot transport and recorded Mini Horizon component CI.
+- **Does not prove:** general Python V2 typed capabilities, app identity, tenant authority, grants, provider execution, authenticated app IPC, Zero-managed process composition or production readiness.
+- **Evidence:** components/mini-horizon/docs/build-log/cp090-python-checked-add-transport-20261222/.

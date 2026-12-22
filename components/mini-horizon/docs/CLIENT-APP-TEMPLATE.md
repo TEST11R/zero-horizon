@@ -49,7 +49,7 @@ python3 tools/create_client_app.py \
   --output ../example-app
 ~~~
 
-To preserve an existing product's stable application identity, pass its already verified ID with --app-id. Do not invent a replacement or change an enrolled application's identity during migration. For a local Rust development checkout, --sdk-path supplies a path dependency; Python does not accept that option until a Python V2 transport is qualified. When V2 is embedded in another Git repository, pass that path or an explicit published standalone V2 commit via --v2-rev. The generator will not use the enclosing repository's commit as a dependency pin.
+To preserve an existing product's stable application identity, pass its already verified ID with --app-id. Do not invent a replacement or change an enrolled application's identity during migration. For a local Rust development checkout, --sdk-path supplies a path dependency; Python remains a standard-library project scaffold; it does not use a Cargo path dependency. Its new checked-add Unix-socket pilot is self-contained and is not a general Python V2 SDK. When V2 is embedded in another Git repository, pass that path or an explicit published standalone V2 commit via --v2-rev. The generator will not use the enclosing repository's commit as a dependency pin.
 
 The generator refuses to overwrite a non-empty destination and refuses to create an app inside the V2 checkout. It creates an app-specific project; it does not enroll, install providers, grant permissions or deploy.
 
@@ -106,4 +106,4 @@ If a reusable capability is absent or incompatible, the app reports a capability
 
 When adopting the template in an existing product, generate the starter in a separate working directory, compare it with the current application, and migrate in small slices. Preserve existing route contracts, UX, database schema/migrations, identities, sessions, module types, connector protocols, update/rollback behaviour, backups, audit and tests. The template supplies common client scaffolding and pre-auth configuration; it does not replace application-specific features.
 
-A generated Python app can check its config and compile locally. It must not claim V2 capability invocation until the trusted Python adapter/transport is implemented and qualified.
+A generated Python app can check its config and compile locally. The template now includes only the narrow checked-add pilot client: it uses an already-connected exclusive AF_UNIX stream, independently supplied server PID/UID/GID, strict request/reply bytes and a bounded absolute deadline. It does not authenticate the app, resolve tenant identity, mint grants, discover/select providers or expose general typed capability operations. Those require a trusted Python host adapter and canonical authority integration.

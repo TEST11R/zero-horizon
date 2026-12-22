@@ -17,7 +17,7 @@ python3 tools/create_client_app.py \
 
 Use --runtime rust for a Rust application. For an existing enrolled app, inspect and preserve its current app ID with --app-id; do not create a new identity during a code migration.
 
-Both runtimes receive the same app.manifest.toml and pre-auth client.config.toml. The Python starter validates settings before login and recognises the Terminal ARCUM environment aliases. It does not provide a qualified Python V2 network transport yet. No generator command enrolls the app, grants permissions, installs providers or deploys a service.
+Both runtimes receive the same app.manifest.toml and pre-auth client.config.toml. The Python starter validates settings before login and recognises the Terminal ARCUM environment aliases. It includes a narrow standard-library checked-add AF_UNIX pilot client, but not a general Python V2 SDK or trusted host adapter. No generator command enrolls the app, grants permissions, installs providers or deploys a service.
 
 ## 1. Choose placement and packaging
 

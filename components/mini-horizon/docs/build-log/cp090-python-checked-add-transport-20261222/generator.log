@@ -1,0 +1,4 @@
+Generated 10 files for CP090 Transport Fixture (app.cp090-transport-fixture)
+Output: /tmp/cp090-python-evidence-pOrDgW/app
+Transport: standard-library checked-add Unix-socket pilot only; no general Python V2 SDK or host adapter is bundled
+No app registration, provider installation, permission grant or deployment was performed.
