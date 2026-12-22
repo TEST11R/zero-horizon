@@ -28,7 +28,7 @@ The app asks the trusted V2 embedding to inspect compatibility and bind exact op
 ## Runtime boundary
 
 - Rust starter: uses the actual current in-process LocalClient API for capability planning and exact operation binding.
-- Python starter: uses the same language-neutral config and app manifest and provides an injected-client protocol boundary. The current V2 repository does not yet provide a qualified Python SDK or network transport. The Python template therefore does not fake a connection or claim provider invocation.
+- Python starter: uses the same language-neutral config and app manifest and includes a narrow standard-library Unix-stream client for the existing checked-add transport pilot. The call_checked_add(stream, expected_peer, request_id=..., left=..., right=..., deadline=...) function consumes one exclusive, already-connected AF_UNIX stream, verifies the independently supplied host PID/UID/GID with Linux SO_PEERCRED, exchanges the exact 32-byte request and 24-byte reply, and closes the stream. The deadline is absolute and capped once for the whole call; the client never retries an ambiguous request. The trusted embedding must supply the socket and peer pin. This is not a general Python V2 SDK, an app-authentication mechanism, a provider runtime or a production Zero integration.
 
 The trusted embedding owns authenticated app identity, AppVerifier, OperationAuthority, provider configuration and scoped client injection. Application code must not construct or receive those authority implementations.
 

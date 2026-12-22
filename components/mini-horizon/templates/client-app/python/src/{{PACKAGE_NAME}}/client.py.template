@@ -1,0 +1,181 @@
+"""One-shot Python transport for the Mini Horizon V2 checked-add pilot.
+
+This is transport framing and server-peer provenance only. It does not
+authenticate this application, resolve its tenant, grant a capability, select
+a provider, or establish a Zero-protected process boundary.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import socket
+import struct
+import time
+
+_REQUEST_MAGIC = b"MHADD001"
+_REPLY_MAGIC = b"MHRES001"
+_REQUEST_BYTES = 32
+_REPLY_BYTES = 24
+_U64_MAX = (1 << 64) - 1
+_MAX_CALL_SECONDS = 5.0
+
+
+class ClientError(RuntimeError):
+    """Base class for one-shot local transport failures."""
+
+
+class PeerError(ClientError):
+    """The connected Unix stream is not the independently expected peer."""
+
+
+class DeadlineError(ClientError):
+    """The absolute call deadline expired."""
+
+
+class ProtocolError(ClientError):
+    """The peer returned a truncated, oversized or mismatched frame."""
+
+
+class TransportError(ClientError):
+    """The local Unix stream failed."""
+
+
+@dataclass(frozen=True)
+class ExpectedPeer:
+    """Trusted host-supplied peer identity; never derive this from the socket."""
+
+    pid: int
+    uid: int
+    gid: int
+
+    def __post_init__(self) -> None:
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            for value in (self.pid, self.uid, self.gid)
+        ):
+            raise ValueError("expected peer PID, UID and GID must be positive integers")
+
+
+@dataclass(frozen=True)
+class CheckedAddReply:
+    request_id: int
+    value: int
+
+
+def _absolute_deadline(deadline: float) -> float:
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+        raise DeadlineError("deadline must be an absolute monotonic timestamp")
+    try:
+        requested = float(deadline)
+    except (OverflowError, ValueError) as exc:
+        raise DeadlineError("deadline must be a finite monotonic timestamp") from exc
+    if not math.isfinite(requested):
+        raise DeadlineError("deadline must be finite")
+    now = time.monotonic()
+    end = min(requested, now + _MAX_CALL_SECONDS)
+    if end <= now:
+        raise DeadlineError("checked-add call deadline expired")
+    return end
+
+
+def _remaining(end: float) -> float:
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineError("checked-add call deadline expired")
+    return remaining
+
+
+def _verify_peer(stream: socket.socket, expected: ExpectedPeer) -> None:
+    if not isinstance(stream, socket.socket):
+        raise PeerError("caller must supply a connected socket object")
+    if not isinstance(expected, ExpectedPeer):
+        raise PeerError("expected peer must be supplied by the trusted host")
+    if stream.family != socket.AF_UNIX:
+        raise PeerError("only AF_UNIX streams are accepted")
+    if stream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
+        raise PeerError("only SOCK_STREAM connections are accepted")
+    try:
+        stream.getpeername()
+        raw = stream.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
+        )
+    except (AttributeError, OSError) as exc:
+        raise PeerError("Linux SO_PEERCRED is unavailable for this stream") from exc
+    if len(raw) != struct.calcsize("3i"):
+        raise PeerError("kernel returned an invalid SO_PEERCRED structure")
+    pid, uid, gid = struct.unpack("3i", raw)
+    if (pid, uid, gid) != (expected.pid, expected.uid, expected.gid):
+        raise PeerError("connected peer credentials do not match the trusted host pin")
+
+
+def _encode_request(request_id: int, left: int, right: int) -> bytes:
+    for name, value in (("request_id", request_id), ("left", left), ("right", right)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _U64_MAX:
+            raise ValueError(f"{name} must be an unsigned 64-bit integer")
+    if request_id == 0:
+        raise ValueError("request_id must be nonzero")
+    return (
+        _REQUEST_MAGIC
+        + struct.pack(">QQQ", request_id, left, right)
+    )
+
+
+def _decode_reply(frame: bytes, expected_request_id: int) -> CheckedAddReply:
+    if len(frame) != _REPLY_BYTES:
+        raise ProtocolError("reply must be exactly 24 bytes")
+    if frame[:8] != _REPLY_MAGIC:
+        raise ProtocolError("unsupported checked-add reply tag")
+    request_id, value = struct.unpack(">QQ", frame[8:])
+    if request_id != expected_request_id:
+        raise ProtocolError("reply request ID does not match the submitted request")
+    return CheckedAddReply(request_id=request_id, value=value)
+
+
+def call_checked_add(
+    stream: socket.socket,
+    expected_peer: ExpectedPeer,
+    *,
+    request_id: int,
+    left: int,
+    right: int,
+    deadline: float,
+) -> CheckedAddReply:
+    """Send one checked-add request and consume one correlated reply.
+
+    The caller transfers one exclusive, already-connected socket to this
+    function. It is always closed before return. A timeout or failed read is
+    ambiguous about remote execution: this function never retries or resends.
+    The host remains responsible for app installation identity, tenant
+    resolution, exact resource grants, provider selection and current policy.
+    """
+    try:
+        payload = _encode_request(request_id, left, right)
+        end = _absolute_deadline(deadline)
+        _verify_peer(stream, expected_peer)
+        stream.settimeout(_remaining(end))
+        try:
+            stream.sendall(payload)
+            _remaining(end)
+            stream.shutdown(socket.SHUT_WR)
+            reply = bytearray()
+            while True:
+                stream.settimeout(_remaining(end))
+                chunk = stream.recv(_REPLY_BYTES + 1 - len(reply))
+                if not chunk:
+                    break
+                reply.extend(chunk)
+                if len(reply) > _REPLY_BYTES:
+                    raise ProtocolError("peer sent trailing bytes after the reply frame")
+        except socket.timeout as exc:
+            raise DeadlineError("checked-add transport deadline expired") from exc
+        except OSError as exc:
+            raise TransportError(f"checked-add Unix stream failed: {exc.__class__.__name__}") from exc
+        _remaining(end)
+        return _decode_reply(bytes(reply), request_id)
+    finally:
+        if isinstance(stream, socket.socket):
+            try:
+                stream.close()
+            except OSError:
+                pass

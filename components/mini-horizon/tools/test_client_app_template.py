@@ -77,7 +77,8 @@ class ClientAppTemplateTests(unittest.TestCase):
             expected = [
                 "README.md", "app.manifest.toml", "client.config.toml",
                 "pyproject.toml", "src/example_app/config.py",
-                "src/example_app/main.py", "tests/test_config.py",
+                "src/example_app/client.py", "src/example_app/main.py",
+                "tests/test_config.py", "tests/test_client.py",
             ]
             for relative in expected:
                 self.assertTrue((output / relative).is_file(), relative)

@@ -172,7 +172,7 @@ def main() -> int:
         else:
             print(f"Dependency: Mini Horizon V2 pinned to {revision}")
     else:
-        print("Dependency: standard-library Python starter; no qualified Python V2 transport is bundled")
+        print("Transport: standard-library checked-add Unix-socket pilot only; no general Python V2 SDK or host adapter is bundled")
     print("No app registration, provider installation, permission grant or deployment was performed.")
     return 0
 
