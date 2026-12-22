@@ -1,0 +1,2 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.02s
+PASS generated Python app connected to Rust Mini Horizon V2 peer; SO_PEERCRED, exact request decode, correlated reply and EOF verified

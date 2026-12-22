@@ -1,0 +1,5 @@
+6a623e2a1ed97e87ef18fb860017db18cb9152c879081b51eb8d47b17c692d98  examples/checked_add_python_peer.rs
+ee6e01bf6b658e35edd7a4bc39d88b1ec70da952e3cac46b1abcc402da3f917f  ci/check-python-rust-pilot-interop.py
+7c4643dc1ce084810b01575f9aa7516d8dc176524bab3f71c4d91e5607a2792f  ci/check.sh
+f28f3b935abb4acf81c85eff869156931a147952561bdcf48352b15940db97d7  templates/client-app/python/src/{{PACKAGE_NAME}}/client.py.template
+05cee7310c8d70063e69f3466845f82c15d430441b3cd3e02af540206d499c49  templates/client-app/python/tests/test_client.py.template

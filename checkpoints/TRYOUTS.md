@@ -1069,3 +1069,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for stale slot-progress reset and standby Guardian teardown in the stated AArch64 QEMU TCG scenario.
 - **Does not prove:** true slot reuse across host reboot, BPF map/link reconstruction, provider anti-rollback, power-loss durability, native hardware/KVM/Firecracker/jailer or independent review.
 - **Evidence:** zero-core/tests/results/cp091-reaper-progress-reset-20261222/.
+
+
+## ZH-T076 — CP092 generated Python / Rust peer interoperability (2026-12-22)
+
+- **Target:** era host; components/mini-horizon in work/cp092-python-rust-pilot-interoperability-20261222.
+- **Method:** python3 ci/check-python-rust-pilot-interop.py; sh ci/check.sh.
+- **Observed:** the generated Python app connected to a separate Rust peer process over AF_UNIX. The Rust side verified the Python process with SO_PEERCRED and used linux_peer::receive_pilot_request plus CheckedAddReply::encode; the Python side verified the Rust process PID/UID/GID and received the correlated result 46 for 6+40, then EOF. Full Mini Horizon CI exited 0, including format, strict Clippy, Rust tests, Python tests, interop, SSDB verifier and optimized release build.
+- **Verdict:** PASS for cross-process pilot protocol interoperability.
+- **Does not prove:** production host service, installed app authentication, tenant/member/device authority, grants, provider execution, Zero protected process composition, Terminal pilot or production release.
+- **Evidence:** components/mini-horizon/docs/build-log/cp092-python-rust-pilot-interop-20261222/.
