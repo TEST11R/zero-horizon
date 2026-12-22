@@ -53,6 +53,7 @@ for mode in $modes; do
         arm-success) marker=ZH044_X86_64_TASK_STORAGE_ARM_PASS; init_arg=--arm-success ;;
         task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS; init_arg=--task-free-cleanup ;;
         task-free-capacity-cleanup) marker=ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS; init_arg=--task-free-capacity-cleanup ;;
+        task-free-concurrent-reaper) marker=ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS; init_arg=--task-free-concurrent-reaper ;;
         supervisor-exit-cleanup) marker=ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS; init_arg=--supervisor-exit-cleanup ;;
     esac
     for run in $(seq 1 "$runs"); do
@@ -72,7 +73,8 @@ for mode in $modes; do
             exit 1
         }
         if [ "$mode" = "task-free-cleanup" ] ||
-           [ "$mode" = "task-free-capacity-cleanup" ]; then
+           [ "$mode" = "task-free-capacity-cleanup" ] ||
+           [ "$mode" = "task-free-concurrent-reaper" ]; then
             grep -q 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' "$log" || {
                 echo "FAIL x86 CP082 supervisor task_free retirement marker missing run $run" >&2
                 tail -160 "$log" >&2

@@ -243,6 +243,25 @@ struct cp081_exit_report {
     pid_t active_pid;
 };
 
+#define GUARDIAN_WIRE_MAGIC UINT32_C(0x5a475731)
+struct guardian_wire_message {
+    uint32_t magic;
+    uint32_t status;
+    uint64_t pid_tgid;
+    uint64_t generation;
+    uint64_t lease_expires_ns;
+};
+struct guardian_test_reap_ack {
+    int status;
+    int error_number;
+    uint64_t matched;
+    uint64_t signaled;
+    uint64_t failed;
+};
+static int guardian_launch(pid_t *pid_out, int *sock_out, uint64_t *identity_out);
+static int guardian_send_fds(int fd, const struct guardian_wire_message *m,
+                             const int *fds, size_t count);
+
 struct cp081_exit_thread_context {
     int nested_fork_denied;
     pid_t tid;
@@ -1055,6 +1074,12 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
     int task_gate[2] = {-1, -1};
     int guardian_ready[2] = {-1, -1}, guardian_stop[2] = {-1, -1};
     pid_t supervisor = -1, supervisor2 = -1, guardian = -1;
+    pid_t primary = -1, standby = -1;
+    int primary_socket = -1, standby_socket = -1;
+    int primary_pidfd = -1, standby_pidfd = -1, owner_pidfd = -1;
+    int peer_control[2] = {-1, -1};
+    int exported[5] = {-1, -1, -1, -1, -1};
+    uint64_t primary_identity = 0, standby_identity = 0;
     int supervisor_pidfd = -1, supervisor2_pidfd = -1, guardian_pidfd = -1;
     pid_t active_pid = -1;
     int rc = 1;
@@ -1308,46 +1333,126 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
     }
     explicit_bzero(proof, sizeof proof);
 
-    guardian = fork();
-    if (guardian < 0) {
-        perror("CP081 Guardian fork");
-        goto done;
-    }
-    if (guardian == 0) {
-        if (task_gate[1] >= 0) close(task_gate[1]);
-        close(guardian_ready[0]);
-        close(guardian_stop[1]);
-        if (arcum_seal_guardian_prepare() != 0 ||
-            cp081_write_all(guardian_ready[1], "R", 1) != 0)
-            _exit(108);
-        char stop = 0;
-        if (cp081_read_all(guardian_stop[0], &stop, 1) != 0 || stop != 'G')
-            _exit(109);
-        _exit(0);
-    }
-    close(guardian_ready[1]); guardian_ready[1] = -1;
-    close(guardian_stop[0]); guardian_stop[0] = -1;
-    char guardian_ack = 0;
-    if (cp081_read_all(guardian_ready[0], &guardian_ack, 1) != 0 ||
-        guardian_ack != 'R') {
-        fprintf(stderr, "FAIL CP081 Guardian failed its pre-ARM blindfold\n");
-        goto done;
-    }
-    uint64_t guardian_identity = ((uint64_t)(uint32_t)guardian << 32) |
-                                (uint32_t)guardian;
-    guardian_pidfd = (int)syscall(SYS_pidfd_open, guardian, 0);
-    if (guardian_pidfd < 0 ||
-        arcum_seal_register_guardian_pidfd(guardian_pidfd,
-                                           guardian_identity) != 0) {
-        perror("CP081 Guardian registration");
-        goto done;
-    }
-    close(guardian_pidfd);
-    guardian_pidfd = -1;
-
-    if (arcum_seal_arm() != 0) {
-        perror("CP081 ARM after Guardian enrollment");
-        goto done;
+    if (capacity_mode == 2) {
+        if (guardian_launch(&primary, &primary_socket, &primary_identity) != 0 ||
+            guardian_launch(&standby, &standby_socket, &standby_identity) != 0) {
+            perror("CP101 launch primary/standby Guardian pair");
+            goto done;
+        }
+        primary_pidfd = (int)syscall(SYS_pidfd_open, primary, 0);
+        standby_pidfd = (int)syscall(SYS_pidfd_open, standby, 0);
+        if (primary_pidfd < 0 || standby_pidfd < 0 ||
+            arcum_seal_register_guardian_pidfd_slot(primary_pidfd,
+                                                     primary_identity, 1) != 0 ||
+            arcum_seal_register_guardian_pidfd_slot(standby_pidfd,
+                                                     standby_identity, 2) != 0 ||
+            socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+                       peer_control) != 0) {
+            perror("CP101 register Guardian pair / completion channel");
+            goto done;
+        }
+        owner_pidfd = arcum_seal_guardian_export_owner_pidfd();
+        if (owner_pidfd < 0 || arcum_seal_guardian_export_fds(exported) != 0) {
+            perror("CP101 export Guardian descriptors");
+            goto done;
+        }
+        struct guardian_wire_message handoff = {
+            .magic = GUARDIAN_WIRE_MAGIC,
+            .generation = 1,
+            .lease_expires_ns = expiry_ns,
+        };
+        int primary_fds[8] = {
+            owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+            exported[4], standby_pidfd, peer_control[0]
+        };
+        int standby_fds[8] = {
+            owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+            exported[4], primary_pidfd, peer_control[1]
+        };
+        if (guardian_send_fds(primary_socket, &handoff, primary_fds, 8) != 0 ||
+            guardian_send_fds(standby_socket, &handoff, standby_fds, 8) != 0) {
+            perror("CP101 Guardian descriptor handoff");
+            goto done;
+        }
+        for (size_t i = 0; i < 5; i++) {
+            close(exported[i]);
+            exported[i] = -1;
+        }
+        close(owner_pidfd); owner_pidfd = -1;
+        close(primary_pidfd); primary_pidfd = -1;
+        close(standby_pidfd); standby_pidfd = -1;
+        close(peer_control[0]); peer_control[0] = -1;
+        close(peer_control[1]); peer_control[1] = -1;
+        char guardian_ack = 0;
+        ssize_t ack_bytes;
+        do { ack_bytes = recv(primary_socket, &guardian_ack, 1, 0); }
+        while (ack_bytes < 0 && errno == EINTR);
+        if (ack_bytes != 1 || guardian_ack != 'A') {
+            fprintf(stderr, "FAIL CP101 primary Guardian attach acknowledgement\n");
+            goto done;
+        }
+        do { ack_bytes = recv(standby_socket, &guardian_ack, 1, 0); }
+        while (ack_bytes < 0 && errno == EINTR);
+        if (ack_bytes != 1 || guardian_ack != 'A') {
+            fprintf(stderr, "FAIL CP101 standby Guardian attach acknowledgement\n");
+            goto done;
+        }
+        /* CP101's disposable owner retains the read-only BPF inventory
+         * inspection helpers used by the test assertions. Each real Guardian
+         * worker independently installs the production dangerous-syscall
+         * blindfold before announcing READY. */
+        if (arcum_seal_arm() != 0) {
+            perror("CP101 ARM with both Guardian slots attached");
+            goto done;
+        }
+        char standby_mode = 'S', primary_mode = 'C';
+        if (send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL) != 1 ||
+            send(primary_socket, &primary_mode, 1, MSG_NOSIGNAL) != 1) {
+            perror("CP101 start concurrent Guardian reaper modes");
+            goto done;
+        }
+        puts("PASS CP101 real primary and standby Guardian processes attached before ARM");
+    } else {
+        guardian = fork();
+        if (guardian < 0) {
+            perror("CP081 Guardian fork");
+            goto done;
+        }
+        if (guardian == 0) {
+            if (task_gate[1] >= 0) close(task_gate[1]);
+            close(guardian_ready[0]);
+            close(guardian_stop[1]);
+            if (arcum_seal_guardian_prepare() != 0 ||
+                cp081_write_all(guardian_ready[1], "R", 1) != 0)
+                _exit(108);
+            char stop = 0;
+            if (cp081_read_all(guardian_stop[0], &stop, 1) != 0 || stop != 'G')
+                _exit(109);
+            _exit(0);
+        }
+        close(guardian_ready[1]); guardian_ready[1] = -1;
+        close(guardian_stop[0]); guardian_stop[0] = -1;
+        char guardian_ack = 0;
+        if (cp081_read_all(guardian_ready[0], &guardian_ack, 1) != 0 ||
+            guardian_ack != 'R') {
+            fprintf(stderr, "FAIL CP081 Guardian failed its pre-ARM blindfold\n");
+            goto done;
+        }
+        uint64_t guardian_identity = ((uint64_t)(uint32_t)guardian << 32) |
+                                    (uint32_t)guardian;
+        guardian_pidfd = (int)syscall(SYS_pidfd_open, guardian, 0);
+        if (guardian_pidfd < 0 ||
+            arcum_seal_register_guardian_pidfd(guardian_pidfd,
+                                               guardian_identity) != 0) {
+            perror("CP081 Guardian registration");
+            goto done;
+        }
+        close(guardian_pidfd);
+        guardian_pidfd = -1;
+        if (arcum_seal_arm() != 0) {
+            perror("CP081 ARM after Guardian enrollment");
+            goto done;
+        }
     }
 
     dprintf(2, "CP081_ARM_DONE sending workload request\n");
@@ -1423,10 +1528,129 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
             }
         }
         if (!capacity_observed) {
-            fprintf(stderr, "FAIL CP100 did not observe 64 live workload slots and 64 identity entries\n");
+            int observed_workload_slots = 0, observed_live_children = 0;
+            int observed_active = 0;
+            size_t observed_identities = SIZE_MAX;
+            (void)arcum_seal_test_inventory_snapshot(inventory_pids,
+                                                      inventory_roles, 128);
+            (void)arcum_seal_test_inventory_identity_count(&observed_identities);
+            for (uint32_t slot = 0; slot < 64; slot++)
+                if (inventory_roles[slot] != 0) observed_workload_slots++;
+            for (int i = report.live_start; i < report.count; i++)
+                for (uint32_t slot = 0; slot < 64; slot++)
+                    if (inventory_pids[slot] == (uint32_t)report.task_ids[i] &&
+                        inventory_roles[slot] != 0) {
+                        observed_live_children++;
+                        break;
+                    }
+            for (uint32_t slot = 0; slot < 64; slot++)
+                if (inventory_pids[slot] == (uint32_t)active_pid &&
+                    inventory_roles[slot] != 0) observed_active = 1;
+            fprintf(stderr,
+                    "FAIL CP100 full occupancy details workload_slots=%d live_children=%d active=%d identity_count=%zu active_pid=%d errno=%d\n",
+                    observed_workload_slots, observed_live_children,
+                    observed_active, observed_identities, (int)active_pid, errno);
             goto done;
         }
         puts("PASS CP100 exact 64-slot workload inventory and identity index observed before releasing 63 held children");
+        if (capacity_mode == 2) {
+            char trigger = 'G';
+            struct timeval recv_timeout = {.tv_sec = 20, .tv_usec = 0};
+            struct guardian_test_reap_ack reap_ack;
+            ssize_t ack_bytes;
+            if (setsockopt(primary_socket, SOL_SOCKET, SO_RCVTIMEO,
+                           &recv_timeout, sizeof recv_timeout) != 0 ||
+                send(primary_socket, &trigger, 1, MSG_NOSIGNAL) != 1) {
+                perror("CP101 trigger Guardian reaper at full occupancy");
+                goto done;
+            }
+            do { ack_bytes = recv(primary_socket, &reap_ack,
+                                  sizeof reap_ack, 0); }
+            while (ack_bytes < 0 && errno == EINTR);
+            if (ack_bytes != (ssize_t)sizeof reap_ack ||
+                reap_ack.status != 0 || reap_ack.error_number != 0 ||
+                reap_ack.failed != 0 || reap_ack.matched != 66 ||
+                reap_ack.signaled != 66) {
+                fprintf(stderr,
+                        "FAIL CP101 concurrent Guardian reaper ack bytes=%zd status=%d error=%d matched=%llu signaled=%llu failed=%llu\n",
+                        ack_bytes,
+                        ack_bytes == (ssize_t)sizeof reap_ack ? reap_ack.status : -999,
+                        ack_bytes == (ssize_t)sizeof reap_ack ? reap_ack.error_number : errno,
+                        ack_bytes == (ssize_t)sizeof reap_ack ? (unsigned long long)reap_ack.matched : 0ULL,
+                        ack_bytes == (ssize_t)sizeof reap_ack ? (unsigned long long)reap_ack.signaled : 0ULL,
+                        ack_bytes == (ssize_t)sizeof reap_ack ? (unsigned long long)reap_ack.failed : 0ULL);
+                goto done;
+            }
+            puts("PASS CP101 Guardian reaper completed while task_free removed live inventory entries");
+            int status = 0;
+            if (waitpid(primary, &status, 0) != primary ||
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "FAIL CP101 primary Guardian exit status=%d errno=%d\n", status, errno);
+                goto done;
+            }
+            primary = -1;
+            if (waitpid(standby, &status, 0) != standby ||
+                !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "FAIL CP101 standby completion-token exit status=%d errno=%d\n", status, errno);
+                goto done;
+            }
+            standby = -1;
+            if (waitpid(supervisor, &status, 0) != supervisor ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP101 primary supervisor reaped status=%d errno=%d\n", status, errno);
+                goto done;
+            }
+            supervisor = -1;
+            if (waitpid(supervisor2, &status, 0) != supervisor2 ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP101 second supervisor reaped status=%d errno=%d\n", status, errno);
+                goto done;
+            }
+            supervisor2 = -1;
+            if (waitpid(active_pid, &status, 0) != active_pid ||
+                !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP101 live sibling reaped status=%d errno=%d\n", status, errno);
+                goto done;
+            }
+            active_pid = -1;
+            for (int i = 0; i < report.count; i++) {
+                if (waitpid(report.task_ids[i], &status, 0) != report.task_ids[i] ||
+                    !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                    fprintf(stderr, "FAIL CP101 held child pid=%d status=%d errno=%d\n",
+                            (int)report.task_ids[i], status, errno);
+                    goto done;
+                }
+            }
+            int all_empty = 0;
+            size_t identities = SIZE_MAX;
+            for (int attempt = 0; attempt < 500 && !all_empty; attempt++) {
+                if (arcum_seal_test_inventory_snapshot(inventory_pids,
+                                                        inventory_roles, 128) != 128 ||
+                    arcum_seal_test_inventory_identity_count(&identities) != 0) {
+                    perror("CP101 final concurrent task_free snapshot");
+                    goto done;
+                }
+                all_empty = identities == 0;
+                for (uint32_t slot = 0; slot < 128; slot++)
+                    if (inventory_roles[slot] != 0) all_empty = 0;
+                if (!all_empty) {
+                    struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+                    while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+                }
+            }
+            if (!all_empty) {
+                fprintf(stderr, "FAIL CP101 inventory not empty after concurrent revoke identities=%zu\n", identities);
+                goto done;
+            }
+            puts("PASS CP082 sched_process_exit published exact identities for both supervisors; task_free retired both distinct reserved supervisor slots during concurrent reaper activity");
+            puts("ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS");
+            puts("PASS CP101 concurrent task_free/reaper removed all 64 workload entries and both supervisor identities");
+            puts("ZH101_TASK_FREE_DURING_REAPER_PASS");
+            close(primary_socket); primary_socket = -1;
+            close(standby_socket); standby_socket = -1;
+            rc = 0;
+            goto done;
+        }
         if (cp081_write_all(request[1], "r", 1) != 0) {
             perror("CP100 release command");
             goto done;
@@ -1667,6 +1891,15 @@ done:
             (void)cp081_write_all(guardian_stop[1], "G", 1);
         (void)waitpid(guardian, NULL, 0);
     }
+    if (primary > 0) { (void)kill(primary, SIGKILL); (void)waitpid(primary, NULL, 0); }
+    if (standby > 0) { (void)kill(standby, SIGKILL); (void)waitpid(standby, NULL, 0); }
+    if (primary_socket >= 0) close(primary_socket);
+    if (standby_socket >= 0) close(standby_socket);
+    if (primary_pidfd >= 0) close(primary_pidfd);
+    if (standby_pidfd >= 0) close(standby_pidfd);
+    if (owner_pidfd >= 0) close(owner_pidfd);
+    for (size_t i = 0; i < 5; i++) if (exported[i] >= 0) close(exported[i]);
+    for (size_t i = 0; i < 2; i++) if (peer_control[i] >= 0) close(peer_control[i]);
     if (supervisor_pidfd >= 0) close(supervisor_pidfd);
     if (supervisor2_pidfd >= 0) close(supervisor2_pidfd);
     if (guardian_pidfd >= 0) close(guardian_pidfd);
@@ -3619,7 +3852,6 @@ done:
 }
 
 
-#define GUARDIAN_WIRE_MAGIC UINT32_C(0x5a475731)
 #define CP067_REAP_PROGRESS_UNTOUCHED 0U
 #define CP067_REAP_PROGRESS_INFLIGHT 1U
 #define CP067_REAP_PROGRESS_ACCEPTED 2U
@@ -3627,13 +3859,6 @@ done:
 #define CP073_REAP_TEST_HOLD 8U
 #define CP073_REAP_PROGRESS_INFLIGHT_HOLD 5U
 #define CP091_PRESEED_NEXT_SLOT_ACCEPTED (1U << 8)
-struct guardian_wire_message {
-    uint32_t magic;
-    uint32_t status;
-    uint64_t pid_tgid;
-    uint64_t generation;
-    uint64_t lease_expires_ns;
-};
 struct guardian_test_result {
     pid_t owner;
     pid_t supervisor;
@@ -3658,13 +3883,6 @@ struct guardian_untrusted_result {
     int kill2_errno;
 };
 
-struct guardian_test_reap_ack {
-    int status;
-    int error_number;
-    uint64_t matched;
-    uint64_t signaled;
-    uint64_t failed;
-};
 
 static int guardian_send_ready(int fd, uint64_t pid_tgid) {
     struct guardian_wire_message m = {
@@ -3759,7 +3977,7 @@ static int guardian_worker_main(void) {
         return 97;
     }
     struct arcum_seal_reap_result reap;
-    if (guardian_mode == 'R') {
+    if (guardian_mode == 'R' || guardian_mode == 'C') {
         char trigger = 0;
         do { n = recv(sock, &trigger, 1, 0); }
         while (n < 0 && errno == EINTR);
@@ -3782,16 +4000,22 @@ static int guardian_worker_main(void) {
         while (n < 0 && errno == EINTR);
         if (n != (ssize_t)sizeof result)
             return 97;
-        if (rc != 0 || reap.failed != 0 || reap.matched != 2 ||
-            reap.signaled != 2) {
+        const uint64_t expected = guardian_mode == 'C' ? 66U : 2U;
+        if (rc != 0 || reap.failed != 0 || reap.matched != expected ||
+            reap.signaled != expected) {
             fprintf(stderr,
-                    "FAIL CP094 Guardian revoke rc=%d errno=%d matched=%llu signaled=%llu failed=%llu\\n",
-                    rc, result.error_number, (unsigned long long)reap.matched,
+                    "FAIL Guardian revoke mode=%c rc=%d errno=%d matched=%llu signaled=%llu failed=%llu expected=%llu\n",
+                    guardian_mode, rc, result.error_number,
+                    (unsigned long long)reap.matched,
                     (unsigned long long)reap.signaled,
-                    (unsigned long long)reap.failed);
+                    (unsigned long long)reap.failed,
+                    (unsigned long long)expected);
             return 97;
         }
-        puts("PASS CP094 primary Guardian closed admission, drained the held fork, and reaped both protected members");
+        if (guardian_mode == 'C')
+            puts("PASS CP101 primary Guardian reaper signalled all 64 workloads and both supervisors while task_free ran concurrently");
+        else
+            puts("PASS CP094 primary Guardian closed admission, drained the held fork, and reaped both protected members");
         char complete = 'D';
         do { n = write(fds[7], &complete, 1); }
         while (n < 0 && errno == EINTR);
@@ -5862,6 +6086,9 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--task-free-capacity-cleanup") == 0) {
         return task_free_inventory_cleanup_guest_test(1);
+    }
+    if (argc > 1 && strcmp(argv[1], "--task-free-concurrent-reaper") == 0) {
+        return task_free_inventory_cleanup_guest_test(2);
     }
     if (argc > 1 && strcmp(argv[1], "--supervisor-exit-cleanup") == 0) {
         return task_free_inventory_cleanup_guest_test(0);

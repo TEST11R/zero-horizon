@@ -34,6 +34,7 @@ for mode in $modes; do
         failed-fork-rollback) marker=ZH058_TASK_FREE_ROLLBACK_PASS ;;
         task-free-cleanup) marker=ZH081_TASK_FREE_INVENTORY_CLEANUP_PASS ;;
         task-free-capacity-cleanup) marker=ZH100_TASK_FREE_FULL_CAPACITY_PASS ;;
+        task-free-concurrent-reaper) marker=ZH101_TASK_FREE_DURING_REAPER_PASS ;;
         supervisor-exit-cleanup) marker=ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS ;;
         pid-reuse-foreign) marker=ZH060_PID_REUSE_FOREIGN_SURVIVED_PASS ;;
         capacity-64) marker=ZH060_CAPACITY_64_PASS ;;

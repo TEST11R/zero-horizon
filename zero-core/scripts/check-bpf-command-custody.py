@@ -1834,3 +1834,26 @@ for required in (
     if required not in runner:
         raise SystemExit(f"FAIL CP099 host-crash recovery runner missing {required}")
 print("PASS CP099 durable terminal journal survives forced QEMU-process death; a fresh QEMU process recovers generation 2")
+
+
+# CP101: real primary Guardian revokes a fully occupied 64-workload group
+# while the 63 held child tasks concurrently run task_free; standby consumes
+# the primary completion token only after the full reaper pass.
+for required in (
+    "guardian_mode == 'R' || guardian_mode == 'C'",
+    "guardian_mode == 'C' ? 66U : 2U",
+    "task_free_inventory_cleanup_guest_test(2)",
+    "CP101's disposable owner retains the read-only BPF inventory",
+    "CP101 concurrent Guardian reaper ack",
+    "ZH101_TASK_FREE_DURING_REAPER_PASS",
+    "CP101 concurrent task_free/reaper removed all 64 workload entries",
+    "ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP101 guest concurrent reaper contract missing {required}")
+if "task-free-concurrent-reaper) marker=ZH101_TASK_FREE_DURING_REAPER_PASS ;;" not in admission_runner:
+    raise SystemExit("FAIL CP101 AArch64 runner marker wiring missing")
+if "task-free-concurrent-reaper) marker=ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS" not in x86_runner or \
+        "ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS" not in x86_init:
+    raise SystemExit("FAIL CP101 x86_64 runner/init marker wiring missing")
+print("PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch64/x86_64 marker wiring")

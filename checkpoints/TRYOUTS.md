@@ -1157,3 +1157,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the bounded full-capacity task_free scenario on both QEMU TCG guest architectures.
 - **Does not prove:** native x86 hardware/KVM, every task_free/reaper/TID/namespace race, physical power-loss, anti-rollback or independent kernel/BPF/LSM review.
 - **Evidence:** `zero-core/tests/results/cp100-task-free-at-64-workload-capacity-20261222/`.
+
+
+## ZH-T085 — CP101 full-capacity concurrent task_free and Guardian reaper (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 and x86_64 Ubuntu 6.17.0-42 guest kernels under QEMU TCG.
+- **Method:** three fresh guest boots per architecture. At full 64-workload occupancy, a real primary/standby Guardian pair attaches before ARM. The owner triggers the primary Guardian's production `arcum_seal_revoke_group_now()` while 63 held child workloads, one live sibling and two supervisors remain in the protected group. Verify reaper statistics, task_free/supervisor retirement, standby completion-token exit and empty final maps.
+- **Observed:** 6/6 boots passed. Each reaper scan reports 258 iterator callbacks, 66 matches, 66 signalled, zero failures. All 64 workload entries and both supervisor identities are retired; both Guardians exit cleanly after the standby receives the completion token. CP082 supervisor marker and CP101 terminal marker appear in every log. Zero Core full/portable, native lifecycle clean test, exact 36-command BPF UAPI enum and source-custody checks passed.
+- **Verdict:** PASS for this bounded concurrent task_free/Guardian-reaper scenario on both QEMU TCG guest architectures.
+- **Does not prove:** every possible BPF iterator/delete interleaving, complete task lifecycle race space, native hardware/KVM, physical power-loss, provider-root anti-rollback or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp101-task-free-during-guardian-reaper-20261222/`.

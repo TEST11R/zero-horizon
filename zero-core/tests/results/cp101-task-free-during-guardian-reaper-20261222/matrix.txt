@@ -1,0 +1,7 @@
+AArch64:
+  BPF_GUEST_MODES=task-free-concurrent-reaper BPF_GUEST_RUNS=3
+  Kernel: Oracle 7.0.0-1017 AArch64, QEMU TCG
+x86_64:
+  X86_QEMU_MODES=task-free-concurrent-reaper E2E_RUNS=3
+  Kernel: Ubuntu 6.17.0-42-generic x86_64, QEMU TCG
+Combined acceptance: six fresh guests; 66/66 reaper matched/signalled, 0 failed per run.
