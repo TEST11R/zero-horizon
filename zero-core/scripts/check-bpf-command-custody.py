@@ -2136,3 +2136,16 @@ nonce_makefile = (Path(__file__).resolve().parents[1] / "Makefile").read_text()
 if "-Wl,--wrap=fsync -Wl,--wrap=write" not in nonce_makefile:
     raise SystemExit("FAIL CP112 nonce journal fault target must wrap both fsync and write")
 print("PASS CP112 nonce journal write/fsync process-crash cutpoints and post-reopen replay checks are wired")
+
+# CP113: every possible incomplete nonce-record prefix fails closed.
+for required in (
+    "static ssize_t short_write_prefix",
+    "for (size_t prefix = 1; prefix < 65; ++prefix)",
+    "arcum_nonce_journal_seen(partial_dir, partial_digest) == -1",
+    "arcum_nonce_journal_commit(partial_dir, partial_digest) == -1",
+    "every incomplete record prefix is rejected, not treated as unseen",
+    "all 64 incomplete 1..64-byte record prefixes",
+):
+    if required not in nonce_fault_test:
+        raise SystemExit(f"FAIL CP113 nonce journal short-write prefix matrix missing {required}")
+print("PASS CP113 nonce journal rejects all 64 incomplete record prefixes and refuses further append")

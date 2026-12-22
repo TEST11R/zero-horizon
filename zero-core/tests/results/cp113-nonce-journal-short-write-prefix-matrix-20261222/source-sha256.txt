@@ -1,0 +1,3 @@
+337dc772cc47f87ddeb5804cec09fb59918ccb34929c8c40ec2d4f911b060c0e  zero-core/tests/nonce-journal-fault-test.c
+47d29e1ea0b7f5a05cb767ddaca557ab4a6cb0563e5f8953234d181f1dd72150  zero-core/Makefile
+1f4fb67cef5082655ec836e4998264d8c6b62eaa40e13d77e21cda92ef69e29d  zero-core/scripts/check-bpf-command-custody.py

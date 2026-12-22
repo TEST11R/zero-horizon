@@ -1271,3 +1271,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the named process-death/reopen cases in the same running kernel.
 - **Does not prove:** physical power-loss, controller-cache-loss, directory-entry durability after power removal, provider snapshot rollback resistance or hardware-backed anti-rollback.
 - **Evidence:** zero-core/tests/results/cp112-nonce-journal-process-crash-cutpoints-20261222/.
+
+
+## ZH-T096 — CP113 nonce-journal short-write prefix matrix (2026-12-22)
+
+- **Target:** native Linux nonce-journal fault-injection test; GNU ld write wrapper.
+- **Method:** create an isolated runtime for each prefix length 1..64. Intercept the 65-byte record write and persist exactly the selected prefix, returning a short write to the production commit function.
+- **Observed:** 3/3 consecutive runs passed all 64 prefixes. Every commit refuses success, the next production-reader open rejects the non-record-aligned journal, and a subsequent commit also refuses to append to it.
+- **Verdict:** PASS for fail-closed handling of every incomplete record prefix.
+- **Does not prove:** recovery of a malformed journal without owner intervention, physical power-loss, provider rollback resistance or hardware-backed anti-rollback.
+- **Evidence:** zero-core/tests/results/cp113-nonce-journal-short-write-prefix-matrix-20261222/.

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -20,6 +21,7 @@ static int fsync_count;
 static int fail_call;
 static int crash_fsync_call;
 static int crash_after_complete_write;
+static ssize_t short_write_prefix;
 int __wrap_fsync(int fd) {
     ++fsync_count;
     if (fsync_count == fail_call) {
@@ -31,6 +33,11 @@ int __wrap_fsync(int fd) {
     return rc;
 }
 ssize_t __wrap_write(int fd, const void *buf, size_t count) {
+    if (short_write_prefix > 0 && count > (size_t)short_write_prefix) {
+        size_t prefix = (size_t)short_write_prefix;
+        short_write_prefix = 0;
+        return __real_write(fd, buf, prefix);
+    }
     ssize_t rc = __real_write(fd, buf, count);
     if (crash_after_complete_write && rc == (ssize_t)count) {
         crash_after_complete_write = 0;
@@ -155,11 +162,41 @@ int main(void) {
     CHECK(arcum_nonce_journal_seen(new_dir, new_digest) == 1,
           "reopen detects nonce in new journal before parent-directory fsync");
 
+    /* Every incomplete record prefix must leave a malformed journal that
+     * cannot be interpreted as a fresh nonce or appended to again. */
+    char partial_digest[65];
+    fill_digest(partial_digest, 'f');
+    for (size_t prefix = 1; prefix < 65; ++prefix) {
+        char partial_dir[] = "/tmp/arcum-nonce-prefix-XXXXXX";
+        CHECK(mkdtemp(partial_dir), "create short-write prefix fixture");
+        char partial_path[512];
+        CHECK(snprintf(partial_path, sizeof partial_path, "%s/nonces",
+                       partial_dir) < (int)sizeof partial_path,
+              "short-write journal pathname");
+        fsync_count = 0; fail_call = 0; crash_fsync_call = 0;
+        crash_after_complete_write = 0;
+        short_write_prefix = (ssize_t)prefix;
+        CHECK(arcum_nonce_journal_commit(partial_dir, partial_digest) == -1,
+              "short write must not report a nonce commit");
+        short_write_prefix = 0;
+        struct stat partial_st;
+        CHECK(stat(partial_path, &partial_st) == 0 &&
+              partial_st.st_size == (off_t)prefix,
+              "fault hook writes the exact selected prefix");
+        CHECK(arcum_nonce_journal_seen(partial_dir, partial_digest) == -1,
+              "every incomplete record prefix is rejected, not treated as unseen");
+        CHECK(arcum_nonce_journal_commit(partial_dir, partial_digest) == -1,
+              "journal with incomplete record refuses subsequent append");
+        CHECK(unlink(partial_path) == 0 && rmdir(partial_dir) == 0,
+              "cleanup short-write prefix fixture");
+    }
+
     CHECK(unlink(path) == 0 && rmdir(dir) == 0,
           "cleanup existing-journal fixture");
     CHECK(unlink(new_path) == 0 && rmdir(new_dir) == 0,
           "cleanup new-journal fixture");
     puts("PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection");
+    puts("PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append");
     puts("BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim");
     return 0;
 }
