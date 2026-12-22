@@ -1,0 +1,11 @@
+$ make -C zero-core -j2 bin/arcum-channel-socket-test
+PASS build (cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE)
+$ zero-core/bin/arcum-channel-socket-test
+PASS all 44 incomplete authenticated GATED receipt prefixes rejected and channel state cleared
+PASS authenticated AF_UNIX transport: two-way, absolute deadline, idle/partial expiry, truncated, oversized and tampered
+$ make -C zero-core -j2 all test-portable
+PASS (complete output observed in the connected host run; all listed portable tests exited 0)
+$ make -C integration/zero-process-lifecycle clean test
+PASS all zero-process-lifecycle prototype tests
+$ python3 integration/zero-process-lifecycle/kernel-probe/check_bpf_command_enum.py --source integration/zero-process-lifecycle/kernel-probe/task_storage_spawn_probe.c
+PASS 36 distinct enum bpf_cmd values represented exactly once

@@ -72,6 +72,55 @@ int main(void) {
     arcum_channel_clear(&owner);
     close(fds[0]); close(fds[1]);
 
+    /* Every incomplete prefix of the exact authenticated GATED receipt must
+     * fail closed. This covers EOF at every byte boundary: partial 13-byte
+     * header, complete header with partial ciphertext/tag, and empty EOF. */
+    static const uint8_t gated_receipt[] = "OK state=GATED\n";
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0,
+          "socketpair prefix source");
+    CHECK(init_pair(&owner, &broker) == 0, "init prefix source");
+    CHECK(arcum_channel_seal(&owner, gated_receipt,
+                             sizeof gated_receipt - 1u,
+                             frame, sizeof frame, &nf) == 0,
+          "seal exact GATED receipt for prefix matrix");
+    CHECK(nf == 44u, "GATED receipt frame length remains 44 bytes");
+    arcum_channel_clear(&owner);
+    arcum_channel_clear(&broker);
+    close(fds[0]);
+    close(fds[1]);
+
+    for (size_t prefix = 0; prefix < nf; ++prefix) {
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0,
+              "socketpair incomplete receipt prefix");
+        CHECK(init_pair(&owner, &broker) == 0,
+              "init incomplete receipt prefix");
+        CHECK(arcum_channel_seal(&owner, gated_receipt,
+                                 sizeof gated_receipt - 1u,
+                                 frame, sizeof frame, &nf) == 0,
+              "seal GATED receipt prefix fixture");
+        CHECK(nf == 44u, "prefix fixture frame length remains 44 bytes");
+        if (prefix != 0u) {
+            CHECK(send(fds[0], frame, prefix, 0) == (ssize_t)prefix,
+                  "send incomplete GATED receipt prefix");
+        }
+        CHECK(shutdown(fds[0], SHUT_WR) == 0,
+              "end incomplete GATED receipt stream");
+        size_t prefix_written = 99u;
+        int prefix_rc = arcum_channel_socket_recv(
+            fds[1], &broker, plain, sizeof plain, &prefix_written);
+        if (prefix_rc == 0 || broker.initialized != 0 ||
+            prefix_written != 0u) {
+            fprintf(stderr,
+                    "FAIL incomplete GATED receipt prefix=%zu/%zu accepted or retained channel state\n",
+                    prefix, nf);
+            return 1;
+        }
+        arcum_channel_clear(&owner);
+        close(fds[0]);
+        close(fds[1]);
+    }
+    puts("PASS all 44 incomplete authenticated GATED receipt prefixes rejected and channel state cleared");
+
     /* Untrusted length is rejected before allocating a frame body. */
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair oversize");
     CHECK(init_pair(&owner, &broker) == 0, "init oversize");

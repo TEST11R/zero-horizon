@@ -1,0 +1,1 @@
+cbbf0d3608e42ac37c541cd863f5da64b345b1eb1366c0731795aaae809e23d5  zero-core/tests/channel-socket-test.c
