@@ -2149,3 +2149,16 @@ for required in (
     if required not in nonce_fault_test:
         raise SystemExit(f"FAIL CP113 nonce journal short-write prefix matrix missing {required}")
 print("PASS CP113 nonce journal rejects all 64 incomplete record prefixes and refuses further append")
+
+# CP114: the nonce journal's fixed 8 MiB storage bound is enforced at the edge.
+for required in (
+    "const size_t max_bytes = 8u * 1024u * 1024u;",
+    "const size_t max_valid_bytes = (max_bytes / 65u) * 65u;",
+    "reader accepts the maximum valid record-aligned journal",
+    "commit refuses to exceed the 8 MiB journal bound",
+    "reader rejects journal larger than 8 MiB",
+    "commit rejects oversized journal before append",
+):
+    if required not in nonce_fault_test:
+        raise SystemExit(f"FAIL CP114 nonce journal capacity boundary test missing {required}")
+print("PASS CP114 nonce journal accepts the largest valid aligned journal and rejects oversize")

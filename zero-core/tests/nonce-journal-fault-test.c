@@ -8,6 +8,7 @@
 #endif
 #include "nonce_journal.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,12 +192,70 @@ int main(void) {
               "cleanup short-write prefix fixture");
     }
 
+    /* The journal has a strict 8 MiB bound. Exercise the largest
+     * record-aligned file below that limit, then an aligned oversize file. */
+    char capacity_dir[] = "/tmp/arcum-nonce-capacity-XXXXXX";
+    CHECK(mkdtemp(capacity_dir), "create capacity-bound fixture");
+    char capacity_path[512], capacity_digest[65], capacity_next[65];
+    CHECK(snprintf(capacity_path, sizeof capacity_path, "%s/nonces",
+                   capacity_dir) < (int)sizeof capacity_path,
+          "capacity journal pathname");
+    fill_digest(capacity_digest, 'a');
+    fill_digest(capacity_next, 'b');
+    const size_t max_bytes = 8u * 1024u * 1024u;
+    const size_t max_valid_bytes = (max_bytes / 65u) * 65u;
+    char record[65];
+    memcpy(record, capacity_digest, 64);
+    record[64] = '\n';
+    char *capacity_data = malloc(max_valid_bytes);
+    CHECK(capacity_data != NULL, "allocate maximum valid journal fixture");
+    for (size_t offset = 0; offset < max_valid_bytes; offset += 65u)
+        memcpy(capacity_data + offset, record, sizeof record);
+    int capacity_fd = open(capacity_path,
+                           O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    CHECK(capacity_fd >= 0, "create maximum valid journal");
+    size_t capacity_written = 0;
+    while (capacity_written < max_valid_bytes) {
+        ssize_t wrote = write(capacity_fd, capacity_data + capacity_written,
+                              max_valid_bytes - capacity_written);
+        if (wrote < 0 && errno == EINTR) continue;
+        CHECK(wrote > 0, "write maximum valid journal fixture");
+        capacity_written += (size_t)wrote;
+    }
+    free(capacity_data);
+    CHECK(fsync(capacity_fd) == 0 && close(capacity_fd) == 0,
+          "sync maximum valid journal fixture");
+    struct stat capacity_st;
+    CHECK(stat(capacity_path, &capacity_st) == 0 &&
+          (size_t)capacity_st.st_size == max_valid_bytes,
+          "maximum journal is record-aligned below 8 MiB");
+    CHECK(arcum_nonce_journal_seen(capacity_dir, capacity_digest) == 1,
+          "reader accepts the maximum valid record-aligned journal");
+    CHECK(arcum_nonce_journal_commit(capacity_dir, capacity_next) == -1,
+          "commit refuses to exceed the 8 MiB journal bound");
+    CHECK(stat(capacity_path, &capacity_st) == 0 &&
+          (size_t)capacity_st.st_size == max_valid_bytes,
+          "capacity refusal leaves maximum journal unchanged");
+
+    capacity_fd = open(capacity_path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    CHECK(capacity_fd >= 0 &&
+          write(capacity_fd, record, sizeof record) == (ssize_t)sizeof record &&
+          fsync(capacity_fd) == 0 && close(capacity_fd) == 0,
+          "construct aligned journal just above 8 MiB");
+    CHECK(arcum_nonce_journal_seen(capacity_dir, capacity_digest) == -1,
+          "reader rejects journal larger than 8 MiB");
+    CHECK(arcum_nonce_journal_commit(capacity_dir, capacity_next) == -1,
+          "commit rejects oversized journal before append");
+    CHECK(unlink(capacity_path) == 0 && rmdir(capacity_dir) == 0,
+          "cleanup capacity-bound fixture");
+
     CHECK(unlink(path) == 0 && rmdir(dir) == 0,
           "cleanup existing-journal fixture");
     CHECK(unlink(new_path) == 0 && rmdir(new_dir) == 0,
           "cleanup new-journal fixture");
     puts("PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection");
     puts("PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append");
+    puts("PASS nonce journal accepts the largest record-aligned file below 8 MiB and rejects oversized journals");
     puts("BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim");
     return 0;
 }

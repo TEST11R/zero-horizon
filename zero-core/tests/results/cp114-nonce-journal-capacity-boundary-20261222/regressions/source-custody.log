@@ -1,0 +1,25 @@
+PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody
+PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring
+PASS CP082 supervisor sched_process_exit identity publication, exact reserved-slot task_free retirement and AArch64/x86_64 guest marker wiring
+PASS CP083 signed owner LOCK receipt closes its authenticated channel against same-channel PUT/GET/UNLOCK/duplicate-LOCK probes
+PASS CP084 deterministic owner disconnect before LOCK GATED receipt; broker fails receipt delivery and continues revoke/self-retirement
+PASS CP085 correctly encrypted but truncated GATED receipt is rejected by owner and broker continues session/group revoke
+PASS CP086 commands pipelined behind LOCK remain unanswered; broker sends exactly one GATED receipt and closes the session
+PASS CP094 Guardian-backed userfaultfd hold verifies close=1/in_flight=1 with ACCEPTED unchanged, then primary Guardian drains and reaps the published child
+PASS CP095 same-QEMU persistent virtio disk reboot; volatile state rebuild; byte-identical owner keys and encrypted volume; fresh-owner-proof generation-2 recovery
+PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket
+PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial
+PASS CP099 durable terminal journal survives forced QEMU-process death; a fresh QEMU process recovers generation 2
+PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch64/x86_64 marker wiring
+PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers
+PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner
+PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring
+PASS CP106 one absolute five-second monotonic deadline spans plaintext and encrypted handshake receives; slow-trickle fixture wired
+PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired
+PASS CP108 absolute send deadline covers raw/encrypted handshake and lease writes; non-reading-peer backpressure test is wired
+PASS CP109 default encrypted receive uses an absolute five-second deadline; partial-frame slow-trickle regression is wired
+PASS CP110 Guardian-aware broker receive caps each frame at min(lease expiry, five seconds); live-Guardian stall test is wired
+PASS CP111 recovery journal process-stop cut points are wired
+PASS CP112 nonce journal write/fsync process-crash cutpoints and post-reopen replay checks are wired
+PASS CP113 nonce journal rejects all 64 incomplete record prefixes and refuses further append
+PASS CP114 nonce journal accepts the largest valid aligned journal and rejects oversize

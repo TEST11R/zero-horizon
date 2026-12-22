@@ -1,0 +1,16 @@
+CP114 nonce journal capacity matrix
+===================================
+Configured maximum: 8,388,608 bytes
+Record size: 65 bytes
+Largest record-aligned size below maximum: 8,388,575 bytes
+
+Each run:
+- reader accepts maximum valid aligned file: PASS
+- commit refuses next record: PASS
+- refusal leaves maximum file size unchanged: PASS
+- reader rejects aligned file above maximum: PASS
+- writer rejects aligned file above maximum: PASS
+
+Run 1: PASS
+Run 2: PASS
+Run 3: PASS

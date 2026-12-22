@@ -1281,3 +1281,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for fail-closed handling of every incomplete record prefix.
 - **Does not prove:** recovery of a malformed journal without owner intervention, physical power-loss, provider rollback resistance or hardware-backed anti-rollback.
 - **Evidence:** zero-core/tests/results/cp113-nonce-journal-short-write-prefix-matrix-20261222/.
+
+
+## ZH-T097 — CP114 nonce-journal 8 MiB capacity boundary (2026-12-22)
+
+- **Target:** native Linux nonce-journal test using the production reader and writer.
+- **Method:** construct the largest record-aligned journal below the fixed 8 MiB bound, verify it is readable, and require the next append to fail without changing its size. Then append one valid record to create an aligned file above 8 MiB and require both reader and writer to reject it.
+- **Observed:** 3/3 consecutive runs passed both lower and upper boundary assertions.
+- **Verdict:** PASS for the configured maximum journal-size boundary.
+- **Does not prove:** compaction/rotation, recovery of a full journal, physical power-loss or provider rollback resistance.
+- **Evidence:** zero-core/tests/results/cp114-nonce-journal-capacity-boundary-20261222/.
