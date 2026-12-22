@@ -16,7 +16,9 @@ lock_partial_receipt=0
 lock_partial_receipt_bytes=24
 lock_pipeline=0
 reboot_cycle=0
+qemu_power_cut_cycle=0
 [ -n "$(printenv E2E_REBOOT_CYCLE 2>/dev/null || true)" ] && reboot_cycle=$(printenv E2E_REBOOT_CYCLE)
+[ -n "$(printenv E2E_QEMU_POWER_CUT_CYCLE 2>/dev/null || true)" ] && qemu_power_cut_cycle=$(printenv E2E_QEMU_POWER_CUT_CYCLE)
 [ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
 [ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
 [ -n "$(printenv E2E_LOCK_AFTER_ROUNDTRIP 2>/dev/null || true)" ] && lock_after_roundtrip=$(printenv E2E_LOCK_AFTER_ROUNDTRIP)
@@ -33,6 +35,9 @@ case "$lock_partial_receipt_bytes" in ''|*[!0-9]*) echo "invalid E2E_LOCK_PARTIA
 if [ "$lock_partial_receipt_bytes" -lt 1 ] || [ "$lock_partial_receipt_bytes" -gt 43 ]; then echo "E2E_LOCK_PARTIAL_RECEIPT_BYTES must be 1..43" >&2; exit 2; fi
 case "$lock_pipeline" in 0|1) ;; *) echo "invalid E2E_LOCK_PIPELINE=$lock_pipeline" >&2; exit 2 ;; esac
 case "$reboot_cycle" in 0|1) ;; *) echo "invalid E2E_REBOOT_CYCLE=$reboot_cycle" >&2; exit 2 ;; esac
+case "$qemu_power_cut_cycle" in 0|1) ;; *) echo "invalid E2E_QEMU_POWER_CUT_CYCLE=$qemu_power_cut_cycle" >&2; exit 2 ;; esac
+[ "$reboot_cycle" = "0" ] || [ "$qemu_power_cut_cycle" = "0" ] || { echo "guest reboot and host QEMU kill modes are mutually exclusive" >&2; exit 2; }
+persistent_cycle=$((reboot_cycle + qemu_power_cut_cycle))
 lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))
 if [ "$lock_modes" -gt 1 ]; then
   echo "LOCK receipt delivery, abandonment, truncation and pipeline checks are separate e2e modes" >&2
@@ -46,7 +51,7 @@ fi
 [ "$guardian_loss" != "both" ] || [ "$recovery_seed" = "fresh" ] || {
   echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
 }
-if [ "$reboot_cycle" = "1" ]; then
+if [ "$persistent_cycle" = "1" ]; then
   if [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ] || [ "$lock_modes" -ne 0 ]; then
     echo "persistent reboot cycle manages its own fresh->Guardian-loss phases and cannot combine with other modes" >&2
     exit 2
@@ -73,10 +78,13 @@ for run in $(seq 1 "$runs"); do
   root="$work/root"
   mkdir -p "$root/arcum/owner" "$root/arcum/apparmor" "$root/vol" "$root/run/arcum" "$root/usr/bin" "$root/var/cache/apparmor" "$root/etc/apparmor"
   chmod 0700 "$root/arcum/owner" "$root/run/arcum"
-  if [ "$reboot_cycle" = "1" ]; then
+  if [ "$persistent_cycle" = "1" ]; then
     truncate -s 128M "$work/persistent.ext4"
     mke2fs -q -t ext4 -F "$work/persistent.ext4"
     : > "$root/e2e-reboot-cycle"
+    if [ "$qemu_power_cut_cycle" = "1" ]; then
+      : > "$root/e2e-qemu-power-cut"
+    fi
   fi
   if [ "$recovery_seed" = "armed" ] || [ "$recovery_seed" = "guardian_lost" ] || [ "$recovery_seed" = "corrupt" ]; then
     python3 - "$root/run/arcum" "$recovery_seed" <<'PYSEED'
@@ -148,6 +156,7 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 REBOOT_COUNT=0
 if [ -f /e2e-reboot-cycle ]; then
   reboot_cycle=1
+  [ ! -f /e2e-qemu-power-cut ] || qemu_power_cut_cycle=1
   /bin/busybox mkdir -p /persist
   /bin/busybox mount -t ext4 /dev/vda /persist || { echo 'FAIL CP095 mount persistent journal disk'; poweroff -f; }
   /bin/busybox mkdir -p /persist/runtime /persist/owner /persist/vol
@@ -169,6 +178,9 @@ if [ -f /e2e-reboot-cycle ]; then
   echo "$REBOOT_COUNT" > /persist/boot-count
   /bin/busybox sync
   echo "CP095_PERSISTENT_GUEST_BOOT=$REBOOT_COUNT"
+  if [ "$qemu_power_cut_cycle" = "1" ]; then
+    echo "CP099_PERSISTENT_GUEST_BOOT=$REBOOT_COUNT"
+  fi
   if [ "$REBOOT_COUNT" = "1" ]; then
     guardian_loss=both
     recovery_seed=fresh
@@ -282,18 +294,10 @@ if [ "$guardian_loss" = "both" ]; then
     >/run/arcum/owner.log 2>&1 &
   OPID=$!
   i=0
-  while ! /bin/busybox grep -q '^ZH075_OWNER_CHANNEL_HELD$' /run/arcum/owner.log 2>/dev/null; do
-    if ! /bin/busybox kill -0 "$OPID" 2>/dev/null; then
-      OWNER_EARLY_STATUS=0
-      if wait "$OPID"; then OWNER_EARLY_STATUS=0; else OWNER_EARLY_STATUS=$?; fi
-      echo "FAIL owner client exited before channel hold status=$OWNER_EARLY_STATUS"
-      echo 'CP095_OWNER_CLIENT_LOG_BEGIN'
-      /bin/busybox cat /run/arcum/owner.log
-      echo 'CP095_OWNER_CLIENT_LOG_END'
-      /bin/busybox ls -l /arcum/owner /vol /run/arcum
-      /bin/busybox cat /run/arcum/daemon.log
-      poweroff -f
-    fi
+  # kill -0 is intentionally unavailable to blindfolded tasks, so it is not
+  # a valid owner-client readiness/liveness probe here. The explicit marker
+  # is authoritative; absence after the bounded window is the only failure.
+  while ! /bin/busybox grep -Fq 'ZH075_OWNER_CHANNEL_HELD' /run/arcum/owner.log 2>/dev/null; do
     i=$((i+1))
     if [ "$i" -ge 25 ]; then
       echo 'FAIL owner channel hold timeout'
@@ -384,8 +388,15 @@ if [ "$guardian_loss" = "both" ]; then
     }
     /bin/busybox sync
     echo CP095_FIRST_BOOT_OWNER_AND_VOLUME_DIGESTS_PERSISTED
-    echo CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS
     /bin/busybox sync
+    if [ "$qemu_power_cut_cycle" = "1" ]; then
+      echo CP099_DURABLE_CUT_POINT_READY
+      # Keep the guest alive without further writes. The host kills the QEMU
+      # process after observing this marker, then starts a new QEMU process on
+      # the same virtio disk. This is VM-process crash evidence, not host power loss.
+      while :; do /bin/busybox sleep 1; done
+    fi
+    echo CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS
     /bin/busybox reboot -f
     /bin/busybox sleep 5
     echo 'FAIL CP095 reboot syscall returned on first boot'
@@ -620,6 +631,9 @@ if [ "$reboot_cycle" = "1" ]; then
   /bin/busybox grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' /run/arcum/daemon.log || { echo 'FAIL CP095 same owner key did not prove generation rollover'; poweroff -f; }
   /bin/busybox grep -q 'recovery journal ARMED generation=2 sequence=8 readback=verified' /run/arcum/daemon.log || { echo 'FAIL CP095 second kernel did not durably arm generation 2'; poweroff -f; }
   echo CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT
+  if [ "$qemu_power_cut_cycle" = "1" ]; then
+    echo CP099_PERSISTED_JOURNAL_RECOVERED_AFTER_QEMU_PROCESS_CRASH
+  fi
 fi
 /bin/busybox sync
 /bin/busybox poweroff -f
@@ -630,7 +644,49 @@ INIT
   mv "$root/init.tmp" "$root/init"
   chmod 755 "$root/init"
   (cd "$root" && find . -print0 | sort -z | cpio --owner=0:0 --null -o -H newc 2>/dev/null | gzip -n -9 > "$work/initramfs.cpio.gz")
-  if [ "$reboot_cycle" = "1" ]; then
+  if [ "$qemu_power_cut_cycle" = "1" ]; then
+    "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none \
+      -drive "file=$work/persistent.ext4,if=none,format=raw,id=persist" \
+      -device virtio-blk-device,drive=persist -kernel "$kernel" -initrd "$work/initramfs.cpio.gz" \
+      -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' > "$work/serial.boot1.log" 2>&1 &
+    qpid=$!
+    ready=0
+    for tick in $(seq 1 3600); do
+      if grep -q 'CP099_DURABLE_CUT_POINT_READY' "$work/serial.boot1.log" 2>/dev/null; then
+        ready=1
+        break
+      fi
+      if ! kill -0 "$qpid" 2>/dev/null; then
+        echo "FAIL CP099 first QEMU process exited before durable cut point run $run" >&2
+        tail -180 "$work/serial.boot1.log" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+    [ "$ready" = "1" ] || {
+      echo "FAIL CP099 durable cut point timeout run $run" >&2
+      kill -KILL "$qpid" 2>/dev/null || true
+      wait "$qpid" 2>/dev/null || true
+      tail -180 "$work/serial.boot1.log" >&2
+      exit 1
+    }
+    kill -KILL "$qpid"
+    set +e
+    wait "$qpid"
+    qemu_kill_rc=$?
+    set -e
+    [ "$qemu_kill_rc" -ne 0 ] || { echo "FAIL CP099 QEMU kill unexpectedly exited zero" >&2; exit 1; }
+    echo "CP099_HOST_KILLED_QEMU_PROCESS exit=$qemu_kill_rc" > "$work/host-crash.marker"
+    timeout 420 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none \
+      -drive file="$work/persistent.ext4",if=none,format=raw,id=persist \
+      -device virtio-blk-device,drive=persist -kernel "$kernel" -initrd "$work/initramfs.cpio.gz" \
+      -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' > "$work/serial.boot2.log" 2>&1 || {
+      echo "FAIL CP099 restarted QEMU recovery boot run $run" >&2
+      tail -180 "$work/serial.boot2.log" >&2
+      exit 1
+    }
+    cat "$work/serial.boot1.log" "$work/host-crash.marker" "$work/serial.boot2.log" > "$work/serial.log"
+  elif [ "$reboot_cycle" = "1" ]; then
     timeout 420 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none \
       -drive file="$work/persistent.ext4",if=none,format=raw,id=persist \
       -device virtio-blk-device,drive=persist \
@@ -646,24 +702,44 @@ INIT
       }
   fi
   check_log="$work/serial.log"
-  if [ "$reboot_cycle" = "1" ]; then
+  if [ "$persistent_cycle" = "1" ]; then
     sed 's/\r$//' "$work/serial.log" > "$work/serial.normalized.log"
     check_log="$work/serial.normalized.log"
   fi
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
   if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi
-  if [ "$reboot_cycle" = "1" ]; then
+  if [ "$persistent_cycle" = "1" ]; then
     marker=CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT
+    if [ "$qemu_power_cut_cycle" = "1" ]; then
+      marker=CP099_PERSISTED_JOURNAL_RECOVERED_AFTER_QEMU_PROCESS_CRASH
+      grep -q 'CP099_HOST_KILLED_QEMU_PROCESS exit=' "$check_log" || {
+        echo "FAIL CP099 host did not record forced QEMU process termination run $run" >&2; exit 1;
+      }
+      grep -q 'CP099_DURABLE_CUT_POINT_READY' "$check_log" || {
+        echo "FAIL CP099 first VM did not reach fsync/readback cut point run $run" >&2; exit 1;
+      }
+      ! grep -q 'Restarting system' "$check_log" || {
+        echo "FAIL CP099 guest performed a graceful kernel reboot instead of host QEMU kill run $run" >&2; exit 1;
+      }
+      [ "$(grep -c '^CP099_PERSISTENT_GUEST_BOOT=1$' "$check_log")" -eq 1 ] || { echo "FAIL CP099 first boot counter missing run $run" >&2; exit 1; }
+      [ "$(grep -c '^CP099_PERSISTENT_GUEST_BOOT=2$' "$check_log")" -eq 1 ] || { echo "FAIL CP099 recovery boot counter missing run $run" >&2; exit 1; }
+    fi
     [ "$(grep -c '^CP095_PERSISTENT_GUEST_BOOT=1$' "$check_log")" -eq 1 ] || {
       echo "FAIL CP095 first persistent kernel boot missing run $run" >&2; tail -180 "$check_log" >&2; exit 1;
     }
     [ "$(grep -c '^CP095_PERSISTENT_GUEST_BOOT=2$' "$check_log")" -eq 1 ] || {
       echo "FAIL CP095 second persistent kernel boot missing run $run" >&2; tail -180 "$check_log" >&2; exit 1;
     }
-    grep -q 'CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS' "$check_log" || {
-      echo "FAIL CP095 first boot did not persist Guardian-loss state before reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
-    }
+    if [ "$qemu_power_cut_cycle" = "1" ]; then
+      grep -q 'CP099_DURABLE_CUT_POINT_READY' "$check_log" || {
+        echo "FAIL CP099 first VM did not reach durable Guardian-loss state run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+      }
+    else
+      grep -q 'CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS' "$check_log" || {
+        echo "FAIL CP095 first boot did not persist Guardian-loss state before reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+      }
+    fi
     grep -q 'CP095_REUSING_PERSISTED_OWNER_KEYS' "$check_log" || {
       echo "FAIL CP095 owner keys were not reused after reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
     }
@@ -697,9 +773,15 @@ INIT
     [ "$(grep -c 'BPF hooks loaded and pinned (18 links)' "$check_log")" -eq 2 ] || {
       echo "FAIL CP095 BPF hooks did not initialize freshly on both kernel boots run $run" >&2; tail -180 "$check_log" >&2; exit 1;
     }
-    grep -q 'CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT' "$check_log" || {
-      echo "FAIL CP095 guest did not emit persistent journal recovery marker run $run" >&2; tail -180 "$check_log" >&2; exit 1;
-    }
+    if [ "$qemu_power_cut_cycle" = "1" ]; then
+      grep -q 'CP099_PERSISTED_JOURNAL_RECOVERED_AFTER_QEMU_PROCESS_CRASH' "$check_log" || {
+        echo "FAIL CP099 new QEMU process did not recover persisted journal run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+      }
+    else
+      grep -q 'CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT' "$check_log" || {
+        echo "FAIL CP095 guest did not emit persistent journal recovery marker run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+      }
+    fi
     sha256sum "$work/persistent.ext4" >> "$out/input-sha256.txt"
   fi
   if [ "$lock_pipeline" = "1" ]; then

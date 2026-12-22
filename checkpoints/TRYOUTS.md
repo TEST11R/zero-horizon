@@ -1137,3 +1137,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for test-fixture exit synchronization and the recorded local regression suites; production lifecycle source unchanged.
 - **Does not prove:** production process supervisor integration, Zero-managed Mini Horizon composition, canonical external services, provider isolation or product release.
 - **Evidence:** `integration/zero-process-lifecycle/results/cp098-exit-status-race-regression-20261222/`.
+
+
+## ZH-T083 — CP099 abrupt QEMU-process crash and persistent journal recovery (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 guest kernel under QEMU TCG; three independent 128 MiB ext4 virtio disks.
+- **Method:** run the actual broker/owner dual-Guardian-loss path; wait for fsync/readback of terminal `GUARDIAN_LOST` state 5 / generation 1 / sequence 4 and persisted owner-key/volume fingerprints; host sends SIGKILL to the entire first QEMU process; launch a fresh QEMU process with the same disk; verify ext4 recovery, exact fingerprints, fresh BPF/Guardian state, fresh owner proof and generation-2 ARMED journal.
+- **Observed:** 3/3 cycles passed. Every first QEMU process was killed with exit 137 after the durable cut-point. Each second boot reported ext4 journal recovery, byte-identical owner keys and encrypted volume, terminal journal recovery, fresh owner proof, 18 newly loaded BPF links, two new Guardian registrations and `ARMED generation=2 sequence=8 readback=verified`. No guest `Restarting system` marker occurred. CP095 guest-kernel reboot compatibility passed 1/1 after the shared runner change.
+- **Verdict:** PASS for abrupt QEMU-process crash/restart recovery from the same persistent guest disk in the recorded TCG scenario.
+- **Does not prove:** physical power removal, host reboot, controller write-cache loss, malicious provider snapshot rollback, hardware monotonic anti-rollback, native KVM/Firecracker/jailer, or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp099-qemu-process-crash-recovery-20261222/`.

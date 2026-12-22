@@ -1492,6 +1492,10 @@ if 'BPF hooks loaded and pinned (18 links)' not in runner or \
         'listening .*profile=production seal=unsealed' not in runner or \
         'CP096_BROKER_POST_BPF_READINESS_CONFIRMED' not in runner:
     raise SystemExit("FAIL CP096 owner client can race broker BPF initialization")
+if 'kill -0 is intentionally unavailable to blindfolded tasks' not in runner or \
+        "grep -Fq 'ZH075_OWNER_CHANNEL_HELD' /run/arcum/owner.log" not in runner or \
+        'kill -0 "$OPID"' in runner:
+    raise SystemExit("FAIL owner marker readiness still depends on a prohibited signal-0 liveness probe")
 
 
 # CP086: LOCK terminates command processing even when complete encrypted
@@ -1795,3 +1799,21 @@ print("PASS CP095 same-QEMU persistent virtio disk reboot; volatile state rebuil
 
 print("PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket")
 print("PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial")
+
+
+# CP099: kill the first QEMU process only after the guest has flushed its
+# terminal Guardian-loss state, then recover with a new QEMU process on the
+# identical persistent virtio disk. This is VM-process crash evidence only.
+for required in (
+    'E2E_QEMU_POWER_CUT_CYCLE',
+    'CP099_DURABLE_CUT_POINT_READY',
+    'kill -KILL "$qpid"',
+    'CP099_HOST_KILLED_QEMU_PROCESS exit=',
+    'CP099_PERSISTENT_GUEST_BOOT=1',
+    'CP099_PERSISTENT_GUEST_BOOT=2',
+    'CP099_PERSISTED_JOURNAL_RECOVERED_AFTER_QEMU_PROCESS_CRASH',
+    'file="$work/persistent.ext4",if=none,format=raw,id=persist',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP099 host-crash recovery runner missing {required}")
+print("PASS CP099 durable terminal journal survives forced QEMU-process death; a fresh QEMU process recovers generation 2")

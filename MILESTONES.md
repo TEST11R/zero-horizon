@@ -5,11 +5,12 @@
 **Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last reviewed:** 2026-12-22 (CP096 43/43 broker/owner receipt-prefix teardown; CP097 x86_64 TCG 3/3 + 3/3; CP098 lifecycle 25-repeat and Mini Horizon CI pass)
+**Last reviewed:** 2026-12-22 (CP099 abrupt-QEMU-process recovery 3/3; CP096–098 scoped qualification batch passed)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
 ## Latest scoped validation notes — 2026-12-22
+- **CP099:** 3/3 fresh ext4 virtio-disk cycles survived host-side SIGKILL of the whole QEMU process after the terminal journal was fsynced; a new QEMU process recovered the same disk, verified exact owner keys/volume, rebuilt 18 BPF hooks and both Guardians, required fresh owner proof and armed generation 2. This is not host power-loss/physical storage cache testing. See `zero-core/tests/results/cp099-qemu-process-crash-recovery-20261222/`.
 
 - **CP096:** full signed broker/owner LOCK receipt handling passed at every non-empty incomplete encrypted GATED frame prefix, 1..43 of 44 bytes, in 43/43 fresh AArch64 QEMU TCG guests. Broker teardown, owner-session revocation, GATED persistence and key wipe were verified for each prefix. See `zero-core/tests/results/cp096-lock-receipt-prefix-e2e-20261222/`.
 - **CP097:** current-source x86_64 Ubuntu 6.17.0-42 QEMU TCG passed full seal initialization 3/3 and Guardian-backed CP081/082 task-free retirement 3/3. This is guest emulation, not native x86 hardware. See `zero-core/tests/results/cp097-x86-current-source-20261222/`.

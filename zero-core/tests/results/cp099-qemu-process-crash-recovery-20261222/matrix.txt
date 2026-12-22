@@ -1,0 +1,5 @@
+E2E_QEMU_POWER_CUT_CYCLE=1 E2E_RUNS=3
+Kernel: /tmp/zh029-production-bpf-command/Image
+Persistent disk: 128 MiB ext4 virtio-blk, unique per run
+Host action: SIGKILL first QEMU process after CP099_DURABLE_CUT_POINT_READY; observed wait status 137.
+Second boot: new QEMU process, same disk path, same kernel and initramfs.
