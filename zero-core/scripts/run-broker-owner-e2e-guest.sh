@@ -17,6 +17,7 @@ lock_half_close=0
 lock_partial_receipt=0
 lock_partial_receipt_bytes=24
 lock_pipeline=0
+preauth_stall=0
 reboot_cycle=0
 qemu_power_cut_cycle=0
 [ -n "$(printenv E2E_REBOOT_CYCLE 2>/dev/null || true)" ] && reboot_cycle=$(printenv E2E_REBOOT_CYCLE)
@@ -30,6 +31,8 @@ qemu_power_cut_cycle=0
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT 2>/dev/null || true)" ] && lock_partial_receipt=$(printenv E2E_LOCK_PARTIAL_RECEIPT)
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES 2>/dev/null || true)" ] && lock_partial_receipt_bytes=$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES)
 [ -n "$(printenv E2E_LOCK_PIPELINE 2>/dev/null || true)" ] && lock_pipeline=$(printenv E2E_LOCK_PIPELINE)
+[ -n "$(printenv E2E_PREAUTH_STALL 2>/dev/null || true)" ] && preauth_stall=$(printenv E2E_PREAUTH_STALL)
+case "$preauth_stall" in 0|1) ;; *) echo "invalid E2E_PREAUTH_STALL=$preauth_stall" >&2; exit 2 ;; esac
 case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
 case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRIP=$lock_after_roundtrip" >&2; exit 2 ;; esac
@@ -49,7 +52,7 @@ if [ "$lock_modes" -gt 1 ]; then
   echo "LOCK receipt delivery, FIN/RST, abandonment, truncation and pipeline checks are separate e2e modes" >&2
   exit 2
 fi
-if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; } &&
+if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ] || [ "$preauth_stall" = "1" ]; } &&
    { [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ]; }; then
   echo "LOCK e2e scenarios require fresh recovery and no Guardian loss" >&2
   exit 2
@@ -58,7 +61,7 @@ fi
   echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
 }
 if [ "$persistent_cycle" = "1" ]; then
-  if [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ] || [ "$lock_modes" -ne 0 ]; then
+  if [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ] || [ "$lock_modes" -ne 0 ] || [ "$preauth_stall" = "1" ]; then
     echo "persistent reboot cycle manages its own fresh->Guardian-loss phases and cannot combine with other modes" >&2
     exit 2
   fi
@@ -141,6 +144,9 @@ PYSEED
   fi
   if [ "$lock_pipeline" = "1" ]; then
     : > "$root/e2e-lock-pipeline"
+  fi
+  if [ "$preauth_stall" = "1" ]; then
+    : > "$root/e2e-preauth-stall"
   fi
   # crypto.c loads OpenSSL with dlopen(), so ldd cannot discover this runtime dependency.
   mkdir -p "$root/usr/lib/aarch64-linux-gnu"
@@ -619,9 +625,22 @@ elif [ -f /e2e-lock-after-roundtrip ]; then
     poweroff -f
   fi
 else
-  /arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
-    echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
-  }
+  if [ -f /e2e-preauth-stall ]; then
+    /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-preauth-stall --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+      echo 'FAIL CP105 stalled pre-auth client prevented subsequent valid auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+    }
+    echo 'ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS'
+    /bin/busybox grep -q 'pre-auth owner handshake failed errno=11' /run/arcum/daemon.log || {
+      echo 'FAIL CP105 broker did not reject the incomplete handshake on its receive deadline'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+    }
+    /bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || {
+      echo 'FAIL CP105 listener did not accept the subsequent valid owner connection'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+    }
+  else
+    /arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+      echo 'FAIL real auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+    }
+  fi
   echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
   /bin/busybox grep -q 'halt supervisor-channel-closed' /run/arcum/daemon.log || {
     echo 'FAIL broker did not halt after supervisor channel close'
@@ -751,6 +770,13 @@ INIT
     check_log="$work/serial.normalized.log"
   fi
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
+  if [ "$preauth_stall" = "1" ]; then
+    marker=ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS
+    grep -q 'PASS owner opened a pre-auth connection and sent only one handshake magic byte' "$work/serial.log" || { echo "FAIL CP105 slow peer did not send exactly the first handshake byte run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'PASS stalled pre-auth peer closed after the broker deadline window' "$work/serial.log" || { echo "FAIL CP105 stalled pre-auth peer did not close after the deadline run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'pre-auth owner handshake failed errno=11' "$work/serial.log" || { echo "FAIL CP105 broker did not time out the incomplete handshake run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'owner lease accepted' "$work/serial.log" || { echo "FAIL CP105 valid owner could not authenticate after the slow peer run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+  fi
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
   if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi
   if [ "$persistent_cycle" = "1" ]; then

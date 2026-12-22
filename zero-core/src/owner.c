@@ -24,6 +24,7 @@ static int g_e2e_lock_after_roundtrip;
 static int g_e2e_lock_drop_receipt;
 static int g_e2e_lock_reset_receipt;
 static int g_e2e_lock_half_close;
+static int g_e2e_preauth_stall;
 static int g_e2e_lock_partial_receipt;
 static int g_e2e_lock_pipeline;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
@@ -279,6 +280,41 @@ static int owner_connect(const char *runtime) {
     return fd;
 }
 
+#ifdef ARCUM_TEST_HOOKS
+/* Open a real AF_UNIX broker connection, send only the first owner-handshake
+ * magic byte, and leave the remaining fixed-size hello incomplete beyond the
+ * broker's five-second accepted-socket receive deadline. The subsequent real
+ * owner connection in do_auth_unlock proves the listener was not poisoned. */
+static int owner_e2e_preauth_stall(const char *runtime) {
+    int fd = owner_connect(runtime);
+    if (fd < 0) return -1;
+    const uint8_t first_magic_byte = 'A';
+    ssize_t sent;
+    do { sent = send(fd, &first_magic_byte, 1, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) {
+        int saved = sent < 0 ? errno : EIO;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    puts("PASS owner opened a pre-auth connection and sent only one handshake magic byte");
+    struct timespec stall = {.tv_sec = 7, .tv_nsec = 0};
+    while (nanosleep(&stall, &stall) != 0) {
+        if (errno != EINTR) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    close(fd);
+    puts("PASS stalled pre-auth peer closed after the broker deadline window");
+    puts("ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS");
+    return 0;
+}
+#endif
+
 static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
                             char *resp, size_t cap, size_t *reply_len) {
     size_t n = 0;
@@ -333,6 +369,12 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     if (arcum_owner_read_key32(path, x_priv, 1) != 0) goto done;
     if (arcum_hex_decode_exact(broker_pin_hex, pin, 32) != 0) goto done;
     if (volume_owner_unwrap(volume, x_priv, dek) != AR_OK) goto done;
+#ifdef ARCUM_TEST_HOOKS
+    if (g_e2e_preauth_stall && owner_e2e_preauth_stall(runtime) != 0) {
+        perror("auth-unlock: CP105 pre-auth slow-client probe");
+        goto done;
+    }
+#endif
     fd = owner_connect(runtime);
     if (fd < 0) goto done;
     if (arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
@@ -840,6 +882,8 @@ int main(int argc, char **argv) {
             g_e2e_lock_reset_receipt = 1;
         else if (strcmp(argv[i], "--e2e-lock-half-close") == 0)
             g_e2e_lock_half_close = 1;
+        else if (strcmp(argv[i], "--e2e-preauth-stall") == 0)
+            g_e2e_preauth_stall = 1;
         else if (strcmp(argv[i], "--e2e-lock-partial-receipt") == 0)
             g_e2e_lock_partial_receipt = 1;
         else if (strcmp(argv[i], "--e2e-lock-pipeline") == 0)

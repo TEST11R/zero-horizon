@@ -1189,3 +1189,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for these two specific AF_UNIX transport cases. This is not TCP FIN or TCP RST qualification.
 - **Does not prove:** arbitrary send-buffer backpressure/flush acknowledgment, TCP reset semantics, multiple concurrent authenticated connections, reconnect/replay, all journal crash boundaries, hardware power-loss, anti-rollback or independent security review.
 - **Evidence:** `zero-core/tests/results/cp103-104-lock-fin-abortive-close-20261222/`.
+
+
+## ZH-T088 — CP105 incomplete pre-auth handshake idle timeout and listener recovery (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 kernel under QEMU TCG; actual broker/owner AF_UNIX listener.
+- **Method:** the owner opens a real broker connection, sends only the initial one-byte `A` handshake magic, remains open for seven seconds (beyond the broker's five-second `SO_RCVTIMEO`), closes, then performs a new valid signed owner connection on the same listener.
+- **Observed:** 3/3 fresh guest boots passed. Each broker logs `pre-auth owner handshake failed errno=11`, then accepts the subsequent valid owner lease. SESSION/UNLOCK and same-channel PUT/GET succeed; owner-session revocation, `state=HALTED` and `key_held=0` are verified.
+- **Verdict:** PASS for the per-socket idle timeout and subsequent listener recovery path.
+- **Does not prove:** absolute total-handshake deadline under slow-trickle traffic, multiple simultaneous clients/backlog fairness, arbitrary backpressure, reconnect/replay, TCP transport, native hardware/KVM, power-loss or independent security review.
+- **Evidence:** `zero-core/tests/results/cp105-preauth-handshake-idle-timeout-20261222/`.

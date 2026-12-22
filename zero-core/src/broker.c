@@ -1395,8 +1395,14 @@ static void serve_production(int cfd) {
             (const uint8_t *)g_broker_id.private_page,
             g_broker_id.public_key, owner, measurement,
             &g_supervisor_authority, next_generation, ch) != 0) {
+        int handshake_errno = errno;
+        fprintf(stderr,
+                "arcum-broker: pre-auth owner handshake failed errno=%d\n",
+                handshake_errno);
+        fflush(stderr);
         arcum_channel_clear(ch);
         arcum_cleanse(owner, sizeof owner);
+        errno = handshake_errno;
         return;
     }
     arcum_cleanse(owner, sizeof owner);

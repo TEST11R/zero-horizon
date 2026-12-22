@@ -1404,8 +1404,8 @@ for required in (
         raise SystemExit(f"FAIL CP084 production guest mode is incomplete: {required}")
 if 'case "$lock_drop_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP084 selector lacks strict boolean validation")
-if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; }' not in runner:
-    raise SystemExit("FAIL CP084/CP103/CP104 LOCK transport modes must remain isolated from recovery/Guardian-loss modes")
+if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ] || [ "$preauth_stall" = "1" ]; }' not in runner:
+    raise SystemExit("FAIL CP084/CP103/CP104/CP105 owner transport modes must remain isolated from recovery/Guardian-loss modes")
 
 # CP085: the injected partial encrypted GATED frame is test-only, uses the
 # normal channel sealer and leaves the strict owner frame receiver to reject it.
@@ -1921,3 +1921,32 @@ for required in (
     if required not in runner:
         raise SystemExit(f"FAIL CP103/CP104 host runner contract missing {required}")
 print("PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner")
+
+
+# CP105: an AF_UNIX client sends only the first handshake magic byte and
+# remains connected beyond the broker's five-second receive deadline. The
+# broker must reject it and still accept the next valid signed owner session.
+for required in (
+    "--e2e-preauth-stall",
+    "owner_e2e_preauth_stall(runtime)",
+    "send(fd, &first_magic_byte, 1, MSG_NOSIGNAL)",
+    "stall = {.tv_sec = 7, .tv_nsec = 0}",
+    "ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL CP105 owner slow-handshake test contract missing {required}")
+for required in (
+    "pre-auth owner handshake failed errno=%d",
+    "errno = handshake_errno",
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP105 broker timeout handling/audit missing {required}")
+for required in (
+    "E2E_PREAUTH_STALL",
+    "pre-auth owner handshake failed errno=11",
+    "owner lease accepted",
+    "ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS",
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP105 host runner timeout/listener recovery acceptance missing {required}")
+print("PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring")
