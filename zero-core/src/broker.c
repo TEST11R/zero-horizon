@@ -105,6 +105,31 @@ static int e2e_wait_for_lock_receipt_disconnect(void) {
     fprintf(stderr, "arcum-broker: CP084 owner disconnected before GATED receipt attempt\n");
     return 0;
 }
+
+/* CP086 rendezvous: the owner pipelines LOCK plus additional encrypted
+ * commands. The broker waits before sending its sole GATED receipt so the
+ * guest can prove those frames were already queued when LOCK closed the loop. */
+static int e2e_wait_for_lock_pipeline_release(void) {
+    const char *path = getenv("ARCUM_E2E_LOCK_PIPELINE_GATE");
+    if (!path || !*path) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    fprintf(stderr,
+            "arcum-broker: CP086 LOCK accepted; waiting with queued follow-up frames unread\n");
+    char marker = 0;
+    ssize_t n;
+    do { n = read(fd, &marker, 1); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (n != 1 || marker != 'P') {
+        errno = n < 0 ? saved : EPROTO;
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-broker: CP086 pipeline barrier released; sending sole GATED receipt\n");
+    return 0;
+}
+
 /* Fault-inject a truncated but correctly encrypted GATED frame. The owner
  * receives a valid length header and only a prefix of ciphertext/tag; socket
  * close then exercises the real strict-frame receive failure path. */
@@ -1476,6 +1501,13 @@ static void serve_production(int cfd) {
             fprintf(stderr,
                     "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
 #ifdef ARCUM_TEST_HOOKS
+            if (e2e_wait_for_lock_pipeline_release() != 0) {
+                fprintf(stderr,
+                        "arcum-broker: CP086 pipeline test gate failed: %s\n",
+                        strerror(errno));
+                fflush(stderr);
+                break;
+            }
             if (e2e_wait_for_lock_receipt_disconnect() != 0) {
                 fprintf(stderr,
                         "arcum-broker: CP084 receipt-disconnect test gate failed: %s\n",

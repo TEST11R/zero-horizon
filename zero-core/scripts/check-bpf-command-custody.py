@@ -1382,7 +1382,7 @@ for required in (
         raise SystemExit(f"FAIL CP084 production guest mode is incomplete: {required}")
 if 'case "$lock_drop_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP084 selector lacks strict boolean validation")
-if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ]; }' not in runner:
+if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; }' not in runner:
     raise SystemExit("FAIL CP084 must remain isolated from recovery/Guardian-loss modes")
 
 # CP085: the injected partial encrypted GATED frame is test-only, uses the
@@ -1453,10 +1453,86 @@ for required in (
         raise SystemExit(f"FAIL CP085 production guest runner mode missing {required}")
 if 'case "$lock_partial_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP085 selector lacks strict boolean validation")
-if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt))" not in runner:
+if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))" not in runner:
     raise SystemExit("FAIL CP085 receipt test modes are not mutually exclusive")
 if '[ "$lock_partial_receipt" = "1" ];' not in runner:
     raise SystemExit("FAIL CP085 partial receipt scenario is not constrained to the fresh normal-Guardian guest")
+
+
+# CP086: LOCK terminates command processing even when complete encrypted
+# commands are already queued behind it. Owner pipelines five frames before
+# releasing the broker barrier, receives one GATED receipt, then requires EOF.
+pipeline_owner_start = owner.find("if (g_e2e_lock_pipeline)")
+pipeline_owner_end = owner.find("} else if (g_e2e_lock_partial_receipt)", pipeline_owner_start)
+if pipeline_owner_start < 0 or pipeline_owner_end < 0:
+    raise SystemExit("FAIL CP086 owner pipelined-command mode missing")
+pipeline_owner = owner[pipeline_owner_start:pipeline_owner_end]
+for required in (
+    "queued-after-lock pt=00",
+    "GET name=queued-after-lock",
+    "UNLOCK nonce=queued-after-lock",
+    "queued duplicate LOCK",
+    "arcum_channel_socket_send(fd, &ch",
+    "lock-pipeline-gate",
+    "write(gatefd, &released, 1)",
+    "static const char gated_reply[]",
+    "arcum_channel_socket_recv(fd, &ch",
+    "extra_rc == 0 || ch.initialized",
+    "ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS",
+):
+    if required not in pipeline_owner:
+        raise SystemExit(f"FAIL CP086 owner queued-command contract missing {required}")
+
+pipeline_gate_start = broker.find("static int e2e_wait_for_lock_pipeline_release(")
+pipeline_gate_end = broker.find("\n#endif", pipeline_gate_start)
+if pipeline_gate_start < 0 or pipeline_gate_end < 0:
+    raise SystemExit("FAIL CP086 broker pipeline barrier missing or not test-only")
+pipeline_gate = broker[pipeline_gate_start:pipeline_gate_end]
+for required in (
+    "ARCUM_E2E_LOCK_PIPELINE_GATE",
+    "open(path, O_RDONLY | O_CLOEXEC)",
+    "marker != 'P'",
+    "CP086 LOCK accepted; waiting with queued follow-up frames unread",
+    "CP086 pipeline barrier released; sending sole GATED receipt",
+):
+    if required not in pipeline_gate:
+        raise SystemExit(f"FAIL CP086 broker pipeline barrier contract missing {required}")
+
+cp086_lock_start = broker.find("if (g_lock_requested)")
+cp086_lock_end = broker.find("} else if (g_key_held", cp086_lock_start)
+if cp086_lock_start < 0 or cp086_lock_end < 0:
+    raise SystemExit("FAIL CP086 broker LOCK command loop boundary missing")
+cp086_lock = broker[cp086_lock_start:cp086_lock_end]
+for required in (
+    "e2e_wait_for_lock_pipeline_release()",
+    "reply_send(cfd,",
+    "LOCK GATED receipt delivered; channel closing",
+    "break;",
+):
+    if required not in cp086_lock:
+        raise SystemExit(f"FAIL CP086 broker does not close loop after sole LOCK receipt: {required}")
+
+for required in (
+    "E2E_LOCK_PIPELINE",
+    "e2e-lock-pipeline",
+    "ARCUM_E2E_LOCK_PIPELINE_GATE=/run/arcum/lock-pipeline-gate",
+    "mkfifo /run/arcum/lock-pipeline-gate",
+    "--e2e-lock-pipeline",
+    "ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS",
+    "CP086 LOCK accepted; waiting with queued follow-up frames unread",
+    "CP086 pipeline barrier released; sending sole GATED receipt",
+    "LOCK GATED receipt delivered; channel closing",
+    "retiring self after LOCK group revoke",
+    "state=GATED",
+    "key_held=0",
+    'wait "$BPID"',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP086 runner pipeline acceptance check missing {required}")
+if 'case "$lock_pipeline" in 0|1' not in runner:
+    raise SystemExit("FAIL CP086 pipeline selector lacks strict boolean validation")
+if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))" not in runner:
+    raise SystemExit("FAIL CP086 selector is not mutually exclusive with previous LOCK modes")
 
 print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody")
 
@@ -1468,3 +1544,5 @@ print("PASS CP083 signed owner LOCK receipt closes its authenticated channel aga
 print("PASS CP084 deterministic owner disconnect before LOCK GATED receipt; broker fails receipt delivery and continues revoke/self-retirement")
 
 print("PASS CP085 correctly encrypted but truncated GATED receipt is rejected by owner and broker continues session/group revoke")
+
+print("PASS CP086 commands pipelined behind LOCK remain unanswered; broker sends exactly one GATED receipt and closes the session")

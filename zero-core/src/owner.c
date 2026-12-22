@@ -23,6 +23,7 @@ static int g_e2e_roundtrip;
 static int g_e2e_lock_after_roundtrip;
 static int g_e2e_lock_drop_receipt;
 static int g_e2e_lock_partial_receipt;
+static int g_e2e_lock_pipeline;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
@@ -393,7 +394,74 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         fflush(stdout);
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
     }
-    if (g_e2e_lock_partial_receipt) {
+    if (g_e2e_lock_pipeline) {
+        static const struct {
+            const char *command;
+            const char *label;
+        } pipeline[] = {
+            {"LOCK", "LOCK"},
+            {"PUT name=queued-after-lock pt=00", "queued PUT"},
+            {"GET name=queued-after-lock", "queued GET"},
+            {"UNLOCK nonce=queued-after-lock", "queued UNLOCK"},
+            {"LOCK", "queued duplicate LOCK"},
+        };
+        for (size_t i = 0; i < sizeof pipeline / sizeof pipeline[0]; i++) {
+            if (arcum_channel_socket_send(fd, &ch,
+                    (const uint8_t *)pipeline[i].command,
+                    strlen(pipeline[i].command)) != 0) {
+                fprintf(stderr,
+                        "auth-unlock: failed to pipeline %s before GATED receipt\n",
+                        pipeline[i].label);
+                goto done;
+            }
+        }
+        puts("PASS owner pipelined LOCK plus four follow-up commands without waiting for a receipt");
+        int gatefd = open("/run/arcum/lock-pipeline-gate",
+                          O_WRONLY | O_CLOEXEC);
+        if (gatefd < 0) {
+            perror("auth-unlock: open CP086 pipeline gate");
+            goto done;
+        }
+        const char released = 'P';
+        ssize_t gate_n;
+        do { gate_n = write(gatefd, &released, 1); }
+        while (gate_n < 0 && errno == EINTR);
+        int gate_errno = errno;
+        close(gatefd);
+        if (gate_n != 1) {
+            errno = gate_errno;
+            perror("auth-unlock: release CP086 pipeline gate");
+            goto done;
+        }
+
+        /* The one GATED frame belongs to LOCK. No response is permitted for
+         * any already-queued request; the broker must close this channel. */
+        size_t gated_len = 0;
+        static const char gated_reply[] = "OK state=GATED\n";
+        if (arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                sizeof resp - 1u, &gated_len) != 0 ||
+            gated_len != sizeof gated_reply - 1u ||
+            memcmp(resp, gated_reply, sizeof gated_reply - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: exact final GATED receipt rejected in CP086 pipeline test\n");
+            goto done;
+        }
+        puts("PASS owner received exactly one final GATED receipt for pipelined LOCK");
+        size_t unexpected_len = 0;
+        int extra_rc = arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                sizeof resp - 1u, &unexpected_len);
+        if (extra_rc == 0 || ch.initialized) {
+            fprintf(stderr,
+                    "auth-unlock: broker produced an extra response for a command queued after LOCK (len=%zu)\n",
+                    unexpected_len);
+            goto done;
+        }
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        arcum_cleanse(resp, sizeof resp);
+        puts("PASS no queued PUT/GET/UNLOCK/duplicate-LOCK response; channel closed after GATED");
+        puts("ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS");
+    } else if (g_e2e_lock_partial_receipt) {
         static const uint8_t lock_command[] = "LOCK";
         if (arcum_channel_socket_send(fd, &ch, lock_command,
                                       sizeof lock_command - 1u) != 0) {
@@ -691,6 +759,8 @@ int main(int argc, char **argv) {
             g_e2e_lock_drop_receipt = 1;
         else if (strcmp(argv[i], "--e2e-lock-partial-receipt") == 0)
             g_e2e_lock_partial_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-pipeline") == 0)
+            g_e2e_lock_pipeline = 1;
 #endif
         else if (!cmd) cmd = argv[i];
         else {

@@ -13,22 +13,25 @@ guardian_loss=none
 lock_after_roundtrip=0
 lock_drop_receipt=0
 lock_partial_receipt=0
+lock_pipeline=0
 [ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
 [ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
 [ -n "$(printenv E2E_LOCK_AFTER_ROUNDTRIP 2>/dev/null || true)" ] && lock_after_roundtrip=$(printenv E2E_LOCK_AFTER_ROUNDTRIP)
 [ -n "$(printenv E2E_LOCK_DROP_RECEIPT 2>/dev/null || true)" ] && lock_drop_receipt=$(printenv E2E_LOCK_DROP_RECEIPT)
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT 2>/dev/null || true)" ] && lock_partial_receipt=$(printenv E2E_LOCK_PARTIAL_RECEIPT)
+[ -n "$(printenv E2E_LOCK_PIPELINE 2>/dev/null || true)" ] && lock_pipeline=$(printenv E2E_LOCK_PIPELINE)
 case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
 case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRIP=$lock_after_roundtrip" >&2; exit 2 ;; esac
 case "$lock_drop_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_DROP_RECEIPT=$lock_drop_receipt" >&2; exit 2 ;; esac
 case "$lock_partial_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_PARTIAL_RECEIPT=$lock_partial_receipt" >&2; exit 2 ;; esac
-lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt))
+case "$lock_pipeline" in 0|1) ;; *) echo "invalid E2E_LOCK_PIPELINE=$lock_pipeline" >&2; exit 2 ;; esac
+lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))
 if [ "$lock_modes" -gt 1 ]; then
-  echo "LOCK receipt delivery, abandonment and truncation are separate e2e modes" >&2
+  echo "LOCK receipt delivery, abandonment, truncation and pipeline checks are separate e2e modes" >&2
   exit 2
 fi
-if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ]; } &&
+if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; } &&
    { [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ]; }; then
   echo "LOCK e2e scenarios require fresh recovery and no Guardian loss" >&2
   exit 2
@@ -95,6 +98,9 @@ PYSEED
   if [ "$lock_partial_receipt" = "1" ]; then
     : > "$root/e2e-lock-partial-receipt"
   fi
+  if [ "$lock_pipeline" = "1" ]; then
+    : > "$root/e2e-lock-pipeline"
+  fi
   # crypto.c loads OpenSSL with dlopen(), so ldd cannot discover this runtime dependency.
   mkdir -p "$root/usr/lib/aarch64-linux-gnu"
   cp /usr/lib/aarch64-linux-gnu/libcrypto.so.3 "$root/usr/lib/aarch64-linux-gnu/libcrypto.so.3"
@@ -132,6 +138,10 @@ elif [ -f /e2e-lock-drop-receipt ]; then
   ARCUM_E2E_LOCK_RECEIPT_GATE=/run/arcum/lock-receipt-gate /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
 elif [ -f /e2e-lock-partial-receipt ]; then
   ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES=24 /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
+elif [ -f /e2e-lock-pipeline ]; then
+  /bin/busybox mkfifo /run/arcum/lock-pipeline-gate || { echo 'FAIL CP086 create pipeline FIFO'; poweroff -f; }
+  /bin/busybox chmod 0600 /run/arcum/lock-pipeline-gate
+  ARCUM_E2E_LOCK_PIPELINE_GATE=/run/arcum/lock-pipeline-gate /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
 else
   /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
 fi
@@ -262,7 +272,50 @@ if [ "$guardian_loss" = "both" ]; then
 fi
 
 echo '[ZH037] running real owner auth-unlock'
-if [ -f /e2e-lock-partial-receipt ]; then
+if [ -f /e2e-lock-pipeline ]; then
+  /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-pipeline --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+    echo 'FAIL owner pipelined commands after LOCK or accepted extra response'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+  }
+  echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
+  echo 'ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS'
+  /bin/busybox grep -q 'CP086 LOCK accepted; waiting with queued follow-up frames unread' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not reach CP086 pipeline barrier after LOCK'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q 'CP086 pipeline barrier released; sending sole GATED receipt' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not release CP086 pipeline barrier'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q 'LOCK GATED receipt delivered; channel closing' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not deliver sole GATED receipt after pipeline'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q 'retiring self after LOCK group revoke' /run/arcum/daemon.log || {
+    echo 'FAIL broker did not self-retire after pipeline test'
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+  /bin/busybox grep -q '^state=GATED$' /run/arcum/state || {
+    echo 'FAIL broker did not persist GATED after pipeline'
+    /bin/busybox cat /run/arcum/state
+    poweroff -f
+  }
+  /bin/busybox grep -q '^key_held=0$' /run/arcum/state || {
+    echo 'FAIL broker retained key after pipeline'
+    /bin/busybox cat /run/arcum/state
+    poweroff -f
+  }
+  BROKER_STATUS=0
+  if wait "$BPID"; then BROKER_STATUS=0; else BROKER_STATUS=$?; fi
+  [ "$BROKER_STATUS" -eq 0 ] || {
+    echo "FAIL broker did not exit cleanly after pipeline test (status=$BROKER_STATUS)"
+    /bin/busybox cat /run/arcum/daemon.log
+    poweroff -f
+  }
+elif [ -f /e2e-lock-partial-receipt ]; then
   /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-partial-receipt --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
     echo 'FAIL owner did not reject partial encrypted GATED receipt'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
   }
@@ -454,6 +507,39 @@ INIT
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
   if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi
+  if [ "$lock_pipeline" = "1" ]; then
+    marker=ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS
+    grep -q 'CP086 LOCK accepted; waiting with queued follow-up frames unread' "$work/serial.log" || {
+      echo "FAIL CP086 broker queued-command barrier missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q 'CP086 pipeline barrier released; sending sole GATED receipt' "$work/serial.log" || {
+      echo "FAIL CP086 sole GATED receipt release missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q 'LOCK GATED receipt delivered; channel closing' "$work/serial.log" || {
+      echo "FAIL CP086 broker did not stop command loop after LOCK run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q 'retiring self after LOCK group revoke' "$work/serial.log" || {
+      echo "FAIL CP086 broker self-retirement missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q '^state=GATED' "$work/serial.log" || {
+      echo "FAIL CP086 GATED state missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q '^key_held=0' "$work/serial.log" || {
+      echo "FAIL CP086 key wipe missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+  fi
   if [ "$lock_partial_receipt" = "1" ]; then
     marker=ZH085_LOCK_RECEIPT_PARTIAL_PASS
     grep -q 'CP085 transmitted partial GATED receipt bytes=24 total=' "$work/serial.log" || {
