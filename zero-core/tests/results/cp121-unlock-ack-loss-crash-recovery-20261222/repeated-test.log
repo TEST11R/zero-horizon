@@ -1,0 +1,12 @@
+RUN=1
+PASS CP121 broker crashed after fsync'd nonce claim and before owner ACK (exit 97)
+PASS CP121 restarted broker remained GATED/key_held=0
+PASS CP121 exact captured owner request was rejected as ERR replay after restart
+RUN=2
+PASS CP121 broker crashed after fsync'd nonce claim and before owner ACK (exit 97)
+PASS CP121 restarted broker remained GATED/key_held=0
+PASS CP121 exact captured owner request was rejected as ERR replay after restart
+RUN=3
+PASS CP121 broker crashed after fsync'd nonce claim and before owner ACK (exit 97)
+PASS CP121 restarted broker remained GATED/key_held=0
+PASS CP121 exact captured owner request was rejected as ERR replay after restart

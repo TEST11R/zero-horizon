@@ -3,7 +3,7 @@ CFLAGS ?= -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE
 LDFLAGS ?= -ldl
 BIN := bin
 
-.PHONY: all test test-portable test-auth-lab test-volume-integrity check-bpf-command-custody clean
+.PHONY: all test test-portable test-auth-lab test-nonce-claim-recovery test-volume-integrity check-bpf-command-custody clean
 
 all: check-bpf-command-custody $(BIN)/arcum-gate $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner $(BIN)/arcum-redteam $(BIN)/arcum-paths $(BIN)/arcum-seal-try $(BIN)/arcum-guest-boot $(BIN)/arcum-bpf-freeze $(BIN)/arcum-bpf-mutator $(BIN)/arcum-rpc-policy-test $(BIN)/arcum-owner-channel-test $(BIN)/arcum-channel-frame-test $(BIN)/arcum-owner-auth-test $(BIN)/arcum-handshake-simulation $(BIN)/arcum-channel-socket-test $(BIN)/arcum-secure-handshake-test $(BIN)/arcum-owner-key-lease-test $(BIN)/arcum-broker-identity-test $(BIN)/arcum-enrolled-handshake-test $(BIN)/arcum-handshake-mitm-test $(BIN)/arcum-owner-auth-cli-test $(BIN)/arcum-landlock-path-test $(BIN)/arcum-landlock-layout-test $(BIN)/arcum-volume-index-integrity-test $(BIN)/arcum-owner-reply-test $(BIN)/arcum-apparmor-label-test $(BIN)/arcum-rpc-budget-test $(BIN)/arcum-nonce-journal-test $(BIN)/arcum-nonce-journal-fault-test $(BIN)/arcum-rpc-reply-test $(BIN)/arcum-volume-write-progress-test $(BIN)/arcum-stream-send-test $(BIN)/arcum-owner-object-reply-test $(BIN)/arcum-link-detach-guest $(BIN)/arcum-owner-object-file-test $(BIN)/arcum-owner-file-fsync-test $(BIN)/arcum-owner-keyfile-test $(BIN)/arcum-owner-keygen-file-test $(BIN)/arcum-read-file-limit-test $(BIN)/arcum-owner-key-mutation-test $(BIN)/arcum-owner-key-race-test $(BIN)/arcum-read-file-property-test $(BIN)/arcum-owner-key-dirfd-race-test $(BIN)/arcum-owner-key-path-canonical-test $(BIN)/arcum-owner-key-fd-leak-test $(BIN)/arcum-util-primitive-boundary-test $(BIN)/arcum-rpc-legacy-framing-test $(BIN)/arcum-rpc-real-socket-test $(BIN)/arcum-link-lifetime-guest $(BIN)/arcum-link-pin-unpin-guest $(BIN)/arcum-link-retain-guest $(BIN)/arcum-bpf-command-policy-guest $(BIN)/arcum-guest-visibility-test $(BIN)/arcum-observer-exec-fd-t119-test
 
@@ -291,6 +291,10 @@ test-volume-integrity: $(BIN)/arcum-volume-index-integrity-test
 # The shell runner returns 77 if the kernel does not expose secretmem.
 test-auth-lab: $(BIN)/arcum-broker $(BIN)/arcum-broker-test $(BIN)/arcum-owner
 	bash tests/run-auth-lab.sh
+
+# CP121: durable nonce claim followed by broker process death before owner ACK.
+test-nonce-claim-recovery: $(BIN)/arcum-broker-test $(BIN)/arcum-owner
+	bash tests/nonce-claim-crash-recovery-test.sh
 
 # T-103: host-confidential owner-key release must be blocked absent hardware attestation.
 # This tests the actual owner CLI after its normal complete link, not a stub.

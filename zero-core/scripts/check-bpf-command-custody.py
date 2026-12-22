@@ -2286,3 +2286,30 @@ for required in (
     if required not in nonce_fault_test:
         raise SystemExit(f"FAIL CP120 atomic same-nonce or failure matrix missing {required}")
 print("PASS CP120 broker uses atomic durable nonce claim; 16-way same-nonce race has exactly one winner")
+
+# CP121: test-only owner-ACK-loss crash occurs after durable claim but before
+# KEY_HELD publication. The restart fixture must retain the claim and deny replay.
+hook_start = broker_source.find("#ifdef ARCUM_TEST_HOOKS\n/* CP121: model a broker process dying")
+hook_end = broker_source.find("#endif", hook_start)
+if hook_start < 0 or hook_end < 0:
+    raise SystemExit("FAIL CP121 crash hook must be compile-time gated by ARCUM_TEST_HOOKS")
+hook_text = broker_source[hook_start:hook_end]
+if "ARCUM_E2E_CRASH_AFTER_NONCE_CLAIM" not in hook_text or "_exit(97)" not in hook_text:
+    raise SystemExit("FAIL CP121 crash hook lacks exact opt-in or exit marker")
+claim_pos = broker_source.find("int nonce_claimed = nonce_claim(nonce);")
+key_publish_pos = broker_source.find("g_key_held = 1;", claim_pos)
+hook_call_pos = broker_source.find("e2e_crash_after_nonce_claim_if_enabled();", claim_pos)
+if min(claim_pos, key_publish_pos, hook_call_pos) < 0 or not claim_pos < hook_call_pos < key_publish_pos:
+    raise SystemExit("FAIL CP121 crash point must follow claim and precede KEY_HELD publication")
+recovery_script = (Path(__file__).resolve().parents[1] / "tests" / "nonce-claim-crash-recovery-test.sh").read_text()
+for required in (
+    "ARCUM_E2E_CRASH_AFTER_NONCE_CLAIM=1",
+    "CP121_CRASH_AFTER_DURABLE_NONCE_CLAIM",
+    "grep -q 'ERR replay'",
+    "key_held=0",
+    '--volume "$TMP/volume"',
+    '--runtime "$TMP/runtime"',
+):
+    if required not in recovery_script:
+        raise SystemExit(f"FAIL CP121 owner-ACK-loss recovery scenario missing {required}")
+print("PASS CP121 test-only crash cutpoint follows durable claim and precedes KEY_HELD/owner ACK; restart replay denial is wired")

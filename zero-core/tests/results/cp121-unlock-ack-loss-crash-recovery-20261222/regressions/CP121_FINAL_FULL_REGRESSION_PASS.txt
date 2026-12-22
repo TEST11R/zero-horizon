@@ -1,0 +1,11 @@
+CP121 final full-regression result: PASS
+- Source custody checker through CP121: PASS
+- Zero Core make test-portable: PASS
+- Zero Core make test-auth-lab: PASS
+- Dedicated make test-nonce-claim-recovery: PASS
+- Native zero-process-lifecycle clean test: PASS
+- Exact 36-command BPF UAPI enum check: PASS
+- Mini Horizon full CI: PASS
+- Separate recovered-client process test: PASS
+
+The broader make -C zero-core test target was not part of this run; its earlier CP120 attempt stopped at the host owner self-test (socket=BAD / LSM self-check) before later run-tests.sh sections. That host-specific blocker remains explicit, not waived.

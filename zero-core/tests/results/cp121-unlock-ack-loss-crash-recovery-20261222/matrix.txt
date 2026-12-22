@@ -1,0 +1,11 @@
+CP121 UNLOCK ACK-loss recovery
+==============================
+
+Run 1: claim durable; broker exit 97 before ACK; restart GATED/key_held=0; replay ERR replay; PASS
+Run 2: claim durable; broker exit 97 before ACK; restart GATED/key_held=0; replay ERR replay; PASS
+Run 3: claim durable; broker exit 97 before ACK; restart GATED/key_held=0; replay ERR replay; PASS
+
+Production hook audit:
+- arcum-broker-test contains the unique crash marker string
+- production arcum-broker does not contain the unique crash marker string
+- PASS

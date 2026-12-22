@@ -1353,3 +1353,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the atomic journal claim and same-host local-filesystem process races.
 - **Does not prove:** broker thread safety with shared global DEK/channel state, physical power-loss, provider snapshot rollback or hardware monotonic anti-rollback.
 - **Evidence:** zero-core/tests/results/cp120-atomic-nonce-claim-20261222/.
+
+
+## ZH-T104 — CP121 owner-ACK-loss crash/restart replay recovery (2026-12-22)
+
+- **Target:** ambiguous UNLOCK outcome after durable replay claim but before owner acknowledgement.
+- **Method:** test-only broker hook exits with code 97 immediately after the atomic claim is fsynced and before KEY_HELD publication or ACK. Owner preserves the exact signed request. Restart broker on the same runtime directory and encrypted volume, verify GATED/key_held=0, then replay exact request.
+- **Observed:** 3/3 real owner/broker runs passed. First broker exits at the exact marker; digest is present in the fsynced journal; restarted broker remains GATED with key_held=0; captured request returns ERR replay and broker remains alive.
+- **Production boundary:** hook is guarded by ARCUM_TEST_HOOKS. The unique crash-marker string is present in arcum-broker-test and absent from production arcum-broker.
+- **Verdict:** PASS for same-host process death/restart after claim and before ACK.
+- **Does not prove:** physical power-loss/controller-cache persistence, provider snapshot rollback resistance or hardware anti-rollback.
+- **Evidence:** zero-core/tests/results/cp121-unlock-ack-loss-crash-recovery-20261222/.

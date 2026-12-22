@@ -507,6 +507,21 @@ static int nonce_claim(const uint8_t nonce[32]) {
     return result;
 }
 
+#ifdef ARCUM_TEST_HOOKS
+/* CP121: model a broker process dying after the nonce journal has durably
+ * claimed UNLOCK, but before KEY_HELD publication or the owner ACK. This hook
+ * is compiled only into the disposable broker-test binary. */
+static void e2e_crash_after_nonce_claim_if_enabled(void) {
+    const char *value = getenv("ARCUM_E2E_CRASH_AFTER_NONCE_CLAIM");
+    if (value && strcmp(value, "1") == 0) {
+        fprintf(stderr,
+                "CP121_CRASH_AFTER_DURABLE_NONCE_CLAIM before_key_publication_ack\n");
+        fflush(stderr);
+        _exit(97);
+    }
+}
+#endif
+
 static void handle(int cfd, char *line, int authenticated) {
     guard_inputs(cfd);
     char *sp = strchr(line, ' ');
@@ -630,6 +645,9 @@ static void handle(int cfd, char *line, int authenticated) {
             reply_send(cfd, resp);
             return;
         }
+#ifdef ARCUM_TEST_HOOKS
+        e2e_crash_after_nonce_claim_if_enabled();
+#endif
         g_key_held = 1;
         g_secret[64] = 1;
         write_state("KEY_HELD");
