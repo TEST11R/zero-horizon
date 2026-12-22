@@ -1,0 +1,9 @@
+a0d26e12c273b4332f859cd31c17cb0c346f366c06d31b8cfdcd8f3046ff7d9c  zero-core/bin/arcum-channel-socket-test
+8e93732d983d5934215248f5563eaf531f279aa36ed4102980d13289f64f76ca  zero-core/bin/arcum-secure-handshake-test
+f6bb847e7bb3159fada5637f20f57dc895f723df54b1377fe9d4d9ac26e20699  zero-core/bin/arcum-handshake-mitm-test
+d5b5639808aeb426ffac07ea1d5dc560841019024833f3ffd2d6d98f980b5084  zero-core/bin/arcum-supervisor-lease-handshake-test
+8f9b4394883f1af9007070cc872bff9a8e2866426c4f268aa2faf1465e95740c  zero-core/src/arcum.h
+cef7816a6198656109301586a3e3860877c36dc6dc139d5a3e849a5cd2bd6ee6  zero-core/src/channel_socket.c
+57976e0e56d7fb2a3ab2824413925fa8e3005d94f1ced5ed75ba3b0045764c4c  zero-core/src/secure_handshake.c
+81aefa857eac446ba286f3f901ed584f6bed95caa4c7033933691a93e6c77b9d  zero-core/tests/channel-socket-test.c
+2b4ab330436292caa77d8cd8ea8c70f698aad0075b56016f90e08be79b9abb1b  zero-core/scripts/check-bpf-command-custody.py

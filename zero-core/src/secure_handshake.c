@@ -42,16 +42,6 @@ static int handshake_deadline(uint64_t *deadline_ns) {
     return 0;
 }
 
-static int send_all(int fd, const uint8_t *p, size_t n) {
-    while (n) {
-        ssize_t k = send(fd, p, n, MSG_NOSIGNAL);
-        if (k < 0 && errno == EINTR) continue;
-        if (k <= 0) return -1;
-        p += (size_t)k;
-        n -= (size_t)k;
-    }
-    return 0;
-}
 static int valid_measurement(const char *s) {
     if (!s || strlen(s) != 64) return 0;
     for (size_t i = 0; i < 64; i++) {
@@ -99,7 +89,7 @@ static int handshake_owner_until(int fd, const uint8_t owner_priv[32],
         encode32(chal, chal_h) != 0) goto done;
     memcpy(hello, client_magic, sizeof client_magic);
     memcpy(hello + 8, chal, 32);
-    if (send_all(fd, hello, sizeof hello) != 0 ||
+    if (arcum_socket_send_exact_until(fd, hello, sizeof hello, deadline_ns) != 0 ||
         arcum_socket_recv_exact_until(fd, reply, sizeof reply, deadline_ns) != 0 ||
         memcmp(reply, broker_magic, 8) != 0 ||
         encode32(reply + 8, broker_eph_h) != 0 ||
@@ -116,7 +106,7 @@ static int handshake_owner_until(int fd, const uint8_t owner_priv[32],
     memcpy(auth, owner_magic, sizeof owner_magic);
     memcpy(auth + 8, eph_pub, 32);
     memcpy(auth + 40, sig, 64);
-    if (send_all(fd, auth, sizeof auth) != 0) goto done;
+    if (arcum_socket_send_exact_until(fd, auth, sizeof auth, deadline_ns) != 0) goto done;
     int n = make_authorization_transcript(transcript, sizeof transcript,
                                            owner_pub, pinned_broker_pub,
                                            expected_measurement, chal_h,
@@ -130,8 +120,8 @@ static int handshake_owner_until(int fd, const uint8_t owner_priv[32],
         confirmation_len != sizeof broker_ready - 1 ||
         memcmp(confirmation, broker_ready, sizeof broker_ready - 1) != 0)
         goto done;
-    if (arcum_channel_socket_send(fd, out, owner_ready,
-                                  sizeof owner_ready - 1) != 0 ||
+    if (arcum_channel_socket_send_until(fd, out, owner_ready,
+                                        sizeof owner_ready - 1, deadline_ns) != 0 ||
         arcum_channel_socket_recv_until(fd, out, confirmation,
                                         sizeof confirmation, &confirmation_len,
                                         deadline_ns) != 0 ||
@@ -194,7 +184,7 @@ static int handshake_broker_until(int fd, const uint8_t broker_priv[32],
     memcpy(reply, broker_magic, sizeof broker_magic);
     memcpy(reply + 8, eph_pub, 32);
     memcpy(reply + 40, sig, 64);
-    if (send_all(fd, reply, sizeof reply) != 0 ||
+    if (arcum_socket_send_exact_until(fd, reply, sizeof reply, deadline_ns) != 0 ||
         arcum_socket_recv_exact_until(fd, auth, sizeof auth, deadline_ns) != 0 ||
         memcmp(auth, owner_magic, 8) != 0 ||
         encode32(auth + 8, owner_eph_h) != 0 ||
@@ -209,16 +199,16 @@ static int handshake_broker_until(int fd, const uint8_t broker_priv[32],
                                            owner_eph_h, broker_eph_h);
     if (n <= 0 || arcum_channel_init(out, shared, (const uint8_t *)transcript,
                                      (size_t)n, 1) != 0 ||
-        arcum_channel_socket_send(fd, out, broker_ready,
-                                   sizeof broker_ready - 1) != 0)
+        arcum_channel_socket_send_until(fd, out, broker_ready,
+                                        sizeof broker_ready - 1, deadline_ns) != 0)
         goto done;
     if (arcum_channel_socket_recv_until(fd, out, confirmation,
                                         sizeof confirmation, &confirmation_len,
                                         deadline_ns) != 0 ||
         confirmation_len != sizeof owner_ready - 1 ||
         memcmp(confirmation, owner_ready, sizeof owner_ready - 1) != 0 ||
-        arcum_channel_socket_send(fd, out, broker_accept,
-                                  sizeof broker_accept - 1) != 0)
+        arcum_channel_socket_send_until(fd, out, broker_accept,
+                                        sizeof broker_accept - 1, deadline_ns) != 0)
         goto done;
     rc = 0;
 done:
@@ -308,7 +298,7 @@ int arcum_handshake_owner_lease(int fd,const uint8_t owner_priv[32],
     lease_put64(proof+5,subject);
     lease_put64(proof+13,generation);
     memcpy(proof+21,signature,sizeof signature);
-    if(arcum_channel_socket_send(fd,out,proof,sizeof proof)!=0)goto done;
+    if(arcum_channel_socket_send_until(fd,out,proof,sizeof proof,deadline_ns)!=0)goto done;
     uint8_t ack[8]={0};
     size_t ack_len=0;
     if(arcum_channel_socket_recv_until(fd,out,ack,sizeof ack,&ack_len,
@@ -357,7 +347,7 @@ int arcum_handshake_broker_lease(int fd,const uint8_t broker_priv[32],
     memcpy(request,"AZLQ1",5);
     lease_put64(request+5,subject);
     lease_put64(request+13,generation);
-    if(arcum_channel_socket_send(fd,out,request,sizeof request)!=0||
+    if(arcum_channel_socket_send_until(fd,out,request,sizeof request,deadline_ns)!=0||
        arcum_channel_socket_recv_until(fd,out,proof,sizeof proof,&n,
                                        deadline_ns)!=0||
        n!=sizeof proof||memcmp(proof,"AZLP1",5)!=0)goto done;
@@ -368,12 +358,12 @@ int arcum_handshake_broker_lease(int fd,const uint8_t broker_priv[32],
         pinned_owner_pub,broker_pub,local_measurement,out->transcript_hash,
         proof+21)!=0) {
         static const uint8_t denied[]="AZLD1";
-        (void)arcum_channel_socket_send(fd,out,denied,sizeof denied-1);
+        (void)arcum_channel_socket_send_until(fd,out,denied,sizeof denied-1,deadline_ns);
         goto done;
     }
     {
         static const uint8_t accepted[]="AZLA1";
-        if(arcum_channel_socket_send(fd,out,accepted,sizeof accepted-1)!=0)
+        if(arcum_channel_socket_send_until(fd,out,accepted,sizeof accepted-1,deadline_ns)!=0)
             goto done;
     }
     out->supervisor_pid_tgid=subject;

@@ -1219,3 +1219,45 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for shared deadline through supervisor-lease request/proof/ack receive phases.
 - **Does not prove:** TCP, send-side stalls, multiple simultaneous clients, daemon-restart replay floor, hardware anti-rollback or independent kernel/BPF/LSM review.
 - **Evidence:** `zero-core/tests/results/cp107-supervisor-lease-absolute-deadline-20261222/`.
+
+
+## ZH-T091 — CP108 absolute send deadline under AF_UNIX backpressure (2026-12-22)
+
+- **Target:** native Linux AF_UNIX SOCK_STREAM socketpair; Zero Core encrypted channel transport.
+- **Method:** set sender `SO_SNDBUF=1024`, leave receiver unread, attempt a maximum-size 256 KiB encrypted frame with a 50 ms absolute CLOCK_MONOTONIC deadline. Require ETIMEDOUT and channel state/key clearing after possible partial write.
+- **Observed:** three consecutive test runs passed. Every run verifies all 44 incomplete GATED receipt prefixes, receive deadline cases, and the maximum-frame non-reading-peer send backpressure case.
+- **Implementation:** `arcum_channel_socket_send_until` and `arcum_socket_send_exact_until` use poll/POLLOUT plus MSG_DONTWAIT. Default `arcum_channel_socket_send` uses an absolute five-second deadline. Raw/encrypted owner/broker handshake and supervisor-lease writes reuse the original shared five-second deadline.
+- **Verdict:** PASS for the tested AF_UNIX send-buffer backpressure case.
+- **Does not prove:** remote application processing acknowledgement, legacy plaintext writes, TCP, native hardware/KVM, physical power-loss, provider anti-rollback or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp108-afunix-send-backpressure-absolute-deadline-20261222/`.
+
+
+## ZH-T092 — CP109 default encrypted receive absolute deadline (2026-12-22)
+
+- **Target:** native Linux AF_UNIX SOCK_STREAM socketpair; Zero Core encrypted channel transport.
+- **Method:** establish a 50 ms absolute receive deadline; send two bytes of a partial frame at t=0, wait 30 ms, send two more bytes, then stall. Require ETIMEDOUT at the original deadline, zero plaintext output and channel-state clearing.
+- **Observed:** three consecutive channel-socket test runs passed. Default `arcum_channel_socket_recv` now establishes a five-second absolute deadline for each encrypted frame and delegates to `recv_until` rather than a blocking per-read loop.
+- **Additional guard:** send/receive poll loops recheck monotonic time after readiness; Guardian-aware receive does the same before socket consumption while preserving Guardian-loss precedence.
+- **Verdict:** PASS for the tested AF_UNIX partial-frame slow-trickle receive case.
+- **Does not prove:** legacy plaintext transport, remote application processing acknowledgement, TCP, native hardware/KVM, physical power-loss or independent security review.
+- **Evidence:** `zero-core/tests/results/cp109-afunix-receive-slow-trickle-deadline-20261222/`.
+
+
+## ZH-T093 — CP110 Guardian-aware broker receive frame deadline (2026-12-22)
+
+- **Target:** native Linux AF_UNIX socketpair with two live Guardian child processes and pidfds.
+- **Method:** pass a 60-second supervisor lease deadline, send one byte of an encrypted frame and stall. Require the Guardian-aware receive to cap the frame at five seconds, return ETIMEDOUT, clear the channel and report zero plaintext while both Guardians remain live.
+- **Observed:** three consecutive runs passed. Existing invalid-pidfd EBADF, single-Guardian failover and dual-Guardian-loss EOWNERDEAD checks also pass.
+- **Verdict:** PASS for per-frame deadline capping in the production Guardian-aware receive primitive.
+- **Does not prove:** TCP, multiple simultaneous authenticated clients, legacy plaintext transport, remote application processing acknowledgement, hardware power-loss or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp110-guardian-aware-frame-deadline-20261222/`.
+
+
+## ZH-T094 — CP111 recovery journal process-crash cutpoints around fsync (2026-12-22)
+
+- **Target:** native Linux fault-injection test using GNU ld wrappers around `pwrite` and `fsync`.
+- **Method:** fork child writers and terminate them at three points: after a complete pwrite but before fsync; after successful file fsync but before caller return; and after a new journal file fsync but before parent-directory fsync. Parent reopens journal and checks exact state/generation/sequence.
+- **Observed:** 3/3 consecutive runs passed. The next process reads ARMING generation 7 sequence 2, ARMED generation 7 sequence 3, and PREPARING generation 9 sequence 1 for the three cuts. Completion without verified owner proof is rejected with EACCES. Existing short-pwrite and fsync-error cases also pass.
+- **Verdict:** PASS for these process-crash/reopen cutpoints on one running kernel.
+- **Does not prove:** host power-loss/controller-cache-loss, parent-directory durability after power removal, provider snapshot rollback, native KVM/TPM or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp111-recovery-journal-process-crash-cutpoints-20261222/`.

@@ -1,0 +1,6 @@
+Native Linux AF_UNIX SOCK_STREAM socketpair; two live Guardian child processes and pidfds; three consecutive runs.
+Supplied supervisor lease deadline: 60 seconds.
+Probe: send one byte of an encrypted frame then stall.
+Expected: per-frame deadline is min(lease expiry, now + 5 seconds); ETIMEDOUT, zero plaintext, channel cleared; Guardian pidfds remain live.
+Existing invalid-pidfd, single-Guardian failover and dual-Guardian-loss checks also pass.
+Observed: 3/3.

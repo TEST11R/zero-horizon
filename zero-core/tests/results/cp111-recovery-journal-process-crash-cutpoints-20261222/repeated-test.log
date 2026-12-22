@@ -1,0 +1,6 @@
+=== CP111 repeat 1 ===
+PASS seal recovery faults: partial append fails closed; process crashes before fsync, after file fsync before directory fsync, and after fsync preserve exact owner-proof-gated state
+=== CP111 repeat 2 ===
+PASS seal recovery faults: partial append fails closed; process crashes before fsync, after file fsync before directory fsync, and after fsync preserve exact owner-proof-gated state
+=== CP111 repeat 3 ===
+PASS seal recovery faults: partial append fails closed; process crashes before fsync, after file fsync before directory fsync, and after fsync preserve exact owner-proof-gated state

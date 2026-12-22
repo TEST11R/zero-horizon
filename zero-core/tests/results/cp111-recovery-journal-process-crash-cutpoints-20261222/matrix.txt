@@ -1,0 +1,6 @@
+Native Linux process/fault-injection test; three consecutive runs.
+Cut 1: child exits after complete pwrite, before fsync -> parent reads ARMING generation 7 sequence 2.
+Cut 2: child exits after successful file fsync, before caller returns -> parent reads ARMED generation 7 sequence 3.
+Cut 3: child exits after first-record file fsync, before parent-directory fsync -> parent reads PREPARING generation 9 sequence 1 in the same running kernel.
+Also: short-pwrite and fsync-error cases fail closed; completion without verified owner proof returns EACCES.
+Observed: 3/3.

@@ -1,0 +1,8 @@
+3eac1fb9750082a21e98b1a98bf240ad135ec2fa1b6aea6349662a78e9ac0cbc  zero-core/bin/arcum-channel-socket-test
+a48604db753b36b326c9f2b62960cdebf69b18b3f3c4f06bd72f2982f8c6400e  zero-core/bin/arcum-broker-test
+4a5628c17f52c61a0f1ddf71581fd1a7ba2e5965c12452c417aa6acb0be9f55b  zero-core/bin/arcum-owner-e2e-test
+8f9b4394883f1af9007070cc872bff9a8e2866426c4f268aa2faf1465e95740c  zero-core/src/arcum.h
+bb08e00a6193ccf6a8ea9feeeb0c26adb013f49dc5af9d57459158e2bd05c386  zero-core/src/channel_socket.c
+57976e0e56d7fb2a3ab2824413925fa8e3005d94f1ced5ed75ba3b0045764c4c  zero-core/src/secure_handshake.c
+547483caaf0a746a5544d3318a2cb64d279a674d3fee74732a3d59f5e2347053  zero-core/tests/channel-socket-test.c
+86e18734fe85d0cc61bb5b8e89b74862714be27b66c710e40de178b83d2e057f  zero-core/scripts/check-bpf-command-custody.py

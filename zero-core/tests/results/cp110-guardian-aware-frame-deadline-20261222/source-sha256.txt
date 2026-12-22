@@ -1,0 +1,5 @@
+94eb7f426fa624190b758b185fa9f5e6aab9de477f9331d73756c8bd852db670  zero-core/bin/arcum-channel-guardian-watchdog-test
+8f9b4394883f1af9007070cc872bff9a8e2866426c4f268aa2faf1465e95740c  zero-core/src/arcum.h
+999293b71eece8966bbdce4d5e6f40ebee5b3fbad5a4d387a8f38d443ce4ab48  zero-core/src/channel_socket.c
+1b851d6c8329b6022a9aac4f538fe3d25f112f3f6a3401d626a20de87bc2d98e  zero-core/tests/channel-guardian-watchdog-test.c
+3dd1092e9665199dccf80f46588358852ec7c8bbec7fd148babf8ab896deaa78  zero-core/scripts/check-bpf-command-custody.py

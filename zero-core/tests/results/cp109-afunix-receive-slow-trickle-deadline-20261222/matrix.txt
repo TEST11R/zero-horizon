@@ -1,0 +1,6 @@
+Native Linux AF_UNIX SOCK_STREAM socketpair; three consecutive runs.
+Default arcum_channel_socket_recv: five-second absolute CLOCK_MONOTONIC deadline per encrypted frame.
+Explicit slow-trickle test: establish 50 ms deadline; send 2 header bytes at t=0; send 2 more bytes at t=30 ms; send no further bytes.
+Expected: ETIMEDOUT at original deadline; receive channel cleared; written=0.
+Observed: 3/3.
+Post-poll deadline recheck is present in ordinary send/receive and Guardian-aware receive loops.

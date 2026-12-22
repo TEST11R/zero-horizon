@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <errno.h>
+#include <stdlib.h>
 
 #define CHECK(c,what) do { if (!(c)) { fprintf(stderr,"FAIL %s line=%d\n",what,__LINE__); return 1; } } while (0)
 
@@ -190,6 +191,53 @@ int main(void) {
     arcum_channel_clear(&broker);
     close(fds[0]); close(fds[1]);
 
-    puts("PASS authenticated AF_UNIX transport: two-way, absolute deadline, idle/partial expiry, truncated, oversized and tampered");
+    /* A non-reading peer must not hold a partial send loop beyond one
+     * absolute deadline. A maximum-size encrypted frame exceeds the small
+     * AF_UNIX send buffer; poll/MSG_DONTWAIT must time out and clear keys. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0,
+          "socketpair send backpressure deadline");
+    CHECK(init_pair(&owner, &broker) == 0,
+          "init send backpressure deadline");
+    int small_send_buffer = 1024;
+    CHECK(setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &small_send_buffer,
+                     sizeof small_send_buffer) == 0,
+          "set bounded AF_UNIX send buffer");
+    uint8_t *large_plain = malloc(ARCUM_CHANNEL_MAX_PLAIN);
+    CHECK(large_plain != NULL, "allocate maximum-size send fixture");
+    memset(large_plain, 0x6d, ARCUM_CHANNEL_MAX_PLAIN);
+    errno = 0;
+    uint64_t send_deadline = deadline_after_ms(50);
+    int send_rc = arcum_channel_socket_send_until(
+        fds[0], &owner, large_plain, ARCUM_CHANNEL_MAX_PLAIN, send_deadline);
+    CHECK(send_rc != 0 && errno == ETIMEDOUT && owner.initialized == 0,
+          "non-reading peer cannot extend send beyond absolute deadline");
+    free(large_plain);
+    arcum_channel_clear(&broker);
+    close(fds[0]); close(fds[1]);
+
+    /* Trickle a partial frame across one absolute receive deadline. The
+     * second two-byte fragment arrives before the old per-read timeout, but
+     * must not restart the 50 ms frame deadline. */
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0,
+          "socketpair receive slow-trickle deadline");
+    CHECK(init_pair(&owner, &broker) == 0,
+          "init receive slow-trickle deadline");
+    uint8_t slow_prefix[4] = {1, 2, 3, 4};
+    uint64_t receive_deadline = deadline_after_ms(50);
+    CHECK(send(fds[0], slow_prefix, 2, 0) == 2,
+          "send first partial-frame fragment");
+    struct timespec slow_pause = {.tv_sec = 0, .tv_nsec = 30000000L};
+    while (nanosleep(&slow_pause, &slow_pause) != 0 && errno == EINTR) {}
+    CHECK(send(fds[0], slow_prefix + 2, 2, 0) == 2,
+          "send second partial-frame fragment before old idle timeout");
+    errno = 0;
+    CHECK(arcum_channel_socket_recv_until(fds[1], &broker, plain, sizeof plain,
+          &n, receive_deadline) != 0 && errno == ETIMEDOUT &&
+          broker.initialized == 0 && n == 0,
+          "partial-frame trickle cannot restart absolute receive deadline");
+    arcum_channel_clear(&owner);
+    close(fds[0]); close(fds[1]);
+
+    puts("PASS authenticated AF_UNIX transport: two-way, absolute send/receive deadlines, idle/partial slow-trickle expiry, backpressure, truncated, oversized and tampered");
     return 0;
 }

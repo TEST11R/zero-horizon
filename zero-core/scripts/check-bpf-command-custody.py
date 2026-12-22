@@ -1124,7 +1124,7 @@ for required in (
     "primary_pidfd == -1 && standby_pidfd >= 0",
     "surviving standby permits authenticated receive",
     "both Guardian pidfds lost yields EOWNERDEAD",
-    "PASS Guardian watchdog: invalid pidfd fails closed, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD",
+    "PASS Guardian watchdog: invalid pidfd fails closed, partial frame capped by five-second deadline, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD",
     "g_guardian_primary_pidfd",
     "g_guardian_standby_pidfd",
     "both-guardians-lost",
@@ -2010,3 +2010,109 @@ for required in (
     if required not in lease_test:
         raise SystemExit(f"FAIL CP107 supervisor-lease slow-trickle regression missing {required}")
 print("PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired")
+
+
+# CP108: send-side AF_UNIX backpressure must share one absolute monotonic
+# deadline, and all cryptographic/lease handshake sends must use it.
+for required in (
+    "static int send_exact_until(",
+    "events = POLLOUT",
+    "MSG_DONTWAIT | MSG_NOSIGNAL",
+    "int arcum_socket_send_exact_until(",
+    "int arcum_channel_socket_send_until(",
+    "send_exact_until(fd, frame, written, deadline_ns)",
+    "ARCUM_CHANNEL_DEFAULT_IO_TIMEOUT_NS UINT64_C(5000000000)",
+    "now_ns + ARCUM_CHANNEL_DEFAULT_IO_TIMEOUT_NS)",
+    "arcum_channel_socket_send_until(fd, s, plain, n,",
+):
+    if required not in channel_socket:
+        raise SystemExit(f"FAIL CP108 channel send-deadline primitive missing {required}")
+for required in (
+    "arcum_socket_send_exact_until(fd, hello, sizeof hello, deadline_ns)",
+    "arcum_socket_send_exact_until(fd, reply, sizeof reply, deadline_ns)",
+    "arcum_channel_socket_send_until(fd, out, owner_ready",
+    "arcum_channel_socket_send_until(fd, out, broker_ready",
+    "arcum_channel_socket_send_until(fd,out,proof,sizeof proof,deadline_ns)",
+    "arcum_channel_socket_send_until(fd,out,request,sizeof request,deadline_ns)",
+):
+    if required not in secure_handshake:
+        raise SystemExit(f"FAIL CP108 handshake/lease send is not deadline-bound: {required}")
+if "send_all(" in secure_handshake:
+    raise SystemExit("FAIL CP108 blocking send_all remains in secure handshake")
+if channel_socket.count("if (now_ns >= deadline_ns)") < 5:
+    raise SystemExit("FAIL CP108 send/receive and Guardian-aware poll loops must recheck the deadline after poll readiness")
+send_test = (Path(__file__).resolve().parents[1] / "tests" / "channel-socket-test.c").read_text()
+for required in (
+    "socketpair send backpressure deadline",
+    "SO_SNDBUF",
+    "deadline_after_ms(50)",
+    "arcum_channel_socket_send_until(",
+    "errno == ETIMEDOUT && owner.initialized == 0",
+):
+    if required not in send_test:
+        raise SystemExit(f"FAIL CP108 non-reading-peer backpressure regression missing {required}")
+print("PASS CP108 absolute send deadline covers raw/encrypted handshake and lease writes; non-reading-peer backpressure test is wired")
+
+
+# CP109: the default encrypted receive API must use the same absolute
+# five-second frame deadline, not the old blocking per-recv loop.
+for required in (
+    "int arcum_channel_socket_recv(int fd, struct arcum_channel *s,",
+    "return arcum_channel_socket_recv_until(fd, s, plain, capacity, written,",
+    "now_ns + ARCUM_CHANNEL_DEFAULT_IO_TIMEOUT_NS);",
+):
+    if required not in channel_socket:
+        raise SystemExit(f"FAIL CP109 default receive absolute-deadline wrapper missing {required}")
+if "static int recv_exact(" in channel_socket:
+    raise SystemExit("FAIL CP109 blocking recv_exact remains in encrypted channel transport")
+for required in (
+    "socketpair receive slow-trickle deadline",
+    "slow_prefix[4] = {1, 2, 3, 4}",
+    "tv_nsec = 30000000L",
+    "partial-frame trickle cannot restart absolute receive deadline",
+    "errno == ETIMEDOUT &&",
+):
+    if required not in send_test:
+        raise SystemExit(f"FAIL CP109 partial-frame slow-trickle regression missing {required}")
+print("PASS CP109 default encrypted receive uses an absolute five-second deadline; partial-frame slow-trickle regression is wired")
+
+
+# CP110: the production Guardian-aware broker receive path must cap each
+# encrypted frame at min(supervisor lease expiry, five seconds), while keeping
+# Guardian-loss checks ahead of socket consumption.
+for required in (
+    "uint64_t frame_deadline_ns = now_ns + ARCUM_CHANNEL_DEFAULT_IO_TIMEOUT_NS;",
+    "if (deadline_ns > frame_deadline_ns)",
+    "deadline_ns = frame_deadline_ns;",
+    "if (now_ns >= deadline_ns)",
+):
+    if required not in channel_socket:
+        raise SystemExit(f"FAIL CP110 Guardian-aware per-frame deadline cap missing {required}")
+guardian_test = (Path(__file__).resolve().parents[1] / "tests" / "channel-guardian-watchdog-test.c").read_text()
+for required in (
+    "partial frame capped by five-second deadline",
+    "deadline_after_ms(60000)",
+    "errno == ETIMEDOUT && received == 0 && broker.initialized == 0",
+    "partial-frame timeout preserves both live Guardian pidfds",
+    "both Guardian pidfds",
+):
+    if required not in guardian_test:
+        raise SystemExit(f"FAIL CP110 live-Guardian partial-frame deadline regression missing {required}")
+print("PASS CP110 Guardian-aware broker receive caps each frame at min(lease expiry, five seconds); live-Guardian stall test is wired")
+
+
+# CP111: recovery journal process-stop cut points around fsync.
+recovery_fault_test = (Path(__file__).resolve().parents[1] / "tests" / "seal-recovery-fault-test.c").read_text()
+for required in (
+    "static int crash_fsync_mode",
+    "writer process died after pwrite and before fsync",
+    "new-journal writer died after file fsync before parent-directory fsync",
+    "writer process died after successful fsync and before return",
+    "status.state == ARCUM_RECOVERY_ARMING",
+    "status.state == ARCUM_RECOVERY_ARMED",
+    "status.state == ARCUM_RECOVERY_PREPARING",
+    "arcum_seal_recovery_complete(crash_dir, 7, 0) == -1 && errno == EACCES",
+):
+    if required not in recovery_fault_test:
+        raise SystemExit(f"FAIL CP111 recovery journal process-stop test missing {required}")
+print("PASS CP111 recovery journal process-stop cut points are wired")

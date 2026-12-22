@@ -1,0 +1,9 @@
+=== CP108 repeat 1 ===
+PASS all 44 incomplete authenticated GATED receipt prefixes rejected and channel state cleared
+PASS authenticated AF_UNIX transport: two-way, absolute send/receive deadlines, idle/partial expiry, backpressure, truncated, oversized and tampered
+=== CP108 repeat 2 ===
+PASS all 44 incomplete authenticated GATED receipt prefixes rejected and channel state cleared
+PASS authenticated AF_UNIX transport: two-way, absolute send/receive deadlines, idle/partial expiry, backpressure, truncated, oversized and tampered
+=== CP108 repeat 3 ===
+PASS all 44 incomplete authenticated GATED receipt prefixes rejected and channel state cleared
+PASS authenticated AF_UNIX transport: two-way, absolute send/receive deadlines, idle/partial expiry, backpressure, truncated, oversized and tampered

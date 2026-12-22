@@ -1,0 +1,7 @@
+Native Linux AF_UNIX SOCK_STREAM socketpair; three consecutive runs.
+Sender SO_SNDBUF=1024 bytes; receiver never reads.
+Payload: ARCUM_CHANNEL_MAX_PLAIN = 256 KiB; encrypted frame exceeds socket send-buffer capacity.
+Explicit send deadline: 50 ms CLOCK_MONOTONIC.
+Expected: ETIMEDOUT; sender channel initialized=0 after possible partial write; peer stream not reused.
+Observed: 3/3.
+Default arcum_channel_socket_send now uses a five-second absolute deadline; handshake/lease writes reuse the original shared five-second handshake deadline.

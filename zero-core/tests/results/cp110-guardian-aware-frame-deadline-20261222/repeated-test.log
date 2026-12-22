@@ -1,0 +1,6 @@
+=== CP110 repeat 1 ===
+PASS Guardian watchdog: invalid pidfd fails closed, partial frame capped by five-second deadline, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD
+=== CP110 repeat 2 ===
+PASS Guardian watchdog: invalid pidfd fails closed, partial frame capped by five-second deadline, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD
+=== CP110 repeat 3 ===
+PASS Guardian watchdog: invalid pidfd fails closed, partial frame capped by five-second deadline, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD

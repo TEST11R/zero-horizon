@@ -10,10 +10,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int inject_short_pwrite;
 static int inject_fsync_error;
+static int crash_fsync_mode;
 
 ssize_t __real_pwrite(int fd, const void *buf, size_t count, off_t offset);
 int __real_fsync(int fd);
@@ -33,7 +35,12 @@ int __wrap_fsync(int fd) {
         errno = EIO;
         return -1;
     }
-    return __real_fsync(fd);
+    if (crash_fsync_mode == 1)
+        _exit(77); /* process dies after pwrite, before fsync */
+    int rc = __real_fsync(fd);
+    if (crash_fsync_mode == 2)
+        _exit(78); /* process dies after successful fsync, before caller returns */
+    return rc;
 }
 
 #define CHECK(x, m) do { if (!(x)) { \
@@ -55,7 +62,7 @@ static int remove_journal_dir(const char *dir) {
 }
 
 int main(void) {
-    char short_dir[64], sync_dir[64];
+    char short_dir[64], sync_dir[64], crash_dir[64], create_crash_dir[64];
     struct arcum_seal_recovery_status status;
 
     CHECK(make_private_dir(short_dir, "short") == 0, "create short-write directory");
@@ -92,6 +99,68 @@ int main(void) {
           "ambiguous Guardian-loss commit remains terminal and visible");
     CHECK(remove_journal_dir(sync_dir) == 0, "cleanup fsync directory");
 
-    puts("PASS seal recovery faults: partial append fails closed; ARMING and dual-Guardian-loss fsync ambiguity remain owner-proof gated");
+    CHECK(make_private_dir(crash_dir, "crash") == 0,
+          "create process-crash journal directory");
+    CHECK(arcum_seal_recovery_begin(crash_dir, 7) == 0,
+          "write crash fixture PREPARING record");
+    pid_t child = fork();
+    CHECK(child >= 0, "fork crash-before-fsync writer");
+    if (child == 0) {
+        crash_fsync_mode = 1;
+        (void)arcum_seal_recovery_mark_arming(crash_dir, 7);
+        _exit(79);
+    }
+    int child_status = 0;
+    CHECK(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) &&
+          WEXITSTATUS(child_status) == 77,
+          "writer process died after pwrite and before fsync");
+    CHECK(arcum_seal_recovery_read(crash_dir, &status) == 0 &&
+          status.state == ARCUM_RECOVERY_ARMING && status.generation == 7 &&
+          status.sequence == 2,
+          "next process observes exact complete ARMING record after pre-fsync crash");
+
+    child = fork();
+    CHECK(child >= 0, "fork crash-after-fsync writer");
+    if (child == 0) {
+        crash_fsync_mode = 2;
+        (void)arcum_seal_recovery_mark_armed(crash_dir, 7);
+        _exit(80);
+    }
+    child_status = 0;
+    CHECK(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) &&
+          WEXITSTATUS(child_status) == 78,
+          "writer process died after successful fsync and before return");
+    CHECK(arcum_seal_recovery_read(crash_dir, &status) == 0 &&
+          status.state == ARCUM_RECOVERY_ARMED && status.generation == 7 &&
+          status.sequence == 3,
+          "next process observes exact ARMED record after post-fsync crash");
+
+    CHECK(make_private_dir(create_crash_dir, "create-crash") == 0,
+          "create first-record directory-sync crash fixture");
+    child = fork();
+    CHECK(child >= 0, "fork crash between new-file and directory fsync");
+    if (child == 0) {
+        crash_fsync_mode = 2;
+        (void)arcum_seal_recovery_begin(create_crash_dir, 9);
+        _exit(81);
+    }
+    child_status = 0;
+    CHECK(waitpid(child, &child_status, 0) == child && WIFEXITED(child_status) &&
+          WEXITSTATUS(child_status) == 78,
+          "new-journal writer died after file fsync before parent-directory fsync");
+    CHECK(arcum_seal_recovery_read(create_crash_dir, &status) == 0 &&
+          status.state == ARCUM_RECOVERY_PREPARING && status.generation == 9 &&
+          status.sequence == 1,
+          "next process observes exact first record after file-fsync/directory-fsync cut");
+    CHECK(remove_journal_dir(create_crash_dir) == 0,
+          "cleanup first-record directory-sync crash fixture");
+
+    errno = 0;
+    CHECK(arcum_seal_recovery_complete(crash_dir, 7, 0) == -1 && errno == EACCES,
+          "restart cannot mark recovery complete without verified owner proof");
+    CHECK(remove_journal_dir(crash_dir) == 0,
+          "cleanup process-crash journal directory");
+
+    puts("PASS seal recovery faults: partial append fails closed; process crashes before fsync, after file fsync before directory fsync, and after fsync preserve exact owner-proof-gated state");
     return 0;
 }
