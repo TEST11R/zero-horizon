@@ -1,0 +1,5 @@
+b42a57c96ff0f43accd3580197aaed2fa72c32eebb00561f67c8922fd5426643  integration/zero-process-lifecycle/tests/test_lifecycle.c
+bc66b33ca1c7378cfba7d196ac6449744537077fef819565c1186da5833a80b3  integration/zero-process-lifecycle/src/zp_lifecycle.c
+b12de5ffb236d85ba73d08c5db58b4d52bbcf0d5c5b588df1dd08e1bb8846fda  integration/zero-process-lifecycle/include/zp_lifecycle.h
+af541119b31e3017f5d407337397a77566309f21ef214964a5edebf70951c4ac  zero-core/scripts/check-bpf-command-custody.py
+7c4643dc1ce084810b01575f9aa7516d8dc176524bab3f71c4d91e5607a2792f  components/mini-horizon/ci/check.sh

@@ -196,6 +196,12 @@ static int test_two_phase_group_commit(void) {
           "one shared release state published");
     CHECK(wait_marker(m1, 2000) == 0 && wait_marker(m2, 2000) == 0,
           "both workloads execute after group commit");
+    /* The marker is written just before worker_mode returns. Do not race an
+     * orderly SIGTERM against that final return window: wait for kernel exit
+     * on both retained pidfds before asserting their natural exit status. */
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 2000) == 0 &&
+          wait_pidfd_exit(group.members[1].pidfd, 2000) == 0,
+          "both one-shot workers naturally exit after publishing markers");
     CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown completed group");
     CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
           WEXITSTATUS(group.members[0].wait_status) == 0, "first worker reaped by pidfd");

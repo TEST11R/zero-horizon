@@ -1196,6 +1196,11 @@ x86_runner = (Path(__file__).resolve().parent / "run-x86-qemu-runtime-qualificat
 x86_init = (Path(__file__).resolve().parents[1] / "tests" / "x86-qemu-init.c").read_text(encoding="utf-8")
 if "task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_runner:
     raise SystemExit("FAIL CP081 x86_64 runner does not require its task-free marker")
+if 'modes="full-seal-init task-free-cleanup"' not in x86_runner or \
+        'modes="full-seal-init arm-success task-free-cleanup"' in x86_runner:
+    raise SystemExit("FAIL x86 default suite still invokes pre-Guardian arm-success fixture")
+if 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' not in x86_runner:
+    raise SystemExit("FAIL x86 task_free runner does not require CP082 supervisor retirement")
 if "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_init:
     raise SystemExit("FAIL CP081 x86_64 init does not publish the task-free marker")
 # CP082: pre-existing supervisor tasks receive an exact exit identity while
@@ -1439,10 +1444,12 @@ for required in (
 for required in (
     "E2E_LOCK_PARTIAL_RECEIPT",
     "e2e-lock-partial-receipt",
-    "ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES=24",
+    'ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES="$PARTIAL_BYTES"',
+    "E2E_LOCK_PARTIAL_RECEIPT_BYTES",
+    "must be 1..43",
     "--e2e-lock-partial-receipt",
     "ZH085_LOCK_RECEIPT_PARTIAL_PASS",
-    "CP085 transmitted partial GATED receipt bytes=24 total=",
+    'CP085 transmitted partial GATED receipt bytes=$PARTIAL_BYTES total=',
     "LOCK GATED receipt delivery failed after partial frame; continuing revoke",
     "retiring self after LOCK group revoke",
     "^state=GATED",
@@ -1457,6 +1464,34 @@ if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receip
     raise SystemExit("FAIL CP085 receipt test modes are not mutually exclusive")
 if '[ "$lock_partial_receipt" = "1" ];' not in runner:
     raise SystemExit("FAIL CP085 partial receipt scenario is not constrained to the fresh normal-Guardian guest")
+
+
+# CP096: exercise every incomplete encrypted GATED receipt prefix through the
+# production broker/owner guest path, not merely the portable frame parser.
+runner_matrix = (Path(__file__).resolve().parent / "run-lock-receipt-prefix-e2e-matrix.sh").read_text()
+for required in (
+    'start=${CP096_PREFIX_START:-1}',
+    'end=${CP096_PREFIX_END:-43}',
+    'seq "$start" "$end"',
+    "1 <= start <= end <= 43",
+    "E2E_LOCK_PARTIAL_RECEIPT=1",
+    "E2E_LOCK_PARTIAL_RECEIPT_BYTES=",
+    "E2E_RUNS=1",
+    "prefix-$bytes",
+    "run-broker-owner-e2e-guest.sh",
+):
+    if required not in runner_matrix:
+        raise SystemExit(f"FAIL CP096 broker/owner receipt-prefix matrix missing {required}")
+if "printf '%s\\n' \"$lock_partial_receipt_bytes\" > \"$root/e2e-lock-partial-receipt-bytes\"" not in runner:
+    raise SystemExit("FAIL CP096 requested prefix is not copied into the guest")
+if 'ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES="$PARTIAL_BYTES"' not in runner:
+    raise SystemExit("FAIL CP096 broker does not receive selected prefix length")
+if 'marker=ZH096_LOCK_RECEIPT_PREFIX_TEARDOWN_PASS' not in runner:
+    raise SystemExit("FAIL CP096 runner does not require the scoped teardown marker")
+if 'BPF hooks loaded and pinned (18 links)' not in runner or \
+        'listening .*profile=production seal=unsealed' not in runner or \
+        'CP096_BROKER_POST_BPF_READINESS_CONFIRMED' not in runner:
+    raise SystemExit("FAIL CP096 owner client can race broker BPF initialization")
 
 
 # CP086: LOCK terminates command processing even when complete encrypted

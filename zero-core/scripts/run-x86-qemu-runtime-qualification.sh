@@ -13,7 +13,9 @@ zero_core=$(CDPATH= cd -- "$here/.." && pwd)
 qemu=qemu-system-x86_64
 cc=x86_64-linux-gnu-gcc
 runs=3
-modes="full-seal-init arm-success task-free-cleanup"
+# The old arm-success fixture predates mandatory Guardian enrollment.
+# The CP081/082 cleanup fixture is the current Guardian-backed ARM test.
+modes="full-seal-init task-free-cleanup"
 if printenv X86_QEMU_MODES >/dev/null 2>&1; then modes=$(printenv X86_QEMU_MODES); fi
 if printenv QEMU_SYSTEM_X86_64 >/dev/null 2>&1; then qemu=$(printenv QEMU_SYSTEM_X86_64); fi
 if printenv X86_CC >/dev/null 2>&1; then cc=$(printenv X86_CC); fi
@@ -68,6 +70,13 @@ for mode in $modes; do
             tail -160 "$log" >&2
             exit 1
         }
+        if [ "$mode" = "task-free-cleanup" ]; then
+            grep -q 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' "$log" || {
+                echo "FAIL x86 CP082 supervisor task_free retirement marker missing run $run" >&2
+                tail -160 "$log" >&2
+                exit 1
+            }
+        fi
         if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$log"; then
             echo "FAIL kernel fault signature: $mode run $run" >&2
             exit 1

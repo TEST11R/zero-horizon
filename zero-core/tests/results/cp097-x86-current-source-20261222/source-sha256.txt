@@ -1,0 +1,4 @@
+ef9494908532987be2e4089ea53cc3ab754e2f42fd2f079a7f265a7df551e128  /tmp/zh044-kernel-deb/extracted/boot/vmlinuz-6.17.0-42-generic
+9f2a38d2e198161d1d02010e36c4b352898b33c0ea67f721c2da59f192bec76d  zero-core/bin-x86/arcum-bpf-command-policy-guest
+01bfccb2f903ad6fd3d2a9bcfd028ddc6b33665fda77d55d00a6f0c26e4cf1b4  zero-core/scripts/run-x86-qemu-runtime-qualification.sh
+af541119b31e3017f5d407337397a77566309f21ef214964a5edebf70951c4ac  zero-core/scripts/check-bpf-command-custody.py

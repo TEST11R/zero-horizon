@@ -1,0 +1,3 @@
+First invocation: CP096_PREFIX_START=1 CP096_PREFIX_END=43 (completed 1..37 before the 600-second host tool ceiling).
+Second invocation: CP096_PREFIX_START=38 CP096_PREFIX_END=43 (completed 38..43).
+Combined final acceptance scan: all 43 prefixes, each with per-prefix marker, byte count, readiness, revoke, GATED, key wipe, and broker self-retirement assertions.

@@ -1109,3 +1109,31 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for persistent guest-kernel reboot recovery in the stated QEMU TCG and broker-test scope.
 - **Does not prove:** physical power removal, host reboot, controller write-cache loss, provider snapshot anti-rollback, hardware TPM/KVM, nested Firecracker/jailer production flow or independent security review.
 - **Evidence:** zero-core/tests/results/cp095-persistent-guest-reboot-recovery-20261222/.
+
+
+## ZH-T080 — CP096 full broker/owner LOCK receipt-prefix matrix (2026-12-22)
+
+- **Target:** era host; `work/cp096-full-lock-receipt-prefix-e2e-20261222`; AArch64 Oracle 7.0.0-1017 kernel under QEMU TCG.
+- **Method:** 43 independent fresh broker/owner guest runs. For each N=1..43, normally seal the 44-byte authenticated GATED receipt, transmit exactly N bytes, require owner strict receive rejection and channel clearing, then verify broker session/group revoke, durable GATED, key wipe and self-retirement.
+- **Observed:** combined acceptance scan passed 43/43 logs. Every run confirms the exact selected prefix and 44-byte complete frame; post-BPF readiness (18 links + listening marker); owner rejection; receipt failure followed by revoke; owner lease revocation; broker self-retirement; `state=GATED`; `key_held=0`.
+- **Verdict:** PASS for all 43 non-empty incomplete-prefix cuts in this broker/owner guest scope.
+- **Does not prove:** socket backpressure/flush acknowledgment, all FIN/RST/half-close, multiple simultaneous connections/reconnect/replay, real host reboot/power-loss, anti-rollback, native KVM/Firecracker/jailer or independent review.
+- **Evidence:** `zero-core/tests/results/cp096-lock-receipt-prefix-e2e-20261222/`.
+
+## ZH-T081 — CP097 current-source x86_64 QEMU TCG regression (2026-12-22)
+
+- **Target:** era host; Ubuntu 6.17.0-42 x86_64 guest kernel under QEMU TCG.
+- **Method:** `E2E_RUNS=3 zero-core/scripts/run-x86-qemu-runtime-qualification.sh`; default modes are full-seal-init and Guardian-backed task-free-cleanup; cleanup acceptance requires both CP081 and CP082 markers.
+- **Observed:** full seal/BPF initialization 3/3; CP081/082 task-free workload+supervisor retirement 3/3. Each cleanup log contains `ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS` and `ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS`.
+- **Verdict:** PASS for the recorded x86_64 guest scenarios.
+- **Does not prove:** native x86 hardware/KVM, broad kernel/distro matrix, provider containment, physical power-loss, anti-rollback or independent kernel/BPF review.
+- **Evidence:** `zero-core/tests/results/cp097-x86-current-source-20261222/`.
+
+## ZH-T082 — CP098 native lifecycle test-race fix and regression (2026-12-22)
+
+- **Target:** era host; native `integration/zero-process-lifecycle` suite.
+- **Method:** update the two-phase group-commit test to wait for both pidfds to report natural process exit after marker publication before orderly shutdown; clean rebuild/test; 25 repeat runs; Zero Core full/portable, exact 36-command BPF enum, source custody, Mini Horizon full CI and dedicated recovered-client-process runner.
+- **Observed:** clean lifecycle suite passed all 13 scenarios; 25/25 repeats passed. Zero Core and BPF checks passed. Mini Horizon CI passed 151 Rust tests (one standard-suite ignored test), 12 Python client-template tests, 8 SSDB verifier tests, format, strict Clippy and optimized release. Dedicated `ci/check-recovered-client-processes.sh` ran the ignored-by-default separate-process test and passed 1/1. Python/Rust AF_UNIX peer interop passed.
+- **Verdict:** PASS for test-fixture exit synchronization and the recorded local regression suites; production lifecycle source unchanged.
+- **Does not prove:** production process supervisor integration, Zero-managed Mini Horizon composition, canonical external services, provider isolation or product release.
+- **Evidence:** `integration/zero-process-lifecycle/results/cp098-exit-status-race-regression-20261222/`.

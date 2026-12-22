@@ -1,0 +1,7 @@
+1f143b8a46d824071514aa8764dafcf3c9b3d5b5f9f0513918aaba5fdf74c30a  /tmp/zh029-production-bpf-command/Image
+d274b051bb96c5533bf623a3b3f8ac278622a59feed290efeff2483dd1d0349b  zero-core/bin/arcum-broker-test
+7abbebaa229215a3a22f619873a8cdf075d58f5951e25d84d20663d511a95c96  zero-core/bin/arcum-owner-e2e-test
+730b85aea72192d33508bd1476c1ed479e0232416f495632ed000a1ed01d0b74  /usr/sbin/apparmor_parser
+af4378aab6e2457b0608504bdb364d8325fb381f30ca0b988308c414409e292f  zero-core/scripts/run-broker-owner-e2e-guest.sh
+9e48251ee2c3b29ee78be44ce7441118123ea214bc04d8b9b2ed86df58482974  zero-core/scripts/run-lock-receipt-prefix-e2e-matrix.sh
+af541119b31e3017f5d407337397a77566309f21ef214964a5edebf70951c4ac  zero-core/scripts/check-bpf-command-custody.py

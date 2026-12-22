@@ -13,6 +13,7 @@ guardian_loss=none
 lock_after_roundtrip=0
 lock_drop_receipt=0
 lock_partial_receipt=0
+lock_partial_receipt_bytes=24
 lock_pipeline=0
 reboot_cycle=0
 [ -n "$(printenv E2E_REBOOT_CYCLE 2>/dev/null || true)" ] && reboot_cycle=$(printenv E2E_REBOOT_CYCLE)
@@ -21,12 +22,15 @@ reboot_cycle=0
 [ -n "$(printenv E2E_LOCK_AFTER_ROUNDTRIP 2>/dev/null || true)" ] && lock_after_roundtrip=$(printenv E2E_LOCK_AFTER_ROUNDTRIP)
 [ -n "$(printenv E2E_LOCK_DROP_RECEIPT 2>/dev/null || true)" ] && lock_drop_receipt=$(printenv E2E_LOCK_DROP_RECEIPT)
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT 2>/dev/null || true)" ] && lock_partial_receipt=$(printenv E2E_LOCK_PARTIAL_RECEIPT)
+[ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES 2>/dev/null || true)" ] && lock_partial_receipt_bytes=$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES)
 [ -n "$(printenv E2E_LOCK_PIPELINE 2>/dev/null || true)" ] && lock_pipeline=$(printenv E2E_LOCK_PIPELINE)
 case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
 case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRIP=$lock_after_roundtrip" >&2; exit 2 ;; esac
 case "$lock_drop_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_DROP_RECEIPT=$lock_drop_receipt" >&2; exit 2 ;; esac
 case "$lock_partial_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_PARTIAL_RECEIPT=$lock_partial_receipt" >&2; exit 2 ;; esac
+case "$lock_partial_receipt_bytes" in ''|*[!0-9]*) echo "invalid E2E_LOCK_PARTIAL_RECEIPT_BYTES=$lock_partial_receipt_bytes" >&2; exit 2 ;; esac
+if [ "$lock_partial_receipt_bytes" -lt 1 ] || [ "$lock_partial_receipt_bytes" -gt 43 ]; then echo "E2E_LOCK_PARTIAL_RECEIPT_BYTES must be 1..43" >&2; exit 2; fi
 case "$lock_pipeline" in 0|1) ;; *) echo "invalid E2E_LOCK_PIPELINE=$lock_pipeline" >&2; exit 2 ;; esac
 case "$reboot_cycle" in 0|1) ;; *) echo "invalid E2E_REBOOT_CYCLE=$reboot_cycle" >&2; exit 2 ;; esac
 lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))
@@ -113,6 +117,7 @@ PYSEED
   fi
   if [ "$lock_partial_receipt" = "1" ]; then
     : > "$root/e2e-lock-partial-receipt"
+    printf '%s\n' "$lock_partial_receipt_bytes" > "$root/e2e-lock-partial-receipt-bytes"
   fi
   if [ "$lock_pipeline" = "1" ]; then
     : > "$root/e2e-lock-pipeline"
@@ -211,7 +216,9 @@ elif [ -f /e2e-lock-drop-receipt ]; then
   /bin/busybox chmod 0600 /run/arcum/lock-receipt-gate
   ARCUM_E2E_LOCK_RECEIPT_GATE=/run/arcum/lock-receipt-gate /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
 elif [ -f /e2e-lock-partial-receipt ]; then
-  ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES=24 /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
+  PARTIAL_BYTES=$(/bin/busybox cat /e2e-lock-partial-receipt-bytes)
+  echo "CP096_RECEIPT_PREFIX_BYTES=$PARTIAL_BYTES"
+  ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES="$PARTIAL_BYTES" /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
 elif [ -f /e2e-lock-pipeline ]; then
   /bin/busybox mkfifo /run/arcum/lock-pipeline-gate || { echo 'FAIL CP086 create pipeline FIFO'; poweroff -f; }
   /bin/busybox chmod 0600 /run/arcum/lock-pipeline-gate
@@ -245,12 +252,21 @@ if [ -f /run/arcum/recovery-corrupt-marker ]; then
   /bin/busybox poweroff -f
 fi
 i=0
-while [ ! -S /run/arcum/broker.sock ] || [ ! -f /run/arcum/broker-identity.pub ] || [ ! -f /run/arcum/broker-measurement.hex ]; do
-  if ! /bin/busybox kill -0 "$BPID" 2>/dev/null; then echo 'FAIL daemon exited'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; fi
+# The socket and enrollment files are created before AppArmor/BPF setup.
+# They are NOT a readiness signal. Wait until all 18 owned links are loaded
+# and the broker emits its post-seal-init listening line before the owner
+# attempts the authenticated handshake.
+while [ ! -S /run/arcum/broker.sock ] ||
+      [ ! -f /run/arcum/broker-identity.pub ] ||
+      [ ! -f /run/arcum/broker-measurement.hex ] ||
+      ! /bin/busybox grep -q 'BPF hooks loaded and pinned (18 links)' /run/arcum/daemon.log 2>/dev/null ||
+      ! /bin/busybox grep -q 'listening .*profile=production seal=unsealed' /run/arcum/daemon.log 2>/dev/null; do
+  if ! /bin/busybox kill -0 "$BPID" 2>/dev/null; then echo 'FAIL daemon exited before ready'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; fi
   i=$((i+1))
-  if [ "$i" -ge 30 ]; then echo 'FAIL daemon startup timeout'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; fi
+  if [ "$i" -ge 45 ]; then echo 'FAIL daemon post-BPF readiness timeout'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; fi
   /bin/busybox sleep 1
 done
+echo 'CP096_BROKER_POST_BPF_READINESS_CONFIRMED'
 PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
 MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
 if [ "$guardian_loss" = "both" ]; then
@@ -428,7 +444,7 @@ elif [ -f /e2e-lock-partial-receipt ]; then
   }
   echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
   echo 'ZH085_LOCK_RECEIPT_PARTIAL_PASS'
-  /bin/busybox grep -q 'CP085 transmitted partial GATED receipt bytes=24 total=' /run/arcum/daemon.log || {
+  /bin/busybox grep -q "CP085 transmitted partial GATED receipt bytes=$PARTIAL_BYTES total=" /run/arcum/daemon.log || {
     echo 'FAIL broker did not emit the requested partial GATED frame'
     /bin/busybox cat /run/arcum/daemon.log
     poweroff -f
@@ -465,6 +481,7 @@ elif [ -f /e2e-lock-partial-receipt ]; then
     /bin/busybox cat /run/arcum/daemon.log
     poweroff -f
   }
+  echo 'ZH096_LOCK_RECEIPT_PREFIX_TEARDOWN_PASS'
 elif [ -f /e2e-lock-drop-receipt ]; then
   /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-drop-receipt --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
     echo 'FAIL owner did not send LOCK and abandon GATED receipt'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
@@ -719,14 +736,19 @@ INIT
     }
   fi
   if [ "$lock_partial_receipt" = "1" ]; then
-    marker=ZH085_LOCK_RECEIPT_PARTIAL_PASS
-    grep -q 'CP085 transmitted partial GATED receipt bytes=24 total=' "$work/serial.log" || {
-      echo "FAIL CP085 partial encrypted receipt write missing run $run" >&2
+    marker=ZH096_LOCK_RECEIPT_PREFIX_TEARDOWN_PASS
+    grep -q "CP096_RECEIPT_PREFIX_BYTES=$lock_partial_receipt_bytes" "$work/serial.log" || {
+      echo "FAIL CP096 requested partial receipt prefix missing run $run" >&2
+      tail -180 "$work/serial.log" >&2
+      exit 1
+    }
+    grep -q "CP085 transmitted partial GATED receipt bytes=$lock_partial_receipt_bytes total=" "$work/serial.log" || {
+      echo "FAIL CP096 partial encrypted receipt write missing run $run (bytes=$lock_partial_receipt_bytes)" >&2
       tail -180 "$work/serial.log" >&2
       exit 1
     }
     grep -q 'LOCK GATED receipt delivery failed after partial frame; continuing revoke' "$work/serial.log" || {
-      echo "FAIL CP085 partial-frame failure did not continue revoke run $run" >&2
+      echo "FAIL CP096 partial-frame failure did not continue revoke run $run" >&2
       tail -180 "$work/serial.log" >&2
       exit 1
     }
