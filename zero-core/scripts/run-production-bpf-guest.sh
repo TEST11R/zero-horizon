@@ -48,6 +48,7 @@ for mode in $modes; do
         guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS ;;
         guardian-primary-crash-after-signal) marker=ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS ;;
         guardian-primary-crash-progress-reset) marker=ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS ;;
+        guardian-held-fork-progress-reset-race) marker=ZH094_GUARDIAN_CLOSE_DURING_PROGRESS_RESET_PASS ;;
         guardian-standby-crash-primary-active) marker=ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS ;;
         guardian-both-crash-expiry-failclosed) marker=ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;
@@ -121,6 +122,28 @@ INIT
             }
             grep -q 'ZH072_POSTARM_GUARDIAN_REPLACEMENT_DENIED_PASS' "$work/serial.log" || {
                 echo "FAIL CP072 post-ARM Guardian replacement denial missing run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-held-fork-progress-reset-race" ]; then
+            grep -q 'PASS CP094 task_alloc is paused after admission CAS and before progress reset' "$work/serial.log" || {
+                echo "FAIL CP094 task_alloc did not pause at the pre-reset injection point run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP094 Guardian closed admission while the ticket was held; stale ACCEPTED progress remained unchanged' "$work/serial.log" || {
+                echo "FAIL CP094 Guardian close did not observe a held admission ticket with stale progress run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -q 'PASS CP094 Guardian drain waited for task_alloc publication, then reaped both supervisor and workload' "$work/serial.log" || {
+                echo "FAIL CP094 Guardian drain did not include the newly admitted workload run $run" >&2
+                tail -100 "$work/serial.log" >&2
+                exit 1
+            }
+            grep -qE 'bounded task index scanned=258 .*matched=2 signaled=2 failed=0' "$work/serial.log" || {
+                echo "FAIL CP094 Guardian reaper did not report two matched/signalled tasks run $run" >&2
                 tail -100 "$work/serial.log" >&2
                 exit 1
             }

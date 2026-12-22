@@ -1646,5 +1646,75 @@ if "out[progress_reset_fail_jump].off" not in alloc_body or \
     raise SystemExit("FAIL CP093 progress-reset failure does not release the in-flight admission ticket")
 if "g_task_reap_progress_fd," not in seal[seal.find("int task_alloc_n = build_task_alloc_prog"):seal.find("int task_alloc_prog = bpf_prog_load_lsm_flags")]:
     raise SystemExit("FAIL CP091 production task_alloc does not receive the progress map")
+
+# CP094: the Guardian-backed userfaultfd injection must hold task_alloc
+# immediately after the admission CAS and before the progress map reset.
+preprogress_start = alloc_body.find(
+    "if (admission_usercopy_fd >= 0 && admission_usercopy_before_progress_reset)"
+)
+preprogress_end = alloc_body.find(
+    "/* Reaper progress is slot-scoped.", preprogress_start
+)
+if preprogress_start < 0 or preprogress_end < 0 or not (
+    admission_cas < preprogress_start < preprogress_end < progress_reset
+):
+    raise SystemExit("FAIL CP094 pre-progress usercopy fault point is not between admission CAS and progress reset")
+preprogress_block = alloc_body[preprogress_start:preprogress_end]
+for required in (
+    "I_LD_MAP_FD_LO(R1, admission_usercopy_fd)",
+    "I_CALL(BPF_FUNC_map_lookup_elem)",
+    "I_CALL(ARCUM_BPF_FUNC_COPY_FROM_USER)",
+    "progress_usercopy_fail_jump = n",
+    "progress_usercopy_done_label = n",
+):
+    if required not in preprogress_block:
+        raise SystemExit(f"FAIL CP094 pre-reset fault point missing {required}")
+if "if (admission_usercopy_fd >= 0 && !admission_usercopy_before_progress_reset)" not in alloc_body:
+    raise SystemExit("FAIL CP094 legacy post-publication usercopy gate is not kept separate")
+if "alloc_release_label - progress_usercopy_fail_jump" not in alloc_body or \
+   "out[progress_usercopy_fail_jump].off" not in alloc_body:
+    raise SystemExit("FAIL CP094 pre-reset injected-copy failure does not release the admission ticket")
+if "arcum_seal_test_prepare_held_progress_reset" not in seal or \
+   "g_task_admission_usercopy_before_progress_reset = 1" not in seal:
+    raise SystemExit("FAIL CP094 test helper does not enable the pre-reset fault mode")
+
+prod_call_start = seal.find("int task_alloc_n = build_task_alloc_prog")
+prod_call_end = seal.find("int task_alloc_prog = bpf_prog_load_lsm_flags", prod_call_start)
+prod_call = seal[prod_call_start:prod_call_end]
+if "g_task_admission_usercopy_before_progress_reset);" not in prod_call:
+    raise SystemExit("FAIL CP094 production task_alloc does not receive the explicit test-mode selector")
+
+if "guardian_mode == 'R'" not in guest or \
+   "arcum_seal_revoke_group_now(handoff.generation, &reap)" not in guest or \
+   "write(fds[7], &complete, 1)" not in guest:
+    raise SystemExit("FAIL CP094 primary Guardian does not perform actual revoke and standby completion")
+if "guardian_close_during_progress_reset_guest_test" not in guest or \
+   "arcum_seal_test_prepare_held_progress_reset" not in guest or \
+   "CP067_REAP_PROGRESS_ACCEPTED" not in guest:
+    raise SystemExit("FAIL CP094 guest does not prepare the Guardian-backed stale-progress UFFD hold")
+for required in (
+    "message.event != UFFD_EVENT_PAGEFAULT",
+    "(admission & 1U) != 0 || (admission >> 1) != 1",
+    "progress != CP067_REAP_PROGRESS_ACCEPTED",
+    "send(primary_socket, &trigger, 1, MSG_NOSIGNAL)",
+    "(admission & 1U) && (admission >> 1) == 1",
+    "copy_rc = syscall(SYS_ioctl, child_uffd, UFFDIO_COPY, &copy)",
+    "reap_ack.matched != 2 || reap_ack.signaled != 2 || reap_ack.failed != 0",
+    "ZH094_GUARDIAN_CLOSE_DURING_PROGRESS_RESET_PASS",
+):
+    if required not in guest:
+        raise SystemExit(f"FAIL CP094 Guardian close interleaving guest missing {required}")
+if "guardian-held-fork-progress-reset-race) marker=ZH094_GUARDIAN_CLOSE_DURING_PROGRESS_RESET_PASS" not in admission_runner:
+    raise SystemExit("FAIL CP094 QEMU runner missing direct Guardian race mode")
+for required in (
+    "PASS CP094 task_alloc is paused after admission CAS and before progress reset",
+    "PASS CP094 Guardian closed admission while the ticket was held; stale ACCEPTED progress remained unchanged",
+    "PASS CP094 Guardian drain waited for task_alloc publication, then reaped both supervisor and workload",
+):
+    if required not in admission_runner:
+        raise SystemExit(f"FAIL CP094 runner assertion missing {required}")
+
+print("PASS CP094 Guardian-backed userfaultfd hold verifies close=1/in_flight=1 with ACCEPTED unchanged, then primary Guardian drains and reaps the published child")
+
 print("PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket")
 print("PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial")

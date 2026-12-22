@@ -3476,6 +3476,14 @@ struct guardian_untrusted_result {
     int kill2_errno;
 };
 
+struct guardian_test_reap_ack {
+    int status;
+    int error_number;
+    uint64_t matched;
+    uint64_t signaled;
+    uint64_t failed;
+};
+
 static int guardian_send_ready(int fd, uint64_t pid_tgid) {
     struct guardian_wire_message m = {
         .magic = GUARDIAN_WIRE_MAGIC, .status = 0, .pid_tgid = pid_tgid,
@@ -3569,6 +3577,48 @@ static int guardian_worker_main(void) {
         return 97;
     }
     struct arcum_seal_reap_result reap;
+    if (guardian_mode == 'R') {
+        char trigger = 0;
+        do { n = recv(sock, &trigger, 1, 0); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1 || trigger != 'G') {
+            fprintf(stderr, "FAIL CP094 Guardian revoke trigger invalid n=%zd trigger=%c\\n",
+                    n, trigger);
+            return 97;
+        }
+        memset(&reap, 0, sizeof reap);
+        errno = 0;
+        int rc = arcum_seal_revoke_group_now(handoff.generation, &reap);
+        struct guardian_test_reap_ack result = {
+            .status = rc,
+            .error_number = rc == 0 ? 0 : errno,
+            .matched = reap.matched,
+            .signaled = reap.signaled,
+            .failed = reap.failed,
+        };
+        do { n = send(sock, &result, sizeof result, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != (ssize_t)sizeof result)
+            return 97;
+        if (rc != 0 || reap.failed != 0 || reap.matched != 2 ||
+            reap.signaled != 2) {
+            fprintf(stderr,
+                    "FAIL CP094 Guardian revoke rc=%d errno=%d matched=%llu signaled=%llu failed=%llu\\n",
+                    rc, result.error_number, (unsigned long long)reap.matched,
+                    (unsigned long long)reap.signaled,
+                    (unsigned long long)reap.failed);
+            return 97;
+        }
+        puts("PASS CP094 primary Guardian closed admission, drained the held fork, and reaped both protected members");
+        char complete = 'D';
+        do { n = write(fds[7], &complete, 1); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1)
+            return 97;
+        for (size_t i = 0; i < 8; i++) if (fds[i] >= 0) close(fds[i]);
+        close(sock);
+        return 0;
+    }
     if (guardian_mode == 'I') {
         memset(&reap, 0, sizeof reap);
         int rc = arcum_seal_revoke_group_now(handoff.generation, &reap);
@@ -3660,6 +3710,397 @@ static int guardian_launch(pid_t *pid_out, int *sock_out, uint64_t *identity_out
     }
     *pid_out = child; *sock_out = sv[0]; *identity_out = ready.pid_tgid;
     return 0;
+}
+
+
+static int guardian_close_during_progress_reset_guest_test(void) {
+    int request[2] = {-1, -1};
+    int child_pid_pipe[2] = {-1, -1};
+    int uffd_sock[2] = {-1, -1};
+    int child_uffd = -1, supervisor_pidfd = -1;
+    int primary_socket = -1, standby_socket = -1;
+    int primary_pidfd = -1, standby_pidfd = -1, owner_pidfd = -1;
+    int peer_control[2] = {-1, -1};
+    int exported[5] = {-1, -1, -1, -1, -1};
+    pid_t supervisor = -1, primary = -1, standby = -1;
+    uint64_t primary_identity = 0, standby_identity = 0;
+    void *page = MAP_FAILED;
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    int guardian_wait_status = 0;
+    int child_reaped = 0;
+    int rc = 1;
+
+    if (page_size == 0 || page_size > sizeof held_fork_copy_page) {
+        fprintf(stderr, "FAIL CP094 unsupported page size=%zu\\\\n", page_size);
+        return 1;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        perror("CP094 child subreaper");
+        return 1;
+    }
+
+    page = mmap(NULL, page_size, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        perror("CP094 missing-page mmap");
+        goto done;
+    }
+    memset(held_fork_copy_page, 0, page_size);
+    if (arcum_seal_test_prepare_held_progress_reset(
+            (uint64_t)(uintptr_t)page) != 0 ||
+        arcum_seal_selfcheck() != 0 || arcum_seal_init() != 0) {
+        perror("CP094 prepare pre-reset fault gate / seal init");
+        goto done;
+    }
+    if (arcum_seal_test_set_reaper_progress(63U,
+                                             CP067_REAP_PROGRESS_ACCEPTED) != 0) {
+        perror("CP094 seed stale ACCEPTED progress state");
+        goto done;
+    }
+    puts("PASS CP094 seeded workload slot 63 as ACCEPTED before Guardian-backed fork");
+
+    if (pipe(request) != 0 || pipe(child_pid_pipe) != 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, uffd_sock) != 0) {
+        perror("CP094 supervisor IPC");
+        goto done;
+    }
+    supervisor = fork();
+    if (supervisor < 0) {
+        perror("CP094 supervisor fork");
+        goto done;
+    }
+    if (supervisor == 0) {
+        close(request[1]);
+        close(child_pid_pipe[0]);
+        close(uffd_sock[0]);
+        int local_uffd = (int)syscall(SYS_userfaultfd,
+                                      O_CLOEXEC | O_NONBLOCK);
+        if (local_uffd < 0) _exit(93);
+        struct uffdio_api api = {.api = UFFD_API, .features = 0};
+        if (ioctl(local_uffd, UFFDIO_API, &api) != 0) _exit(94);
+        struct uffdio_register registration;
+        memset(&registration, 0, sizeof registration);
+        registration.range.start = (uint64_t)(uintptr_t)page;
+        registration.range.len = page_size;
+        registration.mode = UFFDIO_REGISTER_MODE_MISSING;
+        if (ioctl(local_uffd, UFFDIO_REGISTER, &registration) != 0) _exit(95);
+        if (send_one_fd(uffd_sock[1], local_uffd) != 0) _exit(96);
+        close(local_uffd);
+        close(uffd_sock[1]);
+        char command = 0;
+        ssize_t got;
+        do { got = read(request[0], &command, 1); }
+        while (got < 0 && errno == EINTR);
+        if (got != 1 || command != 'h') _exit(90);
+        pid_t child = fork(); /* CP094 stalls task_alloc after its admission CAS. */
+        if (child < 0) _exit(91);
+        if (child == 0) {
+            signal(SIGTERM, SIG_IGN);
+            for (;;) pause();
+        }
+        do { got = write(child_pid_pipe[1], &child, sizeof child); }
+        while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)sizeof child) _exit(92);
+        for (;;) pause();
+    }
+    close(request[0]); request[0] = -1;
+    close(child_pid_pipe[1]); child_pid_pipe[1] = -1;
+    close(uffd_sock[1]); uffd_sock[1] = -1;
+    child_uffd = receive_one_fd(uffd_sock[0]);
+    if (child_uffd < 0) {
+        perror("CP094 receive supervisor userfaultfd");
+        goto done;
+    }
+    close(uffd_sock[0]); uffd_sock[0] = -1;
+
+    supervisor_pidfd = (int)syscall(SYS_pidfd_open, supervisor, 0);
+    if (supervisor_pidfd < 0 ||
+        arcum_seal_add_pidfd(supervisor_pidfd) != 0) {
+        perror("CP094 enroll supervisor");
+        goto done;
+    }
+    close(supervisor_pidfd); supervisor_pidfd = -1;
+
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 || now.tv_sec < 0 ||
+        now.tv_nsec < 0 || now.tv_nsec >= 1000000000L) {
+        perror("CP094 clock");
+        goto done;
+    }
+    uint64_t now_ns = (uint64_t)now.tv_sec * UINT64_C(1000000000) +
+                      (uint64_t)now.tv_nsec;
+    const uint64_t ttl_ns = UINT64_C(30000000000);
+    if (now_ns > UINT64_MAX - ttl_ns) {
+        errno = EOVERFLOW;
+        perror("CP094 Guardian lease deadline");
+        goto done;
+    }
+    uint64_t expiry_ns = now_ns + ttl_ns;
+    uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                       (uint32_t)supervisor;
+    uint8_t proof[32];
+    memset(proof, 0x94, sizeof proof);
+    if (arcum_seal_authorize_supervisor(subject, 1, expiry_ns, proof) != 0) {
+        explicit_bzero(proof, sizeof proof);
+        perror("CP094 authorize supervisor");
+        goto done;
+    }
+    explicit_bzero(proof, sizeof proof);
+
+    if (guardian_launch(&primary, &primary_socket, &primary_identity) != 0 ||
+        guardian_launch(&standby, &standby_socket, &standby_identity) != 0) {
+        perror("CP094 launch registered Guardian pair");
+        goto done;
+    }
+    primary_pidfd = (int)syscall(SYS_pidfd_open, primary, 0);
+    standby_pidfd = (int)syscall(SYS_pidfd_open, standby, 0);
+    if (primary_pidfd < 0 || standby_pidfd < 0 ||
+        arcum_seal_register_guardian_pidfd_slot(primary_pidfd,
+                                                 primary_identity, 1) != 0 ||
+        arcum_seal_register_guardian_pidfd_slot(standby_pidfd,
+                                                 standby_identity, 2) != 0) {
+        perror("CP094 register Guardian slots");
+        goto done;
+    }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0,
+                   peer_control) != 0) {
+        perror("CP094 Guardian completion socketpair");
+        goto done;
+    }
+    owner_pidfd = arcum_seal_guardian_export_owner_pidfd();
+    if (owner_pidfd < 0 || arcum_seal_guardian_export_fds(exported) != 0) {
+        perror("CP094 export owner/reaper descriptors");
+        goto done;
+    }
+    struct guardian_wire_message handoff = {
+        .magic = GUARDIAN_WIRE_MAGIC,
+        .generation = 1,
+        .lease_expires_ns = expiry_ns,
+    };
+    int primary_fds[8] = {
+        owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+        exported[4], standby_pidfd, peer_control[0]
+    };
+    int standby_fds[8] = {
+        owner_pidfd, exported[0], exported[1], exported[2], exported[3],
+        exported[4], primary_pidfd, peer_control[1]
+    };
+    if (guardian_send_fds(primary_socket, &handoff, primary_fds, 8) != 0 ||
+        guardian_send_fds(standby_socket, &handoff, standby_fds, 8) != 0) {
+        perror("CP094 Guardian descriptor handoff");
+        goto done;
+    }
+    for (size_t i = 0; i < 5; i++) {
+        close(exported[i]);
+        exported[i] = -1;
+    }
+    close(peer_control[0]); peer_control[0] = -1;
+    close(peer_control[1]); peer_control[1] = -1;
+    close(owner_pidfd); owner_pidfd = -1;
+    char ack = 0;
+    ssize_t n;
+    do { n = recv(primary_socket, &ack, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || ack != 'A') {
+        fprintf(stderr, "FAIL CP094 primary Guardian did not ACK attach\\\\n");
+        goto done;
+    }
+    do { n = recv(standby_socket, &ack, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || ack != 'A') {
+        fprintf(stderr, "FAIL CP094 standby Guardian did not ACK attach\\\\n");
+        goto done;
+    }
+    if (arcum_seal_arm() != 0 || arcum_seccomp_deny_dangerous() != 0) {
+        perror("CP094 dual-Guardian ARM");
+        goto done;
+    }
+    char standby_mode = 'S', primary_mode = 'R';
+    if (send(standby_socket, &standby_mode, 1, MSG_NOSIGNAL) != 1 ||
+        send(primary_socket, &primary_mode, 1, MSG_NOSIGNAL) != 1) {
+        perror("CP094 start Guardian monitor/revoke modes");
+        goto done;
+    }
+    puts("PASS CP094 both real Guardian processes attached and ARM completed");
+
+    if (write(request[1], "h", 1) != 1) {
+        perror("CP094 trigger supervisor workload fork");
+        goto done;
+    }
+    struct uffd_msg message;
+    if (read_uffd_event(child_uffd, &message, 5000) != 0 ||
+        message.event != UFFD_EVENT_PAGEFAULT ||
+        (message.arg.pagefault.address & ~((uint64_t)page_size - 1U)) !=
+            (uint64_t)(uintptr_t)page) {
+        fprintf(stderr, "FAIL CP094 supervisor task_alloc pagefault missing event=%u errno=%d\\\\n",
+                message.event, errno);
+        goto done;
+    }
+
+    uint64_t admission = 0;
+    uint32_t progress = UINT32_MAX;
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        (admission & 1U) != 0 || (admission >> 1) != 1 ||
+        arcum_seal_test_get_reaper_progress(63U, &progress) != 0 ||
+        progress != CP067_REAP_PROGRESS_ACCEPTED) {
+        fprintf(stderr,
+                "FAIL CP094 pre-close state admission=%llu progress=%u errno=%d\\\\n",
+                (unsigned long long)admission, progress, errno);
+        goto done;
+    }
+    puts("PASS CP094 task_alloc is paused after admission CAS and before progress reset");
+
+    char trigger = 'G';
+    if (send(primary_socket, &trigger, 1, MSG_NOSIGNAL) != 1) {
+        perror("CP094 trigger primary Guardian close");
+        goto done;
+    }
+    int closed_seen = 0;
+    for (int attempt = 0; attempt < 5000; attempt++) {
+        if (arcum_seal_test_read_admission_state(&admission) != 0) {
+            perror("CP094 read closed admission state");
+            goto done;
+        }
+        if ((admission & 1U) && (admission >> 1) == 1) {
+            closed_seen = 1;
+            break;
+        }
+        struct timespec pause = {.tv_sec = 0, .tv_nsec = 1000000};
+        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+    }
+    if (!closed_seen) {
+        fprintf(stderr, "FAIL CP094 Guardian did not close admission with one ticket state=%llu\\\\n",
+                (unsigned long long)admission);
+        goto done;
+    }
+    if (arcum_seal_test_get_reaper_progress(63U, &progress) != 0 ||
+        progress != CP067_REAP_PROGRESS_ACCEPTED) {
+        fprintf(stderr,
+                "FAIL CP094 progress changed while Guardian close waited: state=%u errno=%d\\\\n",
+                progress, errno);
+        goto done;
+    }
+    puts("PASS CP094 Guardian closed admission while the ticket was held; stale ACCEPTED progress remained unchanged");
+
+    struct uffdio_copy copy;
+    memset(&copy, 0, sizeof copy);
+    copy.dst = (uint64_t)(uintptr_t)page;
+    copy.src = (uint64_t)(uintptr_t)held_fork_copy_page;
+    copy.len = page_size;
+    long copy_rc = syscall(SYS_ioctl, child_uffd, UFFDIO_COPY, &copy);
+    if (copy_rc != 0 || copy.copy != (int64_t)page_size) {
+        perror("CP094 release held supervisor fork");
+        goto done;
+    }
+    pid_t workload = -1;
+    do { n = read(child_pid_pipe[0], &workload, sizeof workload); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof workload || workload <= 0) {
+        fprintf(stderr, "FAIL CP094 supervisor fork did not complete after release errno=%d\\\\n",
+                errno);
+        goto done;
+    }
+    struct guardian_test_reap_ack reap_ack;
+    do { n = recv(primary_socket, &reap_ack, sizeof reap_ack, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof reap_ack || reap_ack.status != 0 ||
+        reap_ack.matched != 2 || reap_ack.signaled != 2 || reap_ack.failed != 0) {
+        fprintf(stderr,
+                "FAIL CP094 primary Guardian revoke ack n=%zd rc=%d errno=%d matched=%llu signaled=%llu failed=%llu\\\\n",
+                n, n == (ssize_t)sizeof reap_ack ? reap_ack.status : -999,
+                n == (ssize_t)sizeof reap_ack ? reap_ack.error_number : errno,
+                n == (ssize_t)sizeof reap_ack ? (unsigned long long)reap_ack.matched : 0ULL,
+                n == (ssize_t)sizeof reap_ack ? (unsigned long long)reap_ack.signaled : 0ULL,
+                n == (ssize_t)sizeof reap_ack ? (unsigned long long)reap_ack.failed : 0ULL);
+        goto done;
+    }
+    if (waitpid(primary, &guardian_wait_status, 0) != primary ||
+        !WIFEXITED(guardian_wait_status) ||
+        WEXITSTATUS(guardian_wait_status) != 0) {
+        fprintf(stderr, "FAIL CP094 primary Guardian did not complete revoke cleanly status=%d\\n",
+                guardian_wait_status);
+        goto done;
+    }
+    primary = -1;
+    if (waitpid(standby, &guardian_wait_status, 0) != standby ||
+        !WIFEXITED(guardian_wait_status) ||
+        WEXITSTATUS(guardian_wait_status) != 0) {
+        fprintf(stderr, "FAIL CP094 standby Guardian did not complete post-primary takeover status=%d\\n",
+                guardian_wait_status);
+        goto done;
+    }
+    standby = -1;
+
+    if (arcum_seal_test_read_admission_state(&admission) != 0 ||
+        (admission & 1U) == 0 || (admission >> 1) != 0) {
+        fprintf(stderr, "FAIL CP094 admission did not close/drain state=%llu errno=%d\\\\n",
+                (unsigned long long)admission, errno);
+        goto done;
+    }
+    puts("PASS CP094 Guardian drain waited for task_alloc publication, then reaped both supervisor and workload");
+
+    int status = 0;
+    if (waitpid(supervisor, &status, 0) != supervisor ||
+        !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+        fprintf(stderr, "FAIL CP094 supervisor not reaped status=%d errno=%d\\\\n", status, errno);
+        goto done;
+    }
+    supervisor = -1;
+    for (;;) {
+        pid_t child = waitpid(-1, &status, 0);
+        if (child > 0) {
+            if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+                fprintf(stderr, "FAIL CP094 adopted workload status=%d\\\\n", status);
+                goto done;
+            }
+            child_reaped++;
+            continue;
+        }
+        if (child < 0 && errno == EINTR) continue;
+        if (child < 0 && errno == ECHILD) break;
+        perror("CP094 reap adopted workload");
+        goto done;
+    }
+    if (child_reaped != 1) {
+        fprintf(stderr, "FAIL CP094 expected one adopted workload reaped=%d\\\\n",
+                child_reaped);
+        goto done;
+    }
+    puts("PASS CP094 close-during-progress-reset interleaving is directly reproduced and drained by the registered Guardian");
+    puts("ZH094_GUARDIAN_CLOSE_DURING_PROGRESS_RESET_PASS");
+    rc = 0;
+
+done:
+    if (supervisor > 0) {
+        (void)kill(supervisor, SIGKILL);
+        (void)waitpid(supervisor, NULL, 0);
+    }
+    if (primary > 0) {
+        (void)kill(primary, SIGKILL);
+        (void)waitpid(primary, NULL, 0);
+    }
+    if (standby > 0) {
+        if (standby_socket >= 0) (void)send(standby_socket, "X", 1, MSG_NOSIGNAL);
+        (void)kill(standby, SIGKILL);
+        (void)waitpid(standby, NULL, 0);
+    }
+    if (supervisor_pidfd >= 0) close(supervisor_pidfd);
+    if (child_uffd >= 0) close(child_uffd);
+    if (primary_pidfd >= 0) close(primary_pidfd);
+    if (standby_pidfd >= 0) close(standby_pidfd);
+    if (owner_pidfd >= 0) close(owner_pidfd);
+    for (size_t i = 0; i < 5; i++) if (exported[i] >= 0) close(exported[i]);
+    for (size_t i = 0; i < 2; i++) if (peer_control[i] >= 0) close(peer_control[i]);
+    if (primary_socket >= 0) close(primary_socket);
+    if (standby_socket >= 0) close(standby_socket);
+    if (request[0] >= 0) close(request[0]);
+    if (request[1] >= 0) close(request[1]);
+    if (child_pid_pipe[0] >= 0) close(child_pid_pipe[0]);
+    if (child_pid_pipe[1] >= 0) close(child_pid_pipe[1]);
+    if (uffd_sock[0] >= 0) close(uffd_sock[0]);
+    if (uffd_sock[1] >= 0) close(uffd_sock[1]);
+    if (page != MAP_FAILED) (void)munmap(page, page_size);
+    return rc;
 }
 
 static int guardian_owner_death_guest_test(int wait_for_lease_expiry) {
@@ -5197,6 +5638,8 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && strcmp(argv[1], "--guardian-worker") == 0)
         return guardian_worker_main();
+    if (argc > 1 && strcmp(argv[1], "--guardian-held-fork-progress-reset-race") == 0)
+        return guardian_close_during_progress_reset_guest_test();
     if (argc > 1 && strcmp(argv[1], "--stale-bpf-pin-recovery") == 0)
         return stale_bpf_pin_recovery_denial_guest_test();
     if (geteuid() != 0) {
