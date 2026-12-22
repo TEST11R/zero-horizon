@@ -6,7 +6,8 @@
  * The journal lives in the broker's runtime tree. It is not a cryptographic
  * root of trust: an adversarial host root able to delete or roll back this
  * file can still erase history. Signed session and AEAD proofs remain
- * independently required. One broker process serializes UNLOCK requests.
+ * independently required. File locks serialize readers and appenders even
+ * when the journal API is exercised by more than one process.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -17,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,8 +26,10 @@
 #define MAX_JOURNAL_BYTES (8u * 1024u * 1024u)
 
 static int valid_hex(const char *hex) {
-    if (!hex) return 0;
-    for (size_t i = 0; i < 64; i++) {
+    /* Bound the scan before indexing the fixed-width digest. In particular,
+     * short caller strings must not cause reads beyond their NUL terminator. */
+    if (!hex || strnlen(hex, RECORD_BYTES) != 64u) return 0;
+    for (size_t i = 0; i < 64u; i++) {
         char x = hex[i];
         if (!((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f')))
             return 0;
@@ -51,11 +55,12 @@ static int check_fd(int fd, struct stat *st) {
 int arcum_nonce_journal_seen(const char *runtime, const char *digest_hex) {
     char path[512];
     if (journal_path(path, runtime) || !valid_hex(digest_hex)) return -1;
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return errno == ENOENT ? 0 : -1;
     struct stat st;
     int result = -1;
-    if (check_fd(fd, &st) != 0) goto done;
+    /* Readers must not observe an in-progress append from another process. */
+    if (flock(fd, LOCK_SH) != 0 || check_fd(fd, &st) != 0) goto done;
     result = 0;
     for (off_t offset = 0; offset < st.st_size; offset += RECORD_BYTES) {
         char record[RECORD_BYTES];
@@ -83,21 +88,16 @@ done:
 int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {
     char path[512];
     if (journal_path(path, runtime) || !valid_hex(digest_hex)) return -1;
-    /* O_EXCL lets us distinguish a new directory entry. fsync(fd) is
-     * insufficient to make its name crash-durable; also fsync the
-     * parent runtime directory after a successful new-file write. */
-    int created = 0;
-    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_APPEND |
-                  O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-        created = 1;
-    } else if (errno == EEXIST) {
-        fd = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_CLOEXEC);
-    }
+    /* Use an exclusive open-file-description lock so concurrent writers
+     * cannot interleave records and readers cannot inspect a partial append.
+     * Always sync the parent directory: a previous creator may have returned
+     * failure after file fsync but before its directory fsync. */
+    int fd = open(path, O_CREAT | O_WRONLY | O_APPEND |
+                  O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     struct stat st;
     int result = -1;
-    if (check_fd(fd, &st) != 0 ||
+    if (flock(fd, LOCK_EX) != 0 || check_fd(fd, &st) != 0 ||
         (uint64_t)st.st_size > MAX_JOURNAL_BYTES - RECORD_BYTES) goto done;
     char record[RECORD_BYTES];
     memcpy(record, digest_hex, 64);
@@ -109,13 +109,11 @@ int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {
      * read rejects the malformed length. This is not a silent success. */
     if (n != (ssize_t)sizeof record) goto done;
     if (fsync(fd) != 0) goto done;
-    if (created) {
-        int dir = open(runtime, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dir < 0) goto done;
-        int synced = fsync(dir);
-        int closed = close(dir);
-        if (synced != 0 || closed != 0) goto done;
-    }
+    int dir = open(runtime, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) goto done;
+    int synced = fsync(dir);
+    int closed = close(dir);
+    if (synced != 0 || closed != 0) goto done;
     result = 0;
 done:
     if (close(fd) != 0) return -1;

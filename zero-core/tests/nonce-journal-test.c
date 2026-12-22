@@ -55,6 +55,20 @@ int main(void) {
           "reject malformed digest append");
     CHECK(arcum_nonce_journal_commit(home, "") == -1,
           "reject empty digest append");
+    CHECK(arcum_nonce_journal_seen(home, "abc") == -1,
+          "reject short digest lookup without reading beyond terminator");
+    CHECK(arcum_nonce_journal_commit(home, "abc") == -1,
+          "reject short digest append without reading beyond terminator");
+    char digest_length_probe[68];
+    for (size_t length = 0; length <= 66u; ++length) {
+        if (length == 64u) continue;
+        memset(digest_length_probe, 'a', length);
+        digest_length_probe[length] = 0;
+        CHECK(arcum_nonce_journal_seen(home, digest_length_probe) == -1,
+              "reject every non-64-byte digest lookup length");
+        CHECK(arcum_nonce_journal_commit(home, digest_length_probe) == -1,
+              "reject every non-64-byte digest append length");
+    }
 
     CHECK(change_byte(path, 64, '!') == 0, "inject malformed record terminator");
     CHECK(arcum_nonce_journal_seen(home, a) == -1,
@@ -87,7 +101,13 @@ int main(void) {
           "reject world-readable append");
     CHECK(chmod(path, 0600) == 0, "restore private journal permissions");
 
-    CHECK(unlink(path) == 0, "remove original journal");
+    CHECK(unlink(path) == 0, "remove journal before FIFO substitution");
+    CHECK(mkfifo(path, 0600) == 0, "replace journal with FIFO");
+    CHECK(arcum_nonce_journal_seen(home, a) == -1,
+          "reject FIFO journal read without blocking");
+    CHECK(arcum_nonce_journal_commit(home, a) == -1,
+          "reject FIFO journal append without blocking");
+    CHECK(unlink(path) == 0, "remove FIFO journal fixture");
     fd = open(external, O_CREAT | O_EXCL | O_WRONLY, 0600);
     CHECK(fd >= 0 && write(fd, "safe", 4) == 4 && close(fd) == 0,
           "create external fixture");

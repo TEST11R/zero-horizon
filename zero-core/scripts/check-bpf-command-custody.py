@@ -2162,3 +2162,61 @@ for required in (
     if required not in nonce_fault_test:
         raise SystemExit(f"FAIL CP114 nonce journal capacity boundary test missing {required}")
 print("PASS CP114 nonce journal accepts the largest valid aligned journal and rejects oversize")
+
+# CP115: nonce journal serializes concurrent processes and syncs its directory
+# for every commit, including append to a file another process just created.
+nonce_source = (Path(__file__).resolve().parents[1] / "src" / "nonce_journal.c").read_text()
+for required in (
+    "flock(fd, LOCK_SH)",
+    "flock(fd, LOCK_EX)",
+    "Always sync the parent directory",
+    "int synced = fsync(dir);",
+):
+    if required not in nonce_source:
+        raise SystemExit(f"FAIL CP115 nonce journal synchronization contract missing {required}")
+for required in (
+    "enum { CONCURRENT_WRITERS = 16 }",
+    "fork concurrent nonce writer",
+    "release all concurrent writers",
+    "all concurrent writers commit successfully",
+    "every concurrent writer digest is present after reopen",
+    "existing journal fsyncs file and parent directory",
+    "existing journal directory fsync failure refuses success",
+):
+    if required not in nonce_fault_test:
+        raise SystemExit(f"FAIL CP115 nonce journal process concurrency matrix missing {required}")
+print("PASS CP115 nonce journal shared/exclusive process locks, 16-writer race and per-commit directory fsync are wired")
+
+# CP116: bound digest length before indexing fixed-width caller input.
+for required in (
+    "strnlen(hex, RECORD_BYTES) != 64u",
+    "short caller strings must not cause reads beyond their NUL terminator",
+):
+    if required not in nonce_source:
+        raise SystemExit(f"FAIL CP116 nonce digest length guard missing {required}")
+nonce_input_test = (Path(__file__).resolve().parents[1] / "tests" / "nonce-journal-test.c").read_text()
+for required in (
+    "for (size_t length = 0; length <= 66u; ++length)",
+    "reject every non-64-byte digest lookup length",
+    "reject every non-64-byte digest append length",
+    "reject short digest lookup without reading beyond terminator",
+):
+    if required not in nonce_input_test:
+        raise SystemExit(f"FAIL CP116 nonce digest length matrix missing {required}")
+print("PASS CP116 nonce digest length is bounded before indexing; malformed 0..66 lengths are rejected")
+
+# CP117: reject special-file journal substitutions without blocking in open().
+for required in (
+    "O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW",
+    "O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC",
+):
+    if required not in nonce_source:
+        raise SystemExit(f"FAIL CP117 nonblocking journal open flag missing {required}")
+for required in (
+    "replace journal with FIFO",
+    "reject FIFO journal read without blocking",
+    "reject FIFO journal append without blocking",
+):
+    if required not in nonce_input_test:
+        raise SystemExit(f"FAIL CP117 FIFO substitution test missing {required}")
+print("PASS CP117 nonce journal rejects FIFO substitution without blocking read or write open")

@@ -84,7 +84,7 @@ int main(void) {
     fsync_count = 0; fail_call = 0;
     CHECK(arcum_nonce_journal_commit(dir, digest) == 0,
           "existing journal normal commit");
-    CHECK(fsync_count == 1, "existing journal only file fsync");
+    CHECK(fsync_count == 2, "existing journal fsyncs file and parent directory");
     CHECK(unlink(path) == 0, "reset journal for failure injection");
 
     fsync_count = 0; fail_call = 1;
@@ -101,7 +101,15 @@ int main(void) {
     fsync_count = 0; fail_call = 1;
     CHECK(arcum_nonce_journal_commit(dir, digest) == -1,
           "existing journal data fsync failure refuses success");
-    CHECK(fsync_count == 1, "existing journal only data fsync attempted");
+    CHECK(fsync_count == 1, "existing journal file-fsync injection stops before directory fsync");
+    fail_call = 2;
+    fsync_count = 0;
+    CHECK(arcum_nonce_journal_commit(dir, digest) == -1,
+          "existing journal directory fsync failure refuses success");
+    CHECK(fsync_count == 2, "existing journal directory fsync injection triggered");
+    fail_call = 0;
+    CHECK(arcum_nonce_journal_seen(dir, digest) == 1,
+          "record with failed directory fsync remains conservatively replay-visible");
     CHECK(unlink(path) == 0, "reset before process-crash matrix");
 
     /* Seed a pre-existing journal so the first cutpoint is an append. */
@@ -192,6 +200,62 @@ int main(void) {
               "cleanup short-write prefix fixture");
     }
 
+    /* Multiple independent writer processes must serialize complete records.
+     * A pipe releases all children together so open/create and append paths race. */
+    char concurrent_dir[] = "/tmp/arcum-nonce-concurrent-XXXXXX";
+    CHECK(mkdtemp(concurrent_dir), "create concurrent writer fixture");
+    enum { CONCURRENT_WRITERS = 16 };
+    int gate[2];
+    CHECK(pipe(gate) == 0, "create concurrent writer start gate");
+    pid_t writers[CONCURRENT_WRITERS];
+    for (unsigned i = 0; i < CONCURRENT_WRITERS; ++i) {
+        writers[i] = fork();
+        CHECK(writers[i] >= 0, "fork concurrent nonce writer");
+        if (writers[i] == 0) {
+            close(gate[1]);
+            char token;
+            ssize_t got;
+            do { got = read(gate[0], &token, 1); } while (got < 0 && errno == EINTR);
+            close(gate[0]);
+            if (got != 1) _exit(81);
+            fsync_count = 0; fail_call = 0; crash_fsync_call = 0;
+            crash_after_complete_write = 0; short_write_prefix = 0;
+            char concurrent_digest[65];
+            memset(concurrent_digest, '0', 64);
+            concurrent_digest[0] = "0123456789abcdef"[i];
+            concurrent_digest[64] = 0;
+            _exit(arcum_nonce_journal_commit(concurrent_dir,
+                                               concurrent_digest) == 0 ? 0 : 82);
+        }
+    }
+    close(gate[0]);
+    char release_tokens[CONCURRENT_WRITERS];
+    memset(release_tokens, 'r', sizeof release_tokens);
+    CHECK(write(gate[1], release_tokens, sizeof release_tokens) ==
+          (ssize_t)sizeof release_tokens, "release all concurrent writers");
+    CHECK(close(gate[1]) == 0, "close concurrent writer gate");
+    for (unsigned i = 0; i < CONCURRENT_WRITERS; ++i)
+        CHECK(wait_for_exit(writers[i], 0, "concurrent nonce writer") == 0,
+              "all concurrent writers commit successfully");
+    char concurrent_path[512];
+    CHECK(snprintf(concurrent_path, sizeof concurrent_path, "%s/nonces",
+                   concurrent_dir) < (int)sizeof concurrent_path,
+          "concurrent journal pathname");
+    struct stat concurrent_st;
+    CHECK(stat(concurrent_path, &concurrent_st) == 0 &&
+          concurrent_st.st_size == (off_t)(CONCURRENT_WRITERS * 65u),
+          "concurrent journal contains exactly 16 complete records");
+    for (unsigned i = 0; i < CONCURRENT_WRITERS; ++i) {
+        char concurrent_digest[65];
+        memset(concurrent_digest, '0', 64);
+        concurrent_digest[0] = "0123456789abcdef"[i];
+        concurrent_digest[64] = 0;
+        CHECK(arcum_nonce_journal_seen(concurrent_dir, concurrent_digest) == 1,
+              "every concurrent writer digest is present after reopen");
+    }
+    CHECK(unlink(concurrent_path) == 0 && rmdir(concurrent_dir) == 0,
+          "cleanup concurrent journal fixture");
+
     /* The journal has a strict 8 MiB bound. Exercise the largest
      * record-aligned file below that limit, then an aligned oversize file. */
     char capacity_dir[] = "/tmp/arcum-nonce-capacity-XXXXXX";
@@ -256,6 +320,7 @@ int main(void) {
     puts("PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection");
     puts("PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append");
     puts("PASS nonce journal accepts the largest record-aligned file below 8 MiB and rejects oversized journals");
+    puts("PASS 16 simultaneous nonce-journal writer processes serialize complete records and sync file/directory");
     puts("BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim");
     return 0;
 }

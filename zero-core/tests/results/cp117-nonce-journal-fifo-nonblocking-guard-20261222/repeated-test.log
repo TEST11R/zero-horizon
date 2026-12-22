@@ -1,0 +1,6 @@
+RUN=1
+PASS nonce journal exact records, durable append, corruption, symlink, alias and mode rejection
+RUN=2
+PASS nonce journal exact records, durable append, corruption, symlink, alias and mode rejection
+RUN=3
+PASS nonce journal exact records, durable append, corruption, symlink, alias and mode rejection

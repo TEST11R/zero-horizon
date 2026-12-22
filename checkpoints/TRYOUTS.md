@@ -1291,3 +1291,32 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the configured maximum journal-size boundary.
 - **Does not prove:** compaction/rotation, recovery of a full journal, physical power-loss or provider rollback resistance.
 - **Evidence:** zero-core/tests/results/cp114-nonce-journal-capacity-boundary-20261222/.
+
+
+## ZH-T098 — CP115 nonce-journal concurrent process serialization (2026-12-22)
+
+- **Target:** native Linux production nonce-journal API.
+- **Method:** fork 16 independent writer processes, hold them behind a pipe start gate, then release them together against one previously absent journal. Readers acquire shared flock; each append acquires exclusive flock.
+- **Observed:** 3/3 consecutive runs passed. All writers returned success; file size is exactly 16 × 65 bytes; every unique digest is detected after reopen. File-fsync and parent-directory-fsync injected failures still return failure. Existing-file appends now sync both file and runtime directory.
+- **Verdict:** PASS for the tested same-host process concurrency and fsync-failure cases.
+- **Does not prove:** multi-host writers on network filesystems, physical power-loss, controller-cache persistence or host/provider anti-rollback.
+- **Evidence:** zero-core/tests/results/cp115-nonce-journal-concurrent-writer-locking-20261222/.
+
+
+## ZH-T099 — CP116 nonce digest bounded-length validation (2026-12-22)
+
+- **Target:** production nonce_journal valid_hex() caller-input grammar.
+- **Method:** use bounded strnlen(…, 65) to prove exact 64-character length before fixed-offset character checks. Exercise both lookup and commit with every NUL-terminated length 0 through 66 except the valid 64-byte case.
+- **Observed:** all malformed lengths refused; valid 64-byte lowercase hex remains accepted. The focused test passed in the normal build and under AddressSanitizer + UndefinedBehaviorSanitizer.
+- **Verdict:** PASS; no out-of-bounds read on short caller strings.
+- **Evidence:** zero-core/tests/results/cp116-nonce-journal-digest-length-guard-20261222/.
+
+
+## ZH-T100 — CP117 nonce-journal FIFO nonblocking rejection (2026-12-22)
+
+- **Target:** production nonce-journal reader and writer file-open flags.
+- **Method:** replace the expected regular journal path with a FIFO and call seen() and commit() without starting a peer process. Both opens use O_NONBLOCK and then regular-file validation rejects the object.
+- **Observed:** 3/3 runs completed within the 10-second process guard; both APIs return failure without blocking.
+- **Verdict:** PASS for the named FIFO substitution case.
+- **Does not prove:** resistance to arbitrary kernel device behavior or denial-of-service by host root; the runtime directory remains outside the local journal's anti-rollback trust boundary.
+- **Evidence:** zero-core/tests/results/cp117-nonce-journal-fifo-nonblocking-guard-20261222/.

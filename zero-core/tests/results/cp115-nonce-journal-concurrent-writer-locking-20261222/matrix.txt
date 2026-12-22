@@ -1,0 +1,13 @@
+CP115 concurrent nonce-journal writer matrix
+============================================
+Writers: 16 independent child processes
+Start gate: one pipe, all children released together
+Records: 65 bytes each
+
+Run 1: 16/16 commits succeed; 16 complete records; 16/16 digests detected after reopen.
+Run 2: 16/16 commits succeed; 16 complete records; 16/16 digests detected after reopen.
+Run 3: 16/16 commits succeed; 16 complete records; 16/16 digests detected after reopen.
+
+Directory fsync is performed for each successful append. Existing file/directory
+fsync failure injection, CP112 crash cuts, CP113 1..64-byte short writes and
+CP114 capacity edges remain in the same binary.

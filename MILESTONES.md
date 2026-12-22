@@ -253,3 +253,24 @@ Three fresh Oracle Linux 7.0.0-1017 AArch64 QEMU TCG pipeline boots passed. Expa
 **Status: VALIDATED for three consecutive native Linux runs.** The fault test constructs the largest 65-byte-record-aligned journal strictly below the production 8 MiB maximum (8,388,575 bytes). The production reader accepts the valid journal; the production commit rejects an additional record and the file size remains unchanged. The test then appends one valid record to construct an aligned journal above the limit; both the production reader and writer reject it. All assertions pass 3/3. CP114 is included in the standard portable target and source-custody checker. Evidence and SHA256SUMS: zero-core/tests/results/cp114-nonce-journal-capacity-boundary-20261222/.
 
 **Boundary:** this tests the existing hard size cap. It does not implement journal compaction/rotation or recovery when the journal is full, nor physical power-loss, provider rollback resistance or hardware-backed anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-114-2026-12-22.md.
+
+
+## CP-115 — nonce-journal concurrent writer serialization — 2026-12-22
+
+**Status: VALIDATED for 16 simultaneous writer processes, three consecutive native Linux runs.** The production nonce journal now uses shared flock for readers and exclusive flock for appenders, preventing a reader from inspecting an in-progress record and preventing independent writers from interleaving appends. Every successful append fsyncs the journal file and the parent runtime directory, including appends to an already-existing journal file; this also allows a later writer to complete the directory sync if an earlier creator failed after file fsync. The fault test releases 16 child writers from one pipe start gate, requires all commits to succeed, verifies exactly 16 complete records and reopens to verify all 16 unique digests. Existing file and directory fsync failure checks remain fail-closed. All assertions pass 3/3. Evidence and SHA256SUMS: zero-core/tests/results/cp115-nonce-journal-concurrent-writer-locking-20261222/.
+
+**Boundary:** this is same-host local-filesystem process locking and fsync evidence. It does not establish multi-host serialization on network filesystems, physical power-loss/controller-cache durability, hostile provider rollback resistance or hardware-backed anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-115-2026-12-22.md.
+
+
+## CP-116 — nonce digest bounded-length validation — 2026-12-22
+
+**Status: VALIDATED with AddressSanitizer and UndefinedBehaviorSanitizer.** The previous fixed-width validator indexed bytes 0–63 before checking that the caller supplied a 64-character string; short malformed inputs could therefore cause an out-of-bounds read. It now uses bounded strnlen(hex, 65) and requires exactly 64 bytes before examining the hexadecimal characters. The focused test checks both seen() and commit() for every NUL-terminated input length 0 through 66 except the valid 64-byte form. All malformed lengths fail closed, and the valid digest path remains green. Evidence and SHA256SUMS: zero-core/tests/results/cp116-nonce-journal-digest-length-guard-20261222/.
+
+**Boundary:** this closes the C-string length bug only. It does not validate arbitrary non-terminated pointers, make the API memory-safe against invalid caller pointers, or establish host/provider anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-116-2026-12-22.md.
+
+
+## CP-117 — nonce-journal FIFO nonblocking rejection — 2026-12-22
+
+**Status: VALIDATED, three consecutive timed native Linux runs.** Both nonce-journal open paths now include O_NONBLOCK before fstat validates that the object is a regular file. A FIFO substituted at the journal path therefore cannot make the reader block waiting for a writer; a write-only FIFO without a peer is rejected immediately as well. The production nonce-journal test creates the FIFO and requires both seen() and commit() to fail; each run is guarded by a 10-second timeout. All three runs pass. CP117 is included in the source-custody checker and standard portable tests. Evidence and SHA256SUMS: zero-core/tests/results/cp117-nonce-journal-fifo-nonblocking-guard-20261222/.
+
+**Boundary:** this covers FIFO substitution only; it does not establish behavior for all possible special-device drivers or defend the local runtime directory against hostile host root. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-117-2026-12-22.md.

@@ -1,0 +1,9 @@
+CP116 digest input-length matrix
+================================
+Input lengths: 0..66 inclusive
+Valid length: 64 lowercase hexadecimal characters
+Malformed lengths rejected by both seen() and commit():
+0..63 and 65..66
+
+Normal test: PASS
+ASan+UBSan: PASS

@@ -1,0 +1,9 @@
+CP117 nonce journal FIFO matrix
+===============================
+Path object: FIFO replacing the expected regular journal.
+
+Run 1: seen() rejects without a peer; commit() rejects without a peer; PASS
+Run 2: seen() rejects without a peer; commit() rejects without a peer; PASS
+Run 3: seen() rejects without a peer; commit() rejects without a peer; PASS
+
+Each invocation guarded by timeout 10.
