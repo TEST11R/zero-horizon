@@ -12,6 +12,8 @@ recovery_seed=fresh
 guardian_loss=none
 lock_after_roundtrip=0
 lock_drop_receipt=0
+lock_reset_receipt=0
+lock_half_close=0
 lock_partial_receipt=0
 lock_partial_receipt_bytes=24
 lock_pipeline=0
@@ -23,6 +25,8 @@ qemu_power_cut_cycle=0
 [ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
 [ -n "$(printenv E2E_LOCK_AFTER_ROUNDTRIP 2>/dev/null || true)" ] && lock_after_roundtrip=$(printenv E2E_LOCK_AFTER_ROUNDTRIP)
 [ -n "$(printenv E2E_LOCK_DROP_RECEIPT 2>/dev/null || true)" ] && lock_drop_receipt=$(printenv E2E_LOCK_DROP_RECEIPT)
+[ -n "$(printenv E2E_LOCK_RESET_RECEIPT 2>/dev/null || true)" ] && lock_reset_receipt=$(printenv E2E_LOCK_RESET_RECEIPT)
+[ -n "$(printenv E2E_LOCK_HALF_CLOSE 2>/dev/null || true)" ] && lock_half_close=$(printenv E2E_LOCK_HALF_CLOSE)
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT 2>/dev/null || true)" ] && lock_partial_receipt=$(printenv E2E_LOCK_PARTIAL_RECEIPT)
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES 2>/dev/null || true)" ] && lock_partial_receipt_bytes=$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES)
 [ -n "$(printenv E2E_LOCK_PIPELINE 2>/dev/null || true)" ] && lock_pipeline=$(printenv E2E_LOCK_PIPELINE)
@@ -30,6 +34,8 @@ case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid 
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
 case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRIP=$lock_after_roundtrip" >&2; exit 2 ;; esac
 case "$lock_drop_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_DROP_RECEIPT=$lock_drop_receipt" >&2; exit 2 ;; esac
+case "$lock_reset_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_RESET_RECEIPT=$lock_reset_receipt" >&2; exit 2 ;; esac
+case "$lock_half_close" in 0|1) ;; *) echo "invalid E2E_LOCK_HALF_CLOSE=$lock_half_close" >&2; exit 2 ;; esac
 case "$lock_partial_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_PARTIAL_RECEIPT=$lock_partial_receipt" >&2; exit 2 ;; esac
 case "$lock_partial_receipt_bytes" in ''|*[!0-9]*) echo "invalid E2E_LOCK_PARTIAL_RECEIPT_BYTES=$lock_partial_receipt_bytes" >&2; exit 2 ;; esac
 if [ "$lock_partial_receipt_bytes" -lt 1 ] || [ "$lock_partial_receipt_bytes" -gt 43 ]; then echo "E2E_LOCK_PARTIAL_RECEIPT_BYTES must be 1..43" >&2; exit 2; fi
@@ -38,12 +44,12 @@ case "$reboot_cycle" in 0|1) ;; *) echo "invalid E2E_REBOOT_CYCLE=$reboot_cycle"
 case "$qemu_power_cut_cycle" in 0|1) ;; *) echo "invalid E2E_QEMU_POWER_CUT_CYCLE=$qemu_power_cut_cycle" >&2; exit 2 ;; esac
 [ "$reboot_cycle" = "0" ] || [ "$qemu_power_cut_cycle" = "0" ] || { echo "guest reboot and host QEMU kill modes are mutually exclusive" >&2; exit 2; }
 persistent_cycle=$((reboot_cycle + qemu_power_cut_cycle))
-lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))
+lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_reset_receipt + lock_half_close + lock_partial_receipt + lock_pipeline))
 if [ "$lock_modes" -gt 1 ]; then
-  echo "LOCK receipt delivery, abandonment, truncation and pipeline checks are separate e2e modes" >&2
+  echo "LOCK receipt delivery, FIN/RST, abandonment, truncation and pipeline checks are separate e2e modes" >&2
   exit 2
 fi
-if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; } &&
+if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; } &&
    { [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ]; }; then
   echo "LOCK e2e scenarios require fresh recovery and no Guardian loss" >&2
   exit 2
@@ -122,6 +128,12 @@ PYSEED
   fi
   if [ "$lock_drop_receipt" = "1" ]; then
     : > "$root/e2e-lock-drop-receipt"
+  fi
+  if [ "$lock_reset_receipt" = "1" ]; then
+    : > "$root/e2e-lock-reset-receipt"
+  fi
+  if [ "$lock_half_close" = "1" ]; then
+    : > "$root/e2e-lock-half-close"
   fi
   if [ "$lock_partial_receipt" = "1" ]; then
     : > "$root/e2e-lock-partial-receipt"
@@ -223,7 +235,7 @@ if [ "$reboot_cycle" = "1" ] && [ "$REBOOT_COUNT" = "2" ]; then
 fi
 if [ "$guardian_loss" = "both" ]; then
   ARCUM_E2E_DUAL_GUARDIAN_LOSS=1 /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
-elif [ -f /e2e-lock-drop-receipt ]; then
+elif [ -f /e2e-lock-drop-receipt ] || [ -f /e2e-lock-reset-receipt ]; then
   /bin/busybox mkfifo /run/arcum/lock-receipt-gate || { echo 'FAIL CP084 create receipt FIFO'; poweroff -f; }
   /bin/busybox chmod 0600 /run/arcum/lock-receipt-gate
   ARCUM_E2E_LOCK_RECEIPT_GATE=/run/arcum/lock-receipt-gate /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
@@ -493,6 +505,38 @@ elif [ -f /e2e-lock-partial-receipt ]; then
     poweroff -f
   }
   echo 'ZH096_LOCK_RECEIPT_PREFIX_TEARDOWN_PASS'
+elif [ -f /e2e-lock-reset-receipt ]; then
+  /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-reset-receipt --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+    echo 'FAIL owner did not abortively reset the LOCK socket before the GATED receipt'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+  }
+  echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
+  echo 'ZH104_LOCK_RECEIPT_PEER_RST_PASS'
+  /bin/busybox grep -q 'CP104 owner abortively closed the LOCK channel before GATED receipt attempt' /run/arcum/daemon.log || {
+    echo 'FAIL CP103 broker did not reach the post-LOCK RST barrier'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+  }
+  /bin/busybox grep -Eq 'LOCK GATED receipt delivery failed after peer reset; continuing revoke errno=[1-9][0-9]*' /run/arcum/daemon.log || {
+    echo 'FAIL CP103 broker did not observe send failure after peer RST'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+  }
+  /bin/busybox grep -q 'owner session lease revoked on channel close' /run/arcum/daemon.log || { echo 'FAIL CP103 owner session revoke missing'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'retiring self after LOCK group revoke' /run/arcum/daemon.log || { echo 'FAIL CP103 broker self-retirement missing'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q '^state=GATED$' /run/arcum/state || { echo 'FAIL CP103 GATED state missing'; /bin/busybox cat /run/arcum/state; poweroff -f; }
+  /bin/busybox grep -q '^key_held=0$' /run/arcum/state || { echo 'FAIL CP103 key wipe missing'; /bin/busybox cat /run/arcum/state; poweroff -f; }
+  BROKER_STATUS=0
+  if wait "$BPID"; then BROKER_STATUS=0; else BROKER_STATUS=$?; fi
+  [ "$BROKER_STATUS" -eq 0 ] || { echo "FAIL CP103 broker exit after RST status=$BROKER_STATUS"; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+elif [ -f /e2e-lock-half-close ]; then
+  /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-half-close --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+    echo 'FAIL owner FIN half-close did not preserve final GATED receipt'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+  }
+  echo 'ZH038_OWNER_AUTH_UNLOCK_AND_SAME_CHANNEL_PUT_GET_PASS'
+  echo 'ZH103_LOCK_WRITE_HALF_CLOSE_PASS'
+  /bin/busybox grep -q 'LOCK GATED receipt delivered; channel closing' /run/arcum/daemon.log || { echo 'FAIL CP103 final GATED receipt delivery missing'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q 'retiring self after LOCK group revoke' /run/arcum/daemon.log || { echo 'FAIL CP103 broker self-retirement missing after half-close'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
+  /bin/busybox grep -q '^state=GATED$' /run/arcum/state || { echo 'FAIL CP103 GATED state missing after half-close'; /bin/busybox cat /run/arcum/state; poweroff -f; }
+  /bin/busybox grep -q '^key_held=0$' /run/arcum/state || { echo 'FAIL CP103 key wipe missing after half-close'; /bin/busybox cat /run/arcum/state; poweroff -f; }
+  BROKER_STATUS=0
+  if wait "$BPID"; then BROKER_STATUS=0; else BROKER_STATUS=$?; fi
+  [ "$BROKER_STATUS" -eq 0 ] || { echo "FAIL CP103 broker exit after half-close status=$BROKER_STATUS"; /bin/busybox cat /run/arcum/daemon.log; poweroff -f; }
 elif [ -f /e2e-lock-drop-receipt ]; then
   /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-lock-drop-receipt --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
     echo 'FAIL owner did not send LOCK and abandon GATED receipt'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
@@ -816,6 +860,20 @@ INIT
       tail -180 "$work/serial.log" >&2
       exit 1
     }
+  fi
+  if [ "$lock_half_close" = "1" ]; then
+    marker=ZH103_LOCK_WRITE_HALF_CLOSE_PASS
+    grep -q 'PASS owner sent LOCK and FIN-half-closed its write side' "$work/serial.log" || { echo "FAIL CP103 FIN marker missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'PASS owner received final GATED receipt after write-side FIN' "$work/serial.log" || { echo "FAIL CP103 final receipt missing after FIN run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'PASS broker closed channel after one GATED receipt; owner observed EOF' "$work/serial.log" || { echo "FAIL CP103 broker EOF after GATED missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'LOCK GATED receipt delivered; channel closing' "$work/serial.log" || { echo "FAIL CP103 broker final-frame audit missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+  fi
+  if [ "$lock_reset_receipt" = "1" ]; then
+    marker=ZH104_LOCK_RECEIPT_PEER_RST_PASS
+    grep -q 'PASS owner sent LOCK then abortively reset the socket before GATED receipt attempt' "$work/serial.log" || { echo "FAIL CP104 owner RST marker missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'CP104 owner abortively closed the LOCK channel before GATED receipt attempt' "$work/serial.log" || { echo "FAIL CP104 broker RST barrier missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -Eq 'LOCK GATED receipt delivery failed after peer reset; continuing revoke errno=[1-9][0-9]*' "$work/serial.log" || { echo "FAIL CP104 peer-reset send failure missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'retiring self after LOCK group revoke' "$work/serial.log" || { echo "FAIL CP104 broker self-retirement missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
   fi
   if [ "$lock_partial_receipt" = "1" ]; then
     marker=ZH096_LOCK_RECEIPT_PREFIX_TEARDOWN_PASS

@@ -1404,8 +1404,8 @@ for required in (
         raise SystemExit(f"FAIL CP084 production guest mode is incomplete: {required}")
 if 'case "$lock_drop_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP084 selector lacks strict boolean validation")
-if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; }' not in runner:
-    raise SystemExit("FAIL CP084 must remain isolated from recovery/Guardian-loss modes")
+if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ]; }' not in runner:
+    raise SystemExit("FAIL CP084/CP103/CP104 LOCK transport modes must remain isolated from recovery/Guardian-loss modes")
 
 # CP085: the injected partial encrypted GATED frame is test-only, uses the
 # normal channel sealer and leaves the strict owner frame receiver to reject it.
@@ -1477,7 +1477,7 @@ for required in (
         raise SystemExit(f"FAIL CP085 production guest runner mode missing {required}")
 if 'case "$lock_partial_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP085 selector lacks strict boolean validation")
-if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))" not in runner:
+if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_reset_receipt + lock_half_close + lock_partial_receipt + lock_pipeline))" not in runner:
     raise SystemExit("FAIL CP085 receipt test modes are not mutually exclusive")
 if '[ "$lock_partial_receipt" = "1" ];' not in runner:
     raise SystemExit("FAIL CP085 partial receipt scenario is not constrained to the fresh normal-Guardian guest")
@@ -1587,7 +1587,7 @@ for required in (
         raise SystemExit(f"FAIL CP086 runner pipeline acceptance check missing {required}")
 if 'case "$lock_pipeline" in 0|1' not in runner:
     raise SystemExit("FAIL CP086 pipeline selector lacks strict boolean validation")
-if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))" not in runner:
+if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_reset_receipt + lock_half_close + lock_partial_receipt + lock_pipeline))" not in runner:
     raise SystemExit("FAIL CP086 selector is not mutually exclusive with previous LOCK modes")
 
 print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody")
@@ -1884,3 +1884,40 @@ if "bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revo
         "arcum-guardian-standby: failover revoke complete matched=66 signaled=66 failed=0" not in x86_runner:
     raise SystemExit("FAIL CP102 x86_64 runner does not enforce primary/standby failover counts")
 print("PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers")
+
+
+# CP103/CP104: exercise FIN half-close and abortive RST on the real
+# authenticated AF_UNIX owner LOCK path; broker must preserve GATED/wipe and
+# complete group/session teardown whether the final receipt is delivered or lost.
+for required in (
+    "--e2e-lock-half-close",
+    "--e2e-lock-reset-receipt",
+    "shutdown(fd, SHUT_WR)",
+    "arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp",
+    "struct linger reset = {.l_onoff = 1, .l_linger = 0}",
+    "const char released = 'R'",
+    "ZH103_LOCK_WRITE_HALF_CLOSE_PASS",
+    "ZH104_LOCK_RECEIPT_PEER_RST_PASS",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL CP103/CP104 owner transport contract missing {required}")
+for required in (
+    "marker != 'D' && marker != 'R'",
+    "g_e2e_peer_reset = 1",
+    "CP104 owner abortively closed the LOCK channel before GATED receipt attempt",
+    "LOCK GATED receipt delivery failed after peer reset; continuing revoke errno=%d",
+    "LOCK GATED receipt delivery failed after peer disconnect; continuing revoke errno=%d",
+):
+    if required not in broker:
+        raise SystemExit(f"FAIL CP103/CP104 broker transport contract missing {required}")
+for required in (
+    "E2E_LOCK_RESET_RECEIPT",
+    "E2E_LOCK_HALF_CLOSE",
+    "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_reset_receipt + lock_half_close + lock_partial_receipt + lock_pipeline))",
+    "ZH103_LOCK_WRITE_HALF_CLOSE_PASS",
+    "ZH104_LOCK_RECEIPT_PEER_RST_PASS",
+    "errno=[1-9][0-9]*",
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP103/CP104 host runner contract missing {required}")
+print("PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner")

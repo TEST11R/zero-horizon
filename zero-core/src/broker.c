@@ -81,6 +81,7 @@ static int g_recovery_owner_proof_required;
  * availability. All in-guest security primitives remain hard requirements. */
 static int g_e2e_production_test;
 static int g_e2e_partial_receipt_injected;
+static int g_e2e_peer_reset;
 static int e2e_dual_guardian_loss_enabled(void) {
     const char *value = getenv("ARCUM_E2E_DUAL_GUARDIAN_LOSS");
     return value && strcmp(value, "1") == 0;
@@ -98,11 +99,15 @@ static int e2e_wait_for_lock_receipt_disconnect(void) {
     do { n = read(fd, &marker, 1); } while (n < 0 && errno == EINTR);
     int saved = errno;
     close(fd);
-    if (n != 1 || marker != 'D') {
+    if (n != 1 || (marker != 'D' && marker != 'R')) {
         errno = n < 0 ? saved : EPROTO;
         return -1;
     }
-    fprintf(stderr, "arcum-broker: CP084 owner disconnected before GATED receipt attempt\n");
+    if (marker == 'R') {
+        g_e2e_peer_reset = 1;
+        fprintf(stderr, "arcum-broker: CP104 owner abortively closed the LOCK channel before GATED receipt attempt\n");
+    } else
+        fprintf(stderr, "arcum-broker: CP084 owner disconnected before GATED receipt attempt\n");
     return 0;
 }
 
@@ -1518,14 +1523,21 @@ static void serve_production(int cfd) {
 #endif
             if (!ch->initialized ||
                 reply_send(cfd, "OK state=GATED\n") != 0) {
+                int receipt_errno = errno;
 #ifdef ARCUM_TEST_HOOKS
                 if (g_e2e_partial_receipt_injected)
                     fprintf(stderr,
-                            "arcum-broker: LOCK GATED receipt delivery failed after partial frame; continuing revoke\n");
+                            "arcum-broker: LOCK GATED receipt delivery failed after partial frame; continuing revoke errno=%d\n",
+                            receipt_errno);
+                else if (g_e2e_peer_reset)
+                    fprintf(stderr,
+                            "arcum-broker: LOCK GATED receipt delivery failed after peer reset; continuing revoke errno=%d\n",
+                            receipt_errno);
                 else
 #endif
                     fprintf(stderr,
-                            "arcum-broker: LOCK GATED receipt delivery failed after peer disconnect; continuing revoke\n");
+                            "arcum-broker: LOCK GATED receipt delivery failed after peer disconnect; continuing revoke errno=%d\n",
+                            receipt_errno);
                 fflush(stderr);
                 break;
             }

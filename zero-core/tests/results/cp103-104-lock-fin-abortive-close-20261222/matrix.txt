@@ -1,0 +1,6 @@
+AArch64 Oracle 7.0.0-1017 guest, QEMU TCG.
+CP103: E2E_LOCK_HALF_CLOSE=1 E2E_RUNS=3
+  Owner sends encrypted LOCK; shutdown(SHUT_WR); receives exact GATED receipt; raw recv then observes EOF.
+CP104: E2E_LOCK_RESET_RECEIPT=1 E2E_RUNS=3
+  Owner sends encrypted LOCK; pre-receipt FIFO gate; SO_LINGER={1,0}; abortive AF_UNIX close; broker send fails EPIPE errno=32; common teardown completes.
+Combined: six fresh guest boots, 3/3 per scenario.

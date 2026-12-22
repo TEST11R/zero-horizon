@@ -22,6 +22,8 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
 static int g_e2e_roundtrip;
 static int g_e2e_lock_after_roundtrip;
 static int g_e2e_lock_drop_receipt;
+static int g_e2e_lock_reset_receipt;
+static int g_e2e_lock_half_close;
 static int g_e2e_lock_partial_receipt;
 static int g_e2e_lock_pipeline;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
@@ -483,6 +485,83 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         arcum_cleanse(resp, sizeof resp);
         puts("PASS owner rejected truncated authenticated GATED receipt and destroyed channel state");
         puts("ZH085_LOCK_RECEIPT_PARTIAL_PASS");
+    } else if (g_e2e_lock_reset_receipt) {
+        static const uint8_t lock_command[] = "LOCK";
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: unable to send LOCK before reset test\n");
+            goto done;
+        }
+        int gatefd = open("/run/arcum/lock-receipt-gate",
+                          O_WRONLY | O_CLOEXEC);
+        if (gatefd < 0) {
+            perror("auth-unlock: open CP103 reset receipt gate");
+            goto done;
+        }
+        /* FIFO open is the rendezvous with the broker immediately before
+         * reply_send. SO_LINGER=0 makes close abortive, producing RST on the
+         * stream rather than a graceful FIN. */
+        struct linger reset = {.l_onoff = 1, .l_linger = 0};
+        if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset) != 0) {
+            perror("auth-unlock: set abortive SO_LINGER");
+            close(gatefd);
+            goto done;
+        }
+        if (close(fd) != 0) {
+            fd = -1;
+            perror("auth-unlock: abortive close after LOCK");
+            close(gatefd);
+            goto done;
+        }
+        fd = -1;
+        arcum_channel_clear(&ch);
+        const char released = 'R';
+        ssize_t gate_n;
+        do { gate_n = write(gatefd, &released, 1); }
+        while (gate_n < 0 && errno == EINTR);
+        int gate_errno = errno;
+        close(gatefd);
+        if (gate_n != 1) {
+            errno = gate_errno;
+            perror("auth-unlock: release CP103 RST gate");
+            goto done;
+        }
+        puts("PASS owner sent LOCK then abortively reset the socket before GATED receipt attempt");
+        puts("ZH104_LOCK_RECEIPT_PEER_RST_PASS");
+    } else if (g_e2e_lock_half_close) {
+        static const uint8_t lock_command[] = "LOCK";
+        static const char gated_reply[] = "OK state=GATED\n";
+        char trailing = 0;
+        size_t gated_len = 0;
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0 ||
+            shutdown(fd, SHUT_WR) != 0) {
+            perror("auth-unlock: send LOCK and half-close write side");
+            goto done;
+        }
+        puts("PASS owner sent LOCK and FIN-half-closed its write side");
+        if (arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                sizeof resp - 1u, &gated_len) != 0 ||
+            gated_len != sizeof gated_reply - 1u ||
+            memcmp(resp, gated_reply, sizeof gated_reply - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: half-closed owner did not receive exact GATED receipt\n");
+            goto done;
+        }
+        puts("PASS owner received final GATED receipt after write-side FIN");
+        ssize_t trailing_n;
+        do { trailing_n = recv(fd, &trailing, 1, 0); }
+        while (trailing_n < 0 && errno == EINTR);
+        if (trailing_n != 0) {
+            fprintf(stderr, "auth-unlock: expected EOF immediately after final GATED frame, recv=%zd errno=%d\n",
+                    trailing_n, errno);
+            goto done;
+        }
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        arcum_cleanse(resp, sizeof resp);
+        puts("PASS broker closed channel after one GATED receipt; owner observed EOF");
+        puts("ZH103_LOCK_WRITE_HALF_CLOSE_PASS");
     } else if (g_e2e_lock_drop_receipt) {
         static const uint8_t lock_command[] = "LOCK";
         if (arcum_channel_socket_send(fd, &ch, lock_command,
@@ -757,6 +836,10 @@ int main(int argc, char **argv) {
             g_e2e_lock_after_roundtrip = 1;
         else if (strcmp(argv[i], "--e2e-lock-drop-receipt") == 0)
             g_e2e_lock_drop_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-reset-receipt") == 0)
+            g_e2e_lock_reset_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-half-close") == 0)
+            g_e2e_lock_half_close = 1;
         else if (strcmp(argv[i], "--e2e-lock-partial-receipt") == 0)
             g_e2e_lock_partial_receipt = 1;
         else if (strcmp(argv[i], "--e2e-lock-pipeline") == 0)

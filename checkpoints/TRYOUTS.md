@@ -1177,3 +1177,15 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for this bounded full-capacity primary-crash/standby-takeover scenario on both QEMU TCG guest architectures.
 - **Does not prove:** every possible BPF iterator/delete interleaving, complete task lifecycle race space, native hardware/KVM, physical power-loss, provider-root anti-rollback or independent kernel/BPF/LSM review.
 - **Evidence:** `zero-core/tests/results/cp102-full-capacity-inflight-primary-failover-20261222/`.
+
+
+## ZH-T087 — CP103/CP104 LOCK receipt FIN half-close and abortive AF_UNIX close (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 kernel under QEMU TCG; actual test broker and signed owner over AF_UNIX streams.
+- **CP103 method:** complete owner authentication and same-channel I/O; send encrypted LOCK; call `shutdown(fd, SHUT_WR)` while retaining the read side; receive and validate exact encrypted `OK state=GATED\n`; require raw receive to return EOF after the single receipt.
+- **CP103 observed:** 3/3 fresh guest boots pass. Every log records FIN, exact GATED receipt, EOF, owner-session revocation, group revoke/self-retirement, `state=GATED` and `key_held=0`.
+- **CP104 method:** send encrypted LOCK; synchronize at the broker FIFO barrier after key wipe/GATED persistence but before final receipt send; set `SO_LINGER={1,0}` and close the AF_UNIX stream; release broker barrier; require send failure and full common teardown.
+- **CP104 observed:** 3/3 fresh guest boots pass. With the final audit label, each broker records the CP104 peer-abort marker, receipt send failure with `EPIPE` (`errno=32`), owner-session revocation, protected-group teardown/self-retirement, `state=GATED`, and `key_held=0`; broker exits successfully.
+- **Verdict:** PASS for these two specific AF_UNIX transport cases. This is not TCP FIN or TCP RST qualification.
+- **Does not prove:** arbitrary send-buffer backpressure/flush acknowledgment, TCP reset semantics, multiple concurrent authenticated connections, reconnect/replay, all journal crash boundaries, hardware power-loss, anti-rollback or independent security review.
+- **Evidence:** `zero-core/tests/results/cp103-104-lock-fin-abortive-close-20261222/`.
