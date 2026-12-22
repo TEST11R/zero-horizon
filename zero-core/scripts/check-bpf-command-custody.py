@@ -1611,4 +1611,49 @@ if "stale-bpf-pin-recovery) marker=ZH087_STALE_BPF_PIN_RECOVERY_DENIED_PASS" not
 if "stale-bpf-pin-recovery" not in admission_runner or "stale-bpf-pin-recovery" not in admission_runner[admission_runner.find("modes="):]:
     raise SystemExit("FAIL CP087 mode is not included in the production guest matrix")
 
+
+# CP091: progress state is slot-scoped, so task_alloc must clear it for the
+# exact newly reserved slot before the child is created. Failure must deny
+# task creation; doing this from sched_process_fork is too late to deny.
+alloc_start = seal.find("static int build_task_alloc_prog(")
+alloc_end = seal.find("\n/* Bounded protected-group discovery", alloc_start)
+if alloc_start < 0 or alloc_end < 0:
+    raise SystemExit("FAIL CP091 task_alloc builder range missing")
+alloc_body = seal[alloc_start:alloc_end]
+if "int progress_fd" not in alloc_body:
+    raise SystemExit("FAIL CP091 task_alloc does not receive the reaper progress map")
+slot_publish = alloc_body.find('EMIT(I_STX_W(R10, R0, -76))')
+progress_reset = alloc_body.find("I_LD_MAP_FD_LO(R1, progress_fd)", slot_publish)
+admission_reserve = alloc_body.find("/* Atomically reserve an in-flight admission", slot_publish)
+if slot_publish < 0 or progress_reset < 0 or admission_reserve < 0 or not (
+    slot_publish < progress_reset < admission_reserve
+):
+    raise SystemExit("FAIL CP091 progress reset is not between exact slot reservation and admission publication")
+progress_block = alloc_body[progress_reset:admission_reserve]
+for required in (
+    "I_ADD64_IMM(R2, -76)",
+    "I_CALL(BPF_FUNC_map_lookup_elem)",
+    "DENY_JUMP(I_JEQ_IMM(R0, 0, 0))",
+    "I_MOV32_IMM(R1, 0)",
+    "I_STX_W(R0, R1, 0)",
+    "I_CALL(BPF_FUNC_get_current_task_btf)",
+    "I_LD_MAP_FD_LO(R1, task_map_fd)",
+    "I_CALL(BPF_FUNC_task_storage_get)",
+    "EMIT(I_MOV64_REG(R6, R0))",
+):
+    if required not in progress_block:
+        raise SystemExit(f"FAIL CP091 task_alloc progress reset block missing {required}")
+if "g_task_reap_progress_fd," not in seal[seal.find("int task_alloc_n = build_task_alloc_prog"):seal.find("int task_alloc_prog = bpf_prog_load_lsm_flags")]:
+    raise SystemExit("FAIL CP091 production task_alloc does not receive progress map fd")
+if "CP091_PRESEED_NEXT_SLOT_ACCEPTED" not in guest or \
+   "arcum_seal_test_set_reaper_progress(" not in guest or \
+   "CP067_REAP_PROGRESS_ACCEPTED" not in guest or \
+   "fresh_progress != CP067_REAP_PROGRESS_UNTOUCHED" not in guest or \
+   "ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS" not in guest:
+    raise SystemExit("FAIL CP091 guest does not seed ACCEPTED, require reset, and verify Guardian teardown")
+if "guardian-primary-crash-progress-reset) marker=ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS" not in admission_runner:
+    raise SystemExit("FAIL CP091 production guest runner missing the new workload progress reset mode")
+
+print("PASS CP091 task_alloc resets reused slot progress before child creation; stale ACCEPTED workload is tested through standby Guardian teardown")
+
 print("PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial")

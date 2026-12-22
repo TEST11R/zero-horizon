@@ -547,11 +547,13 @@ static int test_shutdown_before_release_aborts_gate(void) {
     return 0;
 }
 
-static int orphan_manager_mode(const char *pidfile, const char *marker) {
+static int orphan_manager_mode(const char *pidfile, const char *marker,
+                                const char *releasefile) {
     struct zp_group group;
     struct zp_process_ref ref;
     struct cb_state cb = {0};
     FILE *fp;
+    int elapsed;
     if (zp_group_init(&group, 2999) != 0) return 41;
     if (spawn_worker(&group, 1, marker, ZP_ROLE_MINI_HORIZON, &ref) != 0) return 42;
     if (zp_group_freeze(&group, enroll_cb, arm_cb, &cb) != 0) return 43;
@@ -561,8 +563,14 @@ static int orphan_manager_mode(const char *pidfile, const char *marker) {
     if (!fp) return 46;
     fprintf(fp, "%ld\n", (long)ref.pid);
     fclose(fp);
-    /* Simulate supervisor crash after workload exec: deliberately skip
-     * destroy/abort and exit without orderly group shutdown. */
+    /* Let the observer open a pidfd while the worker is alive. */
+    for (elapsed = 0; elapsed < 3000; elapsed += 5) {
+        if (access(releasefile, F_OK) == 0) break;
+        if (errno != ENOENT) return 47;
+        usleep(5000);
+    }
+    if (elapsed >= 3000) return 48;
+    /* Simulate abrupt supervisor death without orderly group cleanup. */
     _exit(0);
 }
 
@@ -618,24 +626,27 @@ static int test_active_group_abort_and_generation_restart(void) {
 }
 
 static int test_supervisor_death_kills_held_child(void) {
-    char pidfile[256], marker[256], text[64];
+    char pidfile[256], marker[256], releasefile[256], text[64];
     pid_t manager;
     FILE *fp;
     long worker_pid = -1;
-    int status, pidfd, rc;
+    int status, pidfd, rc, release_fd;
     struct pollfd pfd;
 
     CHECK(make_path(pidfile, sizeof(pidfile), "orphan-worker.pid") == 0, "pid path");
     CHECK(make_path(marker, sizeof(marker), "orphan-worker.marker") == 0, "marker path");
+    CHECK(make_path(releasefile, sizeof(releasefile), "orphan-manager-release") == 0,
+          "release path");
     manager = fork();
     CHECK(manager >= 0, "fork manager fixture");
     if (manager == 0) {
         execl(self_executable, self_executable, "--zp-orphan-manager",
-              pidfile, marker, (char *)NULL);
+              pidfile, marker, releasefile, (char *)NULL);
         _exit(127);
     }
-    CHECK(reap(manager, &status) == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
-          "manager fixture exits abruptly");
+    /* Manager publishes the child PID and waits; the child is still alive. */
+    for (int elapsed = 0; elapsed < 3000 && access(pidfile, F_OK) != 0; elapsed += 5)
+        usleep(5000);
     fp = fopen(pidfile, "r");
     CHECK(fp != NULL, "read worker pid");
     CHECK(fgets(text, sizeof(text), fp) != NULL, "read pid text");
@@ -647,7 +658,12 @@ static int test_supervisor_death_kills_held_child(void) {
 #else
     pidfd = -1; errno = ENOSYS;
 #endif
-    CHECK(pidfd >= 0, "open pidfd for observed child");
+    CHECK(pidfd >= 0, "open pidfd for observed child before supervisor crash");
+    release_fd = open(releasefile, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(release_fd >= 0, "release manager crash barrier");
+    close(release_fd);
+    CHECK(reap(manager, &status) == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "manager fixture exits abruptly without orderly shutdown");
     pfd.fd = pidfd; pfd.events = POLLIN | POLLHUP; pfd.revents = 0;
     do { rc = poll(&pfd, 1, 3000); } while (rc < 0 && errno == EINTR);
     close(pidfd);
@@ -668,8 +684,8 @@ int main(int argc, char **argv) {
     self_executable[n] = '\0';
     if (argc == 4 && strcmp(argv[1], "--zp-worker") == 0)
         return worker_mode(argv[2], argv[3]);
-    if (argc == 4 && strcmp(argv[1], "--zp-orphan-manager") == 0)
-        return orphan_manager_mode(argv[2], argv[3]);
+    if (argc == 5 && strcmp(argv[1], "--zp-orphan-manager") == 0)
+        return orphan_manager_mode(argv[2], argv[3], argv[4]);
     if (!mkdtemp(temp_directory)) { perror("mkdtemp"); return 1; }
 
     if (test_two_phase_group_commit() != 0 ||

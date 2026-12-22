@@ -3438,11 +3438,13 @@ done:
 
 
 #define GUARDIAN_WIRE_MAGIC UINT32_C(0x5a475731)
+#define CP067_REAP_PROGRESS_UNTOUCHED 0U
 #define CP067_REAP_PROGRESS_INFLIGHT 1U
 #define CP067_REAP_PROGRESS_ACCEPTED 2U
 #define CP067_REAP_TEST_TARGET_EXITING 4U
 #define CP073_REAP_TEST_HOLD 8U
 #define CP073_REAP_PROGRESS_INFLIGHT_HOLD 5U
+#define CP091_PRESEED_NEXT_SLOT_ACCEPTED (1U << 8)
 struct guardian_wire_message {
     uint32_t magic;
     uint32_t status;
@@ -3991,6 +3993,8 @@ struct guardian_failover_result {
 
 static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_state,
                                                         int guardian_crash_mode) {
+    int preseed_next_slot_accepted =
+        (seed_progress_state & CP091_PRESEED_NEXT_SLOT_ACCEPTED) != 0;
     uint32_t progress_seed_state = seed_progress_state & 3U;
     if (seed_progress_state & CP073_REAP_TEST_HOLD)
         progress_seed_state = CP073_REAP_PROGRESS_INFLIGHT_HOLD;
@@ -4020,6 +4024,12 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
         if (arcum_seal_selfcheck() != 0 || arcum_seal_init() != 0 ||
             pipe(gate) != 0 || pipe(ready) != 0) {
             perror("CP066 init/pipes");
+            goto fail;
+        }
+        if (preseed_next_slot_accepted &&
+            arcum_seal_test_set_reaper_progress(
+                63U, CP067_REAP_PROGRESS_ACCEPTED) != 0) {
+            perror("CP091 preseed next workload slot as ACCEPTED");
             goto fail;
         }
         supervisor = fork();
@@ -4125,6 +4135,39 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
         if (n != (ssize_t)sizeof workload || workload <= 0) {
             fprintf(stderr, "CP066 workload startup failed errno=%d\n", errno);
             goto fail;
+        }
+        if (preseed_next_slot_accepted) {
+            uint32_t fresh_slot = UINT32_MAX;
+            uint32_t fresh_progress = UINT32_MAX;
+            uint32_t snapshot_pids[128] = {0}, snapshot_roles[128] = {0};
+            uint64_t admission_after_fork = UINT64_MAX;
+            int snapshot_count = arcum_seal_test_inventory_snapshot(
+                snapshot_pids, snapshot_roles, 128);
+            int found_slot = arcum_seal_test_find_inventory_slot(
+                (uint32_t)workload, &fresh_slot);
+            int progress_rc = arcum_seal_test_get_reaper_progress(
+                63U, &fresh_progress);
+            int admission_rc = arcum_seal_test_read_admission_state(
+                &admission_after_fork);
+            if (snapshot_count != 128 || found_slot != 0 || fresh_slot != 63U ||
+                progress_rc != 0 ||
+                fresh_progress != CP067_REAP_PROGRESS_UNTOUCHED ||
+                admission_rc != 0 || admission_after_fork != 0) {
+                fprintf(stderr,
+                        "FAIL CP091 new workload publication diagnostics pid=%d found=%d slot=%u progress_rc=%d progress=%u admission_rc=%d admission=%llu snapshot=%d errno=%d\\n",
+                        (int)workload, found_slot, fresh_slot, progress_rc,
+                        fresh_progress, admission_rc,
+                        (unsigned long long)admission_after_fork,
+                        snapshot_count, errno);
+                for (uint32_t i = 0; i < 128; i++) {
+                    if (snapshot_pids[i] || snapshot_roles[i])
+                        fprintf(stderr, "CP091_SLOT slot=%u pid=%u role=%u\\n",
+                                i, snapshot_pids[i], snapshot_roles[i]);
+                }
+                goto fail;
+            }
+            workload_slot = fresh_slot;
+            puts("PASS CP091 new workload publication reset the pre-seeded ACCEPTED slot to UNTOUCHED");
         }
         if (progress_seed_state != 0) {
             if (target_exiting) {
@@ -4520,6 +4563,10 @@ fail:
             fprintf(stderr, "FAIL CP066 workload not reaped status=%d\n", status);
             return 1;
         }
+    }
+    if (preseed_next_slot_accepted) {
+        puts("PASS CP091 standby Guardian reaped new workload admitted into the previously ACCEPTED slot");
+        puts("ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS");
     }
     if (guardian_crash_mode == 1)
         puts("PASS CP066 standby Guardian detected primary pidfd death and reaped both protected members");
@@ -5166,6 +5213,9 @@ int main(int argc, char **argv) {
         return map_fd_custody_guest_test();
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-after-signal") == 0)
         return guardian_primary_crash_failover_guest_test(1U | CP073_REAP_TEST_HOLD, 3);
+    if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-progress-reset") == 0)
+        return guardian_primary_crash_failover_guest_test(
+            CP091_PRESEED_NEXT_SLOT_ACCEPTED, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-primary-crash-failover") == 0)
         return guardian_primary_crash_failover_guest_test(0, 1);
     if (argc > 1 && strcmp(argv[1], "--guardian-both-crash-expiry-failclosed") == 0)

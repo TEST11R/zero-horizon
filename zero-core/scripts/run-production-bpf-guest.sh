@@ -47,6 +47,7 @@ for mode in $modes; do
         guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS ;;
         guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS ;;
         guardian-primary-crash-after-signal) marker=ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS ;;
+        guardian-primary-crash-progress-reset) marker=ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS ;;
         guardian-standby-crash-primary-active) marker=ZH068_PRIMARY_SURVIVED_STANDBY_CRASH_PASS ;;
         guardian-both-crash-expiry-failclosed) marker=ZH069_DUAL_GUARDIAN_LOSS_LEASE_FAIL_CLOSED_PASS ;;
         bounded-index-probe) marker=ZH059_BOUNDED_MAP_ITERATOR_KFUNC_PASS ;;

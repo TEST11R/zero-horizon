@@ -1595,9 +1595,9 @@ done:
 static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
                                  int task_map_fd, int group_map_fd,
                                  int admission_state_fd, int admission_pending_fd,
-                                 int admission_usercopy_fd) {
+                                 int progress_fd, int admission_usercopy_fd) {
     int n = 0;
-    int deny_jumps[24], deny_n = 0;
+    int deny_jumps[48], deny_n = 0;
     int zero_jumps[8], zero_n = 0;
     int child_jumps[8], child_n = 0;
     int admission_jumps[8], admission_n = 0;
@@ -1607,7 +1607,7 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     int usercopy_cleanup_jump = -1, usercopy_cleanup_delete_fail_jump = -1;
     int usercopy_fail_label = -1;
 #define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
-#define DENY_JUMP(x) do { if (deny_n >= 24) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
+#define DENY_JUMP(x) do { if (deny_n >= 48) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
 #define ZERO_JUMP(x) do { if (zero_n >= 8) { errno=E2BIG; return -1; } zero_jumps[zero_n++]=n; EMIT(x); } while (0)
 #define CHILD_JUMP(x) do { if (child_n >= 8) { errno=E2BIG; return -1; } child_jumps[child_n++]=n; EMIT(x); } while (0)
 #define ADMISSION_JUMP(x) do { if (admission_n >= 8) { errno=E2BIG; return -1; } admission_jumps[admission_n++]=n; EMIT(x); } while (0)
@@ -1713,6 +1713,30 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     EMIT(I_MOV64_REG(R0, R2));
     EMIT(I_ADD64_IMM(R0, -1));
     EMIT(I_STX_W(R10, R0, -76));                    /* inventory slot 0..63 */
+
+    /* Reaper progress is keyed by inventory slot. A new admission must not
+     * inherit stale ACCEPTED state from an earlier use/recovery generation.
+     * Reset while still in the sleepable task_alloc hook, before the child is
+     * created. A missing progress entry denies the fork before publication. */
+    EMIT(I_LD_MAP_FD_LO(R1, progress_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -76));                     /* exact reserved slot */
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_MOV32_IMM(R1, 0));
+    EMIT(I_STX_W(R0, R1, 0));                       /* UNTOUCHED */
+
+    /* Refresh parent TASK_STORAGE after the progress lookup helper. */
+    EMIT(I_CALL(BPF_FUNC_get_current_task_btf));
+    EMIT(I_MOV64_REG(R2, R0));
+    EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_IMM(R3, 0));
+    EMIT(I_MOV64_IMM(R4, 0));
+    EMIT(I_CALL(BPF_FUNC_task_storage_get));
+    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
+    EMIT(I_MOV64_REG(R6, R0));
 
     /* Atomically reserve an in-flight admission unless CLOSED is already set.
      * Bit 0 is CLOSED; each pending fork contributes 2 to the same 64-bit word. */
@@ -3919,12 +3943,13 @@ int arcum_seal_init(void) {
     /* Sleepable task_alloc hook atomically consumes shared group capacity and
      * records a pending task_struct until a completion hook releases it. */
     {
-        struct bpf_raw_insn task_alloc_insns[320];
-        int task_alloc_n = build_task_alloc_prog(task_alloc_insns, 320,
+        struct bpf_raw_insn task_alloc_insns[384];
+        int task_alloc_n = build_task_alloc_prog(task_alloc_insns, 384,
                                                   g_task_storage_fd,
                                                   g_group_budget_fd,
                                                   g_task_admission_state_fd,
                                                   g_task_admission_pending_fd,
+                                                  g_task_reap_progress_fd,
                                                   g_task_admission_usercopy_fd);
         if (task_alloc_n < 0) return -1;
         int task_alloc_prog = bpf_prog_load_lsm_flags(task_alloc_insns,
@@ -6639,10 +6664,10 @@ static int bprm_exec_jumps_valid(const struct bpf_raw_insn *ins, int n) {
 }
 
 int arcum_seal_selfcheck(void) {
-    struct bpf_raw_insn ins[320];
+    struct bpf_raw_insn ins[384];
     int np = build_ptrace_prog(ins, 48, 3, 4, 5, 7, 64);
     int jumps_ptrace = np > 0 && task_guard_jumps_valid(ins, np) == 0;
-    int task_alloc_n = build_task_alloc_prog(ins, 320, 7, 8, 9, 10, -1);
+    int task_alloc_n = build_task_alloc_prog(ins, 384, 7, 8, 9, 10, 11, -1);
     int task_alloc_ok = task_alloc_n > 0;
     struct bpf_raw_insn completion_ins[256];
     int task_free_n = build_task_admission_complete_prog(
