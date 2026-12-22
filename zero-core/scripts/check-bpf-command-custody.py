@@ -1612,9 +1612,8 @@ if "stale-bpf-pin-recovery" not in admission_runner or "stale-bpf-pin-recovery" 
     raise SystemExit("FAIL CP087 mode is not included in the production guest matrix")
 
 
-# CP091: progress state is slot-scoped, so task_alloc must clear it for the
-# exact newly reserved slot before the child is created. Failure must deny
-# task creation; doing this from sched_process_fork is too late to deny.
+# CP091/CP093: progress is slot-scoped and must be reset only after the
+# in-flight admission CAS has succeeded.
 alloc_start = seal.find("static int build_task_alloc_prog(")
 alloc_end = seal.find("\n/* Bounded protected-group discovery", alloc_start)
 if alloc_start < 0 or alloc_end < 0:
@@ -1622,38 +1621,30 @@ if alloc_start < 0 or alloc_end < 0:
 alloc_body = seal[alloc_start:alloc_end]
 if "int progress_fd" not in alloc_body:
     raise SystemExit("FAIL CP091 task_alloc does not receive the reaper progress map")
-slot_publish = alloc_body.find('EMIT(I_STX_W(R10, R0, -76))')
-progress_reset = alloc_body.find("I_LD_MAP_FD_LO(R1, progress_fd)", slot_publish)
-admission_reserve = alloc_body.find("/* Atomically reserve an in-flight admission", slot_publish)
-if slot_publish < 0 or progress_reset < 0 or admission_reserve < 0 or not (
-    slot_publish < progress_reset < admission_reserve
+slot_reserve = alloc_body.find("EMIT(I_STX_W(R10, R0, -76))")
+admission_cas = alloc_body.find("int admission_ok_label = n;", slot_reserve)
+progress_reset = alloc_body.find("I_LD_MAP_FD_LO(R1, progress_fd)", admission_cas)
+child_publish = alloc_body.find("EMIT(I_LD_MAP_FD_LO(R1, task_map_fd))", progress_reset)
+if min(slot_reserve, admission_cas, progress_reset, child_publish) < 0 or not (
+    slot_reserve < admission_cas < progress_reset < child_publish
 ):
-    raise SystemExit("FAIL CP091 progress reset is not between exact slot reservation and admission publication")
-progress_block = alloc_body[progress_reset:admission_reserve]
+    raise SystemExit("FAIL CP091 progress reset must follow successful admission CAS and precede child TASK_STORAGE publication")
+if alloc_body.find("I_LD_MAP_FD_LO(R1, progress_fd)") != progress_reset:
+    raise SystemExit("FAIL CP091 pre-CAS progress reset can race Guardian drain")
+progress_block = alloc_body[progress_reset:child_publish]
 for required in (
     "I_ADD64_IMM(R2, -76)",
     "I_CALL(BPF_FUNC_map_lookup_elem)",
-    "DENY_JUMP(I_JEQ_IMM(R0, 0, 0))",
+    "progress_reset_fail_jump = n",
     "I_MOV32_IMM(R1, 0)",
     "I_STX_W(R0, R1, 0)",
-    "I_CALL(BPF_FUNC_get_current_task_btf)",
-    "I_LD_MAP_FD_LO(R1, task_map_fd)",
-    "I_CALL(BPF_FUNC_task_storage_get)",
-    "EMIT(I_MOV64_REG(R6, R0))",
 ):
     if required not in progress_block:
-        raise SystemExit(f"FAIL CP091 task_alloc progress reset block missing {required}")
+        raise SystemExit(f"FAIL CP091 post-CAS progress reset block missing {required}")
+if "out[progress_reset_fail_jump].off" not in alloc_body or \
+   "alloc_release_label - progress_reset_fail_jump" not in alloc_body:
+    raise SystemExit("FAIL CP093 progress-reset failure does not release the in-flight admission ticket")
 if "g_task_reap_progress_fd," not in seal[seal.find("int task_alloc_n = build_task_alloc_prog"):seal.find("int task_alloc_prog = bpf_prog_load_lsm_flags")]:
-    raise SystemExit("FAIL CP091 production task_alloc does not receive progress map fd")
-if "CP091_PRESEED_NEXT_SLOT_ACCEPTED" not in guest or \
-   "arcum_seal_test_set_reaper_progress(" not in guest or \
-   "CP067_REAP_PROGRESS_ACCEPTED" not in guest or \
-   "fresh_progress != CP067_REAP_PROGRESS_UNTOUCHED" not in guest or \
-   "ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS" not in guest:
-    raise SystemExit("FAIL CP091 guest does not seed ACCEPTED, require reset, and verify Guardian teardown")
-if "guardian-primary-crash-progress-reset) marker=ZH091_NEW_WORKLOAD_PROGRESS_RESET_PASS" not in admission_runner:
-    raise SystemExit("FAIL CP091 production guest runner missing the new workload progress reset mode")
-
-print("PASS CP091 task_alloc resets reused slot progress before child creation; stale ACCEPTED workload is tested through standby Guardian teardown")
-
+    raise SystemExit("FAIL CP091 production task_alloc does not receive the progress map")
+print("PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket")
 print("PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial")

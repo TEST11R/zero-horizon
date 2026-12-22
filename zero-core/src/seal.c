@@ -1606,6 +1606,7 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     int usercopy_skip[2], usercopy_skip_n = 0, usercopy_fail_jump = -1;
     int usercopy_cleanup_jump = -1, usercopy_cleanup_delete_fail_jump = -1;
     int usercopy_fail_label = -1;
+    int progress_reset_fail_jump = -1;
 #define EMIT(...) do { if (n >= max) { errno=E2BIG; return -1; } out[n++]=__VA_ARGS__; } while (0)
 #define DENY_JUMP(x) do { if (deny_n >= 48) { errno=E2BIG; return -1; } deny_jumps[deny_n++]=n; EMIT(x); } while (0)
 #define ZERO_JUMP(x) do { if (zero_n >= 8) { errno=E2BIG; return -1; } zero_jumps[zero_n++]=n; EMIT(x); } while (0)
@@ -1714,30 +1715,6 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     EMIT(I_ADD64_IMM(R0, -1));
     EMIT(I_STX_W(R10, R0, -76));                    /* inventory slot 0..63 */
 
-    /* Reaper progress is keyed by inventory slot. A new admission must not
-     * inherit stale ACCEPTED state from an earlier use/recovery generation.
-     * Reset while still in the sleepable task_alloc hook, before the child is
-     * created. A missing progress entry denies the fork before publication. */
-    EMIT(I_LD_MAP_FD_LO(R1, progress_fd));
-    EMIT(I_LD_MAP_FD_HI());
-    EMIT(I_MOV64_REG(R2, R10));
-    EMIT(I_ADD64_IMM(R2, -76));                     /* exact reserved slot */
-    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
-    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
-    EMIT(I_MOV32_IMM(R1, 0));
-    EMIT(I_STX_W(R0, R1, 0));                       /* UNTOUCHED */
-
-    /* Refresh parent TASK_STORAGE after the progress lookup helper. */
-    EMIT(I_CALL(BPF_FUNC_get_current_task_btf));
-    EMIT(I_MOV64_REG(R2, R0));
-    EMIT(I_LD_MAP_FD_LO(R1, task_map_fd));
-    EMIT(I_LD_MAP_FD_HI());
-    EMIT(I_MOV64_IMM(R3, 0));
-    EMIT(I_MOV64_IMM(R4, 0));
-    EMIT(I_CALL(BPF_FUNC_task_storage_get));
-    DENY_JUMP(I_JEQ_IMM(R0, 0, 0));
-    EMIT(I_MOV64_REG(R6, R0));
-
     /* Atomically reserve an in-flight admission unless CLOSED is already set.
      * Bit 0 is CLOSED; each pending fork contributes 2 to the same 64-bit word. */
     EMIT(I_MOV32_IMM(R0, 0));
@@ -1763,6 +1740,19 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
     admission_retry_jump = n;
     EMIT(I_JA(0));                                     /* bounded contention -> deny */
     int admission_ok_label = n;
+
+    /* Reaper progress is slot-scoped. Reset it only after the in-flight
+     * admission CAS succeeds. The Guardian drain waits on this ticket, so it
+     * cannot run the kill pass concurrently with this map update. */
+    EMIT(I_LD_MAP_FD_LO(R1, progress_fd));
+    EMIT(I_LD_MAP_FD_HI());
+    EMIT(I_MOV64_REG(R2, R10));
+    EMIT(I_ADD64_IMM(R2, -76));                     /* exact reserved slot */
+    EMIT(I_CALL(BPF_FUNC_map_lookup_elem));
+    progress_reset_fail_jump = n;
+    EMIT(I_JEQ_IMM(R0, 0, 0));                      /* ticket released on failure */
+    EMIT(I_MOV32_IMM(R1, 0));
+    EMIT(I_STX_W(R0, R1, 0));                       /* UNTOUCHED */
 
     /* The count remains held until sched_process_fork publishes the child or
      * task_free handles a failed fork. This makes teardown wait out the gap. */
@@ -1890,6 +1880,9 @@ static int build_task_alloc_prog(struct bpf_raw_insn *out, int max,
         out[usercopy_skip[i]].off = (int16_t)(usercopy_done_label - usercopy_skip[i] - 1);
     out[release_map_missing_jump].off =
         (int16_t)(release_map_missing_label - release_map_missing_jump - 1);
+    if (progress_reset_fail_jump >= 0)
+        out[progress_reset_fail_jump].off =
+            (int16_t)(alloc_release_label - progress_reset_fail_jump - 1);
     return n;
 }
 
