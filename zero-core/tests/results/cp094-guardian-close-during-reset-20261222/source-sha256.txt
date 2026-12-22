@@ -1,0 +1,5 @@
+499ca6802f44fecb4562f38a5b4c54839a309e4bcd92f3c2863115adeba09463  zero-core/src/seal.c
+5864899f2be8839d92d6104a38bb3d436ab7034a4f47f1f20cd0b89ccf17a93b  zero-core/src/arcum.h
+a6ef7403845908dc47f1b169e2eec8decbf51ec829fc2353382bb3ebae20d43a  zero-core/tests/guest-bpf-command-policy.c
+e59eafa29659e451d19e8fa897637601359234064eb4edf24b53a071ead95936  zero-core/scripts/run-production-bpf-guest.sh
+3225489ced10056c45c881d03083b1e93d5107c82f35bf764a4da24e254b6f6e  zero-core/scripts/check-bpf-command-custody.py

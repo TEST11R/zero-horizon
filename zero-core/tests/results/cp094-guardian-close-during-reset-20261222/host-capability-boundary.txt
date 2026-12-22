@@ -1,0 +1,8 @@
+Host kernel: Linux era 7.0.0-1017-oracle, aarch64
+/dev/kvm: ABSENT
+/dev/tpm0: ABSENT
+/dev/tpmrm0: ABSENT
+/sys/kernel/security/tpm0: ABSENT
+/dev/vhost-vsock: PRESENT
+CPU vmx/svm flags: NONE (ARM64 platform)
+Result: this host cannot qualify native KVM acceleration or hardware TPM-backed monotonic counters. QEMU TCG guest runs are software emulation evidence only.

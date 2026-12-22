@@ -1,0 +1,15 @@
+PASS: Guardian-backed task_alloc pre-progress injection, 3/3 fresh AArch64 QEMU TCG boots
+PASS: both Guardian slots registered, attached and ARM-qualified before trigger
+PASS: primary Guardian observed one in-flight ticket and closed admission
+PASS: ACCEPTED reaper progress remained unchanged while Guardian close waited
+PASS: after UFFD release, 258 iterator callbacks; 2 matched; 2 signalled; 0 failures
+PASS: full Zero Core build and portable suite (rerun after CP094 source-custody integration)
+PASS: native lifecycle suite (13 scenarios)
+PASS: 10 consecutive additional native lifecycle suite repeats
+PASS: exact 36-command BPF UAPI enum check
+PASS: production BPF source-custody checker, including CP094 close-during-reset ordering
+PASS: Python checker compilation and production shell runner syntax
+PASS: full Mini Horizon CI including Python/Rust interop and optimized release build
+LIMIT: one existing Mini Horizon recovered-client-process fixture remains ignored by the checked-in CI contract
+LIMIT: /dev/kvm and TPM devices are absent on this host; no native KVM or TPM-backed anti-rollback qualification
+LIMIT: no real reboot/power-loss or independent security review

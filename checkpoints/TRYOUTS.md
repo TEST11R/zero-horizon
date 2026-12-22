@@ -1089,3 +1089,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for post-CAS reset ordering, ticket-release source contract and Guardian-backed stale-slot guest behavior.
 - **Does not prove:** a dedicated Guardian-close-during-reset userfaultfd interleaving. The legacy held-fork fixture lacks the current Guardian pair and was not bypassed. Real reboot, anti-rollback, power loss, native hardware or independent review are also not proven.
 - **Evidence:** zero-core/tests/results/cp093-admission-ticket-progress-reset-20261222/.
+
+
+## ZH-T078 — CP094 direct Guardian close during progress reset (2026-12-22)
+
+- **Target:** era host; work/cp094-guardian-close-during-reset-20261222.
+- **Method:** three fresh AArch64 QEMU TCG boots using the guardian-held-fork-progress-reset-race mode; seed slot 63 ACCEPTED; stall the real supervisor fork in task_alloc after its admission CAS; register/attach both Guardians and ARM before triggering primary Guardian revoke; inspect admission/progress before UFFD release; run full Zero Core/portable, native lifecycle plus 10 repeats, BPF UAPI/source custody and Mini Horizon CI.
+- **Observed:** all 3/3 runs show the primary Guardian closing admission while one ticket remains in flight and slot 63 stays ACCEPTED. After UFFD release, task_alloc publishes and releases the ticket; drain reaches CLOSED/in_flight=0; Guardian reaper scans 258 callbacks and reports 2 matches, 2 signalled, 0 failed; supervisor and workload are both reaped.
+- **Verdict:** PASS for the exact close-during-progress-reset race in the stated AArch64 QEMU TCG scope.
+- **Does not prove:** native KVM (host has no /dev/kvm), TPM/hardware anti-rollback (no TPM device), actual reboot/power-loss, provider snapshot rollback resistance or independent review.
+- **Evidence:** zero-core/tests/results/cp094-guardian-close-during-reset-20261222/.
