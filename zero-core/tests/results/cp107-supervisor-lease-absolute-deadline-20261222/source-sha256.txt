@@ -1,0 +1,10 @@
+4a548bc5856c33f613600c94a76b8b25101b137d2f3a9b06bd69aa053d1dc507  zero-core/bin/arcum-supervisor-lease-handshake-test
+5f3598228d93664f359a87ecb28a194b52befb8ab1afa622f28585d4e5b5189e  zero-core/bin/arcum-secure-handshake-test
+01f2a5a44c005f528a344ffe0cd9ce92b47b800264b2fc86a44b547a83119c0d  zero-core/bin/arcum-handshake-mitm-test
+28a5701afccf920397bda35d48e91894aa4fff146b1f0fef98d9adf52109c5dd  zero-core/bin/arcum-enrolled-handshake-test
+b579fea8e199544e270820c03addb3799ffdee27ee5efba670ed8675b69866b4  zero-core/bin/arcum-owner-auth-cli-test
+8d6f9f792958634fcd15338a847f0293a12b884768c0884295b5dbdc11e991af  zero-core/src/arcum.h
+c48019e66b7bb1f5b15b90fe320bab58db94e7d7dd5c88128d5ffb9fe02a64a7  zero-core/src/secure_handshake.c
+1baf5b2e4319f1afc405eb7e07082dba3b69c79c446dc5727c320cbd957fa8f0  zero-core/src/channel_socket.c
+bed203fa407800741fb529f87c27ba426d3d74d4f9231a47aecd97a227feb62c  zero-core/tests/supervisor-lease-handshake-test.c
+f332094515337f0326b6cfeb87b141829db4b21c088cd32104bc1acc9981badb  zero-core/scripts/check-bpf-command-custody.py

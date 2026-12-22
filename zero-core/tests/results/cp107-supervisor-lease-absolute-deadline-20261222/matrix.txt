@@ -1,0 +1,5 @@
+Native Linux AF_UNIX socketpair, three consecutive runs.
+Broker receive socket SO_RCVTIMEO=5s.
+After cryptographic handshake and encrypted AZLQ1 request, owner sends first byte of encrypted AZLP1 proof, waits 3s, sends second byte, then waits 3s.
+Expected: original five-second absolute deadline expires with ETIMEDOUT; attempted generation is not committed; previous active generation remains active.
+Observed: 3/3.

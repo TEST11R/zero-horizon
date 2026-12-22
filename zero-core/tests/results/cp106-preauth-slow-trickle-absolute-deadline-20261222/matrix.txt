@@ -1,0 +1,5 @@
+AArch64 Oracle 7.0.0-1017 guest, QEMU TCG; three fresh boots.
+Probe: send HELLO byte 1 at t=0; send HELLO byte 2 at t=4s; send no remaining bytes.
+Old per-read timeout would restart after byte 2; new absolute handshake deadline expires at t=5s.
+Observed: ETIMEDOUT errno=110, then fresh owner lease accepted, SESSION/UNLOCK and same-channel PUT/GET pass, state=HALTED, key_held=0.
+Result: 3/3.

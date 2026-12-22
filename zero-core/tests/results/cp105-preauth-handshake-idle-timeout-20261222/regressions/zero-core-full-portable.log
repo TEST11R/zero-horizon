@@ -17,7 +17,39 @@ PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch
 PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers
 PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner
 PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring
+PASS CP106 one absolute five-second monotonic deadline spans plaintext and encrypted handshake receives; slow-trickle fixture wired
+PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -DARCUM_TEST_HOOKS -o bin/arcum-broker-test src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c -ldl
 cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o bin/arcum-owner src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/exec_manifest.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-rpc-policy-test tests/rpc-policy-test.c src/rpc_policy.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-owner-channel-test tests/owner-channel-test.c src/owner_channel.c src/crypto.c src/util.c src/aead.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-channel-frame-test tests/channel-frame-test.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-owner-auth-test tests/owner-auth-test.c src/owner_auth.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-handshake-simulation tests/handshake-simulation.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-channel-socket-test tests/channel-socket-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-broker-identity-test tests/broker-identity-test.c src/broker_identity.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-landlock-path-test tests/landlock-path-test.c src/landlock.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-landlock-layout-test tests/landlock-layout-test.c src/landlock.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-volume-index-integrity-test tests/volume-index-integrity-test.c src/volume.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-owner-reply-test tests/owner-reply-test.c src/owner_reply.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-apparmor-label-test tests/apparmor-label-test.c src/apparmor.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-rpc-budget-test tests/rpc-budget-test.c src/rpc_budget.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-rpc-reply-test tests/rpc-reply-test.c src/rpc_reply.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o bin/arcum-volume-write-progress-test tests/volume-write-progress-test.c -Wl,--gc-sections
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-stream-send-test tests/stream-send-test.c src/stream_io.c -Wl,--wrap=send
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-owner-object-reply-test tests/owner-object-reply-test.c src/owner_object_reply.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o bin/arcum-link-detach-guest tests/guest-bpf-link-detach.c src/seal.c src/measured_exec.c src/util.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o bin/arcum-read-file-limit-test tests/read-file-limit-test.c src/util.c -Wl,--gc-sections
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o bin/arcum-read-file-property-test tests/read-file-property-test.c src/util.c -Wl,--gc-sections
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o bin/arcum-util-primitive-boundary-test tests/util-primitive-boundary-test.c src/util.c -Wl,--gc-sections -Wl,--wrap=syscall
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o bin/arcum-rpc-legacy-framing-test tests/rpc-legacy-framing-test.c src/util.c -Wl,--gc-sections -Wl,--wrap=connect -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=__recv_chk
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o bin/arcum-rpc-real-socket-test tests/rpc-real-socket-test.c src/util.c -Wl,--gc-sections
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o bin/arcum-link-lifetime-guest tests/guest-bpf-link-lifetime.c src/seal.c src/measured_exec.c src/util.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o bin/arcum-link-pin-unpin-guest tests/guest-bpf-link-pin-unpin.c src/seal.c src/measured_exec.c src/util.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o bin/arcum-link-retain-guest tests/guest-bpf-link-retain.c src/seal.c src/measured_exec.c src/util.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -pthread -o bin/arcum-bpf-command-policy-guest tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/seccomp.c src/util.c
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o bin/arcum-channel-guardian-watchdog-test tests/channel-guardian-watchdog-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -DARCUM_LINK_TESTING -Isrc -static -o bin/arcum-pidfd-liveness-test tests/pidfd-liveness-test.c src/seal.c src/measured_exec.c src/util.c
 bin/arcum-channel-guardian-watchdog-test
 PASS Guardian watchdog: invalid pidfd fails closed, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD
 bin/arcum-owner-key-lease-test
@@ -33,7 +65,6 @@ bin/arcum-seal-recovery-test
 PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts
 PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection
 bin/arcum-supervisor-lease-handshake-test
-PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect
 bin/arcum-exec-manifest-test
 PASS exec manifest: canonical parsing, owner Ed25519 verification, tamper, key substitution, path grammar and openat2 symlink/magic-link rejection
 sh tests/exec-manifest-cli-test.sh
@@ -42,6 +73,8 @@ bin/arcum-seal-recovery-fault-test
 PASS seal recovery faults: partial append fails closed; ARMING and dual-Guardian-loss fsync ambiguity remain owner-proof gated
 bin/arcum-task-admission-cas-test
 PASS task admission CAS: 32 held tickets drain after close; duplicate completion is idempotent; 32 concurrent close/admission races leave CLOSED with count zero
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect
 bin/arcum-rpc-policy-test
 PASS rpc policy
 bin/arcum-owner-channel-test

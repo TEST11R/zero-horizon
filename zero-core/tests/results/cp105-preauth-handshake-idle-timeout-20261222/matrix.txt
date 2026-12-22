@@ -1,6 +1,5 @@
-AArch64 Oracle 7.0.0-1017 guest, QEMU TCG.
-E2E_PREAUTH_STALL=1 E2E_RUNS=3
-Probe: connect AF_UNIX, send only the initial 1-byte 'A' magic prefix, remain open for 7 seconds (> broker SO_RCVTIMEO=5 seconds), close.
-Recovery: subsequent normal authenticated owner connect, signed lease grant, SESSION/UNLOCK, same-channel PUT/GET, orderly close.
-Observed per run: broker pre-auth handshake rejection errno=11, then fresh owner lease accepted and broker HALTED/key_held=0.
-Combined total: 3/3 fresh guest boots.
+AArch64 Oracle 7.0.0-1017 guest, QEMU TCG; three fresh boots.
+Probe: AF_UNIX connect, send only initial 1-byte 'A' of fixed 40-byte HELLO, hold socket open 7 seconds.
+Deadline: one absolute five-second CLOCK_MONOTONIC receive deadline for full cryptographic handshake and supervisor lease proof/ack.
+Observed: ETIMEDOUT errno=110; subsequent valid owner lease accepted; SESSION/UNLOCK and same-channel PUT/GET pass; owner session revoked; state=HALTED; key_held=0.
+Result: 3/3.

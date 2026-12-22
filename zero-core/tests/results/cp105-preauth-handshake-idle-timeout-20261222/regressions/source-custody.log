@@ -14,3 +14,5 @@ PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch
 PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers
 PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner
 PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring
+PASS CP106 one absolute five-second monotonic deadline spans plaintext and encrypted handshake receives; slow-trickle fixture wired
+PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired

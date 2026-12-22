@@ -1,0 +1,8 @@
+52fb405ca5a386fe13abf71c737b29230fd320093bb7cbf96fe4d88337261db2  ./README.md
+e6431e1b2a5f3cc6224b38fa1f94f4d76fbc060a3971fbb184eb8e7e8f673f2d  ./matrix.txt
+80c47bbb8052a9e6cf78d82fd8a35a8d95b8e433a9b32aa74aefa401e7214653  ./regressions/bpf-uapi-enum.log
+b54a1f5cf26a84739328f741eb88f011e7388e8c893be5d1e4cb50c77c45d0e9  ./regressions/lifecycle-clean-test.log
+ea9e34eb2f12622a69e7ef5f5f4aa85759b40fdd969e10134638e0b05474da76  ./regressions/source-custody.log
+ba5972c8fbb821b0754cb4c1d8cf02ad000e8cc584f06344d7406041cf6d8a6d  ./regressions/zero-core-full-portable.log
+9fc4f1b1e104ede83b2b970661c24f6cb374b575ef3816d3b868679ea41a4864  ./repeated-test.log
+ef64fb87717cdc73c99e0b06a9f6177223511cce864f6849e871cbcf8059f626  ./source-sha256.txt

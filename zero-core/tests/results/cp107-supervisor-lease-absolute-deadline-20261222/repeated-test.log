@@ -1,0 +1,9 @@
+=== CP107 repeat 1 ===
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect
+=== CP107 repeat 2 ===
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect
+=== CP107 repeat 3 ===
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect

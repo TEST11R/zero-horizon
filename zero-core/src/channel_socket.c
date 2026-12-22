@@ -107,6 +107,15 @@ static int recv_exact_until(int fd, uint8_t *p, size_t n, uint64_t deadline_ns) 
     }
     return 0;
 }
+int arcum_socket_recv_exact_until(int fd, uint8_t *buffer, size_t length,
+                                  uint64_t deadline_ns) {
+    if (fd < 0 || (!buffer && length != 0) || deadline_ns == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return recv_exact_until(fd, buffer, length, deadline_ns);
+}
+
 static uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];

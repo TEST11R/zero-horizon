@@ -25,6 +25,7 @@ static int g_e2e_lock_drop_receipt;
 static int g_e2e_lock_reset_receipt;
 static int g_e2e_lock_half_close;
 static int g_e2e_preauth_stall;
+static int g_e2e_preauth_trickle;
 static int g_e2e_lock_partial_receipt;
 static int g_e2e_lock_pipeline;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
@@ -313,6 +314,42 @@ static int owner_e2e_preauth_stall(const char *runtime) {
     puts("ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS");
     return 0;
 }
+/* CP106: trickle a second HELLO byte just before the old five-second
+ * per-recv idle timeout. The broker must enforce one absolute deadline for
+ * the complete HELLO, not restart its clock after each byte. */
+static int owner_e2e_preauth_trickle(const char *runtime) {
+    int fd = owner_connect(runtime);
+    if (fd < 0) return -1;
+    const uint8_t magic_prefix[2] = {'A', 'R'};
+    ssize_t sent;
+    do { sent = send(fd, magic_prefix, 1, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) {
+        int saved = sent < 0 ? errno : EIO;
+        close(fd); errno = saved; return -1;
+    }
+    puts("PASS CP106 slow-trickle peer sent first HELLO byte");
+    struct timespec pause = {.tv_sec = 4, .tv_nsec = 0};
+    while (nanosleep(&pause, &pause) != 0) {
+        if (errno != EINTR) { int saved = errno; close(fd); errno = saved; return -1; }
+    }
+    do { sent = send(fd, magic_prefix + 1, 1, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) {
+        int saved = sent < 0 ? errno : EIO;
+        close(fd); errno = saved; return -1;
+    }
+    puts("PASS CP106 slow-trickle peer sent second HELLO byte at four seconds");
+    pause.tv_sec = 3;
+    pause.tv_nsec = 0;
+    while (nanosleep(&pause, &pause) != 0) {
+        if (errno != EINTR) { int saved = errno; close(fd); errno = saved; return -1; }
+    }
+    close(fd);
+    puts("PASS CP106 slow-trickle peer closed after absolute deadline window");
+    puts("ZH106_PREAUTH_ABSOLUTE_DEADLINE_PASS");
+    return 0;
+}
 #endif
 
 static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
@@ -372,6 +409,10 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
 #ifdef ARCUM_TEST_HOOKS
     if (g_e2e_preauth_stall && owner_e2e_preauth_stall(runtime) != 0) {
         perror("auth-unlock: CP105 pre-auth slow-client probe");
+        goto done;
+    }
+    if (g_e2e_preauth_trickle && owner_e2e_preauth_trickle(runtime) != 0) {
+        perror("auth-unlock: CP106 pre-auth slow-trickle probe");
         goto done;
     }
 #endif
@@ -884,6 +925,8 @@ int main(int argc, char **argv) {
             g_e2e_lock_half_close = 1;
         else if (strcmp(argv[i], "--e2e-preauth-stall") == 0)
             g_e2e_preauth_stall = 1;
+        else if (strcmp(argv[i], "--e2e-preauth-trickle") == 0)
+            g_e2e_preauth_trickle = 1;
         else if (strcmp(argv[i], "--e2e-lock-partial-receipt") == 0)
             g_e2e_lock_partial_receipt = 1;
         else if (strcmp(argv[i], "--e2e-lock-pipeline") == 0)

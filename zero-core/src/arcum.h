@@ -222,6 +222,10 @@ int arcum_channel_socket_send(int fd, struct arcum_channel *s,
 int arcum_channel_socket_recv(int fd, struct arcum_channel *s,
                               uint8_t *plain, size_t capacity,
                               size_t *written);
+/* Receive an exact byte sequence before an absolute CLOCK_MONOTONIC deadline.
+ * Used by every phase of the pinned owner/broker handshake. */
+int arcum_socket_recv_exact_until(int fd, uint8_t *buffer, size_t length,
+                                  uint64_t deadline_ns);
 /* Receive one complete authenticated frame before an absolute
  * CLOCK_MONOTONIC deadline. Idle and partial-frame reads share that deadline. */
 int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,

@@ -1,21 +1,13 @@
 # CP105 — idle incomplete pre-auth handshake timeout and listener recovery
 
-**Result: PASS, 3/3 fresh AArch64 QEMU TCG broker/owner guest boots.**
+**PASS: 3/3 fresh AArch64 Oracle 7.0.0-1017 QEMU TCG guest boots.**
 
-The disposable owner first opens a real AF_UNIX connection to the production broker listener, sends exactly the first owner-handshake magic byte (`'A'`), and sends no remainder of the fixed 40-byte HELLO. It keeps that socket open beyond the broker's configured five-second accepted-socket receive timeout, then closes it. The broker rejects the incomplete pre-auth handshake and returns to its accept loop. The same owner process then opens a new connection and performs the full pinned broker/owner handshake, signed supervisor lease grant, SESSION/UNLOCK and same-channel PUT/GET test round-trip.
+The owner opens a real AF_UNIX broker connection, sends only the initial one-byte `A` magic prefix of the fixed 40-byte HELLO, and keeps the socket open for seven seconds. The broker now enforces one absolute five-second `CLOCK_MONOTONIC` deadline for the entire owner/broker handshake, so it rejects the idle prefix with `ETIMEDOUT` (`errno=110`) rather than allowing the per-read idle timeout to restart. The same owner process then opens a fresh connection, completes the signed owner/lease handshake, SESSION/UNLOCK, same-channel PUT/GET, and orderly close.
 
-All three logs record:
-- one-byte pre-auth magic prefix sent and held open for seven seconds;
-- broker audit `pre-auth owner handshake failed errno=11` (`EAGAIN`/`EWOULDBLOCK` on this Linux guest);
-- the subsequent valid owner lease accepted on the same listener;
-- authenticated same-channel object round-trip completed;
-- owner session lease revoked on channel close;
-- broker entered `HALTED`, `key_held=0`, and completed clean shutdown.
+All three logs contain the exact one-byte prefix/stall markers, broker timeout audit `pre-auth owner handshake failed errno=110`, subsequent valid `owner lease accepted`, successful same-channel I/O, owner-session revocation, `state=HALTED` and `key_held=0`.
 
-## Scope
+This is an idle-stall case. CP106 separately tests a slow-trickle peer. The five-second receive deadline is software-side AF_UNIX/QEMU TCG evidence, not a TCP or native-hardware qualification. Multiple simultaneous connections, send-side backpressure, reconnect/replay, physical power-loss and independent kernel/BPF/LSM review remain open. ZH-015 remains PARTIAL.
 
-This proves the per-socket idle receive timeout rejects a peer that sends a prefix byte and then stops, without permanently poisoning the single-threaded accept loop. It does **not** prove an absolute total-handshake deadline: a peer that trickles bytes more frequently than the five-second idle timeout may still extend the handshake. Multiple simultaneously stalled peers/backlog fairness, concurrent authenticated clients, TCP transport, reconnect/replay, native KVM/Firecracker, physical power-loss or independent kernel/BPF/LSM review remain open. ZH-015 and overall Zero Horizon remain PARTIAL.
+Evidence: three compressed serial logs, per-run initramfs/input hashes and source hashes in this directory.
 
-## Evidence
-
-Three compressed guest serial logs, per-run input/initramfs hashes and source hashes are retained here. `regressions/` retains the final Zero Core full/portable log, native lifecycle clean test, exact BPF UAPI enum and source-custody checker output. `SHA256SUMS` covers the evidence directory.
+Final regression outputs are retained under `regressions/`: Zero Core full/portable, native lifecycle clean test, exact BPF UAPI enum and source-custody checker.

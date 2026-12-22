@@ -1194,8 +1194,28 @@ A test execution and a security result are different claims. A missing prerequis
 ## ZH-T088 — CP105 incomplete pre-auth handshake idle timeout and listener recovery (2026-12-22)
 
 - **Target:** era host; AArch64 Oracle 7.0.0-1017 kernel under QEMU TCG; actual broker/owner AF_UNIX listener.
-- **Method:** the owner opens a real broker connection, sends only the initial one-byte `A` handshake magic, remains open for seven seconds (beyond the broker's five-second `SO_RCVTIMEO`), closes, then performs a new valid signed owner connection on the same listener.
-- **Observed:** 3/3 fresh guest boots passed. Each broker logs `pre-auth owner handshake failed errno=11`, then accepts the subsequent valid owner lease. SESSION/UNLOCK and same-channel PUT/GET succeed; owner-session revocation, `state=HALTED` and `key_held=0` are verified.
-- **Verdict:** PASS for the per-socket idle timeout and subsequent listener recovery path.
-- **Does not prove:** absolute total-handshake deadline under slow-trickle traffic, multiple simultaneous clients/backlog fairness, arbitrary backpressure, reconnect/replay, TCP transport, native hardware/KVM, power-loss or independent security review.
+- **Method:** the owner opens a real broker connection, sends only the initial one-byte `A` handshake magic, remains open for seven seconds, then performs a new valid signed owner connection on the same listener.
+- **Observed:** 3/3 fresh guest boots passed. Each broker logs `pre-auth owner handshake failed errno=110` (`ETIMEDOUT`) at the absolute five-second handshake deadline, then accepts the subsequent valid owner lease. SESSION/UNLOCK and same-channel PUT/GET succeed; owner-session revocation, `state=HALTED` and `key_held=0` are verified.
+- **Verdict:** PASS for idle-prefix absolute deadline and subsequent listener recovery.
+- **Does not prove:** TCP transport, send-side backpressure, multiple simultaneous clients/backlog fairness, reconnect/replay, native hardware/KVM, power-loss or independent security review.
 - **Evidence:** `zero-core/tests/results/cp105-preauth-handshake-idle-timeout-20261222/`.
+
+
+## ZH-T089 — CP106 slow-trickle HELLO absolute deadline (2026-12-22)
+
+- **Target:** era host; AArch64 Oracle 7.0.0-1017 guest kernel under QEMU TCG; actual production broker/owner AF_UNIX listener.
+- **Method:** a disposable peer sends HELLO byte 1 immediately and byte 2 at four seconds, within the old five-second per-read timeout, then sends no more bytes. The broker must expire at the original five-second monotonic deadline. The owner then reconnects and performs a valid signed lease and same-channel I/O.
+- **Observed:** 3/3 fresh guest boots passed. Every log records both prefix bytes, `pre-auth owner handshake failed errno=110`, later valid owner lease acceptance, successful same-channel PUT/GET, owner-session revocation and `state=HALTED`/`key_held=0`.
+- **Verdict:** PASS for the full-handshake receive deadline against a slow-trickle HELLO.
+- **Does not prove:** send-side stalls, multiple simultaneous clients/backlog fairness, TCP, native KVM, physical power-loss, provider anti-rollback or independent security review.
+- **Evidence:** `zero-core/tests/results/cp106-preauth-slow-trickle-absolute-deadline-20261222/`.
+
+
+## ZH-T090 — CP107 supervisor-lease proof shares the original absolute deadline (2026-12-22)
+
+- **Target:** native Linux AF_UNIX socketpair; focused supervisor-lease handshake regression.
+- **Method:** complete cryptographic handshake, receive encrypted `AZLQ1`, seal an `AZLP1` proof, send its first byte, wait three seconds, send a second byte, then stall. Broker socket has a five-second SO_RCVTIMEO. Require ETIMEDOUT at the original deadline and no generation advance.
+- **Observed:** three consecutive runs passed. The broker returns ETIMEDOUT; the previously active generation remains unchanged and active.
+- **Verdict:** PASS for shared deadline through supervisor-lease request/proof/ack receive phases.
+- **Does not prove:** TCP, send-side stalls, multiple simultaneous clients, daemon-restart replay floor, hardware anti-rollback or independent kernel/BPF/LSM review.
+- **Evidence:** `zero-core/tests/results/cp107-supervisor-lease-absolute-deadline-20261222/`.

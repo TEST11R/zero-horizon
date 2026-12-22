@@ -18,6 +18,7 @@ lock_partial_receipt=0
 lock_partial_receipt_bytes=24
 lock_pipeline=0
 preauth_stall=0
+preauth_trickle=0
 reboot_cycle=0
 qemu_power_cut_cycle=0
 [ -n "$(printenv E2E_REBOOT_CYCLE 2>/dev/null || true)" ] && reboot_cycle=$(printenv E2E_REBOOT_CYCLE)
@@ -32,7 +33,10 @@ qemu_power_cut_cycle=0
 [ -n "$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES 2>/dev/null || true)" ] && lock_partial_receipt_bytes=$(printenv E2E_LOCK_PARTIAL_RECEIPT_BYTES)
 [ -n "$(printenv E2E_LOCK_PIPELINE 2>/dev/null || true)" ] && lock_pipeline=$(printenv E2E_LOCK_PIPELINE)
 [ -n "$(printenv E2E_PREAUTH_STALL 2>/dev/null || true)" ] && preauth_stall=$(printenv E2E_PREAUTH_STALL)
+[ -n "$(printenv E2E_PREAUTH_TRICKLE 2>/dev/null || true)" ] && preauth_trickle=$(printenv E2E_PREAUTH_TRICKLE)
 case "$preauth_stall" in 0|1) ;; *) echo "invalid E2E_PREAUTH_STALL=$preauth_stall" >&2; exit 2 ;; esac
+case "$preauth_trickle" in 0|1) ;; *) echo "invalid E2E_PREAUTH_TRICKLE=$preauth_trickle" >&2; exit 2 ;; esac
+if [ "$preauth_stall" = "1" ] && [ "$preauth_trickle" = "1" ]; then echo 'CP105 and CP106 pre-auth modes are mutually exclusive' >&2; exit 2; fi
 case "$recovery_seed" in fresh|armed|guardian_lost|corrupt) ;; *) echo "invalid E2E_RECOVERY_SEED=$recovery_seed" >&2; exit 2 ;; esac
 case "$guardian_loss" in none|both) ;; *) echo "invalid E2E_GUARDIAN_LOSS=$guardian_loss" >&2; exit 2 ;; esac
 case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRIP=$lock_after_roundtrip" >&2; exit 2 ;; esac
@@ -52,7 +56,11 @@ if [ "$lock_modes" -gt 1 ]; then
   echo "LOCK receipt delivery, FIN/RST, abandonment, truncation and pipeline checks are separate e2e modes" >&2
   exit 2
 fi
-if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ] || [ "$preauth_stall" = "1" ]; } &&
+if [ "$lock_modes" -gt 0 ] && { [ "$preauth_stall" = "1" ] || [ "$preauth_trickle" = "1" ]; }; then
+  echo "LOCK receipt and pre-auth handshake deadline scenarios are separate e2e modes" >&2
+  exit 2
+fi
+if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ] || [ "$preauth_stall" = "1" ] || [ "$preauth_trickle" = "1" ]; } &&
    { [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ]; }; then
   echo "LOCK e2e scenarios require fresh recovery and no Guardian loss" >&2
   exit 2
@@ -61,7 +69,7 @@ fi
   echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
 }
 if [ "$persistent_cycle" = "1" ]; then
-  if [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ] || [ "$lock_modes" -ne 0 ] || [ "$preauth_stall" = "1" ]; then
+  if [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ] || [ "$lock_modes" -ne 0 ] || [ "$preauth_stall" = "1" ] || [ "$preauth_trickle" = "1" ]; then
     echo "persistent reboot cycle manages its own fresh->Guardian-loss phases and cannot combine with other modes" >&2
     exit 2
   fi
@@ -147,6 +155,9 @@ PYSEED
   fi
   if [ "$preauth_stall" = "1" ]; then
     : > "$root/e2e-preauth-stall"
+  fi
+  if [ "$preauth_trickle" = "1" ]; then
+    : > "$root/e2e-preauth-trickle"
   fi
   # crypto.c loads OpenSSL with dlopen(), so ldd cannot discover this runtime dependency.
   mkdir -p "$root/usr/lib/aarch64-linux-gnu"
@@ -630,11 +641,22 @@ else
       echo 'FAIL CP105 stalled pre-auth client prevented subsequent valid auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
     }
     echo 'ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS'
-    /bin/busybox grep -q 'pre-auth owner handshake failed errno=11' /run/arcum/daemon.log || {
-      echo 'FAIL CP105 broker did not reject the incomplete handshake on its receive deadline'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+    /bin/busybox grep -q 'pre-auth owner handshake failed errno=110' /run/arcum/daemon.log || {
+      echo 'FAIL CP105 broker did not reject the incomplete handshake on its idle receive deadline'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
     }
     /bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || {
       echo 'FAIL CP105 listener did not accept the subsequent valid owner connection'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+    }
+  elif [ -f /e2e-preauth-trickle ]; then
+    /arcum/arcum-owner-e2e-test --e2e-roundtrip --e2e-preauth-trickle --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
+      echo 'FAIL CP106 slow-trickle pre-auth client prevented subsequent valid auth-unlock'; /bin/busybox cat /run/arcum/daemon.log; /bin/busybox cat /run/arcum/state 2>/dev/null; poweroff -f;
+    }
+    echo 'ZH106_PREAUTH_ABSOLUTE_DEADLINE_PASS'
+    /bin/busybox grep -q 'pre-auth owner handshake failed errno=110' /run/arcum/daemon.log || {
+      echo 'FAIL CP106 broker did not enforce the absolute handshake deadline (ETIMEDOUT)'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
+    }
+    /bin/busybox grep -q 'owner lease accepted' /run/arcum/daemon.log || {
+      echo 'FAIL CP106 listener did not accept the subsequent valid owner connection'; /bin/busybox cat /run/arcum/daemon.log; poweroff -f;
     }
   else
     /arcum/arcum-owner-e2e-test --e2e-roundtrip --runtime /run/arcum --owner /arcum/owner --volume /vol/arcum.vol --broker-pin "$PIN" --expect "$MEAS" auth-unlock || {
@@ -774,8 +796,16 @@ INIT
     marker=ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS
     grep -q 'PASS owner opened a pre-auth connection and sent only one handshake magic byte' "$work/serial.log" || { echo "FAIL CP105 slow peer did not send exactly the first handshake byte run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
     grep -q 'PASS stalled pre-auth peer closed after the broker deadline window' "$work/serial.log" || { echo "FAIL CP105 stalled pre-auth peer did not close after the deadline run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
-    grep -q 'pre-auth owner handshake failed errno=11' "$work/serial.log" || { echo "FAIL CP105 broker did not time out the incomplete handshake run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'pre-auth owner handshake failed errno=110' "$work/serial.log" || { echo "FAIL CP105 broker did not time out the incomplete handshake run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
     grep -q 'owner lease accepted' "$work/serial.log" || { echo "FAIL CP105 valid owner could not authenticate after the slow peer run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+  fi
+  if [ "$preauth_trickle" = "1" ]; then
+    marker=ZH106_PREAUTH_ABSOLUTE_DEADLINE_PASS
+    grep -q 'PASS CP106 slow-trickle peer sent first HELLO byte' "$work/serial.log" || { echo "FAIL CP106 first trickle byte missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'PASS CP106 slow-trickle peer sent second HELLO byte at four seconds' "$work/serial.log" || { echo "FAIL CP106 second trickle byte missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'PASS CP106 slow-trickle peer closed after absolute deadline window' "$work/serial.log" || { echo "FAIL CP106 trickle peer close missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'pre-auth owner handshake failed errno=110' "$work/serial.log" || { echo "FAIL CP106 broker absolute deadline ETIMEDOUT missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
+    grep -q 'owner lease accepted' "$work/serial.log" || { echo "FAIL CP106 subsequent valid owner lease missing run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1; }
   fi
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
   if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi

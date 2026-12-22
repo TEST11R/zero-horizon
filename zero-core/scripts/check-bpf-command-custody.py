@@ -1404,8 +1404,8 @@ for required in (
         raise SystemExit(f"FAIL CP084 production guest mode is incomplete: {required}")
 if 'case "$lock_drop_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP084 selector lacks strict boolean validation")
-if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ] || [ "$preauth_stall" = "1" ]; }' not in runner:
-    raise SystemExit("FAIL CP084/CP103/CP104/CP105 owner transport modes must remain isolated from recovery/Guardian-loss modes")
+if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_reset_receipt" = "1" ] || [ "$lock_half_close" = "1" ] || [ "$lock_partial_receipt" = "1" ] || [ "$lock_pipeline" = "1" ] || [ "$preauth_stall" = "1" ] || [ "$preauth_trickle" = "1" ]; }' not in runner:
+    raise SystemExit("FAIL CP084/CP103/CP104/CP105/CP106 owner transport modes must remain isolated from recovery/Guardian-loss modes")
 
 # CP085: the injected partial encrypted GATED frame is test-only, uses the
 # normal channel sealer and leaves the strict owner frame receiver to reject it.
@@ -1943,10 +1943,70 @@ for required in (
         raise SystemExit(f"FAIL CP105 broker timeout handling/audit missing {required}")
 for required in (
     "E2E_PREAUTH_STALL",
-    "pre-auth owner handshake failed errno=11",
+    "pre-auth owner handshake failed errno=110",
     "owner lease accepted",
     "ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS",
 ):
     if required not in runner:
         raise SystemExit(f"FAIL CP105 host runner timeout/listener recovery acceptance missing {required}")
 print("PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring")
+
+
+# CP106: one absolute CLOCK_MONOTONIC deadline must span every receive phase
+# of the pinned owner/broker handshake. The slow-trickle peer sends a second
+# HELLO byte at four seconds; the broker must still time out at five seconds.
+secure_handshake = (Path(__file__).resolve().parents[1] / "src" / "secure_handshake.c").read_text()
+channel_socket = (Path(__file__).resolve().parents[1] / "src" / "channel_socket.c").read_text()
+for required in (
+    "ARCUM_HANDSHAKE_TIMEOUT_NS UINT64_C(5000000000)",
+    "handshake_deadline(&deadline_ns)",
+    "arcum_socket_recv_exact_until(fd, hello, sizeof hello, deadline_ns)",
+    "arcum_socket_recv_exact_until(fd, auth, sizeof auth, deadline_ns)",
+    "arcum_channel_socket_recv_until(fd, out, confirmation",
+):
+    if required not in secure_handshake:
+        raise SystemExit(f"FAIL CP106 handshake absolute-deadline contract missing {required}")
+if "recv_all(" in secure_handshake:
+    raise SystemExit("FAIL CP106 blocking recv_all remains in secure handshake")
+if "int arcum_socket_recv_exact_until(" not in channel_socket or "recv_exact_until(fd, buffer, length, deadline_ns)" not in channel_socket:
+    raise SystemExit("FAIL CP106 exact-read deadline wrapper missing")
+for required in (
+    "--e2e-preauth-trickle",
+    "owner_e2e_preauth_trickle(runtime)",
+    "pause = {.tv_sec = 4, .tv_nsec = 0}",
+    "ZH106_PREAUTH_ABSOLUTE_DEADLINE_PASS",
+):
+    if required not in owner:
+        raise SystemExit(f"FAIL CP106 slow-trickle owner fixture missing {required}")
+for required in (
+    "E2E_PREAUTH_TRICKLE",
+    'if [ "$lock_modes" -gt 0 ] && { [ "$preauth_stall" = "1" ] || [ "$preauth_trickle" = "1" ]; }; then',
+    "pre-auth owner handshake failed errno=110",
+    "ZH106_PREAUTH_ABSOLUTE_DEADLINE_PASS",
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP106 absolute deadline runner acceptance missing {required}")
+print("PASS CP106 one absolute five-second monotonic deadline spans plaintext and encrypted handshake receives; slow-trickle fixture wired")
+
+
+# CP107: the same original absolute deadline must cover the encrypted
+# supervisor-lease request/proof/ack phase after the cryptographic handshake.
+lease_test = (Path(__file__).resolve().parents[1] / "tests" / "supervisor-lease-handshake-test.c").read_text()
+for required in (
+    "handshake_owner_until(fd, owner_priv, owner_pub, pinned_broker_pub",
+    "handshake_broker_until(fd, broker_priv, broker_pub, pinned_owner_pub",
+    "arcum_channel_socket_recv_until(fd,out,proof,sizeof proof,&n",
+    "arcum_channel_socket_recv_until(fd,out,ack,sizeof ack,&ack_len",
+):
+    if required not in secure_handshake:
+        raise SystemExit(f"FAIL CP107 shared lease deadline missing {required}")
+for required in (
+    "run_lease_proof_trickle_timeout(",
+    "struct timeval receive_timeout = {.tv_sec = 5, .tv_usec = 0}",
+    "pause = {.tv_sec = 3, .tv_nsec = 0}",
+    "args.error_number != ETIMEDOUT",
+    "slow-trickle is bounded by the original absolute handshake deadline",
+):
+    if required not in lease_test:
+        raise SystemExit(f"FAIL CP107 supervisor-lease slow-trickle regression missing {required}")
+print("PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired")
