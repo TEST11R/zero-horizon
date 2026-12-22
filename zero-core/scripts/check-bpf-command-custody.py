@@ -1716,5 +1716,47 @@ for required in (
 
 print("PASS CP094 Guardian-backed userfaultfd hold verifies close=1/in_flight=1 with ACCEPTED unchanged, then primary Guardian drains and reaps the published child")
 
+# CP095: persistent guest reboot must keep the same virtio disk while
+# rebuilding volatile process/BPF/Guardian state and verifying persisted
+# owner-key and encrypted-volume bytes before starting the second broker.
+for required in (
+    'reboot_cycle=0',
+    'truncate -s 128M "$work/persistent.ext4"',
+    'mke2fs -q -t ext4 -F "$work/persistent.ext4"',
+    'mount -t ext4 /dev/vda /persist',
+    'mount -o bind /persist/runtime /run/arcum',
+    'mount -o bind /persist/owner /arcum/owner',
+    'mount -o bind /persist/vol /vol',
+    'echo "CP095_PERSISTENT_GUEST_BOOT=$REBOOT_COUNT"',
+    'reboot -f',
+    'sha256sum ed25519.priv x25519.priv > /persist/owner-key-digests',
+    'sha256sum /vol/arcum.vol > /persist/volume-digest',
+    'sha256sum -c /persist/owner-key-digests',
+    'sha256sum -c /persist/volume-digest',
+    'CP095_OWNER_KEYS_BYTE_IDENTICAL_AFTER_REBOOT',
+    'CP095_ENCRYPTED_VOLUME_BYTE_IDENTICAL_AFTER_REBOOT',
+    'CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT',
+    'file="$work/persistent.ext4",if=none,format=raw,id=persist',
+    'virtio-blk-device,drive=persist',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP095 persistent reboot runner missing {required}")
+reboot_gate = runner.find('CP095_FIRST_BOOT_OWNER_AND_VOLUME_DIGESTS_PERSISTED')
+reboot_call = runner.find('reboot -f', reboot_gate)
+owner_check = runner.find('sha256sum -c /persist/owner-key-digests')
+broker_start = runner.find('BPID=$!', owner_check)
+if min(reboot_gate, reboot_call, owner_check, broker_start) < 0 or not (
+    owner_check < broker_start < reboot_gate < reboot_call
+):
+    raise SystemExit("FAIL CP095 fingerprints must be checked before second broker start and written after first-boot broker shutdown")
+for required in (
+    'grep -q \'CP095_OWNER_KEYS_BYTE_IDENTICAL_AFTER_REBOOT\' "$check_log"',
+    'grep -q \'CP095_ENCRYPTED_VOLUME_BYTE_IDENTICAL_AFTER_REBOOT\' "$check_log"',
+    'grep -q \'recovery journal ARMED generation=2 sequence=8 readback=verified\' "$check_log"',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP095 host runner assertion missing {required}")
+print("PASS CP095 same-QEMU persistent virtio disk reboot; volatile state rebuild; byte-identical owner keys and encrypted volume; fresh-owner-proof generation-2 recovery")
+
 print("PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket")
 print("PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial")

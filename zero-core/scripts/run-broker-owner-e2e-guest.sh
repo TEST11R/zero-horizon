@@ -14,6 +14,8 @@ lock_after_roundtrip=0
 lock_drop_receipt=0
 lock_partial_receipt=0
 lock_pipeline=0
+reboot_cycle=0
+[ -n "$(printenv E2E_REBOOT_CYCLE 2>/dev/null || true)" ] && reboot_cycle=$(printenv E2E_REBOOT_CYCLE)
 [ -n "$(printenv E2E_RECOVERY_SEED 2>/dev/null || true)" ] && recovery_seed=$(printenv E2E_RECOVERY_SEED)
 [ -n "$(printenv E2E_GUARDIAN_LOSS 2>/dev/null || true)" ] && guardian_loss=$(printenv E2E_GUARDIAN_LOSS)
 [ -n "$(printenv E2E_LOCK_AFTER_ROUNDTRIP 2>/dev/null || true)" ] && lock_after_roundtrip=$(printenv E2E_LOCK_AFTER_ROUNDTRIP)
@@ -26,6 +28,7 @@ case "$lock_after_roundtrip" in 0|1) ;; *) echo "invalid E2E_LOCK_AFTER_ROUNDTRI
 case "$lock_drop_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_DROP_RECEIPT=$lock_drop_receipt" >&2; exit 2 ;; esac
 case "$lock_partial_receipt" in 0|1) ;; *) echo "invalid E2E_LOCK_PARTIAL_RECEIPT=$lock_partial_receipt" >&2; exit 2 ;; esac
 case "$lock_pipeline" in 0|1) ;; *) echo "invalid E2E_LOCK_PIPELINE=$lock_pipeline" >&2; exit 2 ;; esac
+case "$reboot_cycle" in 0|1) ;; *) echo "invalid E2E_REBOOT_CYCLE=$reboot_cycle" >&2; exit 2 ;; esac
 lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt + lock_pipeline))
 if [ "$lock_modes" -gt 1 ]; then
   echo "LOCK receipt delivery, abandonment, truncation and pipeline checks are separate e2e modes" >&2
@@ -39,6 +42,14 @@ fi
 [ "$guardian_loss" != "both" ] || [ "$recovery_seed" = "fresh" ] || {
   echo "Guardian-loss scenario requires a fresh recovery journal" >&2; exit 2;
 }
+if [ "$reboot_cycle" = "1" ]; then
+  if [ "$recovery_seed" != "fresh" ] || [ "$guardian_loss" != "none" ] || [ "$lock_modes" -ne 0 ]; then
+    echo "persistent reboot cycle manages its own fresh->Guardian-loss phases and cannot combine with other modes" >&2
+    exit 2
+  fi
+  command -v mke2fs >/dev/null 2>&1
+  command -v truncate >/dev/null 2>&1
+fi
 [ -n "$(printenv QEMU_SYSTEM_AARCH64 2>/dev/null || true)" ] && qemu=$(printenv QEMU_SYSTEM_AARCH64)
 [ -n "$(printenv E2E_RUNS 2>/dev/null || true)" ] && runs=$(printenv E2E_RUNS)
 command -v "$qemu" >/dev/null 2>&1
@@ -58,6 +69,11 @@ for run in $(seq 1 "$runs"); do
   root="$work/root"
   mkdir -p "$root/arcum/owner" "$root/arcum/apparmor" "$root/vol" "$root/run/arcum" "$root/usr/bin" "$root/var/cache/apparmor" "$root/etc/apparmor"
   chmod 0700 "$root/arcum/owner" "$root/run/arcum"
+  if [ "$reboot_cycle" = "1" ]; then
+    truncate -s 128M "$work/persistent.ext4"
+    mke2fs -q -t ext4 -F "$work/persistent.ext4"
+    : > "$root/e2e-reboot-cycle"
+  fi
   if [ "$recovery_seed" = "armed" ] || [ "$recovery_seed" = "guardian_lost" ] || [ "$recovery_seed" = "corrupt" ]; then
     python3 - "$root/run/arcum" "$recovery_seed" <<'PYSEED'
 import pathlib, struct, sys, zlib
@@ -116,6 +132,7 @@ PYSEED
 #!/bin/sh
 recovery_seed=fresh
 guardian_loss=none
+reboot_cycle=0
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
@@ -123,13 +140,70 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 /bin/busybox mount -t securityfs securityfs /sys/kernel/security
 /bin/busybox mkdir -p /run/arcum /vol /arcum/owner /arcum/apparmor /var/cache/apparmor
 /bin/busybox chmod 0700 /run/arcum
+REBOOT_COUNT=0
+if [ -f /e2e-reboot-cycle ]; then
+  reboot_cycle=1
+  /bin/busybox mkdir -p /persist
+  /bin/busybox mount -t ext4 /dev/vda /persist || { echo 'FAIL CP095 mount persistent journal disk'; poweroff -f; }
+  /bin/busybox mkdir -p /persist/runtime /persist/owner /persist/vol
+  /bin/busybox chmod 0700 /persist/runtime /persist/owner /persist/vol
+  /bin/busybox mount -o bind /persist/runtime /run/arcum || { echo 'FAIL CP095 bind persistent recovery runtime'; poweroff -f; }
+  /bin/busybox mount -o bind /persist/owner /arcum/owner || { echo 'FAIL CP095 bind persistent owner keys'; poweroff -f; }
+  /bin/busybox mount -o bind /persist/vol /vol || { echo 'FAIL CP095 bind persistent volume'; poweroff -f; }
+  # Keep only the journal. Sockets, identity material, PID/state files, and
+  # Guardian handoff artifacts are volatile and must be reconstructed anew.
+  for entry in /run/arcum/*; do
+    [ -e "$entry" ] || continue
+    [ "$entry" = "/run/arcum/seal-recovery.log" ] && continue
+    /bin/busybox rm -rf "$entry"
+  done
+  if [ -f /persist/boot-count ]; then
+    REBOOT_COUNT=$(/bin/busybox cat /persist/boot-count)
+  fi
+  REBOOT_COUNT=$((REBOOT_COUNT + 1))
+  echo "$REBOOT_COUNT" > /persist/boot-count
+  /bin/busybox sync
+  echo "CP095_PERSISTENT_GUEST_BOOT=$REBOOT_COUNT"
+  if [ "$REBOOT_COUNT" = "1" ]; then
+    guardian_loss=both
+    recovery_seed=fresh
+    echo CP095_PHASE1_INITIAL_OWNER_ARM_AND_DUAL_GUARDIAN_LOSS
+  elif [ "$REBOOT_COUNT" = "2" ]; then
+    guardian_loss=none
+    recovery_seed=guardian_lost
+    echo CP095_PHASE2_FRESH_KERNEL_RECOVERING_PERSISTED_GUARDIAN_LOSS
+  else
+    echo "FAIL CP095 unexpected persistent guest boot count=$REBOOT_COUNT"
+    poweroff -f
+  fi
+fi
 echo '[ZH038] actual production broker/owner recovery e2e start'
 echo "[ZH037] lsm=$(/bin/busybox cat /sys/kernel/security/lsm 2>/dev/null)"
 echo "[ZH037] apparmor=$(/bin/busybox test -d /sys/kernel/security/apparmor && echo present || echo absent)"
-/arcum/arcum-owner-e2e-test keygen --out /arcum/owner || { echo 'FAIL keygen'; poweroff -f; }
+if [ ! -s /arcum/owner/ed25519.pub ] || [ ! -s /arcum/owner/x25519.pub ]; then
+  /arcum/arcum-owner-e2e-test keygen --out /arcum/owner || { echo 'FAIL keygen'; poweroff -f; }
+elif [ -f /e2e-reboot-cycle ]; then
+  echo CP095_REUSING_PERSISTED_OWNER_KEYS
+fi
 ED=$(/bin/busybox tr -d '\\n' </arcum/owner/ed25519.pub)
 XPUB=$(/bin/busybox tr -d '\\n' </arcum/owner/x25519.pub)
-/arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol init --ed-pub "$ED" --x-pub "$XPUB" || { echo 'FAIL volume init'; poweroff -f; }
+if [ ! -s /vol/arcum.vol ]; then
+  /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol init --ed-pub "$ED" --x-pub "$XPUB" || { echo 'FAIL volume init'; poweroff -f; }
+elif [ -f /e2e-reboot-cycle ]; then
+  echo CP095_REUSING_PERSISTED_ENCRYPTED_VOLUME
+fi
+if [ "$reboot_cycle" = "1" ] && [ "$REBOOT_COUNT" = "2" ]; then
+    (cd /arcum/owner && /bin/busybox sha256sum -c /persist/owner-key-digests) || {
+      echo 'FAIL CP095 owner-key bytes changed across guest reboot'
+      poweroff -f
+    }
+    /bin/busybox sha256sum -c /persist/volume-digest || {
+      echo 'FAIL CP095 encrypted-volume bytes changed across guest reboot'
+      poweroff -f
+    }
+    echo CP095_OWNER_KEYS_BYTE_IDENTICAL_AFTER_REBOOT
+    echo CP095_ENCRYPTED_VOLUME_BYTE_IDENTICAL_AFTER_REBOOT
+fi
 if [ "$guardian_loss" = "both" ]; then
   ARCUM_E2E_DUAL_GUARDIAN_LOSS=1 /arcum/arcum-broker-test --runtime /run/arcum --volume /vol/arcum.vol --policy /arcum/policy.manifest --profile production --e2e-production-test daemon >/run/arcum/daemon.log 2>&1 &
 elif [ -f /e2e-lock-drop-receipt ]; then
@@ -180,6 +254,10 @@ done
 PIN=$(/bin/busybox cat /run/arcum/broker-identity.pub)
 MEAS=$(/bin/busybox cat /run/arcum/broker-measurement.hex)
 if [ "$guardian_loss" = "both" ]; then
+  if [ "$reboot_cycle" = "1" ]; then
+    echo "CP095_OWNER_MATERIAL ed=$(/bin/busybox wc -c </arcum/owner/ed25519.priv) x=$(/bin/busybox wc -c </arcum/owner/x25519.priv) edpub=$(/bin/busybox wc -c </arcum/owner/ed25519.pub) vol=$(/bin/busybox wc -c </vol/arcum.vol)"
+    /bin/busybox ls -l /arcum/owner /vol /run/arcum
+  fi
   echo '[ZH075] holding authenticated owner channel while broker runs a protected child'
   /arcum/arcum-owner-e2e-test --e2e-roundtrip \
     --e2e-hold-after-roundtrip-ms 20000 \
@@ -190,8 +268,13 @@ if [ "$guardian_loss" = "both" ]; then
   i=0
   while ! /bin/busybox grep -q '^ZH075_OWNER_CHANNEL_HELD$' /run/arcum/owner.log 2>/dev/null; do
     if ! /bin/busybox kill -0 "$OPID" 2>/dev/null; then
-      echo 'FAIL owner client exited before channel hold'
+      OWNER_EARLY_STATUS=0
+      if wait "$OPID"; then OWNER_EARLY_STATUS=0; else OWNER_EARLY_STATUS=$?; fi
+      echo "FAIL owner client exited before channel hold status=$OWNER_EARLY_STATUS"
+      echo 'CP095_OWNER_CLIENT_LOG_BEGIN'
       /bin/busybox cat /run/arcum/owner.log
+      echo 'CP095_OWNER_CLIENT_LOG_END'
+      /bin/busybox ls -l /arcum/owner /vol /run/arcum
       /bin/busybox cat /run/arcum/daemon.log
       poweroff -f
     fi
@@ -268,6 +351,30 @@ if [ "$guardian_loss" = "both" ]; then
   echo 'ZH075_BROKER_EMERGENCY_REAPER_PASS'
   /bin/busybox cat /run/arcum/daemon.log
   /bin/busybox sync
+  echo "CP095_REBOOT_GATE reboot_cycle=$reboot_cycle count=$REBOOT_COUNT"
+  if [ "$reboot_cycle" = "1" ] && [ "$REBOOT_COUNT" -eq 1 ]; then
+    /bin/busybox grep -q 'durable Guardian-loss journal state=5 generation=1 sequence=4 readback=verified' /run/arcum/daemon.log || {
+      echo 'FAIL CP095 terminal Guardian-loss record missing before reboot'
+      /bin/busybox cat /run/arcum/daemon.log
+      poweroff -f
+    }
+    (cd /arcum/owner && /bin/busybox sha256sum ed25519.priv x25519.priv > /persist/owner-key-digests) || {
+      echo 'FAIL CP095 could not persist owner-key fingerprints before reboot'
+      poweroff -f
+    }
+    /bin/busybox sha256sum /vol/arcum.vol > /persist/volume-digest || {
+      echo 'FAIL CP095 could not persist encrypted-volume fingerprint before reboot'
+      poweroff -f
+    }
+    /bin/busybox sync
+    echo CP095_FIRST_BOOT_OWNER_AND_VOLUME_DIGESTS_PERSISTED
+    echo CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS
+    /bin/busybox sync
+    /bin/busybox reboot -f
+    /bin/busybox sleep 5
+    echo 'FAIL CP095 reboot syscall returned on first boot'
+    poweroff -f
+  fi
   /bin/busybox poweroff -f
 fi
 
@@ -490,6 +597,13 @@ else
 fi
 /bin/busybox cat /run/arcum/daemon.log
 echo 'ZH038_OWNER_BROKER_RECOVERY_E2E_PASS'
+if [ "$reboot_cycle" = "1" ]; then
+  [ "$REBOOT_COUNT" = "2" ] || { echo "FAIL CP095 recovered without a second kernel boot count=$REBOOT_COUNT"; poweroff -f; }
+  /bin/busybox grep -q 'interrupted recovery state=5 generation=1' /run/arcum/daemon.log || { echo 'FAIL CP095 second boot did not consume persisted Guardian-loss journal'; poweroff -f; }
+  /bin/busybox grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' /run/arcum/daemon.log || { echo 'FAIL CP095 same owner key did not prove generation rollover'; poweroff -f; }
+  /bin/busybox grep -q 'recovery journal ARMED generation=2 sequence=8 readback=verified' /run/arcum/daemon.log || { echo 'FAIL CP095 second kernel did not durably arm generation 2'; poweroff -f; }
+  echo CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT
+fi
 /bin/busybox sync
 /bin/busybox poweroff -f
 INIT
@@ -499,14 +613,78 @@ INIT
   mv "$root/init.tmp" "$root/init"
   chmod 755 "$root/init"
   (cd "$root" && find . -print0 | sort -z | cpio --owner=0:0 --null -o -H newc 2>/dev/null | gzip -n -9 > "$work/initramfs.cpio.gz")
-  timeout 240 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none -no-reboot \
-    -kernel "$kernel" -initrd "$work/initramfs.cpio.gz" \
-    -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' > "$work/serial.log" 2>&1 || {
-      echo "FAIL QEMU exit run $run" >&2; tail -140 "$work/serial.log" >&2; exit 1;
-    }
+  if [ "$reboot_cycle" = "1" ]; then
+    timeout 420 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none \
+      -drive file="$work/persistent.ext4",if=none,format=raw,id=persist \
+      -device virtio-blk-device,drive=persist \
+      -kernel "$kernel" -initrd "$work/initramfs.cpio.gz" \
+      -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' > "$work/serial.log" 2>&1 || {
+        echo "FAIL persistent-reboot QEMU exit run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1;
+      }
+  else
+    timeout 240 "$qemu" -machine virt,gic-version=3 -cpu cortex-a72 -smp 2 -m 1024 -nographic -monitor none -no-reboot \
+      -kernel "$kernel" -initrd "$work/initramfs.cpio.gz" \
+      -append 'console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1' > "$work/serial.log" 2>&1 || {
+        echo "FAIL QEMU exit run $run" >&2; tail -140 "$work/serial.log" >&2; exit 1;
+      }
+  fi
+  check_log="$work/serial.log"
+  if [ "$reboot_cycle" = "1" ]; then
+    sed 's/\r$//' "$work/serial.log" > "$work/serial.normalized.log"
+    check_log="$work/serial.normalized.log"
+  fi
   marker=ZH038_OWNER_BROKER_RECOVERY_E2E_PASS
   if [ "$recovery_seed" = "corrupt" ]; then marker=ZH038_RECOVERY_CORRUPT_FAIL_CLOSED_PASS; fi
   if [ "$guardian_loss" = "both" ]; then marker=ZH075_BROKER_EMERGENCY_REAPER_PASS; fi
+  if [ "$reboot_cycle" = "1" ]; then
+    marker=CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT
+    [ "$(grep -c '^CP095_PERSISTENT_GUEST_BOOT=1$' "$check_log")" -eq 1 ] || {
+      echo "FAIL CP095 first persistent kernel boot missing run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    [ "$(grep -c '^CP095_PERSISTENT_GUEST_BOOT=2$' "$check_log")" -eq 1 ] || {
+      echo "FAIL CP095 second persistent kernel boot missing run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_REBOOTING_AFTER_DURABLE_GUARDIAN_LOSS' "$check_log" || {
+      echo "FAIL CP095 first boot did not persist Guardian-loss state before reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_REUSING_PERSISTED_OWNER_KEYS' "$check_log" || {
+      echo "FAIL CP095 owner keys were not reused after reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_REUSING_PERSISTED_ENCRYPTED_VOLUME' "$check_log" || {
+      echo "FAIL CP095 encrypted volume was not reused after reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_FIRST_BOOT_OWNER_AND_VOLUME_DIGESTS_PERSISTED' "$check_log" || {
+      echo "FAIL CP095 first boot did not persist owner/volume byte fingerprints run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_OWNER_KEYS_BYTE_IDENTICAL_AFTER_REBOOT' "$check_log" || {
+      echo "FAIL CP095 owner key bytes differ after reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_ENCRYPTED_VOLUME_BYTE_IDENTICAL_AFTER_REBOOT' "$check_log" || {
+      echo "FAIL CP095 encrypted volume bytes differ after reboot run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'interrupted recovery state=5 generation=1; fresh owner proof required for generation=2' "$check_log" || {
+      echo "FAIL CP095 second boot did not detect persisted terminal journal run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'owner proof accepted; interrupted generation 1 closed, next generation 2 prepared' "$check_log" || {
+      echo "FAIL CP095 fresh owner proof did not close generation 1 run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'recovery journal ARMED generation=2 sequence=8 readback=verified' "$check_log" || {
+      echo "FAIL CP095 new generation 2 was not fsync/readback verified run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    [ "$(grep -c 'registered Guardian slot=1' "$check_log")" -eq 2 ] || {
+      echo "FAIL CP095 expected fresh primary Guardian registration on both boots run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    [ "$(grep -c 'registered Guardian slot=2' "$check_log")" -eq 2 ] || {
+      echo "FAIL CP095 expected fresh standby Guardian registration on both boots run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    [ "$(grep -c 'BPF hooks loaded and pinned (18 links)' "$check_log")" -eq 2 ] || {
+      echo "FAIL CP095 BPF hooks did not initialize freshly on both kernel boots run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    grep -q 'CP095_PERSISTED_JOURNAL_RECOVERED_AFTER_KERNEL_REBOOT' "$check_log" || {
+      echo "FAIL CP095 guest did not emit persistent journal recovery marker run $run" >&2; tail -180 "$check_log" >&2; exit 1;
+    }
+    sha256sum "$work/persistent.ext4" >> "$out/input-sha256.txt"
+  fi
   if [ "$lock_pipeline" = "1" ]; then
     marker=ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS
     grep -q 'CP086 LOCK accepted; waiting with queued follow-up frames unread' "$work/serial.log" || {
@@ -631,7 +809,7 @@ INIT
       exit 1
     }
   fi
-  grep -q "$marker" "$work/serial.log" || {
+  grep -q "$marker" "$check_log" || {
     echo "FAIL broker/owner e2e run $run" >&2; tail -180 "$work/serial.log" >&2; exit 1;
   }
   if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$work/serial.log"; then echo 'FAIL kernel fault signature'; exit 1; fi
