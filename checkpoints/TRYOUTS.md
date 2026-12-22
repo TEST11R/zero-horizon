@@ -992,3 +992,19 @@ A test execution and a security result are different claims. A missing prerequis
 - **Evidence:** zero-core/tests/results/cp085-partial-lock-receipt-20261222/ contains three partial-frame logs, three compatibility logs, four input manifests, README and SHA256SUMS.
 - **Verdict:** PASS for one deterministic 24/44-byte encrypted GATED receipt cut point on the stated QEMU TCG guest scope.
 - **Does not prove:** all other cut points, send-buffer pressure, kernel delivery acknowledgment/flush ambiguity, FIN/RST/half-close variants, LOCK-before-acceptance, queued/in-flight ordering, replay/reconnect, process crashes, power loss, provider anti-rollback, native hardware/runtime or independent review.
+
+
+## CP-086 — pipelined post-LOCK command closure (2026-12-22)
+
+- **Target:** /data/gpt-zero/zero-horizon-cp086, branch work/cp086-lock-pipelined-command-close-20261222, based on CP085 84f23a599a707d20644aaa36fb2b02c04815b48e.
+- **Production path:** real signed owner client and production broker test binary in the disposable Oracle Linux 7.0.0-1017 AArch64 QEMU TCG guest; BPF LSM/TASK_STORAGE, AppArmor, Landlock and seccomp remain active.
+- **Owner pipeline:** after signed handshake, owner lease, UNLOCK and same-session PUT/GET, owner sends five complete encrypted frames without receiving any response: LOCK, PUT name=queued-after-lock, GET name=queued-after-lock, UNLOCK and duplicate LOCK.
+- **Deterministic barrier:** broker accepts and handles LOCK, revokes key lease, wipes held key and persists GATED, then opens the CP086 test FIFO reader and waits immediately before the final GATED receipt. The owner opens the FIFO writer only after all five encrypted sends complete, then releases the barrier. This makes the four follow-up requests already queued while LOCK is at the broker's post-acceptance/pre-receipt boundary.
+- **Acceptance:** owner receives exactly one authenticated OK state=GATED response; a second strict receive must fail/EOF and destroy channel state. Any response to a queued request is a failure. Broker must close the command channel, revoke session/group, self-retire, retain state=GATED and key_held=0.
+- **Exact guest command:** E2E_LOCK_PIPELINE=1 E2E_RUNS=3 bash zero-core/scripts/run-broker-owner-e2e-guest.sh /tmp/zh029-production-bpf-command/Image /tmp/zh029-production-bpf-command/root /tmp/cp086-lock-pipeline-aarch64-final.
+- **Observed:** three fresh AArch64 QEMU TCG boots PASS 3/3; each has the CP086 broker barrier and release audits, owner one-GATED/then-EOF marker, no queued command response, owner-session revocation, group self-retirement, state=GATED, key_held=0, 18-link seal marker and no kernel panic/BUG/workqueue warning.
+- **Compatibility regressions:** expanded runner passes 1/1 each for default signed UNLOCK/PUT/GET/channel-close, CP083 delivered receipt, CP084 receipt abandonment and CP085 24/44-byte partial receipt.
+- **Build/regression:** full make -C zero-core -j2 all, make -C zero-core -j2 test-portable, make -C integration/zero-process-lifecycle clean test, source-custody checker through CP086, exact 36-command BPF enum, runner shell/Python syntax and git diff --check: PASS.
+- **Evidence:** zero-core/tests/results/cp086-lock-pipelined-command-close-20261222/ has three pipeline logs, four compatibility logs, five input manifests, README and SHA256SUMS.
+- **Verdict:** PASS for one authenticated connection with four complete command frames queued after LOCK.
+- **Does not prove:** concurrent owner connections, cross-connection order, arbitrary socket queue pressure, other partial-frame cuts, flush/ack ambiguity, FIN/RST/half-close, LOCK-before-acceptance, replay/reconnect, crashes/power loss, anti-rollback, native hardware/runtime or independent review.
