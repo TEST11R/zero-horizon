@@ -1,0 +1,5 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+cc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -DARCUM_TEST_HOOKS -o bin/arcum-broker-test src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c -ldl
+bash tests/run-auth-lab.sh
+PASS actual lab broker/owner authenticated STATUS; legacy downgrade, fake pin and measurement rejected
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

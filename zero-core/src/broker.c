@@ -471,6 +471,12 @@ static int field_copy(const char *line, const char *key, char *out, size_t cap) 
     return -1;
 }
 
+/* Replay admission invariant: nonce_seen() is only an early reject. The
+ * authoritative nonce_claim() runs after successful owner-wrapper decryption
+ * and atomically tests/appends under one journal lock. The current broker
+ * still handles connections synchronously because its protected DEK/channel
+ * globals are not per-request state; do not parallelize dispatch until those
+ * secrets and all request state are isolated per connection. */
 static int nonce_seen(const uint8_t nonce[32]) {
     uint8_t dig[32] = {0};
     char hex[65] = {0};
@@ -486,7 +492,7 @@ static int nonce_seen(const uint8_t nonce[32]) {
     return result;
 }
 
-static int nonce_commit(const uint8_t nonce[32]) {
+static int nonce_claim(const uint8_t nonce[32]) {
     uint8_t dig[32] = {0};
     char hex[65] = {0};
     if (arcum_sha256(nonce, 32, dig) != 0 ||
@@ -495,7 +501,7 @@ static int nonce_commit(const uint8_t nonce[32]) {
         arcum_cleanse(hex, sizeof hex);
         return -1;
     }
-    int result = arcum_nonce_journal_commit(g_runtime, hex);
+    int result = arcum_nonce_journal_claim(g_runtime, hex);
     arcum_cleanse(dig, sizeof dig);
     arcum_cleanse(hex, sizeof hex);
     return result;
@@ -610,7 +616,20 @@ static void handle(int cfd, char *line, int authenticated) {
         arcum_cleanse(shared, sizeof shared);
         arcum_cleanse(key, sizeof key);
         explicit_bzero(g_secret + 32, 32);
-        if (nonce_commit(nonce) != 0) halt_now(cfd, "nonce-store");
+        int nonce_claimed = nonce_claim(nonce);
+        if (nonce_claimed < 0) halt_now(cfd, "nonce-store");
+        if (nonce_claimed > 0) {
+            /* This request decrypted a valid owner wrapper, but another
+             * claimant already durably consumed the nonce. Wipe only the
+             * provisional DEK; keep the authenticated channel alive. */
+            explicit_bzero(g_secret, 32);
+            arcum_cleanse(nonce, sizeof nonce);
+            arcum_cleanse(wrapped, sizeof wrapped);
+            arcum_cleanse(msg, sizeof msg);
+            snprintf(resp, sizeof resp, "ERR replay\n");
+            reply_send(cfd, resp);
+            return;
+        }
         g_key_held = 1;
         g_secret[64] = 1;
         write_state("KEY_HELD");

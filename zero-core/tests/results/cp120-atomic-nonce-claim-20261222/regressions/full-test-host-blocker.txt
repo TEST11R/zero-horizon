@@ -1,0 +1,6 @@
+make -C zero-core -j2 test-portable: PASS
+make -C zero-core test-auth-lab: PASS (actual lab broker/owner authenticated STATUS; fake pin/measurement and legacy downgrade denied)
+make -C zero-core -j2 test: BLOCKED/FAILED at owner selftest before subsequent script sections.
+Observed output:
+  seal-selfcheck ... socket=BAD run=-1/-1/-1 frozen=-1 freeze_ok=0 run_errno=0 lsm_errno=1
+The portable suite and dedicated CP120 signed owner UNLOCK/replay test pass independently. The monolithic run-tests.sh did not proceed past this host BPF-LSM socket self-check, so later run-tests.sh cases are not claimed as run by that command.

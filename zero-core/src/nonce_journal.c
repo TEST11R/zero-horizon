@@ -85,6 +85,38 @@ static int check_fd(int fd, struct stat *st) {
     return 0;
 }
 
+static int journal_contains_locked(int fd, off_t size,
+                                   const char *digest_hex) {
+    int result = 0;
+    for (off_t offset = 0; offset < size; offset += RECORD_BYTES) {
+        char record[RECORD_BYTES];
+        size_t n = 0;
+        while (n < RECORD_BYTES) {
+            ssize_t got = pread(fd, record + n, RECORD_BYTES - n,
+                                offset + (off_t)n);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) {
+                errno = EBADMSG;
+                return -1;
+            }
+            n += (size_t)got;
+        }
+        if (record[64] != '\n') {
+            errno = EBADMSG;
+            return -1;
+        }
+        for (size_t i = 0; i < 64; i++) {
+            char x = record[i];
+            if (!((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f'))) {
+                errno = EBADMSG;
+                return -1;
+            }
+        }
+        if (memcmp(record, digest_hex, 64) == 0) result = 1;
+    }
+    return result;
+}
+
 int arcum_nonce_journal_seen(const char *runtime, const char *digest_hex) {
     if (!valid_hex(digest_hex)) return -1;
     int dirfd = open_runtime_dir(runtime);
@@ -100,39 +132,54 @@ int arcum_nonce_journal_seen(const char *runtime, const char *digest_hex) {
     }
 
     struct stat st;
-    int result = -1;
-    /* Readers must not observe an in-progress append from another process. */
     if (flock(fd, LOCK_SH) != 0 || check_fd(fd, &st) != 0)
         return close_journal(fd, dirfd, -1);
 
-    result = 0;
-    for (off_t offset = 0; offset < st.st_size; offset += RECORD_BYTES) {
-        char record[RECORD_BYTES];
-        size_t n = 0;
-        while (n < RECORD_BYTES) {
-            ssize_t got = pread(fd, record + n, RECORD_BYTES - n,
-                                offset + (off_t)n);
-            if (got < 0 && errno == EINTR) continue;
-            if (got <= 0) {
-                errno = EBADMSG;
-                return close_journal(fd, dirfd, -1);
-            }
-            n += (size_t)got;
-        }
-        if (record[64] != '\n') {
-            errno = EBADMSG;
-            return close_journal(fd, dirfd, -1);
-        }
-        for (size_t i = 0; i < 64; i++) {
-            char x = record[i];
-            if (!((x >= '0' && x <= '9') || (x >= 'a' && x <= 'f'))) {
-                errno = EBADMSG;
-                return close_journal(fd, dirfd, -1);
-            }
-        }
-        if (memcmp(record, digest_hex, 64) == 0) result = 1;
-    }
+    int result = journal_contains_locked(fd, st.st_size, digest_hex);
     return close_journal(fd, dirfd, result);
+}
+
+/* Atomic replay claim: duplicate detection and durable append occur while
+ * holding the same exclusive file lock. Returns 0 for the sole successful
+ * claimant, 1 if the digest was already claimed, and -1 on uncertainty. */
+int arcum_nonce_journal_claim(const char *runtime, const char *digest_hex) {
+    if (!valid_hex(digest_hex)) return -1;
+    int dirfd = open_runtime_dir(runtime);
+    if (dirfd < 0) return -1;
+
+    int fd = openat(dirfd, "nonces",
+                    O_CREAT | O_RDWR | O_APPEND | O_NONBLOCK |
+                    O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        int saved = errno;
+        if (close(dirfd) != 0) return -1;
+        errno = saved;
+        return -1;
+    }
+
+    struct stat st;
+    if (flock(fd, LOCK_EX) != 0 || check_fd(fd, &st) != 0)
+        return close_journal(fd, dirfd, -1);
+    int seen = journal_contains_locked(fd, st.st_size, digest_hex);
+    if (seen != 0) return close_journal(fd, dirfd, seen);
+    if ((uint64_t)st.st_size > MAX_JOURNAL_BYTES - RECORD_BYTES) {
+        errno = ENOSPC;
+        return close_journal(fd, dirfd, -1);
+    }
+
+    char record[RECORD_BYTES];
+    memcpy(record, digest_hex, 64);
+    record[64] = '\n';
+    ssize_t n;
+    do { n = write(fd, record, sizeof record); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof record) {
+        if (n >= 0) errno = EIO;
+        return close_journal(fd, dirfd, -1);
+    }
+    if (fsync(fd) != 0) return close_journal(fd, dirfd, -1);
+    if (fsync(dirfd) != 0) return close_journal(fd, dirfd, -1);
+    return close_journal(fd, dirfd, 0);
 }
 
 int arcum_nonce_journal_commit(const char *runtime, const char *digest_hex) {

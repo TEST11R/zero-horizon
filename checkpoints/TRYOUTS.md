@@ -1330,3 +1330,26 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the named local path-custody and same-directory-fsync cases.
 - **Does not prove:** hostile host-root resistance, directory rename denial by a privileged adversary, physical power-loss or provider snapshot anti-rollback.
 - **Evidence:** zero-core/tests/results/cp118-nonce-journal-anchored-directory-20261222/.
+
+
+## ZH-T102 — CP119 broker replay transaction serialization invariant (2026-12-22)
+
+- **Target:** production UNLOCK nonce seen/decrypt/commit call sequence.
+- **Method:** document that per-operation journal flock is not a transaction across seen()+commit(); source-custody check verifies production daemon accepts a connection, serves it synchronously, closes it and continues before accepting another. It also rejects pthread_create() in broker.c.
+- **Observed:** source-custody checker passes through CP119. Production broker has no pthread_create() call and the accepted-cfd serve path is synchronous.
+- **Verdict:** PASS for the current single-process/single-thread production broker dispatch invariant.
+- **Does not prove:** atomic replay claims for a future concurrent broker, multiple brokers sharing a runtime, or arbitrary external users of the journal API. Any such design needs an atomic claim and per-request key isolation.
+- **Evidence:** zero-core/tests/results/cp119-broker-replay-serialization-invariant-20261222/.
+
+
+## ZH-T103 — CP120 atomic durable nonce claim (2026-12-22)
+
+- **Target:** owner UNLOCK replay admission across independent processes.
+- **Implementation:** arcum_nonce_journal_claim() performs full journal validation, duplicate check, append, file fsync and anchored directory fsync while holding one exclusive flock. Broker uses it after successful wrapper decryption; early seen() remains a reject-only optimization.
+- **Race A:** 16 independent processes claim one identical digest behind a pipe start gate. Exactly one receives 0/new claim; 15 receive 1/duplicate. Exactly one 65-byte record remains.
+- **Race B:** 16 independent processes claim distinct digests; all 16 succeed and each digest is visible after reopen.
+- **Failure matrix:** file fsync, directory fsync, process exits before file fsync/after file fsync/before directory fsync, malformed prefix, 8 MiB capacity and invalid input; uncertain claims are not admitted on retry.
+- **Observed:** normal integrity/fault suites 3/3; ASan+UBSan both binaries pass; source-custody checker CP112–CP120 passes.
+- **Verdict:** PASS for the atomic journal claim and same-host local-filesystem process races.
+- **Does not prove:** broker thread safety with shared global DEK/channel state, physical power-loss, provider snapshot rollback or hardware monotonic anti-rollback.
+- **Evidence:** zero-core/tests/results/cp120-atomic-nonce-claim-20261222/.

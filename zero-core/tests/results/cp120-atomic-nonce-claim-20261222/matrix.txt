@@ -1,0 +1,26 @@
+CP120 atomic nonce claim matrix
+===============================
+Same nonce, 16 simultaneous independent child processes:
+  1 newly claimed (return 0)
+  15 duplicates (return 1)
+  1 complete 65-byte journal record
+
+Distinct nonce, 16 simultaneous independent child processes:
+  16 newly claimed (return 0)
+  16 complete records
+  16/16 digests found after reopen
+
+Failure injection:
+  file fsync error -> -1; retry -> duplicate (1)
+  directory fsync error -> -1; retry -> duplicate (1)
+  process death after write before file fsync -> digest visible after same-kernel reopen
+  process death after file fsync before return -> digest visible after reopen
+  process death after new-file fsync before directory fsync -> digest visible after reopen
+
+Retained checks:
+  all 64 partial record prefixes rejected
+  8 MiB capacity/overflow rejected
+  malformed digest lengths rejected
+  FIFO, symlinked journal and symlinked runtime dir rejected
+  0755 runtime directory rejected
+  full journal is scanned even after a matching earlier record

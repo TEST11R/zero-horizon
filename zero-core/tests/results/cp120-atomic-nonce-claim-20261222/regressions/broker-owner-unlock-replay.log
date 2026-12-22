@@ -1,0 +1,2 @@
+PASS CP120 owner-signed UNLOCK returns OK state=KEY_HELD
+PASS CP120 captured request replay returns ERR replay and broker remains alive

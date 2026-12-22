@@ -1,0 +1,10 @@
+CP119 broker replay transaction source matrix
+=============================================
+- broker has production serve_production(cfd) entry: PASS
+- main accept loop calls serve_production(cfd) synchronously: PASS
+- cfd is closed before the loop continues: PASS
+- broker.c has no pthread_create(): PASS
+- nonce_journal.h discloses that seen()+commit() is not an atomic claim: PASS
+- broker.c documents that future parallel dispatch needs atomic claim + key isolation: PASS
+
+Interpretation at CP119: static structural guard for the current synchronous single-broker design. Not a dynamic parallel-dispatch test. CP120 subsequently adds an atomic journal claim but does not make shared broker DEK/channel globals safe for concurrent handlers.

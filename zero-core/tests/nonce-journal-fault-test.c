@@ -112,6 +112,31 @@ int main(void) {
           "record with failed directory fsync remains conservatively replay-visible");
     CHECK(unlink(path) == 0, "reset before process-crash matrix");
 
+    for (int failed_sync = 1; failed_sync <= 2; ++failed_sync) {
+        char claim_fail_dir[] = "/tmp/arcum-nonce-claim-fsync-XXXXXX";
+        CHECK(mkdtemp(claim_fail_dir), "create atomic-claim fsync fixture");
+        char claim_fail_digest[65], claim_fail_path[512];
+        fill_digest(claim_fail_digest, failed_sync == 1 ? '7' : '8');
+        CHECK(snprintf(claim_fail_path, sizeof claim_fail_path, "%s/nonces",
+                       claim_fail_dir) < (int)sizeof claim_fail_path,
+              "atomic-claim fsync journal path");
+        fsync_count = 0; fail_call = failed_sync;
+        CHECK(arcum_nonce_journal_claim(claim_fail_dir,
+                                        claim_fail_digest) == -1,
+              "atomic claim refuses file or directory fsync uncertainty");
+        CHECK(fsync_count == failed_sync,
+              "atomic-claim fsync failure injection hit intended step");
+        fail_call = 0;
+        CHECK(arcum_nonce_journal_claim(claim_fail_dir,
+                                        claim_fail_digest) == 1,
+              "uncertain atomic claim remains replay-consumed on retry");
+        CHECK(arcum_nonce_journal_seen(claim_fail_dir,
+                                       claim_fail_digest) == 1,
+              "uncertain atomic claim is conservatively replay-visible");
+        CHECK(unlink(claim_fail_path) == 0 && rmdir(claim_fail_dir) == 0,
+              "cleanup atomic-claim fsync fixture");
+    }
+
     /* Seed a pre-existing journal so the first cutpoint is an append. */
     char base_digest[65], before_sync_digest[65], after_sync_digest[65];
     fill_digest(base_digest, 'b');
@@ -126,7 +151,7 @@ int main(void) {
     if (child == 0) {
         fsync_count = 0; fail_call = 0; crash_fsync_call = 0;
         crash_after_complete_write = 1;
-        (void)arcum_nonce_journal_commit(dir, before_sync_digest);
+        (void)arcum_nonce_journal_claim(dir, before_sync_digest);
         _exit(90);
     }
     CHECK(wait_for_exit(child, 77, "complete write before file fsync") == 0,
@@ -141,7 +166,7 @@ int main(void) {
     if (child == 0) {
         fsync_count = 0; fail_call = 0; crash_fsync_call = 1;
         crash_after_complete_write = 0;
-        (void)arcum_nonce_journal_commit(dir, after_sync_digest);
+        (void)arcum_nonce_journal_claim(dir, after_sync_digest);
         _exit(91);
     }
     CHECK(wait_for_exit(child, 78, "existing journal after file fsync") == 0,
@@ -162,7 +187,7 @@ int main(void) {
     if (child == 0) {
         fsync_count = 0; fail_call = 0; crash_fsync_call = 1;
         crash_after_complete_write = 0;
-        (void)arcum_nonce_journal_commit(new_dir, new_digest);
+        (void)arcum_nonce_journal_claim(new_dir, new_digest);
         _exit(92);
     }
     CHECK(wait_for_exit(child, 78, "new journal after file fsync before parent fsync") == 0,
@@ -196,6 +221,8 @@ int main(void) {
               "every incomplete record prefix is rejected, not treated as unseen");
         CHECK(arcum_nonce_journal_commit(partial_dir, partial_digest) == -1,
               "journal with incomplete record refuses subsequent append");
+        CHECK(arcum_nonce_journal_claim(partial_dir, partial_digest) == -1,
+              "refuse atomic claim against malformed short-write journal");
         CHECK(unlink(partial_path) == 0 && rmdir(partial_dir) == 0,
               "cleanup short-write prefix fixture");
     }
@@ -224,8 +251,8 @@ int main(void) {
             memset(concurrent_digest, '0', 64);
             concurrent_digest[0] = "0123456789abcdef"[i];
             concurrent_digest[64] = 0;
-            _exit(arcum_nonce_journal_commit(concurrent_dir,
-                                               concurrent_digest) == 0 ? 0 : 82);
+            _exit(arcum_nonce_journal_claim(concurrent_dir,
+                                              concurrent_digest) == 0 ? 0 : 82);
         }
     }
     close(gate[0]);
@@ -255,6 +282,65 @@ int main(void) {
     }
     CHECK(unlink(concurrent_path) == 0 && rmdir(concurrent_dir) == 0,
           "cleanup concurrent journal fixture");
+
+    /* All processes try to claim the exact same nonce at once. Exactly one
+     * may append; every loser must observe the winner under the same lock. */
+    char claim_race_dir[] = "/tmp/arcum-nonce-claim-race-XXXXXX";
+    CHECK(mkdtemp(claim_race_dir), "create same-nonce atomic-claim fixture");
+    int claim_gate[2];
+    CHECK(pipe(claim_gate) == 0, "create atomic-claim start gate");
+    pid_t claimers[CONCURRENT_WRITERS];
+    char shared_digest[65];
+    fill_digest(shared_digest, '9');
+    for (unsigned i = 0; i < CONCURRENT_WRITERS; ++i) {
+        claimers[i] = fork();
+        CHECK(claimers[i] >= 0, "fork same-nonce claimant");
+        if (claimers[i] == 0) {
+            close(claim_gate[1]);
+            char token;
+            ssize_t got;
+            do { got = read(claim_gate[0], &token, 1); }
+            while (got < 0 && errno == EINTR);
+            close(claim_gate[0]);
+            if (got != 1) _exit(83);
+            fsync_count = 0; fail_call = 0; crash_fsync_call = 0;
+            crash_after_complete_write = 0; short_write_prefix = 0;
+            int claim = arcum_nonce_journal_claim(claim_race_dir, shared_digest);
+            _exit(claim == 0 ? 0 : claim == 1 ? 1 : 84);
+        }
+    }
+    close(claim_gate[0]);
+    char claim_tokens[CONCURRENT_WRITERS];
+    memset(claim_tokens, 'c', sizeof claim_tokens);
+    CHECK(write(claim_gate[1], claim_tokens, sizeof claim_tokens) ==
+          (ssize_t)sizeof claim_tokens, "release all same-nonce claimers");
+    CHECK(close(claim_gate[1]) == 0, "close same-nonce claim gate");
+    unsigned claim_winners = 0, claim_duplicates = 0;
+    for (unsigned i = 0; i < CONCURRENT_WRITERS; ++i) {
+        int status = 0;
+        pid_t got;
+        do { got = waitpid(claimers[i], &status, 0); }
+        while (got < 0 && errno == EINTR);
+        CHECK(got == claimers[i] && WIFEXITED(status),
+              "same-nonce claimant exited normally");
+        if (WEXITSTATUS(status) == 0) claim_winners++;
+        else if (WEXITSTATUS(status) == 1) claim_duplicates++;
+        else CHECK(0, "same-nonce claimant returned only winner or duplicate");
+    }
+    CHECK(claim_winners == 1 && claim_duplicates == CONCURRENT_WRITERS - 1,
+          "exactly one of 16 same-nonce processes wins atomic claim");
+    char claim_race_path[512];
+    CHECK(snprintf(claim_race_path, sizeof claim_race_path, "%s/nonces",
+                   claim_race_dir) < (int)sizeof claim_race_path,
+          "same-nonce journal pathname");
+    struct stat claim_race_st;
+    CHECK(stat(claim_race_path, &claim_race_st) == 0 &&
+          claim_race_st.st_size == 65,
+          "same-nonce race appends exactly one complete record");
+    CHECK(arcum_nonce_journal_seen(claim_race_dir, shared_digest) == 1,
+          "same-nonce race winner survives reopen");
+    CHECK(unlink(claim_race_path) == 0 && rmdir(claim_race_dir) == 0,
+          "cleanup same-nonce atomic-claim fixture");
 
     /* The journal has a strict 8 MiB bound. Exercise the largest
      * record-aligned file below that limit, then an aligned oversize file. */
@@ -297,6 +383,8 @@ int main(void) {
           "reader accepts the maximum valid record-aligned journal");
     CHECK(arcum_nonce_journal_commit(capacity_dir, capacity_next) == -1,
           "commit refuses to exceed the 8 MiB journal bound");
+    CHECK(arcum_nonce_journal_claim(capacity_dir, capacity_next) == -1,
+          "atomic claim refuses to exceed the 8 MiB journal bound");
     CHECK(stat(capacity_path, &capacity_st) == 0 &&
           (size_t)capacity_st.st_size == max_valid_bytes,
           "capacity refusal leaves maximum journal unchanged");
@@ -310,6 +398,8 @@ int main(void) {
           "reader rejects journal larger than 8 MiB");
     CHECK(arcum_nonce_journal_commit(capacity_dir, capacity_next) == -1,
           "commit rejects oversized journal before append");
+    CHECK(arcum_nonce_journal_claim(capacity_dir, capacity_next) == -1,
+          "atomic claim rejects oversized journal before append");
     CHECK(unlink(capacity_path) == 0 && rmdir(capacity_dir) == 0,
           "cleanup capacity-bound fixture");
 
@@ -320,7 +410,9 @@ int main(void) {
     puts("PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection");
     puts("PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append");
     puts("PASS nonce journal accepts the largest record-aligned file below 8 MiB and rejects oversized journals");
-    puts("PASS 16 simultaneous nonce-journal writer processes serialize complete records and sync file/directory");
+    puts("PASS 16 simultaneous unique nonce claims all serialize and sync complete records");
+    puts("PASS 16 simultaneous same-nonce claims produce exactly one winner and 15 replay refusals");
+    puts("PASS atomic nonce claim fails closed on file/directory fsync uncertainty, corruption and capacity limits");
     puts("BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim");
     return 0;
 }

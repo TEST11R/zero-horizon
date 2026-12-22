@@ -1,0 +1,1 @@
+AUTH_LAB_EXIT=0

@@ -1,0 +1,6 @@
+31e8cd580c8eb2b2dc2dc1b2bedeb0c7c1c39bf83827a9d20c41d6bf1b7fa93c  zero-core/src/nonce_journal.c
+fa0f81766b300d7b36e780bc311b6f36abf795906ebe331af868ba351302806e  zero-core/src/nonce_journal.h
+5d4772678590b11737d4e2675ea19cc4ddc4ea9324ccfbd6b59b3b633eaf97c6  zero-core/src/broker.c
+623468bc762128d26159477826d0c036f887ca3958ba19fc461d6bd65ecc07f2  zero-core/tests/nonce-journal-test.c
+4b846e6ada763542d98fd57dedb2d8f5206cec56652273bf33afb5628bc37862  zero-core/tests/nonce-journal-fault-test.c
+87f953317925388b634d2f3e183b4d02e39e1d62e2ac612e88ccfae01f21c4f7  zero-core/scripts/check-bpf-command-custody.py

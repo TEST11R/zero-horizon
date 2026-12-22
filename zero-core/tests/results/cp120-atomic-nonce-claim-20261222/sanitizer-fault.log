@@ -1,0 +1,7 @@
+PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection
+PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append
+PASS nonce journal accepts the largest record-aligned file below 8 MiB and rejects oversized journals
+PASS 16 simultaneous unique nonce claims all serialize and sync complete records
+PASS 16 simultaneous same-nonce claims produce exactly one winner and 15 replay refusals
+PASS atomic nonce claim fails closed on file/directory fsync uncertainty, corruption and capacity limits
+BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim

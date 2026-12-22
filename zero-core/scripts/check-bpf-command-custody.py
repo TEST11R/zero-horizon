@@ -2242,3 +2242,47 @@ for required in (
     if required not in nonce_input_test:
         raise SystemExit(f"FAIL CP118 runtime-directory custody test missing {required}")
 print("PASS CP118 nonce journal anchors openat/file fsync/directory fsync to a private validated runtime dirfd")
+
+# CP119: replay seen+commit relies on synchronous broker dispatch. Per-operation
+# flock does not turn the two calls into one atomic claim.
+broker_source = (Path(__file__).resolve().parents[1] / "src" / "broker.c").read_text()
+for required in (
+    "nonce_claim() runs after successful owner-wrapper decryption",
+    "int cfd = accept(srv, NULL, NULL);",
+    "serve_production(cfd);",
+    "close(cfd);",
+):
+    if required not in broker_source:
+        raise SystemExit(f"FAIL CP119 broker replay serialization invariant missing {required}")
+if "pthread_create(" in broker_source:
+    raise SystemExit("FAIL CP119 production broker must not introduce concurrent request dispatch without atomic nonce claim")
+nonce_header = (Path(__file__).resolve().parents[1] / "src" / "nonce_journal.h").read_text()
+if "seen()+commit() is not atomic; use claim() for replay admission." not in nonce_header:
+    raise SystemExit("FAIL CP119 nonce journal API must disclose the seen/commit transaction boundary")
+print("PASS CP119 shared DEK/channel state remains single-dispatch; CP120 supplies atomic journal claim")
+
+# CP120: replay admission must use the atomic journal claim, not a separate
+# seen()+commit() sequence. The check+append remains under one exclusive lock.
+for required in (
+    "int arcum_nonce_journal_claim(const char *runtime, const char *digest_hex)",
+    "int seen = journal_contains_locked(fd, st.st_size, digest_hex);",
+    "if (flock(fd, LOCK_EX) != 0 || check_fd(fd, &st) != 0)",
+    "int result = journal_contains_locked(fd, st.st_size, digest_hex);",
+    "return close_journal(fd, dirfd, result);",
+):
+    if required not in nonce_source:
+        raise SystemExit(f"FAIL CP120 atomic nonce-claim implementation missing {required}")
+if "arcum_nonce_journal_claim(g_runtime, hex)" not in broker_source:
+    raise SystemExit("FAIL CP120 broker UNLOCK path does not use atomic nonce claim")
+if "nonce_claimed > 0" not in broker_source or "explicit_bzero(g_secret, 32)" not in broker_source:
+    raise SystemExit("FAIL CP120 duplicate claimant must wipe its provisional DEK")
+for required in (
+    "enum { CONCURRENT_WRITERS = 16 }",
+    "exactly one of 16 same-nonce processes wins atomic claim",
+    "same-nonce race appends exactly one complete record",
+    "uncertain atomic claim remains replay-consumed on retry",
+    "refuse atomic claim against malformed short-write journal",
+):
+    if required not in nonce_fault_test:
+        raise SystemExit(f"FAIL CP120 atomic same-nonce or failure matrix missing {required}")
+print("PASS CP120 broker uses atomic durable nonce claim; 16-way same-nonce race has exactly one winner")
