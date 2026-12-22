@@ -1,0 +1,9 @@
+make -C zero-core -j2 all test-portable
+make -C integration/zero-process-lifecycle clean test
+for i in 1..10: integration/zero-process-lifecycle/build/test-lifecycle
+python3 integration/zero-process-lifecycle/kernel-probe/check_bpf_command_enum.py --source integration/zero-process-lifecycle/kernel-probe/task_storage_spawn_probe.c
+python3 zero-core/scripts/check-bpf-command-custody.py
+python3 -m py_compile zero-core/scripts/check-bpf-command-custody.py
+bash -n zero-core/scripts/run-production-bpf-guest.sh
+bash -n zero-core/scripts/run-broker-owner-e2e-guest.sh
+components/mini-horizon: sh ci/check.sh

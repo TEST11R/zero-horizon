@@ -1,0 +1,5 @@
+9afc00f2d3b36851d77da1369cae60792dabab2c67ffe86b3cc9626b75a50305  zero-core/src/seal.c
+0ac99bd3794215102b3fcb35219c8031559fad78dc072e39153fdbafb5158dcf  zero-core/tests/guest-bpf-command-policy.c
+0e65b11910496d12316fc07b203e365c1677b36ad910c776aad9f209d0eeea8f  zero-core/scripts/run-production-bpf-guest.sh
+176fbe6dda3a85176abb90988dbcc434dc2c0a354fd9f92fc518c7cfd84dd78c  zero-core/scripts/check-bpf-command-custody.py
+e6653628ef04196e63e9b1ce72ef1393b9c2610c1cee69148efae4a76b939ee7  integration/zero-process-lifecycle/tests/test_lifecycle.c

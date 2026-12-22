@@ -1,0 +1,9 @@
+PASS: full Zero Core build and portable suite
+PASS: native process-lifecycle suite (13 scenarios)
+PASS: 10 additional consecutive native lifecycle suite repeats
+PASS: exact 36-command BPF UAPI enum check
+PASS: CP091 production source-custody checker
+PASS: Python checker compilation
+PASS: production guest runner shell syntax
+PASS: broker-owner runner shell syntax
+PASS: Mini Horizon full CI on this CP091 workspace (recorded in mini-horizon-full-ci.log)
