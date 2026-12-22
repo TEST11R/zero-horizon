@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #define CHECK(x,m) do{if(!(x)){fprintf(stderr,"FAIL seal-recovery: %s line=%d errno=%d\n",m,__LINE__,errno);return 1;}}while(0)
 
@@ -91,7 +92,116 @@ static int remove_test_journal_dir(const char *dir) {
     return rmdir(dir);
 }
 
+
+static int test_write_all(int fd, const void *data, size_t length) {
+    const uint8_t *p = data;
+    while (length != 0) {
+        ssize_t n = write(fd, p, length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 0;
+}
+
+static int test_read_all(int fd, void *data, size_t length) {
+    uint8_t *p = data;
+    while (length != 0) {
+        ssize_t n = read(fd, p, length);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        p += (size_t)n;
+        length -= (size_t)n;
+    }
+    return 0;
+}
+
+static int concurrent_generation_transition_test(void) {
+    enum { CONTESTANTS = 16 };
+    char dir[] = "/tmp/arcum-seal-concurrent-XXXXXX";
+    pid_t children[CONTESTANTS];
+    int gate[2] = {-1, -1}, results[2] = {-1, -1};
+    struct arcum_seal_recovery_status status;
+    if (!mkdtemp(dir) || chmod(dir, 0700) != 0) return -1;
+    if (arcum_seal_recovery_begin(dir, 1) != 0 ||
+        arcum_seal_recovery_mark_arming(dir, 1) != 0 ||
+        arcum_seal_recovery_mark_armed(dir, 1) != 0 ||
+        arcum_seal_recovery_complete(dir, 1, 1) != 0 ||
+        pipe(gate) != 0 || pipe(results) != 0) {
+        (void)remove_test_journal_dir(dir);
+        return -1;
+    }
+    for (int i = 0; i < CONTESTANTS; i++) {
+        pid_t child = fork();
+        if (child < 0) {
+            for (int j = 0; j < i; j++) (void)kill(children[j], SIGKILL);
+            for (int j = 0; j < i; j++) (void)waitpid(children[j], NULL, 0);
+            close(gate[0]); close(gate[1]); close(results[0]); close(results[1]);
+            (void)remove_test_journal_dir(dir);
+            return -1;
+        }
+        if (child == 0) {
+            close(gate[1]);
+            close(results[0]);
+            uint8_t token = 0;
+            int rc = test_read_all(gate[0], &token, sizeof token);
+            close(gate[0]);
+            errno = 0;
+            int begin_rc = (rc == 0 && token == 0xa5)
+                ? arcum_seal_recovery_begin(dir, 2) : -1;
+            int result[2] = {
+                begin_rc == 0 ? 1 : 0,
+                begin_rc == 0 ? 0 : errno
+            };
+            int write_rc = test_write_all(results[1], result, sizeof result);
+            close(results[1]);
+            _exit(write_rc == 0 ? 0 : 2);
+        }
+        children[i] = child;
+    }
+    close(gate[0]); gate[0] = -1;
+    close(results[1]); results[1] = -1;
+    uint8_t release[CONTESTANTS];
+    memset(release, 0xa5, sizeof release);
+    if (test_write_all(gate[1], release, sizeof release) != 0) return -1;
+    close(gate[1]); gate[1] = -1;
+    int winners = 0, completed = 0;
+    for (int i = 0; i < CONTESTANTS; i++) {
+        int result[2] = {0, 0};
+        if (test_read_all(results[0], result, sizeof result) != 0) return -1;
+        if (result[0] == 1 && result[1] == 0) winners++;
+        else if (result[0] != 0 || result[1] != EINVAL) return -1;
+        completed++;
+    }
+    close(results[0]); results[0] = -1;
+    for (int i = 0; i < CONTESTANTS; i++) {
+        int child_status = 0;
+        if (waitpid(children[i], &child_status, 0) != children[i] ||
+            !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)
+            return -1;
+    }
+    if (completed != CONTESTANTS || winners != 1 ||
+        arcum_seal_recovery_read(dir, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_PREPARING ||
+        status.generation != 2 || status.sequence != 5 ||
+        arcum_seal_recovery_mark_arming(dir, 2) != 0 ||
+        arcum_seal_recovery_mark_armed(dir, 2) != 0 ||
+        arcum_seal_recovery_begin(dir, 2) == 0) {
+        (void)remove_test_journal_dir(dir);
+        errno = EPROTO;
+        return -1;
+    }
+    if (remove_test_journal_dir(dir) != 0) return -1;
+    return 0;
+}
+
 int main(void){
+    for (unsigned race = 0; race < 5; race++) {
+        CHECK(concurrent_generation_transition_test() == 0,
+              "16 competing process starts serialize to exactly one generation-2 transition; losers fail with EINVAL");
+    }
+    puts("PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts");
     char dir[]="/tmp/arcum-seal-recovery-XXXXXX";CHECK(mkdtemp(dir)!=NULL,"mkdtemp");CHECK(chmod(dir,0700)==0,"private mode");
     struct arcum_seal_recovery_status s;
     CHECK(arcum_seal_recovery_read(dir,&s)==0&&s.state==ARCUM_RECOVERY_IDLE&&s.sequence==0,"missing journal is idle");

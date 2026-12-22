@@ -1,0 +1,9 @@
+$ make -C zero-core -j2 bin/arcum-seal-recovery-test
+PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts
+PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection
+$ make -C zero-core -j2 all test-portable
+PASS full Zero Core build/portable suite (exit 0; all listed portable tests passed)
+$ make -C integration/zero-process-lifecycle clean test
+PASS all zero-process-lifecycle prototype tests (14 scenarios)
+$ python3 integration/zero-process-lifecycle/kernel-probe/check_bpf_command_enum.py --source integration/zero-process-lifecycle/kernel-probe/task_storage_spawn_probe.c
+PASS 36 distinct enum bpf_cmd values represented exactly once
