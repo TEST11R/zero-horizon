@@ -1,0 +1,9 @@
+RUN=1
+PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection
+BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim
+RUN=2
+PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection
+BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim
+RUN=3
+PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection
+BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim

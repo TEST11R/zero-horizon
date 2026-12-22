@@ -1,0 +1,14 @@
+CP112 nonce journal process-crash matrix
+========================================
+Run 1: PASS
+  - existing journal, writer exits after complete record write / before fsync
+  - existing journal, writer exits after successful file fsync / before return
+  - new journal, writer exits after file fsync / before parent-directory fsync
+  - parent reopens and detects each exact nonce digest
+  - previous file-fsync and directory-fsync error injection remains fail-closed
+Run 2: PASS (same assertions)
+Run 3: PASS (same assertions)
+
+Scope: native Linux process death/reopen under one running kernel.
+Not qualified: physical power loss, controller cache loss, host/provider rollback,
+TPM monotonic anti-rollback, or malicious host-root journal deletion.

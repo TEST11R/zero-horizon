@@ -2116,3 +2116,23 @@ for required in (
     if required not in recovery_fault_test:
         raise SystemExit(f"FAIL CP111 recovery journal process-stop test missing {required}")
 print("PASS CP111 recovery journal process-stop cut points are wired")
+
+# CP112: nonce replay journal write/fsync process-crash cutpoints.
+nonce_fault_test = (Path(__file__).resolve().parents[1] / "tests" / "nonce-journal-fault-test.c").read_text()
+for required in (
+    "static int crash_after_complete_write",
+    "static int crash_fsync_call",
+    "writer process died after complete record write before file fsync",
+    "writer process died after successful file fsync and before return",
+    "new-journal writer died after file fsync before parent-directory fsync",
+    "arcum_nonce_journal_seen(dir, before_sync_digest) == 1",
+    "arcum_nonce_journal_seen(dir, after_sync_digest) == 1",
+    "arcum_nonce_journal_seen(new_dir, new_digest) == 1",
+    "BOUNDARY process death/reopen in one kernel only",
+):
+    if required not in nonce_fault_test:
+        raise SystemExit(f"FAIL CP112 nonce journal crash/replay regression missing {required}")
+nonce_makefile = (Path(__file__).resolve().parents[1] / "Makefile").read_text()
+if "-Wl,--wrap=fsync -Wl,--wrap=write" not in nonce_makefile:
+    raise SystemExit("FAIL CP112 nonce journal fault target must wrap both fsync and write")
+print("PASS CP112 nonce journal write/fsync process-crash cutpoints and post-reopen replay checks are wired")

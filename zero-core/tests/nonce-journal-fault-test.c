@@ -1,6 +1,7 @@
-/* Fault injection for nonce-journal fsync errors, using GNU ld wrapping.
- * The module must return FAIL when either the journal data fsync or the
- * new journal's parent-directory fsync fails. No privileged operations.
+/* Fault injection for nonce-journal fsync errors and process-crash cutpoints.
+ * Process exits model a dead writer followed by reopen in the same running
+ * kernel. They do NOT establish power-loss, controller-cache or directory
+ * durability across physical power removal.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -10,23 +11,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern int __real_fsync(int fd);
+extern ssize_t __real_write(int fd, const void *buf, size_t count);
 static int fsync_count;
 static int fail_call;
+static int crash_fsync_call;
+static int crash_after_complete_write;
 int __wrap_fsync(int fd) {
     ++fsync_count;
     if (fsync_count == fail_call) {
         errno = EIO;
         return -1;
     }
-    return __real_fsync(fd);
+    int rc = __real_fsync(fd);
+    if (rc == 0 && fsync_count == crash_fsync_call) _exit(78);
+    return rc;
+}
+ssize_t __wrap_write(int fd, const void *buf, size_t count) {
+    ssize_t rc = __real_write(fd, buf, count);
+    if (crash_after_complete_write && rc == (ssize_t)count) {
+        crash_after_complete_write = 0;
+        _exit(77);
+    }
+    return rc;
 }
 #define CHECK(x, msg) do { if (!(x)) { \
-    fprintf(stderr, "FAIL nonce journal fsync injection: %s line=%d\n", \
+    fprintf(stderr, "FAIL nonce journal fault qualification: %s line=%d\\n", \
             msg, __LINE__); return 1; \
 } } while (0)
+
+static void fill_digest(char digest[65], char byte) {
+    memset(digest, byte, 64);
+    digest[64] = 0;
+}
+static int wait_for_exit(pid_t pid, int expected, const char *what) {
+    int status = 0;
+    pid_t got;
+    do { got = waitpid(pid, &status, 0); } while (got < 0 && errno == EINTR);
+    if (got != pid || !WIFEXITED(status) || WEXITSTATUS(status) != expected) {
+        fprintf(stderr, "FAIL nonce journal child status: %s expected=%d status=%d errno=%d\\n",
+                what, expected, status, errno);
+        return -1;
+    }
+    return 0;
+}
 
 int main(void) {
     char dir[] = "/tmp/arcum-nonce-durable-XXXXXX";
@@ -34,42 +65,101 @@ int main(void) {
     char path[512], digest[65];
     CHECK(snprintf(path, sizeof path, "%s/nonces", dir) <
           (int)sizeof path, "journal pathname");
-    memset(digest, 'a', 64);
-    digest[64] = 0;
+    fill_digest(digest, 'a');
 
-    fsync_count = 0;
-    fail_call = 0;
+    fsync_count = 0; fail_call = 0; crash_fsync_call = 0;
     CHECK(arcum_nonce_journal_commit(dir, digest) == 0,
           "new journal normal commit");
     CHECK(fsync_count == 2, "new journal fsyncs file and directory");
     CHECK(arcum_nonce_journal_seen(dir, digest) == 1, "committed record readable");
 
-    fsync_count = 0;
-    fail_call = 0;
+    fsync_count = 0; fail_call = 0;
     CHECK(arcum_nonce_journal_commit(dir, digest) == 0,
           "existing journal normal commit");
     CHECK(fsync_count == 1, "existing journal only file fsync");
     CHECK(unlink(path) == 0, "reset journal for failure injection");
 
-    fsync_count = 0;
-    fail_call = 1;
+    fsync_count = 0; fail_call = 1;
     CHECK(arcum_nonce_journal_commit(dir, digest) == -1,
           "injected data fsync failure refuses success");
     CHECK(fsync_count == 1, "data fsync injection actually triggered");
     CHECK(unlink(path) == 0, "reset file after data sync failure");
 
-    fsync_count = 0;
-    fail_call = 2;
+    fsync_count = 0; fail_call = 2;
     CHECK(arcum_nonce_journal_commit(dir, digest) == -1,
           "injected directory fsync failure refuses success");
     CHECK(fsync_count == 2, "directory fsync injection triggered");
 
-    fsync_count = 0;
-    fail_call = 1;
+    fsync_count = 0; fail_call = 1;
     CHECK(arcum_nonce_journal_commit(dir, digest) == -1,
           "existing journal data fsync failure refuses success");
     CHECK(fsync_count == 1, "existing journal only data fsync attempted");
-    CHECK(unlink(path) == 0 && rmdir(dir) == 0, "cleanup fixture");
-    puts("PASS nonce journal fsync failures fail closed; new file syncs parent directory");
+    CHECK(unlink(path) == 0, "reset before process-crash matrix");
+
+    /* Seed a pre-existing journal so the first cutpoint is an append. */
+    char base_digest[65], before_sync_digest[65], after_sync_digest[65];
+    fill_digest(base_digest, 'b');
+    fill_digest(before_sync_digest, 'c');
+    fill_digest(after_sync_digest, 'd');
+    fsync_count = 0; fail_call = 0;
+    CHECK(arcum_nonce_journal_commit(dir, base_digest) == 0,
+          "seed existing journal for crash tests");
+
+    pid_t child = fork();
+    CHECK(child >= 0, "fork before-file-fsync writer");
+    if (child == 0) {
+        fsync_count = 0; fail_call = 0; crash_fsync_call = 0;
+        crash_after_complete_write = 1;
+        (void)arcum_nonce_journal_commit(dir, before_sync_digest);
+        _exit(90);
+    }
+    CHECK(wait_for_exit(child, 77, "complete write before file fsync") == 0,
+          "writer process died after complete record write before file fsync");
+    CHECK(arcum_nonce_journal_seen(dir, base_digest) == 1,
+          "pre-existing journal seed survives write cutpoint");
+    CHECK(arcum_nonce_journal_seen(dir, before_sync_digest) == 1,
+          "reopen sees complete appended nonce after writer death before fsync");
+
+    child = fork();
+    CHECK(child >= 0, "fork after-file-fsync writer");
+    if (child == 0) {
+        fsync_count = 0; fail_call = 0; crash_fsync_call = 1;
+        crash_after_complete_write = 0;
+        (void)arcum_nonce_journal_commit(dir, after_sync_digest);
+        _exit(91);
+    }
+    CHECK(wait_for_exit(child, 78, "existing journal after file fsync") == 0,
+          "writer process died after successful file fsync and before return");
+    CHECK(arcum_nonce_journal_seen(dir, after_sync_digest) == 1,
+          "reopen sees fsynced nonce after writer death before return");
+
+    /* A new file has a second durability step: its parent directory fsync.
+     * Exit immediately after the file fsync, before that directory fsync. */
+    char new_dir[] = "/tmp/arcum-nonce-newfile-XXXXXX";
+    CHECK(mkdtemp(new_dir), "create fresh directory for new-journal cutpoint");
+    char new_digest[65], new_path[512];
+    fill_digest(new_digest, 'e');
+    CHECK(snprintf(new_path, sizeof new_path, "%s/nonces", new_dir) <
+          (int)sizeof new_path, "new journal pathname");
+    child = fork();
+    CHECK(child >= 0, "fork new-journal writer");
+    if (child == 0) {
+        fsync_count = 0; fail_call = 0; crash_fsync_call = 1;
+        crash_after_complete_write = 0;
+        (void)arcum_nonce_journal_commit(new_dir, new_digest);
+        _exit(92);
+    }
+    CHECK(wait_for_exit(child, 78, "new journal after file fsync before parent fsync") == 0,
+          "new-journal writer died after file fsync before parent-directory fsync");
+    CHECK(access(new_path, F_OK) == 0, "new journal entry visible after child death");
+    CHECK(arcum_nonce_journal_seen(new_dir, new_digest) == 1,
+          "reopen detects nonce in new journal before parent-directory fsync");
+
+    CHECK(unlink(path) == 0 && rmdir(dir) == 0,
+          "cleanup existing-journal fixture");
+    CHECK(unlink(new_path) == 0 && rmdir(new_dir) == 0,
+          "cleanup new-journal fixture");
+    puts("PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection");
+    puts("BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim");
     return 0;
 }

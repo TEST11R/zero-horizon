@@ -1261,3 +1261,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for these process-crash/reopen cutpoints on one running kernel.
 - **Does not prove:** host power-loss/controller-cache-loss, parent-directory durability after power removal, provider snapshot rollback, native KVM/TPM or independent kernel/BPF/LSM review.
 - **Evidence:** `zero-core/tests/results/cp111-recovery-journal-process-crash-cutpoints-20261222/`.
+
+
+## ZH-T095 — CP112 nonce replay-journal process-crash cutpoints (2026-12-22)
+
+- **Target:** native Linux nonce-journal fault-injection test; GNU ld wrappers on write(2) and fsync(2).
+- **Method:** three child-process exits: after a complete appended 65-byte digest record but before file fsync; after existing-journal file fsync succeeds but before commit returns; and after a new-journal file fsync succeeds but before parent-directory fsync.
+- **Observed:** 3/3 consecutive runs passed. The parent reopens the journal after each child death and arcum_nonce_journal_seen() detects the exact digest. The original file-fsync and parent-directory-fsync error injections still refuse success.
+- **Verdict:** PASS for the named process-death/reopen cases in the same running kernel.
+- **Does not prove:** physical power-loss, controller-cache-loss, directory-entry durability after power removal, provider snapshot rollback resistance or hardware-backed anti-rollback.
+- **Evidence:** zero-core/tests/results/cp112-nonce-journal-process-crash-cutpoints-20261222/.
