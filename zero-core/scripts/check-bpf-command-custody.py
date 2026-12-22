@@ -1382,8 +1382,81 @@ for required in (
         raise SystemExit(f"FAIL CP084 production guest mode is incomplete: {required}")
 if 'case "$lock_drop_receipt" in 0|1' not in runner:
     raise SystemExit("FAIL CP084 selector lacks strict boolean validation")
-if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ]; }' not in runner:
+if 'if { [ "$lock_after_roundtrip" = "1" ] || [ "$lock_drop_receipt" = "1" ] || [ "$lock_partial_receipt" = "1" ]; }' not in runner:
     raise SystemExit("FAIL CP084 must remain isolated from recovery/Guardian-loss modes")
+
+# CP085: the injected partial encrypted GATED frame is test-only, uses the
+# normal channel sealer and leaves the strict owner frame receiver to reject it.
+partial_start = broker.find("static int e2e_send_partial_gated_receipt(")
+partial_end = broker.find("\n#endif", partial_start)
+if partial_start < 0 or partial_end < 0:
+    raise SystemExit("FAIL CP085 partial GATED receipt helper missing or not test-only")
+partial_prog = broker[partial_start:partial_end]
+for required in (
+    "ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES",
+    'strcmp(resp, "OK state=GATED',
+    "arcum_channel_seal(",
+    "requested >= written",
+    "send(fd, frame + sent",
+    "MSG_NOSIGNAL",
+    "arcum_channel_clear(ch)",
+    "g_e2e_partial_receipt_injected = 1",
+    "CP085 transmitted partial GATED receipt bytes=%zu total=%zu",
+):
+    if required not in partial_prog:
+        raise SystemExit(f"FAIL CP085 partial encrypted frame helper missing {required}")
+reply_start = broker.find("static int reply_send(")
+reply_end = broker.find("static void watcher_on_signal(", reply_start)
+if reply_start < 0 or reply_end < 0:
+    raise SystemExit("FAIL CP085 reply_send test injection boundary missing")
+reply_prog = broker[reply_start:reply_end]
+if "#ifdef ARCUM_TEST_HOOKS" not in reply_prog or "e2e_send_partial_gated_receipt" not in reply_prog:
+    raise SystemExit("FAIL CP085 partial receipt injector is not confined to test builds")
+lock_start = broker.find("if (g_lock_requested)")
+lock_end = broker.find("} else if (g_key_held", lock_start)
+lock_prog = broker[lock_start:lock_end]
+for required in (
+    "g_e2e_partial_receipt_injected",
+    "LOCK GATED receipt delivery failed after partial frame; continuing revoke",
+    "break;",
+):
+    if required not in lock_prog:
+        raise SystemExit(f"FAIL CP085 broker does not continue revoke after partial receipt: {required}")
+owner_partial_start = owner.find("if (g_e2e_lock_partial_receipt)")
+owner_partial_end = owner.find("} else if (g_e2e_lock_drop_receipt)", owner_partial_start)
+if owner_partial_start < 0 or owner_partial_end < 0:
+    raise SystemExit("FAIL CP085 owner partial-receipt mode missing")
+owner_partial = owner[owner_partial_start:owner_partial_end]
+for required in (
+    'arcum_channel_socket_send(fd, &ch, lock_command',
+    "arcum_channel_socket_recv(fd, &ch",
+    "recv_rc == 0 || ch.initialized",
+    "arcum_channel_clear(&ch)",
+    "ZH085_LOCK_RECEIPT_PARTIAL_PASS",
+):
+    if required not in owner_partial:
+        raise SystemExit(f"FAIL CP085 owner does not reject/destroy truncated frame: {required}")
+for required in (
+    "E2E_LOCK_PARTIAL_RECEIPT",
+    "e2e-lock-partial-receipt",
+    "ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES=24",
+    "--e2e-lock-partial-receipt",
+    "ZH085_LOCK_RECEIPT_PARTIAL_PASS",
+    "CP085 transmitted partial GATED receipt bytes=24 total=",
+    "LOCK GATED receipt delivery failed after partial frame; continuing revoke",
+    "retiring self after LOCK group revoke",
+    "^state=GATED",
+    "^key_held=0",
+    'wait "$BPID"',
+):
+    if required not in runner:
+        raise SystemExit(f"FAIL CP085 production guest runner mode missing {required}")
+if 'case "$lock_partial_receipt" in 0|1' not in runner:
+    raise SystemExit("FAIL CP085 selector lacks strict boolean validation")
+if "lock_modes=$((lock_after_roundtrip + lock_drop_receipt + lock_partial_receipt))" not in runner:
+    raise SystemExit("FAIL CP085 receipt test modes are not mutually exclusive")
+if '[ "$lock_partial_receipt" = "1" ];' not in runner:
+    raise SystemExit("FAIL CP085 partial receipt scenario is not constrained to the fresh normal-Guardian guest")
 
 print("PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody")
 
@@ -1393,3 +1466,5 @@ print("PASS CP082 supervisor sched_process_exit identity publication, exact rese
 print("PASS CP083 signed owner LOCK receipt closes its authenticated channel against same-channel PUT/GET/UNLOCK/duplicate-LOCK probes")
 
 print("PASS CP084 deterministic owner disconnect before LOCK GATED receipt; broker fails receipt delivery and continues revoke/self-retirement")
+
+print("PASS CP085 correctly encrypted but truncated GATED receipt is rejected by owner and broker continues session/group revoke")

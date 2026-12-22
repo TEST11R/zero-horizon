@@ -1,0 +1,11 @@
+29d45db067b0def9e62ee336a0cfebc327bbefeecec061b892946ea67d2d08ea  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-abandoned-receipt-regression.serial.log.gz
+a83877dd3ecc44ef487a784b44ef3949ba813fe5a73afc37f907ae4d5b56af20  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-delivered-receipt-regression.serial.log.gz
+8cee1b6349c07dd363f3a9a797a538fd7c240f7763f317ae736ac0ea3b65b175  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-normal-mode-regression.serial.log.gz
+718b95f252d2386f1ef56f8dc0615ff65b077f535780420cbd29ad73af7d4e5e  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-partial-run-1.serial.log.gz
+9d422eb91647962cfbb157b0a21fe60830d99c48210e5775022ee4006bfc6846  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-partial-run-2.serial.log.gz
+03807683442f3cab79e247808fab702ecb92f3ebf3f009708423f7c1b1570b0d  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-partial-run-3.serial.log.gz
+f4aa2c7c1fdf24baafdc2d163cb4840c0b5252dce352404b280a40997b8b965a  zero-core/tests/results/cp085-partial-lock-receipt-20261222/aarch64-partial-inputs-source.txt
+a8b291cf7dc28911760234dc8c148830de9e3effc149bf366bda0d6d7f9ad336  zero-core/tests/results/cp085-partial-lock-receipt-20261222/abandoned-receipt-inputs-source.txt
+8554ce902bb787a7db3d8f8363ed09a9938081c6bbcbb439afcfdcb6aab17fcb  zero-core/tests/results/cp085-partial-lock-receipt-20261222/delivered-receipt-inputs-source.txt
+603569d3722996fedc5b265e7ab6491912958882c6442448bf07b7b859937a0f  zero-core/tests/results/cp085-partial-lock-receipt-20261222/normal-mode-inputs-source.txt
+5001ed42be4fcb048d49a8a8022ed8bfe63bb229fd0a4bef417f977e078c6e15  zero-core/tests/results/cp085-partial-lock-receipt-20261222/README.md

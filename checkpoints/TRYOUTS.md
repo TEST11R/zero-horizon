@@ -976,3 +976,19 @@ A test execution and a security result are different claims. A missing prerequis
 - **Evidence:** zero-core/tests/results/cp084-lock-receipt-disconnect-20261222/ contains three compressed disconnect logs, one compressed normal-mode regression, runner-generated input hashes, README and SHA256SUMS.
 - **Verdict:** PASS for the tested authenticated LOCK send followed by peer disconnect before receipt delivery.
 - **Does not prove:** partial GATED frame writes, FIN/RST/half-close variants, send/flush ambiguity beyond the forced disconnected-peer failure, peer loss during frame construction, LOCK-before-acceptance, queued/in-flight command ordering, replay/reconnect, process crashes at journal boundaries, real power loss, provider anti-rollback, native hardware/KVM/Firecracker/jailer or independent review.
+
+
+## CP-085 — partial encrypted LOCK receipt rejection (2026-12-22)
+
+- **Target:** /data/gpt-zero/zero-horizon-cp085, branch work/cp085-partial-lock-receipt-20261222, based on CP084 3bae67f3b884015c8ff8c9551651ab27616e5cd7.
+- **Production path:** real signed owner client and production broker test binary in the disposable Oracle Linux 7.0.0-1017 AArch64 QEMU TCG guest; BPF LSM/TASK_STORAGE, AppArmor, Landlock and seccomp remain active.
+- **Broker injection:** in ARCUM_TEST_HOOKS only, the GATED reply path uses arcum_channel_seal to create the actual encrypted frame, validates the requested prefix is nonzero and shorter than the complete frame, sends exactly 24 bytes with MSG_NOSIGNAL, destroys the broker channel state and returns failure. This writes 24/44 bytes (13-byte header plus 11 bytes of the encrypted body/tag).
+- **Owner acceptance:** after normal authentication/lease and same-session UNLOCK/PUT/GET, owner sends LOCK and invokes arcum_channel_socket_recv. The frame receiver must fail on EOF with an incomplete authenticated frame and destroy owner channel state. A complete frame or retained channel state fails the test.
+- **Broker requirement:** after partial send failure, broker records the distinct partial-frame failure, revokes the owner session and protected group, completes reaper/self-retirement, exits zero, preserves state=GATED and key_held=0.
+- **Exact guest command:** E2E_LOCK_PARTIAL_RECEIPT=1 E2E_RUNS=3 bash zero-core/scripts/run-broker-owner-e2e-guest.sh /tmp/zh029-production-bpf-command/Image /tmp/zh029-production-bpf-command/root /tmp/cp085-partial-receipt-aarch64-final.
+- **Observed:** three fresh AArch64 QEMU TCG boots PASS 3/3; each records 24/44 bytes transmitted, ZH085_LOCK_RECEIPT_PARTIAL_PASS, owner frame rejection/channel destruction, broker partial-receipt failure audit, owner-session revocation, LOCK group self-retirement, state=GATED, key_held=0, 18-link marker and no kernel panic/BUG/workqueue warning.
+- **Compatibility regressions:** expanded runner passes 1/1 for default normal UNLOCK/PUT/GET/channel close, CP083 delivered-receipt post-LOCK negative matrix, and CP084 owner disconnect before GATED receipt.
+- **Build/regression:** full make -C zero-core -j2 all, make -C zero-core -j2 test-portable, make -C integration/zero-process-lifecycle clean test, source-custody checker through CP085, exact 36-command BPF enum, runner shell/Python syntax and git diff --check: PASS.
+- **Evidence:** zero-core/tests/results/cp085-partial-lock-receipt-20261222/ contains three partial-frame logs, three compatibility logs, four input manifests, README and SHA256SUMS.
+- **Verdict:** PASS for one deterministic 24/44-byte encrypted GATED receipt cut point on the stated QEMU TCG guest scope.
+- **Does not prove:** all other cut points, send-buffer pressure, kernel delivery acknowledgment/flush ambiguity, FIN/RST/half-close variants, LOCK-before-acceptance, queued/in-flight ordering, replay/reconnect, process crashes, power loss, provider anti-rollback, native hardware/runtime or independent review.

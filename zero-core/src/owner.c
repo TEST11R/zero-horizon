@@ -22,6 +22,7 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
 static int g_e2e_roundtrip;
 static int g_e2e_lock_after_roundtrip;
 static int g_e2e_lock_drop_receipt;
+static int g_e2e_lock_partial_receipt;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
@@ -392,7 +393,29 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         fflush(stdout);
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
     }
-    if (g_e2e_lock_drop_receipt) {
+    if (g_e2e_lock_partial_receipt) {
+        static const uint8_t lock_command[] = "LOCK";
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: unable to send LOCK before partial receipt test\\n");
+            goto done;
+        }
+        size_t partial_len = 0;
+        int recv_rc = arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                                                sizeof resp - 1u,
+                                                &partial_len);
+        if (recv_rc == 0 || ch.initialized) {
+            fprintf(stderr,
+                    "auth-unlock: truncated GATED receipt was accepted as a complete frame\\n");
+            goto done;
+        }
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        arcum_cleanse(resp, sizeof resp);
+        puts("PASS owner rejected truncated authenticated GATED receipt and destroyed channel state");
+        puts("ZH085_LOCK_RECEIPT_PARTIAL_PASS");
+    } else if (g_e2e_lock_drop_receipt) {
         static const uint8_t lock_command[] = "LOCK";
         if (arcum_channel_socket_send(fd, &ch, lock_command,
                                       sizeof lock_command - 1u) != 0) {
@@ -666,6 +689,8 @@ int main(int argc, char **argv) {
             g_e2e_lock_after_roundtrip = 1;
         else if (strcmp(argv[i], "--e2e-lock-drop-receipt") == 0)
             g_e2e_lock_drop_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-partial-receipt") == 0)
+            g_e2e_lock_partial_receipt = 1;
 #endif
         else if (!cmd) cmd = argv[i];
         else {
