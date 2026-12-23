@@ -2831,5 +2831,64 @@ print("PASS CP140 stale authority snapshots and copied instances cannot mint or 
 print("PASS CP141 outstanding recovery capabilities are invalid after generation rotation and lease revocation; revoked generations cannot be reused")
 print("PASS CP142 capability subject/generation/magic/expiry/proof digest/MAC tampering rejected; failed checks preserve authority state")
 print("PASS CP143 tampered recovery capabilities and mismatched lease contexts cannot append RECOVERED or advance the journal")
+# CP147: the x86 QEMU arm-success fixture must use a live pre-ARM
+# Guardian. Keep the fail-closed ARM requirement; do not paper over a stale
+# fixture by weakening the production/test ARM guard.
+guest_source = (Path(__file__).resolve().parents[1] / "tests" / "guest-bpf-command-policy.c").read_text()
+arm_mode_start = guest_source.find('if (argc > 1 && strcmp(argv[1], "--arm-success") == 0)')
+arm_mode_end = guest_source.find('\n    uint32_t key = 0, value = UINT32_C(0x5a17c0de);', arm_mode_start)
+if arm_mode_start < 0 or arm_mode_end < 0:
+    raise SystemExit("FAIL CP147 arm-success guest fixture source boundaries missing")
+arm_mode_source = guest_source[arm_mode_start:arm_mode_end]
+guardian_fork_pos = arm_mode_source.find("guardian = fork();")
+guardian_prepare_pos = arm_mode_source.find("arcum_seal_guardian_prepare()")
+guardian_register_pos = arm_mode_source.find("arcum_seal_register_guardian_pidfd(")
+arm_call_pos = arm_mode_source.find("if (arcum_seal_arm() != 0)")
+guardian_stop_pos = arm_mode_source.find('cp081_write_all(guardian_stop[1], "G", 1)')
+if min(guardian_fork_pos, guardian_prepare_pos, guardian_register_pos,
+       arm_call_pos, guardian_stop_pos) < 0 or not (
+       guardian_fork_pos < guardian_prepare_pos < guardian_register_pos <
+       arm_call_pos < guardian_stop_pos):
+    raise SystemExit("FAIL CP147 arm-success must prepare/register a live Guardian before ARM and release it afterwards")
+namespace_helper_start = guest_source.find("static int check_namespace_syscalls_denied(")
+namespace_helper_end = guest_source.find("static int descendant_fork_is_denied(", namespace_helper_start)
+namespace_helper = guest_source[namespace_helper_start:namespace_helper_end]
+unshare_reset = namespace_helper.find("errno = 0;")
+unshare_call = namespace_helper.find("syscall(SYS_unshare, 0)")
+setns_reset = namespace_helper.find("errno = 0;", unshare_call)
+setns_call = namespace_helper.find("syscall(SYS_setns, -1, 0)")
+if min(namespace_helper_start, namespace_helper_end, unshare_reset,
+       unshare_call, setns_reset, setns_call) < 0 or not (
+       unshare_reset < unshare_call < setns_reset < setns_call):
+    raise SystemExit("FAIL CP147 namespace seccomp probes must clear errno before both syscall checks")
+owner_kill_a = arm_mode_source.find("if (kill((pid_t)spawn_result.first_child_pid, SIGKILL) != 0)")
+owner_kill_b = arm_mode_source.find("if (kill((pid_t)second_spawn_batch.first_child_pid, SIGKILL) != 0)")
+namespace_request = arm_mode_source.find("request namespace seccomp checks after owner workload release")
+if min(owner_kill_a, owner_kill_b, namespace_request) < 0 or not (
+    owner_kill_a < owner_kill_b < namespace_request):
+    raise SystemExit("FAIL CP147 existing supervisors must be queried for seccomp only after owner releases their held descendants")
+seal_source = (Path(__file__).resolve().parents[1] / "src" / "seal.c").read_text()
+arm_guard_start = seal_source.find("int arcum_seal_arm(void)")
+arm_guard_end = seal_source.find("/* Verify every enrolled member", arm_guard_start)
+arm_guard_source = seal_source[arm_guard_start:arm_guard_end]
+if ("if (g_guardian_count != SEAL_GUARDIAN_MAX)" not in arm_guard_source or
+    "if (g_guardian_count == 0)" not in arm_guard_source or
+    "ARM requires an active Guardian" not in arm_guard_source):
+    raise SystemExit("FAIL CP147 ARM must continue requiring active Guardian slots in production and test builds")
+kill_start = seal_source.find("static int build_kill_prog(")
+kill_end = seal_source.find("/* Return -EPERM once the sealed flag", kill_start)
+kill_source = seal_source[kill_start:kill_end]
+for required in (
+    "pids-map miss must therefore continue into the private task record",
+    "storage_lookup=n;",
+    "out[pids_null].off=(int16_t)(storage_lookup-pids_null-1);",
+    "storage_null=n; E(I_JEQ_IMM(R0,0,0));",
+    "guardian_target_jump=n; E(I_JEQ_IMM(R0,SEAL_TASK_ROLE_GUARDIAN,0));",
+):
+    if required not in kill_source:
+        raise SystemExit(f"FAIL CP147 task_kill must enforce signal policy for TASK_STORAGE descendants; missing {required}")
 print("PASS CP144 secretmem capability-key binding is non-null, same-map idempotent and rejects alternate-map rebinding")
 print("PASS CP145 all broker fork sites enumerated; pre-secretmem daemon fork is ordered before mapping and every post-secretmem child unmaps secrets")
+print("PASS CP147 arm-success fixture registers a blindfolded live Guardian before ARM and releases it cleanly; ARM guard remains fail-closed")
+print("PASS CP147 task_kill follows direct-pid-map misses into TASK_STORAGE so workload descendants cannot bypass owner/Guardian signal policy")
+print("PASS CP147 owner releases held workload descendants before existing supervisors are asked to verify namespace seccomp")

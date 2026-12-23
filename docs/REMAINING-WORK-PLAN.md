@@ -2,30 +2,27 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP146. CP130–CP141 replace
-the caller-asserted recovery-proof integer with a signed-lease capability,
-protect the process MAC key and authority integrity state in secret memory,
-reject copied/restored authority snapshots, and invalidate capabilities
-after lease generation rotation or revocation. CP142 validates capability
-field/caller-context tampering. CP143 tests the public recovery-journal API
-and proves those failures cannot append RECOVERED. CP144 verifies that
-secret-memory capability-key binding is non-null, idempotent only for the
-same region, and refuses alternate-region rebinding without altering it.
-CP145 adds a source-custody inventory of every broker fork path: the sole
-pre-secretmem daemon fork stays before mapping setup; both post-secretmem
-children must unmap inherited secret/identity pages. CP146 then cross-builds
-the complete Zero Core `all` target for x86-64 and passes 18 fresh x86-64
-QEMU TCG boots across six full-seal, Guardian owner-death, task-free,
-capacity, concurrent-reaper and primary/standby-failover lanes. The reusable
-x86 runner defaults to Guardian-backed ARM and rejects the obsolete
-Guardian-less arm-success fixture. See
+The integrated Zero Horizon branch is at CP147. CP130–CP145 establish signed
+recovery capabilities, secret-memory custody, fork-child secret unmapping,
+authority anti-replay, lease lifecycle invalidation and recovery-journal
+tamper refusal. CP146 cross-builds the complete Zero Core `all` target for
+x86-64 and passes 18 fresh x86-64 QEMU TCG boots across six full-seal,
+Guardian owner-death, task-free, capacity, concurrent-reaper and
+primary/standby-failover lanes. CP147 fixes a task-kill policy gap by
+continuing direct-PID-map misses into TASK_STORAGE so enrolled workload
+descendants receive role/lifecycle and owner/Guardian signal authorization.
+It also validates a Guardian-backed ARM fixture and the inherited namespace
+seccomp checks: 3/3 full-seal-init and 3/3 arm-success x86-64 TCG boots pass.
+AArch64 full build, portable suite, source-custody checker and complete
+x86-64 cross-build pass. See
+`docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, the CP130–CP146 evidence
-bundle and `docs/DEPENDENCY-STATUS-AUDIT-2026-12-23.md`.
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP147
+evidence bundle.
 
-CP146 adds x86-64 guest-emulation coverage, not native x86 hardware sign-off.
-CP146 is still a software/emulated-test checkpoint, not a production release gate.
-ZH-015 and overall Zero Horizon remain PARTIAL.
+CP146–CP147 add x86-64 guest-emulation coverage, not native x86 hardware
+sign-off. These remain software/emulated-test checkpoints, not a production
+release gate. ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)
 

@@ -502,10 +502,12 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd, int barr
                     result.first_child_pid = (int)child;
                     errno = 0;
                     int term_rc = kill(child, SIGTERM);
-                    result.supervisor_sigterm_denied = term_rc == -1 && errno == EPERM;
+                    int term_errno = errno;
+                    result.supervisor_sigterm_denied = term_rc == -1 && term_errno == EPERM;
                     errno = 0;
                     int kill_rc = kill(child, SIGKILL);
-                    result.supervisor_sigkill_denied = kill_rc == -1 && errno == EPERM;
+                    int kill_errno = errno;
+                    result.supervisor_sigkill_denied = kill_rc == -1 && kill_errno == EPERM;
                     result.children_created++;
                     result.child_fork_denied++;
                 } else {
@@ -6293,6 +6295,9 @@ int main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--arm-success") == 0) {
         int protected_gate[2], foreign_gate[2], foreign_result[2];
+        int guardian_ready[2] = {-1, -1}, guardian_stop[2] = {-1, -1};
+        int guardian_pidfd = -1;
+        pid_t guardian = -1;
         int link_fds[32];
         uint32_t map_key = 0, map_value = UINT32_C(0x31c0ffee), observed = 0;
         union bpf_attr map_attr;
@@ -6320,7 +6325,8 @@ int main(int argc, char **argv) {
         int protected_result[2], second_result[2], spawn_barrier[2];
         if (pipe(protected_gate) != 0 || pipe(foreign_gate) != 0 ||
             pipe(foreign_result) != 0 || pipe(protected_result) != 0 ||
-            pipe(second_result) != 0 || pipe(spawn_barrier) != 0) {
+            pipe(second_result) != 0 || pipe(spawn_barrier) != 0 ||
+            pipe(guardian_ready) != 0 || pipe(guardian_stop) != 0) {
             perror("pipe setup"); return 1;
         }
         pid_t protected = fork();
@@ -6491,6 +6497,45 @@ int main(int argc, char **argv) {
             perror("authorize protected group supervisors"); return 1;
         }
         memset(test_lease_digest, 0, sizeof test_lease_digest);
+
+        /* CP147: ARM now requires an active Guardian. Keep the real Guardian
+         * process alive and blindfolded across ARM and the complete group
+         * lifecycle exercise; do not bypass the production preflight. */
+        guardian = fork();
+        if (guardian < 0) { perror("fork arm-success Guardian"); return 1; }
+        if (guardian == 0) {
+            close(guardian_ready[0]);
+            close(guardian_stop[1]);
+            if (arcum_seal_guardian_prepare() != 0 ||
+                cp081_write_all(guardian_ready[1], "R", 1) != 0)
+                _exit(108);
+            char guardian_release = 0;
+            if (cp081_read_all(guardian_stop[0], &guardian_release, 1) != 0 ||
+                guardian_release != 'G')
+                _exit(109);
+            _exit(0);
+        }
+        close(guardian_ready[1]); guardian_ready[1] = -1;
+        close(guardian_stop[0]); guardian_stop[0] = -1;
+        char guardian_ready_byte = 0;
+        if (cp081_read_all(guardian_ready[0], &guardian_ready_byte, 1) != 0 ||
+            guardian_ready_byte != 'R') {
+            fprintf(stderr, "FAIL CP147 Guardian failed pre-ARM blindfold preparation\\n");
+            return 1;
+        }
+        uint64_t guardian_identity = ((uint64_t)(uint32_t)guardian << 32) |
+                                    (uint32_t)guardian;
+        guardian_pidfd = (int)syscall(SYS_pidfd_open, guardian, 0);
+        if (guardian_pidfd < 0 ||
+            arcum_seal_register_guardian_pidfd(guardian_pidfd,
+                                               guardian_identity) != 0) {
+            perror("CP147 register active Guardian before ARM");
+            return 1;
+        }
+        close(guardian_pidfd);
+        guardian_pidfd = -1;
+        puts("PASS CP147 active Guardian blindfolded and registered before ARM");
+
         if (arcum_seal_arm() != 0) { perror("arcum_seal_arm AArch64"); return 1; }
         uint32_t sealed = 0;
         if (arcum_seal_test_read_sealed(&sealed) != 0 || sealed != 1) {
@@ -6551,30 +6596,6 @@ int main(int argc, char **argv) {
                second_spawn_batch.thread_created, second_spawn_batch.thread_spawn_denied);
         puts("PASS concurrent TASK_STORAGE admission: two supervisors consumed 64 shared permits across fork/vfork/clone3/clone3-pidfd/pthread; nested task creation denied for all workload roles; no CAS admission loss");
 
-        if (write(protected_gate[1], "n", 1) != 1 ||
-            write(second_gate[1], "n", 1) != 1) {
-            perror("request namespace seccomp checks from existing supervisors");
-            return 1;
-        }
-        struct task_spawn_result namespace_a, namespace_b;
-        memset(&namespace_a, 0, sizeof namespace_a);
-        memset(&namespace_b, 0, sizeof namespace_b);
-        if (read(protected_result[0], &namespace_a, sizeof namespace_a) != sizeof namespace_a ||
-            read(second_result[0], &namespace_b, sizeof namespace_b) != sizeof namespace_b ||
-            !namespace_a.namespace_unshare_denied ||
-            !namespace_a.namespace_setns_denied ||
-            !namespace_b.namespace_unshare_denied ||
-            !namespace_b.namespace_setns_denied ||
-            namespace_a.unexpected_child != 0 || namespace_b.unexpected_child != 0) {
-            fprintf(stderr, "FAIL injected supervisor namespace blindfold: A=%d/%d B=%d/%d unexpected=%d/%d\n",
-                    namespace_a.namespace_unshare_denied, namespace_a.namespace_setns_denied,
-                    namespace_b.namespace_unshare_denied, namespace_b.namespace_setns_denied,
-                    namespace_a.unexpected_child, namespace_b.unexpected_child);
-            return 1;
-        }
-        puts("PASS existing TASK_STORAGE supervisors: unshare/setns denied by injected seccomp filter");
-        puts("ZH080_NAMESPACE_SYSCALL_SECCOMP_PASS");
-
         errno = 0;
         if (getpgid((pid_t)spawn_result.first_child_pid) != -1 || errno != ESRCH) {
             fprintf(stderr, "FAIL TASK_STORAGE descendant getpgid was not hidden errno=%d\\n", errno);
@@ -6604,6 +6625,34 @@ int main(int argc, char **argv) {
             perror("owner SIGKILL TASK_STORAGE supervisor-B descendant");
             return 1;
         }
+
+        /* Each supervisor reports H/h, then waits for its held workload
+         * descendant to be reaped before reading another request. The owner
+         * must release those descendants first; only then ask the still-live
+         * supervisors to exercise their inherited seccomp namespace filter. */
+        if (write(protected_gate[1], "n", 1) != 1 ||
+            write(second_gate[1], "n", 1) != 1) {
+            perror("request namespace seccomp checks after owner workload release");
+            return 1;
+        }
+        struct task_spawn_result namespace_a, namespace_b;
+        memset(&namespace_a, 0, sizeof namespace_a);
+        memset(&namespace_b, 0, sizeof namespace_b);
+        if (read(protected_result[0], &namespace_a, sizeof namespace_a) != sizeof namespace_a ||
+            read(second_result[0], &namespace_b, sizeof namespace_b) != sizeof namespace_b ||
+            !namespace_a.namespace_unshare_denied ||
+            !namespace_a.namespace_setns_denied ||
+            !namespace_b.namespace_unshare_denied ||
+            !namespace_b.namespace_setns_denied ||
+            namespace_a.unexpected_child != 0 || namespace_b.unexpected_child != 0) {
+            fprintf(stderr, "FAIL injected supervisor namespace blindfold: A=%d/%d B=%d/%d unexpected=%d/%d\\n",
+                    namespace_a.namespace_unshare_denied, namespace_a.namespace_setns_denied,
+                    namespace_b.namespace_unshare_denied, namespace_b.namespace_setns_denied,
+                    namespace_a.unexpected_child, namespace_b.unexpected_child);
+            return 1;
+        }
+        puts("PASS existing TASK_STORAGE supervisors: unshare/setns denied by injected seccomp filter");
+        puts("ZH080_NAMESPACE_SYSCALL_SECCOMP_PASS");
         puts("PASS production TASK_STORAGE task guards: descendant getpgid/ptrace hidden; supervisor signals denied; exact owner SIGKILL delivered to both supervisor descendants");
 
         if (write(protected_gate[1], "b", 1) != 1 ||
@@ -6708,6 +6757,18 @@ int main(int argc, char **argv) {
         close(second_gate[1]);
         close(protected_gate[1]); close(protected_result[0]); close(second_result[0]);
         close(foreign_gate[1]); close(foreign_result[0]);
+        int guardian_status = 0;
+        if (cp081_write_all(guardian_stop[1], "G", 1) != 0 ||
+            waitpid(guardian, &guardian_status, 0) != guardian ||
+            !WIFEXITED(guardian_status) || WEXITSTATUS(guardian_status) != 0) {
+            fprintf(stderr, "FAIL CP147 active Guardian did not shut down cleanly status=%d errno=%d\\n",
+                    guardian_status, errno);
+            return 1;
+        }
+        guardian = -1;
+        close(guardian_ready[0]);
+        close(guardian_stop[1]);
+        puts("PASS CP147 active Guardian remained registered through ARM/group test and exited cleanly on owner release");
         puts("PASS AArch64 TASK_STORAGE group arm and stale-pidfd rejection: 18-link revocation, pre-existing map/pin command denial, owner map access, full blindfold, pidfd/signal-0 hidden, signal policy and owner shutdown");
         puts("ZH036_CONCURRENT_TASK_LIFECYCLE_PASS");
         return 0;

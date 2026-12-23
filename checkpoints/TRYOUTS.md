@@ -1527,3 +1527,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the recorded current-source x86 cross-build and QEMU TCG guest matrix.
 - **Does not prove:** native x86 hardware/KVM, Firecracker/jailer, TPM, hardware/provider anti-rollback, physical power/controller-cache durability, other distro/kernel support or independent kernel/LSM/BPF review. Dynamic x86 C test binaries were not run directly on the AArch64 host.
 - **Evidence:** zero-core/tests/results/cp146-x86-cross-20261223/, cp146-x86-tcg-20261223/, cp146-x86-checked-runner-20261223/, cp146-x86-lifecycle-matrix-20261223/, cp146-x86-runner-20261223/; spec docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md.
+
+
+## ZH-T120 — CP147 TASK_STORAGE descendant signal custody and Guardian-backed ARM x86 TCG (2026-12-23)
+
+- **Target:** ensure workload descendants outside the direct protected-PID map cannot bypass task-kill policy; qualify the current x86 ARM fixture under the active-Guardian precondition.
+- **Method:** make task-kill direct-PID map misses fall through to TASK_STORAGE role/authority checks; run a Guardian child through prepare, pidfd registration, ARM, workload exercise and owner shutdown; order supervisor namespace checks after owner release of held descendants.
+- **Observed:** AArch64 full build and portable suite pass; source-custody checker through CP147 passes; complete x86-64 cross-build passes; x86 QEMU TCG full-seal-init 3/3 and Guardian-backed arm-success 3/3 pass. Each arm guest confirms task-kill EPERM for supervisor signals and owner SIGKILL success, namespace EPERM, shared budget, and clean Guardian shutdown.
+- **Verdict:** PASS for the specified TASK_STORAGE task-kill and Guardian-backed x86 TCG regression scope.
+- **Does not prove:** native x86 hardware/KVM, other kernels/distributions, Firecracker/jailer, TPM/provider anti-rollback, physical power durability, independent security review or overall production readiness.
+- **Evidence:** zero-core/tests/results/cp147-task-kill-guardian-signal-20261223.

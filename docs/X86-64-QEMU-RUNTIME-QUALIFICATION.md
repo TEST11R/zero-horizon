@@ -161,3 +161,37 @@ standby exit, and rejects the obsolete Guardian-less arm-success fixture.
 After this runner/checker change, the AArch64 `make -j2 all`,
 `make test-portable`, full source-custody checker and `sh -n` runner syntax
 check all passed. Logs: `zero-core/tests/results/cp146-x86-runner-20261223/aarch64-*.log`.
+
+
+---
+
+## CP147 — TASK_STORAGE descendant signal custody and Guardian-backed ARM follow-up — 2026-12-23
+
+CP147 found and fixed a task-kill policy bypass for workload descendants.
+The BPF hook previously treated a direct protected-PID map miss as an
+unprotected target, although dynamically admitted workloads live in the
+private TASK_STORAGE map. A miss now proceeds to TASK_STORAGE and the
+existing task-role/lifecycle/owner/Guardian checks. The x86 guest test proves
+ordinary supervisors receive EPERM for both SIGTERM and SIGKILL to an
+enrolled workload descendant, while the exact owner SIGKILL succeeds.
+
+The x86 `--arm-success` fixture now registers a prepared, live Guardian
+before ARM and verifies clean owner-directed shutdown afterwards. Existing
+supervisor namespace checks are sent only after the supervisor's held
+workload child has been released and reaped; this respects the supervisor
+loop's blocking lifecycle. The production ARM Guardian requirement and
+seccomp behavior were not weakened.
+
+Verification on era: AArch64 full build, portable suite, source-custody
+checker and full x86-64 cross-build pass. On the Ubuntu 6.17.0-42 generic
+x86-64 kernel under QEMU TCG, three full-seal-init boots and three
+Guardian-backed arm-success boots pass. Each arm guest confirms Guardian
+preparation/registration, task-kill EPERM, namespace seccomp EPERM, the
+shared 64-task budget, owner shutdown and clean Guardian exit.
+
+Evidence: `zero-core/tests/results/cp147-task-kill-guardian-signal-20261223/`
+and `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`.
+
+This remains QEMU TCG guest-emulation evidence on an AArch64 host, not native
+x86 hardware. Native KVM/Firecracker/jailer and independent security review
+remain open; ZH-013 and ZH-015 are still PARTIAL.

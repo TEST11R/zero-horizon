@@ -3063,7 +3063,7 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
                            int task_storage_fd, int owner_tid_fd, int tgid_off) {
     int n = 0;
     int sealed_null, sealed_off, self_jump, owner_null, owner_target;
-    int pids_null, storage_null, owner_tid_null, owner_match;
+    int pids_null, storage_lookup, storage_null, owner_tid_null, owner_match;
     int guardian_target_jump, guardian_storage_null, guardian_role, guardian_lifecycle;
     int guardian_spawn, guardian_inventory, guardian_signal_jump;
     int guardian_group_match, guardian_group_deny;
@@ -3098,8 +3098,13 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     E(I_LD_MAP_FD_LO(R1,pids_fd)); E(I_LD_MAP_FD_HI());
     E(I_MOV64_REG(R2,R10)); E(I_ADD64_IMM(R2,-8));
     E(I_CALL(BPF_FUNC_map_lookup_elem));
-    pids_null=n; E(I_JEQ_IMM(R0,0,0));       /* unprotected target -> allow */
-
+    /* Direct protected PIDs (supervisors/Guardians) and dynamically
+     * admitted descendants share this signal boundary. Descendant workloads
+     * are TASK_STORAGE-enrolled but are deliberately absent from pids_fd;
+     * a pids-map miss must therefore continue into the private task record,
+     * not bypass the owner/Guardian signal policy. */
+    pids_null=n; E(I_JEQ_IMM(R0,0,0));
+    storage_lookup=n;
     E(I_LD_MAP_FD_LO(R1,task_storage_fd)); E(I_LD_MAP_FD_HI());
     E(I_MOV64_REG(R2,R6)); E(I_MOV64_IMM(R3,0)); E(I_MOV64_IMM(R4,0));
     E(I_CALL(BPF_FUNC_task_storage_get));
@@ -3165,7 +3170,7 @@ static int build_kill_prog(struct bpf_raw_insn *out, int max,
     out[self_jump].off=(int16_t)(allow_label-self_jump-1);
     out[owner_null].off=(int16_t)(deny_label-owner_null-1);
     out[owner_target].off=(int16_t)(deny_label-owner_target-1);
-    out[pids_null].off=(int16_t)(allow_label-pids_null-1);
+    out[pids_null].off=(int16_t)(storage_lookup-pids_null-1);
     out[storage_null].off=(int16_t)(allow_label-storage_null-1);
     out[guardian_target_jump].off=(int16_t)(deny_label-guardian_target_jump-1);
     out[owner_tid_null].off=(int16_t)(deny_label-owner_tid_null-1);

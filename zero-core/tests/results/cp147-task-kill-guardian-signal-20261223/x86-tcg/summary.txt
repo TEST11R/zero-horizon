@@ -1,0 +1,1 @@
+PASS CP147 x86_64 TCG full seal initialization 3/3 and Guardian-backed arm-success 3/3
