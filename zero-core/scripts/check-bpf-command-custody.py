@@ -2789,6 +2789,34 @@ for required in (
 ):
     if required not in lease_source:
         raise SystemExit(f"FAIL CP144 one-time secretmem binding contract missing {required}")
+# CP145: enumerate every broker process-creation call. Exactly one daemon
+# supervision fork is allowed before secretmem exists; every later fork must
+# use the child-only inherited-secret unmap helper. Reject unreviewed clone
+# variants as well as newly-added fork sites.
+fork_sites = list(re.finditer(r"\bfork\s*\(\s*\)", broker_source))
+if len(fork_sites) != 3:
+    raise SystemExit(f"FAIL CP145 broker process-creation inventory changed: expected 3 fork sites, found {len(fork_sites)}")
+for forbidden in ("vfork", "clone", "clone3"):
+    if re.search(rf"\b{forbidden}\s*\(", broker_source):
+        raise SystemExit(f"FAIL CP145 unreviewed {forbidden} process-creation path found")
+daemon_start = broker_source.find("static int daemon_main(void)")
+daemon_end = broker_source.find("\nint main(", daemon_start)
+if daemon_start < 0 or daemon_end < 0:
+    raise SystemExit("FAIL CP145 daemon_main source boundaries missing")
+daemon_body = broker_source[daemon_start:daemon_end]
+daemon_fork = daemon_body.find("fork()")
+daemon_secret = daemon_body.find("syscall(__NR_memfd_secret")
+if daemon_body.count("fork()") != 1 or min(daemon_fork, daemon_secret) < 0 or daemon_fork >= daemon_secret:
+    raise SystemExit("FAIL CP145 sole daemon fork must occur before secretmem creation")
+guardian_start = broker_source.find("static pid_t broker_guardian_launch(")
+guardian_end = broker_source.find("static int broker_guardian_worker_main", guardian_start)
+guardian_body = broker_source[guardian_start:guardian_end]
+if guardian_body.count("fork()") != 1 or "broker_drop_inherited_secret_mappings() != 0" not in guardian_body:
+    raise SystemExit("FAIL CP145 post-secretmem Guardian fork must drop inherited mappings")
+workload_start = broker_source.find("pid_t workload = fork();")
+workload_body = broker_source[workload_start:workload_start + 700]
+if workload_start < 0 or "broker_drop_inherited_secret_mappings() != 0" not in workload_body:
+    raise SystemExit("FAIL CP145 post-secretmem workload fork must drop inherited mappings")
 if "ARCUM_SECRET_CAPABILITY_STATE_BYTES" not in broker_source:
     raise SystemExit("FAIL CP140 secretmem must preserve key and current authority MAC state")
 print("PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities")
@@ -2796,3 +2824,4 @@ print("PASS CP141 outstanding recovery capabilities are invalid after generation
 print("PASS CP142 capability subject/generation/magic/expiry/proof digest/MAC tampering rejected; failed checks preserve authority state")
 print("PASS CP143 tampered recovery capabilities and mismatched lease contexts cannot append RECOVERED or advance the journal")
 print("PASS CP144 secretmem capability-key binding is non-null, same-map idempotent and rejects alternate-map rebinding")
+print("PASS CP145 all broker fork sites enumerated; pre-secretmem daemon fork is ordered before mapping and every post-secretmem child unmaps secrets")

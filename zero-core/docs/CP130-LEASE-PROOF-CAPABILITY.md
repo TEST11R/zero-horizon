@@ -231,3 +231,32 @@ current software broker. It is not proof against arbitrary malicious code
 inside the broker, kernel compromise, physical power loss, provider snapshot
 rollback or a hardware-backed monotonic root. ZH-015 and overall Zero Horizon
 remain PARTIAL.
+
+
+
+## CP145 — complete broker fork-site inventory and secret inheritance guard
+
+The source-custody checker now enumerates process-creation calls in the
+production broker. Exactly three `fork()` sites are accepted. The daemon
+supervision fork is required to remain inside `daemon_main()` before the
+`memfd_secret` syscall creates the broker mapping. The Guardian launch fork
+and protected-workload test fork both occur after secretmem exists and are
+required to call `broker_drop_inherited_secret_mappings()` in their child
+branches. Any added fork site, a `vfork`/ `clone`/ `clone3` call, an
+incorrect daemon ordering, or a missing child unmap fails source custody.
+
+Verification on era:
+- `make -j2 all`: PASS.
+- `make test-portable`: PASS.
+- `python3 scripts/check-bpf-command-custody.py`: PASS through CP145.
+- The complete BPF/source-custody ledger continues to require the previously
+  validated CP138/CP139 child cleanup and sole capability-mint ordering.
+
+Evidence:
+- `tests/results/cp130-lease-proof-capability-20261222/regressions-cp145-final/`
+
+**Boundary:** CP145 is a static broker fork-inventory and source-ownership
+guard plus build/portable-suite validation. It does not prove kernel-side
+secretmem confidentiality against a compromised kernel, arbitrary malicious
+in-process code, provider snapshots, physical power-loss, or hardware/TPM
+anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL.

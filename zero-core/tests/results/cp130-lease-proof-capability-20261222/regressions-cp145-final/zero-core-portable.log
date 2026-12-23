@@ -1,0 +1,198 @@
+python3 scripts/check-bpf-command-custody.py
+PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody
+PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring
+PASS CP082 supervisor sched_process_exit identity publication, exact reserved-slot task_free retirement and AArch64/x86_64 guest marker wiring
+PASS CP083 signed owner LOCK receipt closes its authenticated channel against same-channel PUT/GET/UNLOCK/duplicate-LOCK probes
+PASS CP084 deterministic owner disconnect before LOCK GATED receipt; broker fails receipt delivery and continues revoke/self-retirement
+PASS CP085 correctly encrypted but truncated GATED receipt is rejected by owner and broker continues session/group revoke
+PASS CP086 commands pipelined behind LOCK remain unanswered; broker sends exactly one GATED receipt and closes the session
+PASS CP094 Guardian-backed userfaultfd hold verifies close=1/in_flight=1 with ACCEPTED unchanged, then primary Guardian drains and reaps the published child
+PASS CP095 same-QEMU persistent virtio disk reboot; volatile state rebuild; byte-identical owner keys and encrypted volume; fresh-owner-proof generation-2 recovery
+PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket
+PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial
+PASS CP099 durable terminal journal survives forced QEMU-process death; a fresh QEMU process recovers generation 2
+PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch64/x86_64 marker wiring
+PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers
+PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner
+PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring
+PASS CP106 one absolute five-second monotonic deadline spans plaintext and encrypted handshake receives; slow-trickle fixture wired
+PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired
+PASS CP108 absolute send deadline covers raw/encrypted handshake and lease writes; non-reading-peer backpressure test is wired
+PASS CP109 default encrypted receive uses an absolute five-second deadline; partial-frame slow-trickle regression is wired
+PASS CP110 Guardian-aware broker receive caps each frame at min(lease expiry, five seconds); live-Guardian stall test is wired
+PASS CP111 recovery journal process-stop cut points are wired
+PASS CP112 nonce journal write/fsync process-crash cutpoints and post-reopen replay checks are wired
+PASS CP113 nonce journal rejects all 64 incomplete record prefixes and refuses further append
+PASS CP114 nonce journal accepts the largest valid aligned journal and rejects oversize
+PASS CP115 nonce journal shared/exclusive process locks, 16-writer race and per-commit directory fsync are wired
+PASS CP116 nonce digest length is bounded before indexing; malformed 0..66 lengths are rejected
+PASS CP117 nonce journal rejects FIFO substitution without blocking read or write open
+PASS CP118 nonce journal anchors openat/file fsync/directory fsync to a private validated runtime dirfd
+PASS CP119 shared DEK/channel state remains single-dispatch; CP120 supplies atomic journal claim
+PASS CP120 broker uses atomic durable nonce claim; 16-way same-nonce race has exactly one winner
+PASS CP121 test-only crash cutpoint follows durable claim and precedes KEY_HELD/owner ACK; restart replay denial is wired
+PASS CP122 crash after KEY_HELD status but before ACK; restart rebuilds GATED and denies replay
+PASS CP123 old nonce remains replay-denied while a fresh owner-signed nonce can unlock after restart
+PASS CP124 seal-recovery journal uses O_NONBLOCK and rejects FIFO substitution
+PASS CP125 broker restart seeds lease replay floor from durable journal; stale generation denied and fresh higher proof accepted
+PASS CP126 restart from RECOVERED prepares next generation and still rejects old lease replay
+PASS CP127 parent-directory fsync error is isolated and recovery remains owner-proof gated before higher generation
+PASS CP128 recovery journal rejects 0755 and symlinked runtime directories
+PASS CP129 recovery completion remains behind current signed lease identity and exact generation; fresh owner proof precedes RECOVERED
+PASS CP130 recovery capability MAC key is bound into broker memfd_secret before listener creation
+PASS CP131 public authority mutations are detected; durable generation restore is re-authenticated
+PASS CP132 capability MAC key survives ordinary LOCK/expiry but is erased by full secretmem teardown
+PASS CP133 LOCK/expiry secretmem wipe preserves the authenticated channel and capability MAC key and validates ranges
+PASS CP134 signed lease capability remains valid across actual ordinary secretmem wipe
+PASS CP135 Guardian fork child unmaps inherited broker secretmem and identity pages before exec, without wiping parent keys
+PASS CP136 secretmem channel and capability-key layout is compile-time bounded to the 4096-byte page
+PASS CP137 public generation-floor tampering and attempted floor rollback are rejected
+PASS CP138 Guardian and protected-workload fork children unmap inherited broker secret pages without erasing parent keys
+PASS CP139 one capability-mint call site follows secretmem binding and authority initialization order
+PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities
+PASS CP145 all broker fork sites enumerated; pre-secretmem daemon fork is ordered before mapping and every post-secretmem child unmaps secrets
+PASS CP141 outstanding recovery capabilities are invalid after generation rotation and lease revocation; revoked generations cannot be reused
+PASS CP142 capability subject/generation/magic/expiry/proof digest/MAC tampering rejected; failed checks preserve authority state
+PASS CP143 tampered recovery capabilities and mismatched lease contexts cannot append RECOVERED or advance the journal
+PASS CP144 secretmem capability-key binding is non-null, same-map idempotent and rejects alternate-map rebinding
+bin/arcum-channel-guardian-watchdog-test
+PASS Guardian watchdog: invalid pidfd fails closed, partial frame capped by five-second deadline, one peer loss preserves channel, dual loss blocks queued command with EOWNERDEAD
+bin/arcum-owner-key-lease-test
+PASS owner key lease: monotonic expiry, generation-bound refresh/revoke, exact deadline and overflow denial
+bin/arcum-supervisor-lease-test
+PASS supervisor lease: signed TTL, exact pid_tgid, deadline boundary, replay rejection, revoke and monotonic rotation
+bin/arcum-measured-exec-test
+PASS measured-exec: ordinary executable rejected without fs-verity
+PASS measured-exec: invalid FDs and non-executable objects fail closed
+bin/arcum-pidfd-liveness-test
+PASS pidfd liveness: poll detects live/exited tasks without signal-0 or AppArmor/seccomp signal permissions
+bin/arcum-seal-recovery-test
+PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts
+PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection
+bin/arcum-supervisor-lease-handshake-test
+PASS broker restart restores durable recovery generation before session lease verification; stale generation 1 denied and fresh generation 2 accepted
+PASS restart from RECOVERED generation 1 prepares generation 2, denies stale generation 1 lease and accepts fresh generation 2 proof
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect
+bin/arcum-secretmem-layout-test
+PASS secretmem wipe preserves exactly the authenticated channel and capability key; invalid ranges fail without partial wipe
+bin/arcum-exec-manifest-test
+PASS exec manifest: canonical parsing, owner Ed25519 verification, tamper, key substitution, path grammar and openat2 symlink/magic-link rejection
+sh tests/exec-manifest-cli-test.sh
+PASS manifest-create rejects ordinary non-fs-verity executable without publishing a manifest
+bin/arcum-seal-recovery-fault-test
+PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state
+bin/arcum-task-admission-cas-test
+PASS task admission CAS: 32 held tickets drain after close; duplicate completion is idempotent; 32 concurrent close/admission races leave CLOSED with count zero
+bin/arcum-rpc-policy-test
+PASS rpc policy
+bin/arcum-owner-channel-test
+PASS channel transcript
+bin/arcum-owner-auth-test
+PASS owner mutual authentication proof (isolated)
+bin/arcum-channel-frame-test
+PASS channel frames: AEAD, direction separation, tamper/replay, zeroization
+bin/arcum-handshake-simulation
+PASS full isolated authenticated-channel exchange
+bin/arcum-channel-socket-test
+PASS all 44 incomplete authenticated GATED receipt prefixes rejected and channel state cleared
+PASS authenticated AF_UNIX transport: two-way, absolute send/receive deadlines, idle/partial slow-trickle expiry, backpressure, truncated, oversized and tampered
+bin/arcum-secure-handshake-test
+PASS forked authenticated AF_UNIX handshake and negative identity/measurement tests
+bin/arcum-handshake-mitm-test
+PASS active AF_UNIX relay rejects broker key, challenge and owner signature substitution
+bin/arcum-owner-auth-cli-test
+OK profile=lab authenticated=test-only measurement=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+PASS owner CLI auth-status correct pin, fake pin, measurement, malformed signed reply and wrong signed reply measurement
+bin/arcum-owner-reply-test
+PASS strict owner SESSION and UNLOCK reply parsing: canonical only
+bin/arcum-owner-object-reply-test
+PASS strict owner object GET/PUT replies: canonical, binary, max frame and negative controls
+bin/arcum-owner-object-file-test
+PASS owner object output: O_EXCL no-clobber, symlink refusal, binary and private mode
+bin/arcum-owner-file-fsync-test
+PASS owner output durability: file fsync and directory fsync failure injection
+bin/arcum-owner-keyfile-test
+PASS owner keyfile strict 64-hex, no trailing bytes, permissions, symlink and zero-on-error
+bin/arcum-owner-key-mutation-test
+PASS owner key mutation grammar: 2011 deterministic cases, all canonical/invalid lengths, bytes and suffixes
+bin/arcum-owner-key-dirfd-race-test
+PASS T-086 anchored key dirfd: write/read resist deterministic ancestor rename and symlink swap
+bin/arcum-owner-key-path-canonical-test
+PASS T-087 key paths reject parent-directory escapes while allowing ./ aliases
+bin/arcum-owner-key-fd-leak-test
+PASS T-088 owner key descriptor cleanup: 1000 iterations x 5 operations with RLIMIT_NOFILE=64
+bin/arcum-owner-key-race-test
+PASS T-083 create-only parallel keygen: 288 contenders over 24 rounds; exactly one winner each round
+bin/arcum-read-file-property-test
+PASS T-084 bounded reader properties: 32835 cases across 8200 file sizes and exact / under / over / SIZE_MAX limits
+bin/arcum-owner-keygen-file-test
+PASS keygen new-only output: no-clobber, mode 0600, private symlink-free parent, fsync failures
+python3 tests/verify-link-t073-test.py
+PASS T-073 link evaluator: EXPOSED failures and missing/BLOCKED controls
+python3 tests/verify-link-lifetime-t098-test.py
+PASS T-098 evidence verifier: 49 exposure/blocked/inconclusive/error controls
+python3 tests/verify-link-pin-t099-test.py
+PASS T-099 pin/unpin evidence evaluator: 59 adversarial classifications
+bash tests/disposable-link-runner-test.sh
+PASS T-104 diskless disposable runner: 16 stub safety/evidence classifications, no real QEMU/BPF
+bash tests/disposable-link-batch-test.sh
+PASS T-106 dual-guest batch: 4 safe mocked-QEMU assertions; both modes executed independently
+python3 tests/verify-owner-custody-t100-test.py
+PASS T-100 guest owner custody verifier: 16 negative-control classifications
+bin/arcum-guest-visibility-test
+PASS T-107 read-only live process visibility probes: 10 production-helper checks
+python3 tests/verify-guest-visibility-t107-test.py
+PASS T-107 guest-root non-enumeration verifier: 28 typed evidence controls
+python3 tests/verify-bpf-visibility-t108-test.py
+PASS T-108 BPF inventory and pinned-map visibility verifier: 24 evidence controls
+python3 tests/verify-known-pins-t116-test.py
+PASS T-116 real-evidence known-pin visibility classifier: 27 cases
+python3 tests/verify-root-discovery-t117-test.py
+PASS T-117 root process and bpffs enumeration evidence: 50 controls
+bin/arcum-observer-exec-fd-t119-test
+PASS T-119 clean
+PASS T-119 inherited-descriptor-negative
+PASS T-119 inherited-stdio-negative
+PASS T-119 inherited-environment-negative
+PASS T-119 clean exec isolation: 4 real local process checks
+python3 tests/verify-eight-links-t113-test.py
+PASS T-113 eight-link identity verifier: 79 adversarial classifications
+bash tests/owner-remote-object-test.sh
+PASS T-103 remote owner object launcher: confidential-host requests blocked before SSH
+PASS owner remote object launcher: local key custody, signed command selection and input failure guards
+python3 tests/verify-guest-t071-test.py
+PASS guest T-071 verifier: valid evidence, missing logs, malformed and adversarial failures
+bin/arcum-apparmor-label-test
+PASS exact AppArmor profile/enforce-mode readback (no prefix confusion)
+bin/arcum-rpc-budget-test
+PASS authenticated GET/PUT single-frame text size budget boundaries
+bin/arcum-rpc-reply-test
+PASS GET reply heap encoding: empty, bytes, max lab, single-frame and fail-closed bounds
+bin/arcum-stream-send-test
+PASS lab socket send-all: EIO and zero fail, EINTR and partial writes retry
+bin/arcum-volume-write-progress-test
+PASS volume write_full: zero progress denied, EIO denied, EINTR and short writes handled
+bin/arcum-read-file-limit-test
+PASS bounded file reader: zero, max inclusive, max+1 rejects, 4096 boundary and symlink
+bin/arcum-util-primitive-boundary-test
+PASS T-089/T-090/T-091 util boundary: 513 hex roundtrips, overflow, zeroized decode, RNG faults
+bin/arcum-rpc-legacy-framing-test
+PASS T-092/T-093/T-094 legacy RPC: no zero progress, strict/fragmented newline, NUL/suffix, exact size cap
+bin/arcum-rpc-real-socket-test
+PASS T-095 real Unix socket RPC: complete/fragmented success and 4 failure cases
+bin/arcum-nonce-journal-test
+PASS nonce journal exact records, durable append, corruption, symlink, alias and mode rejection
+bin/arcum-nonce-journal-fault-test
+PASS nonce journal fsync errors fail closed; three process-crash cutpoints reopen with replay detection
+PASS nonce journal rejects all 64 incomplete 1..64-byte record prefixes and refuses further append
+PASS nonce journal accepts the largest record-aligned file below 8 MiB and rejects oversized journals
+PASS 16 simultaneous unique nonce claims all serialize and sync complete records
+PASS 16 simultaneous same-nonce claims produce exactly one winner and 15 replay refusals
+PASS atomic nonce claim fails closed on file/directory fsync uncertainty, corruption and capacity limits
+BOUNDARY process death/reopen in one kernel only; no physical power-loss or directory-durability claim
+bash tests/owner-remote-unlock-test.sh
+PASS T-103 remote unlock launcher: host-confidential release blocked before SSH
+PASS remote owner launcher: local key/header custody, socket forward, bad pin/header/host denied
+bin/arcum-landlock-layout-test
+PASS Landlock path layout: distinct exact files allowed; overlap, symlinks, aliases and missing paths denied

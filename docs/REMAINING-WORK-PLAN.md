@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP144. CP130–CP141 replace
+The integrated Zero Horizon branch is at CP145. CP130–CP141 replace
 the caller-asserted recovery-proof integer with a signed-lease capability,
 protect the process MAC key and authority integrity state in secret memory,
 reject copied/restored authority snapshots, and invalidate capabilities
@@ -11,12 +11,14 @@ field/caller-context tampering. CP143 tests the public recovery-journal API
 and proves those failures cannot append RECOVERED. CP144 verifies that
 secret-memory capability-key binding is non-null, idempotent only for the
 same region, and refuses alternate-region rebinding without altering it.
-The full Zero Core build, portable suite and source-custody checker pass
-through CP144; focused supervisor-lease ASan+UBSan passes. See
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, the CP130–CP144 evidence
+CP145 adds a source-custody inventory of every broker fork path: the sole
+pre-secretmem daemon fork stays before mapping setup; both post-secretmem
+children must unmap inherited secret/identity pages. The full Zero Core
+build, portable suite and source-custody checker pass through CP145. See
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, the CP130–CP145 evidence
 bundle and `docs/DEPENDENCY-STATUS-AUDIT-2026-12-23.md`.
 
-CP144 is a software/native-test checkpoint, not a production release gate.
+CP145 is a software/native-test checkpoint, not a production release gate.
 ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)

@@ -1506,3 +1506,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for one-time secretmem binding and rebinding denial software behavior.
 - **Does not prove:** arbitrary malicious broker-code resistance, compromised kernel, hardware/provider anti-rollback, physical power/controller-cache durability or independent kernel/LSM/BPF review.
 - **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp144-final,sanitizers-cp144-final}.
+
+
+## ZH-T119 — CP145 complete broker fork inventory and secret inheritance custody (2026-12-23)
+
+- **Target:** ensure every broker process-creation path is reviewed for inherited secretmem and identity-page exposure.
+- **Method:** require exactly three fork sites; require the daemon supervision fork precede memfd_secret creation; require both post-secretmem fork children to unmap inherited secret/identity mappings; reject vfork/clone/clone3 additions.
+- **Observed:** full Zero build, portable suite and source-custody checker pass through CP145 on era.
+- **Verdict:** PASS for static fork-site inventory and existing child-secret unmap enforcement.
+- **Does not prove:** kernel compromise resistance, arbitrary malicious in-process code resistance, native KVM/TPM/provider anti-rollback, physical power/controller-cache durability or independent security review.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/regressions-cp145-final.
