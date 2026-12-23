@@ -9,6 +9,8 @@
 #define ZP_GROUP_MAX_MEMBERS 32u
 #define ZP_EXEC_READY_TIMEOUT_MS 5000
 #define ZP_EXEC_COMMIT_TIMEOUT_MS 10000
+#define ZP_EXEC_INTEGRITY_SEALED_SNAPSHOT 1u
+#define ZP_EXEC_INTEGRITY_FSVERITY_SHA256 2u
 
 enum zp_group_state {
     ZP_GROUP_EMPTY = 0,
@@ -52,6 +54,8 @@ struct zp_process_ref {
     uint64_t exec_inode;
     uint64_t exec_size;
     int64_t exec_mtime_ns;
+    uint8_t exec_sha256[32];
+    uint32_t exec_integrity;
     uint32_t slot;
     pid_t pid;
     enum zp_member_role role;
@@ -120,6 +124,25 @@ int zp_group_init(struct zp_group *group, uint64_t generation);
  */
 int zp_group_spawn_exec_held(struct zp_group *group,
                              const char *absolute_elf_path,
+                             char *const argv[],
+                             char *const envp[],
+                             enum zp_member_role role,
+                             struct zp_process_ref *out_ref);
+
+/*
+ * FS-verity measured-source variant: open a read-only, executable file,
+ * require a SHA-256 digest equal to the caller-supplied expected digest, and
+ * execute that exact source descriptor with execveat(AT_EMPTY_PATH). No
+ * copy-to-memfd path or unmeasured fallback is permitted. This function does
+ * not verify the owner signature or enroll the file in Zero Core. The caller
+ * must obtain the digest from the owner-signed manifest and enroll the exact
+ * file through Zero Core before arming; the kernel BPF exec hook remains the
+ * final authorization authority.
+ */
+int zp_group_spawn_measured_exec_held(
+                             struct zp_group *group,
+                             const char *absolute_elf_path,
+                             const uint8_t expected_sha256[32],
                              char *const argv[],
                              char *const envp[],
                              enum zp_member_role role,

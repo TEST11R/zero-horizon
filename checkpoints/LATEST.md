@@ -1,3 +1,13 @@
+# Zero-Horizon latest checkpoint — ZH-CP-160
+
+**CP160: VALIDATED for the isolated lifecycle prototype's FS-verity measured-source execution path on era (AArch64).** Added `zp_group_spawn_measured_exec_held()` alongside the sealed-memfd prototype API. It opens the original source read-only with openat2 no-symlink/no-magiclink resolution, validates ELF/permissions, measures FS-verity SHA-256, compares the caller-supplied expected digest, checks source identity stability and executes the same source FD with execveat. It has no memfd or unmeasured fallback. The measured child withholds broad /proc/self EXECUTE and grants READ_FILE|EXECUTE only to the exact source inode after a device/inode check. Process references record the integrity mode and digest.
+
+**Verification:** positive ext4 `-O verity` fixture; strict lifecycle suite 21/21 PASS; ten full positive-suite repeats 10/10 PASS; default no-fixture suite PASS; unmeasured and wrong-digest sources rejected before fork; correct measured source executes after group release; altered ref digest is rejected as ESTALE. GCC 13.3.0 -fanalyzer clean; ASan/UBSan applicable scenarios PASS under CP152 compatibility; AArch64 production-style object compile PASS; x86-64 cross-build PASS (not executed natively). Evidence: [CP160 history](history/ZH-CP-160-2026-12-23.md), [engineering note and production boundary](../docs/CP160-FSVERITY-DIRECT-EXEC.md), and [validation bundle](../integration/zero-process-lifecycle/results/cp160-fsverity-source-launch-20261223/).
+
+**Boundary:** the test fixture digest was measured directly, not taken from an owner-signed manifest. The production caller must validate the signed manifest, enroll the exact device/inode/digest in Zero Core's measured-exec map before ARM, and follow the kernel-first supervisor/Guardian/child launch order. CP160 has not wired that production sequence or modified BPF/broker policy. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-159
 
 **CP159: VALIDATED for the read-only Zero Core workload-record verifier on the disposable AArch64 guest.** Added `arcum_seal_verify_workload_pidfd()` and `arcum_seal_workload_receipt`. It uses the supplied pidfd as the TASK_STORAGE key, checks WORKLOAD/ACTIVE role, the current group/generation/policy, lease, group budget, inventory slot and exact (PID, kernel `task_struct.start_time`) identity. It rechecks TASK_STORAGE, inventory, identity and budget immediately before returning. It never seeds or modifies any map.

@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/fsverity.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <poll.h>
 #include <netinet/in.h>
@@ -685,6 +687,166 @@ static int test_exec_image_size_is_bounded(void) {
     return 0;
 }
 
+static int test_measured_exec_rejects_unverified_source(void) {
+    struct zp_group group;
+    struct zp_process_ref ref;
+    char copied[256], marker[256];
+    uint8_t wrong_digest[32];
+    unsigned char buffer[65536];
+    int source = -1, target = -1;
+    ssize_t n;
+    size_t copied_bytes = 0;
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+
+    memset(wrong_digest, 0x5a, sizeof wrong_digest);
+    CHECK(make_path(copied, sizeof copied, "measured-source-unverified") == 0,
+          "build unverified source path");
+    CHECK(make_path(marker, sizeof marker, "measured-source-unverified.marker") == 0,
+          "build measured source marker path");
+    source = open(self_executable, O_RDONLY | O_CLOEXEC);
+    CHECK(source >= 0, "open self ELF source");
+    target = open(copied, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    CHECK(target >= 0, "create unverified executable copy");
+    for (;;) {
+        do { n = read(source, buffer, sizeof buffer); }
+        while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            int saved = errno;
+            close(source); close(target);
+            errno = saved;
+            CHECK(0, "read source executable");
+        }
+        if (n == 0) break;
+        size_t written = 0;
+        while (written < (size_t)n) {
+            ssize_t w = write(target, buffer + written, (size_t)n - written);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                int saved = w < 0 ? errno : EIO;
+                close(source); close(target);
+                errno = saved;
+                CHECK(0, "write unverified executable copy");
+            }
+            written += (size_t)w;
+            copied_bytes += (size_t)w;
+        }
+    }
+    CHECK(close(source) == 0, "close source executable");
+    source = -1;
+    CHECK(close(target) == 0, "close copied executable");
+    target = -1;
+    CHECK(copied_bytes > sizeof(Elf64_Ehdr), "copied ELF has content");
+    CHECK(chmod(copied, 0700) == 0, "mark copied ELF executable");
+
+    CHECK(zp_group_init(&group, 2022) == 0, "init measured-exec rejection group");
+    argv[0] = copied; argv[1] = "--zp-worker"; argv[2] = "exit";
+    argv[3] = marker; argv[4] = NULL;
+    errno = 0;
+    int spawn_result = zp_group_spawn_measured_exec_held(
+        &group, copied, wrong_digest, argv, envp, ZP_ROLE_PROVIDER, &ref);
+    int measured_errno = errno;
+    CHECK(spawn_result == -1,
+          "ordinary unmeasured executable cannot enter measured exec path");
+    CHECK(measured_errno == ENODATA || measured_errno == EOPNOTSUPP ||
+          measured_errno == ENOTTY || measured_errno == EKEYREJECTED,
+          "unmeasured or wrong-digest source fails with measurement error");
+    CHECK(group.member_count == 0,
+          "measured exec failure occurs before child admission/fork");
+    CHECK(marker_absent(marker) == 0,
+          "unverified image never executes and produces no marker");
+
+    errno = 0;
+    CHECK(zp_group_spawn_measured_exec_held(
+              &group, copied, (const uint8_t[32]){0},
+              argv, envp, ZP_ROLE_PROVIDER, &ref) == -1 &&
+          errno == EKEYREJECTED,
+          "zero/absent manifest digest rejected");
+    CHECK(group.member_count == 0 && marker_absent(marker) == 0,
+          "zero digest also creates no child and never falls back");
+
+    CHECK(zp_group_destroy(&group) == 0, "destroy measured-exec rejection group");
+    CHECK(unlink(copied) == 0, "remove unverified executable copy");
+    printf("PASS measured exec rejects unverified source before fork (errno=%d) with no memfd fallback\n",
+           measured_errno);
+    return 0;
+}
+
+static int test_measured_exec_runs_verified_source_when_available(void) {
+    const char *verity_path = getenv("ZP_TEST_FSVERITY_EXEC");
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref ref, altered;
+    struct { struct fsverity_digest header; uint8_t bytes[64]; } digest;
+    char marker[256];
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    int source = -1;
+
+    if (!verity_path || !*verity_path) {
+        puts("SKIP positive FS-verity exec fixture not supplied (negative fail-closed test still runs)");
+        return 0;
+    }
+    source = open(verity_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    CHECK(source >= 0, "open supplied FS-verity executable");
+    memset(&digest, 0, sizeof digest);
+    digest.header.digest_size = sizeof digest.bytes;
+    CHECK(ioctl(source, FS_IOC_MEASURE_VERITY, &digest.header) == 0,
+          "measure supplied FS-verity executable");
+    CHECK(digest.header.digest_algorithm == FS_VERITY_HASH_ALG_SHA256 &&
+          digest.header.digest_size == 32,
+          "supplied manifest fixture uses FS-verity SHA-256");
+    CHECK(make_path(marker, sizeof marker, "measured-exec.marker") == 0,
+          "measured exec marker path");
+
+    CHECK(zp_group_init(&group, 2023) == 0, "init measured exec group");
+    argv[0] = (char *)verity_path; argv[1] = "--zp-worker";
+    argv[2] = "exit"; argv[3] = marker; argv[4] = NULL;
+    {
+        uint8_t wrong_digest[32];
+        memcpy(wrong_digest, digest.bytes, sizeof wrong_digest);
+        wrong_digest[0] ^= 1u;
+        errno = 0;
+        CHECK(zp_group_spawn_measured_exec_held(&group, verity_path,
+                  wrong_digest, argv, envp, ZP_ROLE_PROVIDER, &ref) == -1 &&
+              errno == EKEYREJECTED,
+              "wrong FS-verity manifest digest rejected before fork");
+        CHECK(group.member_count == 0 && marker_absent(marker) == 0,
+              "wrong digest creates no child and never falls back");
+    }
+    CHECK(zp_group_spawn_measured_exec_held(&group, verity_path,
+              digest.bytes, argv, envp, ZP_ROLE_PROVIDER, &ref) == 0,
+          "spawn exact FS-verity source descriptor behind group gate");
+    close(source); source = -1;
+
+    CHECK(ref.exec_integrity == ZP_EXEC_INTEGRITY_FSVERITY_SHA256 &&
+          memcmp(ref.exec_sha256, digest.bytes, 32) == 0,
+          "member ref records the exact measured SHA-256 digest");
+    CHECK(zp_group_validate_ref(&group, &ref) == 0,
+          "validate measured member identity");
+    altered = ref;
+    altered.exec_sha256[0] ^= 0x80u;
+    CHECK(zp_group_validate_ref(&group, &altered) == -1 && errno == ESTALE,
+          "reject member reference with altered measured digest");
+    CHECK(marker_absent(marker) == 0,
+          "FS-verity workload remains held until common gate release");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0,
+          "freeze measured exec group");
+    CHECK(zp_group_release_all(&group) == 0,
+          "release measured exec group");
+    CHECK(wait_marker(marker, 3000) == 0,
+          "FS-verity-measured source executes through execveat");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 3000) == 0,
+          "measured worker naturally exits");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "reap measured worker");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "measured worker exits successfully");
+    CHECK(zp_group_destroy(&group) == 0, "destroy measured exec group");
+    puts("PASS FS-verity SHA-256 source executes by original FD; digest identity is retained and tamper-checked");
+    memset(&digest, 0, sizeof digest);
+    return 0;
+}
+
 static int test_symlink_exec_target_rejected(void) {
     struct zp_group group;
     struct zp_process_ref ref;
@@ -1293,6 +1455,8 @@ int main(int argc, char **argv) {
         test_process_exit_before_freeze() != 0 ||
         test_exec_image_is_sealed_snapshot() != 0 ||
         test_exec_image_size_is_bounded() != 0 ||
+        test_measured_exec_rejects_unverified_source() != 0 ||
+        test_measured_exec_runs_verified_source_when_available() != 0 ||
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
         test_environment_is_explicit_and_bounded() != 0 ||

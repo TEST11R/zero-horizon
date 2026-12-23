@@ -1659,3 +1659,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for this read-only verifier and tested kernel task-record/identity paths on the stated disposable AArch64 guest.
 - **Does not prove:** production held-child launcher sequencing, FS-verity launch on a provisioned verified filesystem, native x86 runtime, KVM/Firecracker/TPM hardware qualification, independent review or overall production readiness.
 - **Evidence:** zero-core/tests/results/cp159-workload-record-verifier-20261223.
+
+
+## ZH-T132 — CP160 FS-verity measured-source exec (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle, Landlock ABI 8).
+- **Method:** open the original source read-only with openat2 no-symlink/no-magiclink resolution; measure FS-verity SHA-256; compare the expected digest; execute the same FD via execveat(AT_EMPTY_PATH); do not copy to memfd or fall back to unmeasured execution. In measured mode, Landlock withholds broad /proc/self EXECUTE and grants READ_FILE|EXECUTE only to the exact source inode after device/inode equality verification.
+- **Observed:** on a disposable 128 MiB ext4 image formatted with -O verity, FS_IOC_ENABLE_VERITY succeeded with SHA-256 and 4096-byte Merkle block size. Unmeasured source and wrong manifest digest were rejected before fork; correct source launched and executed after group release; ref digest tampering caused ESTALE. Strict suite 21/21 PASS; ten full positive-suite repeats 10/10; default no-fixture suite PASS; GCC analyzer clean; ASan/UBSan applicable cases PASS under CP152 compatibility mode; AArch64 production-style object compile PASS; x86-64 cross-build PASS (not executed natively).
+- **Verdict:** PASS for the separate FS-verity direct-source launch path in the isolated userspace prototype on this host.
+- **Does not prove:** owner-signed manifest verification in the fixture, Zero Core BPF allow-map enrollment, kernel-first launch sequencing, production broker/Guardian integration, native x86 execution, hardware qualification, independent review or production readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp160-fsverity-source-launch-20261223.

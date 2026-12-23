@@ -18,14 +18,21 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   RESOLVE_NO_MAGICLINKS; the target must be a regular executable ELF64,
   little-endian binary for the host architecture, must not have set-ID bits,
   and must be no larger than 128 MiB.
-- Before fork(), the validated source is copied into an MFD_EXEC memfd. The
-  launcher verifies the source stat tuple remained unchanged during the copy,
-  validates the copied ELF header, sets its executable mode, and applies
-  F_SEAL_WRITE, F_SEAL_GROW, F_SEAL_SHRINK and F_SEAL_EXEC together with
-  F_SEAL_SEAL. It reads the seal set back and verifies that pwrite is denied.
-  The child later executes this sealed snapshot through execveat(AT_EMPTY_PATH).
-  Mutating or replacing the original source inode after snapshot creation
-  cannot change the copied bytes the child executes.
+- The default prototype API, `zp_group_spawn_exec_held()`, copies its
+  validated source into an MFD_EXEC memfd. It verifies the source stat tuple
+  before/after the copy, validates the copied ELF, applies
+  F_SEAL_WRITE/GROW/SHRINK/EXEC/SEAL, reads the seal set back and verifies
+  pwrite is denied. The child executes that sealed snapshot through
+  execveat(AT_EMPTY_PATH).
+- The separate measured API, `zp_group_spawn_measured_exec_held()`, opens
+  the original read-only FS-verity file with openat2(), requires a 32-byte
+  SHA-256 measurement equal to the caller-supplied expected digest, rechecks
+  source stat identity, and executes that exact original FD using
+  execveat(AT_EMPTY_PATH). It does not copy to memfd and has no unmeasured
+  fallback. The caller must source the expected digest from the owner-signed
+  app manifest and ensure Zero Core has enrolled the same device/inode/digest
+  before the kernel BPF measured-exec hook is armed. The BPF hook remains the
+  final authorization authority.
 - A trusted child bootstrap which sets PR_SET_PDEATHSIG=SIGKILL,
   PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
   stdin/stdout/stderr to /dev/null, then closes every inherited descriptor
@@ -49,14 +56,20 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   mount API syscalls (open_tree, move_mount, fsopen, fsconfig, fsmount and
   mount_setattr). Unknown architecture fails closed.
 - A fail-closed Landlock ABI-4+ ruleset is installed before READY. Runtime
-  directories are read/execute-only, /etc is read-only, /proc/self is
-  read/execute for the sealed memfd exec compatibility path, and /tmp gets
-  only read/write/regular-file creation. TCP bind/connect are denied. The
-  prototype does not provide a private /tmp root, UDP policy or complete
-  filesystem/device/network containment; see CP157.
+  directories are read/execute-only, /etc is read-only, and /tmp gets only
+  read/write/regular-file creation. In sealed-memfd mode, /proc/self also
+  receives EXECUTE for the tested memfd exec compatibility path. In measured
+  FS-verity mode, that broad /proc/self EXECUTE grant is withheld; the
+  launcher adds READ_FILE|EXECUTE only to the exact source inode via its
+  /proc/self/fd O_PATH alias, with device/inode equality checked first.
+  TCP bind/connect are denied. The prototype does not provide a private
+  /tmp root, UDP policy or complete filesystem/device/network containment;
+  see CP157 and CP160.
 - pidfd retention and direct-child reaping via waitid(P_PIDFD), with recorded
   exit status, plus /proc start-time and PID-namespace identity snapshots,
-  plus executable inode metadata in the member reference.
+  plus executable device/inode/size/mtime, integrity mode and (for FS-verity
+  launches) the exact 32-byte measured SHA-256 in the member reference.
+  Reference validation compares both integrity mode and digest.
 - Two-phase callbacks: enroll every member, then call the group-arm callback
   exactly once. No application workload executes before the shared gate commit.
 - One atomic release transition wakes all pre-created children. Each child
@@ -72,9 +85,11 @@ worktree. It does not modify the imported upstream Zero Core implementation.
 ## Lifecycle protocol
 
 1. zp_group_init() creates the shared gate in WAITING.
-2. zp_group_spawn_exec_held() opens and validates an ELF executable, forks a
-   direct child, and waits for the child bootstrap's READY message. The child
-   is not executing application code; it is blocked at the shared group gate.
+2. The caller chooses either `zp_group_spawn_exec_held()` for the sealed
+   snapshot prototype or `zp_group_spawn_measured_exec_held()` for an
+   FS-verity SHA-256 source descriptor. The measured variant has no fallback.
+   The launcher forks a direct child and waits for its READY message. The
+   child is not executing application code; it is blocked at the shared gate.
 3. The supervisor retains a pidfd and records process identity and executable
    inode metadata for each child.
 4. zp_group_freeze() verifies every member, calls the enrollment callback
@@ -93,7 +108,8 @@ This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 19 scenarios:
+The test executable has 21 scenarios (the positive FS-verity scenario
+runs when `ZP_TEST_FSVERITY_EXEC` supplies a pre-enabled SHA-256 file):
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
@@ -103,41 +119,55 @@ The test executable has 19 scenarios:
 6. sealed executable snapshot survives in-place source-inode mutation and
    replacement of the original pathname;
 7. executable images larger than 128 MiB are rejected before fork;
-8. symlink executable target rejected;
-9. execveat failure is reported and aborts the group;
-10. explicit child environment, with no parent-environment inheritance,
+8. ordinary/unmeasured executable rejected by the measured API before fork,
+   zero manifest digest rejected, and no memfd fallback used;
+9. positive FS-verity SHA-256 source launches by its original FD when the
+   optional fixture is supplied; wrong digest rejected before fork, the
+   reference retains the measurement and altered digest becomes ESTALE;
+10. symlink executable target rejected;
+11. execveat failure is reported and aborts the group;
+12. explicit child environment, with no parent-environment inheritance,
     rejected LD_PRELOAD/PYTHONPATH/ZP_TEST_* values, duplicate/invalid keys,
     oversized entries and bounded vector counts;
-11. after RELEASED, the trusted bootstrap unmaps the shared gate before
+13. after RELEASED, the trusted bootstrap unmaps the shared gate before
     exec; the application confirms /proc/self/maps contains no gate mapping;
-12. inherited Landlock policy permits required runtime/config and /tmp
+14. inherited Landlock policy permits required runtime/config and /tmp
     access while denying a DAC-readable /dev/shm file for read/write and
     denying TCP bind/connect;
-13. child inherits the namespace/mount seccomp baseline and receives EACCES
+15. child inherits the namespace/mount seccomp baseline and receives EACCES
     from the tested unshare, setns and mount-family syscalls;
-14. child cannot create descendants through fork, vfork, clone or clone3;
-15. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
+16. child cannot create descendants through fork, vfork, clone or clone3;
+17. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
     file-size and open-FD limits, null stdio and no inherited high-numbered FD;
-16. 32-member limit enforced; a 33rd launch is rejected;
-17. shutdown before release keeps workloads unexecuted;
-18. active-group revocation and generation restart reject stale references;
-19. supervisor death terminates an already-exec'd workload.
+18. 32-member limit enforced; a 33rd launch is rejected;
+19. shutdown before release keeps workloads unexecuted;
+20. active-group revocation and generation restart reject stale references;
+21. supervisor death terminates an already-exec'd workload.
 
-On the era host (Linux 7.0.0-1017-oracle, AArch64, Landlock ABI 8,
-GCC 13.3.0), all 19 scenarios pass with strict warnings and the full suite
-also passed ten consecutive repeat runs. GCC -fanalyzer emitted no
-diagnostics and its normal-policy binary passed all 19 scenarios. ASan +
-UBSan with leak detection passed 18 applicable scenarios in the CP152
-sanitizer-compat build; it omits only the process-creation deny entries and
-dedicated no-descendant test because the instrumented worker exits nonzero
-under that filter. A production-style AArch64 object compile passed, and an
-x86-64 cross-build compiled with -Werror; the x86 binary was not executed on
-native hardware. Evidence is stored under
-results/cp158-gate-mapping-removal-20261223/.
+The measured-source case also proves that a wrong FS-verity manifest digest is
+rejected before fork, and that altering the returned reference digest causes
+ESTALE during reference validation.
 
-Run:
+On era (Linux 7.0.0-1017-oracle, AArch64, Landlock ABI 8, GCC 13.3.0),
+the strict suite passes 21/21 with a provisioned ext4 `-O verity` fixture.
+The positive test runs the FS-verity-measured original executable descriptor
+through the actual launcher and Landlock policy; wrong SHA-256 and unmeasured
+sources fail before fork without memfd fallback. Ten complete positive-suite
+repeats pass. GCC -fanalyzer emitted no diagnostics; the production-style
+AArch64 object compile and x86-64 cross-build pass. ASan/UBSan passes the
+applicable scenarios with the CP152 process-creation compatibility exception.
+The x86 binary was cross-compiled but not executed on native x86. Evidence is
+stored under results/cp160-fsverity-source-launch-20261223/.
+
+Run the portable suite without a positive FS-verity fixture:
 
     make test
+
+Run the positive measured-source scenario with a pre-enabled SHA-256
+FS-verity executable (the caller-supplied digest in this test is measured
+from the fixture; production must use the owner-signed manifest entry):
+
+    ZP_TEST_FSVERITY_EXEC=/absolute/path/to/verity-enabled-elf make test
 
 ## Security boundary and unresolved gaps
 
@@ -151,16 +181,16 @@ Important limits:
   control page, but it does not make userspace callbacks a kernel security
   authority. Parent and broker trust boundaries still require production
   kernel-backed admission and a reviewed broker/Guardian design.
-- The launcher executes an anonymous memfd snapshot sealed against further
-  writes, growth, shrinkage and executable-bit changes. This prevents later
-  mutation of the copied snapshot, but it does not authenticate the source,
-  prove that it was approved, provide a cryptographic digest to the enrollment
-  authority, or establish a kernel-enforced measured-exec decision. The source
-  inode metadata in zp_process_ref is not a content hash. Production still
-  requires a reviewed signed-manifest and kernel-verified immutable measurement
-  path (for example, fs-verity/IMA or an equivalent measured-exec contract).
-  The 128 MiB cap is a bounded prototype policy, not a compatibility promise
-  for all production application images.
+- The sealed-memfd API still protects copied bytes only; it does not
+  authenticate the source or make that mode a Zero-authorized measured exec.
+  Use the separate FS-verity measured API for files that must satisfy Zero's
+  bprm measured-exec policy. That API validates the measured SHA-256 against
+  the expected digest, but it does not itself validate an owner signature.
+  The caller must obtain the digest from the signed manifest, enroll that
+  exact file via Zero Core before fork, and let the kernel BPF hook make the
+  final allow/deny decision. The positive CP160 filesystem fixture measures
+  a test binary directly and is not a signed production manifest test.
+  The sealed memfd 128 MiB cap remains a bounded prototype policy.
 - The supplied argv and envp remain trusted supervisor inputs, but CP153
   now enforces exact vector bounds, unique KEY=VALUE entries, a narrow
   environment-name allowlist and no parent-environment fallback. It does
@@ -169,13 +199,14 @@ Important limits:
   directory or create namespaces/cgroups. Seccomp denies only the listed
   process-creation and namespace/mount syscalls and permits the rest of the
   syscall surface; it is not a complete syscall allowlist.
-- CP157 adds Landlock, but /tmp remains a shared writable scratch area rather
-  than a per-app private root. /proc/self has EXECUTE access for memfd
-  compatibility; TCP bind/connect are denied, but UDP and other network
-  paths are not contained. Landlock's device/metadata and other untested
-  surfaces are not claimed isolated. Production requires a reviewed
-  per-tenant path policy, private scratch roots, a complete network policy,
-  and integration with the production Zero authority.
+- CP157 adds Landlock, but /tmp remains shared writable scratch rather than
+  a per-app private root. In sealed-memfd mode /proc/self has EXECUTE for
+  compatibility; in CP160 measured mode that broad grant is removed and
+  EXECUTE|READ_FILE is granted only to the exact source inode. TCP
+  bind/connect are denied, but UDP and other network paths are not contained.
+  Device/metadata and other untested surfaces are not claimed isolated.
+  Production still requires per-tenant path policy, private scratch roots,
+  complete network/device policy and integration with Zero's broker.
 - The process that calls fork() must be a dedicated supervisor with no broker
   secrets in its address space. Never call this launcher from the
   secret-bearing Arcum Zero broker.
@@ -190,8 +221,11 @@ Important limits:
   It does not prove kernel-owned atomic dynamic admission; production must
   retain a kernel policy that denies unregistered descendants or atomically
   admits each child before it can run.
-- The executable identity in zp_process_ref is metadata, not a cryptographic
-  image digest and not an LSM-enforced exec authorization.
+- In sealed-snapshot mode, zp_process_ref records source inode metadata,
+  not a cryptographic image digest. In measured mode it records the measured
+  FS-verity SHA-256 and integrity-mode tag; that still is not an owner
+  signature or BPF allow decision. The production caller must connect the
+  signed manifest, Zero Core measured-exec enrollment and this launch API.
 - The callbacks do not prove BPF LSM hook attachment, map membership, map
   immutability, hostile-root resistance, PID-oracle resistance, complete
   process invisibility, or host confidentiality.

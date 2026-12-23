@@ -1,0 +1,7 @@
+FS_IOC_ENABLE_VERITY=PASS (version=1, SHA-256, block_size=4096)
+filesystem=ext4   rw,relatime
+features=has_journal ext_attr resize_inode dir_index filetype needs_recovery extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum verity
+kernel_config=CONFIG_FS_VERITY=y
+path=/mnt/cp160-fsverity-test/test-lifecycle
+device=1801 inode=12 size=142296 mode=100755 uid=993
+algorithm=1 digest_size=32 digest=300c36bfa7de034013e7d0daff0fe4b367e74d143baec42dc13b3b59bba54ebe

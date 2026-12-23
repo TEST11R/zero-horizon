@@ -1,0 +1,9 @@
+date_utc=2026-12-23T21:36:02Z
+host=era
+kernel=Linux 7.0.0-1017-oracle aarch64 GNU/Linux
+arch=aarch64
+compiler=cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+verity_fixture=/mnt/cp160-fsverity-test/test-lifecycle
+verity_filesystem=ext4   rw,relatime
+verity_fs_features=has_journal ext_attr resize_inode dir_index filetype needs_recovery extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum verity
+x86_64_cross_compile=PASS (not executed on AArch64 host)

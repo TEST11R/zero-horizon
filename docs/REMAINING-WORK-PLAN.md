@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP159. CP130–CP145 establish
+The integrated Zero Horizon branch is at CP160. CP130–CP145 establish
 signed recovery capabilities, secret-memory custody, fork-child secret
 unmapping, authority anti-replay, lease lifecycle invalidation and
 recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
@@ -34,11 +34,20 @@ task_alloc/fork-publication hooks. It cross-checks the exact workload
 inventory and (PID, kernel start_time) identity, rejects absent/dead/stale/
 wrong-policy/supervisor targets and rechecks the records before returning;
 three disposable AArch64 QEMU Guardian modes pass. CP159 does not yet wire
-the production launcher into the kernel-first admission sequence or solve
-FS-verity launch compatibility. These remain prototype-only: /tmp is shared
-scratch, /proc/self EXECUTE is a memfd compatibility exception, UDP/device/
-full-host policy is not proven, and userspace gate/callback coordination is
-not kernel-owned admission. See
+the production launcher into the kernel-first admission sequence. CP160 adds
+a separate measured-source API: it opens the original FS-verity SHA-256 file
+read-only, compares an expected digest and executes the same FD with no
+unmeasured fallback. A temporary ext4 -O verity fixture passes the positive
+path and the suite reaches 21/21 with ten full repeats. Wrong digest and
+unmeasured files fail before fork. However, the positive fixture's digest was
+read directly rather than taken from an owner-signed manifest; the production
+caller still has to validate the owner signature and enroll the exact
+device/inode/digest in Zero Core's BPF measured-exec map before ARM. CP160 also
+does not change the prototype's pre-arm callback ordering to Zero's
+kernel-first supervisor/Guardian/child sequence. These remain prototype-only:
+/tmp is shared scratch, /proc/self EXECUTE is a memfd compatibility exception
+for the sealed mode, UDP/device/full-host policy is not proven, and userspace
+gate/callback coordination is not kernel-owned admission. See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
 `docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
@@ -51,19 +60,23 @@ not kernel-owned admission. See
 `docs/CP157-LANDLOCK-LIFECYCLE-POLICY.md`,
 `docs/CP158-GATE-MAPPING-REMOVAL.md`,
 `docs/CP159-ZERO-KERNEL-ADMISSION-INTEGRATION-GAP.md`,
+`docs/CP160-FSVERITY-DIRECT-EXEC.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP159
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP160
 evidence bundles.
 
 CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware
-sign-off. CP150–CP154 and CP156–CP158 cross-compile x86 test binaries but do not execute
-them on native x86. CP151–CP158 are userspace prototype policies, not
+sign-off. CP150–CP154 and CP156–CP160 cross-compile x86 test binaries but do not execute
+them on native x86. CP151–CP160 are userspace prototype policies, not
 kernel-owned group admission or full sandboxing. CP156's sealed memfd snapshot prevents post-copy byte mutation but does not
-authenticate the source or replace the production signed-manifest/measured-exec
-path. CP157's Landlock scope is host-specific and does not provide a private
-per-app root, UDP restriction or complete device/network policy. CP158 removes
-the gate map only after release; it does not change the userspace nature of
-the commit protocol or provide kernel-owned admission. These remain scoped
+authenticate the source. CP160 adds an FS-verity-measured direct-source exec
+variant with a positive ext4 runtime test, but the test digest is not signed;
+owner-manifest signature verification, Zero Core allow-map enrollment and
+the kernel-first launch order still need production integration. CP157's
+Landlock scope is host-specific and does not provide a private per-app root,
+UDP restriction or complete device/network policy. CP158 removes the gate
+map only after release; it does not change the userspace nature of the commit
+protocol or provide kernel-owned admission. These remain scoped
 software checkpoints, not a production release gate. ZH-013, ZH-015 and
 overall Zero Horizon remain PARTIAL.
 

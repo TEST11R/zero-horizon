@@ -7,6 +7,7 @@
 #include <linux/audit.h>
 #include <linux/close_range.h>
 #include <linux/filter.h>
+#include <linux/fsverity.h>
 #include <linux/futex.h>
 #include <linux/landlock.h>
 #include <linux/memfd.h>
@@ -21,6 +22,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -478,14 +480,56 @@ static int child_landlock_add_path(int ruleset_fd, const char *path,
     return 0;
 }
 
+static int child_landlock_add_exec_source(int ruleset_fd, int executable_fd,
+                                           uint64_t handled) {
+    struct landlock_path_beneath_attr rule;
+    struct stat source_st, path_st;
+    char proc_path[64];
+    int n, path_fd;
+
+    if (fstat(executable_fd, &source_st) != 0) return -1;
+    if (!S_ISREG(source_st.st_mode)) { errno = EACCES; return -1; }
+    n = snprintf(proc_path, sizeof proc_path, "/proc/self/fd/%d",
+                 executable_fd);
+    if (n <= 0 || (size_t)n >= sizeof proc_path) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    path_fd = open(proc_path, O_PATH | O_CLOEXEC);
+    if (path_fd < 0) return -1;
+    if (fstat(path_fd, &path_st) != 0 ||
+        path_st.st_dev != source_st.st_dev ||
+        path_st.st_ino != source_st.st_ino) {
+        int saved = errno ? errno : ESTALE;
+        close(path_fd);
+        errno = saved;
+        return -1;
+    }
+    memset(&rule, 0, sizeof rule);
+    rule.allowed_access = (LANDLOCK_ACCESS_FS_EXECUTE |
+                           LANDLOCK_ACCESS_FS_READ_FILE) & handled;
+    rule.parent_fd = path_fd;
+    if (syscall(SYS_landlock_add_rule, ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH, &rule, 0) != 0) {
+        int saved = errno;
+        close(path_fd);
+        errno = saved;
+        return -1;
+    }
+    close(path_fd);
+    return 0;
+}
+
 /* Deny-by-default filesystem and TCP policy for the disposable prototype.
- * Runtime libraries are read/execute-only, /etc and /proc/self are readable,
- * /proc/self also grants EXECUTE for execveat of the sealed memfd, and /tmp
- * grants only read/write/regular-file creation. Landlock cannot add a rule
- * directly to this anonymous memfd on the tested kernel (EBADFD); the narrow
- * /proc/self rule is the verified compatibility path. TCP bind/connect are
- * denied on ABI >= 4; UDP and other network paths are outside this policy. */
-static int child_install_landlock(int executable_fd) {
+ * Runtime libraries are read/execute-only, /etc is read-only, and /tmp grants
+ * only read/write/regular-file creation. Sealed-memfd mode grants EXECUTE on
+ * /proc/self for the tested execveat compatibility path. Measured-source mode
+ * withholds that broad EXECUTE right and grants READ_FILE|EXECUTE only to the
+ * exact opened source inode after verifying its proc-fd alias by dev/inode.
+ * Direct rules on anonymous MFD_EXEC memfds fail EBADFD on the tested kernel.
+ * TCP bind/connect are denied on ABI >= 4; UDP and other network paths are
+ * outside this policy. */
+static int child_install_landlock(int executable_fd, int fsverity_source) {
 #if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && \
     defined(SYS_landlock_restrict_self)
     struct landlock_ruleset_attr attr;
@@ -553,12 +597,16 @@ static int child_install_landlock(int executable_fd) {
                                 LANDLOCK_ACCESS_FS_READ_DIR,
                                 handled_fs, seen, &seen_count) != 0 ||
         child_landlock_add_path(ruleset_fd, "/proc/self",
-                                LANDLOCK_ACCESS_FS_EXECUTE |
-                                LANDLOCK_ACCESS_FS_READ_FILE |
-                                LANDLOCK_ACCESS_FS_READ_DIR,
+                                (LANDLOCK_ACCESS_FS_READ_FILE |
+                                 LANDLOCK_ACCESS_FS_READ_DIR |
+                                 (fsverity_source ? 0 :
+                                  LANDLOCK_ACCESS_FS_EXECUTE)),
                                 handled_fs, seen, &seen_count) != 0 ||
         child_landlock_add_path(ruleset_fd, "/tmp", writable, handled_fs,
-                                seen, &seen_count) != 0) {
+                                seen, &seen_count) != 0 ||
+        (fsverity_source &&
+         child_landlock_add_exec_source(ruleset_fd, executable_fd,
+                                        handled_fs) != 0)) {
         int saved = errno; close(ruleset_fd); errno = saved; return -1;
     }
     if (syscall(SYS_landlock_restrict_self, ruleset_fd, 0) != 0) {
@@ -594,8 +642,8 @@ static int child_close_unneeded_fds(int keep_a, int keep_b) {
 }
 
 static void child_launch_exec(pid_t expected_parent, int executable_fd,
-                              int status_fd, struct zp_gate_page *gate,
-                              size_t gate_size,
+                              int status_fd, int fsverity_source,
+                              struct zp_gate_page *gate, size_t gate_size,
                               char *const argv[], char *const envp[]) {
     int null_fd;
 
@@ -630,7 +678,7 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
         child_report_error(status_fd, errno);
     if (child_prepare_filesystem_context() != 0)
         child_report_error(status_fd, errno);
-    if (child_install_landlock(executable_fd) != 0)
+    if (child_install_landlock(executable_fd, fsverity_source) != 0)
         child_report_error(status_fd, errno);
 
     {
@@ -820,6 +868,86 @@ fail:
     return -1;
 }
 
+/* Open only a signed-manifest FS-verity image. The returned descriptor is
+ * the original read-only inode, not a copied memfd. This is the launch path
+ * that can satisfy Zero Core's bprm measured-exec policy after the broker has
+ * enrolled the same device/inode/digest from the owner-signed manifest. */
+static int open_measured_exec_image(const char *path,
+                                    const uint8_t expected_sha256[32],
+                                    struct stat *st_out,
+                                    uint8_t measured_sha256_out[32]) {
+    struct open_how how;
+    struct stat before, after;
+    struct {
+        struct fsverity_digest header;
+        uint8_t bytes[64];
+    } measured;
+    uint8_t nonzero = 0, diff = 0;
+    int fd = -1;
+
+    if (!path || path[0] != '/' || !expected_sha256 ||
+        !st_out || !measured_sha256_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (size_t i = 0; i < 32; i++) nonzero |= expected_sha256[i];
+    if (nonzero == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+
+    memset(&how, 0, sizeof how);
+    how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+    how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how);
+    if (fd < 0) return -1;
+
+    if (fstat(fd, &before) != 0) goto fail;
+    if (!S_ISREG(before.st_mode) ||
+        before.st_size <= 0 ||
+        (before.st_mode & (S_ISUID | S_ISGID)) != 0 ||
+        (before.st_mode & 0111) == 0) {
+        errno = EACCES;
+        goto fail;
+    }
+    if (validate_exec_elf_fd(fd) != 0) goto fail;
+
+    memset(&measured, 0, sizeof measured);
+    measured.header.digest_size = sizeof measured.bytes;
+    if (ioctl(fd, FS_IOC_MEASURE_VERITY, &measured.header) != 0)
+        goto fail;
+    if (measured.header.digest_algorithm != FS_VERITY_HASH_ALG_SHA256 ||
+        measured.header.digest_size != 32u) {
+        errno = EPROTONOSUPPORT;
+        goto fail;
+    }
+    for (size_t i = 0; i < 32; i++)
+        diff |= (uint8_t)(measured.bytes[i] ^ expected_sha256[i]);
+    if (diff != 0) {
+        errno = EKEYREJECTED;
+        goto fail;
+    }
+
+    if (fstat(fd, &after) != 0) goto fail;
+    if (!exec_source_stat_unchanged(&before, &after)) {
+        errno = ESTALE;
+        goto fail;
+    }
+    *st_out = after;
+    memcpy(measured_sha256_out, measured.bytes, 32);
+    memset(&measured, 0, sizeof measured);
+    return fd;
+
+fail:
+    {
+        int saved = errno;
+        memset(&measured, 0, sizeof measured);
+        if (fd >= 0) close(fd);
+        errno = saved;
+    }
+    return -1;
+}
+
 static long long monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
@@ -956,7 +1084,10 @@ int zp_group_init(struct zp_group *group, uint64_t generation) {
     return 0;
 }
 
-int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
+static int zp_group_spawn_exec_held_internal(
+                             struct zp_group *group, const char *path,
+                             const uint8_t expected_sha256[32],
+                             int fsverity_source,
                              char *const argv[], char *const envp[],
                              enum zp_member_role role,
                              struct zp_process_ref *out_ref) {
@@ -964,13 +1095,16 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
     struct proc_snapshot snap;
     struct zp_member member;
     struct child_message msg;
+    uint8_t measured_sha256[32] = {0};
     int executable_fd = -1, status_pipe[2] = {-1, -1};
     int pidfd = -1;
     pid_t pid;
     int message_rc;
 
     if (!group || !out_ref ||
-        role < ZP_ROLE_SUPERVISOR || role > ZP_ROLE_PROVIDER) {
+        role < ZP_ROLE_SUPERVISOR || role > ZP_ROLE_PROVIDER ||
+        (fsverity_source && !expected_sha256) ||
+        (!fsverity_source && expected_sha256)) {
         errno = EINVAL;
         return -1;
     }
@@ -978,7 +1112,12 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
     if (group->member_count >= ZP_GROUP_MAX_MEMBERS) { errno = ENOSPC; return -1; }
     if (validate_launch_vectors(argv, envp) != 0) return -1;
 
-    executable_fd = open_exec_image(path, &executable_stat);
+    if (fsverity_source)
+        executable_fd = open_measured_exec_image(path, expected_sha256,
+                                                  &executable_stat,
+                                                  measured_sha256);
+    else
+        executable_fd = open_exec_image(path, &executable_stat);
     if (executable_fd < 0) return -1;
     if (pipe2(status_pipe, O_CLOEXEC) != 0) goto parent_fail;
 
@@ -987,7 +1126,8 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
     if (pid == 0) {
         close(status_pipe[0]);
         child_launch_exec(group->owner_pid, executable_fd, status_pipe[1],
-                          group->gate, group->gate_size, argv, envp);
+                          fsverity_source, group->gate, group->gate_size,
+                          argv, envp);
         _exit(127);
     }
 
@@ -1018,6 +1158,12 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
     member.ref.pid = pid;
     member.ref.role = role;
     member.ref.slot = (uint32_t)group->member_count;
+    member.ref.exec_integrity = fsverity_source ?
+        ZP_EXEC_INTEGRITY_FSVERITY_SHA256 :
+        ZP_EXEC_INTEGRITY_SEALED_SNAPSHOT;
+    if (fsverity_source)
+        memcpy(member.ref.exec_sha256, measured_sha256,
+               sizeof member.ref.exec_sha256);
     member.ref.start_ticks = snap.start_ticks;
     if (snapshot_identity(pid, &member.ref.start_ticks,
                           &member.ref.pid_ns_device, &member.ref.pid_ns_inode) != 0)
@@ -1032,6 +1178,7 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
 
     group->members[group->member_count++] = member;
     *out_ref = member.ref;
+    memset(measured_sha256, 0, sizeof measured_sha256);
     return 0;
 
 child_fail:
@@ -1058,9 +1205,29 @@ parent_fail:
         if (executable_fd >= 0) close(executable_fd);
         if (status_pipe[0] >= 0) close(status_pipe[0]);
         if (status_pipe[1] >= 0) close(status_pipe[1]);
+        memset(measured_sha256, 0, sizeof measured_sha256);
         errno = saved;
     }
     return -1;
+}
+
+int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
+                             char *const argv[], char *const envp[],
+                             enum zp_member_role role,
+                             struct zp_process_ref *out_ref) {
+    return zp_group_spawn_exec_held_internal(group, path, NULL, 0,
+                                             argv, envp, role, out_ref);
+}
+
+int zp_group_spawn_measured_exec_held(
+                             struct zp_group *group, const char *path,
+                             const uint8_t expected_sha256[32],
+                             char *const argv[], char *const envp[],
+                             enum zp_member_role role,
+                             struct zp_process_ref *out_ref) {
+    if (!expected_sha256) { errno = EINVAL; return -1; }
+    return zp_group_spawn_exec_held_internal(group, path, expected_sha256, 1,
+                                             argv, envp, role, out_ref);
 }
 
 int zp_group_validate_ref(struct zp_group *group, const struct zp_process_ref *ref) {
@@ -1079,6 +1246,9 @@ int zp_group_validate_ref(struct zp_group *group, const struct zp_process_ref *r
         member->ref.exec_inode != ref->exec_inode ||
         member->ref.exec_size != ref->exec_size ||
         member->ref.exec_mtime_ns != ref->exec_mtime_ns ||
+        member->ref.exec_integrity != ref->exec_integrity ||
+        memcmp(member->ref.exec_sha256, ref->exec_sha256,
+               sizeof ref->exec_sha256) != 0 ||
         member->ref.role != ref->role) {
         errno = ESTALE;
         return -1;
