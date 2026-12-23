@@ -1,0 +1,11 @@
+CP128 seal-recovery runtime directory custody matrix
+====================================================
+- Runtime directory mode 0700, effective-UID owner: normal operations pass.
+- Runtime directory mode changed to 0755: read returns EPERM.
+- Runtime directory mode changed to 0755: begin returns EPERM.
+- Runtime mode restored to 0700: private directory remains usable.
+- Symlinked runtime directory path: read rejects.
+- Symlinked runtime directory path: begin rejects.
+
+Native full recovery suite: 3/3 PASS.
+ASan+UBSan: PASS.

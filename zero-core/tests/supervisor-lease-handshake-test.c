@@ -1,7 +1,10 @@
 #include "arcum.h"
 #include "supervisor_lease.h"
+#include "seal_recovery.h"
 
 #include <pthread.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -171,6 +174,112 @@ static int run_lease_proof_trickle_timeout(
     return 0;
 }
 
+static int run_persisted_generation_floor_restart(
+    const uint8_t owner_priv[32], const uint8_t owner_pub[32],
+    const uint8_t broker_priv[32], const uint8_t broker_pub[32],
+    const char *measurement) {
+    char runtime[] = "/tmp/arcum-lease-restart-floor-XXXXXX";
+    if (!mkdtemp(runtime) || chmod(runtime, 0700) != 0) return -1;
+    char journal[512];
+    if (snprintf(journal, sizeof journal, "%s/seal-recovery.log", runtime) >=
+        (int)sizeof journal) return -1;
+    int rc = -1;
+    struct arcum_seal_recovery_status status;
+    struct arcum_supervisor_authority restarted;
+    /* Previous broker committed ARMED generation 1. */
+    if (arcum_seal_recovery_begin(runtime, 1) != 0 ||
+        arcum_seal_recovery_mark_arming(runtime, 1) != 0 ||
+        arcum_seal_recovery_mark_armed(runtime, 1) != 0 ||
+        arcum_seal_recovery_read(runtime, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_ARMED || status.generation != 1)
+        goto out;
+    /* Exact production restart rule: restore the lease replay floor from
+     * the durable journal before accepting any new handshake. */
+    arcum_supervisor_authority_init(&restarted);
+    restarted.highest_generation = status.generation;
+    /* The previous owner's signature is still cryptographically valid, but
+     * a generation-1 lease must not survive the broker process restart. */
+    if (run_exchange(owner_priv, owner_pub, broker_priv, broker_pub,
+                     measurement, &restarted, 1, 0) != 0 ||
+        restarted.highest_generation != 1 || restarted.current.active)
+        goto out;
+    /* A fresh owner proof at the strictly higher generation is accepted. */
+    if (run_exchange(owner_priv, owner_pub, broker_priv, broker_pub,
+                     measurement, &restarted, 2, 1) != 0 ||
+        restarted.highest_generation != 2 || !restarted.current.active ||
+        restarted.current.generation != 2)
+        goto out;
+    /* Only after the verified generation-2 lease may recovery close the old
+     * generation and prepare/arm the next durable journal generation. */
+    if (arcum_seal_recovery_complete(runtime, 1, 0) != -1 ||
+        errno != EACCES ||
+        arcum_seal_recovery_complete(runtime, 1, 1) != 0 ||
+        arcum_seal_recovery_begin(runtime, 2) != 0 ||
+        arcum_seal_recovery_mark_arming(runtime, 2) != 0 ||
+        arcum_seal_recovery_mark_armed(runtime, 2) != 0 ||
+        arcum_seal_recovery_read(runtime, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_ARMED || status.generation != 2)
+        goto out;
+    rc = 0;
+out:
+    if (unlink(journal) != 0 && errno != ENOENT) rc = -1;
+    if (rmdir(runtime) != 0) rc = -1;
+    return rc;
+}
+
+static int run_recovered_generation_floor_restart(
+    const uint8_t owner_priv[32], const uint8_t owner_pub[32],
+    const uint8_t broker_priv[32], const uint8_t broker_pub[32],
+    const char *measurement) {
+    char runtime[] = "/tmp/arcum-lease-recovered-floor-XXXXXX";
+    if (!mkdtemp(runtime) || chmod(runtime, 0700) != 0) return -1;
+    char journal[512];
+    if (snprintf(journal, sizeof journal, "%s/seal-recovery.log", runtime) >=
+        (int)sizeof journal) return -1;
+    int rc = -1;
+    struct arcum_seal_recovery_status status;
+    struct arcum_supervisor_authority restarted;
+    /* Previous broker completed owner-proof recovery of generation 1, but
+     * died after RECOVERED was fsynced and before the next owner lease. */
+    if (arcum_seal_recovery_begin(runtime, 1) != 0 ||
+        arcum_seal_recovery_mark_arming(runtime, 1) != 0 ||
+        arcum_seal_recovery_mark_armed(runtime, 1) != 0 ||
+        arcum_seal_recovery_complete(runtime, 1, 1) != 0 ||
+        arcum_seal_recovery_read(runtime, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_RECOVERED || status.generation != 1)
+        goto out;
+    /* production_recovery_prepare() sees RECOVERED, persists PREPARING for
+     * generation 2, and seeds the in-memory lease replay floor from gen 1. */
+    arcum_supervisor_authority_init(&restarted);
+    restarted.highest_generation = status.generation;
+    if (restarted.highest_generation != 1 ||
+        arcum_seal_recovery_begin(runtime, 2) != 0 ||
+        arcum_seal_recovery_read(runtime, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_PREPARING || status.generation != 2)
+        goto out;
+    /* A cryptographically valid old lease still cannot be replayed after
+     * process restart, despite the previous recovery being RECOVERED. */
+    if (run_exchange(owner_priv, owner_pub, broker_priv, broker_pub,
+                     measurement, &restarted, 1, 0) != 0 ||
+        restarted.highest_generation != 1 || restarted.current.active)
+        goto out;
+    if (run_exchange(owner_priv, owner_pub, broker_priv, broker_pub,
+                     measurement, &restarted, 2, 1) != 0 ||
+        restarted.highest_generation != 2 || !restarted.current.active ||
+        restarted.current.generation != 2)
+        goto out;
+    if (arcum_seal_recovery_mark_arming(runtime, 2) != 0 ||
+        arcum_seal_recovery_mark_armed(runtime, 2) != 0 ||
+        arcum_seal_recovery_read(runtime, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_ARMED || status.generation != 2)
+        goto out;
+    rc = 0;
+out:
+    if (unlink(journal) != 0 && errno != ENOENT) rc = -1;
+    if (rmdir(runtime) != 0) rc = -1;
+    return rc;
+}
+
 int main(void) {
     CHECK(arcum_crypto_init()==0,"crypto init");
     uint8_t owner_pub[32],owner_priv[32],broker_pub[32],broker_priv[32];
@@ -221,6 +330,14 @@ int main(void) {
     CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
                        &authority,3,1)==0,
           "fresh higher generation accepted after channel revocation");
+    CHECK(run_persisted_generation_floor_restart(owner_priv, owner_pub,
+          broker_priv, broker_pub, measurement) == 0,
+          "broker restart restores durable generation floor, rejects stale lease and accepts fresh higher owner proof");
+    puts("PASS broker restart restores durable recovery generation before session lease verification; stale generation 1 denied and fresh generation 2 accepted");
+    CHECK(run_recovered_generation_floor_restart(owner_priv, owner_pub,
+          broker_priv, broker_pub, measurement) == 0,
+          "restart after RECOVERED journal state prepares generation 2 and still requires a fresh higher owner lease");
+    puts("PASS restart from RECOVERED generation 1 prepares generation 2, denies stale generation 1 lease and accepts fresh generation 2 proof");
     CHECK(run_lease_proof_trickle_timeout(owner_priv, owner_pub, broker_priv,
           broker_pub, measurement, &authority, 4) == 0,
           "slow-trickle supervisor lease proof cannot restart the handshake deadline");

@@ -1386,3 +1386,63 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for same-host process-restart recovery with nonce rotation.
 - **Does not prove:** hardware anti-rollback, physical power-loss, provider snapshot rollback, or production host isolation.
 - **Evidence:** zero-core/tests/results/cp123-fresh-nonce-after-ack-loss-20261222/.
+
+
+## ZH-T107 — CP124 seal-recovery journal FIFO nonblocking rejection (2026-12-22)
+
+- **Target:** recovery journal file-open behavior when its expected leaf is replaced by a special file.
+- **Method:** add O_NONBLOCK to the openat of seal-recovery.log while retaining O_NOFOLLOW and fstat validation; substitute a FIFO and require both arcum_seal_recovery_read() and arcum_seal_recovery_begin() to fail without a peer.
+- **Observed:** complete seal-recovery test passes 3/3 under a 10-second guard. This includes five rounds of 16-process start races (80 competing starts; one winner per race), ordered recovery transitions, terminal Guardian-loss, owner-proof generation rollover, CRC tampering, sequence validation, truncated journal, hardlink and unsafe-mode denial. ASan+UBSan passes the same test.
+- **Verdict:** PASS for the named FIFO substitution and local recovery journal regression.
+- **Does not prove:** physical power-loss, controller-cache durability, provider snapshot rollback or TPM-backed anti-rollback.
+- **Evidence:** zero-core/tests/results/cp124-seal-recovery-nonblocking-fifo-20261222/.
+
+
+## ZH-T108 — CP125 durable generation-floor restoration before lease verification (2026-12-22)
+
+- **Target:** prevent a previously valid owner-signed supervisor lease generation from being replayed after broker process restart.
+- **Method:** create an actual seal-recovery journal through PREPARING/ARMING/ARMED generation 1; simulate fresh broker authority state; load highest_generation from the durable journal status exactly as production_recovery_prepare does; perform the actual signed supervisor-lease handshake with generation 1 (must fail without mutating authority); perform a fresh owner-signed generation-2 handshake (must pass); only after the new proof, close the old generation and prepare/arm generation 2 in the same durable journal.
+- **Observed:** 3/3 supervisor-lease handshake tests passed; ASan+UBSan passed. The normal signed TTL, exact pid_tgid principal, replay denial, channel-close revocation and absolute proof deadline cases remain green.
+- **Verdict:** PASS for the restart generation-floor and fresh-owner-proof sequence in the combined journal/handshake unit integration.
+- **Does not prove:** provider-root anti-rollback, hardware-backed monotonic generation storage, or normal production KVM/Firecracker boot.
+- **Evidence:** zero-core/tests/results/cp125-persisted-generation-floor-restart-20261222/.
+
+
+## ZH-T109 — CP126 restart after RECOVERED before next lease (2026-12-22)
+
+- **Target:** crash after generation 1 is durably RECOVERED but before generation 2 obtains its supervisor lease.
+- **Method:** persist generation 1 through PREPARING/ARMING/ARMED/RECOVERED; simulate fresh broker authority with highest_generation seeded from journal; append PREPARING generation 2 as production startup does; reject generation-1 lease; accept fresh generation-2 lease; then append ARMING/ARMED generation 2.
+- **Observed:** 3/3 combined supervisor-lease/journal runs pass; ASan+UBSan passes. CP125 interrupted-ARMED restart remains green.
+- **Verdict:** PASS for RECOVERED-state restart and monotonic lease floor.
+- **Does not prove:** provider snapshot rollback, physical power-loss/controller-cache durability or hardware monotonic anti-rollback.
+- **Evidence:** zero-core/tests/results/cp126-recovered-state-generation-floor-restart-20261222/.
+
+
+## ZH-T110 — CP127 seal-recovery parent-directory fsync failure (2026-12-22)
+
+- **Target:** distinguish journal-file fsync from the parent-directory fsync on first journal creation.
+- **Method:** wrap fsync with an exact call counter; allow fsync #1 (journal file) to succeed and fail fsync #2 (runtime directory) with EIO. Verify the API returns failure, the PREPARING record is visible as an uncertain local outcome, completion without fresh owner proof is denied, and the verified proof path can close generation 11 and prepare/arm generation 12.
+- **Observed:** 3/3 native fault-test runs pass. ASan+UBSan passes the fault binary. Existing process-crash cuts before file fsync, after file fsync/before directory fsync, short pwrite, corruption and monotonic transition tests remain green.
+- **Verdict:** PASS for the named directory-fsync uncertainty handling.
+- **Does not prove:** real power removal, controller-cache loss, provider rollback or hardware monotonic anti-rollback.
+- **Evidence:** zero-core/tests/results/cp127-seal-recovery-directory-fsync-failure-20261222/.
+
+
+## ZH-T111 — CP128 seal-recovery runtime directory custody (2026-12-22)
+
+- **Target:** prevent the recovery journal from being accessed through a broadened-permission or symlinked runtime directory.
+- **Method:** the existing recovery opener uses O_DIRECTORY|O_NOFOLLOW and fstat owner/mode validation. New tests chmod the runtime directory to 0755 and require both read and begin to fail with EPERM, restore 0700, then create a symlinked path to the same directory and require both APIs to reject it.
+- **Observed:** 3/3 full seal-recovery tests pass; each includes five rounds of 16-process generation-start contention plus owner-proof, CRC, transition, hardlink, FIFO and mode-denial tests. ASan+UBSan passes.
+- **Verdict:** PASS for runtime-directory owner/mode and final-component symlink enforcement.
+- **Does not prove:** resistance to privileged host-root directory replacement, provider snapshot rollback, physical power-loss or hardware anti-rollback.
+- **Evidence:** zero-core/tests/results/cp128-seal-recovery-runtime-directory-custody-20261222/.
+
+
+## ZH-T112 — CP129 proof-gated recovery-completion source custody (2026-12-22)
+
+- **Target:** keep durable RECOVERED completion behind the current authenticated supervisor lease and exact next-generation check.
+- **Method:** name the seal-recovery completion argument owner_proof_verified and document that the journal does not perform cryptographic proof verification. Extend the source-custody checker to require that the only production broker call remains in production_arm_after_owner_lease(), after the channel proof marker, current supervisor_lease_check(), and exact g_recovery_generation comparison; after the fresh-owner-proof-required branch; and before the next recovery PREPARING/ARMING calls.
+- **Observed:** source-custody checker through CP129 passes; Zero Core portable tests pass. CP125/126 combine the real seal-recovery journal and signed supervisor-lease handshake to reject stale generations and accept fresh higher proof.
+- **Verdict:** PASS for the named call-order invariant and explicit API trust boundary.
+- **Does not prove:** formal verification of all native C call paths, protection from malicious in-process code, host/provider anti-rollback or hardware trust.
+- **Evidence:** zero-core/tests/results/cp129-recovery-owner-proof-completion-call-order-20261222/.

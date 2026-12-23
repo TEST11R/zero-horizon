@@ -1,0 +1,14 @@
+CP128 final full-regression result: PASS
+- Source custody checker through CP128: PASS
+- Zero Core portable suite: PASS
+- Broker/owner authenticated lab: PASS
+- CP121 claim-before-ACK recovery: PASS
+- CP122 KEY_HELD-state-before-ACK recovery: PASS
+- CP123 fresh-nonce recovery: PASS
+- Seal-recovery normal and fault tests: PASS
+- Supervisor lease handshake + generation recovery: PASS
+- Native process-lifecycle clean test: PASS
+- Exact BPF UAPI enum check: PASS
+- Mini Horizon CI: PASS
+- Separate recovered-client process test: PASS
+The broader monolithic make test remains subject to the separately documented host owner self-test blocker (socket=BAD / LSM self-check); it is not claimed as passed.

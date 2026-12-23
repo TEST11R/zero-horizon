@@ -1,0 +1,11 @@
+CP126 RECOVERED-state generation-floor matrix
+=============================================
+1. Generation 1 reaches durable RECOVERED: PASS.
+2. New in-memory authority seeds highest_generation=1 from journal: PASS.
+3. Recovery startup appends PREPARING generation 2 before new lease: PASS.
+4. Valid owner-signed generation-1 lease: denied; authority unchanged.
+5. Fresh owner-signed generation-2 lease: accepted.
+6. Recovery journal ARMING/ARMED generation 2 after fresh lease: PASS.
+
+Native runs: 3/3 PASS.
+ASan+UBSan: PASS.

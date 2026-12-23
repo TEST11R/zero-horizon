@@ -1,0 +1,3 @@
+PASS broker restart restores durable recovery generation before session lease verification; stale generation 1 denied and fresh generation 2 accepted
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect

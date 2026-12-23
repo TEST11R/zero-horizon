@@ -1,0 +1,6 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+bash tests/nonce-fresh-claim-after-ack-loss-test.sh
+PASS CP123 old nonce remained ERR replay after broker restart
+PASS CP123 fresh owner request with new nonce returned OK state=KEY_HELD
+PASS CP123 replay journal retains both old and fresh nonce digests
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

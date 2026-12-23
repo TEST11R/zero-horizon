@@ -1,0 +1,9 @@
+RUN=1
+PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts
+PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection
+RUN=2
+PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts
+PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection
+RUN=3
+PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts
+PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection

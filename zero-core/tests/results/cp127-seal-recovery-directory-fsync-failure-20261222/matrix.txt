@@ -1,0 +1,13 @@
+CP127 seal-recovery parent-directory fsync matrix
+=================================================
+1. New journal first record: file fsync succeeds: PASS.
+2. Parent-directory fsync on call 2 injected EIO: PASS.
+3. API reports failure rather than successful PREPARING: PASS.
+4. Reopen sees the complete PREPARING generation-11 record: PASS.
+5. Completion with verified=0: EACCES, PASS.
+6. Completion with verified owner proof: RECOVERED generation 11, PASS.
+7. Begin generation 12, ARMING, ARMED: PASS.
+8. Existing file-fsync and process-crash fault cutpoints: PASS.
+
+Native fault suite: 3/3 PASS.
+ASan+UBSan fault binary: PASS.

@@ -352,8 +352,8 @@ test-portable: test-seal-recovery
 test-seal-recovery: $(BIN)/arcum-seal-recovery-test
 	$(BIN)/arcum-seal-recovery-test
 
-$(BIN)/arcum-supervisor-lease-handshake-test: tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -pthread -o $@ tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+$(BIN)/arcum-supervisor-lease-handshake-test: tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -pthread -o $@ tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 .PHONY: test-supervisor-lease-handshake
 all: $(BIN)/arcum-supervisor-lease-handshake-test

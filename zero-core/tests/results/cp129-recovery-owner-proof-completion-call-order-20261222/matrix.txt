@@ -1,0 +1,10 @@
+CP129 recovery completion source-call-order matrix
+==================================================
+- Production channel must mark supervisor_lease_verified: PASS.
+- Current supervisor authority/subject/generation check precedes completion: PASS.
+- Exact recovery-generation match precedes completion: PASS.
+- Completion only in fresh-owner-proof-required branch: PASS.
+- Exactly one broker completion call site: PASS.
+- Completion precedes next-generation PREPARING and ARMING: PASS.
+- Seal-recovery API labels value owner_proof_verified and documents caller assertion: PASS.
+- CP125/126 dynamic signed lease generation/restart tests remain green: PASS.

@@ -1,0 +1,6 @@
+48764a4b44507b45d2a1a94035f1d58a5d41decab33b74757aa3459a4e0db6ef  zero-core/src/broker.c
+5c39b08b246883023ffcba379a862fe1b53ccf990cc46e0dd47c024eb640e90f  zero-core/src/seal_recovery.c
+46bd45cdd805fbc79c73a202419604cd85ef37dc47321f925e46e9cf48284200  zero-core/src/supervisor_lease.c
+23889de5403b0bd8a1a6cf7760f5ce57aadf7791211876a918fdcbf5803d4b90  zero-core/tests/supervisor-lease-handshake-test.c
+a8f4b697f8ea44b2bedeae0ef85346a72af579e12a97663ac9facc172d38e9d7  zero-core/Makefile
+4f00418c3d9ee98114be143ee8d6c5dd1be25ad7e91c036709ec48a1d5c33f22  zero-core/scripts/check-bpf-command-custody.py

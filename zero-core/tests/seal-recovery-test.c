@@ -289,6 +289,31 @@ int main(void){
     CHECK(symlink(outside,path)==0,"symlink journal");
     CHECK(arcum_seal_recovery_read(dir,&s)==-1,"symlink refused");
     CHECK(unlink(path)==0&&unlink(outside)==0,"cleanup symlink fixtures");
+    CHECK(mkfifo(path,0600)==0,"replace recovery journal with FIFO");
+    errno=0;
+    CHECK(arcum_seal_recovery_read(dir,&s)==-1,
+          "FIFO recovery journal rejected without blocking read");
+    errno=0;
+    CHECK(arcum_seal_recovery_begin(dir,1)==-1,
+          "FIFO recovery journal rejected without blocking begin");
+    CHECK(unlink(path)==0,"cleanup FIFO recovery journal");
+    CHECK(chmod(dir,0755)==0,"broaden recovery runtime directory permissions");
+    errno=0;
+    CHECK(arcum_seal_recovery_read(dir,&s)==-1 && errno==EPERM,
+          "0755 runtime directory rejected by recovery read");
+    errno=0;
+    CHECK(arcum_seal_recovery_begin(dir,2)==-1 && errno==EPERM,
+          "0755 runtime directory rejected by recovery begin");
+    CHECK(chmod(dir,0700)==0,"restore private recovery runtime directory");
+    char dir_alias[128];
+    CHECK(snprintf(dir_alias,sizeof dir_alias,"%s-link",dir)<(int)sizeof dir_alias,
+          "recovery runtime directory alias path");
+    CHECK(symlink(dir,dir_alias)==0,"create symlinked recovery runtime directory");
+    CHECK(arcum_seal_recovery_read(dir_alias,&s)==-1,
+          "symlinked recovery runtime directory rejected by read");
+    CHECK(arcum_seal_recovery_begin(dir_alias,2)==-1,
+          "symlinked recovery runtime directory rejected by begin");
+    CHECK(unlink(dir_alias)==0,"remove symlinked recovery runtime fixture");
     CHECK(rmdir(dir)==0,"cleanup directory");
     puts("PASS seal recovery: ordered transitions, dual-Guardian-loss terminal state, owner-proof generation rollover, valid-CRC tampering, corruption and alias rejection");
     return 0;

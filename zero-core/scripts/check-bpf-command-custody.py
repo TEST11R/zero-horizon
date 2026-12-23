@@ -2358,3 +2358,119 @@ for required in (
 if "test-nonce-fresh-claim-recovery" not in nonce_makefile:
     raise SystemExit("FAIL CP123 fresh nonce recovery target missing")
 print("PASS CP123 old nonce remains replay-denied while a fresh owner-signed nonce can unlock after restart")
+
+# CP124: recovery journal opens its leaf nonblocking and rejects FIFO substitution.
+recovery_source = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.c").read_text()
+recovery_test = (Path(__file__).resolve().parents[1] / "tests" / "seal-recovery-test.c").read_text()
+if "O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK" not in recovery_source and    "O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK" not in recovery_source.replace(" ", ""):
+    raise SystemExit("FAIL CP124 seal-recovery journal open must be nonblocking and no-follow")
+for required in (
+    "replace recovery journal with FIFO",
+    "FIFO recovery journal rejected without blocking read",
+    "FIFO recovery journal rejected without blocking begin",
+):
+    if required not in recovery_test:
+        raise SystemExit(f"FAIL CP124 recovery-journal FIFO negative control missing {required}")
+print("PASS CP124 seal-recovery journal uses O_NONBLOCK and rejects FIFO substitution")
+
+# CP125: a restarted broker must seed the lease replay floor from durable
+# recovery generation before it accepts any fresh session lease.
+for required in (
+    "g_supervisor_authority.highest_generation = status.generation;",
+    "g_recovery_generation = status.generation + 1;",
+    "g_recovery_owner_proof_required = 1;",
+):
+    if required not in broker_source:
+        raise SystemExit(f"FAIL CP125 durable generation restoration missing {required}")
+lease_restart_test = (Path(__file__).resolve().parents[1] / "tests" / "supervisor-lease-handshake-test.c").read_text()
+for required in (
+    "run_persisted_generation_floor_restart",
+    "restarted.highest_generation = status.generation;",
+    "measurement, &restarted, 1, 0",
+    "measurement, &restarted, 2, 1",
+    "arcum_seal_recovery_complete(runtime, 1, 0) != -1",
+    "status.state != ARCUM_RECOVERY_ARMED || status.generation != 2",
+):
+    if required not in lease_restart_test:
+        raise SystemExit(f"FAIL CP125 persisted lease-generation restart test missing {required}")
+if "src/seal_recovery.c" not in (Path(__file__).resolve().parents[1] / "Makefile").read_text():
+    raise SystemExit("FAIL CP125 supervisor lease test must link the production recovery journal")
+print("PASS CP125 broker restart seeds lease replay floor from durable journal; stale generation denied and fresh higher proof accepted")
+
+# CP126: broker restart from RECOVERED must prepare the next generation and
+# still reject old lease replay before ARMING/ARMED.
+for required in (
+    "run_recovered_generation_floor_restart",
+    "status.state != ARCUM_RECOVERY_RECOVERED || status.generation != 1",
+    "status.state != ARCUM_RECOVERY_PREPARING || status.generation != 2",
+    "measurement, &restarted, 1, 0",
+    "measurement, &restarted, 2, 1",
+    "status.state != ARCUM_RECOVERY_ARMED || status.generation != 2",
+):
+    if required not in lease_restart_test:
+        raise SystemExit(f"FAIL CP126 RECOVERED-state restart proof missing {required}")
+print("PASS CP126 restart from RECOVERED prepares next generation and still rejects old lease replay")
+
+# CP127: isolate the second fsync (parent directory) error on first journal
+# creation and require fail-closed proof-gated recovery with a higher generation.
+recovery_fault_test = (Path(__file__).resolve().parents[1] / "tests" / "seal-recovery-fault-test.c").read_text()
+for required in (
+    "fsync_call_count == fail_fsync_call",
+    "fail_fsync_call = 2;",
+    "parent-directory fsync error is returned after file fsync succeeds",
+    "ambiguous first record remains visible after directory fsync error",
+    "directory-fsync uncertainty still requires fresh owner proof",
+    "higher generation can proceed after proof-gated directory-fsync recovery",
+    "status.generation == 12",
+):
+    if required not in recovery_fault_test:
+        raise SystemExit(f"FAIL CP127 seal-recovery parent-directory fsync error matrix missing {required}")
+print("PASS CP127 parent-directory fsync error is isolated and recovery remains owner-proof gated before higher generation")
+
+# CP128: seal-recovery runtime directory rejects broadened permissions and
+# symlinked directory paths before any journal leaf is opened.
+for required in (
+    "O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW",
+    "ds.st_uid!=geteuid()",
+    "(ds.st_mode&077)!=0",
+):
+    if required not in recovery_source:
+        raise SystemExit(f"FAIL CP128 recovery runtime directory custody missing {required}")
+for required in (
+    "0755 runtime directory rejected by recovery read",
+    "0755 runtime directory rejected by recovery begin",
+    "symlinked recovery runtime directory rejected by read",
+    "symlinked recovery runtime directory rejected by begin",
+):
+    if required not in recovery_test:
+        raise SystemExit(f"FAIL CP128 runtime directory negative control missing {required}")
+print("PASS CP128 recovery journal rejects 0755 and symlinked runtime directories")
+
+# CP129: the only production RECOVERED completion call must remain behind the
+# current signed-channel identity, lease validity and exact recovery generation.
+arm_start = broker_source.find("static int production_arm_after_owner_lease(")
+arm_end = broker_source.find("/* One accepted production connection.", arm_start)
+if arm_start < 0 or arm_end < 0:
+    raise SystemExit("FAIL CP129 production owner-lease arm function boundary missing")
+arm_body = broker_source[arm_start:arm_end]
+required_order = (
+    "!ch->supervisor_lease_verified",
+    "arcum_supervisor_lease_check(&g_supervisor_authority",
+    "ch->supervisor_generation != g_recovery_generation",
+    "if (g_recovery_owner_proof_required)",
+    "arcum_seal_recovery_complete(g_runtime",
+    "g_recovery_previous_generation, 1)",
+    "arcum_seal_recovery_begin(g_runtime, g_recovery_generation)",
+    "arcum_seal_recovery_mark_arming(g_runtime",
+)
+positions = [arm_body.find(item) for item in required_order]
+if any(pos < 0 for pos in positions) or positions != sorted(positions):
+    raise SystemExit("FAIL CP129 owner proof, live lease, exact generation, RECOVERED completion and next PREPARING/ARMING ordering changed")
+if broker_source.count("arcum_seal_recovery_complete(") != 1:
+    raise SystemExit("FAIL CP129 only the guarded production owner-lease path may complete recovery in broker.c")
+recovery_source = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.c").read_text()
+if "if(owner_proof_verified!=1){errno=EACCES;return -1;}" not in recovery_source:
+    raise SystemExit("FAIL CP129 recovery API must refuse an absent owner-proof assertion")
+if "Caller must verify the owner proof before passing 1" not in (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.h").read_text():
+    raise SystemExit("FAIL CP129 recovery API caller contract missing")
+print("PASS CP129 recovery completion remains behind current signed lease identity and exact generation; fresh owner proof precedes RECOVERED")

@@ -33,7 +33,8 @@ static int open_journal(const char*runtime,struct rec_handle*h){
     if(h->dirfd<0)return -1;
     struct stat ds;
     if(fstat(h->dirfd,&ds)!=0||!S_ISDIR(ds.st_mode)||ds.st_uid!=geteuid()||(ds.st_mode&077)!=0){errno=EPERM;close_handle(h);return -1;}
-    h->fd=openat(h->dirfd,REC_F_NAME,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+    h->fd=openat(h->dirfd,REC_F_NAME,
+                 O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
     if(h->fd<0){close_handle(h);return -1;}
     struct stat fs;
     if(fstat(h->fd,&fs)!=0||!S_ISREG(fs.st_mode)||fs.st_nlink!=1||fs.st_uid!=geteuid()||(fs.st_mode&077)!=0||fs.st_size<0||(uint64_t)fs.st_size>REC_MAX_BYTES||((uint64_t)fs.st_size%REC_BYTES)!=0){errno=EINVAL;close_handle(h);return -1;}
@@ -107,8 +108,11 @@ int arcum_seal_recovery_mark_armed(const char*runtime,uint64_t gen){
     struct rec_handle h;if(open_journal(runtime,&h)!=0)return -1;
     int rc=append_locked(&h,ARCUM_RECOVERY_ARMED,gen);close_handle(&h);return rc;
 }
-int arcum_seal_recovery_complete(const char*runtime,uint64_t gen,int verified){
-    if(verified!=1){errno=EACCES;return -1;}
+int arcum_seal_recovery_complete(const char*runtime,uint64_t gen,
+                                 int owner_proof_verified){
+    /* This is an integration assertion, not crypto verification. Production
+     * must pass 1 only after the current signed lease has been checked. */
+    if(owner_proof_verified!=1){errno=EACCES;return -1;}
     struct rec_handle h;if(open_journal(runtime,&h)!=0)return -1;
     int rc=append_locked(&h,ARCUM_RECOVERY_RECOVERED,gen);close_handle(&h);return rc;
 }

@@ -318,3 +318,45 @@ The process test releases 16 independent claimants simultaneously against one di
 **Status: VALIDATED, 3/3 real owner/broker disposable-lab runs.** CP123 builds on the CP122 post-KEY_HELD-status/pre-ACK crash scenario. The owner captures the old signed request; the first broker writes KEY_HELD/key_held=1 then exits with code 98 before the ACK. A restarted broker ignores that stale status, reports GATED/key_held=0, and rejects the exact old request as ERR replay. The test then invokes the real owner CLI again with a new nonce and a fresh signed wrapper. The broker returns OK state=KEY_HELD; status now reports KEY_HELD/key_held=1. The journal contains both the old consumed nonce digest and the new accepted nonce digest. All three end-to-end runs pass. CP121/CP122 unique crash-marker strings remain present only in arcum-broker-test and absent from production arcum-broker. Target: make -C zero-core test-nonce-fresh-claim-recovery.
 
 **Boundary:** this demonstrates safe recovery by nonce rotation on the same live host/process-restart environment. It does not provide physical power-loss/controller-cache durability or host/provider rollback resistance. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-123-2026-12-22.md.
+
+
+## CP-124 — seal-recovery journal nonblocking FIFO refusal — 2026-12-22
+
+**Status: VALIDATED — three native repeats and ASan+UBSan.** The seal recovery journal openat now includes O_NONBLOCK while retaining O_NOFOLLOW. The test removes the regular journal and substitutes a FIFO at the recovery path; both arcum_seal_recovery_read() and arcum_seal_recovery_begin() reject it without a peer and without hanging. Each complete test run also retains five 16-process recovery-generation start races (exactly one winner per race, all 75 losing attempts rejected), owner-proof completion gating, monotonic generation rollover, dual-Guardian-loss terminal transition, valid-CRC tampering, duplicate sequence and skipped transition rejection, truncated-record detection, hardlink rejection and unsafe file-mode rejection. Three timed native runs and the ASan+UBSan run pass. Evidence and SHA256SUMS: zero-core/tests/results/cp124-seal-recovery-nonblocking-fifo-20261222/.
+
+**Boundary:** FIFO substitution only, not all special-device driver behavior. The seal recovery journal remains local storage and is not a defense against privileged host root or provider snapshot rollback; physical power-loss/controller-cache durability and hardware anti-rollback remain open. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-124-2026-12-22.md.
+
+
+## CP-125 — persisted generation-floor restoration before owner lease verification — 2026-12-22
+
+**Status: VALIDATED, three focused native runs plus ASan+UBSan.** The combined test uses the production seal-recovery journal and production signed supervisor-lease handshake. It creates a durable PREPARING/ARMING/ARMED generation-1 journal, reads the persisted record as a fresh broker would, initializes a new supervisor-authority object and sets highest_generation to the durable status generation exactly as production_recovery_prepare() does. A cryptographically valid owner signature for generation 1 is then replayed through the real handshake path and is rejected without changing the replay floor or activating authority. A fresh owner-signed generation-2 lease succeeds. Only after that proof succeeds does the test call recovery completion for generation 1 and append PREPARING/ARMING/ARMED generation 2. All three runs pass, and the test binary passes AddressSanitizer/UndefinedBehaviorSanitizer.
+
+This closes the software-level generation-floor restoration and lease-verification ordering invariant. It does not prove resistance to a malicious host restoring the entire local journal to an older snapshot; hardware/provider anti-rollback remains separate. See checkpoints/history/ZH-CP-125-2026-12-22.md.
+
+
+## CP-126 — restart from RECOVERED before next supervisor lease — 2026-12-22
+
+**Status: VALIDATED, three combined supervisor-lease/seal-recovery runs plus ASan+UBSan.** CP125 tested restart while the previous generation is interrupted in ARMED. CP126 tests the distinct RECOVERED branch: generation 1 is durably advanced through PREPARING/ARMING/ARMED/RECOVERED, then a broker restart happens before the next session lease. A fresh authority restores highest_generation=1. Startup for RECOVERED appends PREPARING generation 2. A valid owner-signed generation-1 lease is rejected without authority mutation; a fresh owner-signed generation-2 lease is accepted. The test then appends ARMING and ARMED generation 2. All three runs and ASan+UBSan pass.
+
+**Boundary:** component-level same-host restart simulation, not provider snapshot rollback, physical power-loss/controller-cache durability or hardware anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-126-2026-12-22.md.
+
+
+## CP-127 — seal-recovery parent-directory fsync failure qualification — 2026-12-22
+
+**Status: VALIDATED — 3/3 native fault-test runs plus ASan+UBSan.** The recovery journal's first-file creation has two durability steps: fsync the journal file, then fsync the parent runtime directory. CP127 adds call-indexed fsync fault injection so call 1 (file) succeeds and call 2 (directory) fails with EIO. The recovery begin operation returns failure, but the complete PREPARING record is visible after reopen; this is explicitly treated as an uncertain state, not a missing transition. Recovery completion with verified=0 is denied with EACCES. Only after verified owner proof does the test append RECOVERED generation 11, begin generation 12, and progress it to ARMED. Existing pre-fsync/post-fsync process-crash cutpoints, short pwrite, generation ordering, CRC, hardlink and mode tests remain green. Evidence: zero-core/tests/results/cp127-seal-recovery-directory-fsync-failure-20261222/.
+
+**Boundary:** injected fsync failure and process-reopen only; no physical power removal or controller-cache loss. No provider snapshot or hardware monotonic anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-127-2026-12-22.md.
+
+
+## CP-128 — seal-recovery runtime-directory custody negative controls — 2026-12-22
+
+**Status: VALIDATED — three complete native recovery-suite runs plus ASan+UBSan.** The recovery journal opens its runtime path with O_DIRECTORY|O_NOFOLLOW and verifies the opened descriptor is a directory owned by the effective service UID with no group/world permissions. CP128 adds explicit negative controls: change the private runtime directory from 0700 to 0755 and require both read and begin to fail with EPERM; restore 0700; create a symlink to the runtime directory and require both APIs to reject the symlinked path. The full test also repeats five 16-process generation-start races, owner-proof gating, generation rollover, terminal Guardian-loss, CRC/transition tampering, truncated record, hardlink, FIFO leaf and unsafe file mode checks. Three runs and ASan+UBSan pass.
+
+**Boundary:** final-component symlink and local directory mode/owner checks only. Not a defense against privileged host-root mutation of an already-open directory, parent-component replacement, provider snapshot rollback, physical power-loss or hardware monotonic anti-rollback. ZH-015 and overall Zero Horizon remain PARTIAL. See checkpoints/history/ZH-CP-128-2026-12-22.md.
+
+
+## CP-129 — proof-gated recovery-completion call-order guard — 2026-12-22
+
+**Status: VALIDATED by source-custody enforcement and Zero Core portable tests.** The seal-recovery journal API integer completion parameter is named owner_proof_verified and its header explicitly says this is a caller assertion; the journal itself does not cryptographically verify the owner. The source-custody checker parses production_arm_after_owner_lease() and requires the only broker call to arcum_seal_recovery_complete() to remain after (1) the authenticated channel supervisor_lease_verified marker, (2) a current arcum_supervisor_lease_check() against the actual authority object, authenticated subject PID/TGID and lease generation, (3) exact equality with g_recovery_generation, and (4) the fresh-owner-proof-required branch. It must remain before next-generation PREPARING and ARMING. The checker also asserts there is exactly one broker call site, preventing an unguarded alternate completion path. Zero Core portable tests pass with the new source guard.
+
+**Boundary:** this is a structural source guard and API contract clarification, not a formal proof that arbitrary native callers cannot lie about the integer assertion. The production broker caller remains the authority and is guarded by the signed lease checks above. Hardware/provider anti-rollback, independent kernel review and full production qualification remain open. See checkpoints/history/ZH-CP-129-2026-12-22.md.

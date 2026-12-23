@@ -1,0 +1,6 @@
+RUN=1
+PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state
+RUN=2
+PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state
+RUN=3
+PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state

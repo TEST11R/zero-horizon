@@ -1,0 +1,1 @@
+PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state

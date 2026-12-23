@@ -15,6 +15,8 @@
 
 static int inject_short_pwrite;
 static int inject_fsync_error;
+static int fail_fsync_call;
+static int fsync_call_count;
 static int crash_fsync_mode;
 
 ssize_t __real_pwrite(int fd, const void *buf, size_t count, off_t offset);
@@ -30,7 +32,9 @@ ssize_t __wrap_pwrite(int fd, const void *buf, size_t count, off_t offset) {
 }
 
 int __wrap_fsync(int fd) {
-    if (inject_fsync_error) {
+    fsync_call_count++;
+    if (inject_fsync_error ||
+        (fail_fsync_call > 0 && fsync_call_count == fail_fsync_call)) {
         inject_fsync_error = 0;
         errno = EIO;
         return -1;
@@ -99,6 +103,40 @@ int main(void) {
           "ambiguous Guardian-loss commit remains terminal and visible");
     CHECK(remove_journal_dir(sync_dir) == 0, "cleanup fsync directory");
 
+    /* CP127: on the first record, fsync #1 is the journal file and fsync #2
+     * is the parent directory. Fail only the second call to isolate the
+     * directory-entry durability boundary. */
+    char directory_sync_dir[64];
+    CHECK(make_private_dir(directory_sync_dir, "directory-sync") == 0,
+          "create parent-directory fsync fixture");
+    fsync_call_count = 0;
+    fail_fsync_call = 2;
+    CHECK(arcum_seal_recovery_begin(directory_sync_dir, 11) == -1 &&
+          errno == EIO,
+          "parent-directory fsync error is returned after file fsync succeeds");
+    fail_fsync_call = 0;
+    CHECK(fsync_call_count == 2,
+          "directory fsync failure injection reached exactly second sync");
+    CHECK(arcum_seal_recovery_read(directory_sync_dir, &status) == 0 &&
+          status.state == ARCUM_RECOVERY_PREPARING &&
+          status.generation == 11 && status.sequence == 1,
+          "ambiguous first record remains visible after directory fsync error");
+    CHECK(arcum_seal_recovery_complete(directory_sync_dir, 11, 0) == -1 &&
+          errno == EACCES,
+          "directory-fsync uncertainty still requires fresh owner proof");
+    CHECK(arcum_seal_recovery_complete(directory_sync_dir, 11, 1) == 0,
+          "verified fresh owner proof closes ambiguous PREPARING generation");
+    CHECK(arcum_seal_recovery_begin(directory_sync_dir, 12) == 0 &&
+          arcum_seal_recovery_mark_arming(directory_sync_dir, 12) == 0 &&
+          arcum_seal_recovery_mark_armed(directory_sync_dir, 12) == 0,
+          "higher generation can proceed after proof-gated directory-fsync recovery");
+    CHECK(arcum_seal_recovery_read(directory_sync_dir, &status) == 0 &&
+          status.state == ARCUM_RECOVERY_ARMED &&
+          status.generation == 12,
+          "higher generation state is durable and readable after directory-fsync recovery");
+    CHECK(remove_journal_dir(directory_sync_dir) == 0,
+          "cleanup parent-directory fsync fixture");
+
     CHECK(make_private_dir(crash_dir, "crash") == 0,
           "create process-crash journal directory");
     CHECK(arcum_seal_recovery_begin(crash_dir, 7) == 0,
@@ -161,6 +199,6 @@ int main(void) {
     CHECK(remove_journal_dir(crash_dir) == 0,
           "cleanup process-crash journal directory");
 
-    puts("PASS seal recovery faults: partial append fails closed; process crashes before fsync, after file fsync before directory fsync, and after fsync preserve exact owner-proof-gated state");
+    puts("PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state");
     return 0;
 }

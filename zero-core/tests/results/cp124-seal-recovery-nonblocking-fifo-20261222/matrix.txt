@@ -1,0 +1,15 @@
+CP124 seal-recovery FIFO matrix
+===============================
+- regular journal: read/append recovery transitions pass.
+- FIFO substituted at recovery journal path: read rejects without a peer.
+- FIFO substituted at recovery journal path: begin rejects without a peer.
+- five 16-process generation-start races: 5/5 one winner; 75 expected conflicts.
+- owner-proof completion gate and generation rollover: PASS.
+- Guardian-loss terminal record and following generation: PASS.
+- valid-CRC duplicate sequence / skipped transition: rejected.
+- truncated record: rejected.
+- hardlink alias: rejected.
+- unsafe file permissions: rejected.
+
+Native full test: 3/3 PASS.
+ASan+UBSan: PASS.

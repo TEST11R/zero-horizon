@@ -1,0 +1,11 @@
+CP125 persisted generation-floor matrix
+=======================================
+1. Durable journal reaches ARMED generation 1: PASS.
+2. New in-memory authority seeds highest_generation=1 from journal: PASS.
+3. Valid owner-signed generation-1 lease after restart: rejected, no authority mutation.
+4. Fresh owner-signed generation-2 lease: accepted and active.
+5. Recovery completion with verified=0: EACCES.
+6. After fresh generation-2 proof, generation 1 closes and generation 2 prepares/arms: PASS.
+
+Native supervisor lease handshake: 3/3 PASS.
+ASan+UBSan: PASS.
