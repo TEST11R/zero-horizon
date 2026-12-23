@@ -1,0 +1,5 @@
+clean native make test: PASS (14 scenarios)
+10 consecutive complete suite repeats: PASS
+AddressSanitizer + UndefinedBehaviorSanitizer with leak detection: PASS
+GCC 13.3.0 -fanalyzer: no diagnostics; analyzer-built binary: PASS
+x86-64 cross-compile: PASS (not executed)

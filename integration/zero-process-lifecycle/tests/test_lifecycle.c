@@ -89,10 +89,78 @@ static int worker_context_is_sanitized(void) {
     return 0;
 }
 
+static int worker_namespace_syscalls_are_denied(void) {
+    int probes = 0;
+#ifdef SYS_unshare
+    errno = 0;
+    if (syscall(SYS_unshare, 0UL) != -1 || errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_setns
+    errno = 0;
+    if (syscall(SYS_setns, -1, 0) != -1 || errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_mount
+    errno = 0;
+    if (syscall(SYS_mount, NULL, "/", NULL, 0UL, NULL) != -1 ||
+        errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_umount2
+    errno = 0;
+    if (syscall(SYS_umount2, "/", 0) != -1 || errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_pivot_root
+    errno = 0;
+    if (syscall(SYS_pivot_root, "/", "/") != -1 || errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_open_tree
+    errno = 0;
+    if (syscall(SYS_open_tree, -100, "/", 0U) != -1 ||
+        errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_move_mount
+    errno = 0;
+    if (syscall(SYS_move_mount, -1, "", -1, "", 0U) != -1 ||
+        errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_fsopen
+    errno = 0;
+    if (syscall(SYS_fsopen, "tmpfs", 0U) != -1 || errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_fsconfig
+    errno = 0;
+    if (syscall(SYS_fsconfig, -1, 0U, NULL, NULL, 0) != -1 ||
+        errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_fsmount
+    errno = 0;
+    if (syscall(SYS_fsmount, -1, 0U, 0U) != -1 || errno != EACCES) return -1;
+    probes++;
+#endif
+#ifdef SYS_mount_setattr
+    errno = 0;
+    if (syscall(SYS_mount_setattr, -1, "", 0U, NULL, 0U) != -1 ||
+        errno != EACCES) return -1;
+    probes++;
+#endif
+    return probes >= 5 ? 0 : -1;
+}
+
 static int worker_mode(const char *mode, const char *marker) {
     int fd;
     const char payload[] = "EXECUTED\n";
     if (worker_context_is_sanitized() != 0) return 30;
+    if (strcmp(mode, "namespace") == 0 &&
+        worker_namespace_syscalls_are_denied() != 0)
+        return 33;
     fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return 31;
     if (write(fd, payload, sizeof(payload) - 1) != (ssize_t)(sizeof(payload) - 1)) {
@@ -106,16 +174,23 @@ static int worker_mode(const char *mode, const char *marker) {
     return 0;
 }
 
-static int spawn_worker(struct zp_group *group, int linger, const char *marker,
-                        enum zp_member_role role, struct zp_process_ref *ref) {
+static int spawn_worker_mode(struct zp_group *group, const char *mode,
+                             const char *marker, enum zp_member_role role,
+                             struct zp_process_ref *ref) {
     char *argv[5];
     char *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
     argv[0] = self_executable;
     argv[1] = "--zp-worker";
-    argv[2] = linger ? "linger" : "exit";
+    argv[2] = (char *)mode;
     argv[3] = (char *)marker;
     argv[4] = NULL;
     return zp_group_spawn_exec_held(group, self_executable, argv, envp, role, ref);
+}
+
+static int spawn_worker(struct zp_group *group, int linger, const char *marker,
+                        enum zp_member_role role, struct zp_process_ref *ref) {
+    return spawn_worker_mode(group, linger ? "linger" : "exit",
+                             marker, role, ref);
 }
 
 static int marker_absent(const char *path) {
@@ -338,13 +413,30 @@ static int test_exec_image_pinned_by_fd(void) {
     source = open(self_executable, O_RDONLY | O_CLOEXEC);
     CHECK(source >= 0, "open test executable");
     target = open(exec_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
-    CHECK(target >= 0, "create test executable copy");
+    if (target < 0) {
+        int saved = errno;
+        close(source);
+        errno = saved;
+        CHECK(target >= 0, "create test executable copy");
+    }
     for (;;) {
         n = read(source, buffer, sizeof(buffer));
         if (n < 0 && errno == EINTR) continue;
-        CHECK(n >= 0, "read executable copy");
+        if (n < 0) {
+            int saved = errno;
+            close(source);
+            close(target);
+            errno = saved;
+            return -1;
+        }
         if (n == 0) break;
-        CHECK(write(target, buffer, (size_t)n) == n, "write executable copy");
+        if (write(target, buffer, (size_t)n) != n) {
+            int saved = errno ? errno : EIO;
+            close(source);
+            close(target);
+            errno = saved;
+            return -1;
+        }
     }
     close(source); source = -1;
     close(target); target = -1;
@@ -397,7 +489,41 @@ static int test_symlink_exec_target_rejected(void) {
 
 
 
+static int test_namespace_mutation_seccomp_is_inherited(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256];
+
+    CHECK(make_path(marker, sizeof(marker), "namespace-seccomp.marker") == 0,
+          "namespace seccomp marker path");
+    CHECK(zp_group_init(&group, 2012) == 0, "init namespace seccomp group");
+    CHECK(spawn_worker_mode(&group, "namespace", marker,
+                            ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn namespace-policy workload behind gate");
+    CHECK(marker_absent(marker) == 0,
+          "namespace-policy workload remains held before group commit");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0,
+          "freeze namespace-policy group");
+    CHECK(zp_group_release_all(&group) == 0,
+          "release namespace-policy workload after seccomp install");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "worker confirms namespace and mount syscalls return policy EACCES");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 2000) == 0,
+          "namespace-policy worker exits after syscall matrix");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "shutdown namespace-policy group");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "namespace-policy worker exits successfully");
+    CHECK(zp_group_destroy(&group) == 0,
+          "destroy namespace-policy group");
+    puts("PASS child seccomp denies unshare/setns and mount API family before workload READY/exec");
+    return 0;
+}
+
 static int test_child_exec_context_is_sanitized(void) {
+
     struct zp_group group;
     struct cb_state cb = {0};
     struct zp_process_ref member;
@@ -655,7 +781,14 @@ static int test_supervisor_death_kills_held_child(void) {
         usleep(5000);
     fp = fopen(pidfile, "r");
     CHECK(fp != NULL, "read worker pid");
-    CHECK(fgets(text, sizeof(text), fp) != NULL, "read pid text");
+    if (!fgets(text, sizeof(text), fp)) {
+        int saved = errno ? errno : EIO;
+        fclose(fp);
+        (void)kill(manager, SIGKILL);
+        (void)reap(manager, &status);
+        errno = saved;
+        CHECK(0, "read pid text");
+    }
     fclose(fp);
     worker_pid = strtol(text, NULL, 10);
     CHECK(worker_pid > 0, "valid worker pid");
@@ -702,6 +835,7 @@ int main(int argc, char **argv) {
         test_exec_image_pinned_by_fd() != 0 ||
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
+        test_namespace_mutation_seccomp_is_inherited() != 0 ||
         test_child_exec_context_is_sanitized() != 0 ||
         test_group_capacity_is_bounded() != 0 ||
         test_shutdown_before_release_aborts_gate() != 0 ||

@@ -1,0 +1,6 @@
+date=2026-12-23T14:24:47+00:00
+kernel=7.0.0-1017-oracle
+machine=aarch64
+gcc=gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+x86_cross=x86_64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+qemu-not-used=true

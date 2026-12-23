@@ -22,6 +22,11 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
   stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
   CLOEXEC before reporting READY and waiting on the shared gate.
+- An architecture-checked inherited seccomp baseline is installed before
+  READY. It returns EACCES for unshare, setns, mount, umount2, pivot_root and
+  the tested new mount API syscalls (open_tree, move_mount, fsopen, fsconfig,
+  fsmount and mount_setattr). Unknown architecture fails closed. This is a
+  narrow namespace/mount guard, not a complete workload sandbox.
 - pidfd retention and direct-child reaping via waitid(P_PIDFD), with recorded
   exit status, plus /proc start-time and PID-namespace identity snapshots,
   plus executable inode metadata in the member reference.
@@ -57,7 +62,7 @@ published. This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 12 scenarios:
+The test executable has 14 scenarios:
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
@@ -67,15 +72,21 @@ The test executable has 12 scenarios:
 6. executable inode remains pinned across path replacement;
 7. symlink executable target rejected;
 8. execveat failure is reported and aborts the group;
-9. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
-10. 32-member limit enforced; a 33rd launch is rejected;
-11. shutdown before release keeps workloads unexecuted;
-12. supervisor death terminates an already-exec'd workload.
+9. child inherits the namespace/mount seccomp baseline, proving the tested
+   unshare, setns and mount-family syscalls return EACCES after exec;
+10. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
+11. 32-member limit enforced; a 33rd launch is rejected;
+12. shutdown before release keeps workloads unexecuted;
+13. active-group revocation and generation restart reject stale references;
+14. supervisor death terminates an already-exec'd workload.
 
-On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 12
-scenarios pass with strict warnings, AddressSanitizer + UndefinedBehaviorSanitizer,
-and GCC -fanalyzer. An x86-64 cross-build also compiles with -Werror, but
-that binary has not been executed on this AArch64 host.
+On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 14
+scenarios pass with strict warnings. The complete suite also passed ten
+consecutive repeat runs. AddressSanitizer + UndefinedBehaviorSanitizer with
+leak detection passed, GCC -fanalyzer emitted no diagnostics and its binary
+passed, and an x86-64 cross-build compiled with -Werror. Results are stored
+under results/cp151-namespace-seccomp-20261223/. The x86-64 binary is compiled
+only and has not been executed on this AArch64 host.
 
 Run:
 
@@ -96,7 +107,10 @@ Important limits:
 - The supplied argv and envp are trusted supervisor inputs. The prototype does
   not parse manifests, validate arguments, sanitize every environment
   variable, set working directory, create namespaces/cgroups, or install a
-  workload-specific seccomp/Landlock policy.
+  complete workload-specific seccomp/Landlock policy. Its seccomp profile is
+  only a shared deny baseline for the listed namespace/mount syscalls; it is
+  not an allowlist, does not cover every syscall or clone flag, and is not
+  backed by a production Zero LSM admission policy.
 - The process that calls fork() must be a dedicated supervisor with no broker
   secrets in its address space. Never call this launcher from the
   secret-bearing Arcum Zero broker.

@@ -1567,3 +1567,23 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for same-host cross-process recovery-completion serialization.
 - **Does not prove:** physical power loss, TPM/provider rollback, native KVM/Firecracker, independent security review or production service integration.
 - **Evidence:** zero-core/tests/results/cp150-recovery-capability-completion-race-20261223.
+
+
+## ZH-T124 — CP151 inherited namespace/mount seccomp baseline (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher.
+- **Method:** install an architecture-checked seccomp filter after PR_SET_NO_NEW_PRIVS and before CHILD_READY; deny eleven namespace/mount mutation syscall entry points with EACCES; execute real post-exec probes behind the held group gate.
+- **Observed:** all 14 lifecycle scenarios pass; ten consecutive full-suite repeats pass; ASan/UBSan pass; GCC -fanalyzer emits no diagnostics and its binary passes; x86-64 cross-build passes (not executed).
+- **Verdict:** PASS for the narrow inherited namespace/mount seccomp baseline in the userspace prototype.
+- **Does not prove:** full syscall sandbox, clone3-flag coverage, kernel-owned group admission, production BPF/Zero integration, native x86 runtime, provider isolation or overall production readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp151-namespace-seccomp-20261223.
+
+
+## ZH-T124 — CP151 inherited namespace/mount seccomp baseline (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher.
+- **Method:** install an architecture-checked seccomp filter after PR_SET_NO_NEW_PRIVS and before CHILD_READY; deny eleven namespace/mount mutation syscall entry points with EACCES; execute real post-exec probes behind the held group gate.
+- **Observed:** all 14 lifecycle scenarios pass; ten consecutive full-suite repeats pass; ASan/UBSan pass; GCC -fanalyzer emits no diagnostics and its binary passes; x86-64 cross-build passes (not executed).
+- **Verdict:** PASS for the narrow inherited namespace/mount seccomp baseline in the userspace prototype.
+- **Does not prove:** full syscall sandbox, clone3-flag coverage, kernel-owned group admission, production BPF/Zero integration, native x86 runtime, provider isolation or overall production readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp151-namespace-seccomp-20261223.

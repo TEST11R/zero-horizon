@@ -4,9 +4,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/audit.h>
 #include <linux/close_range.h>
+#include <linux/filter.h>
 #include <linux/futex.h>
 #include <linux/openat2.h>
+#include <linux/seccomp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -201,6 +204,73 @@ static int child_reset_signals(void) {
     return sigprocmask(SIG_SETMASK, &empty, NULL);
 }
 
+#if defined(__aarch64__)
+#define ZP_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#elif defined(__x86_64__)
+#define ZP_AUDIT_ARCH AUDIT_ARCH_X86_64
+#else
+#error "zero-process-lifecycle seccomp policy requires a supported 64-bit architecture"
+#endif
+
+#define ZP_DENY_SYSCALL(number) \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (number), 0, 1), \
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA))
+
+/* This is a narrow namespace/mount baseline for the disposable lifecycle
+ * prototype. It is not a complete workload sandbox; Zero-owned production
+ * admission must install the reviewed per-role policy and kernel LSM rules. */
+static int child_install_namespace_seccomp(void) {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                 (uint32_t)offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ZP_AUDIT_ARCH, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+                 (uint32_t)offsetof(struct seccomp_data, nr)),
+#ifdef SYS_unshare
+        ZP_DENY_SYSCALL(SYS_unshare),
+#endif
+#ifdef SYS_setns
+        ZP_DENY_SYSCALL(SYS_setns),
+#endif
+#ifdef SYS_mount
+        ZP_DENY_SYSCALL(SYS_mount),
+#endif
+#ifdef SYS_umount2
+        ZP_DENY_SYSCALL(SYS_umount2),
+#endif
+#ifdef SYS_pivot_root
+        ZP_DENY_SYSCALL(SYS_pivot_root),
+#endif
+#ifdef SYS_open_tree
+        ZP_DENY_SYSCALL(SYS_open_tree),
+#endif
+#ifdef SYS_move_mount
+        ZP_DENY_SYSCALL(SYS_move_mount),
+#endif
+#ifdef SYS_fsopen
+        ZP_DENY_SYSCALL(SYS_fsopen),
+#endif
+#ifdef SYS_fsconfig
+        ZP_DENY_SYSCALL(SYS_fsconfig),
+#endif
+#ifdef SYS_fsmount
+        ZP_DENY_SYSCALL(SYS_fsmount),
+#endif
+#ifdef SYS_mount_setattr
+        ZP_DENY_SYSCALL(SYS_mount_setattr),
+#endif
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {
+        .len = (unsigned short)(sizeof(filter) / sizeof(filter[0])),
+        .filter = filter,
+    };
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+}
+
+#undef ZP_DENY_SYSCALL
+
 static void child_launch_exec(pid_t expected_parent, int executable_fd,
                               int status_fd, struct zp_gate_page *gate,
                               char *const argv[], char *const envp[]) {
@@ -211,6 +281,8 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
     if (getppid() != expected_parent)
         child_report_error(status_fd, ECHILD);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        child_report_error(status_fd, errno);
+    if (child_install_namespace_seccomp() != 0)
         child_report_error(status_fd, errno);
     if (child_reset_signals() != 0)
         child_report_error(status_fd, errno);

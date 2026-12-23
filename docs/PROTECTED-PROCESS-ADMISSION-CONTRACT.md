@@ -1285,3 +1285,25 @@ The production seal now attaches an owned sched_process_exit raw tracepoint. The
 The final task_free completion hook now accepts both WORKLOAD and SUPERVISOR inventory roles. It resolves the exact identity index, verifies that PID, role and start_time still match the reserved inventory slot, preserves INFLIGHT/test-held reaper progress, clears eligible progress before the inventory entry and then deletes the identity hash record. Failures do not authorize reuse of a potentially live or reused identity slot.
 
 CP-082's disposable Guardian-backed guest verifies two distinct supervisor slots before exit; confirms one identity entry while the live sibling remains; then requires both supervisor slots and the workload slot to be empty and the identity-index count to be zero after the bounded reaper reports three matches/signals and final task_free. Three fresh AArch64 and three fresh x86_64 QEMU TCG boots passed. This is not a full lifecycle, reboot or production hardware qualification.
+
+
+## 10. CP151 prototype note — inherited namespace/mount seccomp baseline
+
+The isolated `integration/zero-process-lifecycle` launcher (CP151) now
+installs an architecture-checked seccomp deny baseline after
+PR_SET_NO_NEW_PRIVS and before its child-ready message. It returns EACCES
+for the tested unshare, setns, mount, umount2, pivot_root, open_tree,
+move_mount, fsopen, fsconfig, fsmount and mount_setattr syscall entry points.
+Unexpected syscall architectures are terminated. The filter is inherited
+through execveat and is exercised by a post-exec worker before its success
+marker is written.
+
+This is only userspace launcher hardening. The lifecycle prototype's
+enrollment and arm callbacks remain test stubs; CP151 does not attach a
+production BPF LSM, call arcum_seal_add_pid()/arcum_seal_arm(), or establish
+kernel-owned child membership. The profile allows unlisted syscalls, does
+not cover all clone/clone3 namespace mechanisms, and is not a workload
+allowlist, complete sandbox, or substitute for the atomic task_alloc
+admission contract in Sections 5–6. CP151 evidence is stored at
+`integration/zero-process-lifecycle/results/cp151-namespace-seccomp-20261223/`.
+ZH-015 remains PARTIAL.
