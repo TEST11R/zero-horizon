@@ -1,3 +1,13 @@
+# Zero-Horizon latest checkpoint — ZH-CP-158
+
+**CP158: VALIDATED for the isolated lifecycle prototype on era (AArch64).** The trusted child bootstrap waits until RELEASED is acquired, then unmaps the shared admission/commit page using the exact group gate size before executing the sealed image. The supervisor retains its separate mapping. If munmap fails, the child reports CHILD_ERROR and does not execute. A post-exec worker scans /proc/self/maps and confirms zero-process-gate is absent.
+
+**Verification:** strict lifecycle suite 19/19 PASS; ten full repeats 10/10 PASS; GCC 13.3.0 -fanalyzer clean and analyzer binary 19/19 PASS; ASan/UBSan 18 applicable scenarios PASS under CP152 compatibility mode; production-style AArch64 object compile PASS; x86-64 cross-build PASS (not executed natively); git diff --check PASS. Landlock ABI remains 8. Evidence: [CP158 history](history/ZH-CP-158-2026-12-23.md), [engineering note](../docs/CP158-GATE-MAPPING-REMOVAL.md), and [evidence bundle](../integration/zero-process-lifecycle/results/cp158-gate-mapping-removal-20261223/).
+
+**Boundary:** this removes one shared control mapping after workload release. It does not make the userspace gate kernel-owned admission or close the remaining Zero security/production gates. Enrollment and arm callbacks remain test stubs; ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-157
 
 **CP157: VALIDATED for the isolated lifecycle prototype on era (AArch64, Landlock ABI 8).** Before CHILD_READY, the launcher closes inherited descriptors except the sealed executable and child-status channel, then installs a fail-closed Landlock ruleset. Runtime directories are read/execute-only; /etc is read-only; /proc/self receives read/execute for sealed-memfd exec compatibility; /tmp receives read/write/regular-file creation only; TCP bind/connect have no allow rules and return EACCES. A test proves a DAC-readable /dev/shm file cannot be read or written by the child while required runtime and /tmp marker access works.

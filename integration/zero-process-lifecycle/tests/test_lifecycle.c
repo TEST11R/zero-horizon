@@ -235,6 +235,23 @@ static int worker_mode(const char *mode, const char *marker, const char *denied_
     if (strcmp(mode, "namespace") == 0 &&
         worker_namespace_syscalls_are_denied() != 0)
         return 33;
+    if (strcmp(mode, "gate-unmapped") == 0) {
+        char maps[65536];
+        size_t used = 0;
+        int maps_fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+        if (maps_fd < 0) return 51;
+        for (;;) {
+            ssize_t n = read(maps_fd, maps + used, sizeof(maps) - 1u - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { close(maps_fd); return 52; }
+            if (n == 0) break;
+            used += (size_t)n;
+            if (used == sizeof(maps) - 1u) { close(maps_fd); return 53; }
+        }
+        close(maps_fd);
+        maps[used] = '\0';
+        if (strstr(maps, "zero-process-gate") != NULL) return 54;
+    }
     if (strcmp(mode, "landlock") == 0) {
         char byte;
         int check_fd = open("/etc/os-release", O_RDONLY | O_CLOEXEC);
@@ -815,6 +832,38 @@ static int test_environment_is_explicit_and_bounded(void) {
     return 0;
 }
 
+static int test_gate_mapping_removed_before_exec(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256];
+
+    CHECK(make_path(marker, sizeof(marker), "gate-unmapped.marker") == 0,
+          "gate-unmapped marker path");
+    CHECK(zp_group_init(&group, 2018) == 0, "init gate-unmapped group");
+    CHECK(spawn_worker_mode(&group, "gate-unmapped", marker,
+                            ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn gate-unmapped workload behind commit gate");
+    CHECK(marker_absent(marker) == 0,
+          "workload remains held before group commit");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0,
+          "freeze gate-unmapped group");
+    CHECK(zp_group_release_all(&group) == 0,
+          "release workload after enrollment and arm");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "post-exec workload confirms shared gate mapping is absent");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 2000) == 0,
+          "gate-unmapped workload exits");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "reap gate-unmapped workload");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "gate-unmapped workload exits successfully");
+    CHECK(zp_group_destroy(&group) == 0, "destroy gate-unmapped group");
+    puts("PASS application starts without inherited shared commit-gate mapping");
+    return 0;
+}
+
 static int test_landlock_filesystem_policy_is_inherited(void) {
     struct zp_group group;
     struct cb_state cb = {0};
@@ -1247,6 +1296,7 @@ int main(int argc, char **argv) {
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
         test_environment_is_explicit_and_bounded() != 0 ||
+        test_gate_mapping_removed_before_exec() != 0 ||
         test_landlock_filesystem_policy_is_inherited() != 0 ||
         test_namespace_mutation_seccomp_is_inherited() != 0 ||
 #ifndef ZP_LIFECYCLE_SANITIZER_COMPAT

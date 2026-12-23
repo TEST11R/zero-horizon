@@ -595,6 +595,7 @@ static int child_close_unneeded_fds(int keep_a, int keep_b) {
 
 static void child_launch_exec(pid_t expected_parent, int executable_fd,
                               int status_fd, struct zp_gate_page *gate,
+                              size_t gate_size,
                               char *const argv[], char *const envp[]) {
     int null_fd;
 
@@ -646,6 +647,12 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
     }
 
     if (futex_wait_state(gate) != 0)
+        child_report_error(status_fd, errno);
+    /* The application must never inherit a view of the shared admission/
+     * commit page. The trusted bootstrap needs it only until RELEASED has
+     * been acquired; remove the mapping before exec while the parent retains
+     * its independent mapping for group supervision. */
+    if (munmap(gate, gate_size) != 0)
         child_report_error(status_fd, errno);
     syscall(SYS_execveat, executable_fd, "", argv, envp, AT_EMPTY_PATH);
     child_report_error(status_fd, errno);
@@ -980,7 +987,7 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
     if (pid == 0) {
         close(status_pipe[0]);
         child_launch_exec(group->owner_pid, executable_fd, status_pipe[1],
-                          group->gate, argv, envp);
+                          group->gate, group->gate_size, argv, envp);
         _exit(127);
     }
 

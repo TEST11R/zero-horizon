@@ -10,6 +10,8 @@ worktree. It does not modify the imported upstream Zero Core implementation.
 - A bounded 32-member group with one generation and one shared commit gate.
 - A single shared memfd page containing an atomic state word; the mapping is
   shared by every pre-exec child and is woken with a process-shared futex.
+  After a child observes RELEASED, its trusted bootstrap unmaps the page
+  before execveat; application code does not retain the commit-control map.
 - Manager-owned direct-child creation. Callers do not hand the manager an
   arbitrary PID and a presumed gate descriptor.
 - Executable opening via openat2() with RESOLVE_NO_SYMLINKS and
@@ -63,6 +65,9 @@ worktree. It does not modify the imported upstream Zero Core implementation.
 - Fail-closed group abort on enrollment, arm, exec, identity or timeout failure.
 - No admission after freeze, pidfd-based shutdown, and a parent-death signal
   which terminates children if the supervisor exits unexpectedly.
+- The trusted child bootstrap unmaps the shared admission/commit page after
+  acquiring RELEASED and before execveat. A workload regression confirms the
+  gate memfd mapping is absent from /proc/self/maps after exec.
 
 ## Lifecycle protocol
 
@@ -83,11 +88,12 @@ worktree. It does not modify the imported upstream Zero Core implementation.
 
 The atomic gate removes the previous per-member release-send window. The group
 is already expected to be enrolled and armed before the shared commit is
-published. This is still userspace coordination, not a kernel security group.
+published. The application no longer retains the gate mapping after exec.
+This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 18 scenarios:
+The test executable has 19 scenarios:
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
@@ -102,30 +108,32 @@ The test executable has 18 scenarios:
 10. explicit child environment, with no parent-environment inheritance,
     rejected LD_PRELOAD/PYTHONPATH/ZP_TEST_* values, duplicate/invalid keys,
     oversized entries and bounded vector counts;
-11. inherited Landlock policy permits required runtime/config and /tmp
+11. after RELEASED, the trusted bootstrap unmaps the shared gate before
+    exec; the application confirms /proc/self/maps contains no gate mapping;
+12. inherited Landlock policy permits required runtime/config and /tmp
     access while denying a DAC-readable /dev/shm file for read/write and
     denying TCP bind/connect;
-12. child inherits the namespace/mount seccomp baseline and receives EACCES
+13. child inherits the namespace/mount seccomp baseline and receives EACCES
     from the tested unshare, setns and mount-family syscalls;
-13. child cannot create descendants through fork, vfork, clone or clone3;
-14. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
+14. child cannot create descendants through fork, vfork, clone or clone3;
+15. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
     file-size and open-FD limits, null stdio and no inherited high-numbered FD;
-15. 32-member limit enforced; a 33rd launch is rejected;
-16. shutdown before release keeps workloads unexecuted;
-17. active-group revocation and generation restart reject stale references;
-18. supervisor death terminates an already-exec'd workload.
+16. 32-member limit enforced; a 33rd launch is rejected;
+17. shutdown before release keeps workloads unexecuted;
+18. active-group revocation and generation restart reject stale references;
+19. supervisor death terminates an already-exec'd workload.
 
 On the era host (Linux 7.0.0-1017-oracle, AArch64, Landlock ABI 8,
-GCC 13.3.0), all 18 scenarios pass with strict warnings and the full suite
+GCC 13.3.0), all 19 scenarios pass with strict warnings and the full suite
 also passed ten consecutive repeat runs. GCC -fanalyzer emitted no
-diagnostics and its normal-policy binary passed all 18 scenarios. ASan +
-UBSan with leak detection passed 17 applicable scenarios in the CP152
+diagnostics and its normal-policy binary passed all 19 scenarios. ASan +
+UBSan with leak detection passed 18 applicable scenarios in the CP152
 sanitizer-compat build; it omits only the process-creation deny entries and
 dedicated no-descendant test because the instrumented worker exits nonzero
 under that filter. A production-style AArch64 object compile passed, and an
 x86-64 cross-build compiled with -Werror; the x86 binary was not executed on
 native hardware. Evidence is stored under
-results/cp157-landlock-filesystem-policy-20261223/.
+results/cp158-gate-mapping-removal-20261223/.
 
 Run:
 
@@ -139,6 +147,10 @@ arcum_seal_add_pid() or arcum_seal_arm().
 
 Important limits:
 
+- Removing the gate mapping prevents post-exec workload writes to that shared
+  control page, but it does not make userspace callbacks a kernel security
+  authority. Parent and broker trust boundaries still require production
+  kernel-backed admission and a reviewed broker/Guardian design.
 - The launcher executes an anonymous memfd snapshot sealed against further
   writes, growth, shrinkage and executable-bit changes. This prevents later
   mutation of the copied snapshot, but it does not authenticate the source,

@@ -96,7 +96,9 @@ int zp_group_init(struct zp_group *group, uint64_t generation);
  * PR_SET_NO_NEW_PRIVS, sanitizes stdio, closes every inherited descriptor
  * except the sealed image and child-status channel, applies bounded resource
  * limits and a fail-closed Landlock ABI-4+ filesystem/TCP policy, reports
- * READY, waits on the shared group gate, then execveat()s the sealed image.
+ * READY, waits on the shared group gate, unmaps that shared page after
+ * RELEASED is acquired, and only then execveat()s the sealed image. The
+ * workload therefore does not retain the supervisor's commit-control map.
  * The prototype grants read/execute to runtime directories, read-only /etc,
  * read/execute on /proc/self for memfd exec compatibility, and limited
  * read/write/regular-file creation under /tmp; TCP bind/connect are denied.

@@ -1639,3 +1639,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Does not prove:** per-app private roots, UDP/raw/AF_UNIX policy, complete filesystem/device isolation, signed executable identity, production BPF authority, kernel-owned group admission, hostile-root resistance, native x86 runtime or production readiness.
 - **Compatibility note:** a direct Landlock path rule on this kernel's anonymous MFD_EXEC memfd fails EBADFD; execveat works when /proc/self is granted EXECUTE. /tmp is shared prototype scratch; no production authority changed.
 - **Evidence:** integration/zero-process-lifecycle/results/cp157-landlock-filesystem-policy-20261223.
+
+
+## ZH-T130 — CP158 removal of shared gate mapping before exec (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle, Landlock ABI 8).
+- **Method:** after the pre-exec child acquires RELEASED from the shared futex gate, unmap the exact gate_size page before execveat. The parent retains its own mapping. Fail closed if munmap fails.
+- **Observed:** a post-exec gate-unmapped worker scans /proc/self/maps and confirms that zero-process-gate is absent; workload marker is written and exit is successful. Strict suite 19/19 PASS; ten full repeats PASS; GCC analyzer clean and binary 19/19 PASS; ASan/UBSan 18 applicable scenarios PASS under CP152 compatibility mode; AArch64 production-style object compile PASS; x86-64 cross-build PASS (not executed natively); diff check PASS.
+- **Verdict:** PASS for removal of the shared gate mapping from the workload address space after release.
+- **Does not prove:** kernel-owned admission, signed image authorization, production BPF/Guardian integration, complete sandboxing, hostile-root resistance, native x86 runtime or production readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp158-gate-mapping-removal-20261223.
