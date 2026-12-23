@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP149. CP130–CP145 establish
+The integrated Zero Horizon branch is at CP150. CP130–CP145 establish
 signed recovery capabilities, secret-memory custody, fork-child secret
 unmapping, authority anti-replay, lease lifecycle invalidation and
 recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
@@ -13,22 +13,25 @@ continuing direct-PID-map misses into TASK_STORAGE so enrolled forked
 workload descendants receive owner/Guardian authorization. CP148 proves
 that truly untracked host tasks retain the existing supervisor signal
 allow path. CP149 qualifies the separate same-TGID self-signal path using
-a held sibling pthread with its own TASK_STORAGE WORKLOAD record; both
-supervisors successfully send SIGCONT and then release/join the thread.
-There is no production BPF change in CP149. AArch64 full build, portable
-suite, source-custody checker and complete x86-64 cross-build pass through
-CP149. Current-source x86 TCG passes 3/3 full-seal-init and 3/3
-Guardian-backed arm-success across CP147–CP149. See
+a held sibling pthread with its own TASK_STORAGE WORKLOAD record. CP150
+adds three 16-process races against capability-authorized recovery
+completion: each race produces exactly one RECOVERED append and fifteen
+EINVAL losers, with the expected final journal state. CP150 is test-only;
+no production policy changed. AArch64 full build, portable suite,
+ASan/UBSan, source-custody checker and x86-64 recovery-test cross-compile
+pass. See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
 `docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
+`docs/CP150-RECOVERY-CAPABILITY-COMPLETION-RACE.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP149
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP150
 evidence bundle.
 
 CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware
-sign-off. These remain software/emulated-test checkpoints, not a production
-release gate. ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
+sign-off. CP150 cross-compiles its x86 test but does not execute it. These
+remain software/emulated-test checkpoints, not a production release gate.
+ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)
 

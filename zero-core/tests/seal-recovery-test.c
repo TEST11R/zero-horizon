@@ -197,12 +197,170 @@ static int concurrent_generation_transition_test(void) {
     return 0;
 }
 
+static int concurrent_recovery_completion_test(void) {
+    enum { CONTESTANTS = 16 };
+    char dir[] = "/tmp/arcum-seal-complete-race-XXXXXX";
+    pid_t children[CONTESTANTS];
+    int gate[2] = {-1, -1}, results[2] = {-1, -1};
+    struct arcum_seal_recovery_status status;
+    struct arcum_supervisor_authority authority;
+    struct arcum_supervisor_lease_capability capability = {{0}};
+    uint8_t owner_pub[32] = {0}, owner_priv[32] = {0};
+    uint8_t broker_pub[32] = {0}, broker_priv[32] = {0};
+    uint8_t signature[64] = {0};
+    char measurement[65], challenge[65], owner_ephemeral[65], broker_ephemeral[65];
+    char transcript[1024];
+    int rc = -1;
+    int authority_ready = 0;
+    int child_count = 0;
+    uint32_t pid = (uint32_t)getpid();
+    uint64_t subject = ((uint64_t)(pid ? pid : 1u) << 32) |
+                       (uint64_t)(pid ? pid : 1u);
+    const uint64_t previous_generation = 1;
+    const uint64_t lease_generation = 2;
+    memset(measurement, 'a', 64); measurement[64] = 0;
+    memset(challenge, 'b', 64); challenge[64] = 0;
+    memset(owner_ephemeral, 'c', 64); owner_ephemeral[64] = 0;
+    memset(broker_ephemeral, 'd', 64); broker_ephemeral[64] = 0;
+    memset(transcript, 0, sizeof transcript);
+
+    if (!mkdtemp(dir) || chmod(dir, 0700) != 0 ||
+        arcum_seal_recovery_begin(dir, previous_generation) != 0 ||
+        arcum_seal_recovery_mark_arming(dir, previous_generation) != 0 ||
+        arcum_seal_recovery_mark_armed(dir, previous_generation) != 0 ||
+        arcum_supervisor_authority_init(&authority) != 0)
+        goto out;
+    authority_ready = 1;
+    if (arcum_supervisor_authority_restore_generation(
+            &authority, previous_generation) != 0 ||
+        arcum_crypto_init() != 0 ||
+        arcum_ed25519_keygen(owner_pub, owner_priv) != 0 ||
+        arcum_ed25519_keygen(broker_pub, broker_priv) != 0)
+        goto out;
+    int transcript_len = arcum_supervisor_lease_transcript(
+        transcript, sizeof transcript, owner_pub, broker_pub, measurement,
+        challenge, owner_ephemeral, broker_ephemeral, subject,
+        lease_generation);
+    if (transcript_len <= 0 ||
+        arcum_ed25519_sign(owner_priv, (const uint8_t *)transcript,
+                           (size_t)transcript_len, signature) != 0 ||
+        arcum_supervisor_lease_grant(&authority, subject, lease_generation,
+            owner_pub, broker_pub, measurement, challenge,
+            owner_ephemeral, broker_ephemeral, signature) != 0 ||
+        arcum_supervisor_lease_capability_issue(&authority, subject,
+            lease_generation, &capability) != 0 ||
+        arcum_supervisor_lease_capability_check(&capability, &authority,
+            subject, lease_generation) != 0 ||
+        pipe(gate) != 0 || pipe(results) != 0)
+        goto out;
+
+    for (int i = 0; i < CONTESTANTS; i++) {
+        pid_t child = fork();
+        if (child < 0) {
+            for (int j = 0; j < i; j++)
+                (void)kill(children[j], SIGKILL);
+            for (int j = 0; j < i; j++)
+                (void)waitpid(children[j], NULL, 0);
+            child_count = 0;
+            goto out;
+        }
+        if (child == 0) {
+            close(gate[1]);
+            close(results[0]);
+            uint8_t token = 0;
+            int read_rc = test_read_all(gate[0], &token, sizeof token);
+            close(gate[0]);
+            errno = 0;
+            int complete_rc = (read_rc == 0 && token == 0xa5)
+                ? arcum_seal_recovery_complete(dir, previous_generation,
+                    &authority, subject, &capability) : -1;
+            int result[2] = {
+                complete_rc,
+                complete_rc == 0 ? 0 : errno
+            };
+            int write_rc = test_write_all(results[1], result, sizeof result);
+            close(results[1]);
+            _exit(write_rc == 0 ? 0 : 2);
+        }
+        children[i] = child;
+        child_count++;
+    }
+
+    close(gate[0]); gate[0] = -1;
+    close(results[1]); results[1] = -1;
+    uint8_t release[CONTESTANTS];
+    memset(release, 0xa5, sizeof release);
+    if (test_write_all(gate[1], release, sizeof release) != 0)
+        goto out;
+    close(gate[1]); gate[1] = -1;
+
+    int winners = 0, losers = 0;
+    for (int i = 0; i < CONTESTANTS; i++) {
+        int result[2] = {0, 0};
+        if (test_read_all(results[0], result, sizeof result) != 0)
+            goto out;
+        if (result[0] == 0) {
+            winners++;
+        } else if (result[0] == -1 && result[1] == EINVAL) {
+            losers++;
+        } else {
+            errno = EPROTO;
+            goto out;
+        }
+    }
+    close(results[0]); results[0] = -1;
+    for (int i = 0; i < CONTESTANTS; i++) {
+        int child_status = 0;
+        if (waitpid(children[i], &child_status, 0) != children[i] ||
+            !WIFEXITED(child_status) || WEXITSTATUS(child_status) != 0)
+            goto out;
+    }
+    child_count = 0;
+    if (winners != 1 || losers != CONTESTANTS - 1 ||
+        arcum_seal_recovery_read(dir, &status) != 0 ||
+        status.state != ARCUM_RECOVERY_RECOVERED ||
+        status.generation != previous_generation || status.sequence != 4) {
+        errno = EPROTO;
+        goto out;
+    }
+    errno = 0;
+    if (arcum_seal_recovery_complete(dir, previous_generation, &authority,
+            subject, &capability) != -1 || errno != EINVAL) {
+        errno = EPROTO;
+        goto out;
+    }
+    rc = 0;
+out:
+    if (gate[1] >= 0) { close(gate[1]); gate[1] = -1; }
+    for (int i = 0; i < child_count; i++)
+        (void)kill(children[i], SIGKILL);
+    for (int i = 0; i < child_count; i++)
+        (void)waitpid(children[i], NULL, 0);
+    child_count = 0;
+    if (gate[0] >= 0) close(gate[0]);
+    if (results[0] >= 0) close(results[0]);
+    if (results[1] >= 0) close(results[1]);
+    arcum_supervisor_lease_capability_clear(&capability);
+    if (authority_ready) arcum_cleanse(&authority, sizeof authority);
+    arcum_cleanse(owner_priv, sizeof owner_priv);
+    arcum_cleanse(broker_priv, sizeof broker_priv);
+    arcum_cleanse(signature, sizeof signature);
+    arcum_cleanse(transcript, sizeof transcript);
+    if (remove_test_journal_dir(dir) != 0) rc = -1;
+    return rc;
+}
+
 int main(void){
     for (unsigned race = 0; race < 5; race++) {
         CHECK(concurrent_generation_transition_test() == 0,
               "16 competing process starts serialize to exactly one generation-2 transition; losers fail with EINVAL");
     }
     puts("PASS concurrent recovery start: five 16-process races each produced exactly one durable generation-2 transition; all 75 losing attempts were rejected as expected conflicts");
+    for (unsigned race = 0; race < 3; race++) {
+        CHECK(concurrent_recovery_completion_test() == 0,
+              "16 processes sharing one valid lease capability serialize recovery completion to one RECOVERED append");
+    }
+    puts("PASS concurrent capability completion: three 16-process races each append exactly one RECOVERED record; every replay loses after the durable transition");
     char dir[]="/tmp/arcum-seal-recovery-XXXXXX";CHECK(mkdtemp(dir)!=NULL,"mkdtemp");CHECK(chmod(dir,0700)==0,"private mode");
     struct arcum_seal_recovery_status s;
     CHECK(arcum_seal_recovery_read(dir,&s)==0&&s.state==ARCUM_RECOVERY_IDLE&&s.sequence==0,"missing journal is idle");

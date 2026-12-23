@@ -1,0 +1,2 @@
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -Itests -o /tmp/arcum-zero-core-x86-bin/arcum-seal-recovery-test tests/seal-recovery-test.c src/seal_recovery.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c -ldl
+/tmp/arcum-zero-core-x86-bin/arcum-seal-recovery-test: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, BuildID[sha1]=e0d1a474e82ec38d3e35eb18be818ba05cc3b0a8, for GNU/Linux 3.2.0, not stripped

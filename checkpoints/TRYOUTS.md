@@ -1557,3 +1557,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the same-TGID sibling-thread SIGCONT allow case. No production BPF change.
 - **Does not prove:** all same-process signal combinations, native x86/KVM, TPM/provider rollback, physical durability, independent kernel/LSM/BPF review or overall production readiness.
 - **Evidence:** zero-core/tests/results/cp149-sibling-thread-signal-20261223.
+
+
+## ZH-T123 — CP150 concurrent recovery capability completion (2026-12-23)
+
+- **Target:** prove multiple processes holding the same signed recovery capability cannot append duplicate RECOVERED transitions.
+- **Method:** create a genuine higher-generation signed lease and recovery capability, fork 16 contenders, release them together, and have each call the public recovery-completion API against the same ARMED journal.
+- **Observed:** three rounds each produced exactly one successful RECOVERED transition and 15 EINVAL losers; final journal state is RECOVERED/generation 1/sequence 4; post-race replay is denied. AArch64 full build, portable suite, ASan+UBSan, source-custody checker and x86-64 cross-compile passed.
+- **Verdict:** PASS for same-host cross-process recovery-completion serialization.
+- **Does not prove:** physical power loss, TPM/provider rollback, native KVM/Firecracker, independent security review or production service integration.
+- **Evidence:** zero-core/tests/results/cp150-recovery-capability-completion-race-20261223.

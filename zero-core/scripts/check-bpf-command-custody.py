@@ -2948,3 +2948,25 @@ for required in (
     if required not in kill_source:
         raise SystemExit(f"FAIL CP149 same-TGID task_kill self-allow rule missing {required}")
 print("PASS CP149 same-TGID task_kill self-allow is explicitly tested with a held sibling TASK_STORAGE thread")
+recovery_test_source = (Path(__file__).resolve().parents[1] / "tests" / "seal-recovery-test.c").read_text()
+completion_race_start = recovery_test_source.find("static int concurrent_recovery_completion_test(void)")
+completion_race_end = recovery_test_source.find("\nint main(void)", completion_race_start)
+completion_race_source = recovery_test_source[completion_race_start:completion_race_end]
+for required in (
+    "enum { CONTESTANTS = 16 };",
+    "arcum_supervisor_lease_capability_issue(&authority, subject,",
+    "arcum_supervisor_lease_capability_check(&capability, &authority,",
+    "arcum_seal_recovery_complete(dir, previous_generation,",
+    "test_read_all(gate[0], &token, sizeof token)",
+    "test_write_all(gate[1], release, sizeof release)",
+    "result[0] == -1 && result[1] == EINVAL",
+    "winners != 1 || losers != CONTESTANTS - 1",
+    "status.state != ARCUM_RECOVERY_RECOVERED",
+    "status.generation != previous_generation || status.sequence != 4",
+):
+    if required not in completion_race_source:
+        raise SystemExit(f"FAIL CP150 concurrent capability-completion race guard missing {required}")
+if recovery_test_source.count("concurrent_recovery_completion_test() == 0") != 1 or (
+    "for (unsigned race = 0; race < 3; race++)" not in recovery_test_source):
+    raise SystemExit("FAIL CP150 concurrent capability-completion race must run three rounds")
+print("PASS CP150 3x16-process recovery completion races share one signed capability; exactly one RECOVERED append wins and all replays fail")
