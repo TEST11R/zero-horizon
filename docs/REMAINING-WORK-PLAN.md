@@ -2,29 +2,31 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP148. CP130–CP145 establish signed
-recovery capabilities, secret-memory custody, fork-child secret unmapping,
-authority anti-replay, lease lifecycle invalidation and recovery-journal
-tamper refusal. CP146 cross-builds the complete Zero Core `all` target for
-x86-64 and passes 18 fresh x86-64 QEMU TCG boots across six full-seal,
-Guardian owner-death, task-free, capacity, concurrent-reaper and
+The integrated Zero Horizon branch is at CP149. CP130–CP145 establish
+signed recovery capabilities, secret-memory custody, fork-child secret
+unmapping, authority anti-replay, lease lifecycle invalidation and
+recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
+all target for x86-64 and passes 18 fresh x86-64 QEMU TCG boots across six
+full-seal, Guardian owner-death, task-free, capacity, concurrent-reaper and
 primary/standby-failover lanes. CP147 fixes a task-kill policy gap by
-continuing direct-PID-map misses into TASK_STORAGE so enrolled workload
-descendants receive role/lifecycle and owner/Guardian signal authorization.
-It validates a Guardian-backed ARM fixture and inherited namespace seccomp
-checks: 3/3 full-seal-init and 3/3 arm-success x86-64 TCG boots pass. CP148
-adds the complementary positive control: both enrolled supervisors can
-signal a live untracked host task with SIGCONT, while CP147's protected
-workload signal denial remains enforced. AArch64 full build, portable suite,
-source-custody checker and complete x86-64 cross-build pass through CP148;
-the x86 TCG matrix again passes 3/3 + 3/3. See
+continuing direct-PID-map misses into TASK_STORAGE so enrolled forked
+workload descendants receive owner/Guardian authorization. CP148 proves
+that truly untracked host tasks retain the existing supervisor signal
+allow path. CP149 qualifies the separate same-TGID self-signal path using
+a held sibling pthread with its own TASK_STORAGE WORKLOAD record; both
+supervisors successfully send SIGCONT and then release/join the thread.
+There is no production BPF change in CP149. AArch64 full build, portable
+suite, source-custody checker and complete x86-64 cross-build pass through
+CP149. Current-source x86 TCG passes 3/3 full-seal-init and 3/3
+Guardian-backed arm-success across CP147–CP149. See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
+`docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP148
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP149
 evidence bundle.
 
-CP146–CP148 add x86-64 guest-emulation coverage, not native x86 hardware
+CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware
 sign-off. These remain software/emulated-test checkpoints, not a production
 release gate. ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
 

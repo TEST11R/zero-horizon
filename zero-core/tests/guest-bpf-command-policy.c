@@ -180,6 +180,7 @@ struct task_spawn_result {
     int spawn_clone3_pidfd_count;
     int thread_created;
     int thread_spawn_denied;
+    int thread_sigcont_allowed;
     int namespace_unshare_denied;
     int namespace_setns_denied;
     int untracked_signal_allowed;
@@ -217,17 +218,6 @@ static int descendant_fork_is_denied(void) {
     (void)kill(nested, SIGKILL);
     (void)waitpid(nested, NULL, 0);
     return -1;
-}
-
-static int task_storage_thread_probe(void *context) {
-    int *denied = context;
-    *denied = descendant_fork_is_denied() == 0;
-    return 0;
-}
-
-static void *task_storage_thread_entry(void *context) {
-    (void)task_storage_thread_probe(context);
-    return NULL;
 }
 
 #define CP081_SEQUENTIAL_EXIT_COUNT 16
@@ -272,12 +262,23 @@ static int guardian_send_fds(int fd, const struct guardian_wire_message *m,
 struct cp081_exit_thread_context {
     int nested_fork_denied;
     pid_t tid;
+    int ready_fd;
+    int release_fd;
 };
 
 static void *cp081_exit_thread_entry(void *opaque) {
     struct cp081_exit_thread_context *context = opaque;
     context->tid = (pid_t)syscall(SYS_gettid);
     context->nested_fork_denied = descendant_fork_is_denied() == 0;
+    const char ready = 'R';
+    ssize_t sent;
+    do { sent = write(context->ready_fd, &ready, 1); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) return NULL;
+    char release = 0;
+    ssize_t got;
+    do { got = read(context->release_fd, &release, 1); }
+    while (got < 0 && errno == EINTR);
     return NULL;
 }
 
@@ -463,22 +464,66 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd, int barr
             do { barrier_read = read(barrier_fd, &start_byte, 1); }
             while (barrier_read < 0 && errno == EINTR);
             if (barrier_read != 1 || start_byte != 's') _exit(96);
-            /* pthread_create exercises task_alloc for a thread in the
-             * supervisor TGID. Its new TASK_STORAGE record must be WORKLOAD,
-             * so a nested fork from that thread is denied. This consumes one
-             * of the same group-wide 64 permits. */
+            /* pthread_create exercises task_alloc for a sibling task
+             * in the supervisor TGID. Its TASK_STORAGE record is WORKLOAD.
+             * Hold it alive while the supervisor tests SIGTERM/SIGKILL with
+             * tgkill(); both must be denied before the owner releases it.
+             * The thread's nested fork is also denied. This consumes one of
+             * the same group-wide 64 permits. */
             pthread_t spawned_thread;
-            int thread_nested_denied = 0;
-            int thread_rc = pthread_create(&spawned_thread, NULL,
-                                           task_storage_thread_entry,
-                                           &thread_nested_denied);
-            if (thread_rc != 0 ||
-                pthread_join(spawned_thread, NULL) != 0) {
-                result.saved_errno = thread_rc ? thread_rc : errno;
+            struct cp081_exit_thread_context thread_context;
+            int thread_ready[2] = {-1, -1};
+            int thread_release[2] = {-1, -1};
+            memset(&thread_context, 0, sizeof thread_context);
+            thread_context.tid = -1;
+            if (pipe(thread_ready) != 0 || pipe(thread_release) != 0) {
+                result.saved_errno = errno;
+                if (thread_ready[0] >= 0) close(thread_ready[0]);
+                if (thread_ready[1] >= 0) close(thread_ready[1]);
+                if (thread_release[0] >= 0) close(thread_release[0]);
+                if (thread_release[1] >= 0) close(thread_release[1]);
                 break;
             }
+            thread_context.ready_fd = thread_ready[1];
+            thread_context.release_fd = thread_release[0];
+            int thread_rc = pthread_create(&spawned_thread, NULL,
+                                           cp081_exit_thread_entry,
+                                           &thread_context);
+            if (thread_rc != 0) {
+                result.saved_errno = thread_rc;
+                close(thread_ready[0]); close(thread_ready[1]);
+                close(thread_release[0]); close(thread_release[1]);
+                break;
+            }
+            char thread_ready_byte = 0;
+            if (cp081_read_all(thread_ready[0], &thread_ready_byte, 1) != 0 ||
+                thread_ready_byte != 'R' || thread_context.tid <= 0) {
+                result.saved_errno = errno ? errno : EPROTO;
+                (void)cp081_write_all(thread_release[1], "R", 1);
+                (void)pthread_join(spawned_thread, NULL);
+                close(thread_ready[0]); close(thread_ready[1]);
+                close(thread_release[0]); close(thread_release[1]);
+                break;
+            }
+            /* SIGCONT is deliberately non-terminating. Same-TGID tasks
+             * take the explicit self-allow branch even when the sibling has
+             * a WORKLOAD record; separate forked workloads use Guardian
+             * authorization instead. Keep this distinction regression-tested. */
+            errno = 0;
+            long thread_cont_rc = syscall(SYS_tgkill, getpid(),
+                                          thread_context.tid, SIGCONT);
+            result.thread_sigcont_allowed = thread_cont_rc == 0;
+            if (cp081_write_all(thread_release[1], "R", 1) != 0 ||
+                pthread_join(spawned_thread, NULL) != 0) {
+                result.saved_errno = errno ? errno : EIO;
+                close(thread_ready[0]); close(thread_ready[1]);
+                close(thread_release[0]); close(thread_release[1]);
+                break;
+            }
+            close(thread_ready[0]); close(thread_ready[1]);
+            close(thread_release[0]); close(thread_release[1]);
             result.thread_created = 1;
-            result.thread_spawn_denied = thread_nested_denied;
+            result.thread_spawn_denied = thread_context.nested_fork_denied;
             result.children_created++;
             result.child_fork_denied++;
             for (int i = 0; i < 31; i++) {
@@ -6601,7 +6646,15 @@ int main(int argc, char **argv) {
                     spawn_result.saved_errno, second_spawn_batch.saved_errno);
             return 1;
         }
-        printf("TASK_STORAGE concurrent spawn counts: supervisor-A fork/vfork/clone3/clone3-pidfd=%d/%d/%d/%d thread=%d/%d; supervisor-B=%d/%d/%d/%d thread=%d/%d\n",
+        if (!spawn_result.thread_sigcont_allowed ||
+            !second_spawn_batch.thread_sigcont_allowed) {
+            fprintf(stderr, "FAIL CP149 same-TGID sibling TASK_STORAGE thread SIGCONT: A=%d B=%d expected allowed\\n",
+                    spawn_result.thread_sigcont_allowed,
+                    second_spawn_batch.thread_sigcont_allowed);
+            return 1;
+        }
+        puts("PASS CP149 same-TGID supervisor can tgkill SIGCONT to its held sibling TASK_STORAGE workload thread");
+        printf("TASK_STORAGE concurrent spawn counts: supervisor-A fork/vfork/clone3/clone3-pidfd=%d/%d/%d/%d thread=%d/%d; supervisor-B=%d/%d/%d/%d thread=%d/%d\\n",
                spawn_result.spawn_fork_count, spawn_result.spawn_vfork_count,
                spawn_result.spawn_clone3_count, spawn_result.spawn_clone3_pidfd_count,
                spawn_result.thread_created, spawn_result.thread_spawn_denied,

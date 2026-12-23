@@ -2909,3 +2909,42 @@ for required in (
 if "arcum_seal_add_pid(foreign)" in arm_mode_source or "arcum_seal_add_pidfd(foreign" in arm_mode_source:
     raise SystemExit("FAIL CP148 positive-control target must remain outside the direct protected-PID map")
 print("PASS CP148 TASK_STORAGE-miss allow path is tested: both protected supervisors can signal a live untracked host task")
+thread_entry_start = guest_source.find("static void *cp081_exit_thread_entry(void *opaque)")
+thread_entry_end = guest_source.find("\n}", thread_entry_start)
+thread_entry = guest_source[thread_entry_start:thread_entry_end]
+supervisor_start = guest_source.find("static void task_storage_supervisor_loop(")
+supervisor_end = guest_source.find("\nstatic ", supervisor_start + 1)
+supervisor_source = guest_source[supervisor_start:supervisor_end]
+for required in (
+    "context->tid = (pid_t)syscall(SYS_gettid);",
+    "context->nested_fork_denied = descendant_fork_is_denied() == 0;",
+    "write(context->ready_fd, &ready, 1)",
+    "read(context->release_fd, &release, 1)",
+):
+    if required not in thread_entry:
+        raise SystemExit(f"FAIL CP149 held sibling workload thread contract missing {required}")
+thread_probe = supervisor_source.find("syscall(SYS_tgkill, getpid(),")
+release_probe = supervisor_source.find('cp081_write_all(thread_release[1], "R", 1)', thread_probe)
+join_probe = supervisor_source.find("pthread_join(spawned_thread, NULL)", release_probe)
+if min(thread_entry_start, supervisor_start, thread_probe, release_probe, join_probe) < 0 or not (
+    thread_probe < release_probe < join_probe):
+    raise SystemExit("FAIL CP149 sibling thread must remain held through its SIGCONT tgkill probe and be released/joined afterwards")
+for required in (
+    "thread_context.tid, SIGCONT",
+    "result.thread_sigcont_allowed = thread_cont_rc == 0;",
+    "PASS CP149 same-TGID supervisor can tgkill SIGCONT to its held sibling TASK_STORAGE workload thread",
+    "SIGCONT is deliberately non-terminating.",
+):
+    if required not in guest_source:
+        raise SystemExit(f"FAIL CP149 sibling workload thread signal self-allow control missing {required}")
+kill_source = seal_source[seal_source.find("static int build_kill_prog("):seal_source.find("/* Return -EPERM once the sealed flag")]
+for required in (
+    "E(I_LDX_W(R7,R6,(int16_t)tgid_off));",
+    "E(I_CALL(BPF_FUNC_get_current_pid_tgid));",
+    "E(I_RSH64_IMM(R0,32)); E(I_MOV64_REG(R8,R0));",
+    "self_jump=n; E(I_JEQ_REG(R8,R7,0));",
+    "out[self_jump].off=(int16_t)(allow_label-self_jump-1);",
+):
+    if required not in kill_source:
+        raise SystemExit(f"FAIL CP149 same-TGID task_kill self-allow rule missing {required}")
+print("PASS CP149 same-TGID task_kill self-allow is explicitly tested with a held sibling TASK_STORAGE thread")

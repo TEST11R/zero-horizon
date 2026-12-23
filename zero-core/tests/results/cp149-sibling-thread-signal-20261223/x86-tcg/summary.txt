@@ -1,0 +1,1 @@
+PASS CP149 x86_64 TCG full seal initialization 3/3 and Guardian-backed arm-success 3/3; sibling-thread same-TGID SIGCONT allow confirmed

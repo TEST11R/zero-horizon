@@ -231,3 +231,28 @@ serial log.
 
 This remains QEMU TCG guest-emulation on an AArch64 host, not native x86
 hardware/KVM. ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
+
+
+---
+
+## CP149 — same-TGID sibling-thread signal self-allow positive control — 2026-12-23
+
+The arm-success fixture now creates a held sibling pthread through the
+supervisor's normal TASK_STORAGE workload admission path. The thread reports
+its TID, waits on a release pipe and remains alive while the supervisor
+executes `tgkill(getpid(), sibling_tid, SIGCONT)`. The call is required to
+succeed because the production task_kill program compares target TGID with
+caller TGID and takes its same-TGID self-allow branch. The supervisor then
+releases and joins the thread. This is safe to test with SIGCONT and does not
+send a terminating signal to a sibling thread.
+
+This is distinct from the separate-process workload denial (CP147) and the
+untracked host-task positive control (CP148). No production BPF source change
+is included in CP149.
+
+Verification on era: AArch64 full build, portable suite, x86-64 cross-build
+and source-custody checker pass; current-source x86-64 TCG full-seal-init
+passes 3/3 and Guardian-backed arm-success passes 3/3. All arm boots carry
+the CP149 same-TGID sibling-thread marker.
+
+Evidence: `zero-core/tests/results/cp149-sibling-thread-signal-20261223/`.

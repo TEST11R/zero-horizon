@@ -1547,3 +1547,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the TASK_STORAGE-miss allow positive control paired with CP147's protected-descendant deny control.
 - **Does not prove:** native x86/KVM, TPM/provider rollback, physical durability, independent kernel/LSM/BPF review or overall production readiness.
 - **Evidence:** zero-core/tests/results/cp148-untracked-signal-positive-control-20261223.
+
+
+## ZH-T122 — CP149 same-TGID sibling-thread self-signal (2026-12-23)
+
+- **Target:** make explicit the distinction between a same-TGID sibling pthread and a separate forked TASK_STORAGE workload process in task_kill authorization.
+- **Method:** create a held pthread through the supervisor TASK_STORAGE workload path; capture its TID; invoke tgkill(getpid(), tid, SIGCONT) while it remains blocked on a release pipe; require success; release and join; source custody pins the sequence and the production same-TGID allow branch.
+- **Observed:** AArch64 full build/portable suite, full x86-64 cross-build and source-custody checker pass through CP149. Current-source x86 TCG full-seal-init 3/3 and Guardian-backed arm-success 3/3 pass; the sibling-thread positive control passes in every arm boot.
+- **Verdict:** PASS for the same-TGID sibling-thread SIGCONT allow case. No production BPF change.
+- **Does not prove:** all same-process signal combinations, native x86/KVM, TPM/provider rollback, physical durability, independent kernel/LSM/BPF review or overall production readiness.
+- **Evidence:** zero-core/tests/results/cp149-sibling-thread-signal-20261223.
