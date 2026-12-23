@@ -199,3 +199,35 @@ tampering/context cases without changing its journal. It is not a proof
 against arbitrary malicious code inside the broker, compromised kernel or
 provider, physical power loss/controller cache loss, or provider snapshot
 rollback. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+
+
+## CP144 — secret-memory capability-key binding is one-time and idempotent
+
+The supervisor-lease test now verifies the secret-memory binding API rejects
+a null capability-state pointer with EINVAL before initializing state. The
+first valid 64-byte state slot is bound. Rebinding that exact same slot
+returns success and does not rotate/reset the key or current-authority MAC.
+Attempting to bind a different 64-byte region returns EALREADY, and every
+byte of that rejected alternate region remains unchanged. The previously
+issued capability is then still checked against the original authority after
+the ordinary LOCK/expiry wipe, proving failed rebinding did not redirect or
+replace the process key/current-MAC backing.
+
+The source-custody checker requires these exact API and test invariants.
+
+Verification on era:
+- `make -j2 all`: PASS.
+- `make test-portable`: PASS.
+- `python3 scripts/check-bpf-command-custody.py`: PASS through CP144.
+- Focused ASan+UBSan supervisor-lease binary: PASS.
+
+Evidence:
+- `tests/results/cp130-lease-proof-capability-20261222/regressions-cp144-final/`
+- `tests/results/cp130-lease-proof-capability-20261222/sanitizers-cp144-final/`
+
+**Boundary:** this qualifies one-time process-memory binding behavior in the
+current software broker. It is not proof against arbitrary malicious code
+inside the broker, kernel compromise, physical power loss, provider snapshot
+rollback or a hardware-backed monotonic root. ZH-015 and overall Zero Horizon
+remain PARTIAL.

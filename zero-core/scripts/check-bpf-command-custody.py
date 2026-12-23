@@ -2758,6 +2758,10 @@ for required in (
     "capability.opaque[32] ^= 0x01",
     "capability.opaque[64] ^= 0x01",
     "struct arcum_supervisor_authority stale_copy = authority",
+    "null secretmem capability state is rejected before binding",
+    "rebinding the exact same capability state is idempotent",
+    "capability key cannot be rebound to another secretmem mapping",
+    "refused alternate mapping remains untouched",
 ):
     if required not in lease_unit_test:
         raise SystemExit(f"FAIL CP140 stale authority-copy negative control missing {required}")
@@ -2775,9 +2779,20 @@ for required in (
 ):
     if required not in recovery_capability_fixture:
         raise SystemExit(f"FAIL CP143 recovery-journal tamper refusal invariant missing {required}")
+for required in (
+    "if (!capability_state_storage) { errno = EINVAL; return -1; }",
+    "lease_capability_process_key == capability_state_storage",
+    "lease_authority_current_mac == capability_state_storage + 32",
+    "errno = EALREADY;",
+    "lease_capability_process_key = capability_state_storage;",
+    "lease_authority_current_mac = capability_state_storage + 32;",
+):
+    if required not in lease_source:
+        raise SystemExit(f"FAIL CP144 one-time secretmem binding contract missing {required}")
 if "ARCUM_SECRET_CAPABILITY_STATE_BYTES" not in broker_source:
     raise SystemExit("FAIL CP140 secretmem must preserve key and current authority MAC state")
 print("PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities")
 print("PASS CP141 outstanding recovery capabilities are invalid after generation rotation and lease revocation; revoked generations cannot be reused")
 print("PASS CP142 capability subject/generation/magic/expiry/proof digest/MAC tampering rejected; failed checks preserve authority state")
 print("PASS CP143 tampered recovery capabilities and mismatched lease contexts cannot append RECOVERED or advance the journal")
+print("PASS CP144 secretmem capability-key binding is non-null, same-map idempotent and rejects alternate-map rebinding")

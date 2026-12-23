@@ -21,9 +21,25 @@ int main(void) {
      * broker layout offset; the LOCK helper must preserve this slot. */
     uint8_t secret_mapping[512];
     memset(secret_mapping, 0xA5, sizeof secret_mapping);
+    errno = 0;
+    CHECK(arcum_supervisor_lease_capability_bind_secretmem(NULL) == -1 &&
+          errno == EINVAL,
+          "null secretmem capability state is rejected before binding");
     CHECK(arcum_supervisor_lease_capability_bind_secretmem(
           secret_mapping + 320) == 0,
           "bind process capability key into secret mapping");
+    CHECK(arcum_supervisor_lease_capability_bind_secretmem(
+          secret_mapping + 320) == 0,
+          "rebinding the exact same capability state is idempotent");
+    uint8_t alternate_secret_state[64];
+    memset(alternate_secret_state, 0x5A, sizeof alternate_secret_state);
+    errno = 0;
+    CHECK(arcum_supervisor_lease_capability_bind_secretmem(
+          alternate_secret_state) == -1 && errno == EALREADY,
+          "capability key cannot be rebound to another secretmem mapping");
+    for (size_t i = 0; i < sizeof alternate_secret_state; i++)
+        CHECK(alternate_secret_state[i] == 0x5A,
+              "refused alternate mapping remains untouched");
     struct arcum_supervisor_authority authority;
     CHECK(arcum_supervisor_authority_init(&authority) == 0,
           "initialize authenticated authority");

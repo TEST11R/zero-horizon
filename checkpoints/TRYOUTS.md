@@ -1496,3 +1496,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the specified recovery API entrypoint tamper and no-write matrix.
 - **Does not prove:** physical durability, provider snapshot rollback, native KVM/TPM, compromised kernel/provider resistance, arbitrary malicious in-process resistance or independent kernel/LSM/BPF review.
 - **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp143-final,sanitizers-cp143-final}.
+
+
+## ZH-T118 — CP144 secret-memory capability-key binding lifecycle (2026-12-23)
+
+- **Target:** prove process capability-key binding is non-null, single-mapping and idempotent only for the same memory region.
+- **Method:** reject NULL/EINVAL; bind the broker-layout test region; accept same-region repeat bind; reject a different mapping/EALREADY without modifying its bytes; validate the earlier capability against original authority after LOCK wipe; enforce source and test assertions in source custody.
+- **Observed:** full Zero build, portable suite and source-custody checker pass through CP144; focused supervisor-lease ASan+UBSan passes.
+- **Verdict:** PASS for one-time secretmem binding and rebinding denial software behavior.
+- **Does not prove:** arbitrary malicious broker-code resistance, compromised kernel, hardware/provider anti-rollback, physical power/controller-cache durability or independent kernel/LSM/BPF review.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp144-final,sanitizers-cp144-final}.
