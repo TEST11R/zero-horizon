@@ -1649,3 +1649,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for removal of the shared gate mapping from the workload address space after release.
 - **Does not prove:** kernel-owned admission, signed image authorization, production BPF/Guardian integration, complete sandboxing, hostile-root resistance, native x86 runtime or production readiness.
 - **Evidence:** integration/zero-process-lifecycle/results/cp158-gate-mapping-removal-20261223.
+
+
+## ZH-T131 — CP159 read-only pidfd verification of kernel workload records (2026-12-23)
+
+- **Target:** Zero Core BPF LSM task lifecycle on an isolated AArch64 QEMU guest booted with the copied Ubuntu 7.0.0-1017-oracle kernel.
+- **Method:** add owner-thread-only `arcum_seal_verify_workload_pidfd()`; use pidfd directly as TASK_STORAGE key; validate WORKLOAD/ACTIVE, group/generation/policy, lease/budget, bounded inventory slot and exact (PID, kernel task_struct.start_time) identity map. Re-read identity-bearing maps before receipt return. No BPF map writes or reseeding.
+- **Observed:** valid workload pidfd accepted; missing TASK_STORAGE, dead pidfd, stale generation, wrong policy and supervisor-role pidfd rejected. Workload inventory/identity cardinality unchanged. All CP159 markers pass in guardian-primary-crash-failover, guardian-primary-crash-partial-progress and guardian-primary-crash-inflight-progress (one QEMU run per mode). GCC -fanalyzer clean; strict `-Werror` seal object compile passes.
+- **Verdict:** PASS for this read-only verifier and tested kernel task-record/identity paths on the stated disposable AArch64 guest.
+- **Does not prove:** production held-child launcher sequencing, FS-verity launch on a provisioned verified filesystem, native x86 runtime, KVM/Firecracker/TPM hardware qualification, independent review or overall production readiness.
+- **Evidence:** zero-core/tests/results/cp159-workload-record-verifier-20261223.

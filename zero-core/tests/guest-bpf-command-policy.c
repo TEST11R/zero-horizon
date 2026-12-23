@@ -5168,7 +5168,8 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             if (supervisor_pidfd >= 0) close(supervisor_pidfd);
             goto fail;
         }
-        close(supervisor_pidfd);
+        /* Keep the original pidfd open for the read-only workload-record
+         * verifier's supervisor-role negative case after ARM. */
         struct timespec now;
         if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
             goto fail;
@@ -5207,6 +5208,155 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
         if (n != (ssize_t)sizeof workload || workload <= 0) {
             fprintf(stderr, "CP066 workload startup failed errno=%d\n", errno);
             goto fail;
+        }
+
+        /* CP159: verify the kernel-created workload record read-only. The
+         * kernel task_alloc/fork hooks already published TASK_STORAGE,
+         * inventory and (PID,start_time)->slot; do not call add_pidfd here. */
+        {
+            struct arcum_seal_workload_receipt receipt, rejected;
+            uint32_t before_pids[128] = {0}, before_roles[128] = {0};
+            uint32_t after_pids[128] = {0}, after_roles[128] = {0};
+            size_t identities_before = 0, identities_after = 0;
+            int workload_verify_pidfd =
+                (int)syscall(SYS_pidfd_open, workload, 0);
+            if (workload_verify_pidfd < 0 ||
+                arcum_seal_test_inventory_snapshot(before_pids, before_roles,
+                                                   128) != 128 ||
+                arcum_seal_test_inventory_identity_count(&identities_before) != 0 ||
+                arcum_seal_verify_workload_pidfd(workload_verify_pidfd, 1, 1,
+                                                  &receipt) != 0) {
+                perror("CP159 valid workload pidfd verification");
+                if (workload_verify_pidfd >= 0) close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            if (receipt.pid != (uint32_t)workload ||
+                receipt.group_id == 0 || receipt.generation != 1 ||
+                receipt.policy_id != 1 || receipt.start_time == 0 ||
+                receipt.inventory_slot >= 64u ||
+                receipt.lease_expires_ns == 0 || receipt.reserved != 0) {
+                fprintf(stderr,
+                        "FAIL CP159 workload receipt mismatch pid=%u slot=%u group=%llu generation=%llu policy=%u start=%llu\n",
+                        receipt.pid, receipt.inventory_slot,
+                        (unsigned long long)receipt.group_id,
+                        (unsigned long long)receipt.generation,
+                        receipt.policy_id,
+                        (unsigned long long)receipt.start_time);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            pid_t untracked_probe = fork();
+            if (untracked_probe < 0) {
+                perror("CP159 fork untracked negative target");
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            if (untracked_probe == 0) {
+                for (;;) pause();
+            }
+            int untracked_pidfd = (int)syscall(SYS_pidfd_open,
+                                                untracked_probe, 0);
+            if (untracked_pidfd < 0) {
+                perror("CP159 open untracked pidfd");
+                (void)kill(untracked_probe, SIGKILL);
+                (void)waitpid(untracked_probe, NULL, 0);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            errno = 0;
+            if (arcum_seal_verify_workload_pidfd(untracked_pidfd, 1, 1,
+                                                  &rejected) == 0 ||
+                errno != ENOENT) {
+                fprintf(stderr,
+                        "FAIL CP159 untracked pidfd without TASK_STORAGE was accepted errno=%d\n",
+                        errno);
+                (void)kill(untracked_probe, SIGKILL);
+                (void)waitpid(untracked_probe, NULL, 0);
+                close(untracked_pidfd);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            if (kill(untracked_probe, SIGKILL) != 0) {
+                perror("CP159 kill untracked negative target");
+                close(untracked_pidfd);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            int untracked_status = 0;
+            while (waitpid(untracked_probe, &untracked_status, 0) < 0) {
+                if (errno == EINTR) continue;
+                perror("CP159 reap untracked negative target");
+                close(untracked_pidfd);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            errno = 0;
+            if (arcum_seal_verify_workload_pidfd(untracked_pidfd, 1, 1,
+                                                  &rejected) == 0 ||
+                errno != ESRCH) {
+                fprintf(stderr,
+                        "FAIL CP159 dead pidfd was accepted or lost stable identity errno=%d\n",
+                        errno);
+                close(untracked_pidfd);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            close(untracked_pidfd);
+            puts("PASS CP159 missing TASK_STORAGE and dead pidfd are rejected without PID-number fallback");
+
+            errno = 0;
+            if (arcum_seal_verify_workload_pidfd(workload_verify_pidfd, 2, 1,
+                                                  &rejected) == 0 ||
+                errno != ESTALE) {
+                fprintf(stderr, "FAIL CP159 stale generation accepted errno=%d\n",
+                        errno);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            errno = 0;
+            if (arcum_seal_verify_workload_pidfd(workload_verify_pidfd, 1, 2,
+                                                  &rejected) == 0 ||
+                errno != EKEYREJECTED) {
+                fprintf(stderr, "FAIL CP159 wrong policy accepted errno=%d\n",
+                        errno);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            errno = 0;
+            if (arcum_seal_verify_workload_pidfd(supervisor_pidfd, 1, 1,
+                                                  &rejected) == 0 ||
+                errno != EACCES) {
+                fprintf(stderr, "FAIL CP159 supervisor pidfd accepted as workload errno=%d\n",
+                        errno);
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            if (arcum_seal_test_inventory_snapshot(after_pids, after_roles,
+                                                   128) != 128 ||
+                arcum_seal_test_inventory_identity_count(&identities_after) != 0 ||
+                identities_after != identities_before ||
+                memcmp(before_pids, after_pids, sizeof before_pids) != 0 ||
+                memcmp(before_roles, after_roles, sizeof before_roles) != 0) {
+                fprintf(stderr, "FAIL CP159 verification mutated inventory/identity cardinality\n");
+                close(workload_verify_pidfd);
+                close(supervisor_pidfd);
+                goto fail;
+            }
+            close(workload_verify_pidfd);
+            close(supervisor_pidfd);
+            puts("PASS CP159 pidfd verifier cross-checks kernel TASK_STORAGE, workload inventory, exact start-time identity and lease without mutation");
+            puts("PASS CP159 rejects stale generation, wrong policy and supervisor-role pidfd");
         }
         if (preseed_next_slot_accepted) {
             uint32_t fresh_slot = UINT32_MAX;

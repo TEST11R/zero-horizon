@@ -1,0 +1,10 @@
+host=era
+kernel=Linux 7.0.0-1017-oracle aarch64 GNU/Linux
+guest_kernel=/boot/vmlinuz-7.0.0-1017-oracle
+guest_arch=AArch64
+qemu=QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+build_compiler=cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+guest_modes=guardian-primary-crash-failover,guardian-primary-crash-partial-progress,guardian-primary-crash-inflight-progress
+runs_per_mode=1
+all_runs=PASS
+CP159_verifier=PASS (all modes)

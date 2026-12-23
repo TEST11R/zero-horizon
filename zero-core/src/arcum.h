@@ -322,6 +322,26 @@ int arcum_seal_init(void);
 int arcum_seal_add_pid(pid_t pid);
 /* Retains a duplicate pidfd and binds the protected TGID to that stable task identity. */
 int arcum_seal_add_pidfd(int pidfd);
+
+struct arcum_seal_workload_receipt {
+    uint64_t group_id;
+    uint64_t generation;
+    uint64_t start_time;
+    uint64_t lease_expires_ns;
+    uint32_t pid;
+    uint32_t policy_id;
+    uint32_t inventory_slot;
+    uint32_t reserved;
+};
+/* Read-only verification of a workload record created by the kernel's
+ * task_alloc/fork-publication hooks. Never seeds, repairs or modifies
+ * TASK_STORAGE, the inventory, identity index or admission budget. The
+ * caller must supply the broker's expected session generation/policy. */
+int arcum_seal_verify_workload_pidfd(int pidfd,
+                                     uint64_t expected_generation,
+                                     uint32_t expected_policy_id,
+                                     struct arcum_seal_workload_receipt *out);
+
 /* Register a pre-exec'd, single-thread Guardian before ARM. Its TASK_STORAGE
  * role is not part of the kill inventory and it receives only reaper BPF commands. */
 int arcum_seal_register_guardian_pidfd(int pidfd, uint64_t guardian_pid_tgid);

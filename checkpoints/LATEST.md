@@ -1,3 +1,13 @@
+# Zero-Horizon latest checkpoint — ZH-CP-159
+
+**CP159: VALIDATED for the read-only Zero Core workload-record verifier on the disposable AArch64 guest.** Added `arcum_seal_verify_workload_pidfd()` and `arcum_seal_workload_receipt`. It uses the supplied pidfd as the TASK_STORAGE key, checks WORKLOAD/ACTIVE role, the current group/generation/policy, lease, group budget, inventory slot and exact (PID, kernel `task_struct.start_time`) identity. It rechecks TASK_STORAGE, inventory, identity and budget immediately before returning. It never seeds or modifies any map.
+
+**Negative cases:** no TASK_STORAGE, dead pidfd, stale generation, wrong policy and supervisor-role pidfd all rejected. Workload inventory/identity cardinality remained unchanged. **Disposable guest:** Guardian primary crash/failover, partial-progress failover and in-flight-progress failover each passed (one QEMU AArch64 run per mode). GCC 13.3.0 -fanalyzer reported no diagnostics; strict `-Werror` object compilation passed. Evidence: [CP159 history](history/ZH-CP-159-2026-12-23.md), [implementation and remaining integration gates](../docs/CP159-ZERO-KERNEL-ADMISSION-INTEGRATION-GAP.md), and [guest evidence bundle](../zero-core/tests/results/cp159-workload-record-verifier-20261223/).
+
+**Boundary:** this completes the verifier/API slice, not the production launcher integration. The correct kernel-first supervisor/Guardian/child launch sequencing and FS-verity measured executable path remain open, as do KVM/Firecracker/TPM qualification, independent security review, service integration, Terminal V4 pilot and release operations. Overall Zero Horizon remains PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-158
 
 **CP158: VALIDATED for the isolated lifecycle prototype on era (AArch64).** The trusted child bootstrap waits until RELEASED is acquired, then unmaps the shared admission/commit page using the exact group gate size before executing the sealed image. The supervisor retains its separate mapping. If munmap fails, the child reports CHILD_ERROR and does not execute. A post-exec worker scans /proc/self/maps and confirms zero-process-gate is absent.

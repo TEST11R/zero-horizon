@@ -1,0 +1,11 @@
+c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  /tmp/cp159-vmlinuz-7.0.0-1017-oracle
+209fafca7329a7bb53d2e14b2abc1f1e1d2abf510bbd7e8bead59e1bdc778901  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/arcum-bpf-command-policy-guest
+72638b01844c78f955afa2e626fe538b38f6f5748ac49e218826cad0bcb1309b  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-failover-run-1/initramfs.cpio.gz
+90554e07cd2b6bf918ced6eb76cba06a1896b6884ba59de8409525ca445b2866  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-failover-run-1/serial.log
+80a7d884b688a4425f71990a4c04a76e6009060917fd5a294882544e3e32cb01  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-failover-run-1/serial.log.gz
+04c0f9112910fbf51c53c466cac6c36f9fa84093b9ba770d0221ce34c6758e2d  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-partial-progress-run-1/initramfs.cpio.gz
+fbbcc3a63fa823aea174970f3f8a6b8d0d4997c6c984b933be1d7312274b6b46  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-partial-progress-run-1/serial.log
+c7c1c1e1b5ecede50fcee2d1b876ecd278e3870ee92e675f2469af52ef334765  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-partial-progress-run-1/serial.log.gz
+c1ceabd04667badbe550c30dcad4dac7f24517ef02df9d4ed6f5b7cdc0aca5f3  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-inflight-progress-run-1/initramfs.cpio.gz
+a337569e11c3099476427100305800a8ed297359f0553178becb0840cda9a0f8  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-inflight-progress-run-1/serial.log
+e6d8e0dc7aa6f213e56c796be5439a65eadb5d7c0d2c7c7bb8907fdd82fed631  /tmp/cp159-readonly-workload-verifier-final-20261223/guardian-primary-crash-inflight-progress-run-1/serial.log.gz

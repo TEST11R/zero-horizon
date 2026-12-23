@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP158. CP130–CP145 establish
+The integrated Zero Horizon branch is at CP159. CP130–CP145 establish
 signed recovery capabilities, secret-memory custody, fork-child secret
 unmapping, authority anti-replay, lease lifecycle invalidation and
 recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
@@ -28,10 +28,17 @@ memfd snapshots; CP157 adds bounded Landlock filesystem/TCP restrictions to
 the same isolated launcher, with 18 strict scenarios and ten repeats passing.
 CP158 then removes the shared gate mapping from each workload address
 space after RELEASED is acquired; the parent retains its own mapping. Its
-post-exec maps regression confirms the gate is absent. These remain
-prototype-only: /tmp is shared scratch, /proc/self EXECUTE is a memfd
-compatibility exception, UDP/device/full-host policy is not proven, and
-userspace gate/callback coordination is not kernel-owned admission. See
+post-exec maps regression confirms the gate is absent. CP159 adds a read-only
+pidfd verifier for the workload TASK_STORAGE record created by the kernel
+task_alloc/fork-publication hooks. It cross-checks the exact workload
+inventory and (PID, kernel start_time) identity, rejects absent/dead/stale/
+wrong-policy/supervisor targets and rechecks the records before returning;
+three disposable AArch64 QEMU Guardian modes pass. CP159 does not yet wire
+the production launcher into the kernel-first admission sequence or solve
+FS-verity launch compatibility. These remain prototype-only: /tmp is shared
+scratch, /proc/self EXECUTE is a memfd compatibility exception, UDP/device/
+full-host policy is not proven, and userspace gate/callback coordination is
+not kernel-owned admission. See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
 `docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
@@ -43,8 +50,9 @@ userspace gate/callback coordination is not kernel-owned admission. See
 `docs/CP156-SEALED-EXECUTABLE-SNAPSHOT.md`,
 `docs/CP157-LANDLOCK-LIFECYCLE-POLICY.md`,
 `docs/CP158-GATE-MAPPING-REMOVAL.md`,
+`docs/CP159-ZERO-KERNEL-ADMISSION-INTEGRATION-GAP.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP158
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP159
 evidence bundles.
 
 CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware

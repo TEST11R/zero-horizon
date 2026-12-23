@@ -4847,6 +4847,185 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
     return 0;
 }
 
+int arcum_seal_verify_workload_pidfd(
+    int pidfd, uint64_t expected_generation, uint32_t expected_policy_id,
+    struct arcum_seal_workload_receipt *out) {
+    uint64_t caller = 0;
+    pid_t pid = -1, pid_after = -1;
+    int pidfd_key = pidfd;
+    uint32_t sealed = 0;
+    struct seal_task_record task;
+    struct seal_group_budget_record budget;
+    struct seal_task_inventory_record inventory;
+    struct seal_task_inventory_identity_key identity_key;
+    uint32_t identity_slot = UINT32_MAX;
+    struct timespec now_ts;
+    uint64_t now_ns;
+
+    if (!out || pidfd < 0 || expected_generation == 0 ||
+        expected_policy_id == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_sealed_fd < 0 || g_task_storage_fd < 0 ||
+        g_task_inventory_fd < 0 || g_task_inventory_identity_fd < 0 ||
+        g_group_budget_fd < 0 || g_task_group_id == 0 ||
+        g_task_alloc_link < 0 || g_task_free_link < 0 ||
+        g_task_fork_link < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (expected_generation != g_task_group_generation) {
+        errno = ESTALE;
+        return -1;
+    }
+    if (expected_policy_id != g_task_policy_id) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0)
+        return -1;
+    /* The verifier is valid both before ARM (while an authorized supervisor
+     * is consuming task_alloc permits) and after ARM. What matters is that
+     * the kernel allocation/publication hooks are attached; no userspace
+     * writer or seeding path is used here. */
+    if (sealed > 1) {
+        errno = EPROTO;
+        return -1;
+    }
+
+    /* The pidfd is the stable TASK_STORAGE key. Never translate it to a PID
+     * and then re-open by number; PID reuse must not redirect this read. */
+    if (pidfd_alive(pidfd) != 0 ||
+        pidfd_read_target(pidfd, &pid) != 0 ||
+        pidfd_alive(pidfd) != 0)
+        return -1;
+    if (bpf_map_lookup(g_task_storage_fd, &pidfd_key, &task) != 0)
+        return -1;
+
+    if (task.role != SEAL_TASK_ROLE_WORKLOAD) {
+        errno = EACCES;
+        return -1;
+    }
+    if (task.group_id != g_task_group_id ||
+        task.generation != expected_generation ||
+        task.policy_id != expected_policy_id ||
+        task.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE ||
+        task.spawn_permit != 0 || task.lease_cookie == 0 ||
+        task.lease_expires_ns == 0 || task.reserved != 0 ||
+        task.inventory_slot >= SEAL_GROUP_MAX) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+
+    if (bpf_map_lookup(g_group_budget_fd, &task.group_id, &budget) != 0)
+        return -1;
+    if (budget.generation != task.generation ||
+        budget.policy_id != task.policy_id ||
+        budget.remaining > SEAL_TASK_GROUP_DEFAULT_BUDGET) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0 ||
+        now_ts.tv_sec < 0 || now_ts.tv_nsec < 0 ||
+        now_ts.tv_nsec >= 1000000000L ||
+        (uint64_t)now_ts.tv_sec >
+            (UINT64_MAX - (uint64_t)now_ts.tv_nsec) / UINT64_C(1000000000)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    now_ns = (uint64_t)now_ts.tv_sec * UINT64_C(1000000000) +
+             (uint64_t)now_ts.tv_nsec;
+    if (task.lease_expires_ns <= now_ns) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+
+    if (bpf_map_lookup(g_task_inventory_fd, &task.inventory_slot,
+                       &inventory) != 0)
+        return -1;
+    if (inventory.pid != (uint32_t)pid ||
+        inventory.role != SEAL_TASK_ROLE_WORKLOAD ||
+        inventory.start_time == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+
+    /* Cross-check the kernel's exact (PID, task_struct.start_time) identity
+     * index against the TASK_STORAGE slot. Do not derive start_time from
+     * /proc/<pid>/stat: that ABI exposes clock ticks, not this raw BTF value. */
+    memset(&identity_key, 0, sizeof identity_key);
+    identity_key.pid = (uint32_t)pid;
+    identity_key.start_time = inventory.start_time;
+    if (bpf_map_lookup(g_task_inventory_identity_fd, &identity_key,
+                       &identity_slot) != 0)
+        return -1;
+    if (identity_slot != task.inventory_slot) {
+        errno = ESTALE;
+        return -1;
+    }
+
+    /* Re-read all identity-bearing records at the end. A concurrent
+     * Guardian revoke changes TASK_STORAGE lifecycle; task_free retires the
+     * inventory/index. Neither race may be hidden by the first snapshot. */
+    {
+        struct seal_task_record task_after;
+        struct seal_task_inventory_record inventory_after;
+        struct seal_group_budget_record budget_after;
+        uint32_t identity_slot_after = UINT32_MAX;
+
+        if (bpf_map_lookup(g_task_storage_fd, &pidfd_key, &task_after) != 0 ||
+            memcmp(&task_after, &task, sizeof task) != 0 ||
+            task_after.role != SEAL_TASK_ROLE_WORKLOAD ||
+            task_after.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE) {
+            errno = ESTALE;
+            return -1;
+        }
+        if (bpf_map_lookup(g_task_inventory_fd, &task.inventory_slot,
+                           &inventory_after) != 0 ||
+            memcmp(&inventory_after, &inventory, sizeof inventory) != 0) {
+            errno = ESTALE;
+            return -1;
+        }
+        if (bpf_map_lookup(g_task_inventory_identity_fd, &identity_key,
+                           &identity_slot_after) != 0 ||
+            identity_slot_after != task.inventory_slot) {
+            errno = ESTALE;
+            return -1;
+        }
+        if (bpf_map_lookup(g_group_budget_fd, &task.group_id,
+                           &budget_after) != 0 ||
+            budget_after.generation != task.generation ||
+            budget_after.policy_id != task.policy_id ||
+            budget_after.remaining > SEAL_TASK_GROUP_DEFAULT_BUDGET) {
+            errno = ESTALE;
+            return -1;
+        }
+    }
+
+    /* Revalidate the descriptor and task liveness after all map reads. */
+    if (pidfd_read_target(pidfd, &pid_after) != 0 ||
+        pid_after != pid || pidfd_alive(pidfd) != 0)
+        return -1;
+
+    out->group_id = task.group_id;
+    out->generation = task.generation;
+    out->start_time = inventory.start_time;
+    out->lease_expires_ns = task.lease_expires_ns;
+    out->pid = (uint32_t)pid;
+    out->policy_id = task.policy_id;
+    out->inventory_slot = task.inventory_slot;
+    out->reserved = 0;
+    return 0;
+}
+
 /* Classic seccomp encodings. Do not use the eBPF BPF_* macros above.
  * Local layout matches struct sock_filter / sock_fprog.
  * kill(pid, 0) must be rejected here: the 6.1 kill_pid_info loop retries

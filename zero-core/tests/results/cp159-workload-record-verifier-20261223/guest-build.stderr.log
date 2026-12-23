@@ -1,0 +1,7 @@
+tests/guest-bpf-command-policy.c: In function ‘task_free_inventory_cleanup_guest_test’:
+tests/guest-bpf-command-policy.c:1199:20: warning: missing initializer for field ‘ready_fd’ of ‘struct cp081_exit_thread_context’ [-Wmissing-field-initializers]
+ 1199 |             struct cp081_exit_thread_context thread_context = {0, 0};
+      |                    ^~~~~~~~~~~~~~~~~~~~~~~~~
+tests/guest-bpf-command-policy.c:265:9: note: ‘ready_fd’ declared here
+  265 |     int ready_fd;
+      |         ^~~~~~~~
