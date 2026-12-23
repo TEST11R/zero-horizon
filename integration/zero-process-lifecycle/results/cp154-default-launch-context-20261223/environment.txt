@@ -1,0 +1,13 @@
+date=2026-12-23T16:35:35+00:00
+kernel=7.0.0-1017-oracle
+machine=aarch64
+gcc=gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+x86_cross=x86_64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+working_directory=/
+umask=0077
+RLIMIT_CORE=0
+RLIMIT_NOFILE=max 64, or lower inherited hard limit
+RLIMIT_FSIZE=max 64 MiB, or lower inherited hard limit
+descriptor_limit_applied_after_CLOEXEC_setup=true
+sanitizer_compat=omits only process-creation deny entries and no-descendant test
+x86_execution=not_run

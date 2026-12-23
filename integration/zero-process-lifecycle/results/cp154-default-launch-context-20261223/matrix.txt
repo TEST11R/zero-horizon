@@ -1,0 +1,8 @@
+strict native suite: 16/16 PASS
+full suite repeats: 10/10 PASS
+ASan+UBSan: 15 applicable scenarios PASS; process-creation deny entries and no-descendant test omitted only in sanitizer compatibility build
+GCC -fanalyzer: no diagnostics; normal-policy test binary 16/16 PASS
+x86-64 cross-build: PASS (not executed)
+production-style AArch64 object compile without test macros: PASS
+worker verifies cwd=/, umask=0077, RLIMIT_CORE=0, RLIMIT_NOFILE<=64, RLIMIT_FSIZE<=64MiB
+fs-verity probe: FS_IOC_ENABLE_VERITY returned EOPNOTSUPP on /data ext4; no immutable-executable claim

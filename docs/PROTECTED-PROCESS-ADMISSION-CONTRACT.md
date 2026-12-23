@@ -1350,3 +1350,23 @@ values safe. It is still a userspace prototype and does not replace
 kernel-owned task membership, measured immutable exec, or production LSM
 policy. Evidence:
 `integration/zero-process-lifecycle/results/cp153-explicit-child-environment-20261223/`.
+
+
+## 13. CP154 prototype note — deterministic launch context
+
+CP154 configures the held-child bootstrap's working directory to /, sets
+umask 0077, disables core dumps with RLIMIT_CORE=0, caps RLIMIT_NOFILE at
+64 (or the lower inherited hard limit), and caps RLIMIT_FSIZE at 64 MiB (or
+the lower inherited hard limit). The RLIMIT_NOFILE reduction occurs only
+after stdio has been established and inherited non-stdio descriptors have
+been marked CLOEXEC. The post-exec workload test checks these values along
+with the existing environment, seccomp and FD conditions.
+
+This is launch hygiene, not filesystem isolation: / is not a private root,
+and the launcher does not install a per-workload mount namespace or Landlock
+allowlist. The executable FD still pins an inode, not immutable contents.
+The CP155 fs-verity probe returned EOPNOTSUPP for FS_IOC_ENABLE_VERITY on the
+tested /data ext4 mount, so no immutable measured-exec claim is made. The
+probe does not establish that other ext4 mounts/configurations cannot support
+fs-verity. Evidence:
+integration/zero-process-lifecycle/results/cp154-default-launch-context-20261223/.

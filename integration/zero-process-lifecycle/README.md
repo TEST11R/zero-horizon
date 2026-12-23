@@ -22,6 +22,11 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
   stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
   CLOEXEC before reporting READY and waiting on the shared gate.
+- Deterministic launch context before READY: working directory `/`, umask
+  `0077`, core dumps disabled, `RLIMIT_NOFILE` capped at 64 (or a lower
+  inherited hard limit), and `RLIMIT_FSIZE` capped at 64 MiB (or a lower
+  inherited hard limit). The open-file limit is applied only after stdio setup
+  and inherited descriptors have been marked CLOEXEC.
 - Explicit launch vectors only: the parent environment is never inherited.
   argv is bounded to 128 entries / 64 KiB total / 4 KiB per entry. envp is
   bounded to 128 entries / 32 KiB total / 4 KiB per entry, requires unique
@@ -86,7 +91,8 @@ The test executable has 16 scenarios:
 10. child inherits the namespace/mount seccomp baseline and receives EACCES
     from the tested unshare, setns and mount-family syscalls;
 11. child cannot create descendants through fork, vfork, clone or clone3;
-12. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
+12. child starts with no_new_privs, cwd=/, umask=0077, bounded core/file/
+    size/open-FD limits, null stdio and no inherited high-numbered FD;
 13. 32-member limit enforced; a 33rd launch is rejected;
 14. shutdown before release keeps workloads unexecuted;
 15. active-group revocation and generation restart reject stale references;
@@ -125,9 +131,10 @@ Important limits:
   now enforces exact vector bounds, unique KEY=VALUE entries, a narrow
   environment-name allowlist and no parent-environment fallback. It does
   not parse signed app manifests or validate semantic argument meaning.
-  It still does not set a workload-specific working directory, create
-  namespaces/cgroups, or install a complete role-specific seccomp/Landlock
-  allowlist. The profile denies only the listed process-creation and
+  The fixed working directory is /; it does not accept a per-app working
+  directory or create namespaces/cgroups. The seccomp policy is not a complete
+  role-specific allowlist or Landlock policy. It denies only the listed
+  process-creation and
   namespace/mount syscalls and permits the rest of the syscall surface.
 - The process that calls fork() must be a dedicated supervisor with no broker
   secrets in its address space. Never call this launcher from the

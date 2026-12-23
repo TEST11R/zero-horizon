@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -377,6 +378,39 @@ static int validate_launch_vectors(char *const argv[], char *const envp[]) {
     return validate_environment_vector(envp);
 }
 
+static int child_apply_resource_limits(void) {
+    struct rlimit current, limit;
+    rlim_t nofile_limit = 64;
+    rlim_t fsize_limit = 64u * 1024u * 1024u;
+
+    limit.rlim_cur = 0;
+    limit.rlim_max = 0;
+    if (setrlimit(RLIMIT_CORE, &limit) != 0) return -1;
+
+    if (getrlimit(RLIMIT_NOFILE, &current) != 0) return -1;
+    if (current.rlim_max != RLIM_INFINITY && current.rlim_max < nofile_limit)
+        nofile_limit = current.rlim_max;
+    if (nofile_limit < 16) { errno = EMFILE; return -1; }
+    limit.rlim_cur = nofile_limit;
+    limit.rlim_max = nofile_limit;
+    if (setrlimit(RLIMIT_NOFILE, &limit) != 0) return -1;
+
+    if (getrlimit(RLIMIT_FSIZE, &current) != 0) return -1;
+    if (current.rlim_max != RLIM_INFINITY && current.rlim_max < fsize_limit)
+        fsize_limit = current.rlim_max;
+    if (fsize_limit < 1024u * 1024u) { errno = EFBIG; return -1; }
+    limit.rlim_cur = fsize_limit;
+    limit.rlim_max = fsize_limit;
+    if (setrlimit(RLIMIT_FSIZE, &limit) != 0) return -1;
+
+    return 0;
+}
+
+static int child_prepare_filesystem_context(void) {
+    umask(0077);
+    return chdir("/");
+}
+
 static void child_launch_exec(pid_t expected_parent, int executable_fd,
                               int status_fd, struct zp_gate_page *gate,
                               char *const argv[], char *const envp[]) {
@@ -404,6 +438,12 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
     /* Keep descriptors available only to this trusted bootstrap. All become
      * CLOEXEC so no supervisor/broker descriptors survive the workload exec. */
     if (syscall(SYS_close_range, 3u, UINT_MAX, CLOSE_RANGE_CLOEXEC) != 0)
+        child_report_error(status_fd, errno);
+    /* Apply final descriptor limits only after setup has opened stdio and
+     * marked every inherited non-stdio descriptor CLOEXEC. */
+    if (child_apply_resource_limits() != 0)
+        child_report_error(status_fd, errno);
+    if (child_prepare_filesystem_context() != 0)
         child_report_error(status_fd, errno);
 
     {

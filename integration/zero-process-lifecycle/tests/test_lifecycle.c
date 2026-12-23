@@ -51,7 +51,9 @@ static int arm_cb(uint64_t generation, size_t count, void *context) {
 }
 
 static int worker_context_is_sanitized(void) {
-    char status[8192], target[128], *value;
+    char cwd[PATH_MAX], target[128], *value;
+    struct rlimit core_limit, nofile_limit, fsize_limit;
+    mode_t original_umask;
     int fd;
     ssize_t n;
     FILE *fp = fopen("/proc/self/status", "r");
@@ -76,6 +78,33 @@ static int worker_context_is_sanitized(void) {
         target[n] = '\0';
         if (strcmp(target, "/dev/null") != 0) { errno = EPERM; return -1; }
     }
+    if (!getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/") != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    original_umask = umask(0);
+    (void)umask(original_umask);
+    if (original_umask != 0077) { errno = EPERM; return -1; }
+    if (getrlimit(RLIMIT_CORE, &core_limit) != 0 ||
+        core_limit.rlim_cur != 0 || core_limit.rlim_max != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    if (getrlimit(RLIMIT_NOFILE, &nofile_limit) != 0 ||
+        nofile_limit.rlim_cur < 16 || nofile_limit.rlim_cur > 64 ||
+        nofile_limit.rlim_max < nofile_limit.rlim_cur ||
+        nofile_limit.rlim_max > 64) {
+        errno = EPERM;
+        return -1;
+    }
+    if (getrlimit(RLIMIT_FSIZE, &fsize_limit) != 0 ||
+        fsize_limit.rlim_cur < 1024u * 1024u ||
+        fsize_limit.rlim_cur > 64u * 1024u * 1024u ||
+        fsize_limit.rlim_max < fsize_limit.rlim_cur ||
+        fsize_limit.rlim_max > 64u * 1024u * 1024u) {
+        errno = EPERM;
+        return -1;
+    }
     value = getenv("APP_TEST_CLOSED_FD");
     if (value && *value) {
         long inherited = strtol(value, NULL, 10);
@@ -85,7 +114,6 @@ static int worker_context_is_sanitized(void) {
             return -1;
         }
     }
-    (void)status;
     return 0;
 }
 
@@ -777,7 +805,7 @@ static int test_child_exec_context_is_sanitized(void) {
           WEXITSTATUS(group.members[0].wait_status) == 0,
           "sanitized child exits and is reaped");
     CHECK(zp_group_destroy(&group) == 0, "destroy");
-    puts("PASS child exec has no_new_privs, null stdio and no inherited high FD");
+    puts("PASS child exec has no_new_privs, null stdio, cwd=/, umask=077, bounded rlimits and no inherited high FD");
     return 0;
 }
 

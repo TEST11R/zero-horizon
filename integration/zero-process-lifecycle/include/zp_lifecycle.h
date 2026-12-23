@@ -97,7 +97,10 @@ int zp_group_init(struct zp_group *group, uint64_t generation);
  * total, with 4 KiB per entry. envp is capped at 128 entries / 32 KiB total,
  * with 4 KiB per entry. Environment names are restricted to PATH, LANG,
  * LC_ALL, TZ and APP_*; malformed, duplicate and unapproved
- * loader/runtime variables are rejected pre-fork.
+ * loader/runtime variables are rejected pre-fork. Before READY, the
+ * bootstrap sets cwd to /, umask 0077, disables core dumps, caps RLIMIT_NOFILE
+ * at 64 (or a lower inherited hard limit), and caps RLIMIT_FSIZE at 64 MiB
+ * (or a lower inherited hard limit).
  *
  * The new process is a direct child of the group owner. No workload code
  * executes before zp_group_release_all() commits the complete group.

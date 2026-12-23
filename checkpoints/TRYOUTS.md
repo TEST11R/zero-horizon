@@ -1607,3 +1607,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for explicit bounded environment handling in the isolated userspace prototype.
 - **Does not prove:** semantic app manifest authorization, full process containment, immutable measured exec, production Zero integration, native x86 runtime or overall production readiness.
 - **Evidence:** integration/zero-process-lifecycle/results/cp153-explicit-child-environment-20261223.
+
+
+## ZH-T127 — CP154 deterministic child launch context and rlimits (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle).
+- **Method:** set cwd=/, umask=0077, disable core dumps, cap RLIMIT_NOFILE at 64 and RLIMIT_FSIZE at 64 MiB (or lower inherited hard limits) after stdio and CLOEXEC setup; assert values from the executed workload.
+- **Observed:** strict lifecycle suite 16/16 PASS; ten repeat runs PASS; ASan/UBSan 15 applicable scenarios PASS with the known CP152 no-descendant compatibility exception; GCC analyzer emits no diagnostics and its binary passes 16/16; x86-64 cross-build PASS (not executed); production-style AArch64 object compile PASS; evidence SHA256SUMS validates.
+- **Verdict:** PASS for deterministic cwd, umask, core/file-size/open-FD rlimits in the isolated userspace prototype.
+- **Does not prove:** filesystem sandboxing, mount namespace isolation, immutable measured exec, kernel-owned group membership, production Zero integration, native x86 runtime or overall production readiness.
+- **Additional probe:** FS_IOC_ENABLE_VERITY returned EOPNOTSUPP on the tested /data ext4 mount; no immutable-executable claim is made.
+- **Evidence:** integration/zero-process-lifecycle/results/cp154-default-launch-context-20261223.

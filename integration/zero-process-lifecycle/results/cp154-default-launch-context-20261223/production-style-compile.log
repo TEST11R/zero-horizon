@@ -1,0 +1,2 @@
+$ gcc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude -c src/zp_lifecycle.c
+results/cp154-default-launch-context-20261223/zp_lifecycle-production-style.o: ELF 64-bit LSB relocatable, ARM aarch64, version 1 (SYSV), not stripped
