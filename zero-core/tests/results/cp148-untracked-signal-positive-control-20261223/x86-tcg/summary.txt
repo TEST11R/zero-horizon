@@ -1,0 +1,1 @@
+PASS CP148 x86_64 TCG full seal initialization 3/3 and Guardian-backed arm-success 3/3; protected descendants denied and untracked target remains signalable

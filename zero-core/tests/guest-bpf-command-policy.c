@@ -182,6 +182,7 @@ struct task_spawn_result {
     int thread_spawn_denied;
     int namespace_unshare_denied;
     int namespace_setns_denied;
+    int untracked_signal_allowed;
 };
 
 static int check_namespace_syscalls_denied(const char *actor,
@@ -365,6 +366,19 @@ static void task_storage_supervisor_loop(int request_fd, int result_fd, int barr
                                                 &result.namespace_unshare_denied,
                                                 &result.namespace_setns_denied) != 0) {
                 result.unexpected_child++;
+            }
+        } else if (request == 'u') {
+            pid_t target = -1;
+            if (cp081_read_all(request_fd, &target, sizeof target) != 0 ||
+                target <= 0) {
+                result.unexpected_child++;
+                result.saved_errno = errno ? errno : EPROTO;
+            } else {
+                errno = 0;
+                int rc = kill(target, SIGCONT);
+                int saved_errno = errno;
+                result.untracked_signal_allowed = rc == 0;
+                result.saved_errno = saved_errno;
             }
         } else if (request == 'p') {
             errno = 0;
@@ -6654,6 +6668,33 @@ int main(int argc, char **argv) {
         puts("PASS existing TASK_STORAGE supervisors: unshare/setns denied by injected seccomp filter");
         puts("ZH080_NAMESPACE_SYSCALL_SECCOMP_PASS");
         puts("PASS production TASK_STORAGE task guards: descendant getpgid/ptrace hidden; supervisor signals denied; exact owner SIGKILL delivered to both supervisor descendants");
+
+        /* CP148 positive control: the foreign holder was forked from the
+         * untracked owner before ARM, is absent from both protected maps, and
+         * remains alive on foreign_gate. Protected supervisors must retain
+         * the existing ability to signal a genuinely untracked host task. */
+        if (cp081_write_all(protected_gate[1], "u", 1) != 0 ||
+            cp081_write_all(protected_gate[1], &foreign, sizeof foreign) != 0 ||
+            cp081_write_all(second_gate[1], "u", 1) != 0 ||
+            cp081_write_all(second_gate[1], &foreign, sizeof foreign) != 0) {
+            perror("request untracked target signal positive control");
+            return 1;
+        }
+        struct task_spawn_result untracked_a, untracked_b;
+        memset(&untracked_a, 0, sizeof untracked_a);
+        memset(&untracked_b, 0, sizeof untracked_b);
+        if (cp081_read_all(protected_result[0], &untracked_a, sizeof untracked_a) != 0 ||
+            cp081_read_all(second_result[0], &untracked_b, sizeof untracked_b) != 0 ||
+            !untracked_a.untracked_signal_allowed ||
+            !untracked_b.untracked_signal_allowed ||
+            untracked_a.unexpected_child != 0 ||
+            untracked_b.unexpected_child != 0) {
+            fprintf(stderr, "FAIL CP148 untracked target signal control: A=%d errno=%d B=%d errno=%d\\n",
+                    untracked_a.untracked_signal_allowed, untracked_a.saved_errno,
+                    untracked_b.untracked_signal_allowed, untracked_b.saved_errno);
+            return 1;
+        }
+        puts("PASS CP148 supervisors retain signal access to a live untracked host task");
 
         if (write(protected_gate[1], "b", 1) != 1 ||
             write(second_gate[1], "b", 1) != 1) {

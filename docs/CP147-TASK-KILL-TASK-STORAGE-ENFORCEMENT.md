@@ -97,3 +97,21 @@ anti-rollback, or independent kernel/LSM/BPF security review. It also does
 not close production SSDB/Auth, AMF/ANP, Zero-managed Mini Horizon, live
 Arcum Horizon, Terminal V4 pilot or release/operations gates. ZH-015 and
 overall Zero Horizon remain PARTIAL.
+
+
+## CP148 follow-up — preserve allow behavior for genuinely untracked targets
+
+CP148 adds a positive control for the TASK_STORAGE lookup-miss branch.
+The disposable x86 arm-success fixture creates a live foreign holder as a
+child of the untracked owner before ARM and does not enroll it through the
+protected-PID APIs. Both enrolled supervisors receive its PID and send
+SIGCONT; both operations must succeed. This is paired with CP147's negative
+control: supervisor SIGTERM/SIGKILL to enrolled workload descendants must
+return EPERM, while owner SIGKILL succeeds.
+
+The source-custody checker requires the lookup-miss branch to reach the
+allow label and requires the two-supervisor positive control without foreign
+PID registration. Verification on era: AArch64 full build/portable suite,
+x86-64 all-target cross-build and source custody pass; x86 TCG full-seal-init
+and Guardian-backed arm-success pass 3/3 each. Evidence is recorded in
+zero-core/tests/results/cp148-untracked-signal-positive-control-20261223/.

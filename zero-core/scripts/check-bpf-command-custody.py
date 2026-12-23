@@ -2883,6 +2883,7 @@ for required in (
     "storage_lookup=n;",
     "out[pids_null].off=(int16_t)(storage_lookup-pids_null-1);",
     "storage_null=n; E(I_JEQ_IMM(R0,0,0));",
+    "out[storage_null].off=(int16_t)(allow_label-storage_null-1);",
     "guardian_target_jump=n; E(I_JEQ_IMM(R0,SEAL_TASK_ROLE_GUARDIAN,0));",
 ):
     if required not in kill_source:
@@ -2892,3 +2893,19 @@ print("PASS CP145 all broker fork sites enumerated; pre-secretmem daemon fork is
 print("PASS CP147 arm-success fixture registers a blindfolded live Guardian before ARM and releases it cleanly; ARM guard remains fail-closed")
 print("PASS CP147 task_kill follows direct-pid-map misses into TASK_STORAGE so workload descendants cannot bypass owner/Guardian signal policy")
 print("PASS CP147 owner releases held workload descendants before existing supervisors are asked to verify namespace seccomp")
+for required in (
+    "else if (request == 'u')",
+    "int rc = kill(target, SIGCONT);",
+    "result.untracked_signal_allowed = rc == 0;",
+    "request untracked target signal positive control",
+    "cp081_write_all(protected_gate[1], &foreign, sizeof foreign)",
+    "cp081_write_all(second_gate[1], &foreign, sizeof foreign)",
+    "!untracked_a.untracked_signal_allowed",
+    "!untracked_b.untracked_signal_allowed",
+    "PASS CP148 supervisors retain signal access to a live untracked host task",
+):
+    if required not in guest_source:
+        raise SystemExit(f"FAIL CP148 untracked-host signal positive control missing {required}")
+if "arcum_seal_add_pid(foreign)" in arm_mode_source or "arcum_seal_add_pidfd(foreign" in arm_mode_source:
+    raise SystemExit("FAIL CP148 positive-control target must remain outside the direct protected-PID map")
+print("PASS CP148 TASK_STORAGE-miss allow path is tested: both protected supervisors can signal a live untracked host task")

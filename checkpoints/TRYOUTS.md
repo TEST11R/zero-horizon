@@ -1537,3 +1537,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the specified TASK_STORAGE task-kill and Guardian-backed x86 TCG regression scope.
 - **Does not prove:** native x86 hardware/KVM, other kernels/distributions, Firecracker/jailer, TPM/provider anti-rollback, physical power durability, independent security review or overall production readiness.
 - **Evidence:** zero-core/tests/results/cp147-task-kill-guardian-signal-20261223.
+
+
+## ZH-T121 — CP148 untracked-target signal allow positive control (2026-12-23)
+
+- **Target:** prove CP147's TASK_STORAGE fallback protects enrolled descendants without accidentally blocking supervisors from signalling genuinely untracked host tasks.
+- **Method:** create a live pre-ARM foreign holder under the untracked owner; do not register it in protected-PID APIs; pass its PID to each enrolled supervisor; require both SIGCONT calls to return success; source custody enforces TASK_STORAGE-miss allow and absence of foreign-target registration.
+- **Observed:** AArch64 full build/portable suite, complete x86-64 cross-build and source-custody checker pass. Current-source x86 TCG full-seal 3/3 and Guardian-backed arm-success 3/3 pass; both supervisors signal the untracked holder successfully in every arm boot while protected workload signalling remains denied.
+- **Verdict:** PASS for the TASK_STORAGE-miss allow positive control paired with CP147's protected-descendant deny control.
+- **Does not prove:** native x86/KVM, TPM/provider rollback, physical durability, independent kernel/LSM/BPF review or overall production readiness.
+- **Evidence:** zero-core/tests/results/cp148-untracked-signal-positive-control-20261223.

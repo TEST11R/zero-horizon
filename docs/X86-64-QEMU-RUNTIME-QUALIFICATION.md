@@ -195,3 +195,39 @@ and `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`.
 This remains QEMU TCG guest-emulation evidence on an AArch64 host, not native
 x86 hardware. Native KVM/Firecracker/jailer and independent security review
 remain open; ZH-013 and ZH-015 are still PARTIAL.
+
+
+---
+
+## CP148 — positive control for untracked-target signal allowance — 2026-12-23
+
+CP148 validates the allow branch complementary to CP147's TASK_STORAGE
+signal-denial fix. The x86 arm-success fixture creates a live foreign holder
+as a child of the untracked owner before ARM and does not register it through
+the protected-PID APIs. Both enrolled supervisors are given that PID and send
+SIGCONT; both calls must return success. The holder remains alive until the
+existing foreign-holder cleanup. Source custody requires the same target PID
+to be sent to both supervisors and rejects any registration of the foreign
+target.
+
+This pairs with CP147's negative control: supervisor SIGTERM/SIGKILL to an
+enrolled TASK_STORAGE workload descendant must return EPERM, while exact
+owner SIGKILL succeeds. It proves both decision branches at the task-kill
+boundary without adding production BPF code in CP148.
+
+Verification on era: AArch64 full build and portable suite, complete x86-64
+all-target cross-build and source-custody checker pass. Under Ubuntu
+6.17.0-42 x86-64 QEMU TCG, full-seal-init passes 3/3 and Guardian-backed
+arm-success passes 3/3; each arm run verifies CP148's untracked SIGCONT
+positive control as well as CP147's protected workload denial.
+
+Evidence:
+zero-core/tests/results/cp148-untracked-signal-positive-control-20261223/
+including source-custody/build logs, toolchain and SHA-256 manifests,
+persisted-hashes.txt, and raw/compressed serial captures. The full input
+manifest includes hashes for the temporary init/initramfs, which the runner
+cleans up after boot; persisted-hashes.txt covers every retained input and
+serial log.
+
+This remains QEMU TCG guest-emulation on an AArch64 host, not native x86
+hardware/KVM. ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
