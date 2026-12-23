@@ -1,0 +1,12 @@
+RUN=1
+PASS CP123 old nonce remained ERR replay after broker restart
+PASS CP123 fresh owner request with new nonce returned OK state=KEY_HELD
+PASS CP123 replay journal retains both old and fresh nonce digests
+RUN=2
+PASS CP123 old nonce remained ERR replay after broker restart
+PASS CP123 fresh owner request with new nonce returned OK state=KEY_HELD
+PASS CP123 replay journal retains both old and fresh nonce digests
+RUN=3
+PASS CP123 old nonce remained ERR replay after broker restart
+PASS CP123 fresh owner request with new nonce returned OK state=KEY_HELD
+PASS CP123 replay journal retains both old and fresh nonce digests

@@ -1,0 +1,4 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/integration/zero-process-lifecycle/kernel-probe'
+python3 check_bpf_command_enum.py --header "/usr/include/linux/bpf.h"
+PASS: 36 distinct enum bpf_cmd values are represented exactly once in task_storage_spawn_probe.c (header: /usr/include/linux/bpf.h)
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/integration/zero-process-lifecycle/kernel-probe'

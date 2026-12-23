@@ -1375,3 +1375,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the post-status/pre-ACK process-restart case.
 - **Does not prove:** physical power-loss/controller-cache persistence, provider snapshot rollback resistance or hardware anti-rollback.
 - **Evidence:** zero-core/tests/results/cp122-key-held-state-crash-recovery-20261222/.
+
+
+## ZH-T106 — CP123 fresh-nonce recovery after ambiguous UNLOCK ACK (2026-12-22)
+
+- **Target:** safe owner recovery after the old signed UNLOCK is consumed but the broker crashed before ACK.
+- **Method:** reuse CP122's post-KEY_HELD/pre-ACK broker crash point. Restart on the same runtime/volume, require the exact old request to return ERR replay, then submit a fresh owner-signed UNLOCK with a different nonce.
+- **Observed:** 3/3 real owner/broker runs passed. Old nonce remains in the journal and is denied; new request returns OK state=KEY_HELD, state reports KEY_HELD/key_held=1, and the fresh nonce digest is appended while the old digest remains.
+- **Production boundary:** CP121/CP122 crash hooks remain test-only; both unique marker strings are absent from production arcum-broker.
+- **Verdict:** PASS for same-host process-restart recovery with nonce rotation.
+- **Does not prove:** hardware anti-rollback, physical power-loss, provider snapshot rollback, or production host isolation.
+- **Evidence:** zero-core/tests/results/cp123-fresh-nonce-after-ack-loss-20261222/.

@@ -1,0 +1,13 @@
+CP123 final full-regression result: PASS
+- Source custody checker through CP123: PASS
+- Zero Core test-portable: PASS
+- Zero Core broker/owner auth lab: PASS
+- CP121 claim-before-ACK crash recovery: PASS
+- CP122 KEY_HELD-state-before-ACK crash recovery: PASS
+- CP123 fresh-nonce recovery after old replay: PASS
+- Native zero-process-lifecycle clean test: PASS
+- Exact 36-command BPF UAPI enum check: PASS
+- Mini Horizon full CI: PASS
+- Separate recovered-client process test: PASS
+
+The monolithic zero-core make test was not re-run in this batch. Its CP120 attempt remains separately recorded as blocked by the host owner self-test (socket=BAD / LSM self-check), not waived or claimed as passed.

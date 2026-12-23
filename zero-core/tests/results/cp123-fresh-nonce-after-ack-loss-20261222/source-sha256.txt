@@ -1,0 +1,4 @@
+48764a4b44507b45d2a1a94035f1d58a5d41decab33b74757aa3459a4e0db6ef  zero-core/src/broker.c
+2f82c3b27c906bad2ec4bad0964811b8ea699a84e2d5c304d8be8cf188d5d18f  zero-core/Makefile
+e435e3e400403fd37efc08810c85182b23f69400c7851d603aca0cfde3940ed4  zero-core/scripts/check-bpf-command-custody.py
+186349e46be2918adeca8e5543b3cff07ed51b684dd0ed976b504d9522c39719  zero-core/tests/nonce-fresh-claim-after-ack-loss-test.sh

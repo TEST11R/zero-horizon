@@ -1,0 +1,8 @@
+CP123 fresh-nonce recovery matrix
+=================================
+Run 1: old nonce ERR replay; fresh nonce OK state=KEY_HELD; old+new digests retained; PASS
+Run 2: old nonce ERR replay; fresh nonce OK state=KEY_HELD; old+new digests retained; PASS
+Run 3: old nonce ERR replay; fresh nonce OK state=KEY_HELD; old+new digests retained; PASS
+
+CP122 cutpoint: exit 98 after KEY_HELD state write, before owner ACK.
+Production binary excludes CP121 and CP122 unique crash markers.

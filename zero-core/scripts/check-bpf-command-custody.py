@@ -2340,3 +2340,21 @@ for required in (
 if "test-nonce-key-state-recovery" not in nonce_makefile:
     raise SystemExit("FAIL CP122 dedicated make target missing")
 print("PASS CP122 crash after KEY_HELD status but before ACK; restart rebuilds GATED and denies replay")
+
+# CP123: after old-nonce replay refusal, a new owner-signed nonce may recover.
+fresh_recovery_script = (Path(__file__).resolve().parents[1] / "tests" / "nonce-fresh-claim-after-ack-loss-test.sh").read_text()
+for required in (
+    "FRESH_NONCE=",
+    "CP122_CRASH_AFTER_KEY_HELD_STATE",
+    "ERR replay",
+    "OK state=KEY_HELD",
+    "fresh-status.txt",
+    "key_held=1",
+    "FRESH_DIGEST",
+    "NONCE_DIGEST",
+):
+    if required not in fresh_recovery_script:
+        raise SystemExit(f"FAIL CP123 fresh nonce recovery contract missing {required}")
+if "test-nonce-fresh-claim-recovery" not in nonce_makefile:
+    raise SystemExit("FAIL CP123 fresh nonce recovery target missing")
+print("PASS CP123 old nonce remains replay-denied while a fresh owner-signed nonce can unlock after restart")
