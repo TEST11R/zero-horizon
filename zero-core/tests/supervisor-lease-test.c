@@ -115,6 +115,25 @@ int main(void) {
     CHECK(authority.current.expires_at_ns != 0,"rotated generation has expiry");
     CHECK(arcum_supervisor_lease_check(&authority,subject,2)==0,"new generation accepted");
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==-1,"old generation denied");
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "generation rotation invalidates the previously issued recovery capability");
+    struct arcum_supervisor_lease_capability rotated_capability = {{0}};
+    CHECK(arcum_supervisor_lease_capability_issue(&authority, subject, 2,
+          &rotated_capability) == 0,
+          "new generation receives a fresh recovery capability");
+    CHECK(arcum_supervisor_lease_capability_check(&rotated_capability,
+          &authority, subject, 2) == 0,
+          "new generation capability validates before revocation");
+    CHECK(arcum_supervisor_lease_revoke(&authority, subject, 2) == 0,
+          "generation-2 authority revocation succeeds");
+    CHECK(arcum_supervisor_lease_capability_check(&rotated_capability,
+          &authority, subject, 2) == -1,
+          "revoking the live lease invalidates its outstanding recovery capability");
+    CHECK(arcum_supervisor_lease_grant(&authority, subject, 2, owner_pub,
+          broker_pub, measure, challenge, oe, be, sig) == -1 &&
+          errno == EALREADY,
+          "revocation does not permit reuse of the same generation");
     authority = stale_same_address_snapshot;
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==-1,
           "restoring an old byte-identical snapshot at the same address is rejected by current secretmem MAC");
@@ -126,6 +145,7 @@ int main(void) {
           "restoring an old byte-identical authority snapshot cannot mint a fresh capability");
     arcum_supervisor_lease_capability_clear(&capability);
     arcum_supervisor_lease_capability_clear(&forged_capability);
+    arcum_supervisor_lease_capability_clear(&rotated_capability);
 
     arcum_cleanse(owner_priv,sizeof owner_priv);
     arcum_cleanse(broker_priv,sizeof broker_priv);

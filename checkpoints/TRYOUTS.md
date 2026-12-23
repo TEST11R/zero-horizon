@@ -1466,3 +1466,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for CP138–CP140 software implementation and the recorded native test/source-custody scope.
 - **Does not prove:** malicious arbitrary broker in-process code resistance, compromised kernel or provider-root resistance, native KVM/Firecracker/jailer, TPM-backed anti-rollback, physical power/controller-cache durability, independent kernel/LSM/BPF review, or production service/Terminal integration.
 - **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp139-final,regressions-cp140-final,sanitizers-cp140,sanitizers-cp140-final}.
+
+
+## ZH-T115 — CP141 recovery capability invalidation after lease rotation/revocation (2026-12-23)
+
+- **Target:** prove an issued recovery capability cannot outlive the signed supervisor lease generation from which it was minted.
+- **Method:** retain a gen-1 capability; rotate to gen 2 and require gen-1 check denial; mint/check a fresh gen-2 capability; revoke gen 2 and require its capability to fail; reject regrant of the revoked gen 2 with EALREADY; require source-custody checks for all negative controls.
+- **Observed:** full build and Zero Core portable suite passed; BPF/source-custody checker explicitly passes CP141; focused supervisor-lease ASan+UBSan test passed.
+- **Verdict:** PASS for software capability lifecycle after generation rotation and explicit revocation.
+- **Does not prove:** hardware monotonic counter, provider snapshot rollback resistance, physical power/controller-cache durability, compromised-kernel/host-root resistance or independent security review.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp141-final,sanitizers-cp141-final}.

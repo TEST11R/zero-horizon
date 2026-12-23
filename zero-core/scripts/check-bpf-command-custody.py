@@ -2736,6 +2736,12 @@ for required in (
     "arcum_supervisor_lease_capability_check(&capability, &stale_copy",
     "restoring an old byte-identical authority snapshot cannot validate its previously issued capability",
     "restoring an old byte-identical authority snapshot cannot mint a fresh capability",
+    "generation rotation invalidates the previously issued recovery capability",
+    "new generation receives a fresh recovery capability",
+    "revoking the live lease invalidates its outstanding recovery capability",
+    "revocation does not permit reuse of the same generation",
+    "arcum_supervisor_lease_revoke(&authority, subject, 2) == 0",
+    "arcum_supervisor_lease_capability_check(&rotated_capability",
     "struct arcum_supervisor_authority stale_copy = authority",
 ):
     if required not in lease_unit_test:
@@ -2743,3 +2749,4 @@ for required in (
 if "ARCUM_SECRET_CAPABILITY_STATE_BYTES" not in broker_source:
     raise SystemExit("FAIL CP140 secretmem must preserve key and current authority MAC state")
 print("PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities")
+print("PASS CP141 outstanding recovery capabilities are invalid after generation rotation and lease revocation; revoked generations cannot be reused")

@@ -101,3 +101,29 @@ remain separate acceptance gates.
 - Final evidence is in `tests/results/cp130-lease-proof-capability-20261222/regressions-cp140-final/` and `sanitizers-cp140-final/`.
 
 **Boundary:** these are software-level broker process and authority-state protections. They do not prove arbitrary malicious in-process code resistance, compromised-kernel/host-root resistance, physical power-loss durability, native KVM/Firecracker/jailer, TPM anti-rollback or provider snapshot rollback. CP138–CP140 do not close ZH-015 or overall production readiness.
+
+
+
+## CP141 — recovery-capability lifecycle across rotation and revocation
+
+The supervisor-lease test now retains an issued generation-1 capability while
+the authority rotates to generation 2. It requires the generation-1
+capability to fail against generation 2, issues and validates a fresh
+generation-2 capability, then revokes generation 2 and requires that
+outstanding capability to fail. Regranting generation 2 after revocation is
+rejected with EALREADY; the generation floor remains monotonic.
+
+The source-custody checker requires these exact negative controls and reports
+CP141 separately. On era, the final full build, portable suite and source
+checker passed, and the focused supervisor-lease test passed under
+AddressSanitizer and UndefinedBehaviorSanitizer.
+
+Evidence:
+- `tests/results/cp130-lease-proof-capability-20261222/regressions-cp141-final/`
+- `tests/results/cp130-lease-proof-capability-20261222/sanitizers-cp141-final/`
+
+**Boundary:** this verifies generation rotation and explicit lease revocation
+within the current process authority model. It does not add a hardware
+monotonic counter, make local recovery state immune to provider snapshot
+rollback, or prove resilience against arbitrary malicious code inside the
+broker. ZH-015 and overall Zero Horizon remain PARTIAL.
