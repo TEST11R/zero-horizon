@@ -1628,3 +1628,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for immutable post-copy executable bytes within the isolated userspace prototype on the tested AArch64 kernel.
 - **Does not prove:** source authenticity, signed-manifest authorization, cryptographic measurement, production BPF LSM enforcement, native x86 runtime, kernel-owned task admission, hostile-root resistance or production release readiness.
 - **Evidence:** integration/zero-process-lifecycle/results/cp156-sealed-exec-memfd-20261223.
+
+
+## ZH-T129 — CP157 Landlock filesystem and TCP policy (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle, Landlock ABI 8).
+- **Method:** close inherited descriptors except sealed image and status channel; install fail-closed Landlock ABI-4+ ruleset before CHILD_READY; grant read/execute to runtime paths, read-only /etc, read/execute /proc/self for sealed memfd exec, narrow read/write/regular-file creation under /tmp; deny TCP bind/connect by granting neither right.
+- **Observed:** child can read /etc/os-release and write its /tmp marker; a DAC-readable /dev/shm file is denied for read and write; TCP bind and connect both return EACCES. Strict suite 18/18 PASS; ten full repeats PASS; GCC analyzer clean and binary 18/18 PASS; ASan/UBSan 17 applicable scenarios PASS under CP152 compatibility mode; AArch64 production-style object compile PASS; x86-64 cross-build PASS (not executed natively); diff check PASS.
+- **Verdict:** PASS for this bounded Landlock policy on the stated AArch64 host.
+- **Does not prove:** per-app private roots, UDP/raw/AF_UNIX policy, complete filesystem/device isolation, signed executable identity, production BPF authority, kernel-owned group admission, hostile-root resistance, native x86 runtime or production readiness.
+- **Compatibility note:** a direct Landlock path rule on this kernel's anonymous MFD_EXEC memfd fails EBADFD; execveat works when /proc/self is granted EXECUTE. /tmp is shared prototype scratch; no production authority changed.
+- **Evidence:** integration/zero-process-lifecycle/results/cp157-landlock-filesystem-policy-20261223.

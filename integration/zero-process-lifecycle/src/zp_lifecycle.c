@@ -8,6 +8,7 @@
 #include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/landlock.h>
 #include <linux/memfd.h>
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
@@ -44,6 +45,14 @@
 #define ZP_MAX_ENV_BYTES (32u * 1024u)
 #define ZP_MAX_VECTOR_ENTRY 4096u
 #define ZP_MAX_EXEC_IMAGE_BYTES (128u * 1024u * 1024u)
+
+#ifndef SYS_landlock_create_ruleset
+# if defined(__x86_64__) || defined(__aarch64__)
+#  define SYS_landlock_create_ruleset 444
+#  define SYS_landlock_add_rule 445
+#  define SYS_landlock_restrict_self 446
+# endif
+#endif
 
 #ifndef F_ADD_SEALS
 #define F_ADD_SEALS (1024 + 9)
@@ -435,6 +444,155 @@ static int child_prepare_filesystem_context(void) {
     return chdir("/");
 }
 
+static int child_landlock_add_path(int ruleset_fd, const char *path,
+                                   uint64_t access, uint64_t handled,
+                                   struct stat *seen, size_t *seen_count) {
+    struct landlock_path_beneath_attr rule;
+    struct stat st;
+    int path_fd = open(path, O_PATH | O_CLOEXEC | O_DIRECTORY);
+    if (path_fd < 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return 0;
+        return -1;
+    }
+    if (fstat(path_fd, &st) != 0) {
+        int saved = errno; close(path_fd); errno = saved; return -1;
+    }
+    for (size_t i = 0; i < *seen_count; i++) {
+        if (seen[i].st_dev == st.st_dev && seen[i].st_ino == st.st_ino) {
+            close(path_fd);
+            return 0;
+        }
+    }
+    if (*seen_count >= 16u) {
+        close(path_fd); errno = E2BIG; return -1;
+    }
+    memset(&rule, 0, sizeof rule);
+    rule.allowed_access = access & handled;
+    rule.parent_fd = path_fd;
+    if (syscall(SYS_landlock_add_rule, ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH, &rule, 0) != 0) {
+        int saved = errno; close(path_fd); errno = saved; return -1;
+    }
+    seen[(*seen_count)++] = st;
+    close(path_fd);
+    return 0;
+}
+
+/* Deny-by-default filesystem and TCP policy for the disposable prototype.
+ * Runtime libraries are read/execute-only, /etc and /proc/self are readable,
+ * /proc/self also grants EXECUTE for execveat of the sealed memfd, and /tmp
+ * grants only read/write/regular-file creation. Landlock cannot add a rule
+ * directly to this anonymous memfd on the tested kernel (EBADFD); the narrow
+ * /proc/self rule is the verified compatibility path. TCP bind/connect are
+ * denied on ABI >= 4; UDP and other network paths are outside this policy. */
+static int child_install_landlock(int executable_fd) {
+#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && \
+    defined(SYS_landlock_restrict_self)
+    struct landlock_ruleset_attr attr;
+    struct stat seen[16];
+    uint64_t handled_fs, readonly, writable, handled_net = 0;
+    size_t seen_count = 0;
+    long abi;
+    int ruleset_fd;
+
+    if (fcntl(executable_fd, F_GETFD) < 0) return -1;
+    abi = syscall(SYS_landlock_create_ruleset, NULL, 0,
+                  LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 4) { errno = abi < 0 ? errno : EOPNOTSUPP; return -1; }
+
+    handled_fs = LANDLOCK_ACCESS_FS_EXECUTE |
+                 LANDLOCK_ACCESS_FS_WRITE_FILE |
+                 LANDLOCK_ACCESS_FS_READ_FILE |
+                 LANDLOCK_ACCESS_FS_READ_DIR |
+                 LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                 LANDLOCK_ACCESS_FS_REMOVE_FILE |
+                 LANDLOCK_ACCESS_FS_MAKE_CHAR |
+                 LANDLOCK_ACCESS_FS_MAKE_DIR |
+                 LANDLOCK_ACCESS_FS_MAKE_REG |
+                 LANDLOCK_ACCESS_FS_MAKE_SOCK |
+                 LANDLOCK_ACCESS_FS_MAKE_FIFO |
+                 LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+                 LANDLOCK_ACCESS_FS_MAKE_SYM;
+#if defined(LANDLOCK_ACCESS_FS_REFER)
+    if (abi >= 2) handled_fs |= LANDLOCK_ACCESS_FS_REFER;
+#endif
+#if defined(LANDLOCK_ACCESS_FS_TRUNCATE)
+    if (abi >= 3) handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
+#endif
+    if (abi >= 4)
+        handled_net = LANDLOCK_ACCESS_NET_BIND_TCP |
+                      LANDLOCK_ACCESS_NET_CONNECT_TCP;
+
+    memset(&attr, 0, sizeof attr);
+    attr.handled_access_fs = handled_fs;
+    attr.handled_access_net = handled_net;
+    ruleset_fd = (int)syscall(SYS_landlock_create_ruleset,
+                              &attr, sizeof attr, 0);
+    if (ruleset_fd < 0) return -1;
+
+    readonly = LANDLOCK_ACCESS_FS_EXECUTE |
+               LANDLOCK_ACCESS_FS_READ_FILE |
+               LANDLOCK_ACCESS_FS_READ_DIR;
+    writable = LANDLOCK_ACCESS_FS_READ_FILE |
+               LANDLOCK_ACCESS_FS_READ_DIR |
+               LANDLOCK_ACCESS_FS_WRITE_FILE |
+               LANDLOCK_ACCESS_FS_MAKE_REG;
+
+    if (child_landlock_add_path(ruleset_fd, "/usr", readonly, handled_fs,
+                                seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/lib", readonly, handled_fs,
+                                seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/lib64", readonly, handled_fs,
+                                seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/bin", readonly, handled_fs,
+                                seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/sbin", readonly, handled_fs,
+                                seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/etc",
+                                LANDLOCK_ACCESS_FS_READ_FILE |
+                                LANDLOCK_ACCESS_FS_READ_DIR,
+                                handled_fs, seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/proc/self",
+                                LANDLOCK_ACCESS_FS_EXECUTE |
+                                LANDLOCK_ACCESS_FS_READ_FILE |
+                                LANDLOCK_ACCESS_FS_READ_DIR,
+                                handled_fs, seen, &seen_count) != 0 ||
+        child_landlock_add_path(ruleset_fd, "/tmp", writable, handled_fs,
+                                seen, &seen_count) != 0) {
+        int saved = errno; close(ruleset_fd); errno = saved; return -1;
+    }
+    if (syscall(SYS_landlock_restrict_self, ruleset_fd, 0) != 0) {
+        int saved = errno; close(ruleset_fd); errno = saved; return -1;
+    }
+    close(ruleset_fd);
+    return 0;
+#else
+    (void)executable_fd;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int child_close_unneeded_fds(int keep_a, int keep_b) {
+    unsigned int first, second;
+    if (keep_a < 3 || keep_b < 3 || keep_a == keep_b) {
+        errno = EINVAL;
+        return -1;
+    }
+    first = (unsigned int)(keep_a < keep_b ? keep_a : keep_b);
+    second = (unsigned int)(keep_a < keep_b ? keep_b : keep_a);
+    if (first > 3u &&
+        syscall(SYS_close_range, 3u, first - 1u, 0u) != 0)
+        return -1;
+    if (second > first + 1u &&
+        syscall(SYS_close_range, first + 1u, second - 1u, 0u) != 0)
+        return -1;
+    if (second < UINT_MAX &&
+        syscall(SYS_close_range, second + 1u, UINT_MAX, 0u) != 0)
+        return -1;
+    return 0;
+}
+
 static void child_launch_exec(pid_t expected_parent, int executable_fd,
                               int status_fd, struct zp_gate_page *gate,
                               char *const argv[], char *const envp[]) {
@@ -459,15 +617,19 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
         child_report_error(status_fd, errno);
     if (null_fd > STDERR_FILENO) close(null_fd);
 
-    /* Keep descriptors available only to this trusted bootstrap. All become
-     * CLOEXEC so no supervisor/broker descriptors survive the workload exec. */
-    if (syscall(SYS_close_range, 3u, UINT_MAX, CLOSE_RANGE_CLOEXEC) != 0)
+    /* Keep only the sealed image and child-status channel. The shared gate
+     * remains mapped, so its memfd and every inherited supervisor/member FD
+     * can be closed now. This also leaves descriptor headroom for Landlock
+     * ruleset/path handles in maximum-size groups. */
+    if (child_close_unneeded_fds(executable_fd, status_fd) != 0)
         child_report_error(status_fd, errno);
-    /* Apply final descriptor limits only after setup has opened stdio and
-     * marked every inherited non-stdio descriptor CLOEXEC. */
+    /* Apply final descriptor limits after stdio is set up and every
+     * non-bootstrap inherited descriptor has been closed. */
     if (child_apply_resource_limits() != 0)
         child_report_error(status_fd, errno);
     if (child_prepare_filesystem_context() != 0)
+        child_report_error(status_fd, errno);
+    if (child_install_landlock(executable_fd) != 0)
         child_report_error(status_fd, errno);
 
     {

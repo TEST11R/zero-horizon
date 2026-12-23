@@ -1,12 +1,15 @@
 #include "zp_lifecycle.h"
 #include <elf.h>
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <sys/resource.h>
 #include <poll.h>
+#include <netinet/in.h>
 #include <signal.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,13 +228,55 @@ static int worker_process_creation_syscalls_are_denied(void) {
 }
 #endif
 
-static int worker_mode(const char *mode, const char *marker) {
+static int worker_mode(const char *mode, const char *marker, const char *denied_path) {
     int fd;
     const char payload[] = "EXECUTED\n";
     if (worker_context_is_sanitized() != 0) return 30;
     if (strcmp(mode, "namespace") == 0 &&
         worker_namespace_syscalls_are_denied() != 0)
         return 33;
+    if (strcmp(mode, "landlock") == 0) {
+        char byte;
+        int check_fd = open("/etc/os-release", O_RDONLY | O_CLOEXEC);
+        if (check_fd < 0 || read(check_fd, &byte, 1) != 1) {
+            if (check_fd >= 0) close(check_fd);
+            return 36;
+        }
+        close(check_fd);
+        if (!denied_path) return 37;
+        errno = 0;
+        check_fd = open(denied_path, O_RDONLY | O_CLOEXEC);
+        if (check_fd >= 0) { close(check_fd); return 38; }
+        if (errno != EACCES) return 39;
+        errno = 0;
+        check_fd = open(denied_path, O_WRONLY | O_CLOEXEC);
+        if (check_fd >= 0) { close(check_fd); return 40; }
+        if (errno != EACCES) return 41;
+        {
+            struct sockaddr_in address;
+            int net_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (net_fd < 0) return 42;
+            memset(&address, 0, sizeof address);
+            address.sin_family = AF_INET;
+            address.sin_port = htons(0);
+            address.sin_addr.s_addr = htonl(INADDR_ANY);
+            errno = 0;
+            if (bind(net_fd, (struct sockaddr *)&address, sizeof address) == 0) {
+                close(net_fd);
+                return 43;
+            }
+            if (errno != EACCES) { close(net_fd); return 44; }
+            address.sin_port = htons(9);
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            errno = 0;
+            if (connect(net_fd, (struct sockaddr *)&address, sizeof address) == 0) {
+                close(net_fd);
+                return 45;
+            }
+            if (errno != EACCES) { close(net_fd); return 46; }
+            close(net_fd);
+        }
+    }
     if (strcmp(mode, "explicit-env") == 0) {
         const char *profile = getenv("APP_PROFILE");
         if (getenv("ZP_PARENT_SECRET") != NULL ||
@@ -275,6 +320,21 @@ static int spawn_worker(struct zp_group *group, int linger, const char *marker,
                         enum zp_member_role role, struct zp_process_ref *ref) {
     return spawn_worker_mode(group, linger ? "linger" : "exit",
                              marker, role, ref);
+}
+
+static int spawn_landlock_worker(struct zp_group *group, const char *marker,
+                                 const char *denied_path,
+                                 enum zp_member_role role,
+                                 struct zp_process_ref *ref) {
+    char *argv[6];
+    char *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    argv[0] = self_executable;
+    argv[1] = "--zp-worker";
+    argv[2] = "landlock";
+    argv[3] = (char *)marker;
+    argv[4] = (char *)denied_path;
+    argv[5] = NULL;
+    return zp_group_spawn_exec_held(group, self_executable, argv, envp, role, ref);
 }
 
 static int marker_absent(const char *path) {
@@ -755,6 +815,52 @@ static int test_environment_is_explicit_and_bounded(void) {
     return 0;
 }
 
+static int test_landlock_filesystem_policy_is_inherited(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256];
+    char denied_path[] = "/dev/shm/zp-landlock-denied-XXXXXX";
+    const char secret[] = "readable-before-landlock\n";
+    int denied_fd = -1;
+
+    CHECK(make_path(marker, sizeof(marker), "landlock.marker") == 0,
+          "Landlock marker path");
+    denied_fd = mkstemp(denied_path);
+    CHECK(denied_fd >= 0, "create DAC-readable file outside allowed roots");
+    CHECK(write(denied_fd, secret, sizeof(secret) - 1u) ==
+          (ssize_t)(sizeof(secret) - 1u), "write denied-path fixture");
+    CHECK(fchmod(denied_fd, 0644) == 0, "make denied fixture DAC-readable");
+    CHECK(close(denied_fd) == 0, "close denied-path fixture");
+    denied_fd = -1;
+    CHECK(access(denied_path, R_OK) == 0,
+          "parent confirms denied fixture is normally readable");
+
+    CHECK(zp_group_init(&group, 2017) == 0, "init Landlock group");
+    CHECK(spawn_landlock_worker(&group, marker, denied_path,
+                                ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn Landlock workload behind group gate");
+    CHECK(marker_absent(marker) == 0,
+          "Landlock workload remains held before group commit");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0,
+          "freeze Landlock group");
+    CHECK(zp_group_release_all(&group) == 0,
+          "release Landlock workload after policy installation");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "worker reads permitted /etc config and writes /tmp marker, but cannot read or write /dev/shm");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 2000) == 0,
+          "Landlock workload exits after access checks");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "shutdown Landlock group");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "Landlock workload exits successfully");
+    CHECK(zp_group_destroy(&group) == 0, "destroy Landlock group");
+    CHECK(unlink(denied_path) == 0, "remove denied-path fixture");
+    puts("PASS Landlock denies unapproved filesystem paths while preserving runtime and /tmp");
+    return 0;
+}
+
 static int test_namespace_mutation_seccomp_is_inherited(void) {
     struct zp_group group;
     struct cb_state cb = {0};
@@ -1124,7 +1230,9 @@ int main(int argc, char **argv) {
     }
     self_executable[n] = '\0';
     if (argc == 4 && strcmp(argv[1], "--zp-worker") == 0)
-        return worker_mode(argv[2], argv[3]);
+        return worker_mode(argv[2], argv[3], NULL);
+    if (argc == 5 && strcmp(argv[1], "--zp-worker") == 0)
+        return worker_mode(argv[2], argv[3], argv[4]);
     if (argc == 5 && strcmp(argv[1], "--zp-orphan-manager") == 0)
         return orphan_manager_mode(argv[2], argv[3], argv[4]);
     if (!mkdtemp(temp_directory)) { perror("mkdtemp"); return 1; }
@@ -1139,6 +1247,7 @@ int main(int argc, char **argv) {
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
         test_environment_is_explicit_and_bounded() != 0 ||
+        test_landlock_filesystem_policy_is_inherited() != 0 ||
         test_namespace_mutation_seccomp_is_inherited() != 0 ||
 #ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
         test_workload_cannot_create_descendants() != 0 ||

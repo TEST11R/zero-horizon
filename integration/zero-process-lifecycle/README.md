@@ -26,13 +26,14 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   cannot change the copied bytes the child executes.
 - A trusted child bootstrap which sets PR_SET_PDEATHSIG=SIGKILL,
   PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
-  stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
-  CLOEXEC before reporting READY and waiting on the shared gate.
+  stdin/stdout/stderr to /dev/null, then closes every inherited descriptor
+  except the sealed image and child-status channel before reporting READY and
+  waiting on the shared gate.
 - Deterministic launch context before READY: working directory `/`, umask
   `0077`, core dumps disabled, `RLIMIT_NOFILE` capped at 64 (or a lower
   inherited hard limit), and `RLIMIT_FSIZE` capped at 64 MiB (or a lower
   inherited hard limit). The open-file limit is applied only after stdio setup
-  and inherited descriptors have been marked CLOEXEC.
+  and non-bootstrap inherited descriptors have been closed.
 - Explicit launch vectors only: the parent environment is never inherited.
   argv is bounded to 128 entries / 64 KiB total / 4 KiB per entry. envp is
   bounded to 128 entries / 32 KiB total / 4 KiB per entry, requires unique
@@ -44,8 +45,13 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   workload from creating descendant processes or threads after group commit.
   It also denies unshare, setns, mount, umount2, pivot_root and the tested new
   mount API syscalls (open_tree, move_mount, fsopen, fsconfig, fsmount and
-  mount_setattr). Unknown architecture fails closed. This is a conservative
-  no-descendant and namespace/mount guard, not a complete workload sandbox.
+  mount_setattr). Unknown architecture fails closed.
+- A fail-closed Landlock ABI-4+ ruleset is installed before READY. Runtime
+  directories are read/execute-only, /etc is read-only, /proc/self is
+  read/execute for the sealed memfd exec compatibility path, and /tmp gets
+  only read/write/regular-file creation. TCP bind/connect are denied. The
+  prototype does not provide a private /tmp root, UDP policy or complete
+  filesystem/device/network containment; see CP157.
 - pidfd retention and direct-child reaping via waitid(P_PIDFD), with recorded
   exit status, plus /proc start-time and PID-namespace identity snapshots,
   plus executable inode metadata in the member reference.
@@ -81,7 +87,7 @@ published. This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 17 scenarios:
+The test executable has 18 scenarios:
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
@@ -96,27 +102,30 @@ The test executable has 17 scenarios:
 10. explicit child environment, with no parent-environment inheritance,
     rejected LD_PRELOAD/PYTHONPATH/ZP_TEST_* values, duplicate/invalid keys,
     oversized entries and bounded vector counts;
-11. child inherits the namespace/mount seccomp baseline and receives EACCES
+11. inherited Landlock policy permits required runtime/config and /tmp
+    access while denying a DAC-readable /dev/shm file for read/write and
+    denying TCP bind/connect;
+12. child inherits the namespace/mount seccomp baseline and receives EACCES
     from the tested unshare, setns and mount-family syscalls;
-12. child cannot create descendants through fork, vfork, clone or clone3;
-13. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
+13. child cannot create descendants through fork, vfork, clone or clone3;
+14. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
     file-size and open-FD limits, null stdio and no inherited high-numbered FD;
-14. 32-member limit enforced; a 33rd launch is rejected;
-15. shutdown before release keeps workloads unexecuted;
-16. active-group revocation and generation restart reject stale references;
-17. supervisor death terminates an already-exec'd workload.
+15. 32-member limit enforced; a 33rd launch is rejected;
+16. shutdown before release keeps workloads unexecuted;
+17. active-group revocation and generation restart reject stale references;
+18. supervisor death terminates an already-exec'd workload.
 
-On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 17
-scenarios pass with strict warnings and the full suite also passed ten
-consecutive repeat runs. GCC -fanalyzer emitted no diagnostics and its
-normal-policy binary passed all 17 scenarios. ASan + UBSan with leak
-detection passed 16 applicable scenarios in the CP152 sanitizer-compat
-build; it omits only the process-creation deny entries and dedicated
-no-descendant test because the instrumented worker exits nonzero under that
-filter. A production-style AArch64 object compile passed, and an x86-64
-cross-build compiled with -Werror; the x86 binary was not executed on native
-hardware. Evidence is stored under
-results/cp156-sealed-exec-memfd-20261223/.
+On the era host (Linux 7.0.0-1017-oracle, AArch64, Landlock ABI 8,
+GCC 13.3.0), all 18 scenarios pass with strict warnings and the full suite
+also passed ten consecutive repeat runs. GCC -fanalyzer emitted no
+diagnostics and its normal-policy binary passed all 18 scenarios. ASan +
+UBSan with leak detection passed 17 applicable scenarios in the CP152
+sanitizer-compat build; it omits only the process-creation deny entries and
+dedicated no-descendant test because the instrumented worker exits nonzero
+under that filter. A production-style AArch64 object compile passed, and an
+x86-64 cross-build compiled with -Werror; the x86 binary was not executed on
+native hardware. Evidence is stored under
+results/cp157-landlock-filesystem-policy-20261223/.
 
 Run:
 
@@ -145,10 +154,16 @@ Important limits:
   environment-name allowlist and no parent-environment fallback. It does
   not parse signed app manifests or validate semantic argument meaning.
   The fixed working directory is /; it does not accept a per-app working
-  directory or create namespaces/cgroups. The seccomp policy is not a complete
-  role-specific allowlist or Landlock policy. It denies only the listed
-  process-creation and
-  namespace/mount syscalls and permits the rest of the syscall surface.
+  directory or create namespaces/cgroups. Seccomp denies only the listed
+  process-creation and namespace/mount syscalls and permits the rest of the
+  syscall surface; it is not a complete syscall allowlist.
+- CP157 adds Landlock, but /tmp remains a shared writable scratch area rather
+  than a per-app private root. /proc/self has EXECUTE access for memfd
+  compatibility; TCP bind/connect are denied, but UDP and other network
+  paths are not contained. Landlock's device/metadata and other untested
+  surfaces are not claimed isolated. Production requires a reviewed
+  per-tenant path policy, private scratch roots, a complete network policy,
+  and integration with the production Zero authority.
 - The process that calls fork() must be a dedicated supervisor with no broker
   secrets in its address space. Never call this launcher from the
   secret-bearing Arcum Zero broker.

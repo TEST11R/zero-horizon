@@ -1,3 +1,13 @@
+# Zero-Horizon latest checkpoint — ZH-CP-157
+
+**CP157: VALIDATED for the isolated lifecycle prototype on era (AArch64, Landlock ABI 8).** Before CHILD_READY, the launcher closes inherited descriptors except the sealed executable and child-status channel, then installs a fail-closed Landlock ruleset. Runtime directories are read/execute-only; /etc is read-only; /proc/self receives read/execute for sealed-memfd exec compatibility; /tmp receives read/write/regular-file creation only; TCP bind/connect have no allow rules and return EACCES. A test proves a DAC-readable /dev/shm file cannot be read or written by the child while required runtime and /tmp marker access works.
+
+**Verification:** strict lifecycle suite 18/18 PASS; ten full repeats 10/10 PASS; GCC 13.3.0 -fanalyzer clean and analyzer binary 18/18 PASS; ASan/UBSan 17 applicable scenarios PASS using CP152 compatibility mode; production-style AArch64 object compile PASS; x86-64 cross-build PASS (not executed natively); git diff --check PASS. Evidence: [CP157 history](history/ZH-CP-157-2026-12-23.md), [CP157 engineering note](../docs/CP157-LANDLOCK-LIFECYCLE-POLICY.md), and [CP157 evidence bundle](../integration/zero-process-lifecycle/results/cp157-landlock-filesystem-policy-20261223/).
+
+**Boundary:** /tmp is not per-app private; /proc/self EXECUTE is a memfd compatibility exception; UDP, raw sockets, AF_UNIX and complete filesystem/device containment are not qualified. This is not production BPF/Zero integration; enroll/arm callbacks remain test stubs. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-156
 
 **CP156: VALIDATED for the isolated lifecycle prototype on era (AArch64).** The launcher validates a non-set-ID ELF64 source, caps it at 128 MiB, copies it to an MFD_EXEC memfd, verifies the source stat tuple before and after copying, applies F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_EXEC | F_SEAL_SEAL, reads the seal set back and confirms pwrite is denied. The held workload executes the sealed snapshot via execveat(AT_EMPTY_PATH). Regression tests mutate the original source inode in place and replace its pathname after snapshot creation; the child still executes the pre-mutation image. A sparse oversized ELF is rejected with EFBIG before fork.

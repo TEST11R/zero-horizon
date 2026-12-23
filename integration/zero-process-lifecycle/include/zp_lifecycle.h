@@ -93,10 +93,15 @@ int zp_group_init(struct zp_group *group, uint64_t generation);
  * cryptographic approval or measured-exec digest.
  *
  * Child startup is performed by this module: it sets a parent-death signal,
- * PR_SET_NO_NEW_PRIVS, sanitizes stdio, marks inherited descriptors
- * CLOEXEC, reports READY, waits on the shared group gate, then execveat()s
- * the sealed executable descriptor. Symlinks and set-ID executables are
- * rejected. argv/envp must remain valid in the child after fork.
+ * PR_SET_NO_NEW_PRIVS, sanitizes stdio, closes every inherited descriptor
+ * except the sealed image and child-status channel, applies bounded resource
+ * limits and a fail-closed Landlock ABI-4+ filesystem/TCP policy, reports
+ * READY, waits on the shared group gate, then execveat()s the sealed image.
+ * The prototype grants read/execute to runtime directories, read-only /etc,
+ * read/execute on /proc/self for memfd exec compatibility, and limited
+ * read/write/regular-file creation under /tmp; TCP bind/connect are denied.
+ * /tmp is not a private app root and UDP is not restricted. Symlinks and
+ * set-ID executables are rejected. argv/envp must remain valid after fork.
  *
  * Both vectors are mandatory and explicitly supplied; the parent
  * environment is never inherited. argv is capped at 128 entries / 64 KiB

@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP156. CP130–CP145 establish
+The integrated Zero Horizon branch is at CP157. CP130–CP145 establish
 signed recovery capabilities, secret-memory custody, fork-child secret
 unmapping, authority anti-replay, lease lifecycle invalidation and
 recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
@@ -23,7 +23,12 @@ build and production-style AArch64 object compile pass. ASan/UBSan passes
 15 applicable scenarios in the CP152 compatibility build without the
 no-descendant filter/test because the instrumented worker exits nonzero
 under that filter. CP151–CP156 are prototype-only: no production BPF/Zero
-policy changed and enroll/arm callbacks remain stubs. See
+policy changed and enroll/arm callbacks remain stubs. CP156 adds sealed
+memfd snapshots; CP157 adds bounded Landlock filesystem/TCP restrictions to
+the same isolated launcher, with 18 strict scenarios and ten repeats passing.
+This remains prototype-only: /tmp is shared scratch, /proc/self EXECUTE is a
+memfd compatibility exception, and UDP/device/full-host policy is not proven.
+See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
 `docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
@@ -33,16 +38,18 @@ policy changed and enroll/arm callbacks remain stubs. See
 `docs/CP153-EXPLICIT-BOUNDED-CHILD-ENVIRONMENT.md`,
 `docs/CP154-DEFAULT-LAUNCH-CONTEXT.md`,
 `docs/CP156-SEALED-EXECUTABLE-SNAPSHOT.md`,
+`docs/CP157-LANDLOCK-LIFECYCLE-POLICY.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP156
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP157
 evidence bundles.
 
 CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware
-sign-off. CP150–CP154 and CP156 cross-compile x86 test binaries but do not execute
-them on native x86. CP151–CP156 are userspace prototype policies, not
-kernel-owned group admission or full sandboxing. CP156's sealed memfd snapshot
-prevents post-copy byte mutation but does not authenticate the source or
-replace the production signed-manifest/measured-exec path. These remain scoped
+sign-off. CP150–CP154 and CP156–CP157 cross-compile x86 test binaries but do not execute
+them on native x86. CP151–CP157 are userspace prototype policies, not
+kernel-owned group admission or full sandboxing. CP156's sealed memfd snapshot prevents post-copy byte mutation but does not
+authenticate the source or replace the production signed-manifest/measured-exec
+path. CP157's Landlock scope is host-specific and does not provide a private
+per-app root, UDP restriction or complete device/network policy. These remain scoped
 software checkpoints, not a production release gate. ZH-013, ZH-015 and
 overall Zero Horizon remain PARTIAL.
 
