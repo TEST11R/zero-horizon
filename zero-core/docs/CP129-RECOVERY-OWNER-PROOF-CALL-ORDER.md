@@ -38,3 +38,12 @@ verification against arbitrary in-process C callers that may lie about the
 integer argument. Production authority remains the broker's current signed
 supervisor lease check. No host/provider anti-rollback or hardware guarantee
 is implied.
+
+ 
+## CP130 follow-on status
+
+CP130 supersedes the caller-asserted integer API with the signed-lease
+capability contract. See CP130-LEASE-PROOF-CAPABILITY.md for the
+implementation, secret-memory custody, later negative controls, verification
+and remaining trust boundaries. CP129 remains the historical checkpoint
+describing the call-order guard before that API hardening.

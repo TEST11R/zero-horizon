@@ -3,6 +3,7 @@
 #include "supervisor_lease.h"
 #include "owner_key_lease.h"
 #include "seal_recovery.h"
+#include "secretmem_layout.h"
 #include "exec_manifest.h"
 #include "measured_exec.h"
 
@@ -26,6 +27,15 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+#define ARCUM_SECRET_CHANNEL_OFFSET 256u
+#define ARCUM_SECRET_CAPABILITY_KEY_OFFSET \
+    (ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel))
+#define ARCUM_SECRET_CAPABILITY_KEY_BYTES 32u
+#define ARCUM_SECRET_CAPABILITY_KEY_END \
+    (ARCUM_SECRET_CAPABILITY_KEY_OFFSET + ARCUM_SECRET_CAPABILITY_KEY_BYTES)
+_Static_assert(ARCUM_SECRET_CAPABILITY_KEY_END <= 4096u,
+               "broker capability key must fit inside the secretmem page");
 
 #ifndef SYS_close_range
 #define SYS_close_range 436
@@ -286,22 +296,18 @@ static void wipe_secret(void) {
     g_key_held = 0;
 }
 
-/* A channel is stored at g_secret + 256. Expiry/LOCK must wipe the DEK and
- * ephemeral key material without destroying the channel before its reply is
- * authenticated and sent. The channel itself is cleared at connection close. */
+/* The channel and process capability MAC key survive a normal LOCK/expiry
+ * wipe. The DEK, ephemeral key and transient bytes do not. Full process
+ * teardown still calls wipe_secret() and clears the entire secretmem page. */
 static void wipe_held_key_preserve_channel(void) {
-    const size_t channel_offset = 256u;
-    const size_t channel_end = channel_offset + sizeof(struct arcum_channel);
-    if (g_secret) {
-        if (g_secret_len < channel_end) {
-            /* Fail closed if the secretmem layout ever shrinks unexpectedly. */
-            explicit_bzero(g_secret, g_secret_len);
-        } else {
-            explicit_bzero(g_secret, channel_offset);
-            if (channel_end < g_secret_len)
-                explicit_bzero(g_secret + channel_end,
-                               g_secret_len - channel_end);
-        }
+    if (g_secret &&
+        (g_secret_len < ARCUM_SECRET_CAPABILITY_KEY_END ||
+         arcum_secretmem_wipe_except_two(g_secret, g_secret_len,
+             ARCUM_SECRET_CHANNEL_OFFSET, sizeof(struct arcum_channel),
+             ARCUM_SECRET_CAPABILITY_KEY_OFFSET,
+             ARCUM_SECRET_CAPABILITY_KEY_BYTES) != 0)) {
+        /* Any layout ambiguity wipes the whole mapping and fails closed. */
+        explicit_bzero(g_secret, g_secret_len);
     }
     g_key_held = 0;
 }
@@ -931,7 +937,10 @@ static int production_recovery_prepare(void) {
     /* The lease verifier's in-process replay window starts from the last
      * durable generation. This prevents an older owner lease being accepted
      * merely because the broker process restarted. */
-    g_supervisor_authority.highest_generation = status.generation;
+    if (arcum_supervisor_authority_restore_generation(
+            &g_supervisor_authority, status.generation) != 0)
+        arcum_die("cannot authenticate restored supervisor generation floor: %s",
+                  strerror(errno));
     fprintf(stderr,
             "arcum-broker: recovery journal state=%u generation=%llu sequence=%llu; session generation=%llu%s\n",
             status.state, (unsigned long long)status.generation,
@@ -1032,6 +1041,35 @@ static int broker_guardian_send_ready(int sock, uint64_t identity) {
     return n == (ssize_t)sizeof ready ? 0 : -1;
 }
 
+/* Child-only unmapping of inherited broker secret pages. These are MAP_SHARED
+ * secretmem pages: never cleanse them in a fork child, because that would erase
+ * the parent's still-live keys. Unmapping affects only this child's address
+ * space. The same helper is used by Guardian exec children and test workload
+ * children that deliberately remain alive without the broker's secrets. */
+static int broker_drop_inherited_secret_mappings(void) {
+    if (g_secret) {
+        if (munmap(g_secret, g_secret_len) != 0) return -1;
+        g_secret = NULL;
+    }
+    if (g_broker_id.private_page && g_broker_id.page_len) {
+        if (munmap(g_broker_id.private_page,
+                   g_broker_id.page_len) != 0)
+            return -1;
+        g_broker_id.private_page = NULL;
+        g_broker_id.page_len = 0;
+    }
+#ifdef ARCUM_TEST_HOOKS
+    if (g_auth_identity.private_page && g_auth_identity.page_len) {
+        if (munmap(g_auth_identity.private_page,
+                   g_auth_identity.page_len) != 0)
+            return -1;
+        g_auth_identity.private_page = NULL;
+        g_auth_identity.page_len = 0;
+    }
+#endif
+    return 0;
+}
+
 /* Same executable, distinct exec entrypoint. The child closes every inherited
  * descriptor except its one authenticated broker-control socket. */
 static pid_t broker_guardian_launch(int *socket_out, uint64_t *identity_out) {
@@ -1054,6 +1092,7 @@ static pid_t broker_guardian_launch(int *socket_out, uint64_t *identity_out) {
     }
     if (child == 0) {
         close(sockets[0]);
+        if (broker_drop_inherited_secret_mappings() != 0) _exit(125);
         if (sockets[1] != 3) {
             if (dup3(sockets[1], 3, 0) < 0) _exit(121);
             close(sockets[1]);
@@ -1307,10 +1346,17 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
         return -1;
     }
     if (g_recovery_owner_proof_required) {
-        if (!ch->supervisor_lease_verified ||
+        struct arcum_supervisor_lease_capability recovery_capability = {{0}};
+        int capability_issued = arcum_supervisor_lease_capability_issue(
+            &g_supervisor_authority, ch->supervisor_pid_tgid,
+            ch->supervisor_generation, &recovery_capability);
+        int recovery_completed = capability_issued == 0 ?
             arcum_seal_recovery_complete(g_runtime,
-                g_recovery_previous_generation, 1) != 0) {
-            fprintf(stderr, "arcum-broker: owner proof could not close interrupted recovery generation %llu: %s\n",
+                g_recovery_previous_generation, &g_supervisor_authority,
+                ch->supervisor_pid_tgid, &recovery_capability) : -1;
+        arcum_supervisor_lease_capability_clear(&recovery_capability);
+        if (capability_issued != 0 || recovery_completed != 0) {
+            fprintf(stderr, "arcum-broker: owner proof capability could not close interrupted recovery generation %llu: %s\n",
                     (unsigned long long)g_recovery_previous_generation,
                     strerror(errno));
             return -1;
@@ -1437,7 +1483,8 @@ static void serve_production(int cfd) {
         arcum_cleanse(owner, sizeof owner);
         return;
     }
-    struct arcum_channel *ch = (struct arcum_channel *)(g_secret + 256);
+    struct arcum_channel *ch = (struct arcum_channel *)(
+        g_secret + ARCUM_SECRET_CHANNEL_OFFSET);
     if (g_supervisor_authority.highest_generation == UINT64_MAX) {
         arcum_cleanse(owner, sizeof owner);
         return;
@@ -1474,6 +1521,7 @@ static void serve_production(int cfd) {
         if (workload < 0)
             halt_now(cfd, "e2e-protected-workload-fork");
         if (workload == 0) {
+            if (broker_drop_inherited_secret_mappings() != 0) _exit(125);
             for (;;) pause();
             _exit(0);
         }
@@ -1721,6 +1769,13 @@ static int daemon_main(void) {
     explicit_bzero(g_secret, g_secret_len);
     mlock(g_secret, g_secret_len);
     madvise(g_secret, g_secret_len, MADV_DONTDUMP);
+    /* Keep the proof-capability MAC key in the same secretmem mapping as the
+     * DEK/channel state, at a reserved slot before the channel object. */
+    if (g_secret_len < ARCUM_SECRET_CAPABILITY_KEY_END ||
+        arcum_supervisor_lease_capability_bind_secretmem(
+            g_secret + ARCUM_SECRET_CAPABILITY_KEY_OFFSET) != 0)
+        arcum_die("cannot bind supervisor recovery capability key to secretmem: %s",
+                  strerror(errno));
 
     prctl(PR_SET_DUMPABLE, 0);
     struct rlimit rl = {.rlim_cur = 0, .rlim_max = 0};
@@ -1749,7 +1804,9 @@ static int daemon_main(void) {
      * the listener. A corrupt/interrupted journal must never expose a broker
      * socket before its owner-proof recovery gate is established. */
     if (strcmp(g_profile, "production") == 0) {
-        arcum_supervisor_authority_init(&g_supervisor_authority);
+        if (arcum_supervisor_authority_init(&g_supervisor_authority) != 0)
+            arcum_die("cannot initialize authenticated supervisor authority: %s",
+                      strerror(errno));
         arcum_owner_key_lease_init(&g_owner_key_lease);
         if (production_recovery_prepare() != 0)
             arcum_die("production recovery journal preparation failed: %s",

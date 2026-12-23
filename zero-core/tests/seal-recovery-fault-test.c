@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "seal_recovery.h"
+#include "lease-capability-fixture.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -121,10 +122,10 @@ int main(void) {
           status.state == ARCUM_RECOVERY_PREPARING &&
           status.generation == 11 && status.sequence == 1,
           "ambiguous first record remains visible after directory fsync error");
-    CHECK(arcum_seal_recovery_complete(directory_sync_dir, 11, 0) == -1 &&
+    CHECK(arcum_seal_recovery_complete(directory_sync_dir, 11, NULL, 0, NULL) == -1 &&
           errno == EACCES,
           "directory-fsync uncertainty still requires fresh owner proof");
-    CHECK(arcum_seal_recovery_complete(directory_sync_dir, 11, 1) == 0,
+    CHECK(test_seal_recovery_complete_with_owner_lease(directory_sync_dir, 11) == 0,
           "verified fresh owner proof closes ambiguous PREPARING generation");
     CHECK(arcum_seal_recovery_begin(directory_sync_dir, 12) == 0 &&
           arcum_seal_recovery_mark_arming(directory_sync_dir, 12) == 0 &&
@@ -194,7 +195,7 @@ int main(void) {
           "cleanup first-record directory-sync crash fixture");
 
     errno = 0;
-    CHECK(arcum_seal_recovery_complete(crash_dir, 7, 0) == -1 && errno == EACCES,
+    CHECK(arcum_seal_recovery_complete(crash_dir, 7, NULL, 0, NULL) == -1 && errno == EACCES,
           "restart cannot mark recovery complete without verified owner proof");
     CHECK(remove_journal_dir(crash_dir) == 0,
           "cleanup process-crash journal directory");

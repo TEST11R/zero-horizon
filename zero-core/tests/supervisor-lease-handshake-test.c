@@ -1,6 +1,7 @@
 #include "arcum.h"
 #include "supervisor_lease.h"
 #include "seal_recovery.h"
+#include "lease-capability-fixture.h"
 
 #include <pthread.h>
 #include <stdlib.h>
@@ -186,6 +187,7 @@ static int run_persisted_generation_floor_restart(
     int rc = -1;
     struct arcum_seal_recovery_status status;
     struct arcum_supervisor_authority restarted;
+    struct arcum_supervisor_lease_capability capability = {{0}};
     /* Previous broker committed ARMED generation 1. */
     if (arcum_seal_recovery_begin(runtime, 1) != 0 ||
         arcum_seal_recovery_mark_arming(runtime, 1) != 0 ||
@@ -195,8 +197,10 @@ static int run_persisted_generation_floor_restart(
         goto out;
     /* Exact production restart rule: restore the lease replay floor from
      * the durable journal before accepting any new handshake. */
-    arcum_supervisor_authority_init(&restarted);
-    restarted.highest_generation = status.generation;
+    if (arcum_supervisor_authority_init(&restarted) != 0 ||
+        arcum_supervisor_authority_restore_generation(
+            &restarted, status.generation) != 0)
+        goto out;
     /* The previous owner's signature is still cryptographically valid, but
      * a generation-1 lease must not survive the broker process restart. */
     if (run_exchange(owner_priv, owner_pub, broker_priv, broker_pub,
@@ -211,10 +215,46 @@ static int run_persisted_generation_floor_restart(
         goto out;
     /* Only after the verified generation-2 lease may recovery close the old
      * generation and prepare/arm the next durable journal generation. */
-    if (arcum_seal_recovery_complete(runtime, 1, 0) != -1 ||
+    uint64_t subject = restarted.current.subject_pid_tgid;
+    if (arcum_seal_recovery_complete(runtime, 1, NULL, 0, NULL) != -1 ||
         errno != EACCES ||
-        arcum_seal_recovery_complete(runtime, 1, 1) != 0 ||
-        arcum_seal_recovery_begin(runtime, 2) != 0 ||
+        arcum_supervisor_lease_capability_issue(&restarted, subject, 2,
+                                                &capability) != 0 ||
+        arcum_supervisor_lease_capability_check(&capability, &restarted,
+                                                subject, 2) != 0)
+        goto out;
+    struct arcum_supervisor_authority forged = restarted;
+    forged.current.proof_digest[0] ^= 1;
+    struct arcum_supervisor_lease_capability forged_capability = {{0}};
+    int forged_issue_rc = arcum_supervisor_lease_capability_issue(
+        &forged, subject, 2, &forged_capability);
+    arcum_supervisor_lease_capability_clear(&forged_capability);
+    struct arcum_supervisor_lease_capability tampered = capability;
+    tampered.opaque[64] ^= 0x80;
+    struct arcum_supervisor_lease_capability expired = {{0}};
+    uint64_t saved_expiry = restarted.current.expires_at_ns;
+    restarted.current.expires_at_ns = 1;
+    int expired_issue_rc = arcum_supervisor_lease_capability_issue(
+        &restarted, subject, 2, &expired);
+    restarted.current.expires_at_ns = saved_expiry;
+    arcum_supervisor_lease_capability_clear(&expired);
+    if (forged_issue_rc == 0 || expired_issue_rc == 0 ||
+        arcum_supervisor_lease_capability_check(&tampered, &restarted,
+                                                subject, 2) != -1 ||
+        arcum_supervisor_lease_capability_check(&capability, &restarted,
+                                                subject + 1, 2) != -1 ||
+        arcum_supervisor_lease_capability_check(&capability, &restarted,
+                                                subject, 1) != -1 ||
+        arcum_seal_recovery_complete(runtime, 1, &restarted, subject,
+                                     &capability) != 0 ||
+        arcum_supervisor_lease_revoke(&restarted, subject, 2) != 0 ||
+        arcum_supervisor_lease_capability_check(&capability, &restarted,
+                                                subject, 2) != -1) {
+        arcum_supervisor_lease_capability_clear(&capability);
+        goto out;
+    }
+    arcum_supervisor_lease_capability_clear(&capability);
+    if (arcum_seal_recovery_begin(runtime, 2) != 0 ||
         arcum_seal_recovery_mark_arming(runtime, 2) != 0 ||
         arcum_seal_recovery_mark_armed(runtime, 2) != 0 ||
         arcum_seal_recovery_read(runtime, &status) != 0 ||
@@ -222,6 +262,7 @@ static int run_persisted_generation_floor_restart(
         goto out;
     rc = 0;
 out:
+    arcum_supervisor_lease_capability_clear(&capability);
     if (unlink(journal) != 0 && errno != ENOENT) rc = -1;
     if (rmdir(runtime) != 0) rc = -1;
     return rc;
@@ -244,14 +285,16 @@ static int run_recovered_generation_floor_restart(
     if (arcum_seal_recovery_begin(runtime, 1) != 0 ||
         arcum_seal_recovery_mark_arming(runtime, 1) != 0 ||
         arcum_seal_recovery_mark_armed(runtime, 1) != 0 ||
-        arcum_seal_recovery_complete(runtime, 1, 1) != 0 ||
+        test_seal_recovery_complete_with_owner_lease(runtime, 1) != 0 ||
         arcum_seal_recovery_read(runtime, &status) != 0 ||
         status.state != ARCUM_RECOVERY_RECOVERED || status.generation != 1)
         goto out;
     /* production_recovery_prepare() sees RECOVERED, persists PREPARING for
      * generation 2, and seeds the in-memory lease replay floor from gen 1. */
-    arcum_supervisor_authority_init(&restarted);
-    restarted.highest_generation = status.generation;
+    if (arcum_supervisor_authority_init(&restarted) != 0 ||
+        arcum_supervisor_authority_restore_generation(
+            &restarted, status.generation) != 0)
+        goto out;
     if (restarted.highest_generation != 1 ||
         arcum_seal_recovery_begin(runtime, 2) != 0 ||
         arcum_seal_recovery_read(runtime, &status) != 0 ||
@@ -288,7 +331,8 @@ int main(void) {
     char measurement[65];
     memset(measurement,'a',64);measurement[64]=0;
     struct arcum_supervisor_authority authority;
-    arcum_supervisor_authority_init(&authority);
+    CHECK(arcum_supervisor_authority_init(&authority) == 0,
+          "initialize authenticated supervisor authority");
     uint8_t handshake_hash[32], bad_signature[64];
     memset(handshake_hash, 0x5a, sizeof handshake_hash);
     uint64_t test_subject=((uint64_t)(uint32_t)getpid()<<32)|(uint32_t)getpid();

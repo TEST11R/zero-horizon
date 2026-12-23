@@ -109,10 +109,15 @@ int arcum_seal_recovery_mark_armed(const char*runtime,uint64_t gen){
     int rc=append_locked(&h,ARCUM_RECOVERY_ARMED,gen);close_handle(&h);return rc;
 }
 int arcum_seal_recovery_complete(const char*runtime,uint64_t gen,
-                                 int owner_proof_verified){
-    /* This is an integration assertion, not crypto verification. Production
-     * must pass 1 only after the current signed lease has been checked. */
-    if(owner_proof_verified!=1){errno=EACCES;return -1;}
+    const struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid,
+    const struct arcum_supervisor_lease_capability *capability){
+    if(gen==UINT64_MAX || !authority || !subject_pid_tgid || !capability ||
+       arcum_supervisor_lease_capability_check(capability, authority,
+           subject_pid_tgid, gen + 1) != 0){
+        errno=EACCES;
+        return -1;
+    }
     struct rec_handle h;if(open_journal(runtime,&h)!=0)return -1;
     int rc=append_locked(&h,ARCUM_RECOVERY_RECOVERED,gen);close_handle(&h);return rc;
 }

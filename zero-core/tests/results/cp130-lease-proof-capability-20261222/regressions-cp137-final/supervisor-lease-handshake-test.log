@@ -1,0 +1,7 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+bin/arcum-supervisor-lease-handshake-test
+PASS broker restart restores durable recovery generation before session lease verification; stale generation 1 denied and fresh generation 2 accepted
+PASS restart from RECOVERED generation 1 prepares generation 2, denies stale generation 1 lease and accepts fresh generation 2 proof
+PASS supervisor lease proof slow-trickle is bounded by the original absolute handshake deadline
+PASS supervisor lease handshake: signed TTL, exact principal, deadline boundary, replay denial, channel-close revocation and higher-generation reconnect
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

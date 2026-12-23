@@ -1446,3 +1446,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the named call-order invariant and explicit API trust boundary.
 - **Does not prove:** formal verification of all native C call paths, protection from malicious in-process code, host/provider anti-rollback or hardware trust.
 - **Evidence:** zero-core/tests/results/cp129-recovery-owner-proof-completion-call-order-20261222/.
+
+
+## ZH-T113 — CP130–CP137 signed-lease recovery capability and secret-memory custody (2026-12-23)
+
+- **Target:** eliminate caller-asserted integer recovery proof and bind RECOVERED journal completion to a current signed supervisor lease.
+- **Method:** issue a 96-byte process-MAC capability bound to subject PID/TGID, generation, lease expiry and signed proof digest; validate it in the recovery journal; store the process MAC key in broker memfd_secret before the listener; protect mutable lease-authority state with a process MAC; preserve only authenticated channel/key slots across ordinary LOCK wipe; fully erase on teardown; unmap inherited broker secret/identity memory in Guardian fork children; statically bound the secret-memory page layout.
+- **Observed:** make -j2 all, make test-portable, and python3 scripts/check-bpf-command-custody.py all pass through CP137 on AArch64 era. Focused ASan+UBSan logs pass for lease handshake, supervisor lease, seal recovery, recovery fault handling and secret-memory layout. The wider recorded regression bundle also includes broker/owner auth, nonce crash recovery, native lifecycle, Mini Horizon CI and recovered-client-process tests.
+- **Verdict:** PASS for CP130–CP137 software implementation and the recorded native test/source-custody scope.
+- **Does not prove:** native KVM/Firecracker/jailer, TPM-backed anti-rollback, physical power/controller-cache durability, provider snapshot rollback, compromised-kernel or arbitrary malicious in-process resistance, external independent kernel/LSM/BPF review, production SSDB/Auth/AMF/ANP integration, Terminal V4 pilot or release operations.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/; contract zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md.

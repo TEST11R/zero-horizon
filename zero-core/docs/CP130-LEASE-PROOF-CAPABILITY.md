@@ -1,0 +1,87 @@
+# CP130–CP137 — authenticated recovery capability and secret-memory custody
+
+## Scope
+
+This implementation replaces the caller-asserted integer proof argument on
+`arcum_seal_recovery_complete()` with a 96-byte process-MAC-authenticated
+supervisor-lease capability. The recovery journal validates the capability
+against the current authority, exact subject PID/TGID, generation, lease
+expiry and signed lease digest before it writes RECOVERED. The broker mints
+the capability only after the current signed supervisor lease and exact
+next-generation conditions are met, and clears the temporary copy after use.
+
+The capability MAC key is generated into a reserved slot in the broker's
+`memfd_secret` mapping before the listener is created. Ordinary LOCK/expiry
+wipes preserve only the active authenticated channel and this process key;
+full teardown erases the whole secret mapping. Guardian fork children unmap
+the inherited secret and identity mappings before exec so they do not retain
+the broker's key material.
+
+The supervisor authority's public fields are protected by a process MAC.
+Generation-floor restoration validates the existing authority state and
+cannot lower the floor. The secret-memory range helper validates both
+preserved ranges, rejects overlap/out-of-bounds before wiping, and preserves
+only the explicitly selected bytes.
+
+## Incremental checkpoint outcomes
+
+- **CP130:** recovery completion requires a MAC-checked capability derived
+  from the live signed supervisor lease; the MAC key is bound to broker
+  `memfd_secret` before listener creation.
+- **CP131:** authority field tampering is detected; generation restoration
+  is authenticated and monotonic.
+- **CP132:** ordinary LOCK/expiry teardown preserves the capability MAC key,
+  while full secret-memory teardown erases it.
+- **CP133:** two-range secret-memory wipe validates all bounds/overlap before
+  writing and preserves only channel state plus the capability key.
+- **CP134:** a capability remains valid across the actual ordinary secret
+  memory wipe and is still tied to the live lease.
+- **CP135:** Guardian fork child unmaps inherited broker secret-memory and
+  identity pages before exec; parent key pages remain intact.
+- **CP136:** compile-time layout checks keep channel/key slots within the
+  4096-byte secret-memory page.
+- **CP137:** tampered public generation-floor state and attempted floor
+  rollback are rejected.
+
+## Verification on era
+
+On the connected AArch64 Oracle Linux 7.0.0-1017 host:
+
+- `make -j2 all` — PASS.
+- `make test-portable` — PASS.
+- `python3 scripts/check-bpf-command-custody.py` — PASS through CP137.
+- Focused ASan+UBSan logs — PASS for supervisor lease, seal recovery,
+  recovery fault handling, lease handshake and secret-memory layout.
+- The recorded regression bundle also retains successful broker/owner
+  authentication, nonce crash-recovery, native lifecycle, recovered-client
+  process and Mini Horizon CI logs.
+
+Evidence root:
+`zero-core/tests/results/cp130-lease-proof-capability-20261222/`.
+The final source-custody and portable logs are in
+`regressions-cp137-final/`; focused sanitizer logs are in
+`sanitizers-cp137/`.
+
+## Security boundary
+
+The capability prevents callers from satisfying recovery with an arbitrary
+integer and detects forged/tampered capability bytes, mismatched subjects or
+generations, stale/expired/revoked leases, and public authority-field
+mutation under the process-MAC key. It is not a C-language unforgeable
+object against arbitrary malicious code already executing in the broker
+address space. The trust boundary still depends on keeping the MAC key in
+secret memory, controlling the minting call path, and validating the live
+lease. It does not establish protection from a compromised kernel, privileged
+host-root memory inspection outside the qualified boundary, provider
+snapshots, physical power-loss, or rollback of the cloud VM image.
+
+## Project verdict
+
+CP130–CP137 are VALIDATED for the listed software, native test, build and
+source-custody scope. They do not close ZH-015 or mark Arcum Zero / Zero
+Horizon production-complete. Native KVM/Firecracker/jailer, TPM-backed
+anti-rollback, physical power/controller-cache tests, provider snapshot
+rollback, independent kernel/LSM/BPF review, canonical production Auth/AMF/
+SSDB/ANP integration, protected Mini Horizon production composition,
+Terminal V4 end-to-end pilot, and signed release/update/rollback/operations
+remain separate acceptance gates.

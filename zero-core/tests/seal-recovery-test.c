@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "seal_recovery.h"
+#include "lease-capability-fixture.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -127,7 +128,7 @@ static int concurrent_generation_transition_test(void) {
     if (arcum_seal_recovery_begin(dir, 1) != 0 ||
         arcum_seal_recovery_mark_arming(dir, 1) != 0 ||
         arcum_seal_recovery_mark_armed(dir, 1) != 0 ||
-        arcum_seal_recovery_complete(dir, 1, 1) != 0 ||
+        test_seal_recovery_complete_with_owner_lease(dir, 1) != 0 ||
         pipe(gate) != 0 || pipe(results) != 0) {
         (void)remove_test_journal_dir(dir);
         return -1;
@@ -209,8 +210,8 @@ int main(void){
     CHECK(arcum_seal_recovery_mark_arming(dir,1)==0,"mark arming");
     CHECK(arcum_seal_recovery_mark_armed(dir,1)==0,"mark armed");
     CHECK(arcum_seal_recovery_read(dir,&s)==0&&s.state==ARCUM_RECOVERY_ARMED&&s.generation==1&&s.sequence==3,"armed state persists");
-    CHECK(arcum_seal_recovery_complete(dir,1,0)==-1&&errno==EACCES,"completion requires owner proof gate");
-    CHECK(arcum_seal_recovery_complete(dir,1,1)==0,"complete after verified owner proof");
+    CHECK(arcum_seal_recovery_complete(dir,1,NULL,0,NULL)==-1&&errno==EACCES,"completion requires owner proof gate");
+    CHECK(test_seal_recovery_complete_with_owner_lease(dir,1)==0,"complete after verified owner proof");
     CHECK(arcum_seal_recovery_begin(dir,1)==-1,"generation replay denied");
     CHECK(arcum_seal_recovery_begin(dir,2)==0,"new generation begins after recovery");
     CHECK(arcum_seal_recovery_mark_armed(dir,2)==-1,"invalid skipped transition denied");
@@ -227,7 +228,7 @@ int main(void){
     CHECK(arcum_seal_recovery_read(dir,&s)==0 &&
           s.state==ARCUM_RECOVERY_GUARDIAN_LOST && s.generation==2 &&
           s.sequence==8,"terminal Guardian-loss record persists");
-    CHECK(arcum_seal_recovery_complete(dir,2,1)==0,
+    CHECK(test_seal_recovery_complete_with_owner_lease(dir,2)==0,
           "fresh owner proof closes terminal Guardian-loss generation");
     CHECK(arcum_seal_recovery_begin(dir,3)==0,
           "new generation starts after Guardian-loss proof");
@@ -242,7 +243,7 @@ int main(void){
     CHECK(arcum_seal_recovery_begin(sequence_dir,1)==0,"sequence gen1 preparing");
     CHECK(arcum_seal_recovery_mark_arming(sequence_dir,1)==0,"sequence gen1 arming");
     CHECK(arcum_seal_recovery_mark_armed(sequence_dir,1)==0,"sequence gen1 armed");
-    CHECK(arcum_seal_recovery_complete(sequence_dir,1,1)==0,"sequence gen1 recovered");
+    CHECK(test_seal_recovery_complete_with_owner_lease(sequence_dir,1)==0,"sequence gen1 recovered");
     CHECK(arcum_seal_recovery_begin(sequence_dir,2)==0,"sequence gen2 preparing");
     CHECK(arcum_seal_recovery_mark_arming(sequence_dir,2)==0,"sequence gen2 arming");
     CHECK(arcum_seal_recovery_mark_armed(sequence_dir,2)==0,"sequence gen2 armed");

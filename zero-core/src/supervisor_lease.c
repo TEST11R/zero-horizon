@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <stdatomic.h>
+#include <sched.h>
 
 static int monotonic_deadline(uint64_t *out) {
     struct timespec ts;
@@ -25,8 +27,239 @@ static int monotonic_deadline(uint64_t *out) {
     return 0;
 }
 
-void arcum_supervisor_authority_init(struct arcum_supervisor_authority *authority) {
-    if (authority) memset(authority, 0, sizeof *authority);
+static int lease_authority_state_seal(
+    struct arcum_supervisor_authority *authority);
+static int lease_authority_state_check(
+    const struct arcum_supervisor_authority *authority);
+
+int arcum_supervisor_authority_init(struct arcum_supervisor_authority *authority) {
+    if (!authority) { errno = EINVAL; return -1; }
+    memset(authority, 0, sizeof *authority);
+    return lease_authority_state_seal(authority);
+}
+
+int arcum_supervisor_authority_restore_generation(
+    struct arcum_supervisor_authority *authority, uint64_t generation) {
+    if (!authority || lease_authority_state_check(authority) != 0 ||
+        authority->current.active ||
+        generation < authority->highest_generation) {
+        errno = EACCES;
+        return -1;
+    }
+    authority->highest_generation = generation;
+    return lease_authority_state_seal(authority);
+}
+
+
+#define LEASE_CAP_DATA_BYTES 64u
+#define LEASE_CAP_MAC_BYTES 32u
+#define LEASE_CAP_INFO "arcum-zero-recovery-capability-v1"
+#define LEASE_AUTHORITY_INFO "arcum-zero-supervisor-authority-state-v1"
+#define LEASE_AUTHORITY_DATA_BYTES 65u
+
+static uint8_t lease_capability_fallback_key[32];
+static uint8_t *lease_capability_process_key = lease_capability_fallback_key;
+static atomic_int lease_capability_key_state = ATOMIC_VAR_INIT(0);
+
+/* State 0=uninitialized, 1=initializing, 2=ready, -1=permanent failure. */
+static int lease_capability_key_get(void) {
+    int state = atomic_load_explicit(&lease_capability_key_state,
+                                     memory_order_acquire);
+    if (state == 2) return arcum_crypto_init();
+    if (state < 0) { errno = EIO; return -1; }
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &lease_capability_key_state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        if (arcum_random(lease_capability_fallback_key,
+                         sizeof lease_capability_fallback_key) == 0) {
+            lease_capability_process_key = lease_capability_fallback_key;
+            atomic_store_explicit(&lease_capability_key_state, 2,
+                                  memory_order_release);
+            return arcum_crypto_init();
+        }
+        arcum_cleanse(lease_capability_fallback_key,
+                      sizeof lease_capability_fallback_key);
+        atomic_store_explicit(&lease_capability_key_state, -1,
+                              memory_order_release);
+        errno = EIO;
+        return -1;
+    }
+    do {
+        sched_yield();
+        state = atomic_load_explicit(&lease_capability_key_state,
+                                     memory_order_acquire);
+    } while (state == 1);
+    if (state != 2) { errno = EIO; return -1; }
+    return arcum_crypto_init();
+}
+
+static uint64_t lease_cap_read_u64(const uint8_t *p) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; i++)
+        value = (value << 8) | p[i];
+    return value;
+}
+
+static void lease_cap_write_u64(uint8_t *p, uint64_t value) {
+    for (unsigned i = 0; i < 8; i++)
+        p[7u - i] = (uint8_t)(value >> (i * 8u));
+}
+
+int arcum_supervisor_lease_capability_bind_secretmem(uint8_t key_storage[32]) {
+    if (!key_storage) { errno = EINVAL; return -1; }
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &lease_capability_key_state, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        while (expected == 1) {
+            sched_yield();
+            expected = atomic_load_explicit(&lease_capability_key_state,
+                                            memory_order_acquire);
+        }
+        if (expected == 2 && lease_capability_process_key == key_storage)
+            return 0;
+        errno = EALREADY;
+        return -1;
+    }
+    arcum_cleanse(lease_capability_fallback_key,
+                  sizeof lease_capability_fallback_key);
+    if (arcum_random(key_storage, 32) != 0) {
+        arcum_cleanse(key_storage, 32);
+        atomic_store_explicit(&lease_capability_key_state, -1,
+                              memory_order_release);
+        errno = EIO;
+        return -1;
+    }
+    lease_capability_process_key = key_storage;
+    atomic_store_explicit(&lease_capability_key_state, 2,
+                          memory_order_release);
+    return 0;
+}
+
+static int lease_cap_constant_equal(const uint8_t *a, const uint8_t *b,
+                                    size_t n);
+
+static int lease_authority_state_mac(
+    const struct arcum_supervisor_authority *authority,
+    uint8_t out[LEASE_CAP_MAC_BYTES]) {
+    if (!authority || !out || lease_capability_key_get() != 0) return -1;
+    uint8_t data[LEASE_AUTHORITY_DATA_BYTES];
+    lease_cap_write_u64(data, authority->highest_generation);
+    lease_cap_write_u64(data + 8, authority->current.subject_pid_tgid);
+    lease_cap_write_u64(data + 16, authority->current.generation);
+    lease_cap_write_u64(data + 24, authority->current.expires_at_ns);
+    memcpy(data + 32, authority->current.proof_digest, 32);
+    data[64] = authority->current.active;
+    int rc = arcum_hkdf_sha256(out, data, sizeof data,
+        lease_capability_process_key, 32, LEASE_AUTHORITY_INFO);
+    arcum_cleanse(data, sizeof data);
+    return rc;
+}
+
+static int lease_authority_state_seal(
+    struct arcum_supervisor_authority *authority) {
+    uint8_t mac[LEASE_CAP_MAC_BYTES];
+    if (lease_authority_state_mac(authority, mac) != 0) return -1;
+    memcpy(authority->integrity_mac, mac, sizeof mac);
+    arcum_cleanse(mac, sizeof mac);
+    return 0;
+}
+
+static int lease_authority_state_check(
+    const struct arcum_supervisor_authority *authority) {
+    uint8_t expected[LEASE_CAP_MAC_BYTES];
+    if (!authority ||
+        lease_authority_state_mac(authority, expected) != 0)
+        return -1;
+    int valid = lease_cap_constant_equal(expected,
+        authority->integrity_mac, sizeof expected);
+    arcum_cleanse(expected, sizeof expected);
+    if (!valid) errno = EKEYREJECTED;
+    return valid ? 0 : -1;
+}
+
+static int lease_capability_mac(const uint8_t data[LEASE_CAP_DATA_BYTES],
+                                uint8_t out[LEASE_CAP_MAC_BYTES]) {
+    if (lease_capability_key_get() != 0) return -1;
+    return arcum_hkdf_sha256(out, data, LEASE_CAP_DATA_BYTES,
+                             lease_capability_process_key, 32,
+                             LEASE_CAP_INFO);
+}
+
+static int lease_cap_constant_equal(const uint8_t *a, const uint8_t *b,
+                                    size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+int arcum_supervisor_lease_capability_issue(
+    const struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation,
+    struct arcum_supervisor_lease_capability *out) {
+    if (!authority || !out || subject_pid_tgid == 0 || generation == 0 ||
+        arcum_supervisor_lease_check(authority, subject_pid_tgid,
+                                     generation) != 0) {
+        if (out) arcum_cleanse(out, sizeof *out);
+        errno = EACCES;
+        return -1;
+    }
+    struct arcum_supervisor_lease_capability candidate;
+    memset(&candidate, 0, sizeof candidate);
+    memcpy(candidate.opaque, "ARCPROF1", 8);
+    lease_cap_write_u64(candidate.opaque + 8, subject_pid_tgid);
+    lease_cap_write_u64(candidate.opaque + 16, generation);
+    lease_cap_write_u64(candidate.opaque + 24,
+                         authority->current.expires_at_ns);
+    memcpy(candidate.opaque + 32, authority->current.proof_digest, 32);
+    if (lease_capability_mac(candidate.opaque, candidate.opaque + 64) != 0) {
+        arcum_cleanse(&candidate, sizeof candidate);
+        arcum_cleanse(out, sizeof *out);
+        return -1;
+    }
+    memcpy(out, &candidate, sizeof candidate);
+    arcum_cleanse(&candidate, sizeof candidate);
+    return 0;
+}
+
+int arcum_supervisor_lease_capability_check(
+    const struct arcum_supervisor_lease_capability *capability,
+    const struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation) {
+    if (!capability || !authority || subject_pid_tgid == 0 ||
+        generation == 0 ||
+        memcmp(capability->opaque, "ARCPROF1", 8) != 0 ||
+        lease_cap_read_u64(capability->opaque + 8) != subject_pid_tgid ||
+        lease_cap_read_u64(capability->opaque + 16) != generation ||
+        !authority->current.active ||
+        authority->current.subject_pid_tgid != subject_pid_tgid ||
+        authority->current.generation != generation ||
+        authority->current.expires_at_ns !=
+            lease_cap_read_u64(capability->opaque + 24) ||
+        !lease_cap_constant_equal(authority->current.proof_digest,
+                                  capability->opaque + 32, 32)) {
+        errno = EACCES;
+        return -1;
+    }
+    uint8_t expected[LEASE_CAP_MAC_BYTES];
+    if (lease_capability_mac(capability->opaque, expected) != 0)
+        return -1;
+    int mac_ok = lease_cap_constant_equal(expected,
+        capability->opaque + LEASE_CAP_DATA_BYTES, sizeof expected);
+    arcum_cleanse(expected, sizeof expected);
+    if (!mac_ok ||
+        arcum_supervisor_lease_check(authority, subject_pid_tgid,
+                                     generation) != 0) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+void arcum_supervisor_lease_capability_clear(
+    struct arcum_supervisor_lease_capability *capability) {
+    if (capability) arcum_cleanse(capability, sizeof *capability);
 }
 
 int arcum_supervisor_lease_transcript(char *out, size_t cap,
@@ -72,8 +305,15 @@ int arcum_supervisor_lease_grant(struct arcum_supervisor_authority *authority,
     const char *measurement, const char *challenge,
     const char *owner_ephemeral, const char *broker_ephemeral,
     const uint8_t signature[64]) {
-    if (!authority || !signature || generation == 0 ||
-        generation <= authority->highest_generation) {
+    if (!authority || !signature || generation == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (lease_authority_state_check(authority) != 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (generation <= authority->highest_generation) {
         errno = EALREADY;
         return -1;
     }
@@ -108,12 +348,19 @@ int arcum_supervisor_lease_grant(struct arcum_supervisor_authority *authority,
     authority->current.active = 1;
     authority->highest_generation = generation;
     memset(digest, 0, sizeof digest);
+    if (lease_authority_state_seal(authority) != 0) {
+        arcum_cleanse(&authority->current, sizeof authority->current);
+        arcum_cleanse(authority->integrity_mac,
+                      sizeof authority->integrity_mac);
+        return -1;
+    }
     return 0;
 }
 
 int arcum_supervisor_lease_check_at(const struct arcum_supervisor_authority *authority,
     uint64_t observed_pid_tgid, uint64_t generation, uint64_t now_ns) {
-    if (!authority || !authority->current.active || now_ns == 0 ||
+    if (!authority || lease_authority_state_check(authority) != 0 ||
+        !authority->current.active || now_ns == 0 ||
         authority->current.expires_at_ns == 0 ||
         now_ns >= authority->current.expires_at_ns ||
         observed_pid_tgid == 0 ||
@@ -145,7 +392,8 @@ int arcum_supervisor_lease_check(const struct arcum_supervisor_authority *author
 
 int arcum_supervisor_lease_revoke(struct arcum_supervisor_authority *authority,
     uint64_t subject_pid_tgid, uint64_t generation) {
-    if (!authority || !authority->current.active ||
+    if (!authority || lease_authority_state_check(authority) != 0 ||
+        !authority->current.active ||
         authority->current.subject_pid_tgid != subject_pid_tgid ||
         authority->current.generation != generation ||
         authority->highest_generation != generation) {
@@ -153,7 +401,7 @@ int arcum_supervisor_lease_revoke(struct arcum_supervisor_authority *authority,
         return -1;
     }
     memset(&authority->current, 0, sizeof authority->current);
-    return 0;
+    return lease_authority_state_seal(authority);
 }
 
 int arcum_supervisor_session_lease_transcript(char *out, size_t cap,
@@ -203,8 +451,15 @@ int arcum_supervisor_session_lease_grant(
     const uint8_t owner_ed_pub[32], const uint8_t broker_ed_pub[32],
     const char *measurement, const uint8_t handshake_hash[32],
     const uint8_t signature[64]) {
-    if(!authority||!signature||generation==0||
-       generation<=authority->highest_generation){
+    if(!authority||!signature||generation==0){
+        errno=EINVAL;
+        return -1;
+    }
+    if(lease_authority_state_check(authority)!=0){
+        errno=EKEYREJECTED;
+        return -1;
+    }
+    if(generation<=authority->highest_generation){
         errno=EALREADY;
         return -1;
     }
@@ -239,5 +494,10 @@ int arcum_supervisor_session_lease_grant(
     authority->current.active=1;
     authority->highest_generation=generation;
     arcum_cleanse(digest,sizeof digest);
+    if(lease_authority_state_seal(authority)!=0){
+        arcum_cleanse(&authority->current,sizeof authority->current);
+        arcum_cleanse(authority->integrity_mac,sizeof authority->integrity_mac);
+        return -1;
+    }
     return 0;
 }

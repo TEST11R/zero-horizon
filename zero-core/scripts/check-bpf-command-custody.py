@@ -2111,7 +2111,7 @@ for required in (
     "status.state == ARCUM_RECOVERY_ARMING",
     "status.state == ARCUM_RECOVERY_ARMED",
     "status.state == ARCUM_RECOVERY_PREPARING",
-    "arcum_seal_recovery_complete(crash_dir, 7, 0) == -1 && errno == EACCES",
+    "arcum_seal_recovery_complete(crash_dir, 7, NULL, 0, NULL) == -1 && errno == EACCES",
 ):
     if required not in recovery_fault_test:
         raise SystemExit(f"FAIL CP111 recovery journal process-stop test missing {required}")
@@ -2376,7 +2376,7 @@ print("PASS CP124 seal-recovery journal uses O_NONBLOCK and rejects FIFO substit
 # CP125: a restarted broker must seed the lease replay floor from durable
 # recovery generation before it accepts any fresh session lease.
 for required in (
-    "g_supervisor_authority.highest_generation = status.generation;",
+    "arcum_supervisor_authority_restore_generation(\n            &g_supervisor_authority, status.generation)",
     "g_recovery_generation = status.generation + 1;",
     "g_recovery_owner_proof_required = 1;",
 ):
@@ -2385,10 +2385,10 @@ for required in (
 lease_restart_test = (Path(__file__).resolve().parents[1] / "tests" / "supervisor-lease-handshake-test.c").read_text()
 for required in (
     "run_persisted_generation_floor_restart",
-    "restarted.highest_generation = status.generation;",
+    "arcum_supervisor_authority_restore_generation(\n            &restarted, status.generation)",
     "measurement, &restarted, 1, 0",
     "measurement, &restarted, 2, 1",
-    "arcum_seal_recovery_complete(runtime, 1, 0) != -1",
+    "arcum_seal_recovery_complete(runtime, 1, NULL, 0, NULL) != -1",
     "status.state != ARCUM_RECOVERY_ARMED || status.generation != 2",
 ):
     if required not in lease_restart_test:
@@ -2458,8 +2458,10 @@ required_order = (
     "arcum_supervisor_lease_check(&g_supervisor_authority",
     "ch->supervisor_generation != g_recovery_generation",
     "if (g_recovery_owner_proof_required)",
+    "arcum_supervisor_lease_capability_issue(",
     "arcum_seal_recovery_complete(g_runtime",
-    "g_recovery_previous_generation, 1)",
+    "ch->supervisor_pid_tgid, &recovery_capability)",
+    "arcum_supervisor_lease_capability_clear(&recovery_capability)",
     "arcum_seal_recovery_begin(g_runtime, g_recovery_generation)",
     "arcum_seal_recovery_mark_arming(g_runtime",
 )
@@ -2469,8 +2471,216 @@ if any(pos < 0 for pos in positions) or positions != sorted(positions):
 if broker_source.count("arcum_seal_recovery_complete(") != 1:
     raise SystemExit("FAIL CP129 only the guarded production owner-lease path may complete recovery in broker.c")
 recovery_source = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.c").read_text()
-if "if(owner_proof_verified!=1){errno=EACCES;return -1;}" not in recovery_source:
-    raise SystemExit("FAIL CP129 recovery API must refuse an absent owner-proof assertion")
-if "Caller must verify the owner proof before passing 1" not in (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.h").read_text():
-    raise SystemExit("FAIL CP129 recovery API caller contract missing")
+if "arcum_supervisor_lease_capability_check(capability, authority" not in recovery_source:
+    raise SystemExit("FAIL CP130 recovery journal must validate the lease capability itself")
+recovery_header = (Path(__file__).resolve().parents[1] / "src" / "seal_recovery.h").read_text()
+if "const struct arcum_supervisor_lease_capability *capability" not in recovery_header:
+    raise SystemExit("FAIL CP130 recovery API still exposes a boolean proof parameter")
+lease_header = (Path(__file__).resolve().parents[1] / "src" / "supervisor_lease.h").read_text()
+for required in (
+    "struct arcum_supervisor_lease_capability",
+    "arcum_supervisor_lease_capability_issue",
+    "arcum_supervisor_lease_capability_check",
+    "arcum_supervisor_lease_capability_clear",
+):
+    if required not in lease_header:
+        raise SystemExit(f"FAIL CP130 supervisor capability API missing {required}")
+lease_source = (Path(__file__).resolve().parents[1] / "src" / "supervisor_lease.c").read_text()
+for required in (
+    "arcum_random(lease_capability_fallback_key",
+    "arcum_hkdf_sha256(out, data, LEASE_CAP_DATA_BYTES",
+    "ARCPROF1",
+    "authority->current.proof_digest",
+    "arcum_supervisor_lease_check(authority, subject_pid_tgid",
+    "arcum_random(key_storage, 32)",
+):
+    if required not in lease_source:
+        raise SystemExit(f"FAIL CP130 process-authenticated capability construction missing {required}")
+if "arcum_seal_recovery_complete(runtime, 1, NULL, 0, NULL)" not in lease_test:
+    raise SystemExit("FAIL CP130 negative control for absent proof capability missing")
+if "tampered.opaque[64] ^= 0x80" not in lease_test or "subject + 1, 2" not in lease_test:
+    raise SystemExit("FAIL CP130 capability tamper/subject-binding negative controls missing")
 print("PASS CP129 recovery completion remains behind current signed lease identity and exact generation; fresh owner proof precedes RECOVERED")
+
+# CP130: production capability MAC key must be generated inside memfd_secret,
+# not left in ordinary BSS; binding happens before listener creation.
+if "ARCUM_SECRET_CAPABILITY_KEY_OFFSET" not in broker_source or    "arcum_supervisor_lease_capability_bind_secretmem(" not in broker_source:
+    raise SystemExit("FAIL CP130 production broker must bind capability key to reserved secretmem slot")
+bind_pos = broker_source.find("arcum_supervisor_lease_capability_bind_secretmem(")
+listener_pos = broker_source.find("socket(AF_UNIX", bind_pos)
+if bind_pos < 0 or listener_pos < 0 or bind_pos >= listener_pos:
+    raise SystemExit("FAIL CP130 capability key must bind before listener creation")
+if "memfd_secret" not in broker_source[:bind_pos]:
+    raise SystemExit("FAIL CP130 secretmem mapping must precede capability key binding")
+if "lease_capability_fallback_key" not in lease_source or "lease_capability_process_key = key_storage" not in lease_source:
+    raise SystemExit("FAIL CP130 capability key must move from test fallback into secretmem")
+print("PASS CP130 recovery capability MAC key is bound into broker memfd_secret before listener creation")
+
+# CP131: capability issuance must reject caller-fabricated authority fields.
+lease_header = (Path(__file__).resolve().parents[1] / "src" / "supervisor_lease.h").read_text()
+for required in (
+    "uint8_t integrity_mac[32];",
+    "arcum_supervisor_authority_restore_generation",
+):
+    if required not in lease_header:
+        raise SystemExit(f"FAIL CP131 authority integrity contract missing {required}")
+for required in (
+    "lease_authority_state_check(authority)",
+    "lease_authority_state_seal(authority)",
+    "LEASE_AUTHORITY_INFO",
+    "arcum_supervisor_authority_restore_generation",
+):
+    if required not in lease_source:
+        raise SystemExit(f"FAIL CP131 process-authenticated authority integrity missing {required}")
+for required in (
+    "forged.current.proof_digest[0] ^= 1",
+    "&forged, subject, 2, &forged_capability",
+    "arcum_supervisor_authority_restore_generation(",
+    "&restarted, status.generation)",
+):
+    if required not in lease_test:
+        raise SystemExit(f"FAIL CP131 forged authority/restore-floor test missing {required}")
+if "g_supervisor_authority.highest_generation = status.generation" in broker_source:
+    raise SystemExit("FAIL CP131 broker must not directly assign the authenticated generation floor")
+print("PASS CP131 public authority mutations are detected; durable generation restore is re-authenticated")
+
+# CP132: ordinary LOCK/expiry wipe must preserve the process capability key,
+# while full teardown wipes the entire secretmem mapping.
+for required in (
+    "#define ARCUM_SECRET_CHANNEL_OFFSET 256u",
+    "(ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel))",
+    "ARCUM_SECRET_CAPABILITY_KEY_END",
+    "arcum_secretmem_wipe_except_two(g_secret, g_secret_len",
+    "ARCUM_SECRET_CHANNEL_OFFSET, sizeof(struct arcum_channel)",
+    "ARCUM_SECRET_CAPABILITY_KEY_OFFSET",
+    "ARCUM_SECRET_CAPABILITY_KEY_BYTES",
+    "static void wipe_secret(void)",
+    "explicit_bzero(g_secret, g_secret_len)",
+):
+    if required not in broker_source:
+        raise SystemExit(f"FAIL CP132 secretmem key/channel lifetime invariant missing {required}")
+wipe_start = broker_source.find("static void wipe_held_key_preserve_channel(void)")
+wipe_end = broker_source.find("static int monotonic_now_ns", wipe_start)
+wipe_body = broker_source[wipe_start:wipe_end]
+if "arcum_secretmem_wipe_except_two" not in wipe_body:
+    raise SystemExit("FAIL CP132 LOCK/expiry must use the tested two-range preserving wipe")
+print("PASS CP132 capability MAC key survives ordinary LOCK/expiry but is erased by full secretmem teardown")
+
+# CP133: the secretmem range-wipe helper preserves exactly channel+capability
+# key, rejects overlap/out-of-bounds without modifying the mapping, and fails
+# closed in the broker if its layout call cannot validate.
+layout_source = (Path(__file__).resolve().parents[1] / "src" / "secretmem_layout.c").read_text()
+layout_test = (Path(__file__).resolve().parents[1] / "tests" / "secretmem-layout-test.c").read_text()
+for required in (
+    "first_end > second_offset",
+    "second_end > first_offset",
+    "first_len > mapping_len - first_offset",
+    "second_len > mapping_len - second_offset",
+    "explicit_bzero",
+):
+    if required not in layout_source:
+        raise SystemExit(f"FAIL CP133 secretmem range-wipe validation missing {required}")
+for required in (
+    "active channel preserved",
+    "capability key immediately after channel preserved",
+    "overlapping preserved ranges rejected",
+    "invalid ranges rejected before modifying secret memory",
+    "out-of-bounds preserved range rejected",
+):
+    if required not in layout_test:
+        raise SystemExit(f"FAIL CP133 secretmem layout negative control missing {required}")
+if "arcum_secretmem_wipe_except_two" not in broker_source:
+    raise SystemExit("FAIL CP133 broker must use tested range wipe for lock/expiry")
+print("PASS CP133 LOCK/expiry secretmem wipe preserves the authenticated channel and capability MAC key and validates ranges")
+
+# CP134: actual signed-lease capability remains valid when the same secretmem
+# key slot is preserved across an ordinary LOCK/expiry wipe.
+lease_unit_test = (Path(__file__).resolve().parents[1] / "tests" / "supervisor-lease-test.c").read_text()
+for required in (
+    "arcum_supervisor_lease_capability_bind_secretmem(",
+    "secret_mapping + 320",
+    "mint recovery capability from signed active lease",
+    "simulate ordinary LOCK/expiry secretmem wipe",
+    "same recovery capability remains valid after ordinary LOCK wipe",
+):
+    if required not in lease_unit_test:
+        raise SystemExit(f"FAIL CP134 live capability/key survival test missing {required}")
+if "src/secretmem_layout.c" not in (Path(__file__).resolve().parents[1] / "Makefile").read_text():
+    raise SystemExit("FAIL CP134 supervisor-lease test must link secretmem wipe helper")
+print("PASS CP134 signed lease capability remains valid across actual ordinary secretmem wipe")
+
+# CP135: Guardian fork child drops inherited broker secret mappings before exec
+# without cleansing MAP_SHARED parent backing storage.
+launch_start = broker_source.find("static pid_t broker_guardian_launch(")
+launch_end = broker_source.find("static int broker_guardian_worker_main", launch_start)
+if launch_start < 0 or launch_end < 0:
+    raise SystemExit("FAIL CP135 Guardian launch function boundary missing")
+launch_body = broker_source[launch_start:launch_end]
+for required in (
+    "if (child == 0)",
+    "munmap(g_secret, g_secret_len)",
+    "g_secret = NULL;",
+    "munmap(g_broker_id.private_page, g_broker_id.page_len)",
+    'execl(\"/proc/self/exe\", \"arcum-broker\", \"--guardian-worker\"',
+):
+    if required not in launch_body:
+        raise SystemExit(f"FAIL CP135 Guardian child secretmem drop missing {required}")
+drop_pos = launch_body.find("munmap(g_secret, g_secret_len)")
+exec_pos = launch_body.find('execl("/proc/self/exe"')
+if drop_pos < 0 or exec_pos < 0 or drop_pos >= exec_pos:
+    raise SystemExit("FAIL CP135 broker secretmem must be unmapped in child before Guardian exec")
+if "explicit_bzero(g_secret" in launch_body:
+    raise SystemExit("FAIL CP135 fork child must not cleanse shared secretmem backing used by parent")
+print("PASS CP135 Guardian fork child unmaps inherited broker secretmem and identity pages before exec, without wiping parent keys")
+
+# CP136: the fixed secretmem page must contain the complete non-overlapping
+# channel and capability-key layout at compile time.
+if "_Static_assert(ARCUM_SECRET_CAPABILITY_KEY_END <= 4096u" not in broker_source:
+    raise SystemExit("FAIL CP136 secretmem page capacity must be compile-time asserted")
+if "ARCUM_SECRET_CAPABILITY_KEY_OFFSET" not in broker_source or    "ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel)" not in broker_source:
+    raise SystemExit("FAIL CP136 capability key must immediately follow the channel storage")
+print("PASS CP136 secretmem channel and capability-key layout is compile-time bounded to the 4096-byte page")
+
+# CP137: public highest_generation tampering and restore-floor rollback must
+# fail capability issuance / restoration without lowering the floor.
+lease_unit_test = (Path(__file__).resolve().parents[1] / "tests" / "supervisor-lease-test.c").read_text()
+for required in (
+    "forged_floor.highest_generation = 0",
+    "tampered public generation floor cannot mint a recovery capability",
+    "arcum_supervisor_authority_restore_generation(&authority, 0) == -1",
+    "revoked authority retains monotonic floor and refuses rollback",
+):
+    if required not in lease_unit_test:
+        raise SystemExit(f"FAIL CP137 monotonic authority floor negative control missing {required}")
+restore_body_start = lease_source.find("int arcum_supervisor_authority_restore_generation(")
+restore_body_end = lease_source.find("static uint64_t lease_cap_read_u64", restore_body_start)
+restore_body = lease_source[restore_body_start:restore_body_end]
+if "generation < authority->highest_generation" not in restore_body:
+    raise SystemExit("FAIL CP137 generation restore API must reject a lower floor")
+print("PASS CP137 public generation-floor tampering and attempted floor rollback are rejected")
+
+# CP138: every post-secretmem broker fork path drops inherited secret mappings.
+drop_start = broker_source.find("static int broker_drop_inherited_secret_mappings(void)")
+drop_end = broker_source.find("/* Same executable, distinct exec entrypoint.", drop_start)
+if drop_start < 0 or drop_end < 0:
+    raise SystemExit("FAIL CP138 child secretmem-drop helper missing")
+drop_body = broker_source[drop_start:drop_end]
+for required in (
+    "munmap(g_secret, g_secret_len)",
+    "munmap(g_broker_id.private_page",
+    "munmap(g_auth_identity.private_page",
+):
+    if required not in drop_body:
+        raise SystemExit(f"FAIL CP138 child drop helper missing {required}")
+if "explicit_bzero" in drop_body:
+    raise SystemExit("FAIL CP138 child must unmap, not zero shared parent secretmem pages")
+guardian_start = broker_source.find("static pid_t broker_guardian_launch(")
+guardian_end = broker_source.find("static int broker_guardian_worker_main", guardian_start)
+guardian_body = broker_source[guardian_start:guardian_end]
+if "broker_drop_inherited_secret_mappings() != 0" not in guardian_body:
+    raise SystemExit("FAIL CP138 Guardian exec child does not drop inherited secret mappings")
+workload_pos = broker_source.find("pid_t workload = fork();")
+workload_body = broker_source[workload_pos:workload_pos + 700]
+if "broker_drop_inherited_secret_mappings() != 0" not in workload_body:
+    raise SystemExit("FAIL CP138 protected workload fixture child retains broker secret mappings")
+print("PASS CP138 Guardian and protected-workload fork children unmap inherited broker secret pages without erasing parent keys")

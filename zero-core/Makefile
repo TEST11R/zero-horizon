@@ -206,11 +206,11 @@ test-portable: test-owner-key-lease
 test-owner-key-lease: $(BIN)/arcum-owner-key-lease-test
 	$(BIN)/arcum-owner-key-lease-test
 
-$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/secretmem_layout.c src/secretmem_layout.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
-$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/secretmem_layout.c src/secretmem_layout.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
 
 $(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/exec_manifest.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
@@ -316,8 +316,8 @@ clean:
 	rm -rf $(BIN)
 
 # Parallel ZH-032 bulk primitives (CP032 feature branches, integrated here).
-$(BIN)/arcum-supervisor-lease-test: tests/supervisor-lease-test.c src/supervisor_lease.c src/supervisor_lease.h src/owner_auth.c src/crypto.c src/aead.c src/util.c | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/supervisor-lease-test.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
+$(BIN)/arcum-supervisor-lease-test: tests/supervisor-lease-test.c src/supervisor_lease.c src/supervisor_lease.h src/secretmem_layout.c src/secretmem_layout.h src/owner_auth.c src/crypto.c src/aead.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/supervisor-lease-test.c src/supervisor_lease.c src/secretmem_layout.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 .PHONY: test-supervisor-lease
 all: $(BIN)/arcum-supervisor-lease-test
@@ -343,8 +343,8 @@ test-portable: test-pidfd-liveness
 test-pidfd-liveness: $(BIN)/arcum-pidfd-liveness-test
 	$(BIN)/arcum-pidfd-liveness-test
 
-$(BIN)/arcum-seal-recovery-test: tests/seal-recovery-test.c src/seal_recovery.c src/seal_recovery.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/seal-recovery-test.c src/seal_recovery.c
+$(BIN)/arcum-seal-recovery-test: tests/seal-recovery-test.c tests/lease-capability-fixture.h src/seal_recovery.c src/seal_recovery.h src/supervisor_lease.c src/supervisor_lease.h src/owner_auth.c src/crypto.c src/aead.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -Itests -o $@ tests/seal-recovery-test.c src/seal_recovery.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 .PHONY: test-seal-recovery
 all: $(BIN)/arcum-seal-recovery-test
@@ -352,7 +352,7 @@ test-portable: test-seal-recovery
 test-seal-recovery: $(BIN)/arcum-seal-recovery-test
 	$(BIN)/arcum-seal-recovery-test
 
-$(BIN)/arcum-supervisor-lease-handshake-test: tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
+$(BIN)/arcum-supervisor-lease-handshake-test: tests/supervisor-lease-handshake-test.c tests/lease-capability-fixture.h src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -pthread -o $@ tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c $(LDFLAGS)
 
 .PHONY: test-supervisor-lease-handshake
@@ -361,6 +361,15 @@ test-portable: test-supervisor-lease-handshake
 test-supervisor-lease-handshake: $(BIN)/arcum-supervisor-lease-handshake-test
 	$(BIN)/arcum-supervisor-lease-handshake-test
 
+
+$(BIN)/arcum-secretmem-layout-test: tests/secretmem-layout-test.c src/secretmem_layout.c src/secretmem_layout.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/secretmem-layout-test.c src/secretmem_layout.c
+
+.PHONY: test-secretmem-layout
+all: $(BIN)/arcum-secretmem-layout-test
+test-portable: test-secretmem-layout
+test-secretmem-layout: $(BIN)/arcum-secretmem-layout-test
+	$(BIN)/arcum-secretmem-layout-test
 
 # Owner-signed executable manifests: canonical parsing and Ed25519 verification.
 $(BIN)/arcum-exec-manifest-test: tests/exec-manifest-test.c src/exec_manifest.c src/exec_manifest.h src/measured_exec.c src/measured_exec.h src/crypto.c src/aead.c src/util.c | $(BIN)
@@ -392,8 +401,8 @@ $(BIN)/arcum-enable-fsverity: tests/guest-enable-fsverity.c | $(BIN)
 
 # Recovery journal fault-injection: short pwrite and fsync ambiguity must
 # never be interpreted as a completed trusted recovery transition.
-$(BIN)/arcum-seal-recovery-fault-test: tests/seal-recovery-fault-test.c src/seal_recovery.c src/seal_recovery.h | $(BIN)
-	$(CC) $(CFLAGS) -Isrc -o $@ tests/seal-recovery-fault-test.c src/seal_recovery.c -Wl,--wrap=pwrite -Wl,--wrap=fsync
+$(BIN)/arcum-seal-recovery-fault-test: tests/seal-recovery-fault-test.c tests/lease-capability-fixture.h src/seal_recovery.c src/seal_recovery.h src/supervisor_lease.c src/supervisor_lease.h src/owner_auth.c src/crypto.c src/aead.c src/util.c | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -Itests -o $@ tests/seal-recovery-fault-test.c src/seal_recovery.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c $(LDFLAGS) -Wl,--wrap=pwrite -Wl,--wrap=fsync
 
 .PHONY: test-seal-recovery-faults
 all: $(BIN)/arcum-seal-recovery-fault-test

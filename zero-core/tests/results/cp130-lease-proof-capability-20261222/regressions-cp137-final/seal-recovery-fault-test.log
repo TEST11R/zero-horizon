@@ -1,0 +1,4 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+bin/arcum-seal-recovery-fault-test
+PASS seal recovery faults: partial append fails closed; file and parent-directory fsync errors are distinct and fail closed; crash cuts preserve exact owner-proof-gated state
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

@@ -14,8 +14,20 @@ struct arcum_supervisor_lease {
 struct arcum_supervisor_authority {
     uint64_t highest_generation;
     struct arcum_supervisor_lease current;
+    /* Process-authenticated integrity seal over the mutable authority state.
+     * Direct field writes are invalid and are rejected by all check/issue APIs. */
+    uint8_t integrity_mac[32];
 };
-void arcum_supervisor_authority_init(struct arcum_supervisor_authority *authority);
+/* Opaque-by-convention, process-authenticated proof capability. Its fixed
+ * byte representation is not authority by itself: only issue() can create a
+ * valid MAC under the private process key, and check() rebinds it to the live
+ * authority, subject, generation, expiry and signed lease digest. */
+struct arcum_supervisor_lease_capability {
+    uint8_t opaque[96];
+};
+int arcum_supervisor_authority_init(struct arcum_supervisor_authority *authority);
+int arcum_supervisor_authority_restore_generation(
+    struct arcum_supervisor_authority *authority, uint64_t generation);
 /* Owner signs a domain-separated transcript binding the regular authenticated
  * owner/broker fields to a precise local principal and monotonically new epoch. */
 int arcum_supervisor_lease_transcript(char *out, size_t cap,
@@ -33,6 +45,20 @@ int arcum_supervisor_lease_check(const struct arcum_supervisor_authority *author
     uint64_t observed_pid_tgid, uint64_t generation);
 int arcum_supervisor_lease_check_at(const struct arcum_supervisor_authority *authority,
     uint64_t observed_pid_tgid, uint64_t generation, uint64_t now_ns);
+int arcum_supervisor_lease_capability_issue(
+    const struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation,
+    struct arcum_supervisor_lease_capability *out);
+int arcum_supervisor_lease_capability_check(
+    const struct arcum_supervisor_lease_capability *capability,
+    const struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid, uint64_t generation);
+void arcum_supervisor_lease_capability_clear(
+    struct arcum_supervisor_lease_capability *capability);
+/* Production broker binds the MAC key to a 32-byte slot inside its
+ * memfd_secret mapping before opening the listener. Tests may omit this and
+ * use the private process-local fallback. */
+int arcum_supervisor_lease_capability_bind_secretmem(uint8_t key_storage[32]);
 int arcum_supervisor_lease_revoke(struct arcum_supervisor_authority *authority,
     uint64_t subject_pid_tgid, uint64_t generation);
 /* Session-bound lease transcript uses the SHA-256 of the already verified
