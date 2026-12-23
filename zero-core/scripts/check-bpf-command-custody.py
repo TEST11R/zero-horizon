@@ -2487,12 +2487,13 @@ for required in (
         raise SystemExit(f"FAIL CP130 supervisor capability API missing {required}")
 lease_source = (Path(__file__).resolve().parents[1] / "src" / "supervisor_lease.c").read_text()
 for required in (
-    "arcum_random(lease_capability_fallback_key",
+    "arcum_random(lease_capability_fallback_state, 32)",
     "arcum_hkdf_sha256(out, data, LEASE_CAP_DATA_BYTES",
     "ARCPROF1",
     "authority->current.proof_digest",
     "arcum_supervisor_lease_check(authority, subject_pid_tgid",
-    "arcum_random(key_storage, 32)",
+    "arcum_random(capability_state_storage, 32)",
+    "lease_authority_current_mac = capability_state_storage + 32",
 ):
     if required not in lease_source:
         raise SystemExit(f"FAIL CP130 process-authenticated capability construction missing {required}")
@@ -2512,7 +2513,9 @@ if bind_pos < 0 or listener_pos < 0 or bind_pos >= listener_pos:
     raise SystemExit("FAIL CP130 capability key must bind before listener creation")
 if "memfd_secret" not in broker_source[:bind_pos]:
     raise SystemExit("FAIL CP130 secretmem mapping must precede capability key binding")
-if "lease_capability_fallback_key" not in lease_source or "lease_capability_process_key = key_storage" not in lease_source:
+if "lease_capability_fallback_state" not in lease_source or \
+   "lease_capability_process_key = capability_state_storage" not in lease_source or \
+   "lease_authority_current_mac = capability_state_storage + 32" not in lease_source:
     raise SystemExit("FAIL CP130 capability key must move from test fallback into secretmem")
 print("PASS CP130 recovery capability MAC key is bound into broker memfd_secret before listener creation")
 
@@ -2520,6 +2523,7 @@ print("PASS CP130 recovery capability MAC key is bound into broker memfd_secret 
 lease_header = (Path(__file__).resolve().parents[1] / "src" / "supervisor_lease.h").read_text()
 for required in (
     "uint8_t integrity_mac[32];",
+    "uint64_t owner_address;",
     "arcum_supervisor_authority_restore_generation",
 ):
     if required not in lease_header:
@@ -2549,11 +2553,11 @@ print("PASS CP131 public authority mutations are detected; durable generation re
 for required in (
     "#define ARCUM_SECRET_CHANNEL_OFFSET 256u",
     "(ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel))",
-    "ARCUM_SECRET_CAPABILITY_KEY_END",
+    "ARCUM_SECRET_CAPABILITY_STATE_END",
     "arcum_secretmem_wipe_except_two(g_secret, g_secret_len",
     "ARCUM_SECRET_CHANNEL_OFFSET, sizeof(struct arcum_channel)",
     "ARCUM_SECRET_CAPABILITY_KEY_OFFSET",
-    "ARCUM_SECRET_CAPABILITY_KEY_BYTES",
+    "ARCUM_SECRET_CAPABILITY_STATE_BYTES",
     "static void wipe_secret(void)",
     "explicit_bzero(g_secret, g_secret_len)",
 ):
@@ -2582,7 +2586,7 @@ for required in (
         raise SystemExit(f"FAIL CP133 secretmem range-wipe validation missing {required}")
 for required in (
     "active channel preserved",
-    "capability key immediately after channel preserved",
+    "capability key and current-authority MAC immediately after channel preserved",
     "overlapping preserved ranges rejected",
     "invalid ranges rejected before modifying secret memory",
     "out-of-bounds preserved range rejected",
@@ -2618,24 +2622,34 @@ if launch_start < 0 or launch_end < 0:
 launch_body = broker_source[launch_start:launch_end]
 for required in (
     "if (child == 0)",
-    "munmap(g_secret, g_secret_len)",
-    "g_secret = NULL;",
-    "munmap(g_broker_id.private_page, g_broker_id.page_len)",
-    'execl(\"/proc/self/exe\", \"arcum-broker\", \"--guardian-worker\"',
+    "broker_drop_inherited_secret_mappings() != 0",
+    'execl("/proc/self/exe", "arcum-broker", "--guardian-worker"',
 ):
     if required not in launch_body:
         raise SystemExit(f"FAIL CP135 Guardian child secretmem drop missing {required}")
-drop_pos = launch_body.find("munmap(g_secret, g_secret_len)")
+drop_start = broker_source.find("static int broker_drop_inherited_secret_mappings(void)")
+drop_end = broker_source.find("/* Same executable, distinct exec entrypoint.", drop_start)
+if drop_start < 0 or drop_end < 0:
+    raise SystemExit("FAIL CP135 shared child secretmem-drop helper missing")
+drop_body = broker_source[drop_start:drop_end]
+for required in (
+    "munmap(g_secret, g_secret_len)",
+    "munmap(g_broker_id.private_page",
+    "munmap(g_auth_identity.private_page",
+):
+    if required not in drop_body:
+        raise SystemExit(f"FAIL CP135 child secretmem drop helper missing {required}")
+if "explicit_bzero" in drop_body:
+    raise SystemExit("FAIL CP135 fork child must not cleanse shared secretmem backing used by parent")
+drop_pos = launch_body.find("broker_drop_inherited_secret_mappings() != 0")
 exec_pos = launch_body.find('execl("/proc/self/exe"')
 if drop_pos < 0 or exec_pos < 0 or drop_pos >= exec_pos:
     raise SystemExit("FAIL CP135 broker secretmem must be unmapped in child before Guardian exec")
-if "explicit_bzero(g_secret" in launch_body:
-    raise SystemExit("FAIL CP135 fork child must not cleanse shared secretmem backing used by parent")
 print("PASS CP135 Guardian fork child unmaps inherited broker secretmem and identity pages before exec, without wiping parent keys")
 
 # CP136: the fixed secretmem page must contain the complete non-overlapping
 # channel and capability-key layout at compile time.
-if "_Static_assert(ARCUM_SECRET_CAPABILITY_KEY_END <= 4096u" not in broker_source:
+if "_Static_assert(ARCUM_SECRET_CAPABILITY_STATE_END <= 4096u" not in broker_source:
     raise SystemExit("FAIL CP136 secretmem page capacity must be compile-time asserted")
 if "ARCUM_SECRET_CAPABILITY_KEY_OFFSET" not in broker_source or    "ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel)" not in broker_source:
     raise SystemExit("FAIL CP136 capability key must immediately follow the channel storage")
@@ -2684,3 +2698,48 @@ workload_body = broker_source[workload_pos:workload_pos + 700]
 if "broker_drop_inherited_secret_mappings() != 0" not in workload_body:
     raise SystemExit("FAIL CP138 protected workload fixture child retains broker secret mappings")
 print("PASS CP138 Guardian and protected-workload fork children unmap inherited broker secret pages without erasing parent keys")
+
+# CP139: the broker must bind one secretmem key before initializing authority;
+# there must be exactly one capability-mint call site, inside the checked
+# production owner-lease transition.
+if broker_source.count("arcum_supervisor_lease_capability_issue(") != 1:
+    raise SystemExit("FAIL CP139 recovery capability may be minted at exactly one broker call site")
+bind_pos = broker_source.find("arcum_supervisor_lease_capability_bind_secretmem(")
+authority_init_pos = broker_source.find("arcum_supervisor_authority_init(&g_supervisor_authority)")
+listener_pos = broker_source.find("socket(AF_UNIX", bind_pos)
+if min(bind_pos, authority_init_pos, listener_pos) < 0 or not bind_pos < authority_init_pos < listener_pos:
+    raise SystemExit("FAIL CP139 secretmem capability key must bind before authority initialization and listener")
+arm_start = broker_source.find("static int production_arm_after_owner_lease(")
+arm_end = broker_source.find("/* One accepted production connection.", arm_start)
+arm_body = broker_source[arm_start:arm_end]
+if arm_body.count("arcum_supervisor_lease_capability_issue(") != 1:
+    raise SystemExit("FAIL CP139 sole capability mint must remain inside production_arm_after_owner_lease")
+print("PASS CP139 one capability-mint call site follows secretmem binding and authority initialization order")
+
+# CP140: recovery authority snapshots cannot be replayed after the canonical
+# authority mutates. Bind the instance address and compare its MAC against a
+# current MAC protected in the secretmem capability-state region.
+for required in (
+    "authority->owner_address = (uint64_t)(uintptr_t)authority",
+    "authority->owner_address != (uint64_t)(uintptr_t)authority",
+    "lease_authority_current_mac",
+    "lease_cap_constant_equal(expected,",
+    "lease_authority_current_mac",
+    "uint8_t *lease_authority_current_mac",
+    "authority->owner_address != (uint64_t)(uintptr_t)authority",
+):
+    if required not in lease_source:
+        raise SystemExit(f"FAIL CP140 authority snapshot binding missing {required}")
+for required in (
+    "byte-identical authority copy at another address cannot mint a capability",
+    "byte-identical authority copy at another address cannot validate an issued capability",
+    "arcum_supervisor_lease_capability_check(&capability, &stale_copy",
+    "restoring an old byte-identical authority snapshot cannot validate its previously issued capability",
+    "restoring an old byte-identical authority snapshot cannot mint a fresh capability",
+    "struct arcum_supervisor_authority stale_copy = authority",
+):
+    if required not in lease_unit_test:
+        raise SystemExit(f"FAIL CP140 stale authority-copy negative control missing {required}")
+if "ARCUM_SECRET_CAPABILITY_STATE_BYTES" not in broker_source:
+    raise SystemExit("FAIL CP140 secretmem must preserve key and current authority MAC state")
+print("PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities")

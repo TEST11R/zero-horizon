@@ -35,6 +35,7 @@ static int lease_authority_state_check(
 int arcum_supervisor_authority_init(struct arcum_supervisor_authority *authority) {
     if (!authority) { errno = EINVAL; return -1; }
     memset(authority, 0, sizeof *authority);
+    authority->owner_address = (uint64_t)(uintptr_t)authority;
     return lease_authority_state_seal(authority);
 }
 
@@ -55,10 +56,12 @@ int arcum_supervisor_authority_restore_generation(
 #define LEASE_CAP_MAC_BYTES 32u
 #define LEASE_CAP_INFO "arcum-zero-recovery-capability-v1"
 #define LEASE_AUTHORITY_INFO "arcum-zero-supervisor-authority-state-v1"
-#define LEASE_AUTHORITY_DATA_BYTES 65u
+#define LEASE_AUTHORITY_DATA_BYTES 73u
 
-static uint8_t lease_capability_fallback_key[32];
-static uint8_t *lease_capability_process_key = lease_capability_fallback_key;
+static uint8_t lease_capability_fallback_state[64];
+static uint8_t *lease_capability_process_key = lease_capability_fallback_state;
+static uint8_t *lease_authority_current_mac =
+    lease_capability_fallback_state + 32;
 static atomic_int lease_capability_key_state = ATOMIC_VAR_INIT(0);
 
 /* State 0=uninitialized, 1=initializing, 2=ready, -1=permanent failure. */
@@ -71,15 +74,16 @@ static int lease_capability_key_get(void) {
     if (atomic_compare_exchange_strong_explicit(
             &lease_capability_key_state, &expected, 1,
             memory_order_acq_rel, memory_order_acquire)) {
-        if (arcum_random(lease_capability_fallback_key,
-                         sizeof lease_capability_fallback_key) == 0) {
-            lease_capability_process_key = lease_capability_fallback_key;
+        if (arcum_random(lease_capability_fallback_state, 32) == 0) {
+            memset(lease_capability_fallback_state + 32, 0, 32);
+            lease_capability_process_key = lease_capability_fallback_state;
+            lease_authority_current_mac = lease_capability_fallback_state + 32;
             atomic_store_explicit(&lease_capability_key_state, 2,
                                   memory_order_release);
             return arcum_crypto_init();
         }
-        arcum_cleanse(lease_capability_fallback_key,
-                      sizeof lease_capability_fallback_key);
+        arcum_cleanse(lease_capability_fallback_state,
+                      sizeof lease_capability_fallback_state);
         atomic_store_explicit(&lease_capability_key_state, -1,
                               memory_order_release);
         errno = EIO;
@@ -106,8 +110,9 @@ static void lease_cap_write_u64(uint8_t *p, uint64_t value) {
         p[7u - i] = (uint8_t)(value >> (i * 8u));
 }
 
-int arcum_supervisor_lease_capability_bind_secretmem(uint8_t key_storage[32]) {
-    if (!key_storage) { errno = EINVAL; return -1; }
+int arcum_supervisor_lease_capability_bind_secretmem(
+    uint8_t capability_state_storage[64]) {
+    if (!capability_state_storage) { errno = EINVAL; return -1; }
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(
             &lease_capability_key_state, &expected, 1,
@@ -117,21 +122,25 @@ int arcum_supervisor_lease_capability_bind_secretmem(uint8_t key_storage[32]) {
             expected = atomic_load_explicit(&lease_capability_key_state,
                                             memory_order_acquire);
         }
-        if (expected == 2 && lease_capability_process_key == key_storage)
+        if (expected == 2 &&
+            lease_capability_process_key == capability_state_storage &&
+            lease_authority_current_mac == capability_state_storage + 32)
             return 0;
         errno = EALREADY;
         return -1;
     }
-    arcum_cleanse(lease_capability_fallback_key,
-                  sizeof lease_capability_fallback_key);
-    if (arcum_random(key_storage, 32) != 0) {
-        arcum_cleanse(key_storage, 32);
+    arcum_cleanse(lease_capability_fallback_state,
+                  sizeof lease_capability_fallback_state);
+    if (arcum_random(capability_state_storage, 32) != 0) {
+        arcum_cleanse(capability_state_storage, 64);
         atomic_store_explicit(&lease_capability_key_state, -1,
                               memory_order_release);
         errno = EIO;
         return -1;
     }
-    lease_capability_process_key = key_storage;
+    memset(capability_state_storage + 32, 0, 32);
+    lease_capability_process_key = capability_state_storage;
+    lease_authority_current_mac = capability_state_storage + 32;
     atomic_store_explicit(&lease_capability_key_state, 2,
                           memory_order_release);
     return 0;
@@ -151,6 +160,7 @@ static int lease_authority_state_mac(
     lease_cap_write_u64(data + 24, authority->current.expires_at_ns);
     memcpy(data + 32, authority->current.proof_digest, 32);
     data[64] = authority->current.active;
+    lease_cap_write_u64(data + 65, authority->owner_address);
     int rc = arcum_hkdf_sha256(out, data, sizeof data,
         lease_capability_process_key, 32, LEASE_AUTHORITY_INFO);
     arcum_cleanse(data, sizeof data);
@@ -162,6 +172,7 @@ static int lease_authority_state_seal(
     uint8_t mac[LEASE_CAP_MAC_BYTES];
     if (lease_authority_state_mac(authority, mac) != 0) return -1;
     memcpy(authority->integrity_mac, mac, sizeof mac);
+    memcpy(lease_authority_current_mac, mac, sizeof mac);
     arcum_cleanse(mac, sizeof mac);
     return 0;
 }
@@ -170,10 +181,13 @@ static int lease_authority_state_check(
     const struct arcum_supervisor_authority *authority) {
     uint8_t expected[LEASE_CAP_MAC_BYTES];
     if (!authority ||
+        authority->owner_address != (uint64_t)(uintptr_t)authority ||
         lease_authority_state_mac(authority, expected) != 0)
         return -1;
     int valid = lease_cap_constant_equal(expected,
-        authority->integrity_mac, sizeof expected);
+        authority->integrity_mac, sizeof expected) &&
+        lease_cap_constant_equal(expected,
+        lease_authority_current_mac, sizeof expected);
     arcum_cleanse(expected, sizeof expected);
     if (!valid) errno = EKEYREJECTED;
     return valid ? 0 : -1;

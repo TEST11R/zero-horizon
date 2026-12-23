@@ -85,3 +85,19 @@ rollback, independent kernel/LSM/BPF review, canonical production Auth/AMF/
 SSDB/ANP integration, protected Mini Horizon production composition,
 Terminal V4 end-to-end pilot, and signed release/update/rollback/operations
 remain separate acceptance gates.
+
+
+## CP138–CP140 follow-on hardening
+
+- **CP138 — fork-child secret custody:** the shared broker child-cleanup helper now removes the inherited secretmem mapping and private broker/auth identity mappings in both the Guardian exec child and the protected-workload test child. It only unmaps in the child; it never zeroes the shared secretmem backing that the parent still uses.
+- **CP139 — one mint site and startup order:** source custody requires exactly one production recovery-capability mint call site, inside the guarded owner-lease arm transition. The secretmem key/state binding must precede authority initialization, and both must precede listener creation.
+- **CP140 — authority snapshot replay resistance:** authority state MAC now includes the authority object's address and is checked against a separate current MAC stored beside the process key in secretmem. This rejects a byte-identical authority copied to another address and restoration of an earlier authority snapshot at the canonical address after the current authority has advanced. Tests exercise both capability issuance and capability validation denial for both stale-copy forms.
+
+### Additional verification
+
+- CP140 full build, Zero Core portable suite and BPF/source-custody checker passed.
+- Focused AddressSanitizer + UndefinedBehaviorSanitizer passed for the expanded supervisor-lease negative-control test.
+- Focused sanitizer builds also passed for lease handshake and seal recovery in the CP140 run.
+- Final evidence is in `tests/results/cp130-lease-proof-capability-20261222/regressions-cp140-final/` and `sanitizers-cp140-final/`.
+
+**Boundary:** these are software-level broker process and authority-state protections. They do not prove arbitrary malicious in-process code resistance, compromised-kernel/host-root resistance, physical power-loss durability, native KVM/Firecracker/jailer, TPM anti-rollback or provider snapshot rollback. CP138–CP140 do not close ZH-015 or overall production readiness.

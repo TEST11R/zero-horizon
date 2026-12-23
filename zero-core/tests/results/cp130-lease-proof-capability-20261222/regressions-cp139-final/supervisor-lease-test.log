@@ -1,0 +1,4 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+bin/arcum-supervisor-lease-test
+PASS supervisor lease: signed TTL, exact pid_tgid, deadline boundary, replay rejection, revoke and monotonic rotation
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

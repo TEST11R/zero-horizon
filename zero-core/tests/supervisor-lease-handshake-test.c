@@ -382,6 +382,14 @@ int main(void) {
           broker_priv, broker_pub, measurement) == 0,
           "restart after RECOVERED journal state prepares generation 2 and still requires a fresh higher owner lease");
     puts("PASS restart from RECOVERED generation 1 prepares generation 2, denies stale generation 1 lease and accepts fresh generation 2 proof");
+    /* Restarted helper instances replace the process's canonical authority
+     * MAC binding. Rebuild this test's outer authority from its known durable
+     * generation before the final reconnect/deadline scenario. */
+    CHECK(arcum_supervisor_authority_init(&authority) == 0 &&
+          arcum_supervisor_authority_restore_generation(&authority, 2) == 0 &&
+          run_exchange(owner_priv, owner_pub, broker_priv, broker_pub,
+                       measurement, &authority, 3, 1) == 0,
+          "rebuild active generation-3 authority after simulated broker restarts");
     CHECK(run_lease_proof_trickle_timeout(owner_priv, owner_pub, broker_priv,
           broker_pub, measurement, &authority, 4) == 0,
           "slow-trickle supervisor lease proof cannot restart the handshake deadline");

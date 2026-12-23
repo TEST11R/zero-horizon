@@ -2,20 +2,25 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP137. CP130–CP137 replace the
-caller-asserted recovery-proof integer with a live signed-lease capability,
-protect authority state and generation-floor restoration, place the process
-MAC key in broker memfd_secret, qualify ordinary LOCK/expiry wiping and full
-secret teardown, unmap inherited sensitive mappings in Guardian fork
-children, bound the secret-memory page layout, and reject authority/floor
-tampering. On the connected AArch64 era host, `make -j2 all`,
-`make test-portable`, and `python3 scripts/check-bpf-command-custody.py`
-passed through CP137. Focused ASan+UBSan tests passed for supervisor lease,
-lease handshake, seal recovery, recovery fault handling and secret-memory
-layout. See `zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md` and the
-CP130 evidence bundle.
+The integrated Zero Horizon branch is at CP140. CP130–CP137 replace
+the caller-asserted recovery-proof integer with a live signed-lease
+capability, protect authority state and generation-floor restoration, place
+the process MAC key and current authority MAC in broker memfd_secret, qualify
+ordinary LOCK/expiry wiping and full secret teardown, and reject authority
+tampering. CP138 unmaps inherited broker secret/identity mappings in Guardian
+and protected-workload fork children without cleansing the parent's shared
+secretmem. CP139 enforces one production capability-mint call site and
+secretmem-binding/authority/listener initialization order. CP140 rejects
+byte-identical authority copies and restoration of a prior snapshot at the
+canonical address for both capability issue and check. On the connected
+AArch64 era host, `make -j2 all`, `make test-portable`, and
+`python3 scripts/check-bpf-command-custody.py` passed through CP140.
+Focused ASan+UBSan tests passed for supervisor lease, lease handshake, seal
+recovery and recovery fault handling. See
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md` and the CP130–CP140
+evidence bundle.
 
-CP137 is a software/native-test checkpoint, not a production release gate.
+CP140 is a software/native-test checkpoint, not a production release gate.
 ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)

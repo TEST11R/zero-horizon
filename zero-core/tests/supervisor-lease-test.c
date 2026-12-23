@@ -41,6 +41,7 @@ int main(void) {
     CHECK(arcum_supervisor_lease_grant(&authority,subject,1,owner_pub,broker_pub,measure,challenge,oe,be,sig)==0,"grant exact principal");
     CHECK(authority.current.expires_at_ns != 0,"grant has finite monotonic expiry");
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==0,"exact principal accepted");
+    struct arcum_supervisor_authority stale_same_address_snapshot = authority;
     struct arcum_supervisor_lease_capability capability = {{0}};
     CHECK(arcum_supervisor_lease_capability_issue(&authority, subject, 1,
           &capability) == 0,
@@ -48,26 +49,32 @@ int main(void) {
     CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
           subject, 1) == 0,
           "recovery capability valid before LOCK wipe");
-    uint8_t saved_capability_key[32];
-    memcpy(saved_capability_key, secret_mapping + 320,
-           sizeof saved_capability_key);
+    uint8_t saved_capability_state[64];
+    memcpy(saved_capability_state, secret_mapping + 320,
+           sizeof saved_capability_state);
     CHECK(arcum_secretmem_wipe_except_two(secret_mapping,
-          sizeof secret_mapping, 256, 64, 320, 32) == 0,
+          sizeof secret_mapping, 256, 64, 320, 64) == 0,
           "simulate ordinary LOCK/expiry secretmem wipe");
     CHECK(secret_mapping[0] == 0 && secret_mapping[255] == 0 &&
           secret_mapping[256] == 0xA5 && secret_mapping[319] == 0xA5 &&
-          memcmp(secret_mapping + 320, saved_capability_key,
-                 sizeof saved_capability_key) == 0 &&
-          secret_mapping[352] == 0,
-          "LOCK wipe zeroes transient data while preserving channel and exact capability key bytes");
-    memset(saved_capability_key, 0, sizeof saved_capability_key);
+          memcmp(secret_mapping + 320, saved_capability_state,
+                 sizeof saved_capability_state) == 0 &&
+          secret_mapping[384] == 0,
+          "LOCK wipe zeroes transient data while preserving channel and exact capability state bytes");
+    memset(saved_capability_state, 0, sizeof saved_capability_state);
     CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
           subject, 1) == 0,
           "same recovery capability remains valid after ordinary LOCK wipe");
-    arcum_supervisor_lease_capability_clear(&capability);
+    struct arcum_supervisor_lease_capability forged_capability = {{0}};
+    struct arcum_supervisor_authority stale_copy = authority;
+    CHECK(arcum_supervisor_lease_capability_issue(&stale_copy, subject, 1,
+          &forged_capability) == -1,
+          "byte-identical authority copy at another address cannot mint a capability");
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &stale_copy,
+          subject, 1) == -1,
+          "byte-identical authority copy at another address cannot validate an issued capability");
     struct arcum_supervisor_authority forged_authority = authority;
     forged_authority.current.proof_digest[0] ^= 1;
-    struct arcum_supervisor_lease_capability forged_capability = {{0}};
     CHECK(arcum_supervisor_lease_capability_issue(&forged_authority, subject,
           1, &forged_capability) == -1,
           "tampered public authority fields cannot mint a recovery capability");
@@ -108,6 +115,18 @@ int main(void) {
     CHECK(authority.current.expires_at_ns != 0,"rotated generation has expiry");
     CHECK(arcum_supervisor_lease_check(&authority,subject,2)==0,"new generation accepted");
     CHECK(arcum_supervisor_lease_check(&authority,subject,1)==-1,"old generation denied");
+    authority = stale_same_address_snapshot;
+    CHECK(arcum_supervisor_lease_check(&authority,subject,1)==-1,
+          "restoring an old byte-identical snapshot at the same address is rejected by current secretmem MAC");
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "restoring an old byte-identical authority snapshot cannot validate its previously issued capability");
+    CHECK(arcum_supervisor_lease_capability_issue(&authority, subject, 1,
+          &forged_capability) == -1,
+          "restoring an old byte-identical authority snapshot cannot mint a fresh capability");
+    arcum_supervisor_lease_capability_clear(&capability);
+    arcum_supervisor_lease_capability_clear(&forged_capability);
+
     arcum_cleanse(owner_priv,sizeof owner_priv);
     arcum_cleanse(broker_priv,sizeof broker_priv);
     puts("PASS supervisor lease: signed TTL, exact pid_tgid, deadline boundary, replay rejection, revoke and monotonic rotation");

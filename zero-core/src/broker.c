@@ -32,10 +32,13 @@
 #define ARCUM_SECRET_CAPABILITY_KEY_OFFSET \
     (ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel))
 #define ARCUM_SECRET_CAPABILITY_KEY_BYTES 32u
-#define ARCUM_SECRET_CAPABILITY_KEY_END \
-    (ARCUM_SECRET_CAPABILITY_KEY_OFFSET + ARCUM_SECRET_CAPABILITY_KEY_BYTES)
-_Static_assert(ARCUM_SECRET_CAPABILITY_KEY_END <= 4096u,
-               "broker capability key must fit inside the secretmem page");
+#define ARCUM_SECRET_AUTHORITY_MAC_BYTES 32u
+#define ARCUM_SECRET_CAPABILITY_STATE_BYTES \
+    (ARCUM_SECRET_CAPABILITY_KEY_BYTES + ARCUM_SECRET_AUTHORITY_MAC_BYTES)
+#define ARCUM_SECRET_CAPABILITY_STATE_END \
+    (ARCUM_SECRET_CAPABILITY_KEY_OFFSET + ARCUM_SECRET_CAPABILITY_STATE_BYTES)
+_Static_assert(ARCUM_SECRET_CAPABILITY_STATE_END <= 4096u,
+               "broker capability state must fit inside the secretmem page");
 
 #ifndef SYS_close_range
 #define SYS_close_range 436
@@ -301,11 +304,11 @@ static void wipe_secret(void) {
  * teardown still calls wipe_secret() and clears the entire secretmem page. */
 static void wipe_held_key_preserve_channel(void) {
     if (g_secret &&
-        (g_secret_len < ARCUM_SECRET_CAPABILITY_KEY_END ||
+        (g_secret_len < ARCUM_SECRET_CAPABILITY_STATE_END ||
          arcum_secretmem_wipe_except_two(g_secret, g_secret_len,
              ARCUM_SECRET_CHANNEL_OFFSET, sizeof(struct arcum_channel),
              ARCUM_SECRET_CAPABILITY_KEY_OFFSET,
-             ARCUM_SECRET_CAPABILITY_KEY_BYTES) != 0)) {
+             ARCUM_SECRET_CAPABILITY_STATE_BYTES) != 0)) {
         /* Any layout ambiguity wipes the whole mapping and fails closed. */
         explicit_bzero(g_secret, g_secret_len);
     }
@@ -1769,9 +1772,9 @@ static int daemon_main(void) {
     explicit_bzero(g_secret, g_secret_len);
     mlock(g_secret, g_secret_len);
     madvise(g_secret, g_secret_len, MADV_DONTDUMP);
-    /* Keep the proof-capability MAC key in the same secretmem mapping as the
-     * DEK/channel state, at a reserved slot before the channel object. */
-    if (g_secret_len < ARCUM_SECRET_CAPABILITY_KEY_END ||
+    /* Keep the proof-capability key and current authority MAC in the same
+     * secretmem mapping as DEK/channel state, immediately after the channel. */
+    if (g_secret_len < ARCUM_SECRET_CAPABILITY_STATE_END ||
         arcum_supervisor_lease_capability_bind_secretmem(
             g_secret + ARCUM_SECRET_CAPABILITY_KEY_OFFSET) != 0)
         arcum_die("cannot bind supervisor recovery capability key to secretmem: %s",

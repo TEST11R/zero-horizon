@@ -1,0 +1,4 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+bash tests/run-auth-lab.sh
+PASS actual lab broker/owner authenticated STATUS; legacy downgrade, fake pin and measurement rejected
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

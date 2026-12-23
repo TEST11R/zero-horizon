@@ -17,15 +17,15 @@ int main(void) {
     uint8_t memory[512];
     memset(memory, 0xa5, sizeof memory);
     CHECK(arcum_secretmem_wipe_except_two(memory, sizeof memory,
-          256, 64, 320, 32) == 0,
+          256, 64, 320, 64) == 0,
           "preserve channel and capability key in ascending order");
     CHECK(all_value(memory, 256, 0),
           "DEK, ephemeral and transient prefix wiped");
     CHECK(all_value(memory + 256, 64, 0xa5),
           "active channel preserved");
-    CHECK(all_value(memory + 320, 32, 0xa5),
-          "capability key immediately after channel preserved");
-    CHECK(all_value(memory + 352, 160, 0),
+    CHECK(all_value(memory + 320, 64, 0xa5),
+          "capability key and current-authority MAC immediately after channel preserved");
+    CHECK(all_value(memory + 384, 128, 0),
           "remaining secretmem tail wiped");
 
     memset(memory, 0xa5, sizeof memory);

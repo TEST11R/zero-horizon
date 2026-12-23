@@ -1,0 +1,6 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+bash tests/nonce-key-state-crash-recovery-test.sh
+PASS CP122 broker crashed after fsync'd nonce claim and before owner ACK after KEY_HELD status publication (exit 98)
+PASS CP122 restarted broker ignored stale KEY_HELD state and returned GATED/key_held=0
+PASS CP122 exact captured owner request was rejected as ERR replay after restart
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

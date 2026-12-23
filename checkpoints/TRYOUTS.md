@@ -1456,3 +1456,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for CP130–CP137 software implementation and the recorded native test/source-custody scope.
 - **Does not prove:** native KVM/Firecracker/jailer, TPM-backed anti-rollback, physical power/controller-cache durability, provider snapshot rollback, compromised-kernel or arbitrary malicious in-process resistance, external independent kernel/LSM/BPF review, production SSDB/Auth/AMF/ANP integration, Terminal V4 pilot or release operations.
 - **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/; contract zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md.
+
+
+## ZH-T114 — CP138–CP140 broker child secret custody and authority snapshot anti-replay (2026-12-23)
+
+- **Target:** prevent broker fork descendants from inheriting secret pages, constrain recovery-capability minting to one startup-ordered path, and reject copied/restored authority snapshots.
+- **Method:** shared child-only secret/identity munmap helper; exact-one mint-site and startup-order source guard; authority MAC includes canonical object address and is checked against the current MAC in secretmem; explicit stale-copy and same-address old-snapshot capability issue/check negative controls.
+- **Observed:** make -j2 all, make test-portable and source-custody checker pass through CP140 on AArch64 era. Focused ASan+UBSan supervisor-lease, seal-recovery and lease-handshake runs pass. The expanded lease test proves both issue and check reject copied/restored authority state.
+- **Verdict:** PASS for CP138–CP140 software implementation and the recorded native test/source-custody scope.
+- **Does not prove:** malicious arbitrary broker in-process code resistance, compromised kernel or provider-root resistance, native KVM/Firecracker/jailer, TPM-backed anti-rollback, physical power/controller-cache durability, independent kernel/LSM/BPF review, or production service/Terminal integration.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp139-final,regressions-cp140-final,sanitizers-cp140,sanitizers-cp140-final}.
