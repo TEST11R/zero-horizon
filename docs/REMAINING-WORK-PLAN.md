@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP151. CP130–CP145 establish
+The integrated Zero Horizon branch is at CP152. CP130–CP145 establish
 signed recovery capabilities, secret-memory custody, fork-child secret
 unmapping, authority anti-replay, lease lifecycle invalidation and
 recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
@@ -13,26 +13,31 @@ for enrolled forked workload descendants; CP148 proves untracked host tasks
 retain their signal allow path; CP149 qualifies same-TGID sibling-thread
 SIGCONT. CP150 adds three 16-process races against capability-authorized
 recovery completion, with one RECOVERED append and fifteen EINVAL losers
-per round. CP151 adds a narrow architecture-checked namespace/mount seccomp
-baseline to the isolated userspace lifecycle prototype. Its 14 scenarios,
-ten repeat runs, ASan/UBSan, GCC -fanalyzer and x86-64 cross-build pass.
-CP151 is prototype-only: no production BPF/Zero policy changed and its
-enroll/arm callbacks remain stubs. See
+per round. CP151 adds the initial namespace/mount seccomp baseline to the
+isolated userspace lifecycle prototype. CP152 extends that prototype to
+deny standard fork/vfork/clone/clone3 creation paths after workload exec.
+Its strict 15-scenario suite and ten repeats pass; GCC -fanalyzer and the
+x86-64 cross-build pass. ASan/UBSan passes 14 scenarios in a compatibility
+build without the no-descendant filter/test because the instrumented worker
+exits nonzero under that filter. CP151/CP152 are prototype-only: no
+production BPF/Zero policy changed and enroll/arm callbacks remain stubs.
+See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
 `docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
 `docs/CP150-RECOVERY-CAPABILITY-COMPLETION-RACE.md`,
 `docs/CP151-PROTOTYPE-NAMESPACE-MOUNT-SECCOMP.md`,
+`docs/CP152-PROTOTYPE-NO-DESCENDANTS-SECCOMP.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP151
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP152
 evidence bundles.
 
 CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware
-sign-off. CP150 and CP151 cross-compile x86 test binaries but do not execute
-them on native x86. CP151's seccomp profile is not a full sandbox or kernel-
-owned group-admission mechanism. These remain scoped software checkpoints,
-not a production release gate. ZH-013, ZH-015 and overall Zero Horizon remain
-PARTIAL.
+sign-off. CP150–CP152 cross-compile x86 test binaries but do not execute
+them on native x86. CP151/CP152 seccomp profiles are conservative userspace
+prototype policies, not kernel-owned group admission or full sandboxing.
+These remain scoped software checkpoints, not a production release gate.
+ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)
 

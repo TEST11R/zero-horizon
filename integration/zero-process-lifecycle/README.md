@@ -23,10 +23,12 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
   CLOEXEC before reporting READY and waiting on the shared gate.
 - An architecture-checked inherited seccomp baseline is installed before
-  READY. It returns EACCES for unshare, setns, mount, umount2, pivot_root and
-  the tested new mount API syscalls (open_tree, move_mount, fsopen, fsconfig,
-  fsmount and mount_setattr). Unknown architecture fails closed. This is a
-  narrow namespace/mount guard, not a complete workload sandbox.
+  READY. It returns EACCES for fork, vfork, clone and clone3, preventing the
+  workload from creating descendant processes or threads after group commit.
+  It also denies unshare, setns, mount, umount2, pivot_root and the tested new
+  mount API syscalls (open_tree, move_mount, fsopen, fsconfig, fsmount and
+  mount_setattr). Unknown architecture fails closed. This is a conservative
+  no-descendant and namespace/mount guard, not a complete workload sandbox.
 - pidfd retention and direct-child reaping via waitid(P_PIDFD), with recorded
   exit status, plus /proc start-time and PID-namespace identity snapshots,
   plus executable inode metadata in the member reference.
@@ -62,7 +64,7 @@ published. This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 14 scenarios:
+The test executable has 15 scenarios:
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
@@ -72,21 +74,25 @@ The test executable has 14 scenarios:
 6. executable inode remains pinned across path replacement;
 7. symlink executable target rejected;
 8. execveat failure is reported and aborts the group;
-9. child inherits the namespace/mount seccomp baseline, proving the tested
-   unshare, setns and mount-family syscalls return EACCES after exec;
-10. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
-11. 32-member limit enforced; a 33rd launch is rejected;
-12. shutdown before release keeps workloads unexecuted;
-13. active-group revocation and generation restart reject stale references;
-14. supervisor death terminates an already-exec'd workload.
+9. child inherits the namespace/mount seccomp baseline and receives EACCES
+   from the tested unshare, setns and mount-family syscalls;
+10. child cannot create descendants through fork, vfork, clone or clone3;
+11. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
+12. 32-member limit enforced; a 33rd launch is rejected;
+13. shutdown before release keeps workloads unexecuted;
+14. active-group revocation and generation restart reject stale references;
+15. supervisor death terminates an already-exec'd workload.
 
-On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 14
-scenarios pass with strict warnings. The complete suite also passed ten
-consecutive repeat runs. AddressSanitizer + UndefinedBehaviorSanitizer with
-leak detection passed, GCC -fanalyzer emitted no diagnostics and its binary
-passed, and an x86-64 cross-build compiled with -Werror. Results are stored
-under results/cp151-namespace-seccomp-20261223/. The x86-64 binary is compiled
-only and has not been executed on this AArch64 host.
+On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 15
+scenarios pass with strict warnings and the full suite also passed ten
+consecutive repeat runs. The normal native build exercises the complete
+no-descendant filter. ASan + UBSan with leak detection passed in a dedicated
+sanitizer-compat build which omits only the process-creation deny entries and
+the dedicated no-descendant scenario; the current instrumented worker exits
+nonzero when that filter is applied. GCC -fanalyzer emitted no diagnostics
+and its normal-policy binary passed all 15 scenarios. An x86-64 cross-build
+compiled with -Werror; it has not been executed on native x86 hardware.
+Evidence is stored under results/cp152-no-descendants-seccomp-20261223/.
 
 Run:
 
@@ -107,20 +113,24 @@ Important limits:
 - The supplied argv and envp are trusted supervisor inputs. The prototype does
   not parse manifests, validate arguments, sanitize every environment
   variable, set working directory, create namespaces/cgroups, or install a
-  complete workload-specific seccomp/Landlock policy. Its seccomp profile is
-  only a shared deny baseline for the listed namespace/mount syscalls; it is
-  not an allowlist, does not cover every syscall or clone flag, and is not
-  backed by a production Zero LSM admission policy.
+  complete workload-specific seccomp/Landlock policy. Its seccomp profile
+  denies the listed process-creation and namespace/mount syscalls but allows
+  the rest of the syscall surface; it is not a production Zero LSM admission
+  policy or a complete workload allowlist.
 - The process that calls fork() must be a dedicated supervisor with no broker
   secrets in its address space. Never call this launcher from the
   secret-bearing Arcum Zero broker.
 - PR_SET_PDEATHSIG covers supervisor exit for this direct-child topology;
   it is not a restart protocol. Supervisor restart, adoption and reboot
   recovery are not implemented. The tested behavior is fail-closed termination.
-- Children are not allowed to be added after the group freezes. The prototype
-  does not prevent an executed workload from calling fork/clone and creating
-  unregistered descendants. A kernel policy must deny this by default or
-  perform atomic kernel-mediated descendant admission.
+- Children are not allowed to be added after the group freezes. CP152's
+  prototype seccomp policy blocks the standard fork, vfork, clone and clone3
+  creation entry points after exec, so the conservative workload cannot create
+  descendant processes or threads. This also means ordinary thread pools and
+  in-workload worker processes are intentionally unsupported by this policy.
+  It does not prove kernel-owned atomic dynamic admission; production must
+  retain a kernel policy that denies unregistered descendants or atomically
+  admits each child before it can run.
 - The executable identity in zp_process_ref is metadata, not a cryptographic
   image digest and not an LSM-enforced exec authorization.
 - The callbacks do not prove BPF LSM hook attachment, map membership, map

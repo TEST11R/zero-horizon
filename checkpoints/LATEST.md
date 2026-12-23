@@ -1,3 +1,11 @@
+# Zero-Horizon latest checkpoint — ZH-CP-152
+
+**CP152: VALIDATED for the isolated lifecycle prototype on era (AArch64).** The inherited seccomp filter now denies fork, vfork, clone and clone3 with EACCES before CHILD_READY, preventing tested standard process/thread creation paths after workload exec. The strict native build passes all 15 lifecycle scenarios; the complete suite passed 10/10 repeats; GCC -fanalyzer has no diagnostics and its binary passes 15/15; the x86-64 source cross-build passes. ASan/UBSan passes the other 14 scenarios in a compatibility build which omits only the process-creation deny entries and the dedicated no-descendant test, because the instrumented worker exits nonzero under that filter. No production Zero/BPF policy changed. Evidence: [CP152 history](history/ZH-CP-152-2026-12-23.md), [CP152 engineering note](../docs/CP152-PROTOTYPE-NO-DESCENDANTS-SECCOMP.md), and [CP152 evidence bundle](../integration/zero-process-lifecycle/results/cp152-no-descendants-seccomp-20261223/).
+
+**Boundary:** this is a conservative userspace prototype that disallows workload threads and child workers. It is not kernel-owned group admission, not a complete sandbox and not production Zero integration. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-151
 
 **CP151: VALIDATED for the isolated process-lifecycle prototype on era (AArch64).** The held-child bootstrap installs an architecture-checked seccomp filter after PR_SET_NO_NEW_PRIVS and before CHILD_READY. It returns EACCES for eleven namespace/mount mutation syscalls: unshare, setns, mount, umount2, pivot_root, open_tree, move_mount, fsopen, fsconfig, fsmount and mount_setattr; unexpected architectures are killed. All 14 lifecycle scenarios pass, including real post-exec syscall probes, ten consecutive full-suite repeats, ASan/UBSan, a clean GCC -fanalyzer run and an x86-64 cross-build. The x86 binary was not executed. This is prototype-only; enroll/arm callbacks remain stubs and no production BPF/Zero policy changed. Evidence: [CP151 history](history/ZH-CP-151-2026-12-23.md), [CP151 engineering note](../docs/CP151-PROTOTYPE-NAMESPACE-MOUNT-SECCOMP.md), and [CP151 evidence bundle](../integration/zero-process-lifecycle/results/cp151-namespace-seccomp-20261223/).

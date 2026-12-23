@@ -1587,3 +1587,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for the narrow inherited namespace/mount seccomp baseline in the userspace prototype.
 - **Does not prove:** full syscall sandbox, clone3-flag coverage, kernel-owned group admission, production BPF/Zero integration, native x86 runtime, provider isolation or overall production readiness.
 - **Evidence:** integration/zero-process-lifecycle/results/cp151-namespace-seccomp-20261223.
+
+
+## ZH-T125 — CP152 no-descendant workload seccomp policy (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle).
+- **Method:** add EACCES seccomp rules for fork, vfork, clone and clone3 before CHILD_READY; execute all available creation probes from a held workload after group commit.
+- **Observed:** strict native test suite 15/15 PASS; ten full repeat runs PASS; GCC -fanalyzer has no diagnostics and its binary passes 15/15; x86-64 cross-build PASS (not executed). ASan/UBSan passes the other 14 scenarios in a compatibility build that omits only descendant-denial filter entries and that one test because the instrumented worker exits nonzero under the filter.
+- **Verdict:** PASS for blocking the standard fork/vfork/clone/clone3 creation paths in the isolated userspace prototype.
+- **Does not prove:** kernel-owned atomic group admission, every process-creation mechanism on all kernels, production Zero LSM wiring, complete sandboxing, native x86 runtime or production release readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp152-no-descendants-seccomp-20261223.

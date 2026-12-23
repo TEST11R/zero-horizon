@@ -154,6 +154,49 @@ static int worker_namespace_syscalls_are_denied(void) {
     return probes >= 5 ? 0 : -1;
 }
 
+#ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
+static int worker_expect_child_creation_denied(long result) {
+    if (result == -1 && errno == EACCES) return 0;
+    if (result == 0) _exit(94); /* Policy miss: never let an accidental child live. */
+    if (result > 0) {
+        int status = 0;
+        while (waitpid((pid_t)result, &status, 0) < 0 && errno == EINTR) {}
+    }
+    errno = EPROTO;
+    return -1;
+}
+
+static int worker_process_creation_syscalls_are_denied(void) {
+    int probes = 0;
+    long result;
+
+    errno = 0;
+    result = (long)fork();
+    if (worker_expect_child_creation_denied(result) != 0) return -1;
+    probes++;
+
+    errno = 0;
+    result = (long)vfork();
+    if (worker_expect_child_creation_denied(result) != 0) return -1;
+    probes++;
+
+#ifdef SYS_clone
+    errno = 0;
+    result = syscall(SYS_clone, (unsigned long)SIGCHLD,
+                     NULL, NULL, NULL, 0UL);
+    if (worker_expect_child_creation_denied(result) != 0) return -1;
+    probes++;
+#endif
+#ifdef SYS_clone3
+    errno = 0;
+    result = syscall(SYS_clone3, NULL, 0UL);
+    if (worker_expect_child_creation_denied(result) != 0) return -1;
+    probes++;
+#endif
+    return probes >= 4 ? 0 : -1;
+}
+#endif
+
 static int worker_mode(const char *mode, const char *marker) {
     int fd;
     const char payload[] = "EXECUTED\n";
@@ -161,6 +204,11 @@ static int worker_mode(const char *mode, const char *marker) {
     if (strcmp(mode, "namespace") == 0 &&
         worker_namespace_syscalls_are_denied() != 0)
         return 33;
+#ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
+    if (strcmp(mode, "no-descendants") == 0 &&
+        worker_process_creation_syscalls_are_denied() != 0)
+        return 34;
+#endif
     fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return 31;
     if (write(fd, payload, sizeof(payload) - 1) != (ssize_t)(sizeof(payload) - 1)) {
@@ -522,6 +570,42 @@ static int test_namespace_mutation_seccomp_is_inherited(void) {
     return 0;
 }
 
+#ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
+static int test_workload_cannot_create_descendants(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256];
+
+    CHECK(make_path(marker, sizeof(marker), "no-descendants.marker") == 0,
+          "no-descendants marker path");
+    CHECK(zp_group_init(&group, 2013) == 0,
+          "init no-descendants group");
+    CHECK(spawn_worker_mode(&group, "no-descendants", marker,
+                            ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn no-descendants workload behind gate");
+    CHECK(marker_absent(marker) == 0,
+          "no-descendants workload remains held before commit");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0,
+          "freeze no-descendants group");
+    CHECK(zp_group_release_all(&group) == 0,
+          "commit no-descendants workload");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "worker confirms fork/vfork/clone/clone3 are denied with EACCES");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 2000) == 0,
+          "no-descendants worker exits after creation probes");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "shutdown no-descendants group");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "no-descendants worker exits cleanly");
+    CHECK(zp_group_destroy(&group) == 0,
+          "destroy no-descendants group");
+    puts("PASS fork/vfork/clone/clone3 descendant creation denied after group commit");
+    return 0;
+}
+#endif
+
 static int test_child_exec_context_is_sanitized(void) {
 
     struct zp_group group;
@@ -836,6 +920,9 @@ int main(int argc, char **argv) {
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
         test_namespace_mutation_seccomp_is_inherited() != 0 ||
+#ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
+        test_workload_cannot_create_descendants() != 0 ||
+#endif
         test_child_exec_context_is_sanitized() != 0 ||
         test_group_capacity_is_bounded() != 0 ||
         test_shutdown_before_release_aborts_gate() != 0 ||

@@ -219,7 +219,7 @@ static int child_reset_signals(void) {
 /* This is a narrow namespace/mount baseline for the disposable lifecycle
  * prototype. It is not a complete workload sandbox; Zero-owned production
  * admission must install the reviewed per-role policy and kernel LSM rules. */
-static int child_install_namespace_seccomp(void) {
+static int child_install_workload_seccomp(void) {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                  (uint32_t)offsetof(struct seccomp_data, arch)),
@@ -227,6 +227,25 @@ static int child_install_namespace_seccomp(void) {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                  (uint32_t)offsetof(struct seccomp_data, nr)),
+/* The prototype chooses the conservative no-descendant mode: app
+ * workloads cannot create a child process or thread after group commit.
+ * Sanitizer-only test builds omit this part because the current instrumented
+ * worker exits nonzero under this filter; the strict native test still
+ * exercises the complete descendant-denial policy. */
+#ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
+#ifdef SYS_fork
+        ZP_DENY_SYSCALL(SYS_fork),
+#endif
+#ifdef SYS_vfork
+        ZP_DENY_SYSCALL(SYS_vfork),
+#endif
+#ifdef SYS_clone
+        ZP_DENY_SYSCALL(SYS_clone),
+#endif
+#ifdef SYS_clone3
+        ZP_DENY_SYSCALL(SYS_clone3),
+#endif
+#endif
 #ifdef SYS_unshare
         ZP_DENY_SYSCALL(SYS_unshare),
 #endif
@@ -282,7 +301,7 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
         child_report_error(status_fd, ECHILD);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         child_report_error(status_fd, errno);
-    if (child_install_namespace_seccomp() != 0)
+    if (child_install_workload_seccomp() != 0)
         child_report_error(status_fd, errno);
     if (child_reset_signals() != 0)
         child_report_error(status_fd, errno);

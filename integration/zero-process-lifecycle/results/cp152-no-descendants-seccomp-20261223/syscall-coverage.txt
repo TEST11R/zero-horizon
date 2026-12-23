@@ -1,0 +1,15 @@
+fork=not-defined-on-this-build
+vfork=not-defined-on-this-build
+clone=compiled-in
+clone3=compiled-in
+unshare=compiled-in
+setns=compiled-in
+mount=compiled-in
+umount2=compiled-in
+pivot_root=compiled-in
+open_tree=compiled-in
+move_mount=compiled-in
+fsopen=compiled-in
+fsconfig=compiled-in
+fsmount=compiled-in
+mount_setattr=compiled-in

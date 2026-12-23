@@ -1,0 +1,5 @@
+normal strict build: 15/15 lifecycle scenarios PASS
+normal strict build repeat matrix: 10/10 PASS
+ASan+UBSan: 14/14 non-descendant scenarios PASS in sanitizer-compat build; process-creation filter/test intentionally omitted
+GCC -fanalyzer: no diagnostics; normal-policy 15/15 PASS
+x86-64 cross-build: PASS (not executed)

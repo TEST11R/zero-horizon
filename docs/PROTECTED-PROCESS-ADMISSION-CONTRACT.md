@@ -1307,3 +1307,27 @@ allowlist, complete sandbox, or substitute for the atomic task_alloc
 admission contract in Sections 5–6. CP151 evidence is stored at
 `integration/zero-process-lifecycle/results/cp151-namespace-seccomp-20261223/`.
 ZH-015 remains PARTIAL.
+
+
+## 11. CP152 prototype note — deny standard workload descendants
+
+CP152 extends the isolated lifecycle prototype's inherited seccomp baseline
+to deny the standard fork, vfork, clone and clone3 syscall entry points with
+EACCES after workload exec. The worker test asserts failure through
+fork()/vfork() wrappers and direct clone/clone3 syscalls. This is the
+prototype's conservative no-descendant option; ordinary workload threads
+and in-workload worker processes are intentionally unsupported.
+
+The strict native suite and ten repeats exercise the full deny policy. The
+ASan/UBSan compatibility build omits those four process-creation deny entries
+and the dedicated test because the instrumented worker exits nonzero when the
+filter is applied; the internal sanitizer operation causing this was not
+isolated. The x86-64 binary is cross-compiled only.
+
+This still is not the kernel-owned child-admission contract in Sections 5–6.
+It has not been attached to production Zero Core and does not establish
+kernel membership, immutable measured exec, complete sandboxing or
+production descendant containment. A production implementation must retain
+a kernel-enforced deny-unregistered-descendants rule or provide atomic child
+admission before a new task can execute. Evidence:
+`integration/zero-process-lifecycle/results/cp152-no-descendants-seccomp-20261223/`.
