@@ -76,7 +76,7 @@ static int worker_context_is_sanitized(void) {
         target[n] = '\0';
         if (strcmp(target, "/dev/null") != 0) { errno = EPERM; return -1; }
     }
-    value = getenv("ZP_TEST_CLOSED_FD");
+    value = getenv("APP_TEST_CLOSED_FD");
     if (value && *value) {
         long inherited = strtol(value, NULL, 10);
         if (inherited < 3 || inherited > INT_MAX ||
@@ -204,6 +204,14 @@ static int worker_mode(const char *mode, const char *marker) {
     if (strcmp(mode, "namespace") == 0 &&
         worker_namespace_syscalls_are_denied() != 0)
         return 33;
+    if (strcmp(mode, "explicit-env") == 0) {
+        const char *profile = getenv("APP_PROFILE");
+        if (getenv("ZP_PARENT_SECRET") != NULL ||
+            getenv("LD_PRELOAD") != NULL ||
+            getenv("PYTHONPATH") != NULL ||
+            !profile || strcmp(profile, "clean") != 0)
+            return 35;
+    }
 #ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
     if (strcmp(mode, "no-descendants") == 0 &&
         worker_process_creation_syscalls_are_denied() != 0)
@@ -537,6 +545,129 @@ static int test_symlink_exec_target_rejected(void) {
 
 
 
+static int test_environment_is_explicit_and_bounded(void) {
+    struct zp_group group;
+    struct cb_state cb = {0};
+    struct zp_process_ref member;
+    char marker[256], long_entry[4098];
+    char many_values[129][32], *many_env[130];
+    char large_values[9][4097], *large_env[10];
+    char *argv[] = {self_executable, "--zp-worker", "explicit-env", NULL, NULL};
+    char *valid_env[] = {
+        "PATH=/usr/bin:/bin", "LANG=C", "APP_PROFILE=clean", NULL
+    };
+    char *bad_loader[] = {"LD_PRELOAD=/tmp/untrusted.so", NULL};
+    char *bad_runtime[] = {"PYTHONPATH=/tmp/untrusted", NULL};
+    char *bad_test_namespace[] = {"ZP_TEST_FLAG=not-allowed", NULL};
+    char *bad_name[] = {"BAD-NAME=value", NULL};
+    char *missing_equals[] = {"APP_MISSING_EQUALS", NULL};
+    char *duplicate[] = {"APP_MODE=first", "APP_MODE=second", NULL};
+    char *long_env[] = {long_entry, NULL};
+    char *bad_argv[] = {NULL};
+    char *many_argv[130];
+
+    CHECK(make_path(marker, sizeof(marker), "explicit-env.marker") == 0,
+          "explicit environment marker path");
+    argv[3] = marker;
+    CHECK(zp_group_init(&group, 2014) == 0,
+          "initialize explicit environment group");
+
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, NULL,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EINVAL, "NULL environment vector is rejected");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, bad_argv, valid_env,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EINVAL, "missing argv[0] is rejected");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, bad_loader,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EACCES, "LD_PRELOAD is rejected");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, bad_runtime,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EACCES, "PYTHONPATH is rejected");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, bad_test_namespace,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EACCES, "test-only ZP_TEST namespace is rejected in all builds");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, bad_name,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EINVAL, "malformed environment key is rejected");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, missing_equals,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EINVAL, "environment entry without equals is rejected");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, duplicate,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == EEXIST, "duplicate environment keys are rejected");
+
+    memcpy(long_entry, "APP_DATA=", 9);
+    memset(long_entry + 9, 'x', 4088);
+    long_entry[4097] = '\0';
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, long_env,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == E2BIG, "overlong environment entry is rejected");
+
+    for (size_t i = 0; i < 129; i++) {
+        snprintf(many_values[i], sizeof(many_values[i]), "APP_V%03zu=x", i);
+        many_env[i] = many_values[i];
+    }
+    many_env[129] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, many_env,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == E2BIG, "environment vector entry count is bounded");
+
+    for (size_t i = 0; i < 9; i++) {
+        int prefix = snprintf(large_values[i], sizeof(large_values[i]),
+                              "APP_%02zu=", i);
+        CHECK(prefix > 0 && prefix < 16, "format bounded environment key");
+        memset(large_values[i] + prefix, 'v',
+               sizeof(large_values[i]) - (size_t)prefix - 1u);
+        large_values[i][sizeof(large_values[i]) - 1u] = '\0';
+        large_env[i] = large_values[i];
+    }
+    large_env[9] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, large_env,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == E2BIG, "aggregate environment byte budget is bounded");
+
+    {
+        char *long_argv[] = {self_executable, long_entry, NULL};
+        CHECK(zp_group_spawn_exec_held(&group, self_executable, long_argv, valid_env,
+                                      ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+              errno == E2BIG, "overlong argument is rejected");
+    }
+    many_argv[0] = self_executable;
+    for (size_t i = 1; i < 129; i++) many_argv[i] = "x";
+    many_argv[129] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, many_argv, valid_env,
+                                  ZP_ROLE_MINI_HORIZON, &member) == -1 &&
+          errno == E2BIG, "argument vector entry count is bounded");
+
+    CHECK(group.member_count == 0 && marker_absent(marker) == 0,
+          "all invalid vectors fail before fork or workload execution");
+    CHECK(setenv("ZP_PARENT_SECRET", "must-not-inherit", 1) == 0,
+          "set parent-only sentinel");
+    CHECK(zp_group_spawn_exec_held(&group, self_executable, argv, valid_env,
+                                  ZP_ROLE_MINI_HORIZON, &member) == 0,
+          "spawn workload with exact explicit environment");
+    CHECK(unsetenv("ZP_PARENT_SECRET") == 0,
+          "remove parent-only sentinel after child launch");
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0,
+          "freeze explicit environment group");
+    CHECK(zp_group_release_all(&group) == 0,
+          "release explicit environment workload");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "worker confirms parent sentinel absent and APP_PROFILE present");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 2000) == 0,
+          "explicit environment worker exits");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "shutdown explicit environment group");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "explicit environment worker exits successfully");
+    CHECK(zp_group_destroy(&group) == 0,
+          "destroy explicit environment group");
+    puts("PASS explicit child environment, no parent inheritance, allowlist and argv/envp bounds");
+    return 0;
+}
+
 static int test_namespace_mutation_seccomp_is_inherited(void) {
     struct zp_group group;
     struct cb_state cb = {0};
@@ -622,7 +753,7 @@ static int test_child_exec_context_is_sanitized(void) {
     inherited_fd = fcntl(source_fd, F_DUPFD_CLOEXEC, 220);
     close(source_fd);
     CHECK(inherited_fd >= 220, "allocate high descriptor for inheritance test");
-    snprintf(fd_env, sizeof(fd_env), "ZP_TEST_CLOSED_FD=%d", inherited_fd);
+    snprintf(fd_env, sizeof(fd_env), "APP_TEST_CLOSED_FD=%d", inherited_fd);
     envp[0] = "PATH=/usr/bin:/bin";
     envp[1] = fd_env;
     envp[2] = NULL;
@@ -919,6 +1050,7 @@ int main(int argc, char **argv) {
         test_exec_image_pinned_by_fd() != 0 ||
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
+        test_environment_is_explicit_and_bounded() != 0 ||
         test_namespace_mutation_seccomp_is_inherited() != 0 ||
 #ifndef ZP_LIFECYCLE_SANITIZER_COMPAT
         test_workload_cannot_create_descendants() != 0 ||

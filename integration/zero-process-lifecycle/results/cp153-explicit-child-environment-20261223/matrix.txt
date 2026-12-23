@@ -1,0 +1,7 @@
+strict native suite: 16/16 PASS
+full suite repeats: 10/10 PASS
+ASan+UBSan compatibility build: 15 applicable scenarios PASS; CP152 no-descendant test omitted only because sanitizer worker exits nonzero under fork/vfork/clone/clone3 deny filter
+GCC -fanalyzer: no diagnostics; normal-policy test binary 16/16 PASS
+x86-64 cross-build: PASS (not executed)
+production-style AArch64 object compile without test macros: PASS
+environment: envp mandatory; PATH/LANG/LC_ALL/TZ/APP_* only; no parent environ fallback

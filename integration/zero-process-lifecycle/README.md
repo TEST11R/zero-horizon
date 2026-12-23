@@ -22,6 +22,12 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
   stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
   CLOEXEC before reporting READY and waiting on the shared gate.
+- Explicit launch vectors only: the parent environment is never inherited.
+  argv is bounded to 128 entries / 64 KiB total / 4 KiB per entry. envp is
+  bounded to 128 entries / 32 KiB total / 4 KiB per entry, requires unique
+  valid KEY=VALUE entries and permits only PATH, LANG, LC_ALL, TZ and APP_*.
+  Loader/runtime injection variables and the ZP_TEST_* namespace are denied.
+  The filter validates vectors before opening/forking the child.
 - An architecture-checked inherited seccomp baseline is installed before
   READY. It returns EACCES for fork, vfork, clone and clone3, preventing the
   workload from creating descendant processes or threads after group commit.
@@ -64,7 +70,7 @@ published. This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 15 scenarios:
+The test executable has 16 scenarios:
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
@@ -74,25 +80,30 @@ The test executable has 15 scenarios:
 6. executable inode remains pinned across path replacement;
 7. symlink executable target rejected;
 8. execveat failure is reported and aborts the group;
-9. child inherits the namespace/mount seccomp baseline and receives EACCES
-   from the tested unshare, setns and mount-family syscalls;
-10. child cannot create descendants through fork, vfork, clone or clone3;
-11. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
-12. 32-member limit enforced; a 33rd launch is rejected;
-13. shutdown before release keeps workloads unexecuted;
-14. active-group revocation and generation restart reject stale references;
-15. supervisor death terminates an already-exec'd workload.
+9. explicit child environment, with no parent-environment inheritance,
+   rejected LD_PRELOAD/PYTHONPATH/ZP_TEST_* values, duplicate/invalid keys,
+   oversized entries and bounded vector counts;
+10. child inherits the namespace/mount seccomp baseline and receives EACCES
+    from the tested unshare, setns and mount-family syscalls;
+11. child cannot create descendants through fork, vfork, clone or clone3;
+12. child starts with no_new_privs, null stdio and no inherited high-numbered FD;
+13. 32-member limit enforced; a 33rd launch is rejected;
+14. shutdown before release keeps workloads unexecuted;
+15. active-group revocation and generation restart reject stale references;
+16. supervisor death terminates an already-exec'd workload.
 
-On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 15
+On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 16
 scenarios pass with strict warnings and the full suite also passed ten
-consecutive repeat runs. The normal native build exercises the complete
-no-descendant filter. ASan + UBSan with leak detection passed in a dedicated
-sanitizer-compat build which omits only the process-creation deny entries and
-the dedicated no-descendant scenario; the current instrumented worker exits
-nonzero when that filter is applied. GCC -fanalyzer emitted no diagnostics
-and its normal-policy binary passed all 15 scenarios. An x86-64 cross-build
-compiled with -Werror; it has not been executed on native x86 hardware.
-Evidence is stored under results/cp152-no-descendants-seccomp-20261223/.
+consecutive repeat runs. A production-style AArch64 object compile without
+test macros passed; the source has no reference to the ambient environ symbol.
+The environment policy is identical in test and normal builds. ASan + UBSan
+with leak detection passed 15 applicable scenarios in the CP152 sanitizer-
+compat build; it omits only the process-creation deny entries and dedicated
+no-descendant test because the instrumented worker exits nonzero under that
+filter. GCC -fanalyzer emitted no diagnostics and its normal-policy binary
+passed all 16 scenarios. An x86-64 cross-build compiled with -Werror; it has
+not been executed on native x86 hardware. Evidence is stored under
+results/cp153-explicit-child-environment-20261223/.
 
 Run:
 
@@ -110,13 +121,14 @@ Important limits:
   Another writer with access to the same inode could modify bytes before exec.
   Production requires a kernel-verified immutable measurement (for example,
   fs-verity/IMA or an equivalent measured-exec contract).
-- The supplied argv and envp are trusted supervisor inputs. The prototype does
-  not parse manifests, validate arguments, sanitize every environment
-  variable, set working directory, create namespaces/cgroups, or install a
-  complete workload-specific seccomp/Landlock policy. Its seccomp profile
-  denies the listed process-creation and namespace/mount syscalls but allows
-  the rest of the syscall surface; it is not a production Zero LSM admission
-  policy or a complete workload allowlist.
+- The supplied argv and envp remain trusted supervisor inputs, but CP153
+  now enforces exact vector bounds, unique KEY=VALUE entries, a narrow
+  environment-name allowlist and no parent-environment fallback. It does
+  not parse signed app manifests or validate semantic argument meaning.
+  It still does not set a workload-specific working directory, create
+  namespaces/cgroups, or install a complete role-specific seccomp/Landlock
+  allowlist. The profile denies only the listed process-creation and
+  namespace/mount syscalls and permits the rest of the syscall surface.
 - The process that calls fork() must be a dedicated supervisor with no broker
   secrets in its address space. Never call this launcher from the
   secret-bearing Arcum Zero broker.

@@ -36,7 +36,11 @@
 # endif
 #endif
 
-extern char **environ;
+#define ZP_MAX_ARGC 128u
+#define ZP_MAX_ENVC 128u
+#define ZP_MAX_ARG_BYTES (64u * 1024u)
+#define ZP_MAX_ENV_BYTES (32u * 1024u)
+#define ZP_MAX_VECTOR_ENTRY 4096u
 
 enum child_message_type { CHILD_READY = 1, CHILD_ERROR = 2 };
 struct child_message { uint32_t type; int32_t error_number; };
@@ -290,6 +294,89 @@ static int child_install_workload_seccomp(void) {
 
 #undef ZP_DENY_SYSCALL
 
+static int env_name_is_allowed(const char *name, size_t length) {
+    return (length == 4 && memcmp(name, "PATH", 4) == 0) ||
+           (length == 4 && memcmp(name, "LANG", 4) == 0) ||
+           (length == 6 && memcmp(name, "LC_ALL", 6) == 0) ||
+           (length == 2 && memcmp(name, "TZ", 2) == 0) ||
+           (length > 4 && memcmp(name, "APP_", 4) == 0);
+}
+
+static int env_name_is_valid(const char *name, size_t length) {
+    size_t i;
+    if (length == 0) return 0;
+    if (!((name[0] >= 'A' && name[0] <= 'Z') ||
+          (name[0] >= 'a' && name[0] <= 'z') || name[0] == '_'))
+        return 0;
+    for (i = 1; i < length; i++) {
+        unsigned char ch = (unsigned char)name[i];
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+              (ch >= '0' && ch <= '9') || ch == '_'))
+            return 0;
+    }
+    return 1;
+}
+
+static int validate_argument_vector(char *const argv[]) {
+    size_t count = 0, total = 0;
+    if (!argv || !argv[0]) { errno = EINVAL; return -1; }
+    while (count < ZP_MAX_ARGC) {
+        size_t length;
+        if (!argv[count]) return 0;
+        length = strnlen(argv[count], ZP_MAX_VECTOR_ENTRY + 1u);
+        if (length > ZP_MAX_VECTOR_ENTRY ||
+            length + 1u > ZP_MAX_ARG_BYTES - total) {
+            errno = E2BIG;
+            return -1;
+        }
+        if (count == 0 && length == 0) { errno = EINVAL; return -1; }
+        total += length + 1u;
+        count++;
+    }
+    if (argv[count] != NULL) { errno = E2BIG; return -1; }
+    return 0;
+}
+
+static int validate_environment_vector(char *const envp[]) {
+    size_t count = 0, total = 0;
+    if (!envp) { errno = EINVAL; return -1; }
+    while (count < ZP_MAX_ENVC) {
+        const char *entry = envp[count];
+        const char *equals;
+        size_t length, key_length, prior;
+        if (!entry) return 0;
+        length = strnlen(entry, ZP_MAX_VECTOR_ENTRY + 1u);
+        if (length == 0 || length > ZP_MAX_VECTOR_ENTRY ||
+            length + 1u > ZP_MAX_ENV_BYTES - total) {
+            errno = E2BIG;
+            return -1;
+        }
+        equals = memchr(entry, '=', length);
+        if (!equals) { errno = EINVAL; return -1; }
+        key_length = (size_t)(equals - entry);
+        if (!env_name_is_valid(entry, key_length)) { errno = EINVAL; return -1; }
+        if (!env_name_is_allowed(entry, key_length)) { errno = EACCES; return -1; }
+        for (prior = 0; prior < count; prior++) {
+            const char *prior_equals = strchr(envp[prior], '=');
+            size_t prior_key_length = (size_t)(prior_equals - envp[prior]);
+            if (prior_key_length == key_length &&
+                memcmp(envp[prior], entry, key_length) == 0) {
+                errno = EEXIST;
+                return -1;
+            }
+        }
+        total += length + 1u;
+        count++;
+    }
+    if (envp[count] != NULL) { errno = E2BIG; return -1; }
+    return 0;
+}
+
+static int validate_launch_vectors(char *const argv[], char *const envp[]) {
+    if (validate_argument_vector(argv) != 0) return -1;
+    return validate_environment_vector(envp);
+}
+
 static void child_launch_exec(pid_t expected_parent, int executable_fd,
                               int status_fd, struct zp_gate_page *gate,
                               char *const argv[], char *const envp[]) {
@@ -334,7 +421,7 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
 
     if (futex_wait_state(gate) != 0)
         child_report_error(status_fd, errno);
-    syscall(SYS_execveat, executable_fd, "", argv, envp ? envp : environ, AT_EMPTY_PATH);
+    syscall(SYS_execveat, executable_fd, "", argv, envp, AT_EMPTY_PATH);
     child_report_error(status_fd, errno);
 }
 
@@ -534,13 +621,14 @@ int zp_group_spawn_exec_held(struct zp_group *group, const char *path,
     pid_t pid;
     int message_rc;
 
-    if (!group || !argv || !argv[0] || !out_ref ||
+    if (!group || !out_ref ||
         role < ZP_ROLE_SUPERVISOR || role > ZP_ROLE_PROVIDER) {
         errno = EINVAL;
         return -1;
     }
     if (group->state != ZP_GROUP_PREPARING) { errno = EPERM; return -1; }
     if (group->member_count >= ZP_GROUP_MAX_MEMBERS) { errno = ENOSPC; return -1; }
+    if (validate_launch_vectors(argv, envp) != 0) return -1;
 
     executable_fd = open_exec_image(path, &executable_stat);
     if (executable_fd < 0) return -1;

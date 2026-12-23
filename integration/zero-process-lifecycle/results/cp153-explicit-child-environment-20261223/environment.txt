@@ -1,0 +1,9 @@
+date=2026-12-23T16:14:42+00:00
+kernel=7.0.0-1017-oracle
+machine=aarch64
+gcc=gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+x86_cross=x86_64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+environment_policy=explicit PATH LANG LC_ALL TZ APP_* allowlist; no environ fallback
+test_namespace=ZP_TEST_* denied in all builds
+sanitizer_compat=omits only process-creation deny entries and dedicated no-descendant test
+x86_execution=not_run

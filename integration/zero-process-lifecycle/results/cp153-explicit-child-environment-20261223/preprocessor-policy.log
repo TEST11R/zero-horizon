@@ -1,0 +1,3 @@
+PASS ambient environ symbol reference absent
+PASS ZP_TEST namespace absent from launcher source in every build
+PASS one explicit environment allowlist applies to all builds

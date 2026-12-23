@@ -1331,3 +1331,22 @@ production descendant containment. A production implementation must retain
 a kernel-enforced deny-unregistered-descendants rule or provide atomic child
 admission before a new task can execute. Evidence:
 `integration/zero-process-lifecycle/results/cp152-no-descendants-seccomp-20261223/`.
+
+
+## 12. CP153 prototype note — explicit bounded argv/envp
+
+CP153 requires caller-supplied argv and envp before the launcher opens an
+executable or forks. There is no fallback to the supervisor's ambient
+environ. argv is bounded to 128 entries, 64 KiB aggregate and 4 KiB per
+entry; envp is bounded to 128 entries, 32 KiB aggregate and 4 KiB per entry.
+Environment entries must be unique valid KEY=VALUE strings, with names
+restricted to PATH, LANG, LC_ALL, TZ and APP_*. LD_PRELOAD, PYTHONPATH,
+ZP_TEST_* and all other unapproved names are rejected.
+
+This only bounds and filters the explicit environment selected by the
+trusted supervisor; it does not parse or authorize signed app manifests,
+validate the semantic meaning of arguments, or prove the supplied APP_*
+values safe. It is still a userspace prototype and does not replace
+kernel-owned task membership, measured immutable exec, or production LSM
+policy. Evidence:
+`integration/zero-process-lifecycle/results/cp153-explicit-child-environment-20261223/`.

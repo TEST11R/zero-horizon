@@ -13,13 +13,14 @@
 **CP150 recovery completion concurrency:** [docs/CP150-RECOVERY-CAPABILITY-COMPLETION-RACE.md](docs/CP150-RECOVERY-CAPABILITY-COMPLETION-RACE.md)
 **CP151 prototype namespace/mount seccomp:** [docs/CP151-PROTOTYPE-NAMESPACE-MOUNT-SECCOMP.md](docs/CP151-PROTOTYPE-NAMESPACE-MOUNT-SECCOMP.md)
 **CP152 prototype no-descendant seccomp:** [docs/CP152-PROTOTYPE-NO-DESCENDANTS-SECCOMP.md](docs/CP152-PROTOTYPE-NO-DESCENDANTS-SECCOMP.md)
+**CP153 explicit bounded child environment:** [docs/CP153-EXPLICIT-BOUNDED-CHILD-ENVIRONMENT.md](docs/CP153-EXPLICIT-BOUNDED-CHILD-ENVIRONMENT.md)
 **Detailed historical requirements:** [docs/REMAINING-WORK-PLAN-DETAILS-ARCHIVE.md](docs/REMAINING-WORK-PLAN-DETAILS-ARCHIVE.md)
 **Historical milestone register:** [MILESTONES-DETAILS-ARCHIVE.md](MILESTONES-DETAILS-ARCHIVE.md)
-**Last reviewed:** 2026-12-23 (CP152; 15 lifecycle scenarios, 10 repeats, ASan/UBSan compatibility build, clean GCC -fanalyzer and x86-64 cross-build)
+**Last reviewed:** 2026-12-23 (CP153; 16 lifecycle scenarios, 10 repeats, ASan/UBSan compatibility build, clean GCC -fanalyzer, x86-64 cross-build and production-style AArch64 compile)
 
 This tracker covers the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
 
-## Latest scoped validation — CP142–CP152
+## Latest scoped validation — CP142–CP153
 
 - **CP142:** wrong caller subject/generation and capability-domain/subject/generation/expiry/proof-digest/MAC tampering rejected; failed checks leave authority unchanged.
 - **CP143:** public recovery-journal completion refuses tampered capabilities and mismatched subject/generation without appending RECOVERED or advancing journal state.
@@ -32,16 +33,17 @@ This tracker covers the unified `zero-horizon` workspace (ZH-000 through ZH-015)
 - **CP150:** 16 processes sharing one genuine signed recovery capability race recovery completion. Three rounds each produce exactly one RECOVERED append and fifteen EINVAL losers; final journal is RECOVERED/generation 1/sequence 4 and later replay is refused. Test-only change.
 - **CP151:** isolated userspace lifecycle launcher installs an architecture-checked seccomp baseline before CHILD_READY; eleven namespace/mount mutation syscalls return EACCES after exec. Fourteen lifecycle scenarios pass; ten repeat runs pass; ASan/UBSan, GCC analyzer and x86-64 cross-build pass. Prototype-only.
 - **CP152:** isolated lifecycle seccomp additionally denies fork/vfork/clone/clone3 after exec, blocking standard descendant process/thread creation paths. Strict native suite 15/15 and ten repeat runs pass; GCC analyzer and x86-64 cross-build pass. ASan/UBSan passes the other 14 scenarios in a compatibility build without the no-descendant filter/test because the instrumented worker exits nonzero under that filter. Prototype-only.
-- **Verification:** CP150 AArch64 full build, portable suite, ASan+UBSan, source-custody checker and x86-64 recovery-test cross-compile passed. CP151 14-scenario lifecycle suite, ten repeats, ASan/UBSan, GCC analyzer and x86-64 cross-build passed. CP152 15-scenario strict lifecycle suite, ten repeats, GCC analyzer and x86-64 cross-build passed; ASan/UBSan scope is explicitly limited as noted above. The x86 binaries in CP150–CP152 were not executed on native x86 hardware.
-- **Adjacent suites:** full Mini Horizon V2 offline CI passed; Zero process-lifecycle prototype passed 15 strict scenarios. Its enroll/arm callbacks remain test stubs and are not production BPF/Zero wiring.
+- **CP153:** isolated lifecycle launcher requires explicit argv/envp, caps vector counts and bytes, validates unique KEY=VALUE entries and permits only PATH/LANG/LC_ALL/TZ/APP_*; parent environ is never inherited. Strict suite 16/16, ten repeats, GCC analyzer, x86-64 cross-build and production-style AArch64 compile pass. ASan/UBSan passes 15 applicable scenarios with the CP152 no-descendant compatibility exception. Prototype-only.
+- **Verification:** CP150 AArch64 full build, portable suite, ASan+UBSan, source-custody checker and x86-64 recovery-test cross-compile passed. CP151 14-scenario lifecycle suite, ten repeats, ASan/UBSan, GCC analyzer and x86-64 cross-build passed. CP152 15-scenario strict lifecycle suite, ten repeats, GCC analyzer and x86-64 cross-build passed. CP153 16-scenario suite, ten repeats, GCC analyzer, x86-64 cross-build and production-style AArch64 object compile passed; ASan/UBSan scope is explicitly limited as noted above. The x86 binaries in CP150–CP153 were not executed on native x86 hardware.
+- **Adjacent suites:** full Mini Horizon V2 offline CI passed; Zero process-lifecycle prototype passed 16 strict scenarios. Its enroll/arm callbacks remain test stubs and are not production BPF/Zero wiring.
 - **Dependency refresh:** SSDB GRID, Arcum Auth and Arcum Horizon source pins and qualification limits are recorded in the dependency audit linked above.
 
 ## Project status — NOT production-complete
 
 ZH-013, ZH-015 and overall Zero Horizon remain PARTIAL. The remaining acceptance work is grouped in [REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md). Detailed earlier engineering acceptance criteria are preserved in [REMAINING-WORK-PLAN-DETAILS-ARCHIVE.md](docs/REMAINING-WORK-PLAN-DETAILS-ARCHIVE.md).
 
-CP152 does not establish kernel-owned atomic child admission, complete process containment on every kernel, measured immutable exec, full syscall allowlisting, complete Landlock/cgroup isolation, native x86 hardware/KVM, Firecracker/jailer, TPM anti-rollback, physical power/controller-cache durability, provider snapshot rollback, independent kernel/LSM/BPF review, canonical installed SSDB/Auth services, AMF/ANP deployment, Zero-managed Mini Horizon production composition, live Arcum Horizon acceptance, Terminal V4 pilot or signed release/update/rollback/operations. QEMU TCG, process kill/reopen, seccomp prototype tests and portable tests are not substitutes for those gates.
+CP153 does not establish kernel-owned atomic child admission, complete process containment on every kernel, measured immutable exec, full syscall allowlisting, complete Landlock/cgroup isolation, native x86 hardware/KVM, Firecracker/jailer, TPM anti-rollback, physical power/controller-cache durability, provider snapshot rollback, independent kernel/LSM/BPF review, canonical installed SSDB/Auth services, AMF/ANP deployment, Zero-managed Mini Horizon production composition, live Arcum Horizon acceptance, Terminal V4 pilot or signed release/update/rollback/operations. QEMU TCG, process kill/reopen, seccomp prototype tests and portable tests are not substitutes for those gates.
 
 ## Earlier detailed notes
 
-The previous full ZH-000–ZH-015 register is preserved in `MILESTONES-DETAILS-ARCHIVE.md`. The previous detailed remaining-work acceptance plan is preserved in `docs/REMAINING-WORK-PLAN-DETAILS-ARCHIVE.md`. Scoped CP081–CP151 evidence remains in `checkpoints/LATEST.md`, the history files and TRYOUTS ledger. See `checkpoints/history/ZH-CP-152-2026-12-23.md` for the latest incremental milestone.
+The previous full ZH-000–ZH-015 register is preserved in `MILESTONES-DETAILS-ARCHIVE.md`. The previous detailed remaining-work acceptance plan is preserved in `docs/REMAINING-WORK-PLAN-DETAILS-ARCHIVE.md`. Scoped CP081–CP152 evidence remains in `checkpoints/LATEST.md`, the history files and TRYOUTS ledger. See `checkpoints/history/ZH-CP-153-2026-12-23.md` for the latest incremental milestone.

@@ -92,6 +92,13 @@ int zp_group_init(struct zp_group *group, uint64_t generation);
  * the already-open executable descriptor. Symlinks and set-ID executables
  * are rejected. argv/envp must remain valid in the child after fork.
  *
+ * Both vectors are mandatory and explicitly supplied; the parent
+ * environment is never inherited. argv is capped at 128 entries / 64 KiB
+ * total, with 4 KiB per entry. envp is capped at 128 entries / 32 KiB total,
+ * with 4 KiB per entry. Environment names are restricted to PATH, LANG,
+ * LC_ALL, TZ and APP_*; malformed, duplicate and unapproved
+ * loader/runtime variables are rejected pre-fork.
+ *
  * The new process is a direct child of the group owner. No workload code
  * executes before zp_group_release_all() commits the complete group.
  */

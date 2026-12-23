@@ -1597,3 +1597,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for blocking the standard fork/vfork/clone/clone3 creation paths in the isolated userspace prototype.
 - **Does not prove:** kernel-owned atomic group admission, every process-creation mechanism on all kernels, production Zero LSM wiring, complete sandboxing, native x86 runtime or production release readiness.
 - **Evidence:** integration/zero-process-lifecycle/results/cp152-no-descendants-seccomp-20261223.
+
+
+## ZH-T126 — CP153 explicit bounded child environment (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle).
+- **Method:** require explicit argv/envp; remove ambient environ fallback; cap vector counts, entry sizes and aggregate bytes; accept only unique valid PATH/LANG/LC_ALL/TZ/APP_* keys; reject loader/runtime injection names; verify the child receives only the supplied environment.
+- **Observed:** strict lifecycle suite 16/16 PASS; ten repeat runs PASS; ASan/UBSan 15 applicable scenarios pass with the known CP152 no-descendant compatibility exception; GCC analyzer emits no diagnostics and its binary passes 16/16; x86-64 cross-build PASS (not executed); production-style AArch64 object compile without test macros PASS; evidence SHA256SUMS validates.
+- **Verdict:** PASS for explicit bounded environment handling in the isolated userspace prototype.
+- **Does not prove:** semantic app manifest authorization, full process containment, immutable measured exec, production Zero integration, native x86 runtime or overall production readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp153-explicit-child-environment-20261223.
