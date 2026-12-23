@@ -1,0 +1,18 @@
+PASS shared atomic group commit; all children remain held until one release
+PASS post-freeze spawn denied
+PASS partial enrollment aborts every held process before exec
+PASS arm callback failure prevents workload exec
+PASS exited process identity blocks group freeze
+PASS sealed executable snapshot survives source inode mutation and path replacement
+PASS executable snapshot size is capped at 128 MiB before copy/fork
+PASS symlink executable rejected before child creation
+PASS execveat failure is surfaced and group aborts fail closed
+PASS explicit child environment, no parent inheritance, allowlist and argv/envp bounds
+PASS child seccomp denies unshare/setns and mount API family before workload READY/exec
+PASS fork/vfork/clone/clone3 descendant creation denied after group commit
+PASS child exec has no_new_privs, null stdio, cwd=/, umask=077, bounded rlimits and no inherited high FD
+PASS 32-member group limit; 33rd launch rejected
+PASS shutdown before group release keeps workloads unexecuted
+PASS active-group revocation, pidfd reaping and stale-generation rejection after restart
+PASS supervisor death signal terminates post-exec workload
+PASS all zero-process-lifecycle prototype tests

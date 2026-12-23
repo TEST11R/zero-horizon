@@ -84,13 +84,19 @@ typedef int (*zp_arm_fn)(uint64_t, size_t, void *);
 int zp_group_init(struct zp_group *group, uint64_t generation);
 
 /*
- * Open a pinned ELF executable and start it behind the group gate.
+ * Snapshot a validated ELF executable into a sealed executable memfd and
+ * start it behind the group gate. The source must be a regular, non-set-ID
+ * ELF64 image for the host architecture and no larger than 128 MiB. The
+ * copied image is sealed against writes, growth, shrinkage and executable-bit
+ * changes before fork; the child later execveat()s that sealed descriptor.
+ * Source stat metadata is still recorded as identity context, not as a
+ * cryptographic approval or measured-exec digest.
  *
  * Child startup is performed by this module: it sets a parent-death signal,
  * PR_SET_NO_NEW_PRIVS, sanitizes stdio, marks inherited descriptors
  * CLOEXEC, reports READY, waits on the shared group gate, then execveat()s
- * the already-open executable descriptor. Symlinks and set-ID executables
- * are rejected. argv/envp must remain valid in the child after fork.
+ * the sealed executable descriptor. Symlinks and set-ID executables are
+ * rejected. argv/envp must remain valid in the child after fork.
  *
  * Both vectors are mandatory and explicitly supplied; the parent
  * environment is never inherited. argv is capped at 128 entries / 64 KiB

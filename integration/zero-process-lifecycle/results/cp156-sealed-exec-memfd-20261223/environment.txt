@@ -1,0 +1,6 @@
+date_utc=2026-12-23T19:21:16Z
+host=era
+kernel=Linux 7.0.0-1017-oracle
+arch=aarch64
+compiler=cc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+x86_64_cross_compile=PASS (not executed on AArch64 host)

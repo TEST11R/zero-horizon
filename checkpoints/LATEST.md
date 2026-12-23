@@ -1,3 +1,13 @@
+# Zero-Horizon latest checkpoint — ZH-CP-156
+
+**CP156: VALIDATED for the isolated lifecycle prototype on era (AArch64).** The launcher validates a non-set-ID ELF64 source, caps it at 128 MiB, copies it to an MFD_EXEC memfd, verifies the source stat tuple before and after copying, applies F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_EXEC | F_SEAL_SEAL, reads the seal set back and confirms pwrite is denied. The held workload executes the sealed snapshot via execveat(AT_EMPTY_PATH). Regression tests mutate the original source inode in place and replace its pathname after snapshot creation; the child still executes the pre-mutation image. A sparse oversized ELF is rejected with EFBIG before fork.
+
+**Verification:** strict lifecycle suite 17/17 PASS; ten complete repeat runs 10/10 PASS; GCC 13.3.0 -fanalyzer clean and analyzer binary 17/17 PASS; ASan/UBSan 16 applicable scenarios PASS using the CP152 compatibility build (no-descendant filter/test omitted); production-style AArch64 object compile PASS; x86-64 cross-build PASS (not executed natively); git diff --check PASS. Evidence: [CP156 history](history/ZH-CP-156-2026-12-23.md), [CP156 engineering note](../docs/CP156-SEALED-EXECUTABLE-SNAPSHOT.md), and [CP156 evidence bundle](../integration/zero-process-lifecycle/results/cp156-sealed-exec-memfd-20261223/).
+
+**Boundary:** a sealed snapshot is not an authenticated or signed image. Source stat metadata is not a content digest or approval, and this does not replace the production kernel-verified measured-exec path. Enrollment and arm callbacks remain test stubs; no production BPF/Zero policy changed. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-154
 
 **CP154: VALIDATED for the isolated lifecycle prototype on era (AArch64).** Before CHILD_READY, the launcher now sets cwd to /, umask 0077, RLIMIT_CORE=0, RLIMIT_NOFILE capped at 64 (or a lower inherited hard limit), and RLIMIT_FSIZE capped at 64 MiB (or a lower inherited hard limit). The open-FD cap is applied only after stdio setup and inherited descriptors are marked CLOEXEC, preserving the 32-member group path. The executed workload verifies these exact values. All 16 strict scenarios pass, 10 repeat runs pass, GCC -fanalyzer is clean, the x86-64 cross-build passes, the production-style AArch64 object compile passes, and ASan/UBSan passes 15 applicable scenarios with the documented CP152 no-descendant compatibility exception. Evidence: [CP154 history](history/ZH-CP-154-2026-12-23.md), [CP154 engineering note](../docs/CP154-DEFAULT-LAUNCH-CONTEXT.md), and [CP154 evidence bundle](../integration/zero-process-lifecycle/results/cp154-default-launch-context-20261223/).

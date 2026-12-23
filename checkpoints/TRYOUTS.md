@@ -1618,3 +1618,13 @@ A test execution and a security result are different claims. A missing prerequis
 - **Does not prove:** filesystem sandboxing, mount namespace isolation, immutable measured exec, kernel-owned group membership, production Zero integration, native x86 runtime or overall production readiness.
 - **Additional probe:** FS_IOC_ENABLE_VERITY returned EOPNOTSUPP on the tested /data ext4 mount; no immutable-executable claim is made.
 - **Evidence:** integration/zero-process-lifecycle/results/cp154-default-launch-context-20261223.
+
+
+## ZH-T128 — CP156 sealed executable snapshot (2026-12-23)
+
+- **Target:** isolated integration/zero-process-lifecycle launcher on era (AArch64, Linux 7.0.0-1017-oracle).
+- **Method:** validate ELF source, cap image size at 128 MiB, snapshot to MFD_EXEC memfd, verify source stat tuple before/after copy, apply and read back WRITE/GROW/SHRINK/EXEC/SEAL seals, and verify pwrite denial. Execute the sealed snapshot only after group commit.
+- **Observed:** in-place mutation of the original source inode and replacement of its pathname after snapshot creation do not change the child image. Oversized sparse ELF is rejected with EFBIG before fork. Strict lifecycle suite 17/17 PASS; ten repeats PASS; GCC analyzer clean and 17/17 PASS; ASan/UBSan 16 applicable scenarios PASS under CP152 compatibility mode; production-style AArch64 object compile PASS; x86-64 cross-build PASS (not executed natively); git diff --check PASS.
+- **Verdict:** PASS for immutable post-copy executable bytes within the isolated userspace prototype on the tested AArch64 kernel.
+- **Does not prove:** source authenticity, signed-manifest authorization, cryptographic measurement, production BPF LSM enforcement, native x86 runtime, kernel-owned task admission, hostile-root resistance or production release readiness.
+- **Evidence:** integration/zero-process-lifecycle/results/cp156-sealed-exec-memfd-20261223.

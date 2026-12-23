@@ -8,6 +8,7 @@
 #include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
+#include <linux/memfd.h>
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
 #include <poll.h>
@@ -42,6 +43,29 @@
 #define ZP_MAX_ARG_BYTES (64u * 1024u)
 #define ZP_MAX_ENV_BYTES (32u * 1024u)
 #define ZP_MAX_VECTOR_ENTRY 4096u
+#define ZP_MAX_EXEC_IMAGE_BYTES (128u * 1024u * 1024u)
+
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS (1024 + 9)
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS (1024 + 10)
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
+#endif
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
 
 enum child_message_type { CHILD_READY = 1, CHILD_ERROR = 2 };
 struct child_message { uint32_t type; int32_t error_number; };
@@ -465,11 +489,140 @@ static void child_launch_exec(pid_t expected_parent, int executable_fd,
     child_report_error(status_fd, errno);
 }
 
-static int open_exec_image(const char *path, struct stat *st_out) {
-    struct open_how how;
+static int validate_exec_elf_fd(int fd) {
     unsigned char ident[EI_NIDENT];
     uint16_t machine = 0;
-    int fd;
+    ssize_t n;
+    do { n = pread(fd, ident, sizeof(ident), 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(ident) ||
+        memcmp(ident, ELFMAG, SELFMAG) != 0 ||
+        ident[EI_CLASS] != ELFCLASS64 || ident[EI_DATA] != ELFDATA2LSB) {
+        errno = ENOEXEC;
+        return -1;
+    }
+    do { n = pread(fd, &machine, sizeof(machine), 18); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof(machine)) { errno = ENOEXEC; return -1; }
+#if defined(__aarch64__)
+    if (machine != EM_AARCH64) { errno = ENOEXEC; return -1; }
+#elif defined(__x86_64__)
+    if (machine != EM_X86_64) { errno = ENOEXEC; return -1; }
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+    return 0;
+}
+
+static int exec_source_stat_unchanged(const struct stat *expected,
+                                      const struct stat *actual) {
+    return expected->st_dev == actual->st_dev &&
+           expected->st_ino == actual->st_ino &&
+           expected->st_mode == actual->st_mode &&
+           expected->st_uid == actual->st_uid &&
+           expected->st_gid == actual->st_gid &&
+           expected->st_size == actual->st_size &&
+           expected->st_mtim.tv_sec == actual->st_mtim.tv_sec &&
+           expected->st_mtim.tv_nsec == actual->st_mtim.tv_nsec &&
+           expected->st_ctim.tv_sec == actual->st_ctim.tv_sec &&
+           expected->st_ctim.tv_nsec == actual->st_ctim.tv_nsec;
+}
+
+/* Copy the validated source into an executable memfd and seal the copied
+ * bytes before any child is forked. The source stat check detects ordinary
+ * in-place writes racing the copy; the sealed memfd is the actual exec image. */
+static int create_sealed_exec_image(int source_fd,
+                                    const struct stat *source_stat) {
+    struct stat before, after, copied;
+    unsigned char buffer[65536];
+    const int required_seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK |
+                               F_SEAL_SEAL | F_SEAL_EXEC;
+    off_t offset = 0;
+    int memfd = -1;
+    int seals;
+
+    if (!source_stat || source_stat->st_size <= 0) { errno = ENOEXEC; return -1; }
+    if ((uint64_t)source_stat->st_size > ZP_MAX_EXEC_IMAGE_BYTES) {
+        errno = EFBIG;
+        return -1;
+    }
+    if (fstat(source_fd, &before) != 0) return -1;
+    if (!exec_source_stat_unchanged(source_stat, &before)) {
+        errno = ESTALE;
+        return -1;
+    }
+
+    memfd = (int)syscall(SYS_memfd_create, "zero-workload-image",
+                         MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_EXEC);
+    if (memfd < 0) return -1;
+
+    while (offset < source_stat->st_size) {
+        size_t wanted = sizeof(buffer);
+        ssize_t n;
+        size_t written = 0;
+        off_t remaining = source_stat->st_size - offset;
+        if (remaining < (off_t)wanted) wanted = (size_t)remaining;
+        do { n = pread(source_fd, buffer, wanted, offset); }
+        while (n < 0 && errno == EINTR);
+        if (n <= 0) {
+            if (n == 0) errno = ESTALE;
+            goto fail;
+        }
+        while (written < (size_t)n) {
+            ssize_t w = pwrite(memfd, buffer + written,
+                               (size_t)n - written, offset + (off_t)written);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                if (w == 0) errno = EIO;
+                goto fail;
+            }
+            written += (size_t)w;
+        }
+        offset += n;
+    }
+
+    if (fstat(source_fd, &after) != 0) goto fail;
+    if (!exec_source_stat_unchanged(source_stat, &after) ||
+        !exec_source_stat_unchanged(&before, &after)) {
+        errno = ESTALE;
+        goto fail;
+    }
+    if (fstat(memfd, &copied) != 0) goto fail;
+    if (!S_ISREG(copied.st_mode) || copied.st_size != source_stat->st_size) {
+        errno = EIO;
+        goto fail;
+    }
+    if (validate_exec_elf_fd(memfd) != 0) goto fail;
+    if (fchmod(memfd, 0500) != 0) goto fail;
+    if (fcntl(memfd, F_ADD_SEALS, required_seals) != 0) goto fail;
+    seals = fcntl(memfd, F_GET_SEALS);
+    if (seals < 0 || (seals & required_seals) != required_seals) {
+        errno = EIO;
+        goto fail;
+    }
+    {
+        unsigned char probe = 0;
+        errno = 0;
+        if (pwrite(memfd, &probe, sizeof(probe), 0) != -1 || errno != EPERM) {
+            errno = EIO;
+            goto fail;
+        }
+    }
+    return memfd;
+
+fail:
+    {
+        int saved = errno;
+        if (memfd >= 0) close(memfd);
+        errno = saved;
+    }
+    return -1;
+}
+
+static int open_exec_image(const char *path, struct stat *st_out) {
+    struct open_how how;
+    int fd, sealed_fd;
 
     if (!path || path[0] != '/' || !st_out) { errno = EINVAL; return -1; }
     memset(&how, 0, sizeof(how));
@@ -484,25 +637,11 @@ static int open_exec_image(const char *path, struct stat *st_out) {
         errno = EACCES;
         goto fail;
     }
-    if (pread(fd, ident, sizeof(ident), 0) != (ssize_t)sizeof(ident) ||
-        memcmp(ident, ELFMAG, SELFMAG) != 0 ||
-        ident[EI_CLASS] != ELFCLASS64 || ident[EI_DATA] != ELFDATA2LSB) {
-        errno = ENOEXEC;
-        goto fail;
-    }
-    if (pread(fd, &machine, sizeof(machine), 18) != (ssize_t)sizeof(machine)) {
-        errno = ENOEXEC;
-        goto fail;
-    }
-#if defined(__aarch64__)
-    if (machine != EM_AARCH64) { errno = ENOEXEC; goto fail; }
-#elif defined(__x86_64__)
-    if (machine != EM_X86_64) { errno = ENOEXEC; goto fail; }
-#else
-    errno = ENOTSUP;
-    goto fail;
-#endif
-    return fd;
+    if (validate_exec_elf_fd(fd) != 0) goto fail;
+    sealed_fd = create_sealed_exec_image(fd, st_out);
+    if (sealed_fd < 0) goto fail;
+    close(fd);
+    return sealed_fd;
 fail:
     {
         int saved = errno;

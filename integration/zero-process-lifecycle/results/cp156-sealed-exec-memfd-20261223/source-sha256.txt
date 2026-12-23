@@ -1,0 +1,3 @@
+fb6f8029a25388b658744370a318e4a56ca2ca60d968551618f84951e6697cba  integration/zero-process-lifecycle/src/zp_lifecycle.c
+82418b8cc3302caeb22a902db47a2d30790423898e87ae918b5feb06e06df4cc  integration/zero-process-lifecycle/tests/test_lifecycle.c
+9a68d5517e53fe5d2f961b9bd782b501c625673984145cba4692fce63c14561a  integration/zero-process-lifecycle/include/zp_lifecycle.h

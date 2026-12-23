@@ -1364,9 +1364,12 @@ with the existing environment, seccomp and FD conditions.
 
 This is launch hygiene, not filesystem isolation: / is not a private root,
 and the launcher does not install a per-workload mount namespace or Landlock
-allowlist. The executable FD still pins an inode, not immutable contents.
-The CP155 fs-verity probe returned EOPNOTSUPP for FS_IOC_ENABLE_VERITY on the
-tested /data ext4 mount, so no immutable measured-exec claim is made. The
-probe does not establish that other ext4 mounts/configurations cannot support
-fs-verity. Evidence:
-integration/zero-process-lifecycle/results/cp154-default-launch-context-20261223/.
+allowlist. At CP154 the executable FD pinned an inode, but did not freeze its
+contents. CP155's fs-verity enable probe returned EOPNOTSUPP for
+FS_IOC_ENABLE_VERITY on the tested /data ext4 mount; that result does not
+establish that other ext4 mounts/configurations cannot support fs-verity.
+CP156 subsequently adds a sealed MFD_EXEC copy in the isolated lifecycle
+prototype. That prevents post-snapshot writes to the copied image, but does
+not authenticate the source or provide a cryptographic approval/measurement.
+Evidence: integration/zero-process-lifecycle/results/cp154-default-launch-context-20261223/
+and integration/zero-process-lifecycle/results/cp156-sealed-exec-memfd-20261223/.

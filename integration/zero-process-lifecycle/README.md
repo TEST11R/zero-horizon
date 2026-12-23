@@ -14,10 +14,16 @@ worktree. It does not modify the imported upstream Zero Core implementation.
   arbitrary PID and a presumed gate descriptor.
 - Executable opening via openat2() with RESOLVE_NO_SYMLINKS and
   RESOLVE_NO_MAGICLINKS; the target must be a regular executable ELF64,
-  little-endian binary for the host architecture, and must not have set-ID bits.
-- The executable is opened before fork() and invoked later using
-  execveat(AT_EMPTY_PATH) on that already-open descriptor. Replacing the path
-  after admission does not change which inode the child executes.
+  little-endian binary for the host architecture, must not have set-ID bits,
+  and must be no larger than 128 MiB.
+- Before fork(), the validated source is copied into an MFD_EXEC memfd. The
+  launcher verifies the source stat tuple remained unchanged during the copy,
+  validates the copied ELF header, sets its executable mode, and applies
+  F_SEAL_WRITE, F_SEAL_GROW, F_SEAL_SHRINK and F_SEAL_EXEC together with
+  F_SEAL_SEAL. It reads the seal set back and verifies that pwrite is denied.
+  The child later executes this sealed snapshot through execveat(AT_EMPTY_PATH).
+  Mutating or replacing the original source inode after snapshot creation
+  cannot change the copied bytes the child executes.
 - A trusted child bootstrap which sets PR_SET_PDEATHSIG=SIGKILL,
   PR_SET_NO_NEW_PRIVS, resets inherited signal dispositions/mask, redirects
   stdin/stdout/stderr to /dev/null, and marks all inherited descriptors
@@ -75,41 +81,42 @@ published. This is still userspace coordination, not a kernel security group.
 
 ## Test evidence
 
-The test executable has 16 scenarios:
+The test executable has 17 scenarios:
 
 1. multi-member two-phase admission and one shared atomic release;
 2. admission denied after freeze;
 3. partial enrollment failure aborts every member before exec;
 4. arm failure prevents workload execution;
 5. process exit before freeze blocks admission;
-6. executable inode remains pinned across path replacement;
-7. symlink executable target rejected;
-8. execveat failure is reported and aborts the group;
-9. explicit child environment, with no parent-environment inheritance,
-   rejected LD_PRELOAD/PYTHONPATH/ZP_TEST_* values, duplicate/invalid keys,
-   oversized entries and bounded vector counts;
-10. child inherits the namespace/mount seccomp baseline and receives EACCES
+6. sealed executable snapshot survives in-place source-inode mutation and
+   replacement of the original pathname;
+7. executable images larger than 128 MiB are rejected before fork;
+8. symlink executable target rejected;
+9. execveat failure is reported and aborts the group;
+10. explicit child environment, with no parent-environment inheritance,
+    rejected LD_PRELOAD/PYTHONPATH/ZP_TEST_* values, duplicate/invalid keys,
+    oversized entries and bounded vector counts;
+11. child inherits the namespace/mount seccomp baseline and receives EACCES
     from the tested unshare, setns and mount-family syscalls;
-11. child cannot create descendants through fork, vfork, clone or clone3;
-12. child starts with no_new_privs, cwd=/, umask=0077, bounded core/file/
-    size/open-FD limits, null stdio and no inherited high-numbered FD;
-13. 32-member limit enforced; a 33rd launch is rejected;
-14. shutdown before release keeps workloads unexecuted;
-15. active-group revocation and generation restart reject stale references;
-16. supervisor death terminates an already-exec'd workload.
+12. child cannot create descendants through fork, vfork, clone or clone3;
+13. child starts with no_new_privs, cwd=/, umask=0077, bounded core,
+    file-size and open-FD limits, null stdio and no inherited high-numbered FD;
+14. 32-member limit enforced; a 33rd launch is rejected;
+15. shutdown before release keeps workloads unexecuted;
+16. active-group revocation and generation restart reject stale references;
+17. supervisor death terminates an already-exec'd workload.
 
-On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 16
+On the era host (Linux 7.0.0-1017-oracle, AArch64, GCC 13.3.0), all 17
 scenarios pass with strict warnings and the full suite also passed ten
-consecutive repeat runs. A production-style AArch64 object compile without
-test macros passed; the source has no reference to the ambient environ symbol.
-The environment policy is identical in test and normal builds. ASan + UBSan
-with leak detection passed 15 applicable scenarios in the CP152 sanitizer-
-compat build; it omits only the process-creation deny entries and dedicated
+consecutive repeat runs. GCC -fanalyzer emitted no diagnostics and its
+normal-policy binary passed all 17 scenarios. ASan + UBSan with leak
+detection passed 16 applicable scenarios in the CP152 sanitizer-compat
+build; it omits only the process-creation deny entries and dedicated
 no-descendant test because the instrumented worker exits nonzero under that
-filter. GCC -fanalyzer emitted no diagnostics and its normal-policy binary
-passed all 16 scenarios. An x86-64 cross-build compiled with -Werror; it has
-not been executed on native x86 hardware. Evidence is stored under
-results/cp153-explicit-child-environment-20261223/.
+filter. A production-style AArch64 object compile passed, and an x86-64
+cross-build compiled with -Werror; the x86 binary was not executed on native
+hardware. Evidence is stored under
+results/cp156-sealed-exec-memfd-20261223/.
 
 Run:
 
@@ -123,10 +130,16 @@ arcum_seal_add_pid() or arcum_seal_arm().
 
 Important limits:
 
-- The executable file descriptor pins an inode, not immutable file contents.
-  Another writer with access to the same inode could modify bytes before exec.
-  Production requires a kernel-verified immutable measurement (for example,
-  fs-verity/IMA or an equivalent measured-exec contract).
+- The launcher executes an anonymous memfd snapshot sealed against further
+  writes, growth, shrinkage and executable-bit changes. This prevents later
+  mutation of the copied snapshot, but it does not authenticate the source,
+  prove that it was approved, provide a cryptographic digest to the enrollment
+  authority, or establish a kernel-enforced measured-exec decision. The source
+  inode metadata in zp_process_ref is not a content hash. Production still
+  requires a reviewed signed-manifest and kernel-verified immutable measurement
+  path (for example, fs-verity/IMA or an equivalent measured-exec contract).
+  The 128 MiB cap is a bounded prototype policy, not a compatibility promise
+  for all production application images.
 - The supplied argv and envp remain trusted supervisor inputs, but CP153
   now enforces exact vector bounds, unique KEY=VALUE entries, a narrow
   environment-name allowlist and no parent-environment fallback. It does

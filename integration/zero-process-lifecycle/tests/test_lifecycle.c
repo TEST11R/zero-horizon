@@ -480,7 +480,7 @@ static int test_process_exit_before_freeze(void) {
     return 0;
 }
 
-static int test_exec_image_pinned_by_fd(void) {
+static int test_exec_image_is_sealed_snapshot(void) {
     struct zp_group group;
     struct cb_state cb = {0};
     struct zp_process_ref member;
@@ -531,21 +531,80 @@ static int test_exec_image_pinned_by_fd(void) {
     argv[3] = marker; argv[4] = NULL;
     CHECK(zp_group_spawn_exec_held(&group, exec_copy, argv, envp,
                                   ZP_ROLE_MINI_HORIZON, &member) == 0,
-          "spawn from executable fd");
-    CHECK(rename(exec_copy, moved) == 0, "rename pinned executable path");
+          "spawn from sealed executable snapshot");
+    CHECK(rename(exec_copy, moved) == 0, "rename original executable path");
+    target = open(moved, O_WRONLY | O_CLOEXEC);
+    CHECK(target >= 0, "open original inode for post-snapshot mutation");
+    CHECK(pwrite(target, "NOPE", 4, 0) == 4,
+          "mutate original executable inode after snapshot creation");
+    close(target); target = -1;
     target = open(exec_copy, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
-    CHECK(target >= 0, "install non-ELF replacement at original path");
+    CHECK(target >= 0, "install replacement at original executable path");
     CHECK(write(target, "not an executable image\n", 24) == 24, "write replacement");
     close(target); target = -1;
 
     CHECK(zp_group_freeze(&group, enroll_cb, arm_cb, &cb) == 0, "freeze pinned image");
     CHECK(zp_group_release_all(&group) == 0, "exec pinned image");
-    CHECK(wait_marker(marker, 2000) == 0, "original image executes despite path replacement");
+    CHECK(wait_marker(marker, 2000) == 0,
+          "sealed snapshot executes original bytes despite inode mutation and path replacement");
     CHECK(zp_group_shutdown(&group, 10) == 0, "shutdown");
     CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
           WEXITSTATUS(group.members[0].wait_status) == 0, "pinned worker exited and was reaped");
     CHECK(zp_group_destroy(&group) == 0, "destroy");
-    puts("PASS executable inode pinned across path replacement");
+    puts("PASS sealed executable snapshot survives source inode mutation and path replacement");
+    return 0;
+}
+
+static int test_exec_image_size_is_bounded(void) {
+    struct zp_group group;
+    struct zp_process_ref ref;
+    char large_image[256], marker_path[256];
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    unsigned char header[4096];
+    int source = -1, target = -1;
+    ssize_t n;
+
+    CHECK(make_path(large_image, sizeof(large_image), "oversized-executable") == 0,
+          "oversized executable path");
+    CHECK(make_path(marker_path, sizeof(marker_path), "oversized-executable.marker") == 0,
+          "oversized executable marker path");
+    source = open(self_executable, O_RDONLY | O_CLOEXEC);
+    CHECK(source >= 0, "open ELF source for oversized fixture");
+    n = read(source, header, sizeof(header));
+    if (n != (ssize_t)sizeof(header)) {
+        int saved = errno ? errno : EIO;
+        close(source); source = -1; errno = saved;
+        CHECK(0, "read ELF header fixture");
+    }
+    if (close(source) != 0) { source = -1; CHECK(0, "close ELF source fixture"); }
+    source = -1;
+    target = open(large_image, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0700);
+    CHECK(target >= 0, "create sparse oversized executable fixture");
+    if (write(target, header, sizeof(header)) != (ssize_t)sizeof(header)) {
+        int saved = errno ? errno : EIO;
+        close(target); target = -1; errno = saved;
+        CHECK(0, "write valid ELF prefix");
+    }
+    if (ftruncate(target, (off_t)(128u * 1024u * 1024u + 1u)) != 0) {
+        int saved = errno;
+        close(target); target = -1; errno = saved;
+        CHECK(0, "extend executable fixture beyond configured image bound");
+    }
+    if (close(target) != 0) { target = -1; CHECK(0, "close oversized executable fixture"); }
+    target = -1;
+    CHECK(chmod(large_image, 0700) == 0, "mark oversized ELF executable");
+
+    CHECK(zp_group_init(&group, 2016) == 0, "init oversized-executable group");
+    argv[0] = large_image; argv[1] = "--zp-worker"; argv[2] = "exit";
+    argv[3] = marker_path; argv[4] = NULL;
+    CHECK(zp_group_spawn_exec_held(&group, large_image, argv, envp,
+                                  ZP_ROLE_PROVIDER, &ref) == -1 && errno == EFBIG,
+          "oversized executable rejected before child creation");
+    CHECK(group.member_count == 0 && marker_absent(marker_path) == 0,
+          "oversized executable starts no child workload");
+    CHECK(zp_group_destroy(&group) == 0, "destroy oversized-executable group");
+    CHECK(unlink(large_image) == 0, "remove sparse oversized executable fixture");
+    puts("PASS executable snapshot size is capped at 128 MiB before copy/fork");
     return 0;
 }
 
@@ -1075,7 +1134,8 @@ int main(int argc, char **argv) {
         test_partial_enrollment_aborts_all() != 0 ||
         test_arm_failure_never_executes() != 0 ||
         test_process_exit_before_freeze() != 0 ||
-        test_exec_image_pinned_by_fd() != 0 ||
+        test_exec_image_is_sealed_snapshot() != 0 ||
+        test_exec_image_size_is_bounded() != 0 ||
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
         test_environment_is_explicit_and_bounded() != 0 ||
