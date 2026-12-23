@@ -13,9 +13,10 @@ zero_core=$(CDPATH= cd -- "$here/.." && pwd)
 qemu=qemu-system-x86_64
 cc=x86_64-linux-gnu-gcc
 runs=3
-# The old arm-success fixture predates mandatory Guardian enrollment.
-# The CP081/082 cleanup fixture is the current Guardian-backed ARM test.
-modes="full-seal-init task-free-cleanup"
+# The legacy arm-success fixture predates mandatory Guardian enrollment.
+# The current default includes an exec-separated Guardian owner-death test
+# followed by CP081/082 task-free identity cleanup.
+modes="full-seal-init guardian-owner-death task-free-cleanup"
 if printenv X86_QEMU_MODES >/dev/null 2>&1; then modes=$(printenv X86_QEMU_MODES); fi
 if printenv QEMU_SYSTEM_X86_64 >/dev/null 2>&1; then qemu=$(printenv QEMU_SYSTEM_X86_64); fi
 if printenv X86_CC >/dev/null 2>&1; then cc=$(printenv X86_CC); fi
@@ -50,7 +51,11 @@ sha256sum "$kernel" "$zero_core/bin-x86/arcum-bpf-command-policy-guest" \
 for mode in $modes; do
     case "$mode" in
         full-seal-init) marker=ZH044_X86_64_FULL_SEAL_INIT_PASS; init_arg=--full-seal-init ;;
-        arm-success) marker=ZH044_X86_64_TASK_STORAGE_ARM_PASS; init_arg=--arm-success ;;
+        guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS; init_arg=--guardian-owner-death ;;
+        arm-success)
+            echo "arm-success is obsolete: current production ARM requires an active Guardian; use guardian-owner-death" >&2
+            exit 2
+            ;;
         task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS; init_arg=--task-free-cleanup ;;
         task-free-capacity-cleanup) marker=ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS; init_arg=--task-free-capacity-cleanup ;;
         task-free-concurrent-reaper) marker=ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS; init_arg=--task-free-concurrent-reaper ;;
@@ -79,6 +84,18 @@ for mode in $modes; do
            [ "$mode" = "task-free-capacity-primary-crash-after-signal" ]; then
             grep -q 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' "$log" || {
                 echo "FAIL x86 CP082 supervisor task_free retirement marker missing run $run" >&2
+                tail -160 "$log" >&2
+                exit 1
+            }
+        fi
+        if [ "$mode" = "guardian-owner-death" ]; then
+            grep -q 'ZH065_GUARDIAN_REAPER_WORKER_PASS' "$log" || {
+                echo "FAIL x86 Guardian owner-death reaper worker marker missing run $run" >&2
+                tail -160 "$log" >&2
+                exit 1
+            }
+            grep -q 'ZH066_GUARDIAN_STANDBY_CLEAN_EXIT' "$log" || {
+                echo "FAIL x86 Guardian standby clean-exit marker missing run $run" >&2
                 tail -160 "$log" >&2
                 exit 1
             }

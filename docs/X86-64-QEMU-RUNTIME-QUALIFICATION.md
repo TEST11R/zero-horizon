@@ -99,3 +99,65 @@ virtualization acceleration, other distributions, other kernel versions,
 or hardware-backed isolation. Independent kernel/BPF review and the wider
 kernel/filesystem/namespace matrix remain open. ZH-013 and ZH-015 remain
 PARTIAL; this checkpoint does not make Arcum Zero production-ready.
+
+
+---
+
+## CP146 — current-source x86-64 build and protected lifecycle TCG qualification — 2026-12-23
+
+**Status: VALIDATED for the recorded x86-64 QEMU TCG guest matrix and x86 cross-build. This is not native x86 hardware qualification.**
+
+### Platform and build inputs
+
+- Host: AArch64 Linux 7.0.0-1017-oracle.
+- Cross compiler: x86_64-linux-gnu-gcc (exact version recorded in the evidence directory).
+- Emulator: qemu-system-x86_64, system TCG with threaded multi-vCPU.
+- Guest kernel: Ubuntu 6.17.0-42-generic x86-64 bzImage.
+- Guest: q35, 2 vCPUs, 2 GiB RAM, static initramfs.
+- BPF LSM boot order: lockdown,capability,landlock,yama,apparmor,bpf,ima,evm.
+- Cross-build command:
+  `make -C zero-core -j2 CC=x86_64-linux-gnu-gcc BIN=/tmp/arcum-zero-core-x86-bin all`
+- The cross-build completed with exit code 0. It compiled the current CP145 source, including the CP130–CP145 supervisor lease, secret-memory layout, recovery journal, tests and source-custody contracts. Dynamic x86 C test binaries were compiled but not executed directly on the AArch64 host because the host has no x86 glibc runtime; the statically linked production BPF/LSM guest was executed inside x86 QEMU TCG.
+
+### Fresh current-source guest matrix
+
+All six scenario lanes passed 3/3 fresh x86-64 TCG boots (18 boots total):
+
+1. **Full seal initialization — 3/3.** Current production BTF and BPF LSM hook resolution, 18 owned links, production seal initialization, map custody/freeze checks and command-policy controls.
+2. **Guardian owner death — 3/3.** Two Guardian slots registered; post-ARM owner and unrelated process are denied Guardian signal/BPF access; owner pidfd loss triggers the exec-separated Guardian; it reaps the protected supervisor/workload; standby exits cleanly. Required markers: `ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS`, `ZH065_GUARDIAN_REAPER_WORKER_PASS`, `ZH066_GUARDIAN_STANDBY_CLEAN_EXIT`.
+3. **Task-free cleanup — 3/3.** CP081 workload identity retirement and CP082 supervisor identity retirement pass; all 33 successful-exit entries retire, the live sibling remains indexed, admission reservations return to zero, and the bounded reaper still reaps the supervisor/workload.
+4. **Full-capacity cleanup — 3/3.** CP100 exact 64-workload inventory/capacity boundary, subsequent task-free cleanup, and CP082 supervisor slot retirement pass.
+5. **Concurrent Guardian reaper — 3/3.** CP101 runs the bounded reaper while the full workload group is live, then confirms task-free identity retirement.
+6. **Full-capacity primary interruption/standby takeover — 3/3.** CP102 primary reports 66 matched, 65 signalled and one deliberately interrupted INFLIGHT result; standby resumes the same slot, persists ACCEPTED and completes 66/66 with zero failures.
+
+The checked-in x86 runner now defaults to `full-seal-init guardian-owner-death task-free-cleanup`, requires the Guardian worker and standby-exit markers, and rejects the obsolete `arm-success` fixture. That old fixture calls ARM without registering a Guardian; the current production ARM path correctly refuses it. The runner prints a clear message directing callers to `guardian-owner-death` instead. This is a fixture compatibility correction, not a weakening of the production Guardian precondition.
+
+### Reproduction
+
+Default runner, three fresh guest boots per mode:
+
+`X86_CC=x86_64-linux-gnu-gcc QEMU_SYSTEM_X86_64=qemu-system-x86_64 E2E_RUNS=3 sh zero-core/scripts/run-x86-qemu-runtime-qualification.sh KERNEL_BZIMAGE OUTPUT_DIR`
+
+Additional current-source lifecycle lanes:
+
+`X86_QEMU_MODES="task-free-capacity-cleanup task-free-concurrent-reaper task-free-capacity-primary-crash-after-signal" E2E_RUNS=3 sh zero-core/scripts/run-x86-qemu-runtime-qualification.sh KERNEL_BZIMAGE OUTPUT_DIR`
+
+### Evidence
+
+- Cross-build: `zero-core/tests/results/cp146-x86-cross-20261223/make-all.log`.
+- Six-lane TCG captures and hashes: `zero-core/tests/results/cp146-x86-tcg-20261223/`, `cp146-x86-checked-runner-20261223/`, `cp146-x86-lifecycle-matrix-20261223/`, `cp146-x86-runner-20261223/`.
+- Updated checked-in runner: `zero-core/scripts/run-x86-qemu-runtime-qualification.sh`.
+- Kernel, guest binary, initramfs and serial-log SHA-256 manifests are saved in each evidence directory.
+
+### Boundary
+
+This closes the stated current-source x86-64 *guest-emulation* matrix in QEMU TCG. It does not qualify native x86 hardware, native KVM acceleration, Firecracker/jailer, TPM, hardware-backed anti-rollback, physical power-loss/controller-cache durability, hostile provider snapshot rollback, other kernel versions/distributions, or independent kernel/LSM/BPF security review. The cross-compiled dynamic x86 userland test binaries were not executed directly on the AArch64 host. ZH-013 and ZH-015 and overall Zero Horizon remain PARTIAL.
+
+### Runner custody follow-up
+
+The Zero source-custody checker enforces the default mode list and marker
+contract in the x86 runner, including Guardian owner-death/reaper and clean
+standby exit, and rejects the obsolete Guardian-less arm-success fixture.
+After this runner/checker change, the AArch64 `make -j2 all`,
+`make test-portable`, full source-custody checker and `sh -n` runner syntax
+check all passed. Logs: `zero-core/tests/results/cp146-x86-runner-20261223/aarch64-*.log`.

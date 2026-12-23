@@ -1,0 +1,128 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+python3 scripts/check-bpf-command-custody.py
+mkdir -p /tmp/arcum-zero-core-x86-bin
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-gate src/gate_main.c src/probe.c src/util.c src/seal.c src/measured_exec.c
+PASS production BPF policy: CP056 drain, CP057 churn, CP058 held-fork/rollback, CP059 bounded index, CP060 PID-reuse/workload capacity, CP061 multi-supervisor, CP062 full supervisor capacity, CP063 supervisor publication rollback/retry, CP064 owner-death reaper gap, CP065 exec Guardian teardown, CP066 production dual-Guardian failover, CP067 persistent signal progress/idempotent takeover, CP068 standby-crash primary survival, CP069 dual-Guardian-loss lease fail-closed admission, CP070 frozen Guardian re-enrollment denial, CP071 duplicated/transferred BPF map-FD custody, CP072 pre-ARM Guardian replacement and post-ARM lockout, CP073 injected signal-helper interruption and standby takeover, CP074 pidfd poll liveness and durable recovery journal hardening, CP075 dual-Guardian-loss broker fallback, 18 owned hooks and TASK_STORAGE custody
+PASS CP081 exact task_free identity publication/retirement, 33-exit guest matrix and AArch64/x86_64 marker wiring
+PASS CP082 supervisor sched_process_exit identity publication, exact reserved-slot task_free retirement and AArch64/x86_64 guest marker wiring
+PASS CP083 signed owner LOCK receipt closes its authenticated channel against same-channel PUT/GET/UNLOCK/duplicate-LOCK probes
+PASS CP084 deterministic owner disconnect before LOCK GATED receipt; broker fails receipt delivery and continues revoke/self-retirement
+PASS CP085 correctly encrypted but truncated GATED receipt is rejected by owner and broker continues session/group revoke
+PASS CP086 commands pipelined behind LOCK remain unanswered; broker sends exactly one GATED receipt and closes the session
+PASS CP094 Guardian-backed userfaultfd hold verifies close=1/in_flight=1 with ACCEPTED unchanged, then primary Guardian drains and reaps the published child
+PASS CP095 same-QEMU persistent virtio disk reboot; volatile state rebuild; byte-identical owner keys and encrypted volume; fresh-owner-proof generation-2 recovery
+PASS CP091/CP093 progress reset occurs only under a held admission ticket; reset failure releases the ticket
+PASS CP087 pre-BPF exclusive pin namespace ownership; stale BPF object preservation; empty/stale namespace recovery denial
+PASS CP099 durable terminal journal survives forced QEMU-process death; a fresh QEMU process recovers generation 2
+PASS CP101 concurrent full-capacity task_free/Guardian-reaper scenario and AArch64/x86_64 marker wiring
+PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers
+PASS CP103 FIN half-close and CP104 abortive RST LOCK transport tests are wired to broker/owner and host runner
+PASS CP105 incomplete pre-auth handshake deadline and subsequent valid-owner listener recovery wiring
+PASS CP106 one absolute five-second monotonic deadline spans plaintext and encrypted handshake receives; slow-trickle fixture wired
+PASS CP107 absolute handshake deadline is shared across supervisor lease request/proof/ack; slow-trickle regression is wired
+PASS CP108 absolute send deadline covers raw/encrypted handshake and lease writes; non-reading-peer backpressure test is wired
+PASS CP109 default encrypted receive uses an absolute five-second deadline; partial-frame slow-trickle regression is wired
+PASS CP110 Guardian-aware broker receive caps each frame at min(lease expiry, five seconds); live-Guardian stall test is wired
+PASS CP111 recovery journal process-stop cut points are wired
+PASS CP112 nonce journal write/fsync process-crash cutpoints and post-reopen replay checks are wired
+PASS CP113 nonce journal rejects all 64 incomplete record prefixes and refuses further append
+PASS CP114 nonce journal accepts the largest valid aligned journal and rejects oversize
+PASS CP115 nonce journal shared/exclusive process locks, 16-writer race and per-commit directory fsync are wired
+PASS CP116 nonce digest length is bounded before indexing; malformed 0..66 lengths are rejected
+PASS CP117 nonce journal rejects FIFO substitution without blocking read or write open
+PASS CP118 nonce journal anchors openat/file fsync/directory fsync to a private validated runtime dirfd
+PASS CP119 shared DEK/channel state remains single-dispatch; CP120 supplies atomic journal claim
+PASS CP120 broker uses atomic durable nonce claim; 16-way same-nonce race has exactly one winner
+PASS CP121 test-only crash cutpoint follows durable claim and precedes KEY_HELD/owner ACK; restart replay denial is wired
+PASS CP122 crash after KEY_HELD status but before ACK; restart rebuilds GATED and denies replay
+PASS CP123 old nonce remains replay-denied while a fresh owner-signed nonce can unlock after restart
+PASS CP124 seal-recovery journal uses O_NONBLOCK and rejects FIFO substitution
+PASS CP125 broker restart seeds lease replay floor from durable journal; stale generation denied and fresh higher proof accepted
+PASS CP126 restart from RECOVERED prepares next generation and still rejects old lease replay
+PASS CP127 parent-directory fsync error is isolated and recovery remains owner-proof gated before higher generation
+PASS CP128 recovery journal rejects 0755 and symlinked runtime directories
+PASS CP129 recovery completion remains behind current signed lease identity and exact generation; fresh owner proof precedes RECOVERED
+PASS CP130 recovery capability MAC key is bound into broker memfd_secret before listener creation
+PASS CP131 public authority mutations are detected; durable generation restore is re-authenticated
+PASS CP132 capability MAC key survives ordinary LOCK/expiry but is erased by full secretmem teardown
+PASS CP133 LOCK/expiry secretmem wipe preserves the authenticated channel and capability MAC key and validates ranges
+PASS CP134 signed lease capability remains valid across actual ordinary secretmem wipe
+PASS CP135 Guardian fork child unmaps inherited broker secretmem and identity pages before exec, without wiping parent keys
+PASS CP136 secretmem channel and capability-key layout is compile-time bounded to the 4096-byte page
+PASS CP137 public generation-floor tampering and attempted floor rollback are rejected
+PASS CP138 Guardian and protected-workload fork children unmap inherited broker secret pages without erasing parent keys
+PASS CP139 one capability-mint call site follows secretmem binding and authority initialization order
+PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities
+PASS CP141 outstanding recovery capabilities are invalid after generation rotation and lease revocation; revoked generations cannot be reused
+PASS CP142 capability subject/generation/magic/expiry/proof digest/MAC tampering rejected; failed checks preserve authority state
+PASS CP143 tampered recovery capabilities and mismatched lease contexts cannot append RECOVERED or advance the journal
+PASS CP144 secretmem capability-key binding is non-null, same-map idempotent and rejects alternate-map rebinding
+PASS CP145 all broker fork sites enumerated; pre-secretmem daemon fork is ordered before mapping and every post-secretmem child unmaps secrets
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-broker src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -DARCUM_TEST_HOOKS -o /tmp/arcum-zero-core-x86-bin/arcum-broker-test src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-owner src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/exec_manifest.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-redteam src/redteam.c src/volume.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-paths src/paths.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -DARCUM_LINK_TESTING -static -o /tmp/arcum-zero-core-x86-bin/arcum-seal-try src/seal_try.c src/seal.c src/measured_exec.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -static -o /tmp/arcum-zero-core-x86-bin/arcum-guest-boot src/guest_boot.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-bpf-freeze tests/bpf-map-freeze.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-bpf-mutator tests/bpf-mutator-regression.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-rpc-policy-test tests/rpc-policy-test.c src/rpc_policy.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-channel-test tests/owner-channel-test.c src/owner_channel.c src/crypto.c src/util.c src/aead.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-channel-frame-test tests/channel-frame-test.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-auth-test tests/owner-auth-test.c src/owner_auth.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-handshake-simulation tests/handshake-simulation.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-channel-socket-test tests/channel-socket-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-secure-handshake-test tests/secure-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-key-lease-test tests/owner-key-lease-test.c src/owner_key_lease.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-broker-identity-test tests/broker-identity-test.c src/broker_identity.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-enrolled-handshake-test tests/enrolled-handshake-test.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-handshake-mitm-test tests/handshake-mitm-test.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-auth-cli-test tests/owner-auth-cli-test.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-landlock-path-test tests/landlock-path-test.c src/landlock.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-landlock-layout-test tests/landlock-layout-test.c src/landlock.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-volume-index-integrity-test tests/volume-index-integrity-test.c src/volume.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-reply-test tests/owner-reply-test.c src/owner_reply.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-apparmor-label-test tests/apparmor-label-test.c src/apparmor.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-rpc-budget-test tests/rpc-budget-test.c src/rpc_budget.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-nonce-journal-test tests/nonce-journal-test.c src/nonce_journal.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-nonce-journal-fault-test tests/nonce-journal-fault-test.c src/nonce_journal.c -Wl,--wrap=fsync -Wl,--wrap=write
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-rpc-reply-test tests/rpc-reply-test.c src/rpc_reply.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o /tmp/arcum-zero-core-x86-bin/arcum-volume-write-progress-test tests/volume-write-progress-test.c -Wl,--gc-sections
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-stream-send-test tests/stream-send-test.c src/stream_io.c -Wl,--wrap=send
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-object-reply-test tests/owner-object-reply-test.c src/owner_object_reply.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o /tmp/arcum-zero-core-x86-bin/arcum-link-detach-guest tests/guest-bpf-link-detach.c src/seal.c src/measured_exec.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-object-file-test tests/owner-object-file-test.c src/owner_file.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-file-fsync-test tests/owner-file-fsync-test.c src/owner_file.c -Wl,--wrap=fsync
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-keyfile-test tests/owner-keyfile-test.c src/owner_keyfile.c -Wl,--wrap=close
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-keygen-file-test tests/owner-keygen-file-test.c src/owner_keyfile.c -Wl,--wrap=fsync -Wl,--wrap=close
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o /tmp/arcum-zero-core-x86-bin/arcum-read-file-limit-test tests/read-file-limit-test.c src/util.c -Wl,--gc-sections
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-key-mutation-test tests/owner-key-mutation-test.c src/owner_keyfile.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-key-race-test tests/owner-key-race-test.c src/owner_keyfile.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o /tmp/arcum-zero-core-x86-bin/arcum-read-file-property-test tests/read-file-property-test.c src/util.c -Wl,--gc-sections
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-key-dirfd-race-test tests/owner-key-dirfd-race-test.c src/owner_keyfile.c -Wl,--wrap=openat
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-key-path-canonical-test tests/owner-key-path-canonical-test.c src/owner_keyfile.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-owner-key-fd-leak-test tests/owner-key-fd-leak-test.c src/owner_keyfile.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o /tmp/arcum-zero-core-x86-bin/arcum-util-primitive-boundary-test tests/util-primitive-boundary-test.c src/util.c -Wl,--gc-sections -Wl,--wrap=syscall
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o /tmp/arcum-zero-core-x86-bin/arcum-rpc-legacy-framing-test tests/rpc-legacy-framing-test.c src/util.c -Wl,--gc-sections -Wl,--wrap=connect -Wl,--wrap=send -Wl,--wrap=recv -Wl,--wrap=__recv_chk
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -ffunction-sections -fdata-sections -o /tmp/arcum-zero-core-x86-bin/arcum-rpc-real-socket-test tests/rpc-real-socket-test.c src/util.c -Wl,--gc-sections
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o /tmp/arcum-zero-core-x86-bin/arcum-link-lifetime-guest tests/guest-bpf-link-lifetime.c src/seal.c src/measured_exec.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o /tmp/arcum-zero-core-x86-bin/arcum-link-pin-unpin-guest tests/guest-bpf-link-pin-unpin.c src/seal.c src/measured_exec.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -o /tmp/arcum-zero-core-x86-bin/arcum-link-retain-guest tests/guest-bpf-link-retain.c src/seal.c src/measured_exec.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -pthread -o /tmp/arcum-zero-core-x86-bin/arcum-bpf-command-policy-guest tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/seccomp.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-guest-visibility-test tests/guest-visibility-test.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -o /tmp/arcum-zero-core-x86-bin/arcum-observer-exec-fd-t119-test tests/observer-exec-fd-t119.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-channel-guardian-watchdog-test tests/channel-guardian-watchdog-test.c src/channel_socket.c src/channel_frame.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-supervisor-lease-test tests/supervisor-lease-test.c src/supervisor_lease.c src/secretmem_layout.c src/owner_auth.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-measured-exec-test tests/measured-exec-test.c src/measured_exec.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -DARCUM_LINK_TESTING -Isrc -static -o /tmp/arcum-zero-core-x86-bin/arcum-pidfd-liveness-test tests/pidfd-liveness-test.c src/seal.c src/measured_exec.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -Itests -o /tmp/arcum-zero-core-x86-bin/arcum-seal-recovery-test tests/seal-recovery-test.c src/seal_recovery.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -pthread -o /tmp/arcum-zero-core-x86-bin/arcum-supervisor-lease-handshake-test tests/supervisor-lease-handshake-test.c src/secure_handshake.c src/supervisor_lease.c src/seal_recovery.c src/owner_channel.c src/owner_auth.c src/channel_frame.c src/channel_socket.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-secretmem-layout-test tests/secretmem-layout-test.c src/secretmem_layout.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -o /tmp/arcum-zero-core-x86-bin/arcum-exec-manifest-test tests/exec-manifest-test.c src/exec_manifest.c src/measured_exec.c src/crypto.c src/aead.c src/util.c -ldl
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -DARCUM_LINK_TESTING -static -pthread -o /tmp/arcum-zero-core-x86-bin/arcum-measured-exec-manifest-guest tests/guest-measured-exec-manifest.c src/seal.c src/measured_exec.c src/exec_manifest.c src/crypto.c src/aead.c src/util.c
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -Isrc -Itests -o /tmp/arcum-zero-core-x86-bin/arcum-seal-recovery-fault-test tests/seal-recovery-fault-test.c src/seal_recovery.c src/supervisor_lease.c src/owner_auth.c src/crypto.c src/aead.c src/util.c -ldl -Wl,--wrap=pwrite -Wl,--wrap=fsync
+x86_64-linux-gnu-gcc -Wall -Wextra -O2 -std=c11 -D_GNU_SOURCE -pthread -o /tmp/arcum-zero-core-x86-bin/arcum-task-admission-cas-test tests/task-admission-cas-test.c
+/usr/lib/gcc-cross/x86_64-linux-gnu/13/../../../../x86_64-linux-gnu/bin/ld: /tmp/cc6spk1j.o: in function `arcum_crypto_init':
+crypto.c:(.text+0x14b): warning: Using 'dlopen' in statically linked applications requires at runtime the shared libraries from the glibc version used for linking
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'

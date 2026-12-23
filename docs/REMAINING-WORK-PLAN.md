@@ -2,7 +2,7 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP145. CP130–CP141 replace
+The integrated Zero Horizon branch is at CP146. CP130–CP141 replace
 the caller-asserted recovery-proof integer with a signed-lease capability,
 protect the process MAC key and authority integrity state in secret memory,
 reject copied/restored authority snapshots, and invalidate capabilities
@@ -13,12 +13,18 @@ secret-memory capability-key binding is non-null, idempotent only for the
 same region, and refuses alternate-region rebinding without altering it.
 CP145 adds a source-custody inventory of every broker fork path: the sole
 pre-secretmem daemon fork stays before mapping setup; both post-secretmem
-children must unmap inherited secret/identity pages. The full Zero Core
-build, portable suite and source-custody checker pass through CP145. See
-`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, the CP130–CP145 evidence
+children must unmap inherited secret/identity pages. CP146 then cross-builds
+the complete Zero Core `all` target for x86-64 and passes 18 fresh x86-64
+QEMU TCG boots across six full-seal, Guardian owner-death, task-free,
+capacity, concurrent-reaper and primary/standby-failover lanes. The reusable
+x86 runner defaults to Guardian-backed ARM and rejects the obsolete
+Guardian-less arm-success fixture. See
+`docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, the CP130–CP146 evidence
 bundle and `docs/DEPENDENCY-STATUS-AUDIT-2026-12-23.md`.
 
-CP145 is a software/native-test checkpoint, not a production release gate.
+CP146 adds x86-64 guest-emulation coverage, not native x86 hardware sign-off.
+CP146 is still a software/emulated-test checkpoint, not a production release gate.
 ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)

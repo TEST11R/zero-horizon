@@ -1516,3 +1516,14 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for static fork-site inventory and existing child-secret unmap enforcement.
 - **Does not prove:** kernel compromise resistance, arbitrary malicious in-process code resistance, native KVM/TPM/provider anti-rollback, physical power/controller-cache durability or independent security review.
 - **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/regressions-cp145-final.
+
+
+## ZH-T120 — CP146 current-source x86-64 cross-build and QEMU TCG lifecycle matrix (2026-12-23)
+
+- **Target:** qualify current Zero Core source on the x86-64 architecture beyond the historical CP097 guest runs.
+- **Method:** full x86_64-linux-gnu-gcc Zero Core all-target cross-build; then execute a statically linked production BPF/LSM guest on Ubuntu 6.17.0-42 x86-64 under QEMU TCG with explicit BPF LSM boot ordering.
+- **Observed:** x86 cross-build exited 0. Eighteen fresh guest boots pass across six lanes: full seal init 3/3; Guardian owner-death/reaper/standby 3/3; CP081/082 task-free cleanup 3/3; CP100 full-capacity cleanup 3/3; CP101 concurrent Guardian reaper 3/3; CP102 full-capacity primary interruption/standby takeover 3/3.
+- **Additional runner fix:** reusable runner now defaults to Guardian-backed owner-death between full-seal and task-free lanes, asserts the reaper/standby markers, and refuses the legacy Guardian-less arm-success fixture.
+- **Verdict:** PASS for the recorded current-source x86 cross-build and QEMU TCG guest matrix.
+- **Does not prove:** native x86 hardware/KVM, Firecracker/jailer, TPM, hardware/provider anti-rollback, physical power/controller-cache durability, other distro/kernel support or independent kernel/LSM/BPF review. Dynamic x86 C test binaries were not run directly on the AArch64 host.
+- **Evidence:** zero-core/tests/results/cp146-x86-cross-20261223/, cp146-x86-tcg-20261223/, cp146-x86-checked-runner-20261223/, cp146-x86-lifecycle-matrix-20261223/, cp146-x86-runner-20261223/; spec docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md.

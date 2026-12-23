@@ -1207,9 +1207,17 @@ x86_runner = (Path(__file__).resolve().parent / "run-x86-qemu-runtime-qualificat
 x86_init = (Path(__file__).resolve().parents[1] / "tests" / "x86-qemu-init.c").read_text(encoding="utf-8")
 if "task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_runner:
     raise SystemExit("FAIL CP081 x86_64 runner does not require its task-free marker")
-if 'modes="full-seal-init task-free-cleanup"' not in x86_runner or \
-        'modes="full-seal-init arm-success task-free-cleanup"' in x86_runner:
-    raise SystemExit("FAIL x86 default suite still invokes pre-Guardian arm-success fixture")
+if 'modes="full-seal-init guardian-owner-death task-free-cleanup"' not in x86_runner:
+    raise SystemExit("FAIL x86 default suite must include Guardian-backed owner-death qualification")
+for required in (
+    "guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS; init_arg=--guardian-owner-death",
+    "ZH065_GUARDIAN_REAPER_WORKER_PASS",
+    "ZH066_GUARDIAN_STANDBY_CLEAN_EXIT",
+    "arm-success is obsolete: current production ARM requires an active Guardian",
+    "exit 2",
+):
+    if required not in x86_runner:
+        raise SystemExit(f"FAIL x86 Guardian owner-death runner contract missing {required}")
 if 'ZH082_SUPERVISOR_TASK_FREE_RETIRE_PASS' not in x86_runner:
     raise SystemExit("FAIL x86 task_free runner does not require CP082 supervisor retirement")
 if "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_init:
