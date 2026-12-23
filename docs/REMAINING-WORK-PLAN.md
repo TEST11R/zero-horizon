@@ -2,22 +2,22 @@
 
 ## Current verified software checkpoint — 2026-12-23
 
-The integrated Zero Horizon branch is at CP141. CP130–CP137 replaced
-the caller-asserted recovery-proof integer with a live signed-lease capability
-and added authority-state integrity plus secret-memory custody. CP138
-unmaps inherited broker secret/identity mappings in Guardian and protected
-workload fork children. CP139 enforces one production capability-mint site
-and startup ordering. CP140 rejects copied and restored authority snapshots
-for both capability issue and check. CP141 proves outstanding capabilities
-are invalidated after generation rotation and explicit lease revocation, and
-that a revoked generation cannot be reused. On the connected AArch64 era
-host, `make -j2 all`, `make test-portable`, and
-`python3 scripts/check-bpf-command-custody.py` passed through CP141.
-Focused ASan+UBSan tests passed for supervisor lease, lease handshake and
-seal recovery. See `zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md` and
-the CP130–CP141 evidence bundle.
+The integrated Zero Horizon branch is at CP143. CP130–CP141 replace
+the caller-asserted recovery-proof integer with a signed-lease capability,
+protect the process MAC key and authority integrity state in secret memory,
+reject copied/restored authority snapshots, and invalidate capabilities
+after lease generation rotation or revocation. CP142 adds direct capability
+field and caller-context tamper tests. CP143 exercises the public recovery
+journal completion API: tampered capability fields, wrong subject and wrong
+recovery generation are all refused without changing journal state. The full
+Zero Core build, portable suite and source-custody checker pass through CP143;
+focused ASan+UBSan seal-recovery, recovery-fault and supervisor-lease tests
+pass. Mini Horizon V2 offline CI and the Zero lifecycle prototype tests also
+passed, with the prototype's test-stub boundary retained. See
+`zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, the CP130–CP143 evidence
+bundle, and `docs/DEPENDENCY-STATUS-AUDIT-2026-12-23.md`.
 
-CP141 is a software/native-test checkpoint, not a production release gate.
+CP143 is a software/native-test checkpoint, not a production release gate.
 ZH-015 and overall Zero Horizon remain PARTIAL.
 
 ## Remaining acceptance work (not documentation-only)

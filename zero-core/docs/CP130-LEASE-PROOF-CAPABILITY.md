@@ -127,3 +127,75 @@ within the current process authority model. It does not add a hardware
 monotonic counter, make local recovery state immune to provider snapshot
 rollback, or prove resilience against arbitrary malicious code inside the
 broker. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+
+
+## CP142 — recovery capability field-tampering and caller-context negative matrix
+
+The supervisor-lease unit test now verifies an otherwise valid capability
+fails when the caller supplies a different subject PID/TGID or generation.
+It mutates each encoded capability component independently and requires
+rejection: domain magic, subject, generation, expiry, signed lease proof
+digest and the MAC/tag. The test snapshots the canonical authority before
+the negative controls and requires byte-identical authority state afterwards,
+so failed checks are observationally read-only. The source-custody checker
+requires the complete named negative-control set.
+
+### Adjacent component validation
+
+The same validation run also executed the complete Mini Horizon V2 offline
+CI driver: Rust formatting, offline locked Clippy, offline all-target tests,
+Python client-app template tests, Python↔Rust pilot interop, SSDB restart-check
+tests and optimized release build all passed. The Zero protected-process
+lifecycle prototype's 13-scenario suite passed normally and under
+ASan+UBSan. That prototype is still not a production security mechanism:
+its enrollment/arm callbacks are test stubs and are not wired to production
+BPF LSM or Zero arming.
+
+A current external dependency audit is recorded in
+`docs/DEPENDENCY-STATUS-AUDIT-2026-12-23.md`. It refreshes the SSDB, Auth and
+Arcum Horizon pins and explains why their current repository tests do not
+close installed-service production integration.
+
+**Boundary:** CP142 is software capability-input validation plus adjacent
+local component test evidence. It does not qualify the prototype as a
+production protected process group, accept ADR-0001, qualify canonical
+installed SSDB/Auth services, deploy AMF/ANP, launch Horizon services, or
+close any hardware/provider/independent-review release gate. ZH-015 and
+overall Zero Horizon remain PARTIAL.
+
+
+
+## CP143 — recovery-journal entrypoint refuses tampered capabilities without writes
+
+The shared signed-lease recovery fixture now exercises
+`arcum_seal_recovery_complete()` directly rather than relying only on the
+capability checker unit test. It reads the journal status before the attack
+matrix, independently flips the domain, subject, generation, expiry, signed
+lease-proof digest and MAC bytes, and attempts RECOVERED completion for each
+mutated capability. Every attempt must return EACCES; after each attempt the
+journal state, generation and sequence must remain byte-for-byte equivalent
+at the semantic field level to the pre-attempt status.
+
+The fixture also supplies a mismatched authenticated subject and a mismatched
+recovery generation. Those attempts must be denied with EACCES and leave the
+journal status unchanged. Finally, the restored genuine capability completes
+the current generation. The source-custody checker requires the exact
+mutation offsets, caller mismatch controls and no-journal-advance assertions.
+
+Verification on era:
+- `make -j2 all`: PASS.
+- `make test-portable`: PASS.
+- `python3 scripts/check-bpf-command-custody.py`: PASS through CP143.
+- Focused ASan+UBSan seal-recovery, seal-recovery-fault and supervisor-lease
+  binaries: PASS.
+
+Evidence:
+- `tests/results/cp130-lease-proof-capability-20261222/regressions-cp143-final/`
+- `tests/results/cp130-lease-proof-capability-20261222/sanitizers-cp143-final/`
+
+**Boundary:** this validates that the local recovery API refuses the tested
+tampering/context cases without changing its journal. It is not a proof
+against arbitrary malicious code inside the broker, compromised kernel or
+provider, physical power loss/controller cache loss, or provider snapshot
+rollback. ZH-015 and overall Zero Horizon remain PARTIAL.

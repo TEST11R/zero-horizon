@@ -49,6 +49,54 @@ int main(void) {
     CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
           subject, 1) == 0,
           "recovery capability valid before LOCK wipe");
+
+    /* CP142: every authenticated capability field and the MAC are covered by
+     * validation, and failed checks are observationally read-only. */
+    struct arcum_supervisor_lease_capability pristine_capability = capability;
+    struct arcum_supervisor_authority authority_before_cap_checks = authority;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject + 1, 1) == -1,
+          "caller subject mismatch rejects an otherwise valid recovery capability");
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 2) == -1,
+          "caller generation mismatch rejects an otherwise valid recovery capability");
+    capability = pristine_capability;
+    capability.opaque[0] ^= 0x01;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "tampered capability domain magic is rejected");
+    capability = pristine_capability;
+    capability.opaque[8] ^= 0x01;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "tampered capability subject field is rejected");
+    capability = pristine_capability;
+    capability.opaque[16] ^= 0x01;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "tampered capability generation field is rejected");
+    capability = pristine_capability;
+    capability.opaque[24] ^= 0x01;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "tampered capability expiry field is rejected");
+    capability = pristine_capability;
+    capability.opaque[32] ^= 0x01;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "tampered capability signed-proof digest is rejected");
+    capability = pristine_capability;
+    capability.opaque[64] ^= 0x01;
+    CHECK(arcum_supervisor_lease_capability_check(&capability, &authority,
+          subject, 1) == -1,
+          "tampered capability MAC is rejected");
+    capability = pristine_capability;
+    CHECK(memcmp(&authority, &authority_before_cap_checks,
+          sizeof authority) == 0,
+          "failed capability checks leave canonical authority state unchanged");
+    arcum_supervisor_lease_capability_clear(&pristine_capability);
+    memset(&authority_before_cap_checks, 0, sizeof authority_before_cap_checks);
+
     uint8_t saved_capability_state[64];
     memcpy(saved_capability_state, secret_mapping + 320,
            sizeof saved_capability_state);

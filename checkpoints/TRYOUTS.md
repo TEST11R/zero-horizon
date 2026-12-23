@@ -1476,3 +1476,23 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for software capability lifecycle after generation rotation and explicit revocation.
 - **Does not prove:** hardware monotonic counter, provider snapshot rollback resistance, physical power/controller-cache durability, compromised-kernel/host-root resistance or independent security review.
 - **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp141-final,sanitizers-cp141-final}.
+
+
+## ZH-T116 — CP142 capability-field tampering and adjacent component verification (2026-12-23)
+
+- **Target:** require every caller-supplied capability field and caller context to be authenticated, and ensure rejection is read-only.
+- **Method:** test wrong subject/generation, independently mutate domain magic, subject, generation, expiry, signed proof digest and MAC, then compare canonical authority bytes before/after; enforce the named controls in the source-custody checker.
+- **Observed:** full Zero build/portable suite and source custody pass through CP142; focused supervisor-lease ASan+UBSan pass. Mini Horizon V2 offline CI passes including formatting, clippy, Rust tests, template generator, Python/Rust pilot transport, SSDB restart checks and release build. Zero process-lifecycle prototype passes all 13 cases normally and under ASan+UBSan.
+- **Verdict:** PASS for CP142 software negative controls and adjacent local CI suites.
+- **Does not prove:** production Zero-managed process-group admission, because the lifecycle prototype callbacks remain stubs; canonical installed SSDB/Auth integration; AMF/ANP deployment; native KVM/TPM/provider anti-rollback; independent kernel/LSM/BPF review; Terminal V4 pilot or release readiness.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp142-final,sanitizers-cp142-final,adjacent-cp142}; dependency pins in docs/DEPENDENCY-STATUS-AUDIT-2026-12-23.md.
+
+
+## ZH-T117 — CP143 recovery-journal capability tamper refusal (2026-12-23)
+
+- **Target:** prove tampered or mismatched recovery capabilities cannot write a RECOVERED transition.
+- **Method:** use the shared signed-lease fixture to mutate domain, subject, generation, expiry, signed proof digest and MAC independently; call the public recovery-journal completion API; require EACCES and unchanged journal state/generation/sequence after each; also test wrong caller subject/generation; then complete with the restored genuine capability.
+- **Observed:** full Zero build/portable suite and source-custody checker pass through CP143. Focused ASan+UBSan seal-recovery, recovery-fault and supervisor-lease binaries pass.
+- **Verdict:** PASS for the specified recovery API entrypoint tamper and no-write matrix.
+- **Does not prove:** physical durability, provider snapshot rollback, native KVM/TPM, compromised kernel/provider resistance, arbitrary malicious in-process resistance or independent kernel/LSM/BPF review.
+- **Evidence:** zero-core/tests/results/cp130-lease-proof-capability-20261222/{regressions-cp143-final,sanitizers-cp143-final}.

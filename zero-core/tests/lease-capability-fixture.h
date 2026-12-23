@@ -54,6 +54,46 @@ static int test_seal_recovery_complete_with_owner_lease(const char *runtime,
         arcum_supervisor_lease_capability_issue(&authority, subject,
             lease_generation, &capability) != 0)
         goto out;
+
+    /* CP143: exercise the public recovery-journal entrypoint, not only the
+     * lease validator. No failed capability may append RECOVERED. */
+    struct arcum_seal_recovery_status before, after;
+    if (arcum_seal_recovery_read(runtime, &before) != 0)
+        goto out;
+    static const size_t tamper_offsets[] = {0, 8, 16, 24, 32, 64};
+    for (size_t i = 0; i < sizeof tamper_offsets / sizeof tamper_offsets[0]; i++) {
+        capability.opaque[tamper_offsets[i]] ^= 0x01;
+        errno = 0;
+        int denied = arcum_seal_recovery_complete(runtime, previous_generation,
+            &authority, subject, &capability);
+        capability.opaque[tamper_offsets[i]] ^= 0x01;
+        if (denied != -1 || errno != EACCES ||
+            arcum_seal_recovery_read(runtime, &after) != 0 ||
+            before.state != after.state ||
+            before.generation != after.generation ||
+            before.sequence != after.sequence) {
+            errno = EPROTO;
+            goto out;
+        }
+    }
+    errno = 0;
+    if (arcum_seal_recovery_complete(runtime, previous_generation, &authority,
+            subject + 1, &capability) != -1 || errno != EACCES ||
+        arcum_seal_recovery_read(runtime, &after) != 0 ||
+        before.state != after.state || before.generation != after.generation ||
+        before.sequence != after.sequence) {
+        errno = EPROTO;
+        goto out;
+    }
+    errno = 0;
+    if (arcum_seal_recovery_complete(runtime, previous_generation + 1,
+            &authority, subject, &capability) != -1 || errno != EACCES ||
+        arcum_seal_recovery_read(runtime, &after) != 0 ||
+        before.state != after.state || before.generation != after.generation ||
+        before.sequence != after.sequence) {
+        errno = EPROTO;
+        goto out;
+    }
     rc = arcum_seal_recovery_complete(runtime, previous_generation,
             &authority, subject, &capability);
 out:

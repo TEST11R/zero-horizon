@@ -2742,11 +2742,42 @@ for required in (
     "revocation does not permit reuse of the same generation",
     "arcum_supervisor_lease_revoke(&authority, subject, 2) == 0",
     "arcum_supervisor_lease_capability_check(&rotated_capability",
+    "caller subject mismatch rejects an otherwise valid recovery capability",
+    "caller generation mismatch rejects an otherwise valid recovery capability",
+    "tampered capability domain magic is rejected",
+    "tampered capability subject field is rejected",
+    "tampered capability generation field is rejected",
+    "tampered capability expiry field is rejected",
+    "tampered capability signed-proof digest is rejected",
+    "tampered capability MAC is rejected",
+    "failed capability checks leave canonical authority state unchanged",
+    "capability.opaque[0] ^= 0x01",
+    "capability.opaque[8] ^= 0x01",
+    "capability.opaque[16] ^= 0x01",
+    "capability.opaque[24] ^= 0x01",
+    "capability.opaque[32] ^= 0x01",
+    "capability.opaque[64] ^= 0x01",
     "struct arcum_supervisor_authority stale_copy = authority",
 ):
     if required not in lease_unit_test:
         raise SystemExit(f"FAIL CP140 stale authority-copy negative control missing {required}")
+recovery_capability_fixture = (Path(__file__).resolve().parents[1] / "tests" / "lease-capability-fixture.h").read_text()
+for required in (
+    "CP143: exercise the public recovery-journal entrypoint",
+    "tamper_offsets[] = {0, 8, 16, 24, 32, 64}",
+    "denied != -1 || errno != EACCES",
+    "arcum_seal_recovery_complete(runtime, previous_generation,",
+    "subject + 1, &capability",
+    "previous_generation + 1,",
+    "before.state != after.state",
+    "before.generation != after.generation",
+    "before.sequence != after.sequence",
+):
+    if required not in recovery_capability_fixture:
+        raise SystemExit(f"FAIL CP143 recovery-journal tamper refusal invariant missing {required}")
 if "ARCUM_SECRET_CAPABILITY_STATE_BYTES" not in broker_source:
     raise SystemExit("FAIL CP140 secretmem must preserve key and current authority MAC state")
 print("PASS CP140 stale authority snapshots and copied instances cannot mint or validate recovery capabilities")
 print("PASS CP141 outstanding recovery capabilities are invalid after generation rotation and lease revocation; revoked generations cannot be reused")
+print("PASS CP142 capability subject/generation/magic/expiry/proof digest/MAC tampering rejected; failed checks preserve authority state")
+print("PASS CP143 tampered recovery capabilities and mismatched lease contexts cannot append RECOVERED or advance the journal")
