@@ -392,6 +392,58 @@ impl WorkModuleRegistry {
         &self.audit
     }
 
+    pub fn export_records(&self) -> Vec<(TenantId, ModuleRecord)> {
+        self.records
+            .iter()
+            .map(|((tenant, _), record)| (tenant.clone(), record.clone()))
+            .collect()
+    }
+
+    pub fn export_audit(&self) -> (u64, Vec<ModuleAuditEvent>) {
+        (self.next_audit, self.audit.clone())
+    }
+
+    /// Restore exact generation/revision and quarantine state. Failed restore
+    /// leaves the previous registry untouched.
+    pub fn restore_records(
+        &mut self,
+        records: Vec<(TenantId, ModuleRecord)>,
+        next_audit: u64,
+        audit: Vec<ModuleAuditEvent>,
+    ) -> Result<(), WorkModuleRegistryError> {
+        if records.len() > MAX_MODULES || audit.len() > MAX_AUDIT {
+            return Err(WorkModuleRegistryError::LimitReached);
+        }
+        let mut restored = Self {
+            next_audit,
+            audit,
+            ..Self::default()
+        };
+        for (tenant, record) in records {
+            validate_descriptor(&tenant, &record.descriptor)?;
+            detect_step_cycle(&record.descriptor.steps)?;
+            let key = (tenant.clone(), record.descriptor.id.clone());
+            if restored.records.contains_key(&key) {
+                return Err(WorkModuleRegistryError::Duplicate);
+            }
+            if restored.counts.get(&tenant).copied().unwrap_or(0) >= MAX_MODULES_PER_TENANT {
+                return Err(WorkModuleRegistryError::LimitReached);
+            }
+            if record.lifecycle == ModuleLifecycle::Ready && !record.quarantined {
+                for action in &record.descriptor.exported_actions {
+                    restored.exported.insert(
+                        (tenant.clone(), action.clone()),
+                        (record.descriptor.id.clone(), record.descriptor.version),
+                    );
+                }
+            }
+            *restored.counts.entry(tenant.clone()).or_default() += 1;
+            restored.records.insert(key, record);
+        }
+        *self = restored;
+        Ok(())
+    }
+
     fn push_audit(
         &mut self,
         tenant: &TenantId,

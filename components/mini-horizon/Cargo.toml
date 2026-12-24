@@ -7,6 +7,8 @@ publish = false
 
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false }
+serde = { version = "=1.0.217", default-features = false, features = ["derive"] }
+serde_json = { version = "=1.0.138", default-features = false, features = ["std"] }
 sha2 = { version = "=0.10.9", default-features = false }
 zero-workload = { path = "../zero-workload" }
 
@@ -19,3 +21,11 @@ rustix = { version = "=1.1.6", features = ["event", "fs", "net", "process"] }
 [[bin]]
 name = "mini-horizon-host"
 path = "src/bin/mini_horizon_host.rs"
+
+[[bin]]
+name = "mini-horizon-runtime"
+path = "src/bin/mini_horizon_runtime.rs"
+
+[[bin]]
+name = "zh-module-worker"
+path = "src/bin/zh_module_worker.rs"

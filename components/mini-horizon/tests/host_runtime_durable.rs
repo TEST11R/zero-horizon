@@ -1,0 +1,135 @@
+mod common;
+
+use common::*;
+use mini_horizon_v2::contracts::{ClientId, TenantId};
+use mini_horizon_v2::durable::{DurableError, FileDurableStore};
+use std::fs;
+use zero_workload::contract::OperatingMode;
+
+#[test]
+fn restart_preserves_registries_revisions_quarantine_and_receipts() {
+    let dir = temp_dir("restart");
+    let tenant = TenantId::new(TENANT).unwrap();
+    let terminal = ClientId::new("app.terminal").unwrap();
+    {
+        let mut runtime = open_runtime(&dir, OperatingMode::HostOs);
+        enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
+        runtime
+            .register_capability_provider(&tenant, CAPABILITY, "arcum.host.native", OPERATION)
+            .unwrap();
+        runtime
+            .register_action(
+                &tenant,
+                &terminal,
+                &mini_horizon_v2::contracts::PublisherId::new(PUBLISHER).unwrap(),
+                ACTION,
+                CAPABILITY,
+                Some(MODULE),
+            )
+            .unwrap();
+        let digest = [5; 32];
+        let signature = sign_module(&runtime, digest);
+        runtime
+            .register_module(
+                &tenant,
+                &mini_horizon_v2::contracts::PublisherId::new(PUBLISHER).unwrap(),
+                MODULE,
+                ACTION,
+                CAPABILITY,
+                0,
+                digest,
+                signature,
+            )
+            .unwrap();
+        let identity = runtime
+            .auth()
+            .enrolled_identity(&tenant, &terminal)
+            .unwrap();
+        runtime
+            .issue_grant(&identity, ACTION, CAPABILITY, OPERATION, Some(MODULE))
+            .unwrap();
+        let receipt = runtime
+            .invoke(
+                &identity,
+                ACTION,
+                CAPABILITY,
+                OPERATION,
+                Some(MODULE),
+                11,
+                b"{}",
+            )
+            .unwrap();
+        assert_eq!(receipt.result, Some(0));
+        let revision = runtime.action_revision(&tenant, ACTION).unwrap();
+        assert!(revision >= 1);
+    }
+
+    let runtime = open_runtime(&dir, OperatingMode::HostOs);
+    assert!(runtime.action_revision(&tenant, ACTION).is_some());
+    let module = runtime.lookup_module(&tenant, MODULE).unwrap();
+    assert!(!module.quarantined);
+    let identity = runtime
+        .auth()
+        .enrolled_identity(&tenant, &terminal)
+        .unwrap();
+    let receipts = runtime.receipts_for(&identity);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].result, Some(0));
+}
+
+#[test]
+fn tampered_or_rolled_back_runtime_store_fails_closed() {
+    let dir = temp_dir("tamper");
+    {
+        let mut runtime = open_runtime(&dir, OperatingMode::HostOs);
+        enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
+    }
+    let snapshot = dir.join("durable").join("snapshot");
+    let mut bytes = fs::read(&snapshot).unwrap();
+    bytes[20] ^= 0x55;
+    fs::write(&snapshot, bytes).unwrap();
+    assert!(host_runtime_open_fails(&dir));
+
+    let dir = temp_dir("rollback-runtime");
+    {
+        let mut runtime = open_runtime(&dir, OperatingMode::HostOs);
+        enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
+        let old = fs::read(dir.join("durable").join("snapshot")).unwrap();
+        enroll_app(&mut runtime, "app.sellxbuy", SELLXBUY_SEED);
+        fs::write(dir.join("durable").join("snapshot"), old).unwrap();
+    }
+    assert!(matches!(
+        FileDurableStore::open(dir.join("durable")),
+        Err(DurableError::RolledBack | DurableError::Tampered)
+    ));
+}
+
+fn host_runtime_open_fails(dir: &std::path::Path) -> bool {
+    mini_horizon_v2::host_runtime::HostRuntime::create(
+        dir,
+        worker_path(),
+        AUTH_SEED,
+        OperatingMode::HostOs,
+    )
+    .is_err()
+}
+
+#[test]
+fn invalid_module_signature_quarantines_and_denies_enablement() {
+    let dir = temp_dir("quarantine");
+    let mut runtime = open_runtime(&dir, OperatingMode::HostOs);
+    enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
+    let tenant = TenantId::new(TENANT).unwrap();
+    let err = runtime.register_module(
+        &tenant,
+        &mini_horizon_v2::contracts::PublisherId::new(PUBLISHER).unwrap(),
+        MODULE,
+        ACTION,
+        CAPABILITY,
+        0,
+        [5; 32],
+        [0; 64],
+    );
+    assert!(err.is_err());
+    assert!(runtime.module_quarantined(&tenant, MODULE));
+}

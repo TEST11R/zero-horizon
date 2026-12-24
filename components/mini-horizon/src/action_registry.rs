@@ -389,6 +389,54 @@ impl ActionRegistry {
         &self.audit
     }
 
+    /// Export every tenant-scoped record for durable restart. Membership is
+    /// still not authorization after restore.
+    pub fn export_records(&self) -> Vec<(TenantId, ActionRecord)> {
+        self.records
+            .iter()
+            .map(|((tenant, _, _), record)| (tenant.clone(), record.clone()))
+            .collect()
+    }
+
+    pub fn export_audit(&self) -> (u64, Vec<ActionAuditEvent>) {
+        (self.next_audit, self.audit.clone())
+    }
+
+    /// Restore exact CAS revisions. Tampered or duplicate keys fail closed.
+    pub fn restore_records(
+        &mut self,
+        records: Vec<(TenantId, ActionRecord)>,
+        next_audit: u64,
+        audit: Vec<ActionAuditEvent>,
+    ) -> Result<(), ActionRegistryError> {
+        if records.len() > MAX_ACTIONS || audit.len() > MAX_AUDIT {
+            return Err(ActionRegistryError::LimitReached);
+        }
+        let mut restored = Self {
+            next_audit,
+            audit,
+            ..Self::default()
+        };
+        for (tenant, record) in records {
+            validate_descriptor(&record.descriptor)?;
+            let key = (
+                tenant.clone(),
+                record.descriptor.id.clone(),
+                record.descriptor.version,
+            );
+            if restored.records.contains_key(&key) {
+                return Err(ActionRegistryError::Duplicate);
+            }
+            if restored.counts.get(&tenant).copied().unwrap_or(0) >= MAX_ACTIONS_PER_TENANT {
+                return Err(ActionRegistryError::LimitReached);
+            }
+            *restored.counts.entry(tenant).or_default() += 1;
+            restored.records.insert(key, record);
+        }
+        *self = restored;
+        Ok(())
+    }
+
     fn push_audit(
         &mut self,
         tenant: &TenantId,

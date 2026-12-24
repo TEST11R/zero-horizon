@@ -21,6 +21,7 @@ pub struct HostControlReport {
     pub cgroup_v2: ControlState,
     pub cgroup_writable: ControlState,
     pub seccomp: ControlState,
+    pub bwrap: ControlState,
     pub reduced_profile: bool,
 }
 
@@ -51,6 +52,7 @@ pub fn detect_host_controls() -> HostControlReport {
             cgroup_v2: ControlState::Unavailable,
             cgroup_writable: ControlState::Unavailable,
             seccomp: ControlState::Unknown,
+            bwrap: ControlState::Unavailable,
             reduced_profile: true,
         }
     }
@@ -71,6 +73,7 @@ fn linux_detect() -> HostControlReport {
     let cgroup_v2 = probe_path("/sys/fs/cgroup/cgroup.controllers");
     let cgroup_writable = probe_cgroup_writable();
     let seccomp = probe_seccomp();
+    let bwrap = probe_bwrap();
     let reduced_profile = unprivileged != ControlState::Available
         || pidfd != ControlState::Available
         || rlimits != ControlState::Available
@@ -78,7 +81,8 @@ fn linux_detect() -> HostControlReport {
         || namespaces != ControlState::Available
         || cgroup_v2 != ControlState::Available
         || cgroup_writable != ControlState::Available
-        || seccomp != ControlState::Available;
+        || seccomp != ControlState::Available
+        || bwrap != ControlState::Available;
     HostControlReport {
         linux: true,
         effective_uid: Some(euid),
@@ -90,6 +94,7 @@ fn linux_detect() -> HostControlReport {
         cgroup_v2,
         cgroup_writable,
         seccomp,
+        bwrap,
         reduced_profile,
     }
 }
@@ -148,6 +153,17 @@ fn probe_cgroup_writable() -> ControlState {
             }
         }
         Err(_) => ControlState::Unknown,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_bwrap() -> ControlState {
+    if std::path::Path::new("/usr/bin/bwrap").is_file()
+        || std::path::Path::new("/bin/bwrap").is_file()
+    {
+        ControlState::Available
+    } else {
+        ControlState::Unavailable
     }
 }
 

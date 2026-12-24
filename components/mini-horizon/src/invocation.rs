@@ -374,6 +374,55 @@ impl InvocationEngine {
         Err(InvocationError::UnknownTask)
     }
 
+    pub fn export_receipts(&self) -> Vec<PersistedInvocationReceipt> {
+        let mut receipts = Vec::new();
+        for ((tenant, app), scope) in &self.apps {
+            for (key, record) in &scope.idempotency {
+                receipts.push(PersistedInvocationReceipt {
+                    tenant: tenant.clone(),
+                    app: app.clone(),
+                    idempotency_key: *key,
+                    fingerprint: record.fingerprint,
+                    task_id: record.task.task_id,
+                    action: record.task.action.as_str().to_owned(),
+                    module: record
+                        .task
+                        .module
+                        .as_ref()
+                        .map(|module| module.as_str().to_owned()),
+                    result: scope.results.get(&record.task.task_id).copied(),
+                    events: scope.events.clone(),
+                });
+            }
+        }
+        receipts
+    }
+
+    pub fn lookup_receipt(
+        &self,
+        identity: &VerifiedApp,
+        idempotency_key: u64,
+    ) -> Option<PersistedInvocationReceipt> {
+        self.apps
+            .get(&scope_key(identity))
+            .and_then(|scope| scope.idempotency.get(&idempotency_key))
+            .map(|record| PersistedInvocationReceipt {
+                tenant: identity.tenant.as_str().to_owned(),
+                app: identity.client.as_str().to_owned(),
+                idempotency_key,
+                fingerprint: record.fingerprint,
+                task_id: record.task.task_id,
+                action: record.task.action.as_str().to_owned(),
+                module: record
+                    .task
+                    .module
+                    .as_ref()
+                    .map(|module| module.as_str().to_owned()),
+                result: self.result(identity, record.task.task_id),
+                events: self.events(identity).to_vec(),
+            })
+    }
+
     fn owned_task(
         &self,
         identity: &VerifiedApp,
@@ -413,7 +462,22 @@ fn scope_key(identity: &VerifiedApp) -> (String, String) {
     )
 }
 
-fn request_fingerprint(request: &ActionInvokeRequest) -> [u8; 32] {
+/// Durable idempotency receipt. Live process handles are not restored; a
+/// matching key returns the stored task identity and result after restart.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistedInvocationReceipt {
+    pub tenant: String,
+    pub app: String,
+    pub idempotency_key: u64,
+    pub fingerprint: [u8; 32],
+    pub task_id: u64,
+    pub action: String,
+    pub module: Option<String>,
+    pub result: Option<u64>,
+    pub events: Vec<String>,
+}
+
+pub fn request_fingerprint(request: &ActionInvokeRequest) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(request.action.as_str().as_bytes());

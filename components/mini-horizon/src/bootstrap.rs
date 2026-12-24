@@ -489,6 +489,43 @@ fn verify_installed_pin(
 }
 
 impl ApplicationClients {
+    pub fn export_manifests(&self) -> Vec<(TenantId, Manifest)> {
+        self.manifests
+            .iter()
+            .map(|((tenant, _), manifest)| (tenant.clone(), manifest.clone()))
+            .collect()
+    }
+
+    pub fn export_installed(&self) -> Vec<(TenantId, ClientId)> {
+        self.installed.iter().cloned().collect()
+    }
+
+    /// Restore enrolled manifests after catalogues have been restored.
+    /// This does not re-verify identity or mint grants.
+    pub fn restore_manifests(
+        &mut self,
+        manifests: Vec<(TenantId, Manifest)>,
+        installed: Vec<(TenantId, ClientId)>,
+    ) -> Result<(), BootstrapError> {
+        let mut restored = Self::default();
+        for (tenant, manifest) in manifests {
+            validate_manifest(&manifest)?;
+            let key = (tenant, manifest.client.id.clone());
+            if restored.manifests.contains_key(&key) {
+                return Err(BootstrapError::Denied);
+            }
+            restored.manifests.insert(key, manifest);
+        }
+        for key in installed {
+            if !restored.manifests.contains_key(&key) {
+                return Err(BootstrapError::Denied);
+            }
+            restored.installed.insert(key);
+        }
+        *self = restored;
+        Ok(())
+    }
+
     pub fn register(
         &mut self,
         catalogues: &mut Catalogues,

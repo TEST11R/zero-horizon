@@ -86,11 +86,27 @@ impl HostOsBackend {
         request: &SpawnRequest,
     ) -> Result<ProcessIdentity, WorkloadError> {
         self.admit(request)?;
-        let child = crate::host_sys::spawn_constrained(
+        self.spawn_in(task_id, request, None)
+    }
+
+    pub fn spawn_in(
+        &mut self,
+        task_id: u64,
+        request: &SpawnRequest,
+        cwd: Option<&Path>,
+    ) -> Result<ProcessIdentity, WorkloadError> {
+        self.admit(request)?;
+        if let Some(cwd) = cwd {
+            if !cwd.is_absolute() || !cwd.is_dir() {
+                return Err(WorkloadError::SpawnFailed);
+            }
+        }
+        let child = crate::host_sys::spawn_constrained_in(
             &request.executable,
             &request.args,
             &request.env,
             request.resources,
+            cwd,
         )
         .map_err(|_| WorkloadError::SpawnFailed)?;
         let pid = child.id();
@@ -157,7 +173,7 @@ impl HostOsBackend {
             .live
             .remove(&task_id)
             .ok_or(WorkloadError::UnknownTask)?;
-        let _ = kill_process(&mut process.child, process.identity);
+        let _ = term_then_kill(&mut process.child, process.identity);
         match process.child.wait() {
             Ok(status) => {
                 let observed =
@@ -229,7 +245,20 @@ fn pidfd_available(pid: u32) -> bool {
     }
 }
 
-fn kill_process(child: &mut Child, identity: ProcessIdentity) -> io::Result<()> {
+fn term_then_kill(child: &mut Child, identity: ProcessIdentity) -> io::Result<()> {
+    signal_process(child, identity, false)?;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(_) => break,
+        }
+    }
+    signal_process(child, identity, true)
+}
+
+fn signal_process(child: &mut Child, identity: ProcessIdentity, kill: bool) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         if identity.pidfd {
@@ -239,14 +268,20 @@ fn kill_process(child: &mut Child, identity: ProcessIdentity) -> io::Result<()> 
                 {
                     let current = read_start_time(identity.pid);
                     if current == Some(identity.start_time_ticks) {
-                        let _ =
-                            rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::KILL);
+                        let signal = if kill {
+                            rustix::process::Signal::KILL
+                        } else {
+                            rustix::process::Signal::TERM
+                        };
+                        let _ = rustix::process::pidfd_send_signal(&fd, signal);
                     }
                 }
             }
         }
     }
-    let _ = child.kill();
+    if kill {
+        let _ = child.kill();
+    }
     Ok(())
 }
 

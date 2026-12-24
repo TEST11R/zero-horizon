@@ -147,6 +147,28 @@ impl WorkloadOrchestrator {
         args: &[&str],
         deadline: Duration,
     ) -> Result<SpawnResult, OrchestrationError> {
+        self.spawn_in(
+            clients, catalogues, bindings, app, identity, manifest, binding, authority, executable,
+            args, deadline, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_in(
+        &mut self,
+        clients: &ApplicationClients,
+        catalogues: &Catalogues,
+        bindings: &BindingManager,
+        app: AppContext<'_>,
+        identity: &VerifiedApp,
+        manifest: &Manifest,
+        binding: &Binding,
+        authority: Option<&dyn OperationAuthority>,
+        executable: &str,
+        args: &[&str],
+        deadline: Duration,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<SpawnResult, OrchestrationError> {
         bindings
             .revalidate(clients, catalogues, app, binding, authority)
             .map_err(OrchestrationError::Binding)?;
@@ -174,7 +196,7 @@ impl WorkloadOrchestrator {
             resources: ResourceCeilings::default(),
             effect: EffectClass::NonIdempotent,
         };
-        let spawned = self.runtime.spawn(request)?;
+        let spawned = self.runtime.spawn_in(request, cwd)?;
         let reservation = self.next_reservation;
         self.next_reservation += 1;
         let app_scope = self.scope_mut(identity);

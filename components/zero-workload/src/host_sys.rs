@@ -9,11 +9,23 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
 /// Spawn an explicit executable with a bounded environment and child constraints.
+#[allow(dead_code)]
 pub fn spawn_constrained(
     executable: &str,
     args: &[String],
     env: &BTreeMap<String, String>,
     resources: ResourceCeilings,
+) -> io::Result<Child> {
+    spawn_constrained_in(executable, args, env, resources, None)
+}
+
+/// Isolated spawn with an optional per-task working directory.
+pub fn spawn_constrained_in(
+    executable: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    resources: ResourceCeilings,
+    cwd: Option<&std::path::Path>,
 ) -> io::Result<Child> {
     let mut command = Command::new(executable);
     command
@@ -22,6 +34,9 @@ pub fn spawn_constrained(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
     for (key, value) in env {
         command.env(key, value);
     }

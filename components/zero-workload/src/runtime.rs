@@ -127,7 +127,31 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             return Err(WorkloadError::StaleGeneration);
         }
         match self.config.mode {
-            OperatingMode::HostOs => self.spawn_host(request),
+            OperatingMode::HostOs => self.spawn_host(request, None),
+            OperatingMode::ZeroNative => self.spawn_zero(request),
+        }
+    }
+
+    /// Host OS spawn with a per-task working directory. Zero-native mode
+    /// still fail-closes and never falls back to this path.
+    pub fn spawn_in(
+        &mut self,
+        request: SpawnRequest,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<SpawnResult, WorkloadError> {
+        request.validate()?;
+        if request.mode != self.config.mode {
+            return Err(if self.config.mode == OperatingMode::ZeroNative {
+                WorkloadError::SilentDowngradeRejected
+            } else {
+                WorkloadError::ModeMismatch
+            });
+        }
+        if request.binding.policy_generation != self.config.policy_generation {
+            return Err(WorkloadError::StaleGeneration);
+        }
+        match self.config.mode {
+            OperatingMode::HostOs => self.spawn_host(request, cwd),
             OperatingMode::ZeroNative => self.spawn_zero(request),
         }
     }
@@ -207,13 +231,17 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         Ok(record.effect == crate::contract::EffectClass::Idempotent)
     }
 
-    fn spawn_host(&mut self, request: SpawnRequest) -> Result<SpawnResult, WorkloadError> {
+    fn spawn_host(
+        &mut self,
+        request: SpawnRequest,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<SpawnResult, WorkloadError> {
         if request.required_profile == SecurityRequirement::ZeroProtected {
             return Err(WorkloadError::ZeroOnlyRejectedInHostOs);
         }
         let task_id = self.next_task;
         self.next_task += 1;
-        let process = self.host.spawn(task_id, &request)?;
+        let process = self.host.spawn_in(task_id, &request, cwd)?;
         let task = TaskIdentity {
             task_id,
             attempt: request.binding.task_attempt,

@@ -187,6 +187,26 @@ A future narrow remote-coordination adapter is optional and must wait for actual
 
 **Status remains PROPOSED until reviewed and implemented.**
 
+## Finalized dual-mode architecture for owner review — 2026-12-24
+
+**AI work, NOT RELEASE, ready for owner review/acceptance. Not independently reviewed by a human specialist.**
+
+This section records the implemented Host OS runtime boundary on top of PR #17. It does not accept ADR-0001, does not authorize deployment, and does not claim Zero-native kernel `APP_SPAWN` execution.
+
+### Implemented composition
+
+- **Mini Horizon V2** remains the orchestration/control component: Application, Action, Work Module, Capability and Provider registries; Client App Template; scheduling and task receipts.
+- **Zero Workload** remains the execution/lifecycle component. Host OS mode launches unprivileged child processes with bounded environment, FD hygiene, rlimits, `no_new_privs`, per-app/per-task working directories, timeouts, SIGTERM/SIGKILL/reap cleanup, and an explicit reduced `host-managed` security profile. Detected host controls, including namespaces/seccomp/bwrap when present, are reported honestly. Missing controls never become Zero OS claims.
+- **Zero-native mode** remains fail-closed. Zero-not-ready, missing/invalid admission receipts, expired leases and revoked policy generations deny execution. There is no Host OS fallback.
+- **Auth** is an embedding boundary (`AuthAuthority`). The local Ed25519 adapter verifies signed enrollment, Work Module package signatures, short-lived grant passes, revocation and policy-generation fencing. Registry membership never authorizes invocation. Canonical Arcum Auth can replace this adapter later. Arcum Horizon stays a separate product.
+- **Durability:** `DurableStore` plus a crash-safe file backend (fsynced temp-rename, append/checkpoint log, monotonic sequence/revision, SHA-256 tamper checks) persist registries, CAS revisions, quarantine/revocation state and idempotency receipts. An SSDB adapter seam matches the publisher-bound witness contract so canonical SSDB GRID can plug in without changing Mini Horizon core. The local file store is not host-root anti-rollback and is not the canonical SSDB service.
+- **IPC:** a framed Unix-domain server authenticates app identity with an Ed25519 handshake and Linux peer credentials, then serves descriptor registration/lookup, invocation with idempotency keys, scoped observation and cancellation. Cross-app task lookup, cancel and event reads are denied. Rust and Python SDKs use this transport.
+
+### Remaining external gates
+
+- CP167 source `0fba671` is still unavailable; live Zero-native kernel execution is not active.
+- Canonical SSDB GRID service custody, production host qualification, Terminal V4 pilot and release operations remain open.
+
 
 ## Prototype evidence — ZH-CP-003 (2026-12-18)
 

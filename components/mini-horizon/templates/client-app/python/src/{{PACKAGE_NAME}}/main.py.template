@@ -1,8 +1,10 @@
 """Application entry point; a host injects auth and Mini Horizon adapters."""
 
+import os
 from pathlib import Path
 
 from .config import ConfigurationError, load_config
+from .ipc import IpcError, RuntimeClient
 
 
 def main() -> int:
@@ -13,6 +15,23 @@ def main() -> int:
         raise SystemExit(f"Client bootstrap configuration error: {exc}") from exc
 
     print(f"{config.app_id} pre-auth configuration loaded ({config.environment}).")
+    socket_path = os.environ.get("MINI_HORIZON_SOCKET", "").strip()
+    seed_hex = os.environ.get("MINI_HORIZON_APP_SEED", "").strip()
+    tenant = os.environ.get("MINI_HORIZON_TENANT", "").strip()
+    if socket_path and seed_hex and tenant:
+        try:
+            client = RuntimeClient(
+                socket_path,
+                bytes.fromhex(seed_hex),
+                tenant,
+                config.app_id,
+                config.publisher,
+            )
+        except (IpcError, ValueError) as exc:
+            raise SystemExit(f"Mini Horizon IPC handshake failed: {exc}") from exc
+        print(f"{config.app_id} authenticated to Mini Horizon over Unix IPC.")
+        client.call({"op": "lookup_action", "action": "example.action"})
+        return 0
     if not config.ready_realms:
         print("No login realm is enabled. Complete pre-auth configuration before sign-in.")
         return 0

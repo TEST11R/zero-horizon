@@ -81,8 +81,9 @@ class ClientAppTemplateTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             expected = [
                 "README.md", "app.manifest.toml", "client.config.toml",
-                "pyproject.toml", "src/example_app/config.py",
-                "src/example_app/main.py", "tests/test_config.py",
+                "pyproject.toml",                 "src/example_app/config.py",
+                "src/example_app/main.py", "src/example_app/ipc.py",
+                "tests/test_config.py",
                 "actions/action-catalog.toml", "work-modules/module-catalog.toml",
             ]
             for relative in expected:
