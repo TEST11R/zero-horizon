@@ -13,7 +13,7 @@ Zero Horizon is one platform with two operating modes:
 
 | Component | Responsibility | Source location / present state |
 |---|---|---|
-| **Mini Horizon V2** | Application and provider catalogues, capabilities, scheduling, task coordination and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script |
+| **Mini Horizon V2** | App, Action and Work Module registries (planned), capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. Only client/capability/provider catalogues and early template helpers are currently in source. |
 | **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | Logical component boundary in the current plan. Do not assume a separate crate, daemon or build target exists yet. |
 | **Zero Security Core** | Privileged security authority: policy, measured admission, key custody, sealing, revocation and protected lifecycle | Imported C source under `zero-core/`; builds through its Makefile |
 
@@ -221,7 +221,22 @@ For every meaningful build increment, record:
 
 Append actual test attempts to `checkpoints/TRYOUTS.md`. Update `checkpoints/LATEST.md` only when a Zero-Horizon-specific checkpoint has been genuinely produced. Preserve historical checkpoint entries. Keep external Zero App `CP` numbers distinct from this repository's `ZH-CP` sequence.
 
-## 10. Build safety rules
+## 10. Action Registry, Work Module Registry and App Template status
+
+The App Template exists because every application must join the same Zero Horizon platform contracts. A generated app is expected to declare its stable identity, exported actions, owned/consumed Work Modules and required capabilities, then use the Mini Horizon SDK to register descriptors and invoke authorized work. Product-specific domain code remains app-owned; reusable Work Modules and providers are shared through platform registries.
+
+Current source inspection shows:
+
+- components/mini-horizon/src/registry.rs has client, capability and provider catalogues only.
+- The generated app.manifest.toml has app metadata and required/optional capability declarations.
+- The Rust template exposes capability planning and exact operation binding helpers.
+- There is no distinct Action Registry, Work Module Registry, action/module schema, registration SDK or generated action/module source structure.
+
+These are **planned implementation work**, not build targets today. Do not invent registry build commands or report registry tests passing until the source modules and tests exist.
+
+Use [the Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) for the data model, invocation chain, proposed template output and acceptance criteria. The next Mini Horizon slices are: freeze descriptors; implement separate registries; extend the generator/SDK; close the action/module-to-Zero-Workload path.
+
+## 11. Build safety rules
 
 - Do not run privileged sealing/arming commands on a normal host as part of a build check.
 - Do not use real owner keys, production credentials, live provider data or production SSDB data in test evidence.
