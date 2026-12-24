@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bind integrated PTY invocations to the signed dispatch digest. Zero Workload process completion and Terminal lease reconciliation remain separate.
+
 - Removed automatic Console outcome signing from browser disconnect and lease expiry. Unconfirmed dispatches keep their native slots pending independent reconciliation.
 
 - Integrated Console now reaps the PTY child before acknowledging closure. Relay EOF and malformed worker replies fail closed. Browser disconnect remains local.

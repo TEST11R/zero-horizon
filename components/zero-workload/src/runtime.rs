@@ -110,6 +110,18 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         }
     }
 
+    /// Resume host allocation above durable task IDs. No process handle is
+    /// reconstructed from a saved PID, and CP167 owns its own numbering.
+    pub fn resume_host_ids(&mut self, last: u64) -> Result<(), WorkloadError> {
+        if self.config.mode != OperatingMode::HostOs || !self.tasks.is_empty() {
+            return Err(WorkloadError::ModeMismatch);
+        }
+        self.next_task = self
+            .next_task
+            .max(last.checked_add(1).ok_or(WorkloadError::PolicyDenied)?);
+        Ok(())
+    }
+
     pub fn mode(&self) -> OperatingMode {
         self.config.mode
     }
@@ -273,7 +285,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             return Err(WorkloadError::ZeroOnlyRejectedInHostOs);
         }
         let task_id = self.next_task;
-        self.next_task += 1;
+        self.next_task = task_id.checked_add(1).ok_or(WorkloadError::PolicyDenied)?;
         let process = self.host.spawn_in(task_id, &request, cwd)?;
         let task = TaskIdentity {
             task_id,

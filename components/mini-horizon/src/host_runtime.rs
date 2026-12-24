@@ -15,7 +15,7 @@ use crate::contracts::{
     TenantId, Version,
 };
 use crate::durable::{DurableError, FileDurableStore, load_snapshot, persist_snapshot};
-use crate::invocation::{ActionGrantScope, ActionInvokeRequest, request_fingerprint};
+use crate::invocation::{ActionGrantScope, ActionInvokeRequest};
 use crate::module_exec::{IsolatedLaunch, ModuleSupervisor};
 use crate::registry::Catalogues;
 use crate::work_module_registry::{
@@ -24,6 +24,7 @@ use crate::work_module_registry::{
 };
 use crate::workload::WorkloadOrchestrator;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
@@ -164,6 +165,10 @@ struct ReceiptSnap {
     app: String,
     idempotency_key: u64,
     fingerprint: [u8; 32],
+    #[serde(default)]
+    ownership: Option<[u8; 32]>,
+    #[serde(default)]
+    host_pending: bool,
     task_id: u64,
     action: String,
     module: Option<String>,
@@ -186,6 +191,10 @@ struct GrantSnap {
 }
 
 struct LiveTask {
+    key: u64,
+    fingerprint: [u8; 32],
+    owner: VerifiedApp,
+    app_key: [u8; 32],
     tenant: String,
     app: String,
     spawned: zero_workload::SpawnResult,
@@ -302,6 +311,19 @@ impl HostRuntime {
         capability: &str,
         operation: &str,
     ) -> Result<VerifiedApp, HostRuntimeError> {
+        // Auth installs the key before catalogue enrollment. Reject a
+        // duplicate first so a failed registration cannot rotate custody.
+        if self
+            .auth
+            .enrolled_identity(&enrollment.tenant, &enrollment.app)
+            .is_some()
+            || self
+                .catalogues
+                .client(&enrollment.tenant, &enrollment.app)
+                .is_some()
+        {
+            return Err(HostRuntimeError::Denied);
+        }
         let identity = self.auth.enroll_app(enrollment)?;
         let manifest = Manifest {
             client: ClientDescriptor {
@@ -778,17 +800,7 @@ impl HostRuntime {
             deadline: Duration::from_secs(5),
             mode: self.mode,
         };
-        let fingerprint = request_fingerprint(&request);
-        if let Some(existing) = self.receipts.get(&(
-            identity.tenant.as_str().to_owned(),
-            identity.client.as_str().to_owned(),
-            idempotency_key,
-        )) {
-            if existing.fingerprint != fingerprint {
-                return Err(HostRuntimeError::Denied);
-            }
-            return Ok(ReceiptSnapView::from(existing));
-        }
+        let app_key = self.owner_key(identity)?;
         self.actions
             .require_invocable(
                 &identity.tenant,
@@ -816,7 +828,39 @@ impl HostRuntime {
             capability: request.capability.clone(),
             operation: request.operation.clone(),
         };
-        self.auth.check_action_grant(&scope, None)?;
+        let grant_revision = self.auth.check_action_grant(&scope, None)?;
+        // Length-delimited invocation, authenticated enrollment and exact
+        // generations. Old weaker fingerprints cannot authorize a replay.
+        let encoded = serde_json::to_vec(&(
+            "zh-invoke-v2",
+            identity.tenant.as_str(),
+            identity.client.as_str(),
+            identity.publisher.as_str(),
+            app_key,
+            self.mode == OperatingMode::HostOs,
+            action,
+            module,
+            request.module_generation,
+            request.expected_app_generation,
+            capability,
+            operation,
+            idempotency_key,
+            grant_revision,
+            Sha256::digest(input).to_vec(),
+        ))
+        .map_err(|_| HostRuntimeError::Denied)?;
+        let fingerprint: [u8; 32] = Sha256::digest(encoded).into();
+        let receipt_key = (
+            identity.tenant.as_str().to_owned(),
+            identity.client.as_str().to_owned(),
+            idempotency_key,
+        );
+        if let Some(existing) = self.receipts.get(&receipt_key) {
+            if existing.fingerprint != fingerprint {
+                return Err(HostRuntimeError::Denied);
+            }
+            return self.observe(identity, existing.task_id);
+        }
         let manifest = self
             .clients
             .export_manifests()
@@ -868,7 +912,14 @@ impl HostRuntime {
                     .map(|record| record.descriptor.version.patch)
             })
             .unwrap_or(0);
-        let task_hint = self.live.len() as u64 + self.receipts.len() as u64 + 1;
+        let task_hint = self
+            .receipts
+            .values()
+            .map(|r| r.task_id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(HostRuntimeError::Denied)?;
         let launch = self
             .supervisor
             .prepare_launch(
@@ -907,46 +958,189 @@ impl HostRuntime {
         self.live.insert(
             task_id,
             LiveTask {
+                key: idempotency_key,
+                owner: identity.clone(),
+                app_key,
+                fingerprint,
                 tenant: identity.tenant.as_str().to_owned(),
                 app: identity.client.as_str().to_owned(),
                 spawned: spawned.clone(),
             },
         );
+        let mut receipt = ReceiptSnap {
+            tenant: identity.tenant.as_str().to_owned(),
+            app: identity.client.as_str().to_owned(),
+            idempotency_key,
+            fingerprint,
+            ownership: Some(self.owner_scope(identity)?),
+            host_pending: self.mode == OperatingMode::HostOs,
+            task_id,
+            action: action.to_owned(),
+            module: module.map(str::to_owned),
+            result: None,
+            events: vec![format!("invoked:{action}:{task_id}")],
+        };
+        if receipt.host_pending {
+            // Save the process-bound admission before waiting for readiness.
+            // A lost handle after restart stays pending, even on PID reuse.
+            receipt.events.push(format!(
+                "zw-admission-v1:{}:{}:{}",
+                spawned.task.attempt,
+                crate::auth::hex_encode(&fingerprint),
+                crate::auth::hex_encode(spawned.admission.fingerprint.as_bytes())
+            ));
+            self.receipts.insert(receipt_key.clone(), receipt.clone());
+            if let Err(error) = self.persist() {
+                let _ = self.workloads.stop(identity, &spawned);
+                return Err(error);
+            }
+        }
         let status = if pty {
             self.wait_ready(identity, task_id, &launch.workdir)?
         } else {
             self.wait_task(identity, task_id)?
         };
-        let result = match status.exit {
-            ExitState::Exited { code } => Some(code as u64),
-            _ => None,
-        };
-        let mut events = vec![format!("invoked:{action}:{task_id}")];
         if let Ok(body) = std::fs::read_to_string(launch.workdir.join("result")) {
-            events.push(format!("zw-result:{body}"));
+            receipt.events.push(format!("zw-result:{body}"));
         }
-        let receipt = ReceiptSnap {
-            tenant: identity.tenant.as_str().to_owned(),
-            app: identity.client.as_str().to_owned(),
-            idempotency_key,
-            fingerprint,
-            task_id,
-            action: action.to_owned(),
-            module: module.map(str::to_owned),
-            result,
-            events,
-        };
-        self.receipts.insert(
-            (
-                receipt.tenant.clone(),
-                receipt.app.clone(),
-                receipt.idempotency_key,
-            ),
-            receipt.clone(),
-        );
+        if self.mode == OperatingMode::HostOs {
+            return self.commit_host_status(identity, receipt_key, receipt, &status);
+        }
+        if let ExitState::Exited { code } = status.exit {
+            receipt.result = Some(code as u64);
+        }
+        self.receipts.insert(receipt_key, receipt.clone());
         self.persist()?;
-        let _ = launch;
         Ok(ReceiptSnapView::from(&receipt))
+    }
+
+    fn owner_scope(&self, identity: &VerifiedApp) -> Result<[u8; 32], HostRuntimeError> {
+        let encoded = serde_json::to_vec(&(
+            "zh-owner-v1",
+            identity.tenant.as_str(),
+            identity.client.as_str(),
+            identity.publisher.as_str(),
+            self.owner_key(identity)?,
+            self.mode == OperatingMode::HostOs,
+        ))
+        .map_err(|_| HostRuntimeError::Denied)?;
+        Ok(Sha256::digest(encoded).into())
+    }
+
+    /// Count process reservations only. These are separate from Terminal lease slots.
+    pub fn owned_reservations(&self, identity: &VerifiedApp) -> Result<usize, HostRuntimeError> {
+        self.owner_key(identity)?;
+        Ok(self.workloads.reservations(identity).len())
+    }
+
+    fn owner_key(&self, identity: &VerifiedApp) -> Result<[u8; 32], HostRuntimeError> {
+        if self
+            .auth
+            .enrolled_identity(&identity.tenant, &identity.client)
+            .as_ref()
+            != Some(identity)
+        {
+            return Err(HostRuntimeError::CrossApp);
+        }
+        self.auth
+            .app_public_key(&identity.tenant, &identity.client)
+            .ok_or(HostRuntimeError::Denied)
+    }
+
+    fn commit_host_status(
+        &mut self,
+        identity: &VerifiedApp,
+        key: (String, String, u64),
+        mut receipt: ReceiptSnap,
+        status: &WorkloadStatus,
+    ) -> Result<ReceiptSnapView, HostRuntimeError> {
+        let id = receipt.task_id;
+        let live = self.live.get(&id).ok_or(HostRuntimeError::UnknownTask)?;
+        let admission = &live.spawned.admission;
+        if self.mode != OperatingMode::HostOs
+            || status.mode != self.mode
+            || status.task != live.spawned.task
+            || &status.admission != admission
+            || status.profile != zero_workload::SecurityProfile::HostManaged
+            || live.owner != *identity
+            || live.app_key != self.owner_key(identity)?
+            || live.fingerprint != receipt.fingerprint
+            || live.key != receipt.idempotency_key
+            || live.spawned.process != admission.process
+            || admission.process.is_none()
+            || admission.verify_fingerprint().is_err()
+        {
+            return Err(HostRuntimeError::Stale);
+        }
+        let terminal = status.exit != ExitState::Running;
+        if terminal {
+            let execution = status
+                .execution
+                .as_ref()
+                .ok_or(HostRuntimeError::NotReady)?;
+            if execution.task != status.task
+                || execution.mode != status.mode
+                || execution.profile != status.profile
+                || execution.admission != admission.fingerprint
+                || execution.contract_version != admission.contract_version
+                || execution.exit != status.exit
+                || execution.cleanup != zero_workload::CleanupStatus::Complete
+                || status.cleanup != execution.cleanup
+            {
+                return Err(HostRuntimeError::Stale);
+            }
+            receipt.host_pending = false;
+            receipt.result = match execution.exit {
+                ExitState::Exited { code } => Some(code as u64),
+                _ => None,
+            };
+            let exit = match execution.exit {
+                ExitState::Exited { code } => format!("Exited:{code}"),
+                ExitState::Signaled { signal } => format!("Signaled:{signal}"),
+                ExitState::TimedOut => "TimedOut".into(),
+                ExitState::Cancelled => "Cancelled".into(),
+                ExitState::Failed => "Failed".into(),
+                ExitState::Running => return Err(HostRuntimeError::Stale),
+            };
+            receipt.events.push(format!(
+                "zw-exit-v1:{}:{}:{}:{}:{exit}",
+                status.task.attempt,
+                crate::auth::hex_encode(&receipt.fingerprint),
+                crate::auth::hex_encode(admission.fingerprint.as_bytes()),
+                crate::auth::hex_encode(execution.fingerprint.as_bytes())
+            ));
+        } else if status.execution.is_some() || receipt.result.is_some() {
+            return Err(HostRuntimeError::Stale);
+        }
+        let old = self.receipts.insert(key.clone(), receipt.clone());
+        if let Err(err) = self.persist() {
+            self.receipts.remove(&key);
+            if let Some(previous) = old {
+                self.receipts.insert(key, previous);
+            }
+            return Err(err);
+        }
+        if terminal {
+            self.live.remove(&id);
+            self.workloads.retire_host_task(identity, id);
+        }
+        Ok(ReceiptSnapView::from(&receipt))
+    }
+
+    /// Poll owned handles even if the IPC caller disconnected. Restored
+    /// readiness has no handle, so it can never enter this path.
+    pub fn poll_owned(&mut self) {
+        if self.mode != OperatingMode::HostOs {
+            return;
+        }
+        let pending: Vec<_> = self
+            .live
+            .iter()
+            .map(|(id, t)| (*id, t.owner.clone()))
+            .collect();
+        for (id, owner) in pending {
+            let _ = self.observe(&owner, id);
+        }
     }
 
     pub fn observe(
@@ -954,30 +1148,42 @@ impl HostRuntime {
         identity: &VerifiedApp,
         task_id: u64,
     ) -> Result<ReceiptSnapView, HostRuntimeError> {
-        if let Some(live) = self.live.get(&task_id) {
-            if live.tenant != identity.tenant.as_str() || live.app != identity.client.as_str() {
-                return Err(HostRuntimeError::CrossApp);
+        let app_key = self.owner_key(identity)?;
+        let mut matches = self.receipts.iter().filter(|(_, r)| r.task_id == task_id);
+        let (key, receipt) = matches.next().ok_or(HostRuntimeError::UnknownTask)?;
+        if matches.next().is_some() {
+            return Err(HostRuntimeError::Stale);
+        }
+        if receipt.tenant != identity.tenant.as_str() || receipt.app != identity.client.as_str() {
+            return Err(HostRuntimeError::CrossApp);
+        }
+        if receipt.ownership != Some(self.owner_scope(identity)?) {
+            return Err(HostRuntimeError::Stale);
+        }
+        if self.mode == OperatingMode::HostOs {
+            if let Some(live) = self.live.get(&task_id) {
+                if live.owner != *identity
+                    || live.app_key != app_key
+                    || receipt.fingerprint != live.fingerprint
+                    || receipt.idempotency_key != live.key
+                {
+                    return Err(HostRuntimeError::Stale);
+                }
+                let status = self
+                    .workloads
+                    .query(identity, &live.spawned)
+                    .map_err(|_| HostRuntimeError::Denied)?;
+                if status.exit != ExitState::Running {
+                    return self.commit_host_status(
+                        identity,
+                        key.clone(),
+                        receipt.clone(),
+                        &status,
+                    );
+                }
             }
         }
-        self.receipts
-            .values()
-            .find(|receipt| {
-                receipt.task_id == task_id
-                    && receipt.tenant == identity.tenant.as_str()
-                    && receipt.app == identity.client.as_str()
-            })
-            .map(ReceiptSnapView::from)
-            .ok_or_else(|| {
-                if self
-                    .receipts
-                    .values()
-                    .any(|receipt| receipt.task_id == task_id)
-                {
-                    HostRuntimeError::CrossApp
-                } else {
-                    HostRuntimeError::UnknownTask
-                }
-            })
+        Ok(ReceiptSnapView::from(receipt))
     }
 
     pub fn cancel(
@@ -985,23 +1191,29 @@ impl HostRuntime {
         identity: &VerifiedApp,
         task_id: u64,
     ) -> Result<ReceiptSnapView, HostRuntimeError> {
-        let live = self
-            .live
-            .get(&task_id)
-            .ok_or(HostRuntimeError::UnknownTask)?;
+        let current = self.observe(identity, task_id)?;
+        let Some(live) = self.live.get(&task_id) else {
+            return Ok(current);
+        };
         if live.tenant != identity.tenant.as_str() || live.app != identity.client.as_str() {
             return Err(HostRuntimeError::CrossApp);
         }
         let spawned = live.spawned.clone();
-        let _ = self.workloads.stop(identity, &spawned);
+        self.workloads
+            .stop(identity, &spawned)
+            .map_err(|_| HostRuntimeError::Denied)?;
         self.observe(identity, task_id)
     }
 
     pub fn receipts_for(&self, identity: &VerifiedApp) -> Vec<ReceiptSnapView> {
+        let Ok(scope) = self.owner_scope(identity) else {
+            return Vec::new();
+        };
         self.receipts
             .values()
             .filter(|receipt| {
-                receipt.tenant == identity.tenant.as_str()
+                receipt.ownership == Some(scope)
+                    && receipt.tenant == identity.tenant.as_str()
                     && receipt.app == identity.client.as_str()
             })
             .map(ReceiptSnapView::from)
@@ -1552,7 +1764,25 @@ impl HostRuntime {
         self.modules
             .restore_records(modules, 0, Vec::new())
             .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))?;
+        if self.mode == OperatingMode::HostOs {
+            let last = snapshot
+                .receipts
+                .iter()
+                .map(|r| r.task_id)
+                .max()
+                .unwrap_or(0);
+            self.workloads
+                .resume_host_ids(last)
+                .map_err(|_| HostRuntimeError::Stale)?;
+        }
         for item in snapshot.receipts {
+            if item.host_pending && self.mode == OperatingMode::HostOs {
+                let tenant = TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?;
+                let client = ClientId::new(&item.app).map_err(|_| HostRuntimeError::Denied)?;
+                if let Some(owner) = self.auth.enrolled_identity(&tenant, &client) {
+                    self.workloads.hold_unconfirmed(&owner, item.task_id);
+                }
+            }
             self.receipts.insert(
                 (item.tenant.clone(), item.app.clone(), item.idempotency_key),
                 item,

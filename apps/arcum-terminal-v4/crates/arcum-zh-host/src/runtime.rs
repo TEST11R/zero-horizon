@@ -445,8 +445,17 @@ impl TerminalTransport for TermStream {
 fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<()> {
     let open = receive_open(&mut stream)?;
     let (cols, rows) = open.dimensions()?;
+    // Include the exact job, nonce, connector generation, operation and
+    // signatures in the invocation fingerprint without disclosing the lease.
+    use sha2::{Digest, Sha256};
+    let mut attempt = Sha256::new();
+    attempt.update(b"zh-terminal-dispatch-v1");
+    attempt.update(open.dispatch.signing_bytes().map_err(|_| io::ErrorKind::InvalidData)?);
+    attempt.update(&open.lease_signature);
+    attempt.update(&open.dispatch_signature);
     let body = json!({
         "zh_op": "pty.open",
+        "dispatch_digest": hex::encode(attempt.finalize()),
         "workspace": cfg.workspace,
         "cols": cols,
         "rows": rows,

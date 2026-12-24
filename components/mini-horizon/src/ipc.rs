@@ -123,6 +123,18 @@ impl IpcServer {
         }
         let listener = UnixListener::bind(socket)?;
         listener.set_nonblocking(false)?;
+        let runtime = Arc::downgrade(&self.runtime);
+        std::thread::Builder::new()
+            .name("zh-owned-exit".into())
+            .spawn(move || {
+                while let Some(shared) = runtime.upgrade() {
+                    if let Ok(mut host) = shared.lock() {
+                        host.poll_owned();
+                    }
+                    drop(shared);
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            })?;
         for stream in listener.incoming() {
             let mut stream = stream?;
             let runtime = Arc::clone(&self.runtime);

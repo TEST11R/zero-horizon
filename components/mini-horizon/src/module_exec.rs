@@ -96,8 +96,23 @@ impl ModuleSupervisor {
             .join(sanitize(tenant))
             .join(sanitize(app))
             .join(format!("task-{task_id}"));
-        fs::create_dir_all(&dir).map_err(|_| ModuleExecError::Io)?;
-        Ok(dir)
+        fs::create_dir_all(dir.parent().ok_or(ModuleExecError::Io)?)
+            .map_err(|_| ModuleExecError::Io)?;
+        // Never reuse a previous launch's ready/result markers, including
+        // work left by an interrupted invocation or an older numbering scheme.
+        for suffix in 0..1024 {
+            let candidate = if suffix == 0 {
+                dir.clone()
+            } else {
+                dir.with_extension(suffix.to_string())
+            };
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err(ModuleExecError::Io),
+            }
+        }
+        Err(ModuleExecError::Denied)
     }
 
     pub fn module_workdir(

@@ -37,7 +37,7 @@ struct AppScope {
     secrets: BTreeMap<String, AppSecret>,
     events: Vec<String>,
     results: BTreeMap<u64, u64>,
-    reservations: BTreeSet<u64>,
+    reservations: BTreeMap<u64, u64>,
     grants: BTreeSet<String>,
 }
 
@@ -147,7 +147,7 @@ impl WorkloadOrchestrator {
     pub fn reservations(&self, identity: &VerifiedApp) -> BTreeSet<u64> {
         self.apps
             .get(&scope_key(identity))
-            .map(|scope| scope.reservations.clone())
+            .map(|scope| scope.reservations.values().copied().collect())
             .unwrap_or_default()
     }
 
@@ -228,7 +228,9 @@ impl WorkloadOrchestrator {
         self.next_reservation += 1;
         let app_scope = self.scope_mut(identity);
         app_scope.tasks.insert(spawned.task.task_id);
-        app_scope.reservations.insert(reservation);
+        app_scope
+            .reservations
+            .insert(spawned.task.task_id, reservation);
         app_scope
             .events
             .push(format!("spawned:{}", spawned.task.task_id));
@@ -249,13 +251,15 @@ impl WorkloadOrchestrator {
             receipt: spawned.admission.fingerprint,
         })?;
         if let Some(result) = status.execution.as_ref() {
-            let code = match result.exit {
-                zero_workload::ExitState::Exited { code } => code as u64,
-                _ => 0,
-            };
-            self.scope_mut(identity)
-                .results
-                .insert(spawned.task.task_id, code);
+            if let (
+                zero_workload::ExitState::Exited { code },
+                zero_workload::CleanupStatus::Complete,
+            ) = (result.exit, result.cleanup)
+            {
+                self.scope_mut(identity)
+                    .results
+                    .insert(spawned.task.task_id, code as u64);
+            }
         }
         Ok(status)
     }
@@ -277,6 +281,23 @@ impl WorkloadOrchestrator {
             .events
             .push(format!("stopped:{}", spawned.task.task_id));
         Ok(status)
+    }
+
+    pub(crate) fn resume_host_ids(&mut self, last: u64) -> Result<(), OrchestrationError> {
+        self.runtime.resume_host_ids(last)?;
+        Ok(())
+    }
+
+    // Restore only accounting, never process ownership or a task handle.
+    pub(crate) fn hold_unconfirmed(&mut self, owner: &VerifiedApp, id: u64) {
+        let reservation = self.next_reservation;
+        self.next_reservation += 1;
+        self.scope_mut(owner).reservations.insert(id, reservation);
+    }
+
+    // Called only after the host has durably recorded this execution.
+    pub(crate) fn retire_host_task(&mut self, identity: &VerifiedApp, task: u64) {
+        self.scope_mut(identity).reservations.remove(&task);
     }
 
     pub fn query_foreign_task(

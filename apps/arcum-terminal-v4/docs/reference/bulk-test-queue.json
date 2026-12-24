@@ -5,6 +5,14 @@
   "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
   "pending": [
     {
+      "id": "ZH-OWNED-EXIT",
+      "source_revision": "47679ed7af083bc4822bf8ab715ec693565f4fe4 (candidate base)",
+      "work": "Verify authority-backed task-to-dispatch reconciliation and descendant cleanup before releasing Terminal lease slots.",
+      "command": ["cargo", "test", "--manifest-path", "../../components/mini-horizon/Cargo.toml", "--locked", "--release", "--test", "owned_exit", "--", "--nocapture"],
+      "status": "pending",
+      "local_scope": "Mini Horizon module wrapper and fixed helper only. No signed supervisor closure delivered to Terminal."
+    },
+    {
       "id": "ZH-CONSOLE-PERSISTENCE",
       "work": "Bind independently observed Zero Workload exit to the exact dispatch before slot release. Measure 20 genuine signed-in sessions and restart.",
       "source_revision": "24e45dd8fdc09d11c7c5a310b08d9509d8986421 (candidate base)",
