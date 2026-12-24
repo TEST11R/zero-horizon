@@ -141,7 +141,8 @@ fn template_app_install_persists_across_restart_and_serves_over_stdio_mcp() {
         apps_dir: apps_dir.clone(),
         tenant: TENANT.to_owned(),
         grant_actions: true,
-    }).unwrap();
+    })
+    .unwrap();
     assert_eq!(rerun.app_id, "app.demo-app");
     assert_eq!(rerun.registered_actions, vec!["example.action".to_owned()]);
     assert_eq!(rerun.registered_modules, vec!["example.module".to_owned()]);
