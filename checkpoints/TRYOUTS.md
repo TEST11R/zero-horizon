@@ -978,3 +978,10 @@ A test execution and a security result are different claims. A missing prerequis
 - First focused run denied fixture's noncanonical `../` temporary path as intended; corrected the fixture to use its canonical allocated directory, not the runtime rule. Final focused test passed including exact path positive, unrelated workspace, duplicate/mismatched op, and zero reservations on refusal; real worker 20 cycles, local signed framed observation and gated descendant tests. This is not a native browser or independently isolated filesystem/PTY authorization claim.
 
 - Final `cargo test --release --locked --offline --test owned_exit -- --nocapture --test-threads=1`: 3 passed; `--lib`: 12 passed; `cargo build --release --locked --offline`: PASS. Git whitespace check PASS. Custom startup option compiled, live listener not started.
+## Integrated Terminal release rerun and exact graceful browser detach (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base `e4810b0db07a2371bd116813bbf21c42fe2068dc`, local Linux / Rust 1.89.0. Combined `cargo build --release --locked --offline -p arcum-zh-host` passed; `--bin arcum-zh-host` 5/5 (114.47 s including persistence/HostFacts) passed. First `--test files` both denied the noncanonical `../` temp path; rerun in the canonical same local temp directory 2/2 passed, docs guard passed. No policy relaxation.
+- Changed explicit browser close to detach the exact authenticated session and attempt one bounded existing authority-checked worker Close in a blocking task while keeping the local permit. If a concurrent exchange owns the transport, cancel locally. HTTP still reports local disconnection only, no native lease release or fabricated completion.
+- `cargo test --release --locked --offline -p arcum-control --lib graceful_detachment_is_exact_and_preserves_inflight_ownership`: PASS. `cargo build --release --locked --offline -p arcum-zh-host`: PASS. `cargo test --release --locked --offline -p arcum-zh-host --bin arcum-zh-host runtime::relay_tests -- --test-threads=1`: 2/2 passed. No live HTTP/browser or independent supervisor qualification.

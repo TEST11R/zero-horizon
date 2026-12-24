@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Explicit Console close now detaches the exact authenticated browser session and attempts one bounded authority-checked worker close while retaining its local permit; it never promotes that acknowledgement into independent lease closure.
+
 - Bind integrated PTY invocations to the signed dispatch digest. Zero Workload process completion and Terminal lease reconciliation remain separate.
 
 - Removed automatic Console outcome signing from browser disconnect and lease expiry. Unconfirmed dispatches keep their native slots pending independent reconciliation.

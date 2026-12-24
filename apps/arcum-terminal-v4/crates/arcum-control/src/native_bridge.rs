@@ -1233,6 +1233,39 @@ struct TerminalAccess {
     slots: Arc<tokio::sync::Semaphore>,
     sessions: std::sync::Mutex<std::collections::HashMap<Uuid, Arc<TerminalEntry>>>,
 }
+// Detach exactly the entry that was just authenticated. A concurrent close
+// or expiry may have removed it already; never take a different entry.
+fn detach_exact<T>(
+    entries: &std::sync::Mutex<std::collections::HashMap<Uuid, Arc<T>>>,
+    id: Uuid,
+    expected: &Arc<T>,
+) -> Option<Arc<T>> {
+    let mut entries = entries.lock().ok()?;
+    if !entries
+        .get(&id)
+        .is_some_and(|entry| Arc::ptr_eq(entry, expected))
+    {
+        return None;
+    }
+    entries.remove(&id)
+}
+
+#[cfg(test)]
+#[test]
+fn graceful_detachment_is_exact_and_preserves_inflight_ownership() {
+    let id = Uuid::new_v4();
+    let entry = Arc::new(1u8);
+    let wrong = Arc::new(2u8);
+    let map = std::sync::Mutex::new(std::collections::HashMap::from([(id, Arc::clone(&entry))]));
+    assert!(detach_exact(&map, id, &wrong).is_none());
+    let detached = detach_exact(&map, id, &entry).unwrap();
+    assert!(Arc::ptr_eq(&detached, &entry));
+    assert!(detach_exact(&map, id, &entry).is_none());
+    // The detached owner keeps its local permit/transport alive until the
+    // bounded close attempt ends. Removing a map entry is not worker proof.
+    assert_eq!(Arc::strong_count(&entry), 2);
+}
+
 impl TerminalAccess {
     fn remove(&self, id: Uuid) {
         let entry = if let Ok(mut sessions) = self.sessions.lock() {
@@ -1459,11 +1492,30 @@ async fn terminal_close(
         return Err(StatusCode::FORBIDDEN);
     }
     let entry = terminal_entry(t, a, q.session)?;
-    t.remove(q.session);
-    if let Ok(mut session) = entry.session.try_lock() {
-        session.close();
-    }
-    // This is a local disconnect, not a confirmed native job completion.
+    let entry = detach_exact(&t.sessions, q.session, &entry).ok_or(StatusCode::CONFLICT)?;
+    // Stop accepting new browser exchanges, but keep the local permit and
+    // transport alive for one bounded, currently authorized close attempt.
+    // A dropped HTTP request does not cancel the blocking cleanup task.
+    tokio::task::spawn_blocking(move || {
+        if let Ok(mut session) = entry.session.try_lock() {
+            let _ = session.exchange(
+                &s.registry,
+                &s.catalog(),
+                a.user,
+                a.expires,
+                Some(&arcum_domain::terminal_wire::Frame::Close),
+            );
+            session.close();
+        } else {
+            // An in-flight exchange owns the transport; revoke its local
+            // continuation instead of competing or replaying the close.
+            entry
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+    // Local disconnection only. Even a real worker ack is not independent
+    // descendant closure and must never release the native Terminal lease.
     Ok(private(serde_json::json!({"disconnected":true})))
 }
 async fn terminal_asset(

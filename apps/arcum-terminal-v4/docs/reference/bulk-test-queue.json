@@ -26,7 +26,7 @@
       "source_revision": "b8c500902307b8aeda2d1e4a455f8e2bf2c9188d (candidate base)",
       "command": ["cargo", "test", "--release", "--locked", "--offline", "-p", "arcum-zh-host", "--", "--nocapture"],
       "status": "pending",
-      "local_scope": "20 Linux PTY child sessions with fixed arithmetic and separate in-memory relay tests. No listener, database, browser or supervisor qualification."
+      "local_scope": "20 Linux PTY child sessions with fixed arithmetic, separate relay tests, and exact browser session detachment test. No listener, browser or independent supervisor qualification."
     },
     {
       "id": "ZH-FILE-WORKSPACE",

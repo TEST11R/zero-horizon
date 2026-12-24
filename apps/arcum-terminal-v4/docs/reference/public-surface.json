@@ -759,6 +759,7 @@
     ],
     "carrier": "deployment supplied TerminalRuntime",
     "disconnect_or_expiry_releases_claimed_slot": false,
+    "explicit_close": "one bounded authority-checked worker close if stream ownership is available; otherwise local cancellation; no lease release",
     "browser_transport": "bounded same-origin sequential HTTP exchanges",
     "exact_credential_bound": true,
     "session_limit": 8,

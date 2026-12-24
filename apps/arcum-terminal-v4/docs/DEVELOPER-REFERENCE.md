@@ -530,3 +530,14 @@ The active local source inventory in docs/reference/public-surface.json
 tracks exact SHA-256 file bytes. SSDB-GRID-REV and ssdb_grid_rev retain
 the canonical target for compatibility. Passing the guard provides no
 evidence of canonical GRID execution or equivalence.
+
+### Explicit Console close in the integrated host
+
+`POST /v4/ship/console/close` stops new browser exchanges by detaching the exact
+authenticated session. A blocking cleanup task retains its local permit and
+attempts one existing authority-checked `Frame::Close` exchange when it owns
+the stream. If another exchange is in flight, local continuation is cancelled
+instead of competing or replaying input. The HTTP response remains
+`disconnected: true`; this is neither a signed worker outcome nor independent
+descendant closure. Native lease recovery remains pending until separately
+qualified supervisor evidence exists.
