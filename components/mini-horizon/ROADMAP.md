@@ -23,21 +23,26 @@ All entries begin as **design work**. A milestone becomes implemented only after
 | V2-015 | Release and operations | Signed install/update/rollback, observability and runbooks | PLANNED — signed install/update/rollback, off-host backup/restore, observability, runbooks and production rollout not accepted. |
 | V2-016 | Multi-runtime Client App Template and generator | Shared app manifest and pre-auth config; Rust and Python generation; preserve stable app IDs; validate auth realms, tenant binding, secret references, cookies and generated projects | PARTIAL — V2-owned Rust/Python generator and pre-auth config exist; Python transport and general typed capability invocation remain open. |
 | V2-017 | Capability-gap acquisition | Authenticated proposal, deduplication, reviewed contract, provider build/qualification, signed registration, controlled enablement, app-scoped grants and consumer notification | DESIGN ONLY — capability-gap proposal/review/acquisition/qualification lifecycle is specified; end-to-end implementation remains open. |
+| V2-018 | Action Registry | Stable action IDs/versions, owner app/module, typed I/O/errors, effects, permission requests, dependencies, mode/resource constraints, revisions, lifecycle and audit; separate from capability/provider registries | PLANNED — no distinct action registry or registration API is present in the current source. |
+| V2-019 | Work Module Registry and package lifecycle | Signed/versioned module packages, exported actions, dependencies, bounded workflow graph, compatibility, qualification, staging, enable/disable, upgrade/rollback and revocation | PLANNED — Work Module descriptor/package registry and controlled lifecycle are not implemented. |
+| V2-020 | App Template action/module scaffolding and SDK | Generator creates action and Work Module manifests, source folders/stubs, typed registration/publish/invoke/observe APIs and generated contract tests | PLANNED — current template only declares capability requirements and exposes limited capability planning/binding helpers. |
+| V2-021 | Action and Work Module execution pipeline | App action/module request resolves registry descriptors, grants, capability/provider bindings and executes through Zero Workload with scoped events/results and cancellation | PLANNED — no end-to-end action/module-to-workload path is verified. |
 
 ## Recommended implementation order
 
-1. Close V2-002, V2-002E and V2-002W contracts before committing to crate boundaries; V2-002E makes core-independent extension support mandatory and V2-002W freezes the Arcum Horizon workforce boundary.
+1. Close V2-002 and V2-002E foundations. Freeze Action Registry and Work Module Registry descriptors (V2-018/V2-019) before adding template APIs. Keep Arcum Horizon's remote-workforce boundary separate.
 2. Build a deterministic in-memory registry and fake provider.
 3. Implement lifecycle, resolver and binding model with no external effects.
 4. Implement async execution and per-tenant isolation.
-5. Implement bootstrapper and a sample application manifest. Build and maintain the V2-owned multi-runtime Client App Template, stable app-ID preservation and pre-auth config contract as the common starting point for all apps.
+5. Implement bootstrapper and a sample application manifest. Extend the V2-owned Client App Template (V2-020) so every generated app can declare/register actions and Work Modules, request shared capabilities and invoke/observe work through typed APIs.
 6. Add AMF/Auth integration for real authority decisions.
 7. Add SSDB durability only after canonical engine qualification.
 8. Integrate the Arcum Horizon workforce adapter only against reviewed Auth/AMF/ANP contracts; keep native host execution independently usable and remote execution fail-closed until Horizon's H07 gate qualifies.
 9. Add isolated provider host before third-party extensions.
 10. Add ANP remote providers and ZERO-protected execution only after their independent gates pass.
-11. Implement durable capability-gap proposal/review/acquisition (V2-017) after registry and qualification gates.
-12. Integrate Terminal V4 as first pilot and validate the V2-owned template; then validate R2D2 and Sellxbuy as independent clients.
+11. Complete Action/Work Module invocation through Zero Workload (V2-021), including app isolation and dual-mode conformance.
+12. Implement durable capability-gap proposal/review/acquisition (V2-017) after registry and qualification gates.
+13. Integrate Terminal V4 as first pilot and validate the V2-owned template; then validate R2D2 and Sellxbuy as independent clients.
 
 ## Rules
 
