@@ -1,4 +1,981 @@
-[... earlier output omitted: 978 lines, 43744 characters dropped from the start ...]
+#!/usr/bin/env python3
+# zero-horizon-panel: Zero Horizon web panel (HTTPS, Python 3 stdlib only).
+# Serves a login page + 5-section single-page dark UI on https://0.0.0.0:39443
+# (default) and a small JSON API wired to the live Zero Horizon runtime, MCP
+# toggle, app installer, local backups and journal logs. AI work, NOT RELEASE,
+# not independently reviewed by a human specialist.
+import argparse
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_CONFIG = "/etc/zero-horizon/zero-horizon.conf"
+SESSION_TTL = 24 * 3600
+COOKIE = "zh_panel_session"
+MAX_BODY = 64 * 1024
+BACKUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.tar\.gz$")
+BACKUP_EXCLUDE = {"panel-admin.token", "panel-key.pem", "panel-cert.pem"}
+
+
+def load_config(path):
+    cfg = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def fmt_time(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(ts))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tcp_listening(port, host="127.0.0.1", timeout=0.6):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def parse_toml_light(path):
+    """Minimal TOML reader: tables, [[array tables]], strings, bools, string arrays."""
+    data = {}
+    cur = data
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("[[") and s.endswith("]]"):
+            name = s[2:-2].strip()
+            lst = data.setdefault(name, [])
+            if not isinstance(lst, list):
+                lst = []
+                data[name] = lst
+            cur = {}
+            lst.append(cur)
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            name = s[1:-1].strip()
+            cur = data.setdefault(name, {})
+            if not isinstance(cur, dict):
+                cur = {}
+                data[name] = cur
+            continue
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if v.startswith('"'):
+            end = v.find('"', 1)
+            val = v[1:end] if end > 0 else v[1:]
+        elif v.startswith("'"):
+            end = v.find("'", 1)
+            val = v[1:end] if end > 0 else v[1:]
+        elif v.startswith("["):
+            val = [x.strip().strip('"').strip("'") for x in v.strip("[]").split(",") if x.strip()]
+        else:
+            v = v.split("#", 1)[0].strip()
+            if v in ("true", "false"):
+                val = v == "true"
+            else:
+                val = v
+        cur[k] = val
+    return data
+
+
+class Panel:
+    def __init__(self, args):
+        self.config_path = args.config
+        cfg = load_config(args.config)
+        self.prefix = os.environ.get("ZERO_HORIZON_PREFIX") or cfg.get("ZH_PREFIX") or "/usr/local"
+        self.data_dir = os.environ.get("ZERO_HORIZON_DATA_DIR") or cfg.get("ZH_DATA_DIR") or "/var/lib/zero-horizon"
+        self.run_dir = os.environ.get("ZERO_HORIZON_RUN_DIR") or cfg.get("ZH_RUN_DIR") or "/run/zero-horizon"
+        self.cli = os.path.join(self.prefix, "bin", "zero-horizon")
+        self.token_file = args.token_file or os.path.join(self.data_dir, "panel-admin.token")
+        self.cert = args.cert or os.path.join(self.data_dir, "panel-cert.pem")
+        self.key = args.key or os.path.join(self.data_dir, "panel-key.pem")
+        self.apps_dir = os.path.join(self.data_dir, "apps")
+        self.backups_dir = os.path.join(self.data_dir, "backups")
+        self.bind = args.bind
+        self.port = None
+        self.sessions = {}
+        self.lock = threading.Lock()
+        self.action_lock = threading.Lock()
+        self.failures = {}
+
+    # ---- auth ----
+    def admin_token(self):
+        try:
+            with open(self.token_file, "r", encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+
+    def check_token(self, supplied):
+        expected = self.admin_token()
+        if not expected or not supplied:
+            return False
+        return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+    def new_session(self):
+        sid = secrets.token_urlsafe(32)
+        with self.lock:
+            now = time.time()
+            for k in [k for k, exp in self.sessions.items() if exp < now]:
+                del self.sessions[k]
+            self.sessions[sid] = now + SESSION_TTL
+        return sid
+
+    def valid_session(self, sid):
+        if not sid:
+            return False
+        with self.lock:
+            exp = self.sessions.get(sid)
+            if exp is None:
+                return False
+            if exp < time.time():
+                del self.sessions[sid]
+                return False
+            return True
+
+    def drop_session(self, sid):
+        with self.lock:
+            self.sessions.pop(sid, None)
+
+    def session_count(self):
+        with self.lock:
+            now = time.time()
+            for k in [k for k, exp in self.sessions.items() if exp < now]:
+                del self.sessions[k]
+            return len(self.sessions)
+
+    def revoke_other_sessions(self, keep):
+        with self.lock:
+            revoked = 0
+            for k in list(self.sessions):
+                if k != keep:
+                    del self.sessions[k]
+                    revoked += 1
+            return revoked
+
+    def throttled(self, ip):
+        with self.lock:
+            now = time.time()
+            hits = [t for t in self.failures.get(ip, []) if now - t < 300]
+            self.failures[ip] = hits
+            return len(hits) >= 10
+
+    def note_failure(self, ip):
+        with self.lock:
+            self.failures.setdefault(ip, []).append(time.time())
+
+    # ---- live state ----
+    def run(self, cmd, timeout=60):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               env={**os.environ, "ZERO_HORIZON_CONFIG": self.config_path})
+            out = (p.stdout or "") + (p.stderr or "")
+            return p.returncode, out.strip()
+        except subprocess.TimeoutExpired:
+            return 124, "command timed out: " + " ".join(cmd)
+        except OSError as e:
+            return 127, "cannot run %s: %s" % (cmd[0], e)
+
+    def systemd_state(self, unit):
+        if not shutil.which("systemctl"):
+            return "unavailable"
+        rc, out = self.run(["systemctl", "is-active", unit], timeout=10)
+        return out.splitlines()[0].strip() if out else "unknown"
+
+    def systemd_enabled(self, unit):
+        if not shutil.which("systemctl"):
+            return "unavailable"
+        _, out = self.run(["systemctl", "is-enabled", unit], timeout=10)
+        return out.splitlines()[0].strip() if out else "unknown"
+
+    def pid_alive(self, pid):
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return None
+        if os.path.isdir("/proc/%d" % pid):
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def runtime_status(self):
+        st = {}
+        path = os.path.join(self.run_dir, "status.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = {}
+        state = st.get("activation_state")
+        if state == "zero_native_broker_reachable":
+            label, level, native = "ZERO-NATIVE MODE", "native", True
+        elif state == "host_managed_not_fully_activated":
+            label, level, native = "HOST OS MODE \u2014 NOT fully Zero-activated", "host", False
+        elif state == "failed_closed_zero_os_unavailable":
+            label, level, native = "FAILED CLOSED \u2014 Zero OS / CP167 unavailable", "failed", False
+        else:
+            label, level, native = "UNKNOWN \u2014 runtime not running or no status file", "failed", False
+        pid = st.get("pid")
+        cp167 = st.get("cp167_socket") or load_config(self.config_path).get("ZH_CP167_SOCKET") or "/run/zero-core/supervisor.sock"
+        ipc = st.get("socket") or os.path.join(self.run_dir, "mini-horizon.sock")
+        return {
+            "label": label,
+            "level": level,
+            "zero_native": native,
+            "activation_state": state,
+            "mode": st.get("mode"),
+            "requested_mode": st.get("requested_mode"),
+            "zero_os_detected": st.get("zero_os_detected"),
+            "fully_zero_activated": st.get("fully_zero_activated"),
+            "runtime_pid": pid,
+            "runtime_pid_alive": self.pid_alive(pid) if pid is not None else None,
+            "cp167_socket": cp167,
+            "cp167_socket_present": os.path.exists(cp167),
+            "ipc_socket": ipc,
+            "ipc_socket_present": os.path.exists(ipc),
+            "data_dir": st.get("data_dir") or self.data_dir,
+            "status_file": path,
+            "message": st.get("message"),
+            "systemd_active": self.systemd_state("zero-horizon.service"),
+            "systemd_enabled": self.systemd_enabled("zero-horizon.service"),
+            "hostname": socket.gethostname(),
+        }
+
+    def components(self, rt):
+        alive = rt.get("runtime_pid_alive")
+        mini_ok = rt.get("systemd_active") == "active" and alive is not False and rt.get("ipc_socket_present")
+        if rt.get("level") == "native":
+            boundary = "Zero-native broker boundary (CP167 reachable)"
+        elif rt.get("level") == "host":
+            boundary = "Host OS process boundary \u2014 not fully Zero-activated"
+        else:
+            boundary = "Failed closed / unavailable"
+        return {
+            "mini_horizon_v2": {
+                "healthy": bool(mini_ok),
+                "runtime_pid": rt.get("runtime_pid"),
+                "runtime_pid_alive": alive,
+                "ipc_socket": rt.get("ipc_socket"),
+                "ipc_socket_present": rt.get("ipc_socket_present"),
+                "systemd_active": rt.get("systemd_active"),
+                "systemd_enabled": rt.get("systemd_enabled"),
+            },
+            "zero_workload": {
+                "execution_boundary": boundary,
+                "mode": rt.get("mode"),
+                "requested_mode": rt.get("requested_mode"),
+                "worker_binary_present": os.path.exists(os.path.join(self.prefix, "bin", "zh-module-worker")),
+            },
+            "zero_security_core": {
+                "cp167_socket": rt.get("cp167_socket"),
+                "cp167_reachable": bool(rt.get("cp167_socket_present")),
+                "zero_os_detected": rt.get("zero_os_detected"),
+                "fully_zero_activated": rt.get("fully_zero_activated"),
+            },
+        }
+
+    def mcp_status(self):
+        cfg = load_config(self.config_path)
+        val = os.environ.get("ZERO_HORIZON_MCP_ENABLED") or cfg.get("ZH_MCP_ENABLED", "true")
+        enabled = val.strip().lower() not in ("0", "false", "no", "off", "disabled")
+        cli_out = None
+        if os.access(self.cli, os.X_OK):
+            _, cli_out = self.run([self.cli, "mcp", "status"], timeout=15)
+            if cli_out:
+                enabled = "enabled" in cli_out.lower() and "disabled" not in cli_out.lower()
+        return {"enabled": enabled, "config_value": val, "cli_output": cli_out,
+                "config_file": self.config_path}
+
+    def manifest_info(self, manifest):
+        m = parse_toml_light(manifest)
+        if m is None:
+            return {}
+        app = m.get("app") if isinstance(m.get("app"), dict) else {}
+        mcp = m.get("mcp") if isinstance(m.get("mcp"), dict) else {}
+        caps = m.get("capabilities") if isinstance(m.get("capabilities"), dict) else {}
+        req = []
+        for key in ("capabilities.required", "capabilities.optional"):
+            for c in m.get(key, []) if isinstance(m.get(key), list) else []:
+                if isinstance(c, dict):
+                    req.append({"id": c.get("id"), "operations": c.get("operations"), "kind": key.split(".")[1]})
+        for c in (caps.get("required") if isinstance(caps.get("required"), list) else []):
+            if isinstance(c, str):
+                req.append({"id": c, "kind": "required"})
+        return {"name": app.get("name"), "app_id": app.get("id"), "version": app.get("version"),
+                "runtime": app.get("runtime"), "mcp_declared": mcp.get("enabled"),
+                "mcp_transport": mcp.get("transport"), "mcp_server_name": mcp.get("server_name"),
+                "mcp_expose_actions": mcp.get("expose_actions"), "capabilities": req}
+
+    def list_apps(self):
+        apps = []
+        try:
+            names = sorted(os.listdir(self.apps_dir))
+        except OSError as e:
+            return {"apps_dir": self.apps_dir, "apps": [], "readable": False, "error": str(e)}
+        for name in names:
+            full = os.path.join(self.apps_dir, name)
+            try:
+                stt = os.stat(full)
+            except OSError:
+                continue
+            if name.endswith(".seed") and os.path.isfile(full):
+                kind, app_id = "app identity seed (enrolled app)", name[:-5]
+            elif os.path.isdir(full):
+                kind, app_id = "app directory", name
+            else:
+                kind, app_id = "record", name
+            entry = {"id": app_id, "entry": name, "kind": kind, "modified": fmt_time(stt.st_mtime)}
+            if os.path.isdir(full):
+                manifest = os.path.join(full, "app.manifest.toml")
+                if os.path.isfile(manifest):
+                    entry.update({k: v for k, v in self.manifest_info(manifest).items() if v is not None})
+                    entry["manifest"] = manifest
+                try:
+                    entry["contents"] = sorted(os.listdir(full))[:40]
+                except OSError:
+                    pass
+            apps.append(entry)
+        return {"apps_dir": self.apps_dir, "apps": apps, "readable": True}
+
+    def local_services(self):
+        svcs = [
+            ("terminal-v4-user", "Arcum Terminal V4 (User)", 18790),
+            ("terminal-v4-admin", "Arcum Terminal V4 (Admin)", 18791),
+            ("arcum-horizon", "Arcum Horizon", 18765),
+            ("workforce", "Arcum Horizon Workforce", 18775),
+        ]
+        out = []
+        for sid, name, port in svcs:
+            live = tcp_listening(port)
+            out.append({"id": sid, "name": name, "endpoint": "127.0.0.1:%d" % port,
+                        "live": live, "status": "live (listening)" if live else "inactive (not listening)"})
+        ssdb = self.systemd_state("zero-ssdb.service")
+        out.append({"id": "zero-ssdb", "name": "Zero SSDB engine (zero-ssdb.service)",
+                    "endpoint": "systemd unit", "live": ssdb == "active",
+                    "status": "live (active)" if ssdb == "active" else "inactive (%s)" % ssdb})
+        return out
+
+    def catalogue(self):
+        local = {s["id"]: s for s in self.local_services()}
+        enrolled = self.list_apps().get("apps", [])
+        enrolled_names = " ".join(str(a.get("name") or a.get("id") or "").lower() for a in enrolled)
+        template_present = os.path.isdir(os.path.join(self.prefix, "share", "zero-horizon", "templates", "client-app"))
+        llama = shutil.which("llama-server") or shutil.which("llama-cli") or shutil.which("llama.cpp")
+
+        def det(*ids):
+            hits = [local[i] for i in ids if i in local and local[i]["live"]]
+            return hits
+
+        items = []
+        for cid, name, ids, desc in [
+            ("terminal-v4-user", "Arcum Terminal V4 (User)", ["terminal-v4-user"], "Zero native terminal for users."),
+            ("terminal-v4-admin", "Arcum Terminal V4 (Admin)", ["terminal-v4-admin"], "Zero native terminal admin console."),
+            ("sellxbuy", "SellXBuy", [], "Zero native marketplace app."),
+            ("notes", "Notes", [], "Zero native notes app."),
+            ("llama-cpp", "Local llama.cpp", [], "Local LLM runtime app."),
+            ("custom-template", "Custom App (Zero Horizon Template)", [], "Build your own app from components/mini-horizon/templates/client-app."),
+        ]:
+            hits = det(*ids)
+            is_enrolled = cid.split("-")[0] in enrolled_names or name.lower() in enrolled_names
+            if is_enrolled:
+                badge, level = "enrolled in Zero Horizon", "ok"
+            elif hits:
+                badge, level = "detected locally (managed outside Zero Horizon)", "ok"
+            elif cid == "custom-template":
+                badge, level = "ready for manifest install", "info"
+            elif cid == "llama-cpp" and llama:
+                badge, level = "llama.cpp binary found locally; Zero Horizon package pending", "warn"
+            else:
+                badge, level = "catalogue package pending", "warn"
+            items.append({"id": cid, "name": name, "description": desc, "badge": badge, "level": level,
+                          "local": [h["endpoint"] + " " + h["status"] for h in hits]})
+        return {"catalogue": items, "template_installed_locally": template_present,
+                "note": "Status badges reflect real detection on this host. Apps marked 'catalogue package pending' are not yet packaged for 'zero-horizon app install'."}
+
+    def logs(self, n=50):
+        if shutil.which("journalctl"):
+            rc, out = self.run(["journalctl", "-u", "zero-horizon.service", "--no-pager", "-n", str(n)], timeout=20)
+            if rc == 0 or out:
+                return out
+        log_file = os.path.join(self.run_dir, "zero-horizon.log")
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
+                return "".join(fh.readlines()[-n:])
+        except OSError:
+            return "no logs available"
+
+    def access(self):
+        return {
+            "panel_bind": "%s:%s" % (self.bind, self.port),
+            "protocol": "HTTPS (TLS 1.2+)",
+            "token_file": self.token_file,
+            "active_sessions": self.session_count(),
+            "session_ttl_hours": SESSION_TTL // 3600,
+            "auth_note": "Admin-token login; session cookie is HttpOnly, Secure, SameSite=Strict. Failed logins are throttled.",
+            "external_access_note": "Timed external access ('zero open <minutes>') belongs to the older Zero portal flow and is not wired into Zero Horizon; the panel itself listens on the existing port 39443.",
+        }
+
+    def arcum_addon(self):
+        live = tcp_listening(18765)
+        return {
+            "detected": live,
+            "endpoint": "127.0.0.1:18765",
+            "status": "detected locally (listening)" if live else "not detected (not listening)",
+            "when": "Install Arcum Horizon when you need multi-box remote workforce, federation, sharding, cluster backup, or full shard restore.",
+            "installer_note": "A standalone 1-click Arcum Horizon installer is not bundled with Zero Horizon yet; this card shows real detection only.",
+        }
+
+    def status(self):
+        rt = self.runtime_status()
+        return {"runtime": rt, "components": self.components(rt), "mcp": self.mcp_status(),
+                "apps": self.list_apps(), "local_services": self.local_services(),
+                "access": self.access(), "arcum_horizon": self.arcum_addon(),
+                "panel_time": fmt_time(time.time())}
+
+    def restart_runtime(self):
+        with self.action_lock:
+            if shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
+                rc, out = self.run(["systemctl", "restart", "zero-horizon.service"], timeout=60)
+            else:
+                rc, out = self.run([self.cli, "restart"], timeout=60)
+            time.sleep(1.0)
+        return rc, out
+
+    def set_mcp(self, enable):
+        with self.action_lock:
+            rc, out = self.run([self.cli, "mcp", "enable" if enable else "disable"], timeout=30)
+        return rc, out
+
+    def install_app(self, app_dir):
+        if not isinstance(app_dir, str) or not app_dir.strip():
+            return 2, "app_dir is required", None
+        app_dir = app_dir.strip()
+        if not os.path.isabs(app_dir):
+            return 2, "app_dir must be an absolute path", app_dir
+        real = os.path.realpath(app_dir)
+        if not os.path.isdir(real):
+            return 2, "app_dir is not an existing local directory: %s" % app_dir, app_dir
+        with self.action_lock:
+            rc, out = self.run([self.cli, "app", "install", real], timeout=120)
+        return rc, out, real
+
+    # ---- local backups ----
+    def ensure_backups_dir(self):
+        os.makedirs(self.backups_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.backups_dir, 0o700)
+        except OSError:
+            pass
+
+    def backup_entry(self, name):
+        full = os.path.join(self.backups_dir, name)
+        stt = os.stat(full)
+        digest = sha256_file(full)
+        return {"file": name, "size": stt.st_size, "modified": fmt_time(stt.st_mtime),
+                "sha256": digest, "sha256_prefix": digest[:16]}
+
+    def list_backups(self):
+        items = []
+        if os.path.isdir(self.backups_dir):
+            for name in sorted(os.listdir(self.backups_dir)):
+                if not name.endswith(".tar.gz") or not BACKUP_RE.match(name):
+                    continue
+                full = os.path.join(self.backups_dir, name)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    try:
+                        items.append(self.backup_entry(name))
+                    except OSError:
+                        pass
+        items.sort(key=lambda x: x["file"], reverse=True)
+        return {"backups_dir": self.backups_dir, "backups": items,
+                "boundary": "Zero Horizon owns single-box local backups and single-slice restore (<zero-name>-<app-name>-<slice>). Multi-box cluster backup and full shard restore belong to Arcum Horizon."}
+
+    @staticmethod
+    def _tar_filter(ti):
+        base = os.path.basename(ti.name)
+        if base in BACKUP_EXCLUDE:
+            return None
+        if ti.issym() or ti.islnk() or ti.isdev():
+            return None
+        return ti
+
+    def create_backup(self):
+        with self.action_lock:
+            self.ensure_backups_dir()
+            host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "host"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            name = "%s-zero-horizon-%s.tar.gz" % (host, stamp)
+            final = os.path.join(self.backups_dir, name)
+            fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".tar.gz", dir=self.backups_dir)
+            os.close(fd)
+            included = []
+            try:
+                os.chmod(tmp, 0o600)
+                with tarfile.open(tmp, "w:gz") as tf:
+                    if os.path.isdir(self.apps_dir):
+                        tf.add(self.apps_dir, arcname="apps", filter=self._tar_filter)
+                        included.append(self.apps_dir)
+                    if os.path.isfile(self.config_path):
+                        tf.add(self.config_path, arcname="config/zero-horizon.conf", filter=self._tar_filter)
+                        included.append(self.config_path)
+                os.replace(tmp, final)
+                os.chmod(final, 0o600)
+            except Exception:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+        entry = self.backup_entry(name)
+        entry["included"] = included
+        entry["excluded"] = sorted(BACKUP_EXCLUDE)
+        return entry
+
+    def restore_backup(self, name):
+        if not isinstance(name, str) or not BACKUP_RE.match(name) or ".." in name or "/" in name or "\\" in name:
+            return 2, "invalid backup filename"
+        full = os.path.join(self.backups_dir, name)
+        if os.path.realpath(os.path.dirname(full)) != os.path.realpath(self.backups_dir):
+            return 2, "invalid backup path"
+        if not os.path.isfile(full) or os.path.islink(full):
+            return 2, "backup not found: %s" % name
+        with self.action_lock:
+            self.ensure_backups_dir()
+            stage = tempfile.mkdtemp(prefix=".restore-", dir=self.backups_dir)
+            msgs = []
+            try:
+                with tarfile.open(full, "r:gz") as tf:
+                    members = []
+                    for m in tf.getmembers():
+                        n = m.name
+                        if n.startswith("/") or ".." in n.split("/") or not (n == "apps" or n.startswith("apps/") or n == "config/zero-horizon.conf"):
+                            return 2, "backup contains unexpected member: %s" % n
+                        if os.path.basename(n) in BACKUP_EXCLUDE:
+                            continue
+                        if not (m.isfile() or m.isdir()):
+                            return 2, "backup contains unsupported member type: %s" % n
+                        members.append(m)
+                    try:
+                        tf.extractall(stage, members=members, filter="data")
+                    except TypeError:
+                        tf.extractall(stage, members=members)
+                src_apps = os.path.join(stage, "apps")
+                if os.path.isdir(src_apps):
+                    os.makedirs(self.apps_dir, mode=0o700, exist_ok=True)
+                    pre = None
+                    if os.listdir(self.apps_dir):
+                        pre = os.path.join(self.backups_dir, ".pre-restore-apps-%s" % time.strftime("%Y%m%d-%H%M%S"))
+                        shutil.copytree(self.apps_dir, pre, symlinks=True)
+                    for child in os.listdir(self.apps_dir):
+                        p = os.path.join(self.apps_dir, child)
+                        if os.path.isdir(p) and not os.path.islink(p):
+                            shutil.rmtree(p)
+                        else:
+                            os.unlink(p)
+                    for child in os.listdir(src_apps):
+                        s = os.path.join(src_apps, child)
+                        d = os.path.join(self.apps_dir, child)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, symlinks=False)
+                        else:
+                            shutil.copy2(s, d)
+                    if pre:
+                        shutil.rmtree(pre, ignore_errors=True)
+                    msgs.append("restored apps -> %s" % self.apps_dir)
+                src_cfg = os.path.join(stage, "config", "zero-horizon.conf")
+                if os.path.isfile(src_cfg):
+                    os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+                    shutil.copyfile(src_cfg, self.config_path)
+                    msgs.append("restored config -> %s" % self.config_path)
+            except (tarfile.TarError, OSError) as e:
+                return 1, "restore failed: %s" % e
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+        return 0, "restored %s: %s" % (name, "; ".join(msgs) or "nothing to restore")
+
+
+# ---------------------------------------------------------------------------
+# Architecture data layer (GRO-81): reads Mini Horizon V2 durable state and
+# talks authenticated ZHIP IPC as the local runtime admin / enrolled apps.
+# ---------------------------------------------------------------------------
+import struct
+import socket as _socket
+
+DUR_MAGIC = b"ZHDUR001"
+IPC_MAGIC = b"ZHIP"
+SLUG_RE = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+PUBLISHER_RE = re.compile(r"^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$")
+APP_ID_OK = re.compile(r"^[a-z0-9][a-z0-9._-]{0,120}$")
+SLICE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,120}$")
+ED25519_PKCS8_PREFIX = bytes.fromhex("302e020100300506032b657004220420")
+ADMIN_CLIENT_ID = "mini-horizon.admin"
+ADMIN_PUBLISHER_ID = "mini-horizon.runtime"
+
+
+def ed25519_sign(seed, message):
+    """Sign with OpenSSL 3 (stdlib-only panel; no third-party Python crypto)."""
+    with tempfile.TemporaryDirectory(prefix="zh-panel-sign-") as td:
+        kp = os.path.join(td, "k.der")
+        mp = os.path.join(td, "m.bin")
+        sp = os.path.join(td, "s.bin")
+        fd = os.open(kp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(ED25519_PKCS8_PREFIX + seed)
+        with open(mp, "wb") as fh:
+            fh.write(message)
+        p = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", kp, "-keyform", "DER",
+                            "-rawin", "-in", mp, "-out", sp], capture_output=True, timeout=15)
+        if p.returncode != 0:
+            raise RuntimeError("openssl ed25519 sign failed: " + p.stderr.decode("utf-8", "replace").strip())
+        with open(sp, "rb") as fh:
+            sig = fh.read()
+    if len(sig) != 64:
+        raise RuntimeError("unexpected ed25519 signature length")
+    return sig
+
+
+def _dur_frame(buf, off):
+    if len(buf) - off < 56:
+        raise ValueError("short durable frame")
+    if buf[off:off + 8] != DUR_MAGIC:
+        raise ValueError("bad durable magic")
+    seq = struct.unpack_from("<Q", buf, off + 8)[0]
+    ln = struct.unpack_from("<Q", buf, off + 16)[0]
+    start = off + 24
+    end = start + ln
+    if end + 32 > len(buf):
+        raise ValueError("truncated durable frame")
+    payload = buf[start:end]
+    digest = buf[end:end + 32]
+    h = hashlib.sha256()
+    h.update(DUR_MAGIC)
+    h.update(struct.pack("<Q", seq))
+    h.update(struct.pack("<Q", ln))
+    h.update(payload)
+    if h.digest() != digest:
+        raise ValueError("durable frame digest mismatch")
+    return seq, payload, end + 32
+
+
+def _record_ok(rec):
+    h = hashlib.sha256()
+    h.update(DUR_MAGIC)
+    h.update(rec["key"].encode("utf-8"))
+    h.update(struct.pack("<Q", rec["revision"]))
+    h.update(struct.pack("<Q", rec["sequence"]))
+    h.update(bytes(rec["payload"]))
+    return h.digest() == bytes(rec["digest"])
+
+
+class IpcError(Exception):
+    pass
+
+
+class ZhipClient:
+    """Minimal ZHIP v1 client (10-byte header + JSON), mirroring ipc_client.rs."""
+
+    def __init__(self, path, seed, tenant, app, publisher):
+        self.s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        self.s.settimeout(5)
+        try:
+            self.s.connect(path)
+        except OSError as e:
+            self.s.close()
+            raise IpcError("cannot connect IPC socket %s: %s" % (path, e))
+        try:
+            ch = self._read()
+            if not ch.get("ok"):
+                raise IpcError("challenge denied: %s" % ch.get("error"))
+            nonce = bytes.fromhex(ch.get("nonce") or "")
+            msg = hashlib.sha256(b"zh-handshake-v1" + nonce + tenant.encode() + app.encode() + publisher.encode()).digest()
+            sig = ed25519_sign(seed, msg)
+            resp = self.call("handshake", tenant=tenant, app=app, publisher=publisher, signature=sig.hex())
+            if not resp.get("ok"):
+                raise IpcError("handshake denied for %s: %s" % (app, resp.get("error")))
+        except Exception:
+            self.s.close()
+            raise
+        self.tenant, self.app, self.publisher = tenant, app, publisher
+
+    def _readn(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.s.recv(n - len(out))
+            if not chunk:
+                raise IpcError("IPC connection closed")
+            out += chunk
+        return out
+
+    def _read(self):
+        hdr = self._readn(10)
+        if hdr[:4] != IPC_MAGIC or hdr[4] != 1:
+            raise IpcError("bad IPC frame header")
+        ln = struct.unpack(">I", hdr[6:10])[0]
+        if ln > 64 * 1024:
+            raise IpcError("IPC frame too large")
+        return json.loads(self._readn(ln).decode("utf-8"))
+
+    def call(self, op, **fields):
+        req = {"op": op, "tenant": self.tenant if hasattr(self, "tenant") else "",
+               "app": self.app if hasattr(self, "app") else "",
+               "publisher": self.publisher if hasattr(self, "publisher") else "",
+               "action": "", "module": "", "capability": "", "operation": "",
+               "idempotency_key": 0, "task_id": 0, "input": "", "signature": "",
+               "public_key": "", "patch": 0, "digest": "", "package_signature": ""}
+        req.update(fields)
+        data = json.dumps(req).encode("utf-8")
+        self.s.sendall(IPC_MAGIC + bytes([1, 0]) + struct.pack(">I", len(data)) + data)
+        return self._read()
+
+    def close(self):
+        try:
+            self.s.close()
+        except OSError:
+            pass
+
+
+
+class ArchPanel(Panel):
+    def __init__(self, args):
+        super().__init__(args)
+        cfg = load_config(args.config)
+        self.share_dir = os.path.join(self.prefix, "share", "zero-horizon")
+        self.template_dir = os.path.join(self.share_dir, "templates", "client-app")
+        self.template_tool = os.path.join(self.share_dir, "tools", "create_client_app.py")
+        self.workspaces_dir = os.path.join(self.data_dir, "workspaces")
+        self.index_file = os.path.join(self.data_dir, "panel-app-index.json")
+        self.durable_dir = os.path.join(self.data_dir, "durable")
+        self.seed_file = os.path.join(self.data_dir, "runtime.seed")
+        self.tenant = os.environ.get("ZERO_HORIZON_TENANT") or cfg.get("ZH_TENANT") or "default.tenant"
+
+    # ---- durable state (durable.rs: snapshot + append.log frames) ----
+    def durable_snapshot(self):
+        info = {"durable_dir": self.durable_dir, "present": False, "verified": False,
+                "sequence": None, "revision": None, "error": None, "files": []}
+        snap = None
+        try:
+            info["files"] = sorted(os.listdir(self.durable_dir))
+        except OSError:
+            info["files"] = []
+        records = {}
+        last = 0
+        try:
+            sp = os.path.join(self.durable_dir, "snapshot")
+            lp = os.path.join(self.durable_dir, "append.log")
+            if os.path.isfile(sp):
+                info["present"] = True
+                with open(sp, "rb") as fh:
+                    seq, payload, _ = _dur_frame(fh.read(), 0)
+                records = json.loads(payload.decode("utf-8"))
+                last = seq
+            if os.path.isfile(lp):
+                info["present"] = True
+                with open(lp, "rb") as fh:
+                    buf = fh.read()
+                off = 0
+                while off < len(buf):
+                    seq, payload, off = _dur_frame(buf, off)
+                    rec = json.loads(payload.decode("utf-8"))
+                    if not _record_ok(rec):
+                        raise ValueError("durable record digest mismatch")
+                    records[rec["key"]] = rec
+                    last = max(last, seq)
+            info["sequence"] = last
+            if "runtime.snapshot" in records:
+                rec = records["runtime.snapshot"]
+                if not _record_ok(rec):
+                    raise ValueError("runtime snapshot digest mismatch")
+                snap = json.loads(bytes(rec["payload"]).decode("utf-8"))
+                info["revision"] = snap.get("revision")
+            info["verified"] = True
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            info["error"] = "durable state unreadable: %s" % e
+            snap = None
+        info["record_keys"] = sorted(records.keys())
+        return snap, info
+
+    def durable_view(self):
+        snap, info = self.durable_snapshot()
+        snap = snap or {}
+        mcp_disabled = set()
+        for item in snap.get("mcp_disabled_apps") or []:
+            if isinstance(item, list) and len(item) == 2:
+                mcp_disabled.add((item[0], item[1]))
+        actions = []
+        for a in snap.get("actions") or []:
+            actions.append({
+                "id": a.get("id"), "owner": a.get("owner"), "tenant": a.get("tenant"),
+                "publisher": a.get("publisher"), "capability": a.get("capability"),
+                "module": a.get("module"), "lifecycle": a.get("lifecycle"),
+                "visibility": a.get("visibility"), "qualified": a.get("qualified"),
+                "revision": a.get("revision"),
+                "version": "%s.%s.%s" % (a.get("major"), a.get("minor"), a.get("patch")),
+            })
+        modules = []
+        for m in snap.get("modules") or []:
+            d = m.get("digest")
+            modules.append({
+                "id": m.get("id"), "tenant": m.get("tenant"), "publisher": m.get("publisher"),
+                "exported_action": m.get("exported"), "capability": m.get("capability"),
+                "lifecycle": m.get("lifecycle"), "quarantined": m.get("quarantined"),
+                "generation": m.get("generation"), "revision": m.get("revision"),
+                "version": "%s.%s.%s" % (m.get("major"), m.get("minor"), m.get("patch")),
+                "digest_prefix": bytes(d).hex()[:16] if isinstance(d, list) else None,
+            })
+        providers = []
+        for p in snap.get("providers") or []:
+            providers.append({
+                "id": p.get("id"), "tenant": p.get("tenant"), "capability": p.get("capability"),
+                "version": "%s.%s.%s" % (p.get("major"), p.get("minor"), p.get("patch")),
+                "revision": p.get("revision"),
+            })
+        capabilities = [{"id": c.get("id"), "tenant": c.get("tenant"),
+                         "version": "%s.%s.%s" % (c.get("major"), c.get("minor"), c.get("patch"))}
+                        for c in snap.get("capabilities") or []]
+        bindings = [{"tenant": b.get("tenant"), "app": b.get("app"), "publisher": b.get("publisher"),
+                     "capability": b.get("capability"), "operation": b.get("operation")}
+                    for b in snap.get("manifests") or []]
+        receipts = []
+        for r in snap.get("receipts") or []:
+            receipts.append({"task_id": r.get("task_id"), "tenant": r.get("tenant"), "app": r.get("app"),
+                             "action": r.get("action"), "module": r.get("module"),
+                             "result": r.get("result"), "events": r.get("events") or [],
+                             "idempotency_key": r.get("idempotency_key")})
+        receipts.sort(key=lambda x: x.get("task_id") or 0, reverse=True)
+        enrolled = []
+        for e in snap.get("enrolled") or []:
+            enrolled.append({"tenant": e.get("tenant"), "app": e.get("app"), "publisher": e.get("publisher"),
+                             "mcp_enabled": (e.get("tenant"), e.get("app")) not in mcp_disabled})
+        clients = [{"tenant": c.get("tenant"), "id": c.get("id"), "publisher": c.get("publisher"),
+                    "version": "%s.%s.%s" % (c.get("major"), c.get("minor"), c.get("patch"))}
+                   for c in snap.get("catalogues_clients") or []]
+        grants = [{"grant_id": g.get("grant_id"), "tenant": g.get("tenant"), "app": g.get("app"),
+                   "action": g.get("action"), "capability": g.get("capability"),
+                   "operation": g.get("operation"), "expires_unix_ms": g.get("expires_unix_ms")}
+                  for g in snap.get("grants") or []]
+        return {"durable": info, "actions": actions, "modules": modules, "providers": providers,
+                "capabilities": capabilities, "bindings": bindings, "receipts": receipts,
+                "enrolled": enrolled, "clients": clients, "grants": grants,
+                "revoked_grants": snap.get("revoked_grants") or [],
+                "policy_generation": snap.get("policy_generation")}
+
+    # ---- app index (panel-recorded source dirs) + manifests ----
+    def load_index(self):
+        try:
+            with open(self.index_file, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_index_entry(self, app_id, entry):
+        with self.action_lock:
+            idx = self.load_index()
+            cur = idx.get(app_id) or {}
+            cur.update(entry)
+            idx[app_id] = cur
+            tmp = self.index_file + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(idx, fh, indent=2)
+            os.replace(tmp, self.index_file)
+
+    def app_sources(self):
+        """Map app_id -> source dir that contains its manifest (workspaces + panel index)."""
+        out = {}
+        idx = self.load_index()
+        for app_id, e in idx.items():
+            d = e.get("source_dir")
+            if d and os.path.isfile(os.path.join(d, "app.manifest.toml")):
+                out[app_id] = d
+        for base in (self.workspaces_dir, self.apps_dir):
+            try:
+                names = sorted(os.listdir(base))
+            except OSError:
+                continue
+            for n in names:
+                d = os.path.join(base, n)
+                mf = os.path.join(d, "app.manifest.toml")
+                if os.path.isdir(d) and os.path.isfile(mf):
+                    info = self.manifest_info(mf)
+                    aid = info.get("app_id") or n
+                    out.setdefault(aid, d)
+        return out
+
+    def declared(self, source_dir):
+        res = {"actions": [], "modules": [], "mcp": {}}
+        if not source_dir:
+            return res
+        ac = parse_toml_light(os.path.join(source_dir, "actions", "action-catalog.toml")) or {}
+        for a in ac.get("actions", []) if isinstance(ac.get("actions"), list) else []:
+            if isinstance(a, dict):
+                res["actions"].append({k: a.get(k) for k in ("id", "version", "capability", "module", "operations", "effect", "mcp_exposed", "description")})
+        mc = parse_toml_light(os.path.join(source_dir, "work-modules", "module-catalog.toml")) or {}
+        for m in mc.get("modules", []) if isinstance(mc.get("modules"), list) else []:
+            if isinstance(m, dict):
+                res["modules"].append({k: m.get(k) for k in ("id", "version", "exported_actions", "required_capabilities", "isolation", "health")})
+        ms = parse_toml_light(os.path.join(source_dir, "mcp", "server.toml")) or {}
+        if isinstance(ms.get("mcp"), dict):
+            res["mcp"] = {k: ms["mcp"].get(k) for k in ("enabled", "transport", "runtime_socket")}
+        return res
+
+    def arch_apps(self):
+        dv = self.durable_view()
+        sources = self.app_sources()
+        idx = self.load_index()
+        seeds = {}
+        try:
+            for n in sorted(os.listdir(self.apps_dir)):
+                if n.endswith(".seed") and os.path.isfile(os.path.join(self.apps_dir, n)):
+                    seeds[n[:-5]] = os.path.join(self.apps_dir, n)
+        except OSError:
+            pass
+        enrolled = {e["app"]: e for e in dv["enrolled"]}
         ids = sorted(set(seeds) | set(enrolled) | set(k for k in sources if k in idx))
         apps = []
         for aid in ids:
