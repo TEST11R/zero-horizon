@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/time.h>
@@ -24,6 +26,7 @@ struct broker_args {
     const char *measurement;
     struct arcum_supervisor_authority *authority;
     uint64_t generation;
+    uint64_t requested_subject;
     int rc;
     int error_number;
     uint64_t subject;
@@ -35,8 +38,13 @@ static void *broker_thread(void *opaque) {
     struct arcum_channel ch;
     memset(&ch,0,sizeof ch);
     errno = 0;
-    a->rc=arcum_handshake_broker_lease(a->fd,a->broker_priv,a->broker_pub,
-        a->owner_pub,a->measurement,a->authority,a->generation,&ch);
+    a->rc = a->requested_subject != 0
+        ? arcum_handshake_broker_lease_subject(
+            a->fd, a->broker_priv, a->broker_pub, a->owner_pub,
+            a->measurement, a->authority, a->requested_subject, a->generation, &ch)
+        : arcum_handshake_broker_lease(
+            a->fd, a->broker_priv, a->broker_pub, a->owner_pub,
+            a->measurement, a->authority, a->generation, &ch);
     a->error_number = errno;
     if(a->rc==0) {
         a->subject=ch.supervisor_pid_tgid;
@@ -97,6 +105,86 @@ static int run_exchange(const uint8_t owner_priv[32],const uint8_t owner_pub[32]
     }
     arcum_cleanse(owner_digest,sizeof owner_digest);
     return ok?0:-1;
+}
+
+static int run_exchange_for_subject(
+    const uint8_t owner_priv[32], const uint8_t owner_pub[32],
+    const uint8_t broker_priv[32], const uint8_t broker_pub[32],
+    const char *measurement, struct arcum_supervisor_authority *authority,
+    uint64_t generation, uint64_t requested_subject) {
+    int sv[2];
+    if (!authority || requested_subject == 0 ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0)
+        return -1;
+    struct broker_args args = {
+        .fd = sv[0], .broker_priv = broker_priv, .broker_pub = broker_pub,
+        .owner_pub = owner_pub, .measurement = measurement,
+        .authority = authority, .generation = generation,
+        .requested_subject = requested_subject, .rc = -99
+    };
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, broker_thread, &args) != 0) {
+        close(sv[0]); close(sv[1]);
+        return -1;
+    }
+    struct arcum_channel owner_channel;
+    memset(&owner_channel, 0, sizeof owner_channel);
+    int owner_rc = arcum_handshake_owner_lease(
+        sv[1], owner_priv, owner_pub, broker_pub, measurement,
+        &owner_channel);
+    int owner_verified = owner_channel.supervisor_lease_verified;
+    uint64_t owner_subject = owner_channel.supervisor_pid_tgid;
+    uint64_t owner_generation = owner_channel.supervisor_generation;
+    uint8_t owner_digest[32];
+    memcpy(owner_digest, owner_channel.supervisor_lease_digest,
+           sizeof owner_digest);
+    arcum_channel_clear(&owner_channel);
+    close(sv[1]);
+    pthread_join(thread, NULL);
+    int ok = owner_rc == 0 && owner_verified && args.rc == 0 &&
+        owner_subject == requested_subject && args.subject == requested_subject &&
+        owner_generation == generation &&
+        authority->current.active &&
+        authority->current.subject_pid_tgid == requested_subject &&
+        authority->current.generation == generation &&
+        memcmp(owner_digest, args.digest, sizeof owner_digest) == 0 &&
+        memcmp(authority->current.proof_digest, args.digest, 32) == 0;
+    arcum_cleanse(owner_digest, sizeof owner_digest);
+    return ok ? 0 : -1;
+}
+
+static int test_designated_local_supervisor_subject(
+    const uint8_t owner_priv[32], const uint8_t owner_pub[32],
+    const uint8_t broker_priv[32], const uint8_t broker_pub[32],
+    const char *measurement,
+    struct arcum_supervisor_authority *authority) {
+    pid_t supervisor = fork();
+    if (supervisor < 0) return -1;
+    if (supervisor == 0) {
+        for (;;) pause();
+    }
+    uint64_t subject = ((uint64_t)(uint32_t)supervisor << 32) |
+                       (uint32_t)supervisor;
+    int rc = run_exchange_for_subject(owner_priv, owner_pub, broker_priv,
+                                      broker_pub, measurement, authority,
+                                      authority->highest_generation + 1u,
+                                      subject);
+    int saved = errno;
+    if (rc == 0 && (authority->current.subject_pid_tgid != subject ||
+                    authority->current.generation !=
+                        authority->highest_generation))
+        rc = -1;
+    if (authority->current.active)
+        (void)arcum_supervisor_lease_revoke(
+            authority, subject, authority->current.generation);
+    (void)kill(supervisor, SIGKILL);
+    int status = 0;
+    while (waitpid(supervisor, &status, 0) < 0 && errno == EINTR) {}
+    errno = saved;
+    if (rc != 0 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)
+        return -1;
+    puts("PASS owner-signed lease can bind a distinct local supervisor PID/TID without substituting the broker owner process");
+    return 0;
 }
 
 /* After the authenticated cryptographic handshake, trickle a partial
@@ -374,6 +462,10 @@ int main(void) {
     CHECK(run_exchange(owner_priv,owner_pub,broker_priv,broker_pub,measurement,
                        &authority,3,1)==0,
           "fresh higher generation accepted after channel revocation");
+    CHECK(test_designated_local_supervisor_subject(
+              owner_priv, owner_pub, broker_priv, broker_pub,
+              measurement, &authority) == 0,
+          "owner-signed lease binds a distinct local supervisor PID/TID");
     CHECK(run_persisted_generation_floor_restart(owner_priv, owner_pub,
           broker_priv, broker_pub, measurement) == 0,
           "broker restart restores durable generation floor, rejects stale lease and accepts fresh higher owner proof");

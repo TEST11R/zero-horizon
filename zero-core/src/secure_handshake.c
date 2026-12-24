@@ -325,12 +325,18 @@ done:
     return rc;
 }
 
-int arcum_handshake_broker_lease(int fd,const uint8_t broker_priv[32],
-    const uint8_t broker_pub[32],const uint8_t pinned_owner_pub[32],
-    const char *local_measurement,struct arcum_supervisor_authority *authority,
-    uint64_t generation,struct arcum_channel *out) {
-    if(!out||!authority||!broker_priv||!broker_pub||!pinned_owner_pub||
-       generation==0)return -1;
+static int handshake_broker_lease_for_subject(
+    int fd, const uint8_t broker_priv[32], const uint8_t broker_pub[32],
+    const uint8_t pinned_owner_pub[32], const char *local_measurement,
+    struct arcum_supervisor_authority *authority, uint64_t subject,
+    uint64_t generation, struct arcum_channel *out) {
+    if (!out || !authority || !broker_priv || !broker_pub ||
+        !pinned_owner_pub || subject == 0 ||
+        (uint32_t)(subject >> 32) == 0 || (uint32_t)subject == 0 ||
+        generation == 0) {
+        errno = EINVAL;
+        return -1;
+    }
     uint64_t deadline_ns = 0;
     if (handshake_deadline(&deadline_ns) != 0) {
         arcum_channel_clear(out);
@@ -339,41 +345,76 @@ int arcum_handshake_broker_lease(int fd,const uint8_t broker_priv[32],
     if (handshake_broker_until(fd, broker_priv, broker_pub, pinned_owner_pub,
                                local_measurement, out, deadline_ns) != 0)
         return -1;
-    uint8_t request[21]={0},proof[85]={0};
-    uint64_t subject=0,proof_subject=0,proof_generation=0;
-    size_t n=0;
-    int rc=-1;
-    if(lease_subject_current(&subject)!=0)goto done;
-    memcpy(request,"AZLQ1",5);
-    lease_put64(request+5,subject);
-    lease_put64(request+13,generation);
-    if(arcum_channel_socket_send_until(fd,out,request,sizeof request,deadline_ns)!=0||
-       arcum_channel_socket_recv_until(fd,out,proof,sizeof proof,&n,
-                                       deadline_ns)!=0||
-       n!=sizeof proof||memcmp(proof,"AZLP1",5)!=0)goto done;
-    proof_subject=lease_get64(proof+5);
-    proof_generation=lease_get64(proof+13);
-    if(proof_subject!=subject||proof_generation!=generation)goto done;
-    if(arcum_supervisor_session_lease_grant(authority,subject,generation,
-        pinned_owner_pub,broker_pub,local_measurement,out->transcript_hash,
-        proof+21)!=0) {
-        static const uint8_t denied[]="AZLD1";
-        (void)arcum_channel_socket_send_until(fd,out,denied,sizeof denied-1,deadline_ns);
+    uint8_t request[21] = {0}, proof[85] = {0};
+    uint64_t proof_subject = 0, proof_generation = 0;
+    size_t n = 0;
+    int rc = -1;
+
+    memcpy(request, "AZLQ1", 5);
+    lease_put64(request + 5, subject);
+    lease_put64(request + 13, generation);
+    if (arcum_channel_socket_send_until(fd, out, request, sizeof request,
+                                        deadline_ns) != 0 ||
+        arcum_channel_socket_recv_until(fd, out, proof, sizeof proof, &n,
+                                        deadline_ns) != 0 ||
+        n != sizeof proof || memcmp(proof, "AZLP1", 5) != 0)
+        goto done;
+
+    proof_subject = lease_get64(proof + 5);
+    proof_generation = lease_get64(proof + 13);
+    if (proof_subject != subject || proof_generation != generation) {
+        errno = EKEYREJECTED;
+        goto done;
+    }
+    if (arcum_supervisor_session_lease_grant(
+            authority, subject, generation, pinned_owner_pub, broker_pub,
+            local_measurement, out->transcript_hash, proof + 21) != 0) {
+        static const uint8_t denied[] = "AZLD1";
+        (void)arcum_channel_socket_send_until(
+            fd, out, denied, sizeof denied - 1u, deadline_ns);
         goto done;
     }
     {
-        static const uint8_t accepted[]="AZLA1";
-        if(arcum_channel_socket_send_until(fd,out,accepted,sizeof accepted-1,deadline_ns)!=0)
+        static const uint8_t accepted[] = "AZLA1";
+        if (arcum_channel_socket_send_until(
+                fd, out, accepted, sizeof accepted - 1u, deadline_ns) != 0)
             goto done;
     }
-    out->supervisor_pid_tgid=subject;
-    out->supervisor_generation=generation;
-    out->supervisor_lease_verified=1;
-    memcpy(out->supervisor_lease_digest,authority->current.proof_digest,32);
-    rc=0;
+    out->supervisor_pid_tgid = subject;
+    out->supervisor_generation = generation;
+    out->supervisor_lease_verified = 1;
+    memcpy(out->supervisor_lease_digest,
+           authority->current.proof_digest, 32);
+    rc = 0;
+
 done:
-    arcum_cleanse(request,sizeof request);
-    arcum_cleanse(proof,sizeof proof);
-    if(rc!=0)arcum_channel_clear(out);
+    arcum_cleanse(request, sizeof request);
+    arcum_cleanse(proof, sizeof proof);
+    if (rc != 0) arcum_channel_clear(out);
     return rc;
+}
+
+int arcum_handshake_broker_lease(int fd, const uint8_t broker_priv[32],
+    const uint8_t broker_pub[32], const uint8_t pinned_owner_pub[32],
+    const char *local_measurement,
+    struct arcum_supervisor_authority *authority,
+    uint64_t generation, struct arcum_channel *out) {
+    uint64_t subject = 0;
+    if (lease_subject_current(&subject) != 0) {
+        if (out) arcum_channel_clear(out);
+        return -1;
+    }
+    return handshake_broker_lease_for_subject(
+        fd, broker_priv, broker_pub, pinned_owner_pub, local_measurement,
+        authority, subject, generation, out);
+}
+
+int arcum_handshake_broker_lease_subject(
+    int fd, const uint8_t broker_priv[32], const uint8_t broker_pub[32],
+    const uint8_t pinned_owner_pub[32], const char *local_measurement,
+    struct arcum_supervisor_authority *authority, uint64_t subject,
+    uint64_t generation, struct arcum_channel *out) {
+    return handshake_broker_lease_for_subject(
+        fd, broker_priv, broker_pub, pinned_owner_pub, local_measurement,
+        authority, subject, generation, out);
 }

@@ -215,6 +215,19 @@ int arcum_handshake_broker_lease(int fd, const uint8_t broker_priv[32],
                                  struct arcum_supervisor_authority *authority,
                                  uint64_t generation,
                                  struct arcum_channel *out);
+/* Explicit local-supervisor variant. The subject must already identify a
+ * local protected PID/TID that the owner will authorize in Zero Core. The
+ * remote owner signs the exact subject and generation; no current-PID
+ * substitution is permitted. */
+int arcum_handshake_broker_lease_subject(
+                                 int fd, const uint8_t broker_priv[32],
+                                 const uint8_t broker_pub[32],
+                                 const uint8_t pinned_owner_pub[32],
+                                 const char *local_measurement,
+                                 struct arcum_supervisor_authority *authority,
+                                 uint64_t subject_pid_tgid,
+                                 uint64_t generation,
+                                 struct arcum_channel *out);
 
 /* Authenticated binary AF_UNIX framing; production uses this after signed handshake. */
 int arcum_channel_socket_send(int fd, struct arcum_channel *s,
@@ -241,6 +254,20 @@ int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,
 /* Production broker receive path: monitor both Guardian pidfds while waiting
  * for an authenticated frame. One dead peer is removed for standby failover;
  * both dead peers return EOWNERDEAD to the exact owner thread. */
+typedef int (*arcum_owner_control_service_fn)(int control_fd,
+                                                   void *context);
+/* Variant that services one owner-control packet on the same original
+ * seal-owner thread while waiting for encrypted data. Guardian events are
+ * processed first; the partial network frame keeps its original deadline. */
+int arcum_channel_socket_recv_until_guardians_control(
+                                    int fd, struct arcum_channel *s,
+                                    uint8_t *plain, size_t capacity,
+                                    size_t *written, uint64_t deadline_ns,
+                                    int *guardian_primary_pidfd,
+                                    int *guardian_standby_pidfd,
+                                    int control_fd,
+                                    arcum_owner_control_service_fn service_fn,
+                                    void *service_context);
 int arcum_channel_socket_recv_until_guardians(
                                     int fd, struct arcum_channel *s,
                                     uint8_t *plain, size_t capacity,
@@ -362,6 +389,13 @@ int arcum_seal_set_group_generation(uint64_t generation);
 /* Enrol an already-open, read-only fs-verity SHA-256 executable descriptor.
  * The exact descriptor is retained until process exit; must precede arm. */
 int arcum_seal_add_measured_exec_fd(int fd);
+/* Read-only owner-thread lookup of a manifest-enrolled, FS-verity SHA-256
+ * identity after the exec allow map is frozen by ARM. */
+int arcum_seal_verify_measured_exec_identity(
+    uint64_t device, uint64_t inode, uint64_t size,
+    const uint8_t expected_sha256[32]);
+/* Owner-thread read of the currently attached workload policy identifier. */
+int arcum_seal_get_task_policy_id(uint32_t *policy_id_out);
 /* Promote a pending pre-enrolled task to supervisor only after the broker
  * verifies the owner's signed session lease. Caller is the original seal
  * owner thread; subject must resolve to the retained pidfd identity. */
@@ -369,6 +403,24 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
                                     uint64_t generation,
                                     uint64_t lease_expires_ns,
                                     const uint8_t proof_digest[32]);
+
+struct arcum_seal_supervisor_receipt {
+    uint64_t group_id;
+    uint64_t generation;
+    uint64_t lease_expires_ns;
+    uint64_t lease_cookie;
+    uint32_t pid;
+    uint32_t policy_id;
+    uint32_t inventory_slot;
+    uint32_t spawn_permit;
+};
+/* Read-only owner-thread verification of an already-authorized supervisor.
+ * The caller supplies the exact verified lease expiry and proof digest used
+ * by arcum_seal_authorize_supervisor(); no map is seeded or modified. */
+int arcum_seal_verify_supervisor_pidfd(
+    int pidfd, uint64_t expected_generation, uint32_t expected_policy_id,
+    uint64_t expected_lease_expires_ns, const uint8_t proof_digest[32],
+    struct arcum_seal_supervisor_receipt *out);
 struct arcum_seal_reap_result {
     uint64_t matched;
     uint64_t signaled;
@@ -434,11 +486,16 @@ int arcum_landlock_layout_safe(const char *runtime_dir, const char *volume_path,
 int arcum_landlock_available(void);
 int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
                              const char *policy_path);
+int arcum_landlock_restrict_apps(const char *runtime_dir,
+                                 const char *volume_path,
+                                 const char *policy_path,
+                                 const char *apps_directory);
 /* Pure kernel-label verifier; exact profile and enforce-mode only. */
 int arcum_apparmor_label_enforcing(const char *label, size_t label_len,
                                    const char *profile);
 int arcum_apparmor_available(void);
 int arcum_apparmor_load(const char *profile_path);
 int arcum_apparmor_apply(const char *profile_name);
+int arcum_apparmor_current_is_enforcing(const char *profile_name);
 
 #endif

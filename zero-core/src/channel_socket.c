@@ -273,8 +273,16 @@ int arcum_channel_socket_recv_until(int fd, struct arcum_channel *s,
 static int recv_exact_until_watch(int fd, uint8_t *p, size_t n,
                                       uint64_t deadline_ns,
                                       int *primary_pidfd,
-                                      int *standby_pidfd) {
-    if (!primary_pidfd || !standby_pidfd) {
+                                      int *standby_pidfd,
+                                      int control_fd,
+                                      arcum_owner_control_service_fn service_fn,
+                                      void *service_context) {
+    if (!primary_pidfd || !standby_pidfd ||
+        (control_fd >= 0 && !service_fn) ||
+        (control_fd < 0 && service_fn != NULL) ||
+        control_fd == fd ||
+        (control_fd >= 0 &&
+         (control_fd == *primary_pidfd || control_fd == *standby_pidfd))) {
         errno = EINVAL;
         return -1;
     }
@@ -294,12 +302,13 @@ static int recv_exact_until_watch(int fd, uint8_t *p, size_t n,
         uint64_t wait_ms = remaining_ns / UINT64_C(1000000) +
                            (remaining_ns % UINT64_C(1000000) != 0);
         int timeout_ms = wait_ms > INT_MAX ? INT_MAX : (int)wait_ms;
-        struct pollfd watched[3] = {
+        struct pollfd watched[4] = {
             { .fd = fd, .events = POLLIN, .revents = 0 },
             { .fd = *primary_pidfd, .events = POLLIN, .revents = 0 },
             { .fd = *standby_pidfd, .events = POLLIN, .revents = 0 },
+            { .fd = control_fd, .events = POLLIN, .revents = 0 },
         };
-        nfds_t count = 3;
+        nfds_t count = control_fd >= 0 ? 4u : 3u;
         int ready = poll(watched, count, timeout_ms);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -335,6 +344,24 @@ static int recv_exact_until_watch(int fd, uint8_t *p, size_t n,
             errno = EOWNERDEAD;
             return -1;
         }
+        /* Owner-control RPC is processed after Guardian liveness transitions
+         * and before network data. The callback runs synchronously here, on
+         * the original owner thread, and cannot extend this frame deadline. */
+        if (control_fd >= 0) {
+            if (watched[3].revents & POLLNVAL) {
+                errno = EBADF;
+                return -1;
+            }
+            if (watched[3].revents & (POLLERR | POLLHUP)) {
+                errno = ECONNRESET;
+                return -1;
+            }
+            if (watched[3].revents & POLLIN) {
+                if (service_fn(control_fd, service_context) != 0)
+                    return -1;
+                continue;
+            }
+        }
         if (watched[0].revents & POLLNVAL) {
             errno = EBADF;
             return -1;
@@ -367,14 +394,22 @@ static int recv_exact_until_watch(int fd, uint8_t *p, size_t n,
     return 0;
 }
 
-int arcum_channel_socket_recv_until_guardians(
+int arcum_channel_socket_recv_until_guardians_control(
         int fd, struct arcum_channel *s, uint8_t *plain, size_t capacity,
         size_t *written, uint64_t deadline_ns,
-        int *guardian_primary_pidfd, int *guardian_standby_pidfd) {
+        int *guardian_primary_pidfd, int *guardian_standby_pidfd,
+        int control_fd, arcum_owner_control_service_fn service_fn,
+        void *service_context) {
     if (written) *written = 0;
     if (!s) return -1;
     if (fd < 0 || !s->initialized || !plain || !written || deadline_ns == 0 ||
-        !guardian_primary_pidfd || !guardian_standby_pidfd) {
+        !guardian_primary_pidfd || !guardian_standby_pidfd ||
+        (control_fd >= 0 && !service_fn) ||
+        (control_fd < 0 && service_fn != NULL) ||
+        control_fd == fd ||
+        (control_fd >= 0 &&
+         (control_fd == *guardian_primary_pidfd ||
+          control_fd == *guardian_standby_pidfd))) {
         arcum_channel_clear(s);
         errno = EINVAL;
         return -1;
@@ -398,7 +433,9 @@ int arcum_channel_socket_recv_until_guardians(
     uint8_t header[ARCUM_WIRE_HDR];
     if (recv_exact_until_watch(fd, header, sizeof header, deadline_ns,
                                    guardian_primary_pidfd,
-                                   guardian_standby_pidfd) != 0) {
+                                   guardian_standby_pidfd,
+                                   control_fd, service_fn,
+                                   service_context) != 0) {
         arcum_channel_clear(s);
         return -1;
     }
@@ -418,7 +455,8 @@ int arcum_channel_socket_recv_until_guardians(
     int ok = recv_exact_until_watch(fd, frame + ARCUM_WIRE_HDR,
                                         (size_t)n + ARCUM_WIRE_TAG,
                                         deadline_ns, guardian_primary_pidfd,
-                                        guardian_standby_pidfd) == 0 &&
+                                        guardian_standby_pidfd, control_fd,
+                                        service_fn, service_context) == 0 &&
              arcum_channel_open(s, frame, total, plain, capacity, written) == 0;
     arcum_cleanse(frame, total);
     free(frame);
@@ -428,4 +466,15 @@ int arcum_channel_socket_recv_until_guardians(
         return -1;
     }
     return 0;
+}
+
+
+int arcum_channel_socket_recv_until_guardians(
+        int fd, struct arcum_channel *s, uint8_t *plain, size_t capacity,
+        size_t *written, uint64_t deadline_ns,
+        int *guardian_primary_pidfd, int *guardian_standby_pidfd) {
+    return arcum_channel_socket_recv_until_guardians_control(
+        fd, s, plain, capacity, written, deadline_ns,
+        guardian_primary_pidfd, guardian_standby_pidfd,
+        -1, NULL, NULL);
 }

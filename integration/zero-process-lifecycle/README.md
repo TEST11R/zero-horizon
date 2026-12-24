@@ -1,6 +1,6 @@
 # Zero protected-process lifecycle prototype
 
-**Status: non-production prototype. It is not connected to Arcum Zero's BPF LSM or production arming.**
+**Status: prototype plus a separately tested kernel-first integration seam.** The legacy userspace callback mode remains non-production. The kernel-first mode now has a Zero Core owner adapter, read-only pidfd/FS-verity verifiers, an owner-thread RPC bridge and a disposable AArch64 production-broker supervisor bootstrap (CP161–CP166). This does not yet provide the complete production application dispatch API or a Mini Horizon provider pilot.
 
 This is a downstream-only engineering slice in the isolated zero-horizon
 worktree. It does not modify the imported upstream Zero Core implementation.
@@ -81,6 +81,39 @@ worktree. It does not modify the imported upstream Zero Core implementation.
 - The trusted child bootstrap unmaps the shared admission/commit page after
   acquiring RELEASED and before execveat. A workload regression confirms the
   gate memfd mapping is absent from /proc/self/maps after exec.
+
+## CP161–CP166: kernel-first Zero Core integration seam
+
+This is a distinct mode from the legacy userspace callback prototype above.
+It is initialized with `zp_group_init_kernel_admitted()`, whose callbacks
+are supplied by Zero Core's `admission_owner.c` adapter rather than test
+stubs. That adapter calls the real owner-thread-only supervisor and workload
+pidfd verifiers and checks the workload's reported device/inode/size/digest
+against the frozen owner-enrolled FS-verity allow map.
+
+The cross-process bridge in `zp_kernel_admission_rpc.c` uses a private
+`SOCK_SEQPACKET` channel. Each request transfers exactly one pidfd with
+`SCM_RIGHTS`; the original Zero Core seal-owner thread handles the request.
+The request is bound to an increasing sequence, generation, policy, lease
+proof and workload identity. Replayed sequences, stale sessions, wrong
+digests and unexpected PIDs are rejected. Zero Core multiplexes this control
+socket in its Guardian-aware encrypted receive loop, so the BPF verifier
+never moves to a worker thread.
+
+After ARM, kernel-admitted launches use `clone3(CLONE_PIDFD)` to receive the
+child pidfd atomically, because `pidfd_open()` is intentionally blindfolded.
+The owner callback verifies the child TASK_STORAGE/inventory record before
+the child can be admitted to the held group. The production broker's
+dedicated supervisor is owner-leased for its exact PID/TID, has no broker
+secret mappings or BPF map FDs, and inherits enforcing AppArmor and Landlock
+domains from a pre-ARM stub. Authenticated LOCK revokes and Guardian-reaps
+that separate supervisor.
+
+**Boundary:** this proves the kernel-first supervisor/owner/RPC bridge in
+disposable QEMU. The retained group does not yet have a complete public
+SPAWN/STOP/QUERY application dispatch API or live Mini Horizon provider
+integration. The legacy enroll/arm callbacks remain prototype stubs and must
+not be confused with the kernel-first Zero Core adapter.
 
 ## Lifecycle protocol
 
@@ -172,8 +205,11 @@ from the fixture; production must use the owner-signed manifest entry):
 ## Security boundary and unresolved gaps
 
 This prototype is a lifecycle and launcher test seam, not a Zero security
-mechanism. The enrollment and arm callbacks are test stubs. They do not call
-arcum_seal_add_pid() or arcum_seal_arm().
+mechanism. In the legacy userspace prototype mode, the enrollment and arm
+callbacks remain test stubs; they do not call `arcum_seal_add_pid()` or
+`arcum_seal_arm()`. The separate kernel-first mode does not use those
+callbacks: it calls the Zero Core owner adapter, which performs read-only
+pidfd/TASK_STORAGE/inventory/FS-verity checks on the original owner thread.
 
 Important limits:
 
@@ -188,9 +224,12 @@ Important limits:
   the expected digest, but it does not itself validate an owner signature.
   The caller must obtain the digest from the signed manifest, enroll that
   exact file via Zero Core before fork, and let the kernel BPF hook make the
-  final allow/deny decision. The positive CP160 filesystem fixture measures
-  a test binary directly and is not a signed production manifest test.
-  The sealed memfd 128 MiB cap remains a bounded prototype policy.
+  final allow/deny decision. The standalone CP160 lifecycle fixture measures
+  a test binary directly and is not itself a signed-manifest test. Separately,
+  CP161–CP166 validate the Zero Core production-broker supervisor path against
+  an owner-signed two-entry FS-verity manifest and frozen allow map in
+  disposable AArch64 QEMU. The public application workload-dispatch API is
+  still open. The sealed memfd 128 MiB cap remains a bounded prototype policy.
 - The supplied argv and envp remain trusted supervisor inputs, but CP153
   now enforces exact vector bounds, unique KEY=VALUE entries, a narrow
   environment-name allowlist and no parent-environment fallback. It does
@@ -226,21 +265,24 @@ Important limits:
   FS-verity SHA-256 and integrity-mode tag; that still is not an owner
   signature or BPF allow decision. The production caller must connect the
   signed manifest, Zero Core measured-exec enrollment and this launch API.
-- The callbacks do not prove BPF LSM hook attachment, map membership, map
-  immutability, hostile-root resistance, PID-oracle resistance, complete
-  process invisibility, or host confidentiality.
-- The current zero-core/src/seal.c still stores a single
-  g_last_protected_pid; arcum_seal_arm() uses that single PID in arm-time
-  logic and freezes the PID map. Production broker.c enrolls only its own PID.
-  Do not connect this group prototype to that API as though it supports groups.
+- The legacy prototype callbacks do not prove BPF LSM hook attachment,
+  map membership or map immutability. The CP161–CP166 owner adapter does
+  exercise the real verifier and frozen maps in a disposable guest, but this
+  does not prove hostile-root resistance, PID-oracle resistance, complete
+  process invisibility or host confidentiality.
+- CP161–CP166 add a tested multi-member protected supervisor/workload
+  path in Zero Core TASK_STORAGE and inventory. They do not yet expose the
+  complete application dispatch API or a live Mini Horizon provider pipeline.
 
 The proposed kernel contract and evidence analysis are recorded in
 docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. No Mini Horizon process is
 protected merely because this prototype can launch it.
 
-No BPF program was loaded, no production broker was started, no production
-arming occurred, no host policy/service was changed, and no destructive guest
-test or deployment was performed.
+No production host service or live user deployment was changed. The
+CP161–CP166 acceptance fixture deliberately starts the production-profile
+broker, loads/arms the Zero BPF LSM and exercises Guardian revocation inside
+disposable AArch64 QEMU guests; this is not native KVM/Firecracker or hardware
+qualification, and it does not deploy the broker on the live host.
 
 
 ## Disposable kernel admission probe (ZH-015)
