@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -19,7 +20,124 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
                             char *resp, size_t cap, size_t *reply_len);
 #ifdef ARCUM_TEST_HOOKS
 static int g_e2e_roundtrip;
+static int g_e2e_app_dispatch;
 static int g_e2e_lock_after_roundtrip;
+static int g_e2e_lock_drop_receipt;
+static int g_e2e_lock_reset_receipt;
+static int g_e2e_lock_half_close;
+static int g_e2e_preauth_stall;
+static int g_e2e_preauth_trickle;
+static int g_e2e_lock_partial_receipt;
+static int g_e2e_lock_pipeline;
+static unsigned int g_e2e_hold_after_roundtrip_ms;
+
+
+static int owner_e2e_parse_task_reply(const char *response, size_t response_len,
+                                     const char *expected_state,
+                                     uint64_t *task_id) {
+    static const char prefix[] = "OK task=";
+    char suffix[64];
+    size_t prefix_len = sizeof prefix - 1u;
+    int n;
+    if (!response || !task_id || response_len <= prefix_len ||
+        response_len >= 128u || memcmp(response, prefix, prefix_len) != 0)
+        return -1;
+    n = snprintf(suffix, sizeof suffix, " state=%s\n", expected_state);
+    if (n < 0 || (size_t)n >= sizeof suffix ||
+        response_len <= prefix_len + (size_t)n ||
+        memcmp(response + response_len - (size_t)n, suffix, (size_t)n) != 0)
+        return -1;
+    size_t digits_len = response_len - prefix_len - (size_t)n;
+    if (digits_len == 0 || digits_len > 20u) return -1;
+    char digits[21];
+    memcpy(digits, response + prefix_len, digits_len);
+    digits[digits_len] = '\0';
+    if (digits[0] == '0') return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long value = strtoull(digits, &end, 10);
+    if (errno || !end || *end || value == 0) return -1;
+    *task_id = (uint64_t)value;
+    return 0;
+}
+
+static int owner_e2e_app_dispatch(int fd, struct arcum_channel *ch) {
+    char response[256], command[128];
+    size_t response_len = 0;
+    uint64_t task_id = 0, queried_id = 0;
+    memset(response, 0, sizeof response);
+    int exchange_rc = channel_exchange(fd, ch, "APP_SPAWN index=1", response,
+                                       sizeof response, &response_len);
+    int parse_rc = exchange_rc == 0
+        ? owner_e2e_parse_task_reply(response, response_len, "RUNNING", &task_id)
+        : -1;
+    if (exchange_rc != 0 || parse_rc != 0) {
+        fprintf(stderr,
+            "auth-unlock: CP167 measured APP_SPAWN rejected exchange=%d parse=%d len=%zu response=[%.*s] errno=%d\n",
+            exchange_rc, parse_rc, response_len, (int)response_len, response,
+            errno);
+        return -1;
+    }
+    puts("ZH167_APP_SPAWN_RUNNING_PASS");
+
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    int n = snprintf(command, sizeof command, "APP_QUERY task=%llu",
+                     (unsigned long long)task_id);
+    if (n < 0 || (size_t)n >= sizeof command ||
+        channel_exchange(fd, ch, command, response, sizeof response,
+                         &response_len) != 0 ||
+        owner_e2e_parse_task_reply(response, response_len, "RUNNING",
+                                   &queried_id) != 0 || queried_id != task_id) {
+        fprintf(stderr, "auth-unlock: CP167 live APP_QUERY rejected\n");
+        return -1;
+    }
+    puts("ZH167_APP_QUERY_LIVE_PASS");
+
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    n = snprintf(command, sizeof command, "APP_STOP task=%llu",
+                 (unsigned long long)task_id);
+    if (n < 0 || (size_t)n >= sizeof command ||
+        channel_exchange(fd, ch, command, response, sizeof response,
+                         &response_len) != 0 ||
+        owner_e2e_parse_task_reply(response, response_len, "STOPPED",
+                                   &queried_id) != 0 || queried_id != task_id) {
+        fprintf(stderr, "auth-unlock: CP167 APP_STOP rejected\n");
+        return -1;
+    }
+    puts("ZH167_APP_STOP_PIDFD_PASS");
+
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    n = snprintf(command, sizeof command, "APP_QUERY task=%llu",
+                 (unsigned long long)task_id);
+    if (n < 0 || (size_t)n >= sizeof command ||
+        channel_exchange(fd, ch, command, response, sizeof response,
+                         &response_len) != 0 ||
+        owner_e2e_parse_task_reply(response, response_len, "STOPPED",
+                                   &queried_id) != 0 || queried_id != task_id) {
+        fprintf(stderr, "auth-unlock: CP167 post-STOP QUERY rejected\n");
+        return -1;
+    }
+    puts("ZH167_APP_QUERY_STOPPED_PASS");
+
+    /* The first signed manifest entry is deliberately the supervisor image.
+     * It is signed and enrolled for boot, but must never be dispatchable as an
+     * application. The app entry following it must still launch by actual
+     * manifest index; broker policy must not assume supervisor is last. */
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    if (channel_exchange(fd, ch, "APP_SPAWN index=0", response,
+                         sizeof response, &response_len) != 0 ||
+        response_len != strlen("ERR app-dispatch-denied\n") ||
+        memcmp(response, "ERR app-dispatch-denied\n", response_len) != 0) {
+        fprintf(stderr, "auth-unlock: CP167 supervisor-image selector was not denied\n");
+        return -1;
+    }
+    puts("ZH167_SUPERVISOR_NOT_DISPATCHABLE_PASS");
+    return 0;
+}
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
     static const uint8_t plain[] = "arcum-owner-broker-same-session-roundtrip-v1";
@@ -248,6 +366,13 @@ static int owner_connect(const char *runtime) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct timeval tv = {.tv_sec = 5, .tv_usec = 0};
+#ifdef ARCUM_TEST_HOOKS
+    /* The held-channel Guardian-loss fixture may wait for slow QEMU
+     * scheduling before the authenticated round-trip completes. Keep its
+     * socket deadline longer than the deliberate Guardian crash delay. */
+    if (g_e2e_hold_after_roundtrip_ms != 0)
+        tv.tv_sec = 20;
+#endif
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) != 0) {
         close(fd);
@@ -264,6 +389,77 @@ static int owner_connect(const char *runtime) {
     }
     return fd;
 }
+
+#ifdef ARCUM_TEST_HOOKS
+/* Open a real AF_UNIX broker connection, send only the first owner-handshake
+ * magic byte, and leave the remaining fixed-size hello incomplete beyond the
+ * broker's five-second accepted-socket receive deadline. The subsequent real
+ * owner connection in do_auth_unlock proves the listener was not poisoned. */
+static int owner_e2e_preauth_stall(const char *runtime) {
+    int fd = owner_connect(runtime);
+    if (fd < 0) return -1;
+    const uint8_t first_magic_byte = 'A';
+    ssize_t sent;
+    do { sent = send(fd, &first_magic_byte, 1, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) {
+        int saved = sent < 0 ? errno : EIO;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    puts("PASS owner opened a pre-auth connection and sent only one handshake magic byte");
+    struct timespec stall = {.tv_sec = 7, .tv_nsec = 0};
+    while (nanosleep(&stall, &stall) != 0) {
+        if (errno != EINTR) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return -1;
+        }
+    }
+    close(fd);
+    puts("PASS stalled pre-auth peer closed after the broker deadline window");
+    puts("ZH105_PREAUTH_HANDSHAKE_TIMEOUT_PASS");
+    return 0;
+}
+/* CP106: trickle a second HELLO byte just before the old five-second
+ * per-recv idle timeout. The broker must enforce one absolute deadline for
+ * the complete HELLO, not restart its clock after each byte. */
+static int owner_e2e_preauth_trickle(const char *runtime) {
+    int fd = owner_connect(runtime);
+    if (fd < 0) return -1;
+    const uint8_t magic_prefix[2] = {'A', 'R'};
+    ssize_t sent;
+    do { sent = send(fd, magic_prefix, 1, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) {
+        int saved = sent < 0 ? errno : EIO;
+        close(fd); errno = saved; return -1;
+    }
+    puts("PASS CP106 slow-trickle peer sent first HELLO byte");
+    struct timespec pause = {.tv_sec = 4, .tv_nsec = 0};
+    while (nanosleep(&pause, &pause) != 0) {
+        if (errno != EINTR) { int saved = errno; close(fd); errno = saved; return -1; }
+    }
+    do { sent = send(fd, magic_prefix + 1, 1, MSG_NOSIGNAL); }
+    while (sent < 0 && errno == EINTR);
+    if (sent != 1) {
+        int saved = sent < 0 ? errno : EIO;
+        close(fd); errno = saved; return -1;
+    }
+    puts("PASS CP106 slow-trickle peer sent second HELLO byte at four seconds");
+    pause.tv_sec = 3;
+    pause.tv_nsec = 0;
+    while (nanosleep(&pause, &pause) != 0) {
+        if (errno != EINTR) { int saved = errno; close(fd); errno = saved; return -1; }
+    }
+    close(fd);
+    puts("PASS CP106 slow-trickle peer closed after absolute deadline window");
+    puts("ZH106_PREAUTH_ABSOLUTE_DEADLINE_PASS");
+    return 0;
+}
+#endif
 
 static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
                             char *resp, size_t cap, size_t *reply_len) {
@@ -319,6 +515,16 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     if (arcum_owner_read_key32(path, x_priv, 1) != 0) goto done;
     if (arcum_hex_decode_exact(broker_pin_hex, pin, 32) != 0) goto done;
     if (volume_owner_unwrap(volume, x_priv, dek) != AR_OK) goto done;
+#ifdef ARCUM_TEST_HOOKS
+    if (g_e2e_preauth_stall && owner_e2e_preauth_stall(runtime) != 0) {
+        perror("auth-unlock: CP105 pre-auth slow-client probe");
+        goto done;
+    }
+    if (g_e2e_preauth_trickle && owner_e2e_preauth_trickle(runtime) != 0) {
+        perror("auth-unlock: CP106 pre-auth slow-trickle probe");
+        goto done;
+    }
+#endif
     fd = owner_connect(runtime);
     if (fd < 0) goto done;
     if (arcum_handshake_owner_lease(fd, ed_priv, ed_pub, pin, expect, &ch) != 0) goto done;
@@ -367,12 +573,223 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         goto done;
     }
     puts("OK state=KEY_HELD");
+    fflush(stdout);
 #ifdef ARCUM_TEST_HOOKS
+    if (g_e2e_app_dispatch && owner_e2e_app_dispatch(fd, &ch) != 0)
+        goto done;
     if (g_e2e_roundtrip && owner_e2e_channel_roundtrip(fd, &ch) != 0) {
         fprintf(stderr, "auth-unlock: same-session object round-trip failed\n");
         goto done;
     }
-    if (g_e2e_lock_after_roundtrip) {
+    if (g_e2e_hold_after_roundtrip_ms != 0) {
+        struct timespec delay = {
+            .tv_sec = (time_t)(g_e2e_hold_after_roundtrip_ms / 1000U),
+            .tv_nsec = (long)(g_e2e_hold_after_roundtrip_ms % 1000U) * 1000000L,
+        };
+        puts("ZH075_OWNER_CHANNEL_HELD");
+        fflush(stdout);
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+    }
+    if (g_e2e_lock_pipeline) {
+        static const struct {
+            const char *command;
+            const char *label;
+        } pipeline[] = {
+            {"LOCK", "LOCK"},
+            {"PUT name=queued-after-lock pt=00", "queued PUT"},
+            {"GET name=queued-after-lock", "queued GET"},
+            {"UNLOCK nonce=queued-after-lock", "queued UNLOCK"},
+            {"LOCK", "queued duplicate LOCK"},
+        };
+        for (size_t i = 0; i < sizeof pipeline / sizeof pipeline[0]; i++) {
+            if (arcum_channel_socket_send(fd, &ch,
+                    (const uint8_t *)pipeline[i].command,
+                    strlen(pipeline[i].command)) != 0) {
+                fprintf(stderr,
+                        "auth-unlock: failed to pipeline %s before GATED receipt\n",
+                        pipeline[i].label);
+                goto done;
+            }
+        }
+        puts("PASS owner pipelined LOCK plus four follow-up commands without waiting for a receipt");
+        int gatefd = open("/run/arcum/lock-pipeline-gate",
+                          O_WRONLY | O_CLOEXEC);
+        if (gatefd < 0) {
+            perror("auth-unlock: open CP086 pipeline gate");
+            goto done;
+        }
+        const char released = 'P';
+        ssize_t gate_n;
+        do { gate_n = write(gatefd, &released, 1); }
+        while (gate_n < 0 && errno == EINTR);
+        int gate_errno = errno;
+        close(gatefd);
+        if (gate_n != 1) {
+            errno = gate_errno;
+            perror("auth-unlock: release CP086 pipeline gate");
+            goto done;
+        }
+
+        /* The one GATED frame belongs to LOCK. No response is permitted for
+         * any already-queued request; the broker must close this channel. */
+        size_t gated_len = 0;
+        static const char gated_reply[] = "OK state=GATED\n";
+        if (arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                sizeof resp - 1u, &gated_len) != 0 ||
+            gated_len != sizeof gated_reply - 1u ||
+            memcmp(resp, gated_reply, sizeof gated_reply - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: exact final GATED receipt rejected in CP086 pipeline test\n");
+            goto done;
+        }
+        puts("PASS owner received exactly one final GATED receipt for pipelined LOCK");
+        size_t unexpected_len = 0;
+        int extra_rc = arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                sizeof resp - 1u, &unexpected_len);
+        if (extra_rc == 0 || ch.initialized) {
+            fprintf(stderr,
+                    "auth-unlock: broker produced an extra response for a command queued after LOCK (len=%zu)\n",
+                    unexpected_len);
+            goto done;
+        }
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        arcum_cleanse(resp, sizeof resp);
+        puts("PASS no queued PUT/GET/UNLOCK/duplicate-LOCK response; channel closed after GATED");
+        puts("ZH086_LOCK_PIPELINED_COMMANDS_CLOSED_PASS");
+    } else if (g_e2e_lock_partial_receipt) {
+        static const uint8_t lock_command[] = "LOCK";
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: unable to send LOCK before partial receipt test\n");
+            goto done;
+        }
+        size_t partial_len = 0;
+        int recv_rc = arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                                                sizeof resp - 1u,
+                                                &partial_len);
+        if (recv_rc == 0 || ch.initialized) {
+            fprintf(stderr,
+                    "auth-unlock: truncated GATED receipt was accepted as a complete frame\n");
+            goto done;
+        }
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        arcum_cleanse(resp, sizeof resp);
+        puts("PASS owner rejected truncated authenticated GATED receipt and destroyed channel state");
+        puts("ZH085_LOCK_RECEIPT_PARTIAL_PASS");
+    } else if (g_e2e_lock_reset_receipt) {
+        static const uint8_t lock_command[] = "LOCK";
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: unable to send LOCK before reset test\n");
+            goto done;
+        }
+        int gatefd = open("/run/arcum/lock-receipt-gate",
+                          O_WRONLY | O_CLOEXEC);
+        if (gatefd < 0) {
+            perror("auth-unlock: open CP103 reset receipt gate");
+            goto done;
+        }
+        /* FIFO open is the rendezvous with the broker immediately before
+         * reply_send. SO_LINGER=0 makes close abortive, producing RST on the
+         * stream rather than a graceful FIN. */
+        struct linger reset = {.l_onoff = 1, .l_linger = 0};
+        if (setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset) != 0) {
+            perror("auth-unlock: set abortive SO_LINGER");
+            close(gatefd);
+            goto done;
+        }
+        if (close(fd) != 0) {
+            fd = -1;
+            perror("auth-unlock: abortive close after LOCK");
+            close(gatefd);
+            goto done;
+        }
+        fd = -1;
+        arcum_channel_clear(&ch);
+        const char released = 'R';
+        ssize_t gate_n;
+        do { gate_n = write(gatefd, &released, 1); }
+        while (gate_n < 0 && errno == EINTR);
+        int gate_errno = errno;
+        close(gatefd);
+        if (gate_n != 1) {
+            errno = gate_errno;
+            perror("auth-unlock: release CP103 RST gate");
+            goto done;
+        }
+        puts("PASS owner sent LOCK then abortively reset the socket before GATED receipt attempt");
+        puts("ZH104_LOCK_RECEIPT_PEER_RST_PASS");
+    } else if (g_e2e_lock_half_close) {
+        static const uint8_t lock_command[] = "LOCK";
+        static const char gated_reply[] = "OK state=GATED\n";
+        char trailing = 0;
+        size_t gated_len = 0;
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0 ||
+            shutdown(fd, SHUT_WR) != 0) {
+            perror("auth-unlock: send LOCK and half-close write side");
+            goto done;
+        }
+        puts("PASS owner sent LOCK and FIN-half-closed its write side");
+        if (arcum_channel_socket_recv(fd, &ch, (uint8_t *)resp,
+                sizeof resp - 1u, &gated_len) != 0 ||
+            gated_len != sizeof gated_reply - 1u ||
+            memcmp(resp, gated_reply, sizeof gated_reply - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: half-closed owner did not receive exact GATED receipt\n");
+            goto done;
+        }
+        puts("PASS owner received final GATED receipt after write-side FIN");
+        ssize_t trailing_n;
+        do { trailing_n = recv(fd, &trailing, 1, 0); }
+        while (trailing_n < 0 && errno == EINTR);
+        if (trailing_n != 0) {
+            fprintf(stderr, "auth-unlock: expected EOF immediately after final GATED frame, recv=%zd errno=%d\n",
+                    trailing_n, errno);
+            goto done;
+        }
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        arcum_cleanse(resp, sizeof resp);
+        puts("PASS broker closed channel after one GATED receipt; owner observed EOF");
+        puts("ZH103_LOCK_WRITE_HALF_CLOSE_PASS");
+    } else if (g_e2e_lock_drop_receipt) {
+        static const uint8_t lock_command[] = "LOCK";
+        if (arcum_channel_socket_send(fd, &ch, lock_command,
+                                      sizeof lock_command - 1u) != 0) {
+            fprintf(stderr, "auth-unlock: unable to send LOCK before receipt-abandonment\n");
+            goto done;
+        }
+        puts("PASS owner sent authenticated LOCK frame before receipt abandonment");
+        int gatefd = open("/run/arcum/lock-receipt-gate",
+                          O_WRONLY | O_CLOEXEC);
+        if (gatefd < 0) {
+            perror("auth-unlock: open CP084 receipt gate");
+            goto done;
+        }
+        /* Opening the FIFO rendezvous proves broker has processed LOCK and
+         * is waiting immediately before reply_send. Disconnect before release. */
+        (void)shutdown(fd, SHUT_RDWR);
+        close(fd);
+        fd = -1;
+        arcum_channel_clear(&ch);
+        const char released = 'D';
+        ssize_t gate_n;
+        do { gate_n = write(gatefd, &released, 1); }
+        while (gate_n < 0 && errno == EINTR);
+        int gate_errno = errno;
+        close(gatefd);
+        if (gate_n != 1) {
+            errno = gate_errno;
+            perror("auth-unlock: release CP084 receipt gate");
+            goto done;
+        }
+        puts("PASS owner disconnected before receiving the GATED receipt");
+        puts("ZH084_LOCK_RECEIPT_ABANDONED_PASS");
+    } else if (g_e2e_lock_after_roundtrip) {
         size_t lock_len = 0;
         static const char lock_reply[] = "OK state=GATED\n";
         if (channel_exchange(fd, &ch, "LOCK", resp, sizeof resp,
@@ -384,19 +801,34 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         }
         puts("PASS same-session owner LOCK receipt");
 
-        /* The broker must close/revoke this exact authenticated channel after
-         * the LOCK receipt. A still-live channel would answer this protected
-         * PUT with "ERR locked"; even that is a failure because the caller
-         * must reconnect and prove fresh owner authority after LOCK. */
-        size_t after_lock_len = 0;
-        if (channel_exchange(fd, &ch, "PUT name=after-lock pt=00",
-                             resp, sizeof resp, &after_lock_len) == 0) {
-            fprintf(stderr,
-                    "auth-unlock: same channel remained usable after LOCK "
-                    "(reply length=%zu)\n", after_lock_len);
-            goto done;
+        /* LOCK closes this exact authenticated channel. Prove no further
+         * command can obtain a response; even "ERR locked" means the session
+         * was left usable and is therefore a failure. */
+        static const struct {
+            const char *command;
+            const char *description;
+        } post_lock_probes[] = {
+            {"PUT name=after-lock pt=00", "PUT"},
+            {"GET name=after-lock", "GET"},
+            {"UNLOCK nonce=after-lock", "UNLOCK"},
+            {"LOCK", "duplicate LOCK"},
+        };
+        for (size_t i = 0;
+             i < sizeof post_lock_probes / sizeof post_lock_probes[0]; i++) {
+            size_t after_lock_len = 0;
+            if (channel_exchange(fd, &ch, post_lock_probes[i].command,
+                                 resp, sizeof resp, &after_lock_len) == 0) {
+                fprintf(stderr,
+                        "auth-unlock: same channel accepted %s after LOCK "
+                        "(reply length=%zu)\\n",
+                        post_lock_probes[i].description, after_lock_len);
+                goto done;
+            }
+            printf("PASS same-channel %s denied after LOCK\\n",
+                   post_lock_probes[i].description);
         }
-        puts("PASS same-channel protected request denied after LOCK");
+        puts("PASS same-channel PUT/GET/UNLOCK/duplicate-LOCK denial after LOCK");
+        puts("ZH083_LOCK_CHANNEL_NEGATIVE_MATRIX_PASS");
     }
 #endif
     rc = 0;
@@ -582,8 +1014,35 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
 #ifdef ARCUM_TEST_HOOKS
         else if (strcmp(argv[i], "--e2e-roundtrip") == 0) g_e2e_roundtrip = 1;
+        else if (strcmp(argv[i], "--e2e-app-dispatch") == 0) g_e2e_app_dispatch = 1;
+        else if (strcmp(argv[i], "--e2e-hold-after-roundtrip-ms") == 0 &&
+                 i + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long value = strtoul(argv[++i], &end, 10);
+            if (errno != 0 || !end || *end != '\0' || value == 0 ||
+                value > 30000UL) {
+                fprintf(stderr, "invalid --e2e-hold-after-roundtrip-ms\n");
+                return 2;
+            }
+            g_e2e_hold_after_roundtrip_ms = (unsigned int)value;
+        }
         else if (strcmp(argv[i], "--e2e-lock-after-roundtrip") == 0)
             g_e2e_lock_after_roundtrip = 1;
+        else if (strcmp(argv[i], "--e2e-lock-drop-receipt") == 0)
+            g_e2e_lock_drop_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-reset-receipt") == 0)
+            g_e2e_lock_reset_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-half-close") == 0)
+            g_e2e_lock_half_close = 1;
+        else if (strcmp(argv[i], "--e2e-preauth-stall") == 0)
+            g_e2e_preauth_stall = 1;
+        else if (strcmp(argv[i], "--e2e-preauth-trickle") == 0)
+            g_e2e_preauth_trickle = 1;
+        else if (strcmp(argv[i], "--e2e-lock-partial-receipt") == 0)
+            g_e2e_lock_partial_receipt = 1;
+        else if (strcmp(argv[i], "--e2e-lock-pipeline") == 0)
+            g_e2e_lock_pipeline = 1;
 #endif
         else if (!cmd) cmd = argv[i];
         else {

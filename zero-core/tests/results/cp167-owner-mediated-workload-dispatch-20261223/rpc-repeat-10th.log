@@ -1,0 +1,5 @@
+PASS admission RPC transfers supervisor/workload pidfds by SCM_RIGHTS to the original owner thread
+PASS RPC binds peer PID, session generation, policy, lease proof, workload ref and measured digest
+PASS RPC rejects stale generation, wrong image digest and replayed request sequence
+PASS workload TERM is delivered only through the original owner-thread pidfd callback
+PASS all kernel-admission RPC tests

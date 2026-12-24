@@ -1,0 +1,11 @@
+c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  /tmp/cp159-vmlinuz-7.0.0-1017-oracle
+88adb1330b57a3ffa1efa126a4d813ac9fb527bf91c2e663dbc65808b8652c4f  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/arcum-bpf-command-policy-guest
+ebf7eb25c3a779757dca8ba8b74c7aa94f218218ee5a923bd01e14282e9564a3  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-failover-run-1/initramfs.cpio.gz
+f5dd25e4eee76bf71818813af39a4712f255372bef9f4e549acb2f4e118fef5f  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-failover-run-1/serial.log
+607aef7892a7fd32376ceaff0997829aec250928166071b9e3ebb76423a3e3a5  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-failover-run-1/serial.log.gz
+cf3bc47e5b5ce8b99e4a5e95a7e690783f22ce2294697b9a8dae0fef8a24fd7c  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-partial-progress-run-1/initramfs.cpio.gz
+972cd5647d8c6a1bce4057b9d4073a22da165a66d57576f6ad9a671c428b16b5  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-partial-progress-run-1/serial.log
+5a8d197d61e0e694e7a4327828b4d714f72e62e33c4cc2c7c451e302251ea0b0  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-partial-progress-run-1/serial.log.gz
+43e2a95a9572388f0bd599e708d0315a8827444cde8cfb12d4d3956436ae64b2  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-inflight-progress-run-1/initramfs.cpio.gz
+d11a882e7cbea1e278e49cfc5e398474d4349e651aaf8b073157fb93c1032c70  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-inflight-progress-run-1/serial.log
+4d5710143c07d9db28005ddc56e67b86e5b5785d6ac1d231387af27247b708e9  /tmp/cp162-supervisor-pidfd-verifier-20261223/guardian-primary-crash-inflight-progress-run-1/serial.log.gz

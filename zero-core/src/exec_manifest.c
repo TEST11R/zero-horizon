@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/memfd.h>
+#ifndef SYS_memfd_create
+#define SYS_memfd_create 319
+#endif
 
 static int bad_manifest(void) {
     errno = EBADMSG;
@@ -224,10 +229,13 @@ static int same_manifest_stat(const struct stat *a, const struct stat *b) {
            a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
-int arcum_exec_manifest_enroll(const char *manifest_path,
+int arcum_exec_manifest_enroll_snapshot(const char *manifest_path,
                                const uint8_t owner_ed25519_pub[32],
                                arcum_exec_manifest_enroll_fn enroll,
                                void *context,
+                               int *sealed_document_fd,
+                               size_t *sealed_document_size,
+                               struct arcum_exec_manifest *verified_manifest,
                                size_t *registered_count) {
     struct stat before, after;
     struct arcum_exec_manifest manifest;
@@ -238,6 +246,9 @@ int arcum_exec_manifest_enroll(const char *manifest_path,
 
     memset(&manifest, 0, sizeof manifest);
     if (registered_count) *registered_count = 0;
+    if (sealed_document_fd) *sealed_document_fd = -1;
+    if (sealed_document_size) *sealed_document_size = 0;
+    if (verified_manifest) memset(verified_manifest, 0, sizeof *verified_manifest);
     if (!manifest_path || !*manifest_path || !owner_ed25519_pub || !enroll) {
         errno = EINVAL;
         return -1;
@@ -318,6 +329,35 @@ int arcum_exec_manifest_enroll(const char *manifest_path,
         registered++;
         if (registered_count) *registered_count = registered;
     }
+    if (sealed_document_fd) {
+        int snapshot_fd = (int)syscall(SYS_memfd_create,
+            "arcum-signed-exec-manifest", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (snapshot_fd < 0) goto enrollment_done;
+        size_t written = 0;
+        while (written < document_len) {
+            ssize_t n = write(snapshot_fd, document + written,
+                              document_len - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                int saved = n == 0 ? EIO : errno;
+                close(snapshot_fd);
+                errno = saved;
+                goto enrollment_done;
+            }
+            written += (size_t)n;
+        }
+        if (fcntl(snapshot_fd, F_ADD_SEALS,
+                  F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) != 0 ||
+            lseek(snapshot_fd, 0, SEEK_SET) < 0) {
+            int saved = errno;
+            close(snapshot_fd);
+            errno = saved;
+            goto enrollment_done;
+        }
+        *sealed_document_fd = snapshot_fd;
+        if (sealed_document_size) *sealed_document_size = document_len;
+    }
+    if (verified_manifest) *verified_manifest = manifest;
     rc = 0;
 enrollment_done:
     {
@@ -335,9 +375,21 @@ done:
         free(document);
     }
     arcum_cleanse(&manifest, sizeof manifest);
+    if (rc != 0 && verified_manifest)
+        memset(verified_manifest, 0, sizeof *verified_manifest);
     return rc;
 }
 
+
+int arcum_exec_manifest_enroll(const char *manifest_path,
+                               const uint8_t owner_ed25519_pub[32],
+                               arcum_exec_manifest_enroll_fn enroll,
+                               void *context,
+                               size_t *registered_count) {
+    return arcum_exec_manifest_enroll_snapshot(manifest_path,
+        owner_ed25519_pub, enroll, context, NULL, NULL, NULL,
+        registered_count);
+}
 
 static int write_manifest_exclusive(const char *path,
                                     const uint8_t *data, size_t len) {

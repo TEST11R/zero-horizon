@@ -102,8 +102,11 @@ int arcum_landlock_available(void) {
     return abi > 0 ? (int)abi : -1;
 }
 
-int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
-                             const char *policy_path) {
+static int arcum_landlock_restrict_internal(const char *runtime_dir,
+                             const char *volume_path,
+                             const char *policy_path,
+                             const char *apps_directory,
+                             int allow_pidfd_fdinfo) {
     if (arcum_landlock_layout_safe(runtime_dir, volume_path, policy_path) != 0)
         return -1;
     int abi = arcum_landlock_available();
@@ -278,6 +281,111 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
         }
     }
 
+    /* Permit lookup/read/execute beneath the immutable application bundle
+     * root only. No mutation rights are granted. The BPF FS-verity allow-map
+     * remains the final authority for every executable image. */
+    if (apps_directory) {
+        struct stat apps_stat;
+        if (lstat(apps_directory, &apps_stat) != 0 ||
+            !S_ISDIR(apps_stat.st_mode) || S_ISLNK(apps_stat.st_mode) ||
+            (apps_stat.st_mode & 0022) != 0) {
+            close(ruleset_fd);
+            errno = EPERM;
+            return -1;
+        }
+        int apps_fd = open(apps_directory,
+                           O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (apps_fd < 0) {
+            close(ruleset_fd);
+            return -1;
+        }
+        struct landlock_path_beneath_attr apps_rule;
+        memset(&apps_rule, 0, sizeof apps_rule);
+        apps_rule.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE |
+                                   LANDLOCK_ACCESS_FS_READ_DIR |
+                                   LANDLOCK_ACCESS_FS_EXECUTE;
+        apps_rule.parent_fd = apps_fd;
+        if (syscall(__NR_landlock_add_rule, ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH, &apps_rule, 0) < 0) {
+            int saved = errno;
+            close(apps_fd);
+            close(ruleset_fd);
+            errno = saved;
+            return -1;
+        }
+        close(apps_fd);
+
+        /* Before the workload installs its own tighter ruleset it must
+         * sanitize stdio via /dev/null and grant the exact measured executable
+         * inode through /proc/self/fd/<n>. Permit only those bootstrap paths;
+         * the child applies a second ruleset before it can execute code. */
+        int null_fd = open("/dev/null", O_PATH | O_CLOEXEC | O_NOFOLLOW);
+        int self_fd_dir = open("/proc/self/fd",
+                               O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (null_fd < 0 || self_fd_dir < 0) {
+            int saved = errno;
+            if (null_fd >= 0) close(null_fd);
+            if (self_fd_dir >= 0) close(self_fd_dir);
+            close(ruleset_fd);
+            errno = saved;
+            return -1;
+        }
+        struct landlock_path_beneath_attr bootstrap_rule;
+        memset(&bootstrap_rule, 0, sizeof bootstrap_rule);
+        bootstrap_rule.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE |
+                                        LANDLOCK_ACCESS_FS_WRITE_FILE;
+        bootstrap_rule.parent_fd = null_fd;
+        if (syscall(__NR_landlock_add_rule, ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH, &bootstrap_rule, 0) < 0) {
+            int saved = errno;
+            close(null_fd); close(self_fd_dir); close(ruleset_fd);
+            errno = saved;
+            return -1;
+        }
+        memset(&bootstrap_rule, 0, sizeof bootstrap_rule);
+        bootstrap_rule.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE |
+                                        LANDLOCK_ACCESS_FS_READ_DIR;
+        bootstrap_rule.parent_fd = self_fd_dir;
+        if (syscall(__NR_landlock_add_rule, ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH, &bootstrap_rule, 0) < 0) {
+            int saved = errno;
+            close(null_fd); close(self_fd_dir); close(ruleset_fd);
+            errno = saved;
+            return -1;
+        }
+        close(null_fd);
+        close(self_fd_dir);
+    }
+
+    /* The owner-thread admission RPC validates every transferred pidfd by
+     * reading only /proc/self/fdinfo/<descriptor>. This is required after
+     * ARM as well as during startup. Grant that exact procfs subtree read-only;
+     * never grant /proc, /proc/self, or arbitrary proc entries. */
+    if (allow_pidfd_fdinfo) {
+        int fdinfo_fd = open("/proc/self/fdinfo",
+                             O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (fdinfo_fd < 0) {
+            fprintf(stderr, "arcum-landlock: cannot pin proc fdinfo directory: %s\n",
+                    strerror(errno));
+            close(ruleset_fd);
+            return -1;
+        }
+        struct landlock_path_beneath_attr fdinfo_rule;
+        memset(&fdinfo_rule, 0, sizeof fdinfo_rule);
+        fdinfo_rule.allowed_access = LANDLOCK_ACCESS_FS_READ_FILE |
+                                     LANDLOCK_ACCESS_FS_READ_DIR;
+        fdinfo_rule.parent_fd = fdinfo_fd;
+        if (syscall(__NR_landlock_add_rule, ruleset_fd,
+                    LANDLOCK_RULE_PATH_BENEATH, &fdinfo_rule, 0) < 0) {
+            int saved = errno;
+            close(fdinfo_fd);
+            close(ruleset_fd);
+            errno = saved;
+            return -1;
+        }
+        close(fdinfo_fd);
+    }
+
     /* 4. Enforce Landlock ruleset */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
         close(ruleset_fd);
@@ -291,6 +399,25 @@ int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
     }
 
     close(ruleset_fd);
-    fprintf(stderr, "arcum-landlock: filesystem restricted to runtime, volume inode and read-only policy\n");
+    fprintf(stderr, "arcum-landlock: filesystem restricted to runtime, volume, policy%s\n",
+            apps_directory ? " and read-only app bundle" : "");
     return 0;
+}
+
+int arcum_landlock_restrict(const char *runtime_dir, const char *volume_path,
+                             const char *policy_path) {
+    return arcum_landlock_restrict_internal(runtime_dir, volume_path,
+                                             policy_path, NULL, 1);
+}
+
+int arcum_landlock_restrict_apps(const char *runtime_dir,
+                                 const char *volume_path,
+                                 const char *policy_path,
+                                 const char *apps_directory) {
+    if (!apps_directory || apps_directory[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    return arcum_landlock_restrict_internal(runtime_dir, volume_path,
+                                             policy_path, apps_directory, 0);
 }

@@ -1,0 +1,55 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/integration/zero-process-lifecycle'
+rm -rf build
+mkdir -p build
+cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude -o build/test-lifecycle src/zp_lifecycle.c tests/test_lifecycle.c
+mkdir -p build
+cc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude -o build/test-kernel-admission-rpc src/zp_kernel_admission_rpc.c tests/test_kernel_admission_rpc.c
+./build/test-lifecycle
+zp-lifecycle: measured executable open failed path=/tmp/zp-lifecycle-MdL11C/oversized-executable errno=27
+zp-lifecycle: FS_IOC_MEASURE_VERITY failed errno=95
+zp-lifecycle: measured executable open failed path=/tmp/zp-lifecycle-MdL11C/measured-source-unverified errno=95
+zp-lifecycle: measured executable open failed path=/tmp/zp-lifecycle-MdL11C/measured-source-unverified errno=129
+zp-lifecycle: measured executable open failed path=/tmp/zp-lifecycle-MdL11C/worker-symlink errno=40
+zp-lifecycle: launch vector validation failed errno=22
+zp-lifecycle: launch vector validation failed errno=22
+zp-lifecycle: launch vector validation failed errno=13
+zp-lifecycle: launch vector validation failed errno=13
+zp-lifecycle: launch vector validation failed errno=13
+zp-lifecycle: launch vector validation failed errno=22
+zp-lifecycle: launch vector validation failed errno=22
+zp-lifecycle: launch vector validation failed errno=17
+zp-lifecycle: launch vector validation failed errno=7
+zp-lifecycle: launch vector validation failed errno=7
+zp-lifecycle: launch vector validation failed errno=7
+zp-lifecycle: launch vector validation failed errno=7
+zp-lifecycle: launch vector validation failed errno=7
+PASS shared atomic group commit; all children remain held until one release
+PASS post-freeze spawn denied
+PASS partial enrollment aborts every held process before exec
+PASS arm callback failure prevents workload exec
+PASS exited process identity blocks group freeze
+PASS sealed executable snapshot survives source inode mutation and path replacement
+PASS executable snapshot size is capped at 128 MiB before copy/fork
+PASS measured exec rejects unverified source before fork (errno=95) with no memfd fallback
+SKIP positive FS-verity exec fixture not supplied (negative fail-closed test still runs)
+SKIP kernel-first launch adapter requires the positive FS-verity fixture
+PASS symlink executable rejected before child creation
+PASS execveat failure is surfaced and group aborts fail closed
+PASS explicit child environment, no parent inheritance, allowlist and argv/envp bounds
+PASS application starts without inherited shared commit-gate mapping
+PASS Landlock denies unapproved filesystem paths while preserving runtime and /tmp
+PASS child seccomp denies unshare/setns and mount API family before workload READY/exec
+PASS fork/vfork/clone/clone3 descendant creation denied after group commit
+PASS child exec has no_new_privs, null stdio, cwd=/, umask=077, bounded rlimits and no inherited high FD
+PASS 32-member group limit; 33rd launch rejected
+PASS shutdown before group release keeps workloads unexecuted
+PASS active-group revocation, pidfd reaping and stale-generation rejection after restart
+PASS supervisor death signal terminates post-exec workload
+PASS all zero-process-lifecycle prototype tests
+./build/test-kernel-admission-rpc
+PASS admission RPC transfers supervisor/workload pidfds by SCM_RIGHTS to the original owner thread
+PASS RPC binds peer PID, session generation, policy, lease proof, workload ref and measured digest
+PASS RPC rejects stale generation, wrong image digest and replayed request sequence
+PASS workload TERM is delivered only through the original owner-thread pidfd callback
+PASS all kernel-admission RPC tests
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/integration/zero-process-lifecycle'

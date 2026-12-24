@@ -33,7 +33,8 @@ static int open_journal(const char*runtime,struct rec_handle*h){
     if(h->dirfd<0)return -1;
     struct stat ds;
     if(fstat(h->dirfd,&ds)!=0||!S_ISDIR(ds.st_mode)||ds.st_uid!=geteuid()||(ds.st_mode&077)!=0){errno=EPERM;close_handle(h);return -1;}
-    h->fd=openat(h->dirfd,REC_F_NAME,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+    h->fd=openat(h->dirfd,REC_F_NAME,
+                 O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);
     if(h->fd<0){close_handle(h);return -1;}
     struct stat fs;
     if(fstat(h->fd,&fs)!=0||!S_ISREG(fs.st_mode)||fs.st_nlink!=1||fs.st_uid!=geteuid()||(fs.st_mode&077)!=0||fs.st_size<0||(uint64_t)fs.st_size>REC_MAX_BYTES||((uint64_t)fs.st_size%REC_BYTES)!=0){errno=EINVAL;close_handle(h);return -1;}
@@ -44,13 +45,19 @@ static int open_journal(const char*runtime,struct rec_handle*h){
 static int decode_record(const uint8_t b[REC_BYTES],struct arcum_seal_recovery_status*out){
     if(memcmp(b,"AZSR",4)!=0||get16(b+4)!=REC_VERSION||get32(b+28)!=0||get32(b+24)!=crc32_bytes(b,24)){errno=EBADMSG;return -1;}
     uint32_t state=get16(b+6);uint64_t gen=get64(b+8),seq=get64(b+16);
-    if(state<ARCUM_RECOVERY_PREPARING||state>ARCUM_RECOVERY_RECOVERED||gen==0||seq==0){errno=EBADMSG;return -1;}
+    if(state<ARCUM_RECOVERY_PREPARING||state>ARCUM_RECOVERY_GUARDIAN_LOST||gen==0||seq==0){errno=EBADMSG;return -1;}
     out->state=state;out->generation=gen;out->sequence=seq;return 0;
 }
 static int transition_ok(uint32_t old,uint32_t next,uint64_t oldgen,uint64_t gen){
     if(next==ARCUM_RECOVERY_PREPARING)
-        return (old==ARCUM_RECOVERY_IDLE||old==ARCUM_RECOVERY_RECOVERED)&&gen>oldgen;
+        return (old==ARCUM_RECOVERY_IDLE||old==ARCUM_RECOVERY_RECOVERED||
+                old==ARCUM_RECOVERY_GUARDIAN_LOST)&&gen>oldgen;
     if(gen!=oldgen)return 0;
+    if(next==ARCUM_RECOVERY_GUARDIAN_LOST)
+        return old==ARCUM_RECOVERY_ARMED;
+    if(next==ARCUM_RECOVERY_RECOVERED)
+        return old==ARCUM_RECOVERY_PREPARING||old==ARCUM_RECOVERY_ARMING||
+               old==ARCUM_RECOVERY_ARMED||old==ARCUM_RECOVERY_GUARDIAN_LOST;
     if(next==ARCUM_RECOVERY_ARMING)return old==ARCUM_RECOVERY_PREPARING;
     if(next==ARCUM_RECOVERY_ARMED)return old==ARCUM_RECOVERY_ARMING;
     if(next==ARCUM_RECOVERY_RECOVERED)
@@ -101,8 +108,33 @@ int arcum_seal_recovery_mark_armed(const char*runtime,uint64_t gen){
     struct rec_handle h;if(open_journal(runtime,&h)!=0)return -1;
     int rc=append_locked(&h,ARCUM_RECOVERY_ARMED,gen);close_handle(&h);return rc;
 }
-int arcum_seal_recovery_complete(const char*runtime,uint64_t gen,int verified){
-    if(verified!=1){errno=EACCES;return -1;}
+int arcum_seal_recovery_complete(const char*runtime,uint64_t gen,
+    const struct arcum_supervisor_authority *authority,
+    uint64_t subject_pid_tgid,
+    const struct arcum_supervisor_lease_capability *capability){
+    if(gen==UINT64_MAX || !authority || !subject_pid_tgid || !capability ||
+       arcum_supervisor_lease_capability_check(capability, authority,
+           subject_pid_tgid, gen + 1) != 0){
+        errno=EACCES;
+        return -1;
+    }
     struct rec_handle h;if(open_journal(runtime,&h)!=0)return -1;
     int rc=append_locked(&h,ARCUM_RECOVERY_RECOVERED,gen);close_handle(&h);return rc;
+}
+
+int arcum_seal_recovery_guardians_lost(const char *runtime, uint64_t gen,
+                                       int confirmed) {
+    if (confirmed != 1) { errno = EACCES; return -1; }
+    struct rec_handle h;
+    if (open_journal(runtime, &h) != 0) return -1;
+    struct arcum_seal_recovery_status cur;
+    int rc = read_locked(h.fd, &cur);
+    if (rc == 0 && (cur.state != ARCUM_RECOVERY_ARMED ||
+                    cur.generation != gen)) {
+        errno = EKEYREJECTED;
+        rc = -1;
+    }
+    if (rc == 0) rc = append_locked(&h, ARCUM_RECOVERY_GUARDIAN_LOST, gen);
+    close_handle(&h);
+    return rc;
 }
