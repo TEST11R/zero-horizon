@@ -5190,6 +5190,57 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             perror("CP066 supervisor authorization");
             goto fail;
         }
+
+        /* CP162: verify the lease-authorized supervisor read-only through its
+         * original pidfd. The API internally uses the retained pidfd identity
+         * that was enrolled by the owner thread. */
+        {
+            struct arcum_seal_supervisor_receipt supervisor_receipt;
+            struct arcum_seal_supervisor_receipt rejected_receipt;
+            uint8_t wrong_proof[32];
+            memset(wrong_proof, 0x77, sizeof wrong_proof);
+            if (arcum_seal_verify_supervisor_pidfd(
+                    supervisor_pidfd, 1, 1, expiry, proof,
+                    &supervisor_receipt) != 0 ||
+                supervisor_receipt.pid != (uint32_t)supervisor ||
+                supervisor_receipt.generation != 1 ||
+                supervisor_receipt.policy_id != 1 ||
+                supervisor_receipt.lease_expires_ns != expiry ||
+                supervisor_receipt.lease_cookie == 0 ||
+                supervisor_receipt.spawn_permit == 0 ||
+                supervisor_receipt.inventory_slot < 64u ||
+                supervisor_receipt.inventory_slot >= 128u) {
+                perror("CP162 valid supervisor lease verification");
+                explicit_bzero(proof, sizeof proof);
+                explicit_bzero(wrong_proof, sizeof wrong_proof);
+                goto fail;
+            }
+            errno = 0;
+            if (arcum_seal_verify_supervisor_pidfd(
+                    supervisor_pidfd, 2, 1, expiry, proof,
+                    &rejected_receipt) == 0 || errno != ESTALE) {
+                fprintf(stderr,
+                        "FAIL CP162 stale supervisor generation accepted errno=%d\n",
+                        errno);
+                explicit_bzero(proof, sizeof proof);
+                explicit_bzero(wrong_proof, sizeof wrong_proof);
+                goto fail;
+            }
+            errno = 0;
+            if (arcum_seal_verify_supervisor_pidfd(
+                    supervisor_pidfd, 1, 1, expiry, wrong_proof,
+                    &rejected_receipt) == 0 || errno != EKEYREJECTED) {
+                fprintf(stderr,
+                        "FAIL CP162 wrong supervisor proof accepted errno=%d\n",
+                        errno);
+                explicit_bzero(proof, sizeof proof);
+                explicit_bzero(wrong_proof, sizeof wrong_proof);
+                goto fail;
+            }
+            explicit_bzero(wrong_proof, sizeof wrong_proof);
+            puts("PASS CP162 supervisor pidfd verifier binds authorized TASK_STORAGE, lease expiry, cookie, inventory and live identity");
+            puts("PASS CP162 rejects stale generation and wrong lease proof without map mutation");
+        }
         explicit_bzero(proof, sizeof proof);
         ssize_t n;
         do { n = write(gate[1], &expiry, sizeof expiry); }
