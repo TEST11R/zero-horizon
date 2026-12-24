@@ -79,6 +79,41 @@ impl IpcClient {
             .map_err(|_| std::io::Error::other("decode"))
     }
 
+    /// Read a historical, independently signed owned-process exit. The caller
+    /// must supply an independently pinned key and exact expected admission.
+    /// This observation cannot establish descendant or Terminal lease closure.
+    pub fn observe_owned_exit(
+        &mut self,
+        pinned_key: &[u8; 32],
+        expected: &crate::owned_exit::OwnedExitBinding,
+    ) -> std::io::Result<crate::owned_exit::SignedOwnedProcessExit> {
+        if expected.tenant != self.tenant
+            || expected.app != self.app
+            || expected.publisher != self.publisher
+            || expected.enrolled_key != crate::auth::public_from_seed(&self.seed)
+        {
+            return Err(std::io::Error::other("owned exit scope denied"));
+        }
+        let mut request = empty_request("observe_owned_exit");
+        request.task_id = expected.task_id;
+        let response = self.call(request)?;
+        if !response.ok
+            || response.task_id != expected.task_id
+            || response.result.is_some()
+            || !response.events.is_empty()
+        {
+            return Err(std::io::Error::other("owned exit unavailable"));
+        }
+        let evidence: crate::owned_exit::SignedOwnedProcessExit =
+            serde_json::from_str(&response.body).map_err(std::io::Error::other)?;
+        if !evidence.verify(pinned_key, expected) {
+            return Err(std::io::Error::other(
+                "owned exit signature or binding denied",
+            ));
+        }
+        Ok(evidence)
+    }
+
     pub fn seed(&self) -> [u8; 32] {
         self.seed
     }

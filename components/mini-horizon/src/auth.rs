@@ -209,6 +209,19 @@ impl LocalEd25519Authority {
         Ok(())
     }
 
+    pub(crate) fn sign_owned_exit(
+        &self,
+        observation: crate::owned_exit::OwnedProcessExit,
+    ) -> Result<crate::owned_exit::SignedOwnedProcessExit, AuthError> {
+        let bytes = observation
+            .signing_bytes()
+            .map_err(|_| AuthError::Tampered)?;
+        Ok(crate::owned_exit::SignedOwnedProcessExit {
+            observation,
+            signature: self.sign(&bytes).to_vec(),
+        })
+    }
+
     fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing.sign(message).to_bytes()
     }

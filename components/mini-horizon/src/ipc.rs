@@ -310,6 +310,24 @@ fn dispatch(
             Err(HostRuntimeError::Mode) => err("zero-native fail-closed"),
             Err(_) => err("denied"),
         },
+        "observe_owned_exit" => match runtime.observe_owned_exit(&identity, request.task_id) {
+            Ok(evidence) => match serde_json::to_string(&evidence) {
+                Ok(body) => IpcResponse {
+                    ok: true,
+                    error: String::new(),
+                    nonce: String::new(),
+                    task_id: request.task_id,
+                    result: None,
+                    events: Vec::new(),
+                    revision: 0,
+                    generation: 0,
+                    body,
+                },
+                Err(_) => err("encode failed"),
+            },
+            Err(HostRuntimeError::CrossApp) => err("cross-app denied"),
+            Err(_) => err("owned exit unavailable"),
+        },
         "observe" | "events" => match runtime.observe(&identity, request.task_id) {
             Ok(receipt) => IpcResponse {
                 ok: true,

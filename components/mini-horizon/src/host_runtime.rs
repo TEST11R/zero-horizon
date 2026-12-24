@@ -17,6 +17,9 @@ use crate::contracts::{
 use crate::durable::{DurableError, FileDurableStore, load_snapshot, persist_snapshot};
 use crate::invocation::{ActionGrantScope, ActionInvokeRequest};
 use crate::module_exec::{IsolatedLaunch, ModuleSupervisor};
+use crate::owned_exit::{
+    OwnedExitBinding, OwnedExitScope, OwnedProcessExit, SignedOwnedProcessExit,
+};
 use crate::registry::Catalogues;
 use crate::work_module_registry::{
     IsolationClass, ModuleDescriptor, ModuleLifecycle, ModuleRecord, PackageMetadata,
@@ -169,6 +172,8 @@ struct ReceiptSnap {
     ownership: Option<[u8; 32]>,
     #[serde(default)]
     host_pending: bool,
+    #[serde(default)]
+    owned_exit: Option<SignedOwnedProcessExit>,
     task_id: u64,
     action: String,
     module: Option<String>,
@@ -193,6 +198,7 @@ struct GrantSnap {
 struct LiveTask {
     key: u64,
     fingerprint: [u8; 32],
+    input_digest: [u8; 32],
     owner: VerifiedApp,
     app_key: [u8; 32],
     tenant: String,
@@ -962,6 +968,7 @@ impl HostRuntime {
                 owner: identity.clone(),
                 app_key,
                 fingerprint,
+                input_digest: Sha256::digest(input).into(),
                 tenant: identity.tenant.as_str().to_owned(),
                 app: identity.client.as_str().to_owned(),
                 spawned: spawned.clone(),
@@ -974,6 +981,7 @@ impl HostRuntime {
             fingerprint,
             ownership: Some(self.owner_scope(identity)?),
             host_pending: self.mode == OperatingMode::HostOs,
+            owned_exit: None,
             task_id,
             action: action.to_owned(),
             module: module.map(str::to_owned),
@@ -1102,6 +1110,33 @@ impl HostRuntime {
                 ExitState::Failed => "Failed".into(),
                 ExitState::Running => return Err(HostRuntimeError::Stale),
             };
+            // Direct child custody is independent of application output, but
+            // is not containment of arbitrary descendants. Persist a typed,
+            // domain-separated signed historical observation before returning it.
+            let process = admission.process.ok_or(HostRuntimeError::Stale)?;
+            if process.pid != 0 && process.start_time_ticks != 0 {
+                let observation = OwnedProcessExit {
+                    scope: OwnedExitScope::HostManagedOwnedProcessOnlyDescendantsUnconfirmed,
+                    binding: OwnedExitBinding {
+                        tenant: identity.tenant.as_str().to_owned(),
+                        app: identity.client.as_str().to_owned(),
+                        publisher: identity.publisher.as_str().to_owned(),
+                        enrolled_key: live.app_key,
+                        task_id: id,
+                        attempt: status.task.attempt,
+                        idempotency_key: receipt.idempotency_key,
+                        input_digest: live.input_digest,
+                        invocation: receipt.fingerprint,
+                        admission: *admission.fingerprint.as_bytes(),
+                        policy_generation: admission.policy_generation,
+                    },
+                    execution: *execution.fingerprint.as_bytes(),
+                    pid: process.pid,
+                    start_time_ticks: process.start_time_ticks,
+                    outcome: exit.clone(),
+                };
+                receipt.owned_exit = Some(self.auth.sign_owned_exit(observation)?);
+            }
             receipt.events.push(format!(
                 "zw-exit-v1:{}:{}:{}:{}:{exit}",
                 status.task.attempt,
@@ -1184,6 +1219,41 @@ impl HostRuntime {
             }
         }
         Ok(ReceiptSnapView::from(receipt))
+    }
+
+    /// Return only a durably recorded exact owned-process exit, never a
+    /// readiness event or a reconstructed historic PID. No descendant or
+    /// Terminal lease completion authority is implied by this response.
+    pub fn observe_owned_exit(
+        &mut self,
+        identity: &VerifiedApp,
+        task_id: u64,
+    ) -> Result<SignedOwnedProcessExit, HostRuntimeError> {
+        self.observe(identity, task_id)?;
+        let receipt = self
+            .receipts
+            .values()
+            .find(|r| r.task_id == task_id)
+            .ok_or(HostRuntimeError::UnknownTask)?;
+        let evidence = receipt
+            .owned_exit
+            .as_ref()
+            .ok_or(HostRuntimeError::NotReady)?;
+        let binding = &evidence.observation.binding;
+        if receipt.host_pending
+            || self.mode != OperatingMode::HostOs
+            || binding.tenant != identity.tenant.as_str()
+            || binding.app != identity.client.as_str()
+            || binding.publisher != identity.publisher.as_str()
+            || binding.enrolled_key != self.owner_key(identity)?
+            || binding.task_id != task_id
+            || binding.idempotency_key != receipt.idempotency_key
+            || binding.invocation != receipt.fingerprint
+            || !evidence.verify(&self.auth.public_key_bytes(), binding)
+        {
+            return Err(HostRuntimeError::Stale);
+        }
+        Ok(evidence.clone())
     }
 
     pub fn cancel(

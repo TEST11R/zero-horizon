@@ -72,6 +72,9 @@ fn readiness_then_owned_exit() {
     let before = sample();
     let mut previous = 0;
     let mut admissions = std::collections::BTreeSet::new();
+    let mut last_evidence = None;
+    use sha2::{Digest, Sha256};
+    let pinned_key = mini_horizon_v2::auth::public_from_seed(&AUTH_SEED);
     for key in 1..=20 {
         let invoke = |r: &mut HostRuntime, input: &[u8]| {
             r.invoke(
@@ -89,6 +92,7 @@ fn readiness_then_owned_exit() {
         assert!(ready.task_id > previous);
         previous = ready.task_id;
         assert_eq!(ready.result, None);
+        assert!(runtime.observe_owned_exit(&identity, previous).is_err());
         let admission = ready
             .events
             .iter()
@@ -120,6 +124,53 @@ fn readiness_then_owned_exit() {
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(done.result, Some(0));
+        let evidence = runtime.observe_owned_exit(&identity, previous).unwrap();
+        assert_eq!(evidence.observation.scope, mini_horizon_v2::owned_exit::OwnedExitScope::HostManagedOwnedProcessOnlyDescendantsUnconfirmed);
+        let binding = &evidence.observation.binding;
+        assert_eq!(binding.task_id, previous);
+        assert_eq!(binding.tenant, TENANT);
+        assert_eq!(binding.app, "app.terminal");
+        assert_eq!(binding.publisher, PUBLISHER);
+        assert_eq!(
+            binding.enrolled_key,
+            mini_horizon_v2::auth::public_from_seed(&TERMINAL_SEED)
+        );
+        assert_eq!(binding.idempotency_key, key);
+        assert_eq!(
+            binding.input_digest,
+            <[u8; 32]>::from(Sha256::digest(input))
+        );
+        assert!(evidence.verify(&pinned_key, binding));
+        let mut wrong_binding = binding.clone();
+        wrong_binding.input_digest = [0; 32];
+        assert!(!evidence.verify(&pinned_key, &wrong_binding));
+        assert!(!evidence.verify(
+            &mini_horizon_v2::auth::public_from_seed(&TERMINAL_SEED),
+            binding
+        ));
+        let mut wrong_result = evidence.clone();
+        wrong_result.observation.outcome = "Exited:17".into();
+        assert!(!wrong_result.verify(&pinned_key, binding));
+        // A process-only observation cannot be relabelled as descendant proof.
+        let mut overclaim = serde_json::to_value(&evidence).unwrap();
+        overclaim["observation"]["scope"] = serde_json::json!("descendants_confirmed");
+        assert!(
+            serde_json::from_value::<mini_horizon_v2::owned_exit::SignedOwnedProcessExit>(
+                overclaim
+            )
+            .is_err()
+        );
+        let mut wrong_process = evidence.clone();
+        wrong_process.observation.start_time_ticks += 1;
+        assert!(!wrong_process.verify(&pinned_key, binding));
+
+        assert!(runtime.observe_owned_exit(&wrong, previous).is_err());
+        assert_eq!(
+            runtime.observe_owned_exit(&identity, previous).unwrap(),
+            evidence
+        );
+        last_evidence = Some(evidence);
+
         assert!(done.events.iter().any(
             |e| e.starts_with(&format!("zw-exit-v1:{admission}:")) && e.ends_with(":Exited:0")
         ));
@@ -159,6 +210,15 @@ fn readiness_then_owned_exit() {
     assert_eq!(
         runtime.observe(&identity, interrupted.task_id).unwrap(),
         interrupted
+    );
+    assert!(
+        runtime
+            .observe_owned_exit(&identity, interrupted.task_id)
+            .is_err()
+    );
+    assert_eq!(
+        runtime.observe_owned_exit(&identity, previous).unwrap(),
+        last_evidence.unwrap()
     );
     // Restart restores the signed grant and the pending reservation, but
     // no live process handle. Observing or cancelling must not invent exit.
@@ -217,5 +277,6 @@ fn readiness_then_owned_exit() {
     runtime.auth_mut().enroll_app(&different_key).unwrap();
     assert!(runtime.observe(&identity, previous).is_err());
     assert!(runtime.receipts_for(&identity).is_empty());
+    assert!(runtime.observe_owned_exit(&identity, previous).is_err());
     fs::remove_dir_all(dir).unwrap();
 }

@@ -306,3 +306,32 @@ requires an authorized revision-checked binding change with current scope.
 Do not delete or recreate state to force provisioning. The local test uses
 the integrated libssdb adapter and synthetic observations. Signed-in
 execution and a Zero Workload receipt must be checked separately.
+
+### Historical signed Host OS owned-process exit observation
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+`observe_owned_exit` is an authenticated ZHIP read of a **durably recorded**
+owned-process observation. It requires the exact enrolled app and task ID;
+readiness, legacy receipts without signed evidence, unconfirmed restart
+reservations and foreign/re-enrolled app identities are refused. The Rust SDK
+requires the independently pinned runtime authority public key and the exact
+expected `OwnedExitBinding`; the signature covers the invocation/input digest,
+owner, task/attempt, policy generation, admission and execution fingerprints,
+process identity and observed outcome. Old standalone clients may continue to
+use `observe`, but must not interpret its string events as signed authority.
+
+The signed scope is `host_managed_owned_process_only_descendants_unconfirmed`.
+It explicitly does **not** establish descendant containment, Zero OS security,
+a current grant, or Terminal lease closure. Consumers must retain pending leases
+until a separate independently qualified descendant closure contract exists.
+No trust key is learned from the response itself. This change does not provision
+an authority key for Terminal or enable live slot recovery.
+
+Focused disposable verification from `components/mini-horizon`:
+
+    cargo test --release --locked --offline --test owned_exit -- --nocapture
+    cargo build --release --locked --offline
+
+The local authority and real worker fixture are not canonical Arcum Auth or
+SSDB GRID qualification; authenticated live IPC is a separate gate.

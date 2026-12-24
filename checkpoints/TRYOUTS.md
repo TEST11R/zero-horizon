@@ -935,3 +935,12 @@ A test execution and a security result are different claims. A missing prerequis
 - **Verdict:** PASS for local CP167 source reconciliation, C protocol/lifecycle tests, CP167 Unix-socket `APP_SPAWN` → `APP_QUERY` → `APP_STOP` plus retryable cleanup, and Mini Horizon Zero-native fail-closed/success harness paths.
 - **Does not prove:** live Zero OS QEMU/hardware boot on the 21C OS image, recovery of the 16 omitted `.gz` serial logs, canonical SSDB GRID custody, Terminal V4 pilot, or release readiness. The omitted logs remain intact on `era`.
 
+## Integrated Host OS signed owned-process exit observation (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base: `2b9ce2f062247dd50dc40013409c6b6707a881e2`, `work/project-status-sync`; Linux disposable local workspace, Rust/Cargo 1.89.0. No live service changes.
+- `cargo test --release --locked --offline --test owned_exit -- --nocapture`: PASS, real worker 20 cycles; readiness denied before exit, exact input/task/owner/signature checks, changed input and outcome, wrong signer/process, false descendant scope, foreign identity, key replacement and restart-pending negatives, stable signed readback on restart. Final run snapshot apparent/allocated bytes: (7,399, 8,192) to (140,947, 143,360).
+- `cargo test --release --locked --offline --lib`: 11 passed, zero failed. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
+- New authenticated ZHIP `observe_owned_exit` and pinned-key SDK verification compile. The real worker test exercises the runtime observation/verification directly; no live socket or browser test was run. This observation is explicitly Host OS owned process only, descendants unconfirmed; it cannot release Terminal's lease. Independent containment and exact descendant proof, trusted key provisioning to Terminal, live IPC/browser and canonical GRID remain open.
+
