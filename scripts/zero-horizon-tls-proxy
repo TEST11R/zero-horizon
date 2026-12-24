@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+# HTTPS terminator for real Arcum Terminal V4 User (39444) and Admin (39445).
+# Forwards to loopback native listeners. AI work, NOT RELEASE, not independently
+# reviewed by a human specialist.
+import argparse
+import select
+import socket
+import ssl
+import sys
+import threading
+import time
+
+
+def pipe(a, b):
+    sockets = [a, b]
+    try:
+        while True:
+            readable, _, failed = select.select(sockets, [], sockets, 60)
+            if failed:
+                break
+            if not readable:
+                continue
+            for src in readable:
+                dst = b if src is a else a
+                data = src.recv(65536)
+                if not data:
+                    return
+                dst.sendall(data)
+    except OSError:
+        return
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+def serve(bind, port, cert, key, backend_host, backend_port):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((bind, port))
+    sock.listen(64)
+    sys.stderr.write("zero-horizon-tls-proxy: https://%s:%d -> %s:%d\n" % (bind, port, backend_host, backend_port))
+    sys.stderr.flush()
+    while True:
+        client, _ = sock.accept()
+        try:
+            tls = ctx.wrap_socket(client, server_side=True)
+        except ssl.SSLError:
+            client.close()
+            continue
+        backend = None
+        last_err = None
+        for _ in range(40):
+            try:
+                backend = socket.create_connection((backend_host, backend_port), timeout=2)
+                break
+            except OSError as err:
+                last_err = err
+                time.sleep(0.25)
+        if backend is None:
+            sys.stderr.write("zero-horizon-tls-proxy: backend %s:%d unavailable: %s\n" % (backend_host, backend_port, last_err))
+            sys.stderr.flush()
+            try:
+                tls.close()
+            except OSError:
+                pass
+            continue
+        threading.Thread(target=pipe, args=(tls, backend), daemon=True).start()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--bind", default="0.0.0.0")
+    p.add_argument("--cert", required=True)
+    p.add_argument("--key", required=True)
+    p.add_argument("--user-port", type=int, default=39444)
+    p.add_argument("--admin-port", type=int, default=39445)
+    p.add_argument("--user-backend", default="127.0.0.1:18790")
+    p.add_argument("--admin-backend", default="127.0.0.1:18791")
+    args = p.parse_args()
+    uh, up = args.user_backend.rsplit(":", 1)
+    ah, ap = args.admin_backend.rsplit(":", 1)
+    threading.Thread(
+        target=serve,
+        args=(args.bind, args.user_port, args.cert, args.key, uh, int(up)),
+        daemon=True,
+    ).start()
+    serve(args.bind, args.admin_port, args.cert, args.key, ah, int(ap))
+
+
+if __name__ == "__main__":
+    main()

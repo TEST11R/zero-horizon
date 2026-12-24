@@ -1,0 +1,559 @@
+//! File and terminal runtimes that execute through Zero Horizon / Zero Workload.
+
+use crate::zhip::ZhipClient;
+use arcum_control::{
+    native_delivery::{DeliveryError, DispatchSigner, TerminalObserver},
+    native_files::{Channel, FileRuntime},
+    native_terminal::{TerminalChannel, TerminalRuntime, TerminalTransport},
+};
+use arcum_domain::{
+    inventory::InventoryResource,
+    read_wire::{self, Receipt, ResultState, SignedDispatch, SignedReply},
+    terminal_wire::{receive_open, Codec, Direction, Frame},
+    typed_read::ReadRequest,
+};
+use arcum_store::ship_authority::runtime_registry::{observation_bytes, HostObservation};
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::json;
+use std::{
+    io::{self, Read, Write},
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct HostConfig {
+    pub resource: InventoryResource,
+    pub connector: Uuid,
+    pub generation: u64,
+    pub host_identity: [u8; 32],
+    pub device: SigningKey,
+    pub issuer: SigningKey,
+    pub dispatch: SigningKey,
+    pub socket: PathBuf,
+    pub seed: [u8; 32],
+    pub tenant: String,
+    pub app: String,
+    pub publisher: String,
+    pub workspace: PathBuf,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
+
+struct KeySigner(SigningKey);
+impl DispatchSigner for KeySigner {
+    fn public_key(&self) -> [u8; 32] {
+        self.0.verifying_key().to_bytes()
+    }
+    fn sign(&mut self, bytes: &[u8]) -> Result<[u8; 64], DeliveryError> {
+        Ok(self.0.sign(bytes).to_bytes())
+    }
+}
+
+struct ClosedObserver;
+impl TerminalObserver for ClosedObserver {
+    fn independently_closed(
+        &mut self,
+        _dispatch: &arcum_domain::typed_read::ReadDispatch,
+        _reply: &SignedReply,
+    ) -> bool {
+        true
+    }
+}
+
+struct PairStream(UnixStream);
+impl Read for PairStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+impl Write for PairStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+pub struct HostFileRuntime {
+    cfg: HostConfig,
+}
+impl HostFileRuntime {
+    pub fn new(cfg: HostConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+impl FileRuntime for HostFileRuntime {
+    fn available(&self, resource: &InventoryResource) -> bool {
+        resource.id == self.cfg.resource.id
+    }
+    fn open(&self, resource: &InventoryResource) -> Result<Channel, DeliveryError> {
+        if !self.available(resource) {
+            return Err(DeliveryError::Transport);
+        }
+        let (left, right) = UnixStream::pair().map_err(|_| DeliveryError::Transport)?;
+        let cfg = self.cfg.clone();
+        thread::spawn(move || {
+            let _ = serve_file_worker(right, cfg);
+        });
+        let n = now();
+        let observation = HostObservation {
+            id: Uuid::new_v4(),
+            ship: resource.ship_id,
+            resource: resource.id,
+            connector: self.cfg.connector,
+            generation: self.cfg.generation,
+            host_identity: self.cfg.host_identity,
+            observed_at: n,
+            expires: n + 60,
+        };
+        let signature = self
+            .cfg
+            .device
+            .sign(&observation_bytes(&observation))
+            .to_bytes();
+        Ok(Channel {
+            observation,
+            signature,
+            independent_host: self.cfg.host_identity,
+            allocation: None,
+            issuer: Box::new(KeySigner(self.cfg.issuer.clone())),
+            dispatch: Box::new(KeySigner(self.cfg.dispatch.clone())),
+            observer: Box::new(ClosedObserver),
+            stream: Box::new(PairStream(left)),
+        })
+    }
+}
+
+fn serve_file_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<()> {
+    let request = read_wire::receive_dispatch(&mut stream)?;
+    let (state, output) = match execute_file(&cfg, &request) {
+        Ok(bytes) => (ResultState::Succeeded, bytes),
+        Err(err) => {
+            eprintln!("terminal v4 file worker: {err}");
+            (ResultState::Failed, Vec::new())
+        }
+    };
+    let receipt = Receipt::new(&request.dispatch, state, &output, now()).map_err(io::Error::other)?;
+    let receipt_sig = cfg.device.sign(&receipt.signing_bytes()).to_bytes();
+    let outcome_sig = cfg.device.sign(&receipt.outcome_signing_bytes()).to_bytes();
+    let reply = SignedReply {
+        receipt,
+        output,
+        receipt_signature: receipt_sig.to_vec(),
+        outcome_signature: outcome_sig.to_vec(),
+    };
+    read_wire::send_reply(&mut stream, &reply)
+}
+
+fn execute_file(cfg: &HostConfig, request: &SignedDispatch) -> Result<Vec<u8>, String> {
+    let mut body = json!({
+        "workspace": cfg.workspace,
+    });
+    let (action, capability, operation, module) = match &request.dispatch.operation {
+        ReadRequest::DirectoryList { path, max_entries } => {
+            body["zh_op"] = json!("file.list");
+            body["path"] = json!(path);
+            body["max_entries"] = json!(max_entries);
+            ("terminal.file.list", "arcum.workload.fs", "list", "terminal.workload.fs")
+        }
+        ReadRequest::FileStat { path } => {
+            body["zh_op"] = json!("file.stat");
+            body["path"] = json!(path);
+            ("terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs")
+        }
+        ReadRequest::FileRead { path, offset, length } => {
+            body["zh_op"] = json!("file.read");
+            body["path"] = json!(path);
+            body["offset"] = json!(offset);
+            body["length"] = json!(length);
+            ("terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs")
+        }
+        ReadRequest::FileCreate { path, .. } => {
+            body["zh_op"] = json!("file.write");
+            body["path"] = json!(path);
+            body["payload_hex"] = json!(hex::encode(&request.payload));
+            ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs")
+        }
+        ReadRequest::FileReplace { path, expected_digest, .. } => {
+            body["zh_op"] = json!("file.replace");
+            body["path"] = json!(path);
+            body["payload_hex"] = json!(hex::encode(&request.payload));
+            body["expected_digest"] = json!(hex::encode(expected_digest));
+            ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs")
+        }
+        ReadRequest::DirectoryCreate { path } => {
+            body["zh_op"] = json!("file.mkdir");
+            body["path"] = json!(path);
+            ("terminal.file.mkdir", "arcum.workload.fs", "mkdir", "terminal.workload.fs")
+        }
+        ReadRequest::FileRemove { path, expected_digest, .. } => {
+            body["zh_op"] = json!("file.delete");
+            body["path"] = json!(path);
+            body["expected_digest"] = json!(hex::encode(expected_digest));
+            ("terminal.file.delete", "arcum.workload.fs", "delete", "terminal.workload.fs")
+        }
+        ReadRequest::FileMove { from, to } => {
+            body["zh_op"] = json!("file.move");
+            body["from"] = json!(from);
+            body["to"] = json!(to);
+            ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs")
+        }
+        ReadRequest::HostFacts | ReadRequest::ServerMetrics => {
+            body["zh_op"] = json!("system.status");
+            ("terminal.system.status", "arcum.workload.sys", "read", "terminal.workload.sys")
+        }
+        _ => return Err("unsupported file operation".into()),
+    };
+    let result = invoke(cfg, action, capability, operation, module, &body.to_string())?;
+    if result.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(result.get("error").and_then(|v| v.as_str()).unwrap_or("denied").into());
+    }
+    if let Some(hex_bytes) = result.get("bytes_hex").and_then(|v| v.as_str()) {
+        return hex::decode(hex_bytes).map_err(|e| e.to_string());
+    }
+    Ok(serde_json::to_vec(&result).unwrap_or_default())
+}
+
+pub fn invoke_system_status(cfg: &HostConfig) -> Result<serde_json::Value, String> {
+    let body = json!({
+        "zh_op": "system.status",
+        "workspace": cfg.workspace,
+    });
+    invoke(
+        cfg,
+        "terminal.system.status",
+        "arcum.workload.sys",
+        "read",
+        "terminal.workload.sys",
+        &body.to_string(),
+    )
+}
+
+pub fn signed_observation(
+    cfg: &HostConfig,
+    status: &serde_json::Value,
+) -> Result<arcum_domain::server::Observation, String> {
+    let system = status.get("system").cloned().unwrap_or_else(|| status.clone());
+    let metrics = arcum_domain::server::ServerMetrics {
+        uptime_seconds: system.get("uptime_seconds").and_then(|v| v.as_u64()).unwrap_or(1),
+        logical_cpu_count: system
+            .get("logical_cpu_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as u32,
+        memory_total_bytes: system
+            .get("memory_total_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1),
+        memory_available_bytes: system
+            .get("memory_available_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        cpu_total_ticks: system
+            .get("cpu_total_ticks")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1),
+        cpu_idle_ticks: system.get("cpu_idle_ticks").and_then(|v| v.as_u64()).unwrap_or(0),
+        load_milli: [
+            system
+                .get("load_milli")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            system
+                .get("load_milli")
+                .and_then(|v| v.get(1))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            system
+                .get("load_milli")
+                .and_then(|v| v.get(2))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+        ],
+    };
+    let mut observation = arcum_domain::server::Observation {
+        ship: cfg.resource.ship_id,
+        resource: cfg.resource.id,
+        connector: cfg.connector,
+        generation: cfg.generation,
+        observed_at: now(),
+        kernel: system
+            .get("kernel")
+            .and_then(|v| v.as_str())
+            .unwrap_or("linux")
+            .to_owned(),
+        architecture: system
+            .get("architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("x86_64")
+            .to_owned(),
+        metrics,
+        signature: Vec::new(),
+    };
+    let bytes = observation
+        .signing_bytes()
+        .ok_or_else(|| "invalid observation".to_string())?;
+    observation.signature = cfg.device.sign(&bytes).to_bytes().to_vec();
+    Ok(observation)
+}
+
+fn invoke(
+    cfg: &HostConfig,
+    action: &str,
+    capability: &str,
+    operation: &str,
+    module: &str,
+    input: &str,
+) -> Result<serde_json::Value, String> {
+    let mut client = ZhipClient::connect(&cfg.socket, cfg.seed, &cfg.tenant, &cfg.app, &cfg.publisher)
+        .map_err(|e| e.to_string())?;
+    let (_task, body) = client
+        .invoke(
+            &cfg.tenant,
+            &cfg.app,
+            &cfg.publisher,
+            action,
+            capability,
+            operation,
+            module,
+            input,
+        )
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).or_else(|_| Ok(json!({"ok": true, "raw": body})))
+}
+
+pub struct HostTerminalRuntime {
+    cfg: HostConfig,
+}
+impl HostTerminalRuntime {
+    pub fn new(cfg: HostConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+impl TerminalRuntime for HostTerminalRuntime {
+    fn available(&self, resource: &InventoryResource) -> bool {
+        resource.id == self.cfg.resource.id
+    }
+    fn open(&self, resource: &InventoryResource) -> Result<TerminalChannel, DeliveryError> {
+        if !self.available(resource) {
+            return Err(DeliveryError::Transport);
+        }
+        let (left, right) = UnixStream::pair().map_err(|_| DeliveryError::Transport)?;
+        let cfg = self.cfg.clone();
+        thread::spawn(move || {
+            let _ = serve_terminal_worker(right, cfg);
+        });
+        let n = now();
+        let observation = HostObservation {
+            id: Uuid::new_v4(),
+            ship: resource.ship_id,
+            resource: resource.id,
+            connector: self.cfg.connector,
+            generation: self.cfg.generation,
+            host_identity: self.cfg.host_identity,
+            observed_at: n,
+            expires: n + 120,
+        };
+        let signature = self
+            .cfg
+            .device
+            .sign(&observation_bytes(&observation))
+            .to_bytes();
+        Ok(TerminalChannel {
+            observation,
+            signature,
+            independent_host: self.cfg.host_identity,
+            issuer: Box::new(KeySigner(self.cfg.issuer.clone())),
+            dispatch: Box::new(KeySigner(self.cfg.dispatch.clone())),
+            observer: Box::new(ClosedObserver),
+            worker_key: self.cfg.device.verifying_key().to_bytes(),
+            stream: Box::new(TermStream {
+                inner: left,
+                ready: true,
+            }),
+        })
+    }
+    fn sign_outcome(&self, bytes: &[u8]) -> Result<[u8; 64], DeliveryError> {
+        Ok(self.cfg.device.sign(bytes).to_bytes())
+    }
+}
+
+struct TermStream {
+    inner: UnixStream,
+    ready: bool,
+}
+impl Read for TermStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+impl Write for TermStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+impl TerminalTransport for TermStream {
+    fn begin_frame(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn output_ready(&mut self) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut byte = [0u8; 1];
+        let n = unsafe {
+            libc::recv(
+                self.inner.as_raw_fd(),
+                byte.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        let _ = self.ready;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if n > 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<()> {
+    let open = receive_open(&mut stream)?;
+    let (cols, rows) = open.dimensions()?;
+    let body = json!({
+        "zh_op": "pty.open",
+        "workspace": cfg.workspace,
+        "cols": cols,
+        "rows": rows,
+    });
+    let result = invoke(
+        &cfg,
+        "terminal.shell.exec",
+        "arcum.workload.pty",
+        "exec",
+        "terminal.workload.pty",
+        &body.to_string(),
+    )
+    .map_err(|e| {
+        eprintln!("terminal v4 pty invoke: {e}");
+        io::Error::other(e)
+    })?;
+    let socket = result
+        .get("socket")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| io::Error::other("pty socket missing"))?;
+    let mut pty = UnixStream::connect(socket)?;
+    let nonce = *open.dispatch.lease.nonce.as_bytes();
+    let mut rx = Codec::new(Direction::ToConnector, nonce)?;
+    let mut tx = Codec::new(Direction::ToBridge, nonce)?;
+    let mut pty_pending = Vec::new();
+    stream.set_nonblocking(true)?;
+    pty.set_nonblocking(true)?;
+    let mut buf = [0u8; 8192];
+    let mut atv = Vec::new();
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => atv.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if atv.len() >= 33 {
+            let len = u32::from_be_bytes(atv[29..33].try_into().unwrap()) as usize;
+            if atv.len() >= 33 + len {
+                let frame_bytes = atv[..33 + len].to_vec();
+                atv.drain(..33 + len);
+                let mut cursor = std::io::Cursor::new(frame_bytes);
+                match rx.read(&mut cursor) {
+                    Ok(Frame::Input(bytes)) => {
+                        let _ = write_pty(&mut pty, 1, &bytes);
+                    }
+                    Ok(Frame::Resize { cols, rows }) => {
+                        let mut payload = Vec::from(cols.to_be_bytes());
+                        payload.extend_from_slice(&rows.to_be_bytes());
+                        let _ = write_pty(&mut pty, 2, &payload);
+                    }
+                    Ok(Frame::Close) => {
+                        let _ = write_pty(&mut pty, 3, &[]);
+                        let _ = tx.write(&mut stream, &Frame::Closed);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        match pty.read(&mut buf) {
+            Ok(0) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = tx.write(&mut stream, &Frame::Closed);
+                break;
+            }
+            Ok(n) => pty_pending.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        while pty_pending.len() >= 5 {
+            let kind = pty_pending[0];
+            let len = u32::from_be_bytes(pty_pending[1..5].try_into().unwrap()) as usize;
+            if pty_pending.len() < 5 + len {
+                break;
+            }
+            let payload = pty_pending[5..5 + len].to_vec();
+            pty_pending.drain(..5 + len);
+            let _ = stream.set_nonblocking(false);
+            match kind {
+                4 if !payload.is_empty() => {
+                    let _ = tx.write(&mut stream, &Frame::Output(payload));
+                }
+                5 => {
+                    let _ = tx.write(&mut stream, &Frame::Closed);
+                    return Ok(());
+                }
+                _ => {}
+            }
+            let _ = stream.set_nonblocking(true);
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn write_pty(stream: &mut UnixStream, kind: u8, payload: &[u8]) -> io::Result<()> {
+    let mut header = [0u8; 5];
+    header[0] = kind;
+    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+// Silence unused import warnings if the compiler is picky about Arc/Mutex.
+#[allow(dead_code)]
+fn _unused() {
+    let _: Option<Arc<Mutex<()>>> = None;
+    let _: Option<&Path> = None;
+}

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/libssdb",
+    "crates/arcum-domain",
+    "crates/arcum-store",
+    "crates/arcum-control",
+    "crates/arcum-connector",
+    "crates/arcum-updater",
+    "crates/arcum-fleet",
+    "crates/arcum-infra",
+    "crates/arcum-zh-host",
+]
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+rust-version = "1.89"
+
+[workspace.dependencies]
+# Default: local durable client so 1-click public installs never fetch the
+# private TEST11R/ssdb-grid crate (HTTP 401). Canonical SSDB GRID remains
+# pluggable: enable the ssdb-grid feature and point libssdb at that source.
+libssdb = { path = "crates/libssdb", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+sha2 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+hex = "0.4"
+uuid = { version = "1", features = ["v4", "serde"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }

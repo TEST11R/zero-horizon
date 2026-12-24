@@ -3,9 +3,9 @@
 #   bash install.sh
 #   bash install.sh --no-systemd
 # Automatically installs missing OS build dependencies (git, curl, C toolchain,
-# pkg-config, ca-certificates, python3) and Rust 1.85.0 via rustup, builds and
+# pkg-config, ca-certificates, python3) and Rust via rustup, builds and
 # installs mini-horizon-runtime, zh-module-worker, mini-horizon-host,
-# mini-horizon-app-install, mini-horizon-mcp, and the zero-horizon CLI,
+# mini-horizon-app-install, mini-horizon-mcp, real Arcum Terminal V4, and the zero-horizon CLI,
 # creates persistent state, and (unless --no-systemd) enables and starts
 # zero-horizon.service. Startup mode defaults to "auto": Zero-native mode when
 # a CP167 broker socket is reachable, otherwise Host OS mode reported as NOT
@@ -184,19 +184,41 @@ if ! command -v cargo >/dev/null 2>&1; then
   export PATH
 fi
 command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup install"
+if command -v rustup >/dev/null 2>&1; then
+  rustup toolchain install 1.85.0 --profile minimal >/dev/null
+  rustup toolchain install 1.89.0 --profile minimal >/dev/null
+fi
 log "Using $(cargo --version)"
 
 # 3. Build.
 MH="$REPO_DIR/components/mini-horizon"
+T4="$REPO_DIR/apps/arcum-terminal-v4"
 log "Building release binaries"
+MH_CARGO=(cargo)
+T4_CARGO=(cargo)
+if command -v rustup >/dev/null 2>&1; then
+  MH_CARGO=(rustup run 1.85.0 cargo)
+  T4_CARGO=(rustup run 1.89.0 cargo)
+fi
 if [ -f "$MH/Cargo.lock" ]; then
-  cargo build --release --locked --manifest-path "$MH/Cargo.toml" --bins
+  "${MH_CARGO[@]}" build --release --locked --manifest-path "$MH/Cargo.toml" --bins
 else
-  cargo build --release --manifest-path "$MH/Cargo.toml" --bins
+  "${MH_CARGO[@]}" build --release --manifest-path "$MH/Cargo.toml" --bins
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$MH/target}"
 for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp; do
   [ -x "$TARGET_DIR/release/$b" ] || die "build did not produce $b"
+done
+[ -f "$T4/Cargo.toml" ] || die "real Arcum Terminal V4 source is missing at $T4"
+log "Building real Arcum Terminal V4"
+if [ -f "$T4/Cargo.lock" ]; then
+  "${T4_CARGO[@]}" build --release --locked --manifest-path "$T4/Cargo.toml" --bins
+else
+  "${T4_CARGO[@]}" build --release --manifest-path "$T4/Cargo.toml" --bins
+fi
+T4_TARGET="${CARGO_TARGET_DIR:-$T4/target}"
+for b in arcum-zh-host zh-t4-worker arcum-operations arcum-admin arcum-schema; do
+  [ -x "$T4_TARGET/release/$b" ] || die "Terminal V4 build did not produce $b"
 done
 
 # 4. Install binaries and CLI.
@@ -204,6 +226,11 @@ install_dir 0755 "$PREFIX/bin"
 for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp; do
   install_file 0755 "$TARGET_DIR/release/$b" "$PREFIX/bin/$b"
 done
+for b in arcum-zh-host zh-t4-worker arcum-operations arcum-admin arcum-schema; do
+  install_file 0755 "$T4_TARGET/release/$b" "$PREFIX/bin/$b"
+done
+install_file 0755 "$REPO_DIR/scripts/zero-horizon-tls-proxy" "$PREFIX/bin/zero-horizon-tls-proxy"
+install_file 0755 "$REPO_DIR/scripts/zero-horizon-terminal-v4" "$PREFIX/bin/zero-horizon-terminal-v4"
 
 # 5. State directories and persistent seed.
 install_dir 0700 "$DATA_DIR"
@@ -336,8 +363,18 @@ if [ "$WITH_PANEL" -eq 1 ]; then
 fi
 
 # 7. systemd service or foreground hint.
+RUN_USER="$(id -un)"
+RUN_GROUP="$(id -gn)"
 if [ "$USE_SYSTEMD" -eq 1 ]; then
   command -v systemctl >/dev/null 2>&1 || die "systemctl not found; re-run with --no-systemd"
+  if [ "$(id -u)" -eq 0 ]; then
+    if ! id zero-horizon >/dev/null 2>&1; then
+      useradd --system --home "$DATA_DIR" --shell /usr/sbin/nologin zero-horizon || true
+    fi
+    RUN_USER=zero-horizon
+    RUN_GROUP=zero-horizon
+    as_root chown -R zero-horizon:zero-horizon "$DATA_DIR" || true
+  fi
   tmp_unit=$(mktemp)
   cat >"$tmp_unit" <<EOF
 [Unit]
@@ -346,6 +383,8 @@ After=network.target
 
 [Service]
 Type=simple
+User=$RUN_USER
+Group=$RUN_GROUP
 RuntimeDirectory=zero-horizon
 RuntimeDirectoryMode=0755
 Environment=ZERO_HORIZON_CONFIG=$CONFIG
@@ -372,6 +411,8 @@ After=network.target zero-horizon.service
 
 [Service]
 Type=simple
+User=$RUN_USER
+Group=$RUN_GROUP
 Environment=ZERO_HORIZON_CONFIG=$CONFIG
 Environment=ZH_PANEL_PORT=$PANEL_PORT
 ExecStart=$PREFIX/bin/zero-horizon-panel --bind 0.0.0.0 --port $PANEL_PORT --config $CONFIG --cert $PANEL_CERT --key $PANEL_KEY --token-file $PANEL_TOKEN
@@ -391,8 +432,12 @@ EOF
     [ -s "$RUN_DIR/status.json" ] && [ -S "$RUN_DIR/mini-horizon.sock" ] && break
     sleep 0.5
   done
-  install_dir 0755 "$DATA_DIR/workspaces"
-  install_dir 0755 "$DATA_DIR/workspaces/default"
+  install_dir 0700 "$DATA_DIR/workspaces"
+  install_dir 0700 "$DATA_DIR/workspaces/default"
+  install_dir 0700 "$DATA_DIR/terminal-v4"
+  if [ "$(id -u)" -eq 0 ]; then
+    as_root chown -R "$RUN_USER:$RUN_GROUP" "$DATA_DIR" || true
+  fi
   if [ -d "$PREFIX/share/zero-horizon/apps/terminal-v4" ] && [ -S "$RUN_DIR/mini-horizon.sock" ]; then
     log "Enrolling built-in Terminal V4 app client into Zero Horizon..."
     if ZERO_HORIZON_CONFIG="$CONFIG" as_root "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" >/dev/null 2>&1; then
@@ -401,6 +446,35 @@ EOF
       log "WARNING: Terminal V4 auto-enrollment returned non-zero; retry with: zero-horizon app install $PREFIX/share/zero-horizon/apps/terminal-v4"
     fi
   fi
+  tmp_t4=$(mktemp)
+  cat >"$tmp_t4" <<EOF
+[Unit]
+Description=Real Arcum Terminal V4 (User 39444 / Admin 39445; Host OS mode is host_managed_not_fully_activated)
+After=network.target zero-horizon.service zero-horizon-panel.service
+
+[Service]
+Type=simple
+User=$RUN_USER
+Group=$RUN_GROUP
+Environment=ZERO_HORIZON_CONFIG=$CONFIG
+Environment=ZH_PREFIX=$PREFIX
+Environment=ZH_DATA_DIR=$DATA_DIR
+Environment=ZH_RUN_DIR=$RUN_DIR
+Environment=ZH_T4_HOST=${HOST_IP:-127.0.0.1}
+Environment=ZH_PANEL_CERT=$PANEL_CERT
+Environment=ZH_PANEL_KEY=$PANEL_KEY
+ExecStart=$PREFIX/bin/zero-horizon-terminal-v4
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  install_file 0644 "$tmp_t4" "$SERVICE_DIR/zero-horizon-terminal-v4.service"
+  rm -f "$tmp_t4"
+  as_root systemctl daemon-reload
+  as_root systemctl enable zero-horizon-terminal-v4.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon-terminal-v4.service
+  as_root systemctl restart zero-horizon-terminal-v4.service
 else
   log "Skipping systemd (--no-systemd)."
   if ! { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
@@ -411,14 +485,15 @@ fi
 
 echo
 echo "Zero Horizon installed."
-echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,mini-horizon-app-install,mini-horizon-mcp,zero-horizon}"
+  echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,mini-horizon-app-install,mini-horizon-mcp,arcum-zh-host,zh-t4-worker,zero-horizon}"
 echo "  data dir:  $DATA_DIR"
 echo "  run dir:   $RUN_DIR"
 echo "  mode:      $MODE"
 if [ "$WITH_PANEL" -eq 1 ]; then
   echo "  web panel:         https://${HOST_IP:-<server-ip>}:$PANEL_PORT/"
-  echo "  terminal v4 user:  https://${HOST_IP:-<server-ip>}:$PANEL_PORT/apps/terminal-v4/user"
-  echo "  terminal v4 admin: https://${HOST_IP:-<server-ip>}:$PANEL_PORT/apps/terminal-v4/admin"
+  echo "  terminal v4 user:  https://${HOST_IP:-<server-ip>}:39444/"
+  echo "  terminal v4 admin: https://${HOST_IP:-<server-ip>}:39445/"
+  echo "  terminal v4 tokens: $DATA_DIR/terminal-v4/user.token and admin.token"
   echo "  panel admin token file: $PANEL_TOKEN"
 fi
 if [ -s "$RUN_DIR/status.json" ]; then

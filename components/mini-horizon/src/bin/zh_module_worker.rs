@@ -32,12 +32,34 @@ fn main() {
     if crash {
         std::process::abort();
     }
+    let cwd = env::current_dir().unwrap_or_else(|_| env::temp_dir());
+    let input_path = cwd.join("input");
+    if input_path.is_file() {
+        if let Some(helper) = t4_helper() {
+            let status = std::process::Command::new(helper).current_dir(&cwd).status();
+            match status {
+                Ok(code) if code.success() => std::process::exit(0),
+                _ => std::process::exit(1),
+            }
+        }
+    }
     if sleep_ms > 0 {
         thread::sleep(Duration::from_millis(sleep_ms));
     }
-    let cwd = env::current_dir().unwrap_or_else(|_| env::temp_dir());
     let body = format!("ok patch={patch}\n");
     let _ = fs::write(cwd.join("result"), body.as_bytes());
     let _ = fs::write(cwd.join("ready"), b"ready");
     std::process::exit(0);
+}
+
+fn t4_helper() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("zh-t4-worker");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }

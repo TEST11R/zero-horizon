@@ -827,6 +827,21 @@ impl HostRuntime {
             .map(|(_, manifest)| manifest)
             .ok_or(HostRuntimeError::Denied)?;
         let evidence = identity.client.as_str().as_bytes();
+        // Enrollment stores one primary capability/operation on the manifest.
+        // Bind against that enrolled requirement so additional granted actions
+        // (mkdir, PTY, sys) are not denied solely because they are not the
+        // first declared operation. Grant checks above still use the exact
+        // requested action, capability and operation.
+        let enrolled_capability = manifest
+            .requirements
+            .first()
+            .map(|requirement| requirement.capability.clone())
+            .unwrap_or_else(|| request.capability.clone());
+        let enrolled_operation = manifest
+            .requirements
+            .first()
+            .and_then(|requirement| requirement.operations.iter().next().cloned())
+            .unwrap_or_else(|| request.operation.clone());
         let binding = self
             .bindings
             .bind(
@@ -838,8 +853,8 @@ impl HostRuntime {
                     verifier: Some(&self.auth),
                 },
                 BindRequest {
-                    capability: &request.capability,
-                    operation: &request.operation,
+                    capability: &enrolled_capability,
+                    operation: &enrolled_operation,
                 },
                 Some(&self.auth),
             )
@@ -864,6 +879,8 @@ impl HostRuntime {
                 task_hint,
             )
             .map_err(|_| HostRuntimeError::Denied)?;
+        std::fs::write(launch.workdir.join("input"), input).map_err(|_| HostRuntimeError::Io)?;
+        let pty = input.windows(8).any(|w| w == b"pty.open");
         let args = ["--patch", &module_patch.to_string(), "--sleep-ms", "20"];
         let spawned = self
             .workloads
@@ -882,7 +899,7 @@ impl HostRuntime {
                 Some(&self.auth),
                 launch.executable.to_str().ok_or(HostRuntimeError::Denied)?,
                 &args,
-                Duration::from_secs(5),
+                Duration::from_secs(if pty { 120 } else { 5 }),
                 Some(&launch.workdir),
             )
             .map_err(|_| HostRuntimeError::Denied)?;
@@ -895,11 +912,19 @@ impl HostRuntime {
                 spawned: spawned.clone(),
             },
         );
-        let status = self.wait_task(identity, task_id)?;
+        let status = if pty {
+            self.wait_ready(identity, task_id, &launch.workdir)?
+        } else {
+            self.wait_task(identity, task_id)?
+        };
         let result = match status.exit {
             ExitState::Exited { code } => Some(code as u64),
             _ => None,
         };
+        let mut events = vec![format!("invoked:{action}:{task_id}")];
+        if let Ok(body) = std::fs::read_to_string(launch.workdir.join("result")) {
+            events.push(format!("zw-result:{body}"));
+        }
         let receipt = ReceiptSnap {
             tenant: identity.tenant.as_str().to_owned(),
             app: identity.client.as_str().to_owned(),
@@ -909,7 +934,7 @@ impl HostRuntime {
             action: action.to_owned(),
             module: module.map(str::to_owned),
             result,
-            events: vec![format!("invoked:{action}:{task_id}")],
+            events,
         };
         self.receipts.insert(
             (
@@ -1058,7 +1083,7 @@ impl HostRuntime {
             .ok_or(HostRuntimeError::UnknownTask)?
             .spawned
             .clone();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             let status = self
                 .workloads
@@ -1068,6 +1093,41 @@ impl HostRuntime {
                 return Ok(status);
             }
             if self.mode == OperatingMode::ZeroNative {
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = self.workloads.stop(identity, &spawned);
+                return Err(HostRuntimeError::Denied);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_ready(
+        &mut self,
+        identity: &VerifiedApp,
+        task_id: u64,
+        workdir: &Path,
+    ) -> Result<WorkloadStatus, HostRuntimeError> {
+        let spawned = self
+            .live
+            .get(&task_id)
+            .ok_or(HostRuntimeError::UnknownTask)?
+            .spawned
+            .clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if workdir.join("ready").is_file() {
+                return self
+                    .workloads
+                    .query(identity, &spawned)
+                    .map_err(|_| HostRuntimeError::Denied);
+            }
+            let status = self
+                .workloads
+                .query(identity, &spawned)
+                .map_err(|_| HostRuntimeError::Denied)?;
+            if status.exit != ExitState::Running {
                 return Ok(status);
             }
             if std::time::Instant::now() >= deadline {

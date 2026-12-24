@@ -1,0 +1,200 @@
+{
+  "version": 1,
+  "canonical_gate_count": 33,
+  "canonical_gates": [
+    "FIN-01",
+    "FIN-02",
+    "FIN-03",
+    "FIN-04",
+    "FIN-05",
+    "FIN-06",
+    "FIN-07",
+    "FIN-08",
+    "INV-01",
+    "INV-02",
+    "INV-03",
+    "MAP-01",
+    "MAP-02",
+    "MAP-03",
+    "MAP-04",
+    "MAP-05",
+    "MAP-06",
+    "MAP-07",
+    "MAP-08",
+    "MAP-09",
+    "MAP-10",
+    "MAP-11",
+    "MAP-12",
+    "MCP-01",
+    "MCP-02",
+    "MCP-03",
+    "MCP-04",
+    "MCP-05",
+    "MCP-06",
+    "MKT-01",
+    "MKT-02",
+    "MKT-03",
+    "MKT-04"
+  ],
+  "qualification": "development-only",
+  "milestones": [
+    {
+      "id": "V4-M00",
+      "name": "Build laboratory",
+      "status": "VERIFIED",
+      "exit_evidence": "Complete authenticated source and toolchain import; run Rust/Cargo version checks, offline locked build, unit tests and native smoke; retain logs.",
+      "canonical_gates": []
+    },
+    {
+      "id": "V4-M01",
+      "name": "Native SSDB storage and security",
+      "status": "OPEN",
+      "exit_evidence": "Scoped RACK routes, typed persistence, public/shared boundaries, native critical lifecycle, migration, recovery, load and limits.",
+      "canonical_gates": [
+        "MAP-01",
+        "MAP-02",
+        "MAP-03",
+        "MAP-04",
+        "MAP-09",
+        "MAP-10",
+        "MAP-11"
+      ]
+    },
+    {
+      "id": "V4-M02",
+      "name": "Ship authority and Universal Inventory",
+      "status": "OPEN",
+      "exit_evidence": "Account/Master/Pilot membership, enrollment fencing, read-only ceilings, typed inventory, groups, labels and layout; test cross-Ship isolation.",
+      "canonical_gates": [
+        "MAP-05",
+        "MAP-06",
+        "INV-01",
+        "INV-02",
+        "INV-03"
+      ]
+    },
+    {
+      "id": "V4-M03",
+      "name": "Connector and remote operations",
+      "status": "OPEN",
+      "exit_evidence": "Exact operation lease, PTY, files, package/service/container operations, scripts/deployments, cancellation, audit and actual separate processes.",
+      "canonical_gates": [
+        "MAP-07",
+        "MAP-08"
+      ]
+    },
+    {
+      "id": "V4-M04",
+      "name": "MCP and operating policy",
+      "status": "OPEN",
+      "exit_evidence": "Independent per-Ship delegation, common typed capabilities, READY/LOCKED/MAINTENANCE, rental binding, qualified custody and native/remote tests.",
+      "canonical_gates": [
+        "MCP-01",
+        "MCP-02",
+        "MCP-03",
+        "MCP-04",
+        "MCP-05",
+        "MCP-06"
+      ]
+    },
+    {
+      "id": "V4-M05",
+      "name": "Marketplace and provider integrity",
+      "status": "OPEN",
+      "exit_evidence": "Provider Ship ownership, offers/quotes, spending, durable orders and capacity reservations, independently verified allocations, expiry/reclaim.",
+      "canonical_gates": [
+        "MKT-01",
+        "MKT-02",
+        "MKT-04",
+        "FIN-01",
+        "FIN-02",
+        "FIN-03"
+      ]
+    },
+    {
+      "id": "V4-M06",
+      "name": "Metering, anti-cheat and finance",
+      "status": "OPEN",
+      "exit_evidence": "Verified service intervals, immutable terms, independent review, balanced append-only ledger, credits, processor sandbox and settlement reconciliation.",
+      "canonical_gates": [
+        "MKT-03",
+        "FIN-04",
+        "FIN-05",
+        "FIN-06",
+        "FIN-07"
+      ]
+    },
+    {
+      "id": "V4-M07",
+      "name": "Bridge and Administration integration",
+      "status": "OPEN",
+      "exit_evidence": "Actual authenticated UI, all nine admin modules, scoped views, accessibility, module workers, APIs and operational end-to-end tests; no blanket platform rights.",
+      "canonical_gates": []
+    },
+    {
+      "id": "V4-M08",
+      "name": "One-click installer and lifecycle",
+      "status": "OPEN",
+      "exit_evidence": "Real reproducible signed bundle, private services and native enrollment, health, backup/restore, upgrade, rollback, uninstall safety; fresh installation test.",
+      "canonical_gates": []
+    },
+    {
+      "id": "V4-M09",
+      "name": "Final qualification and release decision",
+      "status": "OPEN",
+      "exit_evidence": "All inherited gates plus M00-M08 evidence, supported Ubuntu 24/26 execution, cross-process/host failure/load tests, documented security and release review.",
+      "canonical_gates": [
+        "MAP-12",
+        "FIN-08"
+      ]
+    }
+  ],
+  "native_gates_verified_v4": 1,
+  "synthetic_tests_passed": 53,
+  "production": false,
+  "native_evidence": {
+    "ubuntu": "24.04",
+    "baseline_workspace_passed": 107,
+    "mapper_live_passed": 1,
+    "legacy_store_live_exit": 101,
+    "ship_store_unit_passed": 9,
+    "ship_membership_live_passed": 1,
+    "source_blobs_matched": 186,
+    "engine_build_input_blobs_matched": 187,
+    "runtime_wired": false,
+    "full_pipeline_qualified": false,
+    "v4_010_workspace_passed": 108,
+    "v4_010_actual_bins_built": 6,
+    "v4_010_signed_stage_verified": true,
+    "v4_010_staged_mapper_passed": 2,
+    "legacy_control_live_passed": 1,
+    "legacy_control_live_failed": 2,
+    "legacy_mcp_live_passed": 1,
+    "legacy_connector_live_passed": 1,
+    "ubuntu_26_04": {
+      "runtime_blobs_matched": 60,
+      "engine_build_input_blobs_matched": 187,
+      "v4_010_focused_unit_passed": 49,
+      "v4_010_mapper_and_membership_passed": 2,
+      "legacy_store_first_exit": 101,
+      "legacy_store_short_socket_qualified": false
+    }
+  },
+  "verified_native_gate_ids": [
+    "MAP-01"
+  ],
+  "ship_membership_writer": {
+    "source": "crates/arcum-store/src/ship_authority.rs",
+    "master_only": true,
+    "pilot_add_revoke": true,
+    "master_transfer": false,
+    "same_table_atomic_changes": 3,
+    "local_intent_reconciliation": true,
+    "canonical_audit_projection": false,
+    "runtime_wired": false,
+    "ubuntu_24_04_store_unit_passed": 10,
+    "ubuntu_24_04_live_rerun_passed": 1,
+    "first_concurrent_live_exit": 101,
+    "cross_process_qualified": false
+  }
+}

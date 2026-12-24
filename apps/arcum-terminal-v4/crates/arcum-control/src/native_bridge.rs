@@ -1,0 +1,1591 @@
+//! Native Bridge read routes. Deliberately separate from the legacy router:
+//! mount only behind qualified account-authentication middleware. Account
+//! identity is an in-process extension, never a header or query parameter.
+use arcum_domain::{
+    common_authority::{Issuer, Target},
+    execution_authority::{operation_digest, Capability},
+    inventory::{InventoryResource, RelationRule, ResourceRelation, ResourceType},
+    ship::{ShipContext, ShipRole},
+    typed_read::{ReadRequest, ReadTool, MAX_FILE_CREATE},
+};
+use arcum_store::{
+    commercial::ship::ShipCommercial,
+    ship_authority::{
+        leases::{outcome_signing_bytes, JobSummary, OutcomeEvidence, Phase},
+        runtime_registry::{Catalog, ShipRuntimeRegistry},
+        workspace::Workspace,
+    },
+    StoreError,
+};
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+/// Construct only after independent account identity verification. The
+/// legacy tenant bearer must not be converted into this extension.
+#[derive(Clone, Copy)]
+pub struct VerifiedAccount {
+    user: Uuid,
+    expires: u64,
+    session_pin: Option<[u8; 32]>,
+}
+impl VerifiedAccount {
+    pub(crate) fn with_session_pin(mut self, pin: [u8; 32]) -> Self {
+        self.session_pin = Some(pin);
+        self
+    }
+    pub(crate) fn user(&self) -> Uuid {
+        self.user
+    }
+    pub(crate) fn expires(&self) -> u64 {
+        self.expires
+    }
+    pub fn from_authenticated_account(user: Uuid, expires: u64) -> Option<Self> {
+        if user.is_nil() || expires == 0 {
+            None
+        } else {
+            Some(Self {
+                user,
+                expires,
+                session_pin: None,
+            })
+        }
+    }
+}
+pub struct BridgeCatalog {
+    pub types: HashSet<ResourceType>,
+    pub relations: HashSet<RelationRule>,
+    pub tools: Vec<ReadTool>,
+    pub issuers: Vec<Issuer>,
+}
+struct FileAccess {
+    runtime: arcum_infra::Compatibility<Arc<dyn crate::native_files::FileRuntime>>,
+    origin: String,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+const FILE_OPERATION_SLOTS: usize = 4;
+
+pub struct NativeBridge {
+    registry: ShipRuntimeRegistry,
+    catalog: BridgeCatalog,
+    commercial: Option<ShipCommercial>,
+    observations: Option<Arc<crate::native_observation::Hub>>,
+    files: Option<FileAccess>,
+    terminals: Option<Arc<TerminalAccess>>,
+    install_tokens: Option<(
+        arcum_store::ship_authority::enrollment::ShipEnrollmentStore,
+        String,
+    )>,
+}
+impl NativeBridge {
+    pub fn new(registry: ShipRuntimeRegistry, catalog: BridgeCatalog) -> Self {
+        Self {
+            registry,
+            catalog,
+            commercial: None,
+            observations: None,
+            files: None,
+            terminals: None,
+            install_tokens: None,
+        }
+    }
+    pub fn with_commercial(mut self, commercial: ShipCommercial) -> Self {
+        self.commercial = Some(commercial);
+        self
+    }
+    pub(crate) fn with_observations(
+        mut self,
+        hub: Option<Arc<crate::native_observation::Hub>>,
+    ) -> Self {
+        self.observations = hub;
+        self
+    }
+    pub(crate) fn with_install_tokens(
+        mut self,
+        store: arcum_store::ship_authority::enrollment::ShipEnrollmentStore,
+        origin: String,
+    ) -> Self {
+        self.install_tokens = Some((store, origin));
+        self
+    }
+    /// Mount only a separately provisioned FileRuntime at this listener's
+    /// configured HTTPS origin. Enrollment issuance is separate authority.
+    pub fn with_file_runtime(
+        mut self,
+        runtime: Arc<dyn crate::native_files::FileRuntime>,
+        origin: String,
+    ) -> std::io::Result<Self> {
+        if !crate::native_runtime::valid_origin(&origin) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let runtime = arcum_infra::Compatibility::select(
+            arcum_infra::RuntimePath::V4Compatibility,
+            arcum_infra::v1::VERSION,
+            runtime,
+        )
+        .map_err(|_| std::io::ErrorKind::Unsupported)?;
+        self.files = Some(FileAccess {
+            runtime,
+            origin,
+            slots: Arc::new(tokio::sync::Semaphore::new(FILE_OPERATION_SLOTS)),
+        });
+        Ok(self)
+    }
+    pub fn with_terminal_runtime(
+        mut self,
+        runtime: Arc<dyn crate::native_terminal::TerminalRuntime>,
+        origin: String,
+    ) -> std::io::Result<Self> {
+        if !crate::native_runtime::valid_origin(&origin) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.terminals = Some(Arc::new(TerminalAccess {
+            runtime,
+            origin,
+            registry: self.registry.clone(),
+            slots: Arc::new(tokio::sync::Semaphore::new(TERMINAL_SLOTS)),
+            sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }));
+        Ok(self)
+    }
+    fn catalog(&self) -> Catalog<'_> {
+        Catalog {
+            types: &self.catalog.types,
+            relations: &self.catalog.relations,
+            tools: &self.catalog.tools,
+            issuers: &self.catalog.issuers,
+        }
+    }
+    /// No legacy fallback. Missing verified account extension fails closed.
+    pub fn router(self) -> Router {
+        Router::new()
+            .route("/v4/bridge", get(bridge_page))
+            .route("/v4/console-assets/{name}", get(terminal_asset))
+            .route(
+                "/v4/ship/console/open",
+                post(terminal_open).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/v4/ship/console/exchange",
+                post(terminal_exchange).layer(axum::extract::DefaultBodyLimit::max(65536)),
+            )
+            .route(
+                "/v4/ship/console/close",
+                post(terminal_close).layer(axum::extract::DefaultBodyLimit::max(512)),
+            )
+            .route("/v4/bridge.js", get(bridge_script))
+            .route("/v4/bridge.css", get(bridge_style))
+            .route("/v4/server-files.js", get(file_script))
+            .route(
+                "/v4/ship/files",
+                post(files).layer(axum::extract::DefaultBodyLimit::max(16384)),
+            )
+            .route(
+                "/v4/ship/files/copy",
+                post(copy_file).layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/v4/ship/files/move",
+                post(move_resource_file).layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+            .route("/v4/ship/bootstrap", get(bootstrap))
+            .route("/v4/ship/grants", get(grants))
+            .route(
+                "/v4/ship/install-token",
+                post(install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route("/v4/ship/jobs", get(jobs))
+            .route("/v4/ship", get(ship))
+            .route("/v4/ship/inventory", get(inventory))
+            .route("/v4/ship/workspace", get(workspace))
+            .route("/v4/terminal/orders", get(orders))
+            .with_state(Arc::new(self))
+    }
+}
+#[derive(Serialize)]
+struct ShipView {
+    ship: Uuid,
+    role: ShipRole,
+    mode: &'static str,
+    membership_revision: u64,
+    policy_revision: u64,
+}
+#[derive(Serialize)]
+struct InventoryView {
+    ship: Uuid,
+    fence: u64,
+    resources: Vec<InventoryResource>,
+    relations: Vec<ResourceRelation>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryQuery {
+    grant: Uuid,
+}
+fn now() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|x| x.as_secs())
+}
+fn account(extension: Option<Extension<VerifiedAccount>>) -> Result<VerifiedAccount, StatusCode> {
+    let Extension(a) = extension.ok_or(StatusCode::UNAUTHORIZED)?;
+    if now().is_none_or(|n| n >= a.expires) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(a)
+}
+fn status(e: StoreError) -> StatusCode {
+    match e {
+        StoreError::Missing | StoreError::Denied => StatusCode::FORBIDDEN,
+        StoreError::Conflict => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+fn private<T: Serialize>(data: T) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(data)).into_response()
+}
+async fn ship(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let (ctx, mode) = state
+            .registry
+            .member_operating_mode(a.user)
+            .map_err(status)?;
+        if now().is_none_or(|n| n >= a.expires) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(ShipView {
+            ship: ctx.ship_id(),
+            role: ctx.role(),
+            mode,
+            membership_revision: ctx.membership_revision(),
+            policy_revision: ctx.policy_revision(),
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+async fn inventory(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    Query(q): Query<InventoryQuery>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    if q.grant.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let (resources, relations, fence, ship) = state
+            .registry
+            .visible_inventory_for_member(a.user, &state.catalog(), q.grant, n)
+            .map_err(status)?;
+        if now().is_none_or(|n| n >= a.expires) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(InventoryView {
+            ship,
+            fence,
+            resources,
+            relations,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+
+#[derive(Serialize)]
+struct GrantView {
+    id: Uuid,
+    target: Target,
+    capability: Capability,
+    expires: u64,
+}
+#[derive(Serialize)]
+struct GrantsView {
+    ship: Uuid,
+    fence: u64,
+    grants: Vec<GrantView>,
+}
+#[derive(Serialize)]
+struct JobsView {
+    ship: Uuid,
+    fence: u64,
+    jobs: Vec<JobSummary>,
+}
+#[derive(Serialize)]
+struct BootstrapView {
+    #[serde(flatten)]
+    ship: ShipView,
+    fence: u64,
+    grants: Vec<GrantView>,
+}
+async fn bootstrap(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let started = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if started >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let (ctx, mode, grants, fence) = state
+            .registry
+            .member_bootstrap(a.user, started)
+            .map_err(status)?;
+        let ended = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if ended >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(BootstrapView {
+            ship: ShipView {
+                ship: ctx.ship_id(),
+                role: ctx.role(),
+                mode,
+                membership_revision: ctx.membership_revision(),
+                policy_revision: ctx.policy_revision(),
+            },
+            fence,
+            grants: grants
+                .into_iter()
+                .filter(|g| ended < g.expires)
+                .map(|g| GrantView {
+                    id: g.id,
+                    target: g.target,
+                    capability: g.capability,
+                    expires: g.expires,
+                })
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+async fn grants(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let (grants, fence, ship) = state
+            .registry
+            .access_store()
+            .own_grants_for_member(a.user, n)
+            .map_err(status)?;
+        let ended = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if ended >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let grants = grants
+            .into_iter()
+            .filter(|g| ended < g.expires)
+            .map(|g| GrantView {
+                id: g.id,
+                target: g.target,
+                capability: g.capability,
+                expires: g.expires,
+            })
+            .collect();
+        Ok::<_, StatusCode>(GrantsView {
+            ship,
+            fence,
+            grants,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+async fn jobs(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        let (jobs, fence) = state
+            .registry
+            .lease_store()
+            .own_jobs(&ctx)
+            .map_err(status)?;
+        if now().is_none_or(|n| n >= a.expires) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(JobsView {
+            ship: ctx.ship_id(),
+            fence,
+            jobs,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+fn asset(content_type: &'static str, body: &'static str) -> Response {
+    ([(header::CONTENT_TYPE,content_type),
+        (header::CACHE_CONTROL,"private, no-store"),
+        (header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
+        (header::X_CONTENT_TYPE_OPTIONS,"nosniff"),
+        (header::REFERRER_POLICY,"same-origin")],body).into_response()
+}
+async fn bridge_page(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
+    account(auth)?;
+    Ok(asset(
+        "text/html; charset=utf-8",
+        include_str!("native_bridge_assets/bridge.html"),
+    ))
+}
+async fn bridge_script(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
+    account(auth)?;
+    Ok(asset(
+        "text/javascript; charset=utf-8",
+        include_str!("native_bridge_assets/bridge.js"),
+    ))
+}
+async fn bridge_style(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
+    account(auth)?;
+    Ok(asset(
+        "text/css; charset=utf-8",
+        include_str!("native_bridge_assets/bridge.css"),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceQuery {
+    grant: Uuid,
+    resource: Uuid,
+}
+async fn workspace(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    Query(q): Query<WorkspaceQuery>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    if q.grant.is_nil() || q.resource.is_nil() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let v = state
+            .registry
+            .workspace_for_member(a.user, &state.catalog(), q.grant, q.resource, n)
+            .map_err(status)?;
+        let ended = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if ended >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if ended >= v.visibility_expires
+            || v.tools
+                .iter()
+                .any(|t| t.valid_until.is_some_and(|e| ended >= e))
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let observation = state.observations.as_ref().and_then(|hub| {
+            use arcum_infra::v1::{DeviceScope, Telemetry};
+            let server = v.server.as_ref()?;
+            let scope = DeviceScope {
+                ship: v.resource.ship_id.as_u128().try_into().ok()?,
+                resource: v.resource.id.as_u128().try_into().ok()?,
+                device: server.connector?.as_u128().try_into().ok()?,
+                generation: server.generation?.try_into().ok()?,
+            };
+            hub.telemetry_at(ended).latest_sample(scope).ok().flatten()
+        });
+        #[derive(Serialize)]
+        struct View {
+            #[serde(flatten)]
+            workspace: arcum_store::ship_authority::workspace::Workspace,
+            observation: Option<crate::native_observation::Sample>,
+            file_manager: bool,
+            terminal_ready: bool,
+        }
+        let file_manager = state
+            .files
+            .as_ref()
+            .is_some_and(|files| files.runtime.provider().available(&v.resource))
+            && v.tools.iter().any(|t| {
+                crate::native_files::is_file_operation(t.operation)
+                    && matches!(
+                        t.availability,
+                        arcum_store::ship_authority::workspace::Availability::Candidate
+                    )
+            });
+        let terminal_ready = state
+            .terminals
+            .as_ref()
+            .is_some_and(|t| t.runtime.available(&v.resource))
+            && v.tools.iter().any(|t| {
+                t.operation == arcum_domain::typed_read::OperationKind::TerminalOpen
+                    && matches!(
+                        t.availability,
+                        arcum_store::ship_authority::workspace::Availability::Candidate
+                    )
+            });
+        Ok::<_, StatusCode>(View {
+            file_manager,
+            terminal_ready,
+            workspace: v,
+            observation,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+
+#[derive(Serialize)]
+struct OrdersView {
+    ship: Uuid,
+    orders: Vec<arcum_store::commercial::ship::orders::OrderSummary>,
+}
+async fn orders(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let c = state
+            .commercial
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        let orders = c.own_orders(&ctx).map_err(status)?;
+        // Revalidate membership after crossing the distinct commercial RACK.
+        if state.registry.select_member(a.user).map_err(status)? != ctx {
+            return Err(StatusCode::CONFLICT);
+        }
+        if now().is_none_or(|n| n >= a.expires) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(OrdersView {
+            ship: ctx.ship_id(),
+            orders,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallTokenRequest {
+    resource: Option<Uuid>,
+    read: bool,
+    write: bool,
+    expires_at: u64,
+}
+async fn install_token(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<InstallTokenRequest>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let (store, origin) = s
+        .install_tokens
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
+        || origins.next().is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let store = store.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let ctx = s.registry.select_member(a.user).map_err(status)?;
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let token = store
+            .issue_install(&ctx, q.resource, q.read, q.write, q.expires_at, n)
+            .map_err(status)?;
+        Ok::<_, StatusCode>(serde_json::json!({"token":token,"expires_at":q.expires_at}))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+
+async fn file_script(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
+    account(auth)?;
+    Ok(asset(
+        "text/javascript; charset=utf-8",
+        include_str!("native_bridge_assets/server-files.js"),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileBody {
+    resource: Uuid,
+    visibility: Uuid,
+    tool: Uuid,
+    grant: Uuid,
+    operation: arcum_domain::typed_read::ReadRequest,
+    #[serde(default)]
+    payload: Vec<u8>,
+}
+fn same_file_origin(headers: &HeaderMap, expected: &str) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    origins
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|got| crate::native_runtime::origin_allowed(got, expected))
+        && origins.next().is_none()
+}
+
+fn file_device(
+    workspace: &arcum_store::ship_authority::workspace::Workspace,
+) -> Option<(Uuid, u64)> {
+    let server = workspace.server.as_ref()?;
+    Some((server.connector?, server.generation?))
+}
+
+fn file_tool_version(
+    workspace: &arcum_store::ship_authority::workspace::Workspace,
+    request: &FileBody,
+    checked: u64,
+) -> Option<u64> {
+    use arcum_store::ship_authority::workspace::Availability;
+    if checked >= workspace.visibility_expires
+        || workspace
+            .server
+            .as_ref()
+            .and_then(|server| server.expires_at)
+            .is_some_and(|expires| checked >= expires)
+    {
+        return None;
+    }
+    workspace.tools.iter().find_map(|tool| {
+        (tool.id == request.tool
+            && tool.operation == request.operation.kind()
+            && tool.grants.contains(&request.grant)
+            && matches!(tool.availability, Availability::Candidate)
+            && tool.valid_until.is_some_and(|expires| checked < expires))
+        .then_some(tool.version)
+    })
+}
+
+struct FileAuthorization {
+    context: ShipContext,
+    workspace: Workspace,
+    device: (Uuid, u64),
+    tool_version: u64,
+}
+
+fn authorize_file(
+    bridge: &NativeBridge,
+    account: VerifiedAccount,
+    request: &FileBody,
+    unavailable: StatusCode,
+) -> Result<FileAuthorization, StatusCode> {
+    let started = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if started >= account.expires {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (context, workspace) = bridge
+        .registry
+        .workspace_with_member(
+            account.user,
+            &bridge.catalog(),
+            request.visibility,
+            request.resource,
+            started,
+        )
+        .map_err(status)?;
+    let checked = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if checked >= account.expires {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let tool_version = file_tool_version(&workspace, request, checked).ok_or(unavailable)?;
+    let device = file_device(&workspace).ok_or(unavailable)?;
+    Ok(FileAuthorization {
+        context,
+        workspace,
+        device,
+        tool_version,
+    })
+}
+
+impl FileAuthorization {
+    fn matches(&self, other: &Self) -> bool {
+        self.context == other.context
+            && self.workspace.resource == other.workspace.resource
+            && self.device == other.device
+            && self.tool_version == other.tool_version
+    }
+}
+
+fn run_file(
+    bridge: &NativeBridge,
+    account: VerifiedAccount,
+    request: &FileBody,
+    before: &FileAuthorization,
+) -> Result<crate::native_files::CompletedFile, StatusCode> {
+    let runtime = bridge
+        .files
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let output = crate::native_files::execute_with_job(
+        runtime.runtime.provider().as_ref(),
+        &bridge.registry,
+        &bridge.catalog(),
+        &before.context,
+        crate::native_files::Request {
+            resource: &before.workspace.resource,
+            tool: request.tool,
+            grant: request.grant,
+            operation: &request.operation,
+            payload: &request.payload,
+            account_expires: account.expires,
+            visibility_expires: before.workspace.visibility_expires,
+        },
+    )
+    .map_err(|error| match error {
+        crate::native_delivery::DeliveryError::Claim(error) => status(error),
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    // A completed native operation does not authorize disclosure by itself.
+    let after = authorize_file(bridge, account, request, StatusCode::CONFLICT)?;
+    if !before.matches(&after) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(output)
+}
+
+fn admit_file_worker(
+    bridge: &NativeBridge,
+    headers: &HeaderMap,
+) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
+    let mount = bridge
+        .files
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !same_file_origin(headers, &mount.origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Arc::clone(&mount.slots)
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+async fn files(
+    State(bridge): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(request): Json<FileBody>,
+) -> Result<Response, StatusCode> {
+    let account = account(auth)?;
+    let permit = admit_file_worker(&bridge, &headers)?;
+    let completed = tokio::task::spawn_blocking(move || {
+        // Keep the slot until native processing ends, even if HTTP disconnects.
+        let _permit = permit;
+        let before = authorize_file(&bridge, account, &request, StatusCode::FORBIDDEN)?;
+        run_file(&bridge, account, &request, &before)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(serde_json::json!({"bytes":completed.bytes})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyFileBody {
+    source: CopyEndpoint,
+    destination: CopyEndpoint,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyEndpoint {
+    resource: Uuid,
+    visibility: Uuid,
+    tool: Uuid,
+    grant: Uuid,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileGrant {
+    tool: Uuid,
+    grant: Uuid,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveFileBody {
+    source: CopyEndpoint,
+    destination: CopyEndpoint,
+    stat: FileGrant,
+    remove: FileGrant,
+}
+
+#[derive(Deserialize)]
+struct MoveSourceStat {
+    identity: [u8; 32],
+    size_bytes: u64,
+}
+
+impl CopyEndpoint {
+    fn request(&self, operation: ReadRequest, payload: Vec<u8>) -> FileBody {
+        FileBody {
+            resource: self.resource,
+            visibility: self.visibility,
+            tool: self.tool,
+            grant: self.grant,
+            operation,
+            payload,
+        }
+    }
+
+    fn request_with_grant(&self, grant: FileGrant, operation: ReadRequest) -> FileBody {
+        let mut request = self.request(operation, Vec::new());
+        request.tool = grant.tool;
+        request.grant = grant.grant;
+        request
+    }
+}
+
+async fn copy_file(
+    State(bridge): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(request): Json<CopyFileBody>,
+) -> Result<Response, StatusCode> {
+    transfer_file(bridge, account(auth)?, headers, request, None).await
+}
+
+async fn move_resource_file(
+    State(bridge): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(request): Json<MoveFileBody>,
+) -> Result<Response, StatusCode> {
+    transfer_file(
+        bridge,
+        account(auth)?,
+        headers,
+        CopyFileBody {
+            source: request.source,
+            destination: request.destination,
+        },
+        Some((request.stat, request.remove)),
+    )
+    .await
+}
+
+// Separate the destination recheck from source dispatch so a failed
+// recheck cannot accidentally become an unconfirmed removal attempt.
+fn remove_after_destination_recheck<T>(
+    recheck: impl FnOnce() -> Result<(), StatusCode>,
+    remove: impl FnOnce() -> Option<T>,
+) -> Result<Option<T>, StatusCode> {
+    recheck()?;
+    Ok(remove())
+}
+
+#[cfg(test)]
+#[test]
+fn move_removal_requires_fresh_destination_before_dispatch() {
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::CONFLICT,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        assert_eq!(
+            remove_after_destination_recheck(
+                || Err(status),
+                || -> Option<()> { panic!("source removal dispatched after destination denial") }
+            ),
+            Err(status)
+        );
+    }
+    let checked = std::cell::Cell::new(false);
+    assert_eq!(
+        remove_after_destination_recheck(
+            || {
+                checked.set(true);
+                Ok(())
+            },
+            || {
+                assert!(checked.get());
+                Some(7)
+            },
+        ),
+        Ok(Some(7))
+    );
+    assert_eq!(
+        remove_after_destination_recheck(|| Ok(()), || None::<()>),
+        Ok(None)
+    );
+}
+
+async fn transfer_file(
+    bridge: Arc<NativeBridge>,
+    account: VerifiedAccount,
+    headers: HeaderMap,
+    request: CopyFileBody,
+    move_grants: Option<(FileGrant, FileGrant)>,
+) -> Result<Response, StatusCode> {
+    let permit = admit_file_worker(&bridge, &headers)?;
+    if request.source.resource == request.destination.resource {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let response = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let source = request.source.request(
+            ReadRequest::FileRead {
+                path: request.source.path.clone(),
+                offset: 0,
+                length: MAX_FILE_CREATE + 1,
+            },
+            Vec::new(),
+        );
+        let create = |payload: Vec<u8>| {
+            request.destination.request(
+                ReadRequest::FileCreate {
+                    path: request.destination.path.clone(),
+                    length: payload.len() as u32,
+                    content_digest: operation_digest(&payload),
+                },
+                payload,
+            )
+        };
+        let empty = create(Vec::new());
+        for request in [&source, &empty] {
+            request
+                .operation
+                .validate_payload(&request.payload)
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+        }
+        let destination_before = authorize_file(&bridge, account, &empty, StatusCode::FORBIDDEN)?;
+        let source_before = authorize_file(&bridge, account, &source, StatusCode::FORBIDDEN)?;
+        if source_before.context != destination_before.context {
+            return Err(StatusCode::CONFLICT);
+        }
+
+        let removal = if let Some((stat_grant, remove_grant)) = move_grants {
+            let stat = request.source.request_with_grant(
+                stat_grant,
+                ReadRequest::FileStat {
+                    path: request.source.path.clone(),
+                },
+            );
+            let stat_before = authorize_file(&bridge, account, &stat, StatusCode::FORBIDDEN)?;
+            if stat_before.context != source_before.context
+                || stat_before.device != source_before.device
+                || stat_before.workspace.resource != source_before.workspace.resource
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            let stat = run_file(&bridge, account, &stat, &stat_before)?;
+            let snapshot: MoveSourceStat =
+                serde_json::from_slice(&stat.bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if snapshot.identity == [0; 32] {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            if snapshot.size_bytes > u64::from(MAX_FILE_CREATE) {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            let remove = request.source.request_with_grant(
+                remove_grant,
+                ReadRequest::FileRemove {
+                    path: request.source.path.clone(),
+                    expected_digest: operation_digest(&[]),
+                    expected_identity: Some(snapshot.identity),
+                },
+            );
+            let remove_before = authorize_file(&bridge, account, &remove, StatusCode::FORBIDDEN)?;
+            if remove_before.context != source_before.context
+                || remove_before.device != source_before.device
+                || remove_before.workspace.resource != source_before.workspace.resource
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            Some((remove, remove_before, snapshot))
+        } else {
+            None
+        };
+
+        let read = run_file(&bridge, account, &source, &source_before)?;
+        if read.bytes.len() > MAX_FILE_CREATE as usize {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        if removal
+            .as_ref()
+            .is_some_and(|(_, _, snapshot)| snapshot.size_bytes != read.bytes.len() as u64)
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let destination = create(read.bytes);
+        let destination_current =
+            authorize_file(&bridge, account, &destination, StatusCode::FORBIDDEN)?;
+        if !destination_before.matches(&destination_current) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let written = run_file(&bridge, account, &destination, &destination_current)?;
+        let mut response = serde_json::json!({
+            "copied_bytes": destination.payload.len(),
+            "source_job": read.job,
+            "destination_job": written.job,
+        });
+        if let Some((mut removal, original, snapshot)) = removal {
+            removal.operation = ReadRequest::FileRemove {
+                path: request.source.path,
+                expected_digest: operation_digest(&destination.payload),
+                expected_identity: Some(snapshot.identity),
+            };
+            let current = authorize_file(&bridge, account, &removal, StatusCode::FORBIDDEN);
+            let removed = match current {
+                Ok(current) if original.matches(&current) => {
+                    // Source authorization may have taken long enough for the
+                    // destination binding or grant to change. Refuse removal
+                    // before dispatch if that authority no longer matches.
+                    remove_after_destination_recheck(
+                        || {
+                            let guard = authorize_file(
+                                &bridge,
+                                account,
+                                &destination,
+                                StatusCode::CONFLICT,
+                            )?;
+                            if !destination_current.matches(&guard) {
+                                return Err(StatusCode::CONFLICT);
+                            }
+                            Ok(())
+                        },
+                        || run_file(&bridge, account, &removal, &current).ok(),
+                    )?
+                }
+                _ => None,
+            };
+            let destination_after =
+                authorize_file(&bridge, account, &destination, StatusCode::CONFLICT)?;
+            if !destination_current.matches(&destination_after) {
+                return Err(StatusCode::CONFLICT);
+            }
+            response["source_removal"] = serde_json::json!(if removed.is_some() {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            });
+            if let Some(completed) = removed {
+                response["removal_job"] = serde_json::json!(completed.job);
+            }
+        }
+        Ok::<_, StatusCode>(response)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(response))
+}
+
+#[cfg(test)]
+#[test]
+fn file_runtime_origin_is_exact_and_single() {
+    use axum::http::HeaderValue;
+    let expected = "https://lab.example:8443";
+    assert!(crate::native_runtime::valid_origin(expected));
+    let mut hs = HeaderMap::new();
+    assert!(!same_file_origin(&hs, expected));
+    hs.insert(header::ORIGIN, HeaderValue::from_static("null"));
+    assert!(!same_file_origin(&hs, expected));
+    hs.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://other.example:8443"),
+    );
+    assert!(!same_file_origin(&hs, expected));
+    hs.insert(
+        header::ORIGIN,
+        HeaderValue::from_static("https://lab.example:8443"),
+    );
+    assert!(same_file_origin(&hs, expected));
+    hs.append(
+        header::ORIGIN,
+        HeaderValue::from_static("https://lab.example:8443"),
+    );
+    assert!(!same_file_origin(&hs, expected));
+}
+
+#[cfg(test)]
+#[test]
+fn file_output_requires_current_exact_tool_and_device() {
+    use arcum_domain::{
+        execution_authority::Capability,
+        inventory::{InventoryResource, ResourceType},
+        typed_read::{ReadKind, ReadRequest},
+    };
+    use arcum_store::ship_authority::{
+        server::ServerView,
+        workspace::{Availability, ToolView, Workspace},
+    };
+
+    let mut request = FileBody {
+        resource: Uuid::new_v4(),
+        visibility: Uuid::new_v4(),
+        tool: Uuid::new_v4(),
+        grant: Uuid::new_v4(),
+        operation: ReadRequest::DirectoryList {
+            path: None,
+            max_entries: 8,
+        },
+        payload: Vec::new(),
+    };
+    let connector = Uuid::new_v4();
+    let mut view = Workspace {
+        resource: InventoryResource {
+            id: request.resource,
+            ship_id: Uuid::new_v4(),
+            resource_type: ResourceType {
+                id: "server".into(),
+                version: 1,
+            },
+            name: "fixture".into(),
+            revision: 1,
+        },
+        fence: 4,
+        origin: "brought_in",
+        mode: "ready",
+        visibility_expires: 200,
+        tools: vec![ToolView {
+            id: request.tool,
+            version: 2,
+            operation: ReadKind::DirectoryList,
+            capability: Capability::FilesRead,
+            grants: vec![request.grant],
+            availability: Availability::Candidate,
+            valid_until: Some(190),
+        }],
+        server: Some(ServerView {
+            enrollment: "enrolled",
+            binding: "bound",
+            generation: Some(7),
+            connector: Some(connector),
+            expires_at: Some(210),
+            capabilities: Vec::new(),
+            details: None,
+            signal: "fixture",
+        }),
+    };
+    assert_eq!(file_device(&view), Some((connector, 7)));
+    assert_eq!(file_tool_version(&view, &request, 189), Some(2));
+    assert_eq!(file_tool_version(&view, &request, 190), None);
+    request.operation = ReadRequest::FileStat {
+        path: "fixture".into(),
+    };
+    assert_eq!(file_tool_version(&view, &request, 189), None);
+    request.operation = ReadRequest::DirectoryList {
+        path: None,
+        max_entries: 8,
+    };
+    view.server.as_mut().unwrap().expires_at = Some(189);
+    assert_eq!(file_tool_version(&view, &request, 189), None);
+    view.server.as_mut().unwrap().connector = Some(Uuid::new_v4());
+    assert_ne!(file_device(&view), Some((connector, 7)));
+}
+
+// Bounded browser sessions; only trusted runtime composition can mount them.
+const TERMINAL_SLOTS: usize = 8;
+struct TerminalEntry {
+    owner: Uuid,
+    account_expires: u64,
+    session_pin: [u8; 32],
+    expires: u64,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    session: std::sync::Mutex<crate::native_terminal::Session>,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+struct TerminalAccess {
+    runtime: Arc<dyn crate::native_terminal::TerminalRuntime>,
+    origin: String,
+    registry: ShipRuntimeRegistry,
+    slots: Arc<tokio::sync::Semaphore>,
+    sessions: std::sync::Mutex<std::collections::HashMap<Uuid, Arc<TerminalEntry>>>,
+}
+impl TerminalAccess {
+    fn remove(&self, id: Uuid) {
+        let entry = if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(&id)
+        } else {
+            None
+        };
+        if let Some(entry) = entry {
+            entry
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.confirm_closed(&entry);
+        }
+    }
+
+    fn confirm_closed(&self, entry: &TerminalEntry) {
+        let Ok(session) = entry.session.lock() else {
+            return;
+        };
+        let open = session.signed_open().clone();
+        let ctx = session.context().clone();
+        drop(session);
+        let store = self.registry.lease_store();
+        let Ok((job, fence)) = store.inspect(&ctx, open.dispatch.lease.binding.job, false) else {
+            return;
+        };
+        if !matches!(job.phase, Phase::DispatchClaimed | Phase::CancelRequested) {
+            return;
+        }
+        let Some(now) = now() else {
+            return;
+        };
+        let digest = arcum_domain::execution_authority::operation_digest(b"terminal-closed");
+        let evidence = OutcomeEvidence {
+            ship: job.lease.binding.ship,
+            job: job.lease.binding.job,
+            nonce: job.lease.nonce,
+            connector: job.lease.binding.connector,
+            generation: job.lease.binding.connector_generation,
+            job_revision: job.revision,
+            operation_digest: job.lease.binding.operation_digest,
+            phase: Phase::Succeeded,
+            observed_at: now,
+            digest,
+        };
+        let Ok(signature) = self.runtime.sign_outcome(&outcome_signing_bytes(&evidence)) else {
+            return;
+        };
+        let _ = store.confirm_outcome(fence, Uuid::new_v4(), &evidence, &signature, true, now);
+    }
+
+    fn reap_expired(&self, ctx: &arcum_domain::ship::ShipContext) {
+        let store = self.registry.lease_store();
+        let Ok((jobs, _)) = store.own_jobs(ctx) else {
+            return;
+        };
+        let Some(now) = now() else {
+            return;
+        };
+        for summary in jobs {
+            if summary.capability != arcum_domain::execution_authority::Capability::TerminalOpen {
+                continue;
+            }
+            if summary.phase.terminal() || now < summary.expires_at {
+                continue;
+            }
+            let Ok((job, fence)) = store.inspect(ctx, summary.id, false) else {
+                continue;
+            };
+            if !matches!(job.phase, Phase::DispatchClaimed | Phase::CancelRequested) {
+                continue;
+            }
+            let digest = arcum_domain::execution_authority::operation_digest(b"terminal-expired");
+            let evidence = OutcomeEvidence {
+                ship: job.lease.binding.ship,
+                job: job.lease.binding.job,
+                nonce: job.lease.nonce,
+                connector: job.lease.binding.connector,
+                generation: job.lease.binding.connector_generation,
+                job_revision: job.revision,
+                operation_digest: job.lease.binding.operation_digest,
+                phase: Phase::Failed,
+                observed_at: now,
+                digest,
+            };
+            if let Ok(signature) = self.runtime.sign_outcome(&outcome_signing_bytes(&evidence)) {
+                let _ = store.confirm_outcome(fence, Uuid::new_v4(), &evidence, &signature, true, now);
+            }
+        }
+    }
+}
+fn terminal_error(e: crate::native_delivery::DeliveryError) -> StatusCode {
+    match e {
+        crate::native_delivery::DeliveryError::Claim(e) => status(e),
+        crate::native_delivery::DeliveryError::Clock => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleOpen {
+    resource: Uuid,
+    visibility: Uuid,
+    tool: Uuid,
+    grant: Uuid,
+    cols: u16,
+    rows: u16,
+}
+async fn terminal_open(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<ConsoleOpen>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let session_pin = a.session_pin.ok_or(StatusCode::FORBIDDEN)?;
+    let t = s.terminals.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !same_file_origin(&headers, &t.origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if [q.resource, q.visibility, q.tool, q.grant]
+        .iter()
+        .any(Uuid::is_nil)
+        || !(1..=500).contains(&q.cols)
+        || !(1..=200).contains(&q.rows)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let slot = t
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let runtime = t.runtime.clone();
+    let reaper = t.clone();
+    let session = tokio::task::spawn_blocking(move || {
+        if let Ok(ctx) = reaper.registry.select_member(a.user) {
+            reaper.reap_expired(&ctx);
+        }
+        crate::native_terminal::Session::open(
+            runtime.as_ref(),
+            &s.registry,
+            &s.catalog(),
+            crate::native_terminal::OpenRequest {
+                user: a.user,
+                account_expires: a.expires,
+                resource: q.resource,
+                visibility: q.visibility,
+                tool: q.tool,
+                grant: q.grant,
+                cols: q.cols,
+                rows: q.rows,
+            },
+        )
+        .map_err(terminal_error)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    let id = Uuid::new_v4();
+    let expires = session.expires();
+    let delay = expires
+        .checked_sub(now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
+        .filter(|x| *x > 0)
+        .ok_or(StatusCode::CONFLICT)?;
+    let cancelled = session.cancel_handle();
+    let entry = Arc::new(TerminalEntry {
+        owner: a.user,
+        account_expires: a.expires,
+        session_pin,
+        expires,
+        cancelled,
+        session: std::sync::Mutex::new(session),
+        _slot: slot,
+    });
+    {
+        let mut sessions = t
+            .sessions
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if sessions.contains_key(&id) {
+            return Err(StatusCode::CONFLICT);
+        }
+        sessions.insert(id, entry);
+    }
+    let weak = Arc::downgrade(&t);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        if let Some(t) = weak.upgrade() {
+            t.remove(id);
+        }
+    });
+    Ok(private(serde_json::json!({"session":id,"expires":expires})))
+}
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum ConsoleInput {
+    Input { bytes: Vec<u8> },
+    Resize { cols: u16, rows: u16 },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleExchange {
+    session: Uuid,
+    input: Option<ConsoleInput>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConsoleClose {
+    session: Uuid,
+}
+fn terminal_entry(
+    t: &TerminalAccess,
+    a: VerifiedAccount,
+    id: Uuid,
+) -> Result<Arc<TerminalEntry>, StatusCode> {
+    let entry = t
+        .sessions
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .get(&id)
+        .cloned()
+        .ok_or(StatusCode::CONFLICT)?;
+    if entry.owner != a.user
+        || entry.account_expires != a.expires
+        || a.session_pin != Some(entry.session_pin)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        || now().is_none_or(|n| n >= entry.expires)
+    {
+        t.remove(id);
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(entry)
+}
+async fn terminal_exchange(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<ConsoleExchange>,
+) -> Result<Response, StatusCode> {
+    use arcum_domain::terminal_wire::{Direction, Frame};
+    let a = account(auth)?;
+    let t = s.terminals.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !same_file_origin(&headers, &t.origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let entry = terminal_entry(&t, a, q.session)?;
+    let input = q.input.map(|v| match v {
+        ConsoleInput::Input { bytes } => Frame::Input(bytes),
+        ConsoleInput::Resize { cols, rows } => Frame::Resize { cols, rows },
+    });
+    if input
+        .as_ref()
+        .is_some_and(|v| v.validate(Direction::ToConnector).is_err())
+    {
+        t.remove(q.session);
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let mut session = entry.session.try_lock().map_err(|_| StatusCode::CONFLICT)?;
+        if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            session.close();
+            return Err(StatusCode::CONFLICT);
+        }
+        session
+            .exchange(&s.registry, &s.catalog(), a.user, a.expires, input.as_ref())
+            .map_err(terminal_error)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(Frame::Output(bytes)))) => {
+            Ok(private(serde_json::json!({"bytes":bytes,"closed":false})))
+        }
+        Ok(Ok(None)) => Ok(private(serde_json::json!({"bytes":[],"closed":false}))),
+        Ok(Ok(Some(Frame::Closed))) => {
+            t.remove(q.session);
+            Ok(private(serde_json::json!({"bytes":[],"closed":true})))
+        }
+        Ok(Err(e)) => {
+            t.remove(q.session);
+            Err(e)
+        }
+        _ => {
+            t.remove(q.session);
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
+}
+async fn terminal_close(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<ConsoleClose>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let t = s
+        .terminals
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !same_file_origin(&headers, &t.origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let entry = terminal_entry(t, a, q.session)?;
+    t.remove(q.session);
+    if let Ok(mut session) = entry.session.try_lock() {
+        session.close();
+    }
+    // This is a local disconnect, not a confirmed native job completion.
+    Ok(private(serde_json::json!({"disconnected":true})))
+}
+async fn terminal_asset(
+    auth: Option<Extension<VerifiedAccount>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Result<Response, StatusCode> {
+    account(auth)?;
+    let (mime, body) = match name.as_str() {
+        "xterm.css" => (
+            "text/css; charset=utf-8",
+            include_str!("native_bridge_assets/console/xterm.css"),
+        ),
+        "xterm.mjs" => (
+            "text/javascript; charset=utf-8",
+            include_str!("native_bridge_assets/console/xterm.mjs"),
+        ),
+        "addon-fit.mjs" => (
+            "text/javascript; charset=utf-8",
+            include_str!("native_bridge_assets/console/addon-fit.mjs"),
+        ),
+        "terminal.mjs" => (
+            "text/javascript; charset=utf-8",
+            include_str!("native_bridge_assets/console/terminal.mjs"),
+        ),
+        "terminal-wire.mjs" => (
+            "text/javascript; charset=utf-8",
+            include_str!("native_bridge_assets/console/terminal-wire.mjs"),
+        ),
+        "terminal-client.mjs" => (
+            "text/javascript; charset=utf-8",
+            include_str!("native_bridge_assets/console/terminal-client.mjs"),
+        ),
+        "xterm.LICENSE" => (
+            "text/plain; charset=utf-8",
+            include_str!("native_bridge_assets/console/xterm.LICENSE"),
+        ),
+        "addon-fit.LICENSE" => (
+            "text/plain; charset=utf-8",
+            include_str!("native_bridge_assets/console/addon-fit.LICENSE"),
+        ),
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    Ok(asset(mime, body))
+}

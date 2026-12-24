@@ -1,0 +1,180 @@
+//! Launch real Arcum Terminal V4 User and Admin surfaces for Zero Horizon.
+
+mod provision;
+mod runtime;
+mod zhip;
+
+use provision::{load_keys, provision};
+use runtime::{signed_observation, invoke_system_status, HostConfig, HostFileRuntime, HostTerminalRuntime};
+use std::{
+    env, fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
+
+fn env_or(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.to_owned())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("arcum-zh-host: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let state = PathBuf::from(env_or("ZH_T4_STATE", "/var/lib/zero-horizon/terminal-v4"));
+    let user_bind = env_or("ZH_T4_USER_BIND", "127.0.0.1:18790");
+    let admin_bind = env_or("ZH_T4_ADMIN_BIND", "127.0.0.1:18791");
+    let user_origin = env_or("ZH_T4_USER_ORIGIN", "https://127.0.0.1:39444");
+    let admin_origin = env_or("ZH_T4_ADMIN_ORIGIN", "https://127.0.0.1:39445");
+    let socket = PathBuf::from(env_or(
+        "ZH_T4_MH_SOCKET",
+        "/run/zero-horizon/mini-horizon.sock",
+    ));
+    let seed_path = PathBuf::from(env_or(
+        "ZH_T4_APP_SEED",
+        "/var/lib/zero-horizon/apps/arcum.terminal.v4.seed",
+    ));
+    let workspace = PathBuf::from(env_or(
+        "ZH_T4_WORKSPACE",
+        "/var/lib/zero-horizon/workspaces/default",
+    ));
+    fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+    eprintln!("arcum-zh-host: provisioning {}", state.display());
+    let ids = provision(&state, &user_origin, &admin_origin, &user_bind, &admin_bind)?;
+    eprintln!("arcum-zh-host: provisioned ship");
+    let keys = load_keys(&state)?;
+    wait_for_seed(&seed_path)?;
+    let seed = load_seed(&seed_path)?;
+    let resource = enrolled_resource(&state, &ids)?;
+    eprintln!("arcum-zh-host: starting user/admin listeners");
+    let cfg = HostConfig {
+        resource: resource.clone(),
+        connector: ids.connector,
+        generation: ids.generation,
+        host_identity: [0x5a; 32],
+        device: keys.device,
+        issuer: keys.issuer,
+        dispatch: keys.dispatch,
+        socket,
+        seed,
+        tenant: env_or("ZH_TENANT", "default.tenant"),
+        app: "arcum.terminal.v4".into(),
+        publisher: "arcum.official".into(),
+        workspace,
+    };
+    let files = Arc::new(HostFileRuntime::new(cfg.clone()));
+    let terminals = Arc::new(HostTerminalRuntime::new(cfg.clone()));
+    let observe_cfg = cfg.clone();
+    let observe_bind = user_bind.clone();
+    thread::spawn(move || publish_observations(observe_cfg, observe_bind));
+    let bridge = state.join("bridge.json");
+    let admin = state.join("admin.json");
+    let admin_thread = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("admin runtime");
+        rt.block_on(arcum_control::native_admin::serve_native_admin(&admin))
+            .expect("native admin");
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let bridge_result = rt.block_on(arcum_control::native_runtime::serve_native_with_runtimes(
+        &bridge, files, terminals,
+    ));
+    if let Err(err) = bridge_result {
+        return Err(err.to_string());
+    }
+    let _ = admin_thread.join();
+    Ok(())
+}
+
+fn publish_observations(cfg: HostConfig, bind: String) {
+    loop {
+        match invoke_system_status(&cfg).and_then(|status| signed_observation(&cfg, &status)) {
+            Ok(observation) => {
+                if let Err(err) = post_observation(&bind, &observation) {
+                    eprintln!("arcum-zh-host: observation publish: {err}");
+                }
+            }
+            Err(err) => eprintln!("arcum-zh-host: system inspection: {err}"),
+        }
+        thread::sleep(Duration::from_secs(15));
+    }
+}
+
+fn post_observation(
+    bind: &str,
+    observation: &arcum_domain::server::Observation,
+) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let body = serde_json::to_vec(observation).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect(bind).map_err(|e| e.to_string())?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let req = format!(
+        "POST /v4/observe HTTP/1.1\r\nHost: {bind}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    stream.write_all(&body).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    if resp.starts_with("HTTP/1.1 204") || resp.starts_with("HTTP/1.1 200") {
+        Ok(())
+    } else {
+        Err(resp.lines().next().unwrap_or("observe rejected").to_string())
+    }
+}
+
+fn wait_for_seed(path: &Path) -> Result<(), String> {
+    for _ in 0..60 {
+        if path.is_file() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("app seed missing: {}", path.display()))
+}
+
+fn load_seed(path: &Path) -> Result<[u8; 32], String> {
+    let raw = fs::read(path).map_err(|e| e.to_string())?;
+    if raw.len() != 32 {
+        return Err("app seed must be 32 bytes".into());
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&raw);
+    Ok(seed)
+}
+
+fn enrolled_resource(
+    state: &Path,
+    ids: &provision::HostIds,
+) -> Result<arcum_domain::inventory::InventoryResource, String> {
+    let _ = state;
+    Ok(arcum_domain::inventory::InventoryResource {
+        id: ids.resource,
+        ship_id: ids.ship,
+        resource_type: arcum_domain::inventory::ResourceType {
+            id: "server".into(),
+            version: 1,
+        },
+        name: "zero-horizon-local".into(),
+        revision: ids.resource_revision.max(1),
+    })
+}
+
+#[allow(dead_code)]
+fn _bind_check(bind: &str) -> Option<SocketAddr> {
+    bind.parse().ok()
+}

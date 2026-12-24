@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const GRANT_TTL_MS: u64 = 60_000;
+const GRANT_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthError {
@@ -327,6 +327,7 @@ impl AuthAuthority for LocalEd25519Authority {
                         && grant.operation == scope.operation.as_str()
                         && !self.revoked.contains(&grant.grant_id)
                         && grant.policy_generation == self.policy_generation
+                        && grant.expires_unix_ms >= Self::now_ms()
                 })
                 .ok_or(AuthError::Denied)?
         };

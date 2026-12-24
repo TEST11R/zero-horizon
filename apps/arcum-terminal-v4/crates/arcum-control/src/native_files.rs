@@ -1,0 +1,360 @@
+//! Browser file operations through the native exact-lease delivery path.
+//! A qualified transport supplies independent host/closure evidence and distinct
+//! signing custody. No fallback to the control plane filesystem.
+use crate::native_delivery::{self, DeliveryError, DispatchSigner, TerminalObserver};
+use arcum_domain::{
+    common_authority::AllocationPin,
+    execution_authority::{verify_exact_lease, Lease},
+    inventory::InventoryResource,
+    read_wire::ResultState,
+    ship::ShipContext,
+    typed_read::{OperationKind, ReadRequest},
+};
+use arcum_store::ship_authority::{
+    leases::Phase,
+    runtime_registry::{Catalog, HostObservation, ReadQuery, ShipRuntimeRegistry},
+};
+use std::{
+    io::{Read, Write},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+pub trait FileStream: Read + Write + Send {}
+impl<T: Read + Write + Send> FileStream for T {}
+pub struct Channel {
+    pub observation: HostObservation,
+    pub signature: [u8; 64],
+    pub independent_host: [u8; 32],
+    pub allocation: Option<AllocationPin>,
+    pub issuer: Box<dyn DispatchSigner + Send>,
+    pub dispatch: Box<dyn DispatchSigner + Send>,
+    pub observer: Box<dyn TerminalObserver + Send>,
+    pub stream: Box<dyn FileStream>,
+}
+pub trait FileRuntime: Send + Sync {
+    /// Readiness is a deployment signal, not authorization.
+    fn available(&self, resource: &InventoryResource) -> bool;
+    /// Opens a confidential, bounded channel pinned to the registered device.
+    /// No caller-supplied network destination, keys or file root.
+    fn open(&self, resource: &InventoryResource) -> Result<Channel, DeliveryError>;
+}
+struct Signer<'a>(&'a mut (dyn DispatchSigner + Send));
+impl DispatchSigner for Signer<'_> {
+    fn public_key(&self) -> [u8; 32] {
+        self.0.public_key()
+    }
+    fn sign(&mut self, b: &[u8]) -> Result<[u8; 64], DeliveryError> {
+        self.0.sign(b)
+    }
+}
+struct Observer<'a>(&'a mut (dyn TerminalObserver + Send));
+impl TerminalObserver for Observer<'_> {
+    fn bind_dispatch(&mut self, dispatch: &arcum_domain::typed_read::ReadDispatch) -> bool {
+        self.0.bind_dispatch(dispatch)
+    }
+
+    fn independently_closed(
+        &mut self,
+        d: &arcum_domain::typed_read::ReadDispatch,
+        r: &arcum_domain::read_wire::SignedReply,
+    ) -> bool {
+        self.0.independently_closed(d, r)
+    }
+}
+fn now() -> Result<u64, DeliveryError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|x| x.as_secs())
+        .map_err(|_| DeliveryError::Clock)
+}
+
+fn open_before_expiry<T>(
+    expires: u64,
+    clock: impl Fn() -> Result<u64, DeliveryError>,
+    open: impl FnOnce() -> Result<T, DeliveryError>,
+) -> Result<(T, u64), DeliveryError> {
+    if clock()? >= expires {
+        return Err(DeliveryError::Clock);
+    }
+    let channel = open()?;
+    let opened_at = clock()?;
+    if opened_at >= expires {
+        return Err(DeliveryError::Clock);
+    }
+    Ok((channel, opened_at))
+}
+pub fn is_file_operation(k: OperationKind) -> bool {
+    matches!(
+        k,
+        OperationKind::DirectoryList
+            | OperationKind::FileStat
+            | OperationKind::FileRead
+            | OperationKind::FileCreate
+            | OperationKind::DirectoryCreate
+            | OperationKind::FileMove
+            | OperationKind::FileReplace
+            | OperationKind::FileRemove
+    )
+}
+pub struct Request<'a> {
+    pub resource: &'a InventoryResource,
+    pub tool: Uuid,
+    pub grant: Uuid,
+    pub operation: &'a ReadRequest,
+    pub payload: &'a [u8],
+    pub account_expires: u64,
+    pub visibility_expires: u64,
+}
+pub fn execute(
+    runtime: &dyn FileRuntime,
+    registry: &ShipRuntimeRegistry,
+    catalog: &Catalog<'_>,
+    ctx: &ShipContext,
+    r: Request<'_>,
+) -> Result<Vec<u8>, DeliveryError> {
+    execute_with_job(runtime, registry, catalog, ctx, r).map(|completed| completed.bytes)
+}
+
+pub(crate) struct CompletedFile {
+    pub(crate) job: Uuid,
+    pub(crate) bytes: Vec<u8>,
+}
+
+pub(crate) fn execute_with_job(
+    runtime: &dyn FileRuntime,
+    registry: &ShipRuntimeRegistry,
+    catalog: &Catalog<'_>,
+    ctx: &ShipContext,
+    r: Request<'_>,
+) -> Result<CompletedFile, DeliveryError> {
+    if r.resource.resource_type.id != "server"
+        || !is_file_operation(r.operation.kind())
+        || !runtime.available(r.resource)
+    {
+        return Err(DeliveryError::Transport);
+    }
+    r.operation
+        .validate_payload(r.payload)
+        .map_err(|_| DeliveryError::Receipt)?;
+    let access_expires = r.account_expires.min(r.visibility_expires);
+    let (mut c, n) = open_before_expiry(access_expires, now, || runtime.open(r.resource))?;
+    let job = Uuid::new_v4();
+    let query = ReadQuery {
+        resource: r.resource.id,
+        tool: r.tool,
+        grant: r.grant,
+        job,
+        operation: r.operation,
+        observation: &c.observation,
+        observation_signature: &c.signature,
+        independent_host_identity: c.independent_host,
+        allocation: c.allocation.as_ref(),
+        now: n,
+    };
+    let resolved = registry
+        .resolve_operation(ctx, catalog, &query)
+        .map_err(DeliveryError::Claim)?;
+    // Prepare and atomically admit on one fenced native snapshot. The
+    // lease clock starts after the authority read, not before it.
+    let (_, sig) = resolved.admit_member_signed(ctx, |current, issued_at| {
+        if current.issuer_public_key != c.issuer.public_key()
+            || current.issuer_public_key == c.dispatch.public_key()
+        {
+            return Err(DeliveryError::Signer);
+        }
+        let expires = current
+            .valid_until
+            .min(issued_at.saturating_add(current.max_lease_seconds.min(30)))
+            .min(access_expires);
+        if expires <= issued_at || now()? >= expires {
+            return Err(DeliveryError::Clock);
+        }
+        let lease = Lease {
+            binding: current.binding.clone(),
+            nonce: Uuid::new_v4(),
+            issued_at,
+            expires_at: expires,
+        };
+        let sig = c.issuer.sign(&lease.signing_bytes())?;
+        verify_exact_lease(&lease, &sig, current, now()?).map_err(|_| DeliveryError::Signer)?;
+        Ok((lease, sig))
+    })?;
+    // Admission changes the native fence. Re-resolve rather than reuse the
+    // snapshot; failed/uncertain dispatch remains a native job, never retried.
+    let fresh = registry
+        .resolve_operation(
+            ctx,
+            catalog,
+            &ReadQuery {
+                now: now()?,
+                ..query
+            },
+        )
+        .map_err(DeliveryError::Claim)?;
+    let result = native_delivery::deliver_operation_member(
+        &fresh,
+        ctx,
+        Uuid::new_v4(),
+        &sig,
+        &mut Signer(c.dispatch.as_mut()),
+        &mut Observer(c.observer.as_mut()),
+        &mut c.stream,
+        r.payload,
+    )?;
+    if result.job.phase != Phase::Succeeded || result.reply.receipt.state != ResultState::Succeeded
+    {
+        return Err(DeliveryError::Receipt);
+    }
+    if now()? >= access_expires {
+        return Err(DeliveryError::Clock);
+    }
+    Ok(CompletedFile {
+        job,
+        bytes: result.reply.output,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn file_authority_expiring_during_open_is_denied() {
+        let time = Cell::new(10);
+        let result = open_before_expiry(11, || Ok(time.get()), || {
+            time.set(11);
+            Ok(())
+        });
+        assert!(matches!(result, Err(DeliveryError::Clock)));
+        let result = open_before_expiry::<()>(11, || Ok(time.get()), || {
+            panic!("expired authority must never attempt to open a channel");
+        });
+        assert!(matches!(result, Err(DeliveryError::Clock)));
+    }
+}
+
+/// Independently supplied authority for one exact, already provisioned channel.
+/// The provider is trusted deployment code, never a browser or connector payload.
+#[cfg(target_os = "linux")]
+pub mod unix_runtime {
+    use super::*;
+    use crate::native_peer_channel::UnixPeerRoute;
+    use arcum_store::ship_authority::runtime_registry::observation_bytes;
+    use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+
+    pub struct AuthorityMaterial {
+        /// Fresh exact worker process identity from trusted deployment custody.
+        /// This is never supplied by a browser or by the worker itself.
+        pub worker_pid: NonZeroU32,
+        pub observation: HostObservation,
+        pub signature: [u8; 64],
+        pub issuer: Box<dyn DispatchSigner + Send>,
+        pub dispatch: Box<dyn DispatchSigner + Send>,
+        pub observer: Box<dyn TerminalObserver + Send>,
+    }
+
+    pub trait FileAuthorityProvider: Send + Sync {
+        /// Ask provisioned independent host, lease, dispatch and closure
+        /// providers for current evidence. Must not trust client input.
+        fn fresh(&self, resource: &InventoryResource) -> Result<AuthorityMaterial, DeliveryError>;
+    }
+
+    /// Local non-rental lab connector pin. No wildcard paths or grants.
+    pub struct RoutePin {
+        pub resource: InventoryResource,
+        pub connector: Uuid,
+        pub generation: u64,
+        pub independent_host: [u8; 32],
+        pub observation_key: [u8; 32],
+        pub issuer_key: [u8; 32],
+        pub dispatch_key: [u8; 32],
+        pub channel: UnixPeerRoute,
+    }
+
+    pub struct ScopedUnixFileRuntime {
+        routes: HashMap<Uuid, RoutePin>,
+        trust: Arc<dyn FileAuthorityProvider>,
+    }
+
+    impl ScopedUnixFileRuntime {
+        pub fn new(
+            pins: impl IntoIterator<Item = RoutePin>,
+            trust: Arc<dyn FileAuthorityProvider>,
+        ) -> Result<Self, DeliveryError> {
+            let mut routes = HashMap::new();
+            for p in pins {
+                let keys = [p.observation_key, p.issuer_key, p.dispatch_key];
+                if p.resource.id.is_nil()
+                    || p.resource.ship_id.is_nil()
+                    || p.resource.revision == 0
+                    || p.resource.resource_type.id != "server"
+                    || p.resource.resource_type.version == 0
+                    || p.connector.is_nil()
+                    || p.generation == 0
+                    || p.independent_host == [0; 32]
+                    || keys.contains(&[0; 32])
+                    || keys[0] == keys[1]
+                    || keys[0] == keys[2]
+                    || keys[1] == keys[2]
+                    || routes.len() >= 64
+                    || routes.insert(p.resource.id, p).is_some()
+                {
+                    return Err(DeliveryError::Transport);
+                }
+            }
+            if routes.is_empty() {
+                return Err(DeliveryError::Transport);
+            }
+            Ok(Self { routes, trust })
+        }
+
+        fn pin(&self, r: &InventoryResource) -> Option<&RoutePin> {
+            self.routes.get(&r.id).filter(|p| p.resource == *r)
+        }
+    }
+
+    impl FileRuntime for ScopedUnixFileRuntime {
+        fn available(&self, resource: &InventoryResource) -> bool {
+            self.pin(resource).is_some()
+        }
+
+        fn open(&self, resource: &InventoryResource) -> Result<Channel, DeliveryError> {
+            let p = self.pin(resource).ok_or(DeliveryError::Transport)?;
+            let a = self.trust.fresh(resource)?;
+            let observed = &a.observation;
+            let time = now()?;
+            if observed.id.is_nil()
+                || observed.ship != resource.ship_id
+                || observed.resource != resource.id
+                || observed.connector != p.connector
+                || observed.generation != p.generation
+                || observed.host_identity != p.independent_host
+                || observed.observed_at > time
+                || time - observed.observed_at > 5
+                || time >= observed.expires
+                || a.issuer.public_key() != p.issuer_key
+                || a.dispatch.public_key() != p.dispatch_key
+            {
+                return Err(DeliveryError::Signer);
+            }
+            arcum_domain::verify_execution_outcome(
+                &p.observation_key,
+                &observation_bytes(observed),
+                &a.signature,
+            )
+            .map_err(|_| DeliveryError::Signer)?;
+            Ok(Channel {
+                observation: a.observation,
+                signature: a.signature,
+                independent_host: p.independent_host,
+                allocation: None,
+                issuer: a.issuer,
+                dispatch: a.dispatch,
+                observer: a.observer,
+                stream: Box::new(p.channel.deferred(Some(a.worker_pid))),
+            })
+        }
+    }
+}
