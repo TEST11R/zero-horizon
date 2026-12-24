@@ -565,9 +565,10 @@ impl ApplicationClients {
                 deployment_revision: INITIAL_CATALOGUE_REVISION,
             });
         }
-        // Half-restored metadata is not permission to overwrite or rebuild.
+        // Preserve the established duplicate-catalogue error for a client
+        // row whose exact manifest metadata is unavailable.
         if catalogues.client(&identity.tenant, &identity.client).is_some() {
-            return Err(BootstrapError::Denied);
+            return Err(BootstrapError::Registry(RegistryError::Duplicate));
         }
         catalogues
             .register_client(&identity.tenant, manifest.client.clone())
