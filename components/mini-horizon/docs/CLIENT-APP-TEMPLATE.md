@@ -107,3 +107,19 @@ If a reusable capability is absent or incompatible, the app reports a capability
 When adopting the template in an existing product, generate the starter in a separate working directory, compare it with the current application, and migrate in small slices. Preserve existing route contracts, UX, database schema/migrations, identities, sessions, module types, connector protocols, update/rollback behaviour, backups, audit and tests. The template supplies common client scaffolding and pre-auth configuration; it does not replace application-specific features.
 
 A generated Python app can check its config and compile locally. It must not claim V2 capability invocation until the trusted Python adapter/transport is implemented and qualified.
+
+
+## 7. Action and Work Module registration — why this template exists
+
+The Client App Template is the standard contract for bringing a new product app into Zero Horizon. It must grow beyond app identity, pre-auth config and capability planning/binding to scaffold the app's platform participation:
+
+- **Actions:** app-owned, versioned operations with typed input/output/error contracts, effect classification and exact permission requirements. These are declared and registered in the Action Registry. App actions are private to that app by default; cross-app publication is explicit and policy-controlled.
+- **Work Modules:** reusable packaged units of work/workflows that may export actions and compose other actions plus shared capabilities. Their descriptors and package lifecycle belong in the Work Module Registry.
+- **Capabilities:** reusable platform abilities requested by actions/modules and resolved to qualified providers through existing capability/provider registries.
+- **Execution:** action or module invocation becomes a scoped task managed by Zero Workload, using the Host OS backend or Zero-native backend selected by deployment mode.
+
+The target generated app structure should include action and Work Module descriptors, source stubs, tests and typed SDK helpers to register/publish descriptors, invoke an action/module, observe progress/results and request cancellation. The app keeps its own business rules and UX; reusable Work Modules and providers can be consumed by other authorized apps without copying implementation into each app.
+
+**Current gap (verified 2026-12-24):** the app manifest template currently declares only required/optional capabilities; the Rust template only exposes capability planning and operation-binding helpers; the generated product.rs is a product-state stub. There is no distinct Action Registry, Work Module Registry, action/module schema, registration API or generated action/module source layout yet. Do not claim these features are implemented, and do not invent a wire schema before the V2 contract ADR is reviewed.
+
+See the platform-level [Action and Work Module Architecture](../../../docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) for descriptor fields, registry separation, invocation pipeline, security gates and implementation definition of done.
