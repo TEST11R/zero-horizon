@@ -3458,39 +3458,55 @@ static int build_file_revoke(struct bpf_raw_insn *out, int max,
     return n;
 }
 
-/* fstat of any file, including an already-open BPF link fd whose inode
- * is not on bpffs. The owner keeps getattr. Everyone else does not. */
+/* inode_getattr receives a struct path. Keep BPF filesystem metadata hidden
+ * from non-owner tasks, but do not suppress ordinary filesystem fstat: the
+ * measured FS-verity workload launcher must stat its already-open app inode.
+ * A missing path/dentry/inode/superblock fails closed. */
 static int build_getattr_deny(struct bpf_raw_insn *out, int max,
-                              int sealed_fd, int owner_fd) {
+                              int sealed_fd, int owner_fd,
+                              int path_dentry_off, int dentry_inode_off,
+                              int inode_sb_off, int magic_off) {
     int n = 0;
-    if (max < 32) return -1;
-    out[n++] = I_MOV32_IMM(R0, 0);
-    out[n++] = I_STX_W(R10, R0, -4);
-    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);
-    out[n++] = I_LD_MAP_FD_HI();
-    out[n++] = I_MOV64_REG(R2, R10);
-    out[n++] = I_ADD64_IMM(R2, -4);
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 17);              /* 7 → 25: explicit allow return */
-    out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JNE_IMM(R0, 1, 15);              /* 9 → 25: explicit allow return */
-    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid);
-    out[n++] = I_RSH64_IMM(R0, 32);
-    out[n++] = I_MOV64_REG(R6, R0);
-    out[n++] = I_MOV32_IMM(R0, 0);
-    out[n++] = I_STX_W(R10, R0, -4);
-    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);
-    out[n++] = I_LD_MAP_FD_HI();
-    out[n++] = I_MOV64_REG(R2, R10);
-    out[n++] = I_ADD64_IMM(R2, -4);
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);
-    out[n++] = I_JEQ_IMM(R0, 0, 2);               /* 19 → 22 */
-    out[n++] = I_LDX_W(R0, R0, 0);
-    out[n++] = I_JEQ_REG(R0, R6, 2);              /* 21 → 24 */
-    out[n++] = I_MOV64_IMM(R0, -1);               /* 22 */
-    out[n++] = I_EXIT();
-    out[n++] = I_MOV64_IMM(R0, 0);                /* 24 */
-    out[n++] = I_EXIT();
+    if (max < 48 || path_dentry_off < 0 || dentry_inode_off < 0 ||
+        inode_sb_off < 0 || magic_off < 0 || path_dentry_off > 32767 ||
+        dentry_inode_off > 32767 || inode_sb_off > 32767 || magic_off > 32767)
+        return -1;
+    out[n++] = I_LDX_DW(R6, R1, 0);                       /* 0 path arg */
+    out[n++] = I_LDX_DW(R7, R6, (int16_t)path_dentry_off);/* 1 dentry */
+    out[n++] = I_JEQ_IMM(R7, 0, 29);                      /* 2 -> deny 32 */
+    out[n++] = I_LDX_DW(R7, R7, (int16_t)dentry_inode_off);/* 3 inode */
+    out[n++] = I_JEQ_IMM(R7, 0, 27);                      /* 4 -> deny 32 */
+    out[n++] = I_LDX_DW(R8, R7, (int16_t)inode_sb_off);   /* 5 superblock */
+    out[n++] = I_JEQ_IMM(R8, 0, 25);                      /* 6 -> deny 32 */
+    out[n++] = I_LDX_W(R8, R8, (int16_t)magic_off);       /* 7 magic */
+    out[n++] = I_JNE32_IMM(R8, BPF_FS_MAGIC, 25);         /* 8 other fs -> allow 34 */
+    out[n++] = I_MOV32_IMM(R0, 0);                        /* 9 */
+    out[n++] = I_STX_W(R10, R0, -4);                      /* 10 */
+    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);             /* 11 */
+    out[n++] = I_LD_MAP_FD_HI();                          /* 12 */
+    out[n++] = I_MOV64_REG(R2, R10);                      /* 13 */
+    out[n++] = I_ADD64_IMM(R2, -4);                       /* 14 */
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);          /* 15 */
+    out[n++] = I_JEQ_IMM(R0, 0, 17);                      /* 16 -> allow 34 */
+    out[n++] = I_LDX_W(R0, R0, 0);                        /* 17 */
+    out[n++] = I_JNE_IMM(R0, 1, 15);                      /* 18 -> allow 34 */
+    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid);     /* 19 */
+    out[n++] = I_RSH64_IMM(R0, 32);                       /* 20 tgid */
+    out[n++] = I_MOV64_REG(R9, R0);                       /* 21 */
+    out[n++] = I_MOV32_IMM(R0, 0);                        /* 22 */
+    out[n++] = I_STX_W(R10, R0, -4);                      /* 23 */
+    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);              /* 24 */
+    out[n++] = I_LD_MAP_FD_HI();                          /* 25 */
+    out[n++] = I_MOV64_REG(R2, R10);                      /* 26 */
+    out[n++] = I_ADD64_IMM(R2, -4);                       /* 27 */
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);          /* 28 */
+    out[n++] = I_JEQ_IMM(R0, 0, 2);                       /* 29 -> deny 32 */
+    out[n++] = I_LDX_W(R0, R0, 0);                        /* 30 */
+    out[n++] = I_JEQ_REG(R0, R9, 2);                       /* 31 -> allow 34 */
+    out[n++] = I_MOV64_IMM(R0, -1);                       /* 32 deny */
+    out[n++] = I_EXIT();                                  /* 33 */
+    out[n++] = I_MOV64_IMM(R0, 0);                        /* 34 allow */
+    out[n++] = I_EXIT();                                  /* 35 */
     return n;
 }
 
@@ -3764,6 +3780,7 @@ int arcum_seal_init(void) {
     int file_inode_off = btf_struct_member_offset(&btf, "file", "f_inode");
     int path_off = btf_struct_member_offset(&btf, "file", "f_path");
     int path_dentry_off = btf_struct_member_offset(&btf, "path", "dentry");
+    int dentry_inode_off = btf_struct_member_offset(&btf, "dentry", "d_inode");
     int dname_off = btf_struct_member_offset(&btf, "dentry", "d_name");
     int qstr_name_off = btf_struct_member_offset(&btf, "qstr", "name");
     int dentry_off = path_off >= 0 && path_dentry_off >= 0 ? path_off + path_dentry_off : -1;
@@ -3775,7 +3792,8 @@ int arcum_seal_init(void) {
         inode_flags_off < 0 || inode_ino_off < 0 || inode_size_off < 0 ||
         inode_mode_off < 0 || inode_uid_off < 0 || sb_dev_off < 0 ||
         sb_off < 0 || magic_off < 0 || file_inode_off < 0 ||
-        dentry_off < 0 || name_off < 0 || dentry_off > 32767 || name_off > 32767 ||
+        dentry_off < 0 || name_off < 0 || dentry_inode_off < 0 ||
+        dentry_off > 32767 || name_off > 32767 || dentry_inode_off > 32767 ||
         bprm_file_off > 32767 || inode_flags_off > 32767 || inode_ino_off > 32767 ||
         inode_size_off > 32767 || inode_mode_off > 32767 || inode_uid_off > 32767 ||
         sb_dev_off > 32767) {
@@ -4115,7 +4133,9 @@ int arcum_seal_init(void) {
             close(link);
             return -1;
         }
-        n = build_getattr_deny(ins, 48, g_sealed_fd, g_owner_fd);
+        n = build_getattr_deny(ins, 48, g_sealed_fd, g_owner_fd,
+                               path_dentry_off, dentry_inode_off,
+                               sb_off, magic_off);
         prog = bpf_prog_load_lsm(ins, n, getattr_btf, "arcum_getattr", 1);
         if (prog < 0) return -1;
         link = bpf_link_create(prog, 0, BPF_LSM_MAC);
@@ -4844,6 +4864,295 @@ int arcum_seal_authorize_supervisor(uint64_t subject_pid_tgid,
     g_task_group_lease_expires_ns = lease_expires_ns;
     fprintf(stderr, "arcum-seal: owner lease authorized supervisor pid=%d generation=%llu\n",
             (int)pid, (unsigned long long)generation);
+    return 0;
+}
+
+int arcum_seal_get_task_policy_id(uint32_t *policy_id_out) {
+    uint64_t caller = 0;
+    if (!policy_id_out) { errno = EINVAL; return -1; }
+    *policy_id_out = 0;
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_sealed_fd < 0 || g_task_storage_fd < 0 ||
+        g_task_group_id == 0 || g_task_group_generation == 0 ||
+        g_task_policy_id == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    *policy_id_out = g_task_policy_id;
+    return 0;
+}
+
+int arcum_seal_verify_measured_exec_identity(
+    uint64_t device, uint64_t inode, uint64_t size,
+    const uint8_t expected_sha256[32]) {
+    uint64_t caller = 0;
+    uint32_t sealed = 0;
+    uint8_t nonzero = 0, digest_diff = 0;
+    struct seal_exec_key key;
+    struct arcum_exec_measurement measurement, after;
+    int retained_fd = -1;
+
+    if (!expected_sha256 || device == 0 || inode == 0 || size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (size_t i = 0; i < 32; i++) nonzero |= expected_sha256[i];
+    if (nonzero == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_exec_allow_fd < 0 || g_sealed_fd < 0 ||
+        g_exec_file_count == 0 || g_exec_file_count > SEAL_EXEC_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0)
+        return -1;
+    if (sealed != 1) {
+        errno = EPERM;
+        return -1;
+    }
+
+    memset(&measurement, 0, sizeof measurement);
+    memset(&after, 0, sizeof after);
+    key.device = device;
+    key.inode = inode;
+    if (bpf_map_lookup(g_exec_allow_fd, &key, &measurement) != 0)
+        return -1;
+    if (measurement.version != 1 ||
+        measurement.algorithm != ARCUM_EXEC_MEASURE_SHA256 ||
+        measurement.device != device || measurement.inode != inode ||
+        measurement.size != size ||
+        !S_ISREG((mode_t)measurement.mode) ||
+        !(measurement.mode & 0111u) ||
+        (measurement.mode & (S_ISUID | S_ISGID)) != 0) {
+        errno = EKEYREJECTED;
+        goto fail;
+    }
+    for (size_t i = 0; i < sizeof measurement.digest; i++)
+        digest_diff |= (uint8_t)(measurement.digest[i] ^ expected_sha256[i]);
+    if (digest_diff != 0) {
+        errno = EKEYREJECTED;
+        goto fail;
+    }
+
+    /* Require a retained, still-measurable descriptor backing this exact
+     * frozen allow-map entry. The BPF allow map is the authorization source;
+     * this descriptor confirms the owner still pins the immutable inode. */
+    for (size_t i = 0; i < g_exec_file_count; i++) {
+        struct stat st;
+        if (g_exec_file_fd[i] < 0 ||
+            fstat(g_exec_file_fd[i], &st) != 0)
+            continue;
+        if ((uint64_t)st.st_dev == device &&
+            (uint64_t)st.st_ino == inode &&
+            (uint64_t)st.st_size == size) {
+            retained_fd = g_exec_file_fd[i];
+            break;
+        }
+    }
+    if (retained_fd < 0 ||
+        arcum_exec_measure_matches_fd(retained_fd, &measurement) != 0) {
+        if (errno == 0) errno = ESTALE;
+        goto fail;
+    }
+
+    if (bpf_map_lookup(g_exec_allow_fd, &key, &after) != 0 ||
+        memcmp(&after, &measurement, sizeof measurement) != 0) {
+        errno = ESTALE;
+        goto fail;
+    }
+    memset(&measurement, 0, sizeof measurement);
+    memset(&after, 0, sizeof after);
+    return 0;
+
+fail:
+    {
+        int saved = errno ? errno : EKEYREJECTED;
+        memset(&measurement, 0, sizeof measurement);
+        memset(&after, 0, sizeof after);
+        errno = saved;
+    }
+    return -1;
+}
+
+int arcum_seal_verify_supervisor_pidfd(
+    int pidfd, uint64_t expected_generation, uint32_t expected_policy_id,
+    uint64_t expected_lease_expires_ns, const uint8_t proof_digest[32],
+    struct arcum_seal_supervisor_receipt *out) {
+    uint64_t caller = 0;
+    pid_t pid = -1, pid_after = -1;
+    uint32_t sealed = 0;
+    uint8_t nonzero = 0;
+    uint64_t expected_cookie = 0, now_ns;
+    struct seal_task_record task, task_after;
+    struct seal_task_inventory_record inventory, inventory_after;
+    struct seal_group_budget_record budget, budget_after;
+    struct timespec now_ts;
+    int index;
+
+    if (!out || pidfd < 0 || expected_generation == 0 ||
+        expected_policy_id == 0 || expected_lease_expires_ns == 0 ||
+        !proof_digest) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    for (size_t i = 0; i < 32; i++) nonzero |= proof_digest[i];
+    if (nonzero == 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    memcpy(&expected_cookie, proof_digest, sizeof expected_cookie);
+    if (expected_cookie == 0) expected_cookie = UINT64_C(1);
+
+    if (g_owner_pid_tgid == 0 || current_pid_tgid(&caller) != 0 ||
+        caller != g_owner_pid_tgid) {
+        errno = EPERM;
+        return -1;
+    }
+    if (g_sealed_fd < 0 || g_task_storage_fd < 0 ||
+        g_task_inventory_fd < 0 || g_group_budget_fd < 0 ||
+        g_task_group_id == 0 || g_task_alloc_link < 0 ||
+        g_task_free_link < 0 || g_task_fork_link < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (expected_generation != g_task_group_generation) {
+        errno = ESTALE;
+        return -1;
+    }
+    if (expected_policy_id != g_task_policy_id) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (bpf_map_lookup(g_sealed_fd, &(uint32_t){0}, &sealed) != 0)
+        return -1;
+    if (sealed > 1) {
+        errno = EPROTO;
+        return -1;
+    }
+    if (pidfd_alive(pidfd) != 0 || pidfd_read_target(pidfd, &pid) != 0 ||
+        pidfd_alive(pidfd) != 0)
+        return -1;
+
+    index = protected_pid_index(pid);
+    if (index < 0 || (size_t)index >= g_protected_count ||
+        g_protected_pidfds[index] < 0 ||
+        pidfd_alive(g_protected_pidfds[index]) != 0) {
+        errno = ESRCH;
+        return -1;
+    }
+    pid_t retained_pid = -1;
+    if (pidfd_read_target(g_protected_pidfds[index], &retained_pid) != 0 ||
+        retained_pid != pid) {
+        errno = ESTALE;
+        return -1;
+    }
+
+    int retained_pidfd_key = g_protected_pidfds[index];
+    if (bpf_map_lookup(g_task_storage_fd, &retained_pidfd_key, &task) != 0)
+        return -1;
+    if (task.role != SEAL_TASK_ROLE_SUPERVISOR) {
+        errno = EACCES;
+        return -1;
+    }
+    if (task.group_id != g_task_group_id ||
+        task.generation != expected_generation ||
+        task.policy_id != expected_policy_id ||
+        task.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE ||
+        task.lease_cookie != expected_cookie ||
+        task.lease_expires_ns != expected_lease_expires_ns ||
+        task.spawn_permit > SEAL_TASK_GROUP_DEFAULT_BUDGET ||
+        task.reserved != 0 ||
+        task.inventory_slot != SEAL_GROUP_MAX + (uint32_t)index) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0 ||
+        now_ts.tv_sec < 0 || now_ts.tv_nsec < 0 ||
+        now_ts.tv_nsec >= 1000000000L ||
+        (uint64_t)now_ts.tv_sec >
+            (UINT64_MAX - (uint64_t)now_ts.tv_nsec) / UINT64_C(1000000000)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    now_ns = (uint64_t)now_ts.tv_sec * UINT64_C(1000000000) +
+             (uint64_t)now_ts.tv_nsec;
+    if (task.lease_expires_ns <= now_ns) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+
+    if (bpf_map_lookup(g_group_budget_fd, &task.group_id, &budget) != 0)
+        return -1;
+    if (budget.generation != task.generation ||
+        budget.policy_id != task.policy_id ||
+        budget.remaining > SEAL_TASK_GROUP_DEFAULT_BUDGET) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    if (bpf_map_lookup(g_task_inventory_fd, &task.inventory_slot,
+                       &inventory) != 0)
+        return -1;
+    if (inventory.pid != (uint32_t)pid ||
+        inventory.role != SEAL_TASK_ROLE_SUPERVISOR ||
+        inventory.start_time != 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+
+    /* Re-read the identity-bearing task, inventory and budget immediately
+     * before returning. Revocation or lease rewrite cannot hide behind the
+     * first map snapshot. */
+    if (bpf_map_lookup(g_task_storage_fd, &retained_pidfd_key,
+                       &task_after) != 0 ||
+        memcmp(&task_after, &task, sizeof task) != 0 ||
+        task_after.role != SEAL_TASK_ROLE_SUPERVISOR ||
+        task_after.lifecycle_state != SEAL_TASK_LIFECYCLE_ACTIVE) {
+        errno = ESTALE;
+        return -1;
+    }
+    if (bpf_map_lookup(g_task_inventory_fd, &task.inventory_slot,
+                       &inventory_after) != 0 ||
+        memcmp(&inventory_after, &inventory, sizeof inventory) != 0) {
+        errno = ESTALE;
+        return -1;
+    }
+    if (bpf_map_lookup(g_group_budget_fd, &task.group_id,
+                       &budget_after) != 0 ||
+        budget_after.generation != task.generation ||
+        budget_after.policy_id != task.policy_id ||
+        budget_after.remaining > SEAL_TASK_GROUP_DEFAULT_BUDGET) {
+        errno = ESTALE;
+        return -1;
+    }
+
+    if (pidfd_read_target(pidfd, &pid_after) != 0 || pid_after != pid ||
+        pidfd_alive(pidfd) != 0 ||
+        pidfd_alive(g_protected_pidfds[index]) != 0) {
+        errno = ESTALE;
+        return -1;
+    }
+
+    out->group_id = task.group_id;
+    out->generation = task.generation;
+    out->lease_expires_ns = task.lease_expires_ns;
+    out->lease_cookie = task.lease_cookie;
+    out->pid = (uint32_t)pid;
+    out->policy_id = task.policy_id;
+    out->inventory_slot = task.inventory_slot;
+    out->spawn_permit = task.spawn_permit;
     return 0;
 }
 
