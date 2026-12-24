@@ -97,6 +97,24 @@ The common model should define stable, versioned concepts for:
 
 Identity and task references are shared across modes, but the authority that authenticates and authorizes them is mode-specific. Caller-supplied tenant, app, publisher or privilege claims are never trusted merely because they appear in a request or manifest.
 
+### Application actions, Work Modules and registries
+
+Mini Horizon V2 is also the platform control plane for application extensibility. Its registry set must include:
+
+- **Application Registry:** stable app/publisher identity, manifest/deployment revision and lifecycle.
+- **Action Registry:** versioned operations exposed by apps or Work Modules, with typed schemas, effects, permission requests, module/handler references and lifecycle.
+- **Work Module Registry:** reusable, signed/versioned units of work that export actions and compose actions, capability requirements and bounded workflow steps.
+- **Capability Registry:** abstract platform abilities required by actions/modules.
+- **Provider Registry:** concrete qualified implementations of capabilities.
+
+Actions and Work Modules are distinct from capabilities, providers and workloads. An action is an invocable operation; a Work Module is a reusable packaged unit/workflow that may export multiple actions; a capability is an abstract reusable platform ability; a provider implements that ability; a workload is one execution instance managed by Zero Workload.
+
+The expected invocation path is: generated app → Application Registry → Action Registry / Work Module Registry → capability/provider resolution → exact authorization recheck → Zero Workload → selected Host OS or Zero-native backend. Zero Security Core remains the privileged authority in Zero OS mode.
+
+The Client App Template exists so every product app receives a consistent identity/manifest, action and Work Module structure, registration SDK, capability request/binding interface and task observation API. It keeps product-specific logic inside each app while allowing approved modules/providers to be reused across apps without rebuilding Mini Horizon.
+
+**Implementation gap:** the current registry.rs contains client, capability and provider catalogues only. The existing app manifest template declares capability requirements but has no action or Work Module declaration schema; the Rust template provides capability planning/binding helpers but no Action Registry or Work Module registration path. These are explicit planned work, not implemented claims. See [Action and Work Module Architecture](ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
+
 ### Component and privilege boundary
 
 - **Mini Horizon V2** owns orchestration decisions: which eligible capability/provider to request, placement preference, scheduling, app-visible task state and coordination. It does not execute privileged workload operations by bypassing Zero Workload.
