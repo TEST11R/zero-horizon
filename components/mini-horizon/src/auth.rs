@@ -562,7 +562,10 @@ mod idempotent_enrollment_tests {
         assert_eq!(authority.app_public_key(&tenant, &app), Some([21; 32]));
         assert_eq!(authority.apps.len(), 1);
         let replacement = authority.sign_enrollment(&tenant, &app, &publisher, [22; 32]);
-        assert_eq!(AuthAuthority::enroll_app(&mut authority, &replacement), Err(AuthError::Denied));
+        assert_eq!(
+            AuthAuthority::enroll_app(&mut authority, &replacement),
+            Err(AuthError::Denied)
+        );
         assert_eq!(authority.app_public_key(&tenant, &app), Some([21; 32]));
         assert_eq!(authority.apps.len(), 1);
     }
