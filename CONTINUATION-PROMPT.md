@@ -25,6 +25,7 @@ You are the implementation engineer continuing **Zero Horizon** in `TEST11R/zero
    - `docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md`
    - `docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md`
    - `docs/REMAINING-WORK-PLAN.md`
+   - `docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md`
    - `checkpoints/LATEST.md` and `checkpoints/TRYOUTS.md`
    - `components/mini-horizon/README.md`, `ROADMAP.md` and `docs/checkpoints/V2-NEXT-BUILDER-HANDOFF.md`
    - `zero-core/README.md`, `zero-core/docs/ARCHITECTURE.md` and `zero-core/docs/THREAT-MODEL.md`
@@ -40,6 +41,22 @@ Zero Horizon is **one product and one application ecosystem**, planned to run in
 - **Mini Horizon V2 — orchestration/control:** app manifests and registration, capability/provider catalogues, compatibility and binding, scheduling, placement, resource allocation, task coordination, events and app-visible lifecycle.
 - **Zero Workload — workload execution/lifecycle:** common spawn/query/stop contract, workload/process identity, admission/execution receipts, deadlines, termination, cleanup and retry. It selects the Host OS backend in Host OS mode or the Zero-native measured backend in Zero OS mode. This is a logical component boundary; do not invent a standalone daemon, repository or Cargo package unless source design and implementation require it.
 - **Zero Security Core — underlying privileged authority:** trusted identity admission, final policy decisions, measured workload admission, cryptographic/key custody, sealing, revocation and protected process lifecycle for Zero OS mode. It is not a workforce scheduler and must not give orchestration/provider code unrestricted authority.
+
+**Mini Horizon registries and extensibility model — mandatory:**
+
+- Application Registry: stable app/publisher identity, manifest and deployment lifecycle.
+- Action Registry: app- or module-owned versioned callable operations with typed inputs/outputs, effects, permission scope and execution metadata.
+- Work Module Registry: reusable signed/versioned units of work/workflows that export actions and compose actions, dependencies and platform capabilities.
+- Capability Registry: abstract reusable abilities.
+- Provider Registry: implementations of those abilities.
+
+Action ≠ capability; Work Module ≠ provider; provider ≠ workload. A Work Module may export multiple actions and compose several capabilities. A Workload is an execution instance handled by Zero Workload.
+
+**Why the App Template exists:** each generated product app must have a consistent manifest and SDK structure to register its identity, declare/register its own actions, package/declare Work Modules, request shared capabilities, bind under authority and invoke/observe work through Mini Horizon. The template should generate action and Work Module manifests/source stubs and typed SDK helpers. App-specific business logic stays in the app; reusable Work Modules/providers are shared through registries. The template does not auto-publish, auto-install, grant permissions or confer authority.
+
+**Current gap — do not claim complete:** current registry.rs contains client, capability and provider catalogues only; the app manifest has only capability requirements; the Rust template exposes planning/binding helpers. A distinct Action Registry, Work Module Registry, descriptors, registration APIs and generated action/module layout do not yet exist. Treat docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md as the architecture specification.
+
+**Required execution path:** app action request → Action Registry → Work Module Registry → capability/provider resolution → exact Auth/policy check → Zero Workload → Host OS or Zero-native backend → scoped events/results/audit. Zero Security Core remains the final privileged authority in Zero OS mode.
 
 **Operating modes:**
 
@@ -74,6 +91,8 @@ Before implementing another dispatcher or duplicating workload control:
 If the CP167 object/evidence is unavailable in the active environment, state that exact blocker and continue independent safe work (shared interface/contract tests and Host OS backend design/implementation). Do not fabricate the source or its test result.
 
 ### 5. Next implementation slices after the source audit
+
+**Mandatory Action/Work Module implementation track:** after the source audit, do not skip the App Template's platform role. Freeze action and Work Module contracts, implement their separate registries in Mini Horizon V2, extend the generator/SDK to scaffold and register both, then integrate invocation through Zero Workload. Track this in ZH-022–ZH-025 and V2-018–V2-021. Documentation alone does not close a milestone.
 
 Work in dependency order and prefer real code over more narrative planning:
 
