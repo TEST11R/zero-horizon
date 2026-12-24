@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Zero Horizon 1-click installer.
 #   ./install.sh
-#   curl -fsSL <raw install.sh URL> | sudo bash
+#   ./install.sh --no-systemd
+# Do not curl this installer from a branch that does not yet contain it.
 # Builds and installs mini-horizon-runtime, zh-module-worker, mini-horizon-host
 # and the zero-horizon CLI, creates persistent state, and (unless --no-systemd)
 # enables and starts zero-horizon.service. Startup mode defaults to "auto":
-# full Zero OS mode when a live CP167 broker socket is found, otherwise Host OS
-# mode reported as NOT fully Zero-activated.
+# Zero-native mode when a CP167 broker socket is reachable, otherwise Host OS
+# mode reported as NOT fully Zero-activated. Socket reachability is not live
+# Zero OS kernel qualification.
 set -euo pipefail
 
 PREFIX=/usr/local
@@ -193,7 +195,7 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
   tmp_unit=$(mktemp)
   cat >"$tmp_unit" <<EOF
 [Unit]
-Description=Zero Horizon runtime (auto-detects Zero OS; Host OS mode is not fully Zero-activated)
+Description=Zero Horizon runtime (CP167 socket probe; Host OS mode is not fully Zero-activated)
 After=network.target
 
 [Service]

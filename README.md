@@ -20,17 +20,13 @@ On a fresh VPS or KVM, from a checkout of this repository:
 zero-horizon status
 ```
 
-Or without a checkout (clones the repository itself):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/TEST11R/zero-horizon/work/project-status-sync/install.sh | sudo bash
-```
+`install.sh` is on this pull-request branch. Do not curl it from `work/project-status-sync` or `main` until those branches actually contain the installer.
 
 `install.sh` installs the Rust toolchain if `cargo` is missing, builds `mini-horizon-runtime`, `zh-module-worker` and `mini-horizon-host`, installs them plus the `zero-horizon` CLI into `/usr/local/bin`, creates `/var/lib/zero-horizon` (0700) with a persistent 32-byte `runtime.seed` (0600), and enables and starts `zero-horizon.service`. Options: `--prefix`, `--data-dir`, `--run-dir`, `--mode auto|zero-os|host-os`, `--cp167-socket`, `--no-systemd`, `--repo-dir`, `--branch`.
 
 Startup mode (`--mode`, default `auto`):
 
-- **auto**: if a live Zero OS CP167 broker socket (`/run/zero-core/supervisor.sock`, or `ZERO_HORIZON_CP167_SOCKET` / `--cp167-socket`) is reachable, Zero Horizon starts in **FULL ZERO OS MODE (activated)**. If Zero OS is not found, it starts in **HOST OS MODE (Zero OS not found - NOT fully Zero-activated)** and never claims Zero protections.
+- **auto**: if a CP167 broker socket (`/run/zero-core/supervisor.sock`, or `ZERO_HORIZON_CP167_SOCKET` / `--cp167-socket`) accepts a connection, Zero Horizon starts in **ZERO-NATIVE MODE**. That reports broker-socket reachability only. It does **not** claim live Zero OS kernel boot or measured-admission qualification. If the socket is absent, it starts in **HOST OS MODE (Zero OS not found - NOT fully Zero-activated)** and never claims Zero protections.
 - **zero-os**: requires Zero OS. If the CP167 broker is missing or unreachable, the runtime fails closed with a non-zero exit and never falls back to Host OS mode.
 - **host-os**: always Host OS mode, reported as not fully Zero-activated.
 
@@ -43,7 +39,7 @@ Once running in Zero OS mode, the runtime stays fail-closed and never silently d
 
 These are modes of the same Zero Horizon core and application ecosystem, not separate products. Mode selection is explicit. Zero OS mode never silently downgrades to Host OS mode, and Zero-only workloads are rejected when Zero OS is unavailable.
 
-Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. In-memory Action and Work Module registries, template scaffolding and a Host OS invocation path are now in source; durable Auth/SSDB governance and live Zero-native execution remain open. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
+Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. Action/Work Module registries, Host OS invocation, and a local CP167 Zero-native Unix adapter are in source. Live Zero OS kernel boot on the 21C OS image remains open. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
 
 The dual-mode architecture is the current **proposed planning direction**. See [the architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [ADR-0001](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md). ADR-0001 remains PROPOSED pending architecture/security review.
 
@@ -71,6 +67,6 @@ The dual-mode architecture is the current **proposed planning direction**. See [
 
 ## Status and handoff
 
-The repository's recorded checkpoint remains the one in [`checkpoints/LATEST.md`](checkpoints/LATEST.md); do not replace its ZH-CP numbering with a separate Zero App CP number. The owner supplied a CP167 Zero App / Zero Core handoff (`0fba671`) as an external integration input; its source/evidence still require reconciliation and verification in this workspace. See [the remaining-work plan](docs/REMAINING-WORK-PLAN.md).
+The repository's recorded checkpoint remains the one in [`checkpoints/LATEST.md`](checkpoints/LATEST.md); do not replace its ZH-CP numbering with a separate Zero App CP number. CP167 text source is reconciled on this branch; live Zero OS QEMU/hardware boot remains open. See [the remaining-work plan](docs/REMAINING-WORK-PLAN.md).
 
 [Continuation handoff](ZERO-HORIZON-CONTINUATION-HANDOFF.md) is a historical snapshot; use the current milestone register and remaining-work plan for current architecture and planning.

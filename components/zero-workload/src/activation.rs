@@ -48,10 +48,12 @@ impl RequestedMode {
 }
 
 /// Honest activation state of a running Zero Horizon instance.
+/// A reachable CP167 socket is not live Zero OS kernel qualification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationState {
-    /// Zero OS detected and the runtime is bound to the CP167 broker.
-    FullZeroOsActivated,
+    /// CP167 broker socket accepted a connection and the runtime bound Zero-native mode.
+    /// This is not a claim that Zero OS kernel boot or measured admission is qualified.
+    ZeroNativeBrokerReachable,
     /// Running on the Host OS backend. Zero protections are NOT claimed.
     HostManagedNotFullyActivated,
 }
@@ -60,7 +62,7 @@ impl ActivationState {
     /// Stable snake_case name used in status JSON.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::FullZeroOsActivated => "full_zero_os_activated",
+            Self::ZeroNativeBrokerReachable => "zero_native_broker_reachable",
             Self::HostManagedNotFullyActivated => "host_managed_not_fully_activated",
         }
     }
@@ -68,7 +70,9 @@ impl ActivationState {
     /// Human-readable banner text.
     pub fn banner(self) -> &'static str {
         match self {
-            Self::FullZeroOsActivated => "FULL ZERO OS MODE (activated)",
+            Self::ZeroNativeBrokerReachable => {
+                "ZERO-NATIVE MODE (CP167 broker socket reachable; live Zero OS kernel boot not claimed)"
+            }
             Self::HostManagedNotFullyActivated => {
                 "HOST OS MODE (Zero OS not found - NOT fully Zero-activated)"
             }
@@ -97,8 +101,8 @@ impl ActivationDecision {
     /// One-line human-readable activation message.
     pub fn message(&self) -> String {
         match self.state {
-            ActivationState::FullZeroOsActivated => format!(
-                "FULL ZERO OS MODE (activated): CP167 broker reachable at {}",
+            ActivationState::ZeroNativeBrokerReachable => format!(
+                "ZERO-NATIVE MODE (CP167 broker socket reachable at {}; live Zero OS kernel boot not claimed)",
                 self.detection.socket.display()
             ),
             ActivationState::HostManagedNotFullyActivated => {
@@ -215,7 +219,7 @@ pub fn decide_activation(
         ),
         (_, true) => (
             OperatingMode::ZeroNative,
-            ActivationState::FullZeroOsActivated,
+            ActivationState::ZeroNativeBrokerReachable,
         ),
         (RequestedMode::Auto, false) => (
             OperatingMode::HostOs,
@@ -282,16 +286,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_with_live_cp167_socket_is_full_zero_os() {
+    fn auto_with_live_cp167_socket_binds_zero_native_without_kernel_claim() {
         let dir = temp_dir("live");
         let socket = dir.join("supervisor.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let decision = select_activation(RequestedMode::Auto, Some(&socket)).unwrap();
         assert_eq!(decision.mode, OperatingMode::ZeroNative);
-        assert_eq!(decision.state, ActivationState::FullZeroOsActivated);
+        assert_eq!(decision.state, ActivationState::ZeroNativeBrokerReachable);
         assert!(decision.detection.detected);
+        assert!(
+            decision
+                .message()
+                .contains("live Zero OS kernel boot not claimed")
+        );
         let forced = select_activation(RequestedMode::ZeroOs, Some(&socket)).unwrap();
-        assert_eq!(forced.state, ActivationState::FullZeroOsActivated);
+        assert_eq!(forced.state, ActivationState::ZeroNativeBrokerReachable);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

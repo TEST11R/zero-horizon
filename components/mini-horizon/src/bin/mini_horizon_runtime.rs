@@ -14,9 +14,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use zero_workload::activation::{
-    ActivationDecision, ActivationState, RequestedMode, select_activation,
-};
+use zero_workload::activation::{ActivationDecision, RequestedMode, select_activation};
 use zero_workload::contract::OperatingMode;
 
 fn fixture_setup_runtime(runtime: &mut HostRuntime) -> Result<(), HostRuntimeError> {
@@ -232,6 +230,7 @@ fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
             "  \"activation_state\": \"{}\",\n",
             "  \"zero_os_detected\": {},\n",
             "  \"fully_zero_activated\": {},\n",
+            "  \"live_zero_os_kernel_qualified\": false,\n",
             "  \"cp167_socket\": \"{}\",\n",
             "  \"socket\": \"{}\",\n",
             "  \"data_dir\": \"{}\",\n",
@@ -243,7 +242,7 @@ fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
         report.mode,
         report.state,
         report.detected,
-        report.state == ActivationState::FullZeroOsActivated.as_str(),
+        false,
         json_escape(&report.cp167_socket.display().to_string()),
         json_escape(&report.socket.display().to_string()),
         json_escape(&report.data_dir.display().to_string()),
@@ -260,6 +259,21 @@ fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
 fn fail(message: &str) -> ExitCode {
     eprintln!("mini-horizon-runtime: {message}");
     ExitCode::from(1)
+}
+
+/// Local adapter lease. This is not a Zero OS kernel lease.
+/// Override with `ZERO_HORIZON_LEASE_MS` (milliseconds from now). Default 5 minutes.
+fn adapter_lease_expires_unix_ms() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let ttl = env::var("ZERO_HORIZON_LEASE_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(5 * 60 * 1000);
+    now.saturating_add(ttl)
 }
 
 fn main() -> ExitCode {
@@ -312,11 +326,7 @@ fn main() -> ExitCode {
             HostRuntime::create(&options.data, &options.worker, seed, OperatingMode::HostOs)
         }
         OperatingMode::ZeroNative => {
-            let lease = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0)
-                .saturating_add(100 * 365 * 24 * 60 * 60 * 1000);
+            let lease = adapter_lease_expires_unix_ms();
             HostRuntime::create_zero_native_cp167(
                 &options.data,
                 &options.worker,

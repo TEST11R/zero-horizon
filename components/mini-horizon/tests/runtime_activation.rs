@@ -96,7 +96,7 @@ fn default_mode_is_auto_and_reports_host_os_without_zero() {
 }
 
 #[test]
-fn auto_with_live_cp167_socket_activates_full_zero_os() {
+fn auto_with_live_cp167_socket_binds_zero_native_without_kernel_claim() {
     let dir = temp_dir("auto-zero");
     let socket = dir.join("supervisor.sock");
     let _listener = UnixListener::bind(&socket).unwrap();
@@ -108,11 +108,22 @@ fn auto_with_live_cp167_socket_activates_full_zero_os() {
     stop(child);
     assert!(status.contains("\"mode\": \"zero-os\""), "{status}");
     assert!(
-        status.contains("\"activation_state\": \"full_zero_os_activated\""),
+        status.contains("\"activation_state\": \"zero_native_broker_reachable\""),
         "{status}"
     );
     assert!(status.contains("\"zero_os_detected\": true"), "{status}");
-    assert!(status.contains("FULL ZERO OS MODE (activated)"), "{status}");
+    assert!(
+        status.contains("\"fully_zero_activated\": false"),
+        "{status}"
+    );
+    assert!(
+        status.contains("\"live_zero_os_kernel_qualified\": false"),
+        "{status}"
+    );
+    assert!(
+        status.contains("live Zero OS kernel boot not claimed"),
+        "{status}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

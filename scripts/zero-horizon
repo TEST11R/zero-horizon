@@ -59,8 +59,8 @@ print_activation() {
   pid=$(json_field "$STATUS_FILE" pid)
   msg=$(json_field "$STATUS_FILE" message)
   case "$state" in
-    full_zero_os_activated)
-      echo "Activation: FULL ZERO OS MODE (activated)" ;;
+    zero_native_broker_reachable)
+      echo "Activation: ZERO-NATIVE MODE (CP167 broker socket reachable; live Zero OS kernel boot not claimed)" ;;
     host_managed_not_fully_activated)
       echo "Activation: HOST OS MODE (Zero OS not found - NOT fully Zero-activated)" ;;
     failed_closed_zero_os_unavailable)
