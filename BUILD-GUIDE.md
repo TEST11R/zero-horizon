@@ -1,0 +1,231 @@
+# Zero Horizon Build Guide
+
+**Repository:** `TEST11R/zero-horizon`  
+**Working branch at publication:** `work/project-status-sync`  
+**Planning revision:** 2026-12-24  
+**Purpose:** Reproducible instructions for building and checking the source currently present in this repository.
+
+This guide separates the buildable code that exists today from planned Zero Workload integration. It does not claim that both operating modes, a standalone Zero Workload daemon, or a production deployment are already implemented.
+
+## 1. Product and source layout
+
+Zero Horizon is one platform with two operating modes:
+
+| Component | Responsibility | Source location / present state |
+|---|---|---|
+| **Mini Horizon V2** | Application and provider catalogues, capabilities, scheduling, task coordination and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script |
+| **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | Logical component boundary in the current plan. Do not assume a separate crate, daemon or build target exists yet. |
+| **Zero Security Core** | Privileged security authority: policy, measured admission, key custody, sealing, revocation and protected lifecycle | Imported C source under `zero-core/`; builds through its Makefile |
+
+The two planned execution backends belong to Zero Workload:
+
+- **Host OS backend:** without Zero OS; host-managed controls only, with an explicit reduced security profile.
+- **Zero-native backend:** with Zero OS; requests measured admission and lifecycle operations from Zero Security Core.
+
+**Important:** The CP167 measured workload dispatcher was reported as a local commit in a separate Zero App/Zero Core checkout. It is not yet independently reconciled into this repository's `zero-core/` source. There is no honest all-in-one Zero Horizon build target until that source and the Zero Workload integration are actually present.
+
+Arcum Horizon is a separate repository and product. It is not a component of this build.
+
+## 2. Repository checkout and preflight
+
+Use Linux for the complete documented checks. From a fresh machine:
+
+```bash
+git clone --branch work/project-status-sync \
+  https://github.com/TEST11R/zero-horizon.git
+cd zero-horizon
+
+git status --short
+git branch --show-current
+git rev-parse HEAD
+git log -5 --oneline --decorate
+```
+
+For an existing checkout, inspect local changes before synchronizing. Do not discard, reset, clean, stash over, or overwrite another builder's work. Fetch first, inspect the branch and status, then fast-forward only when the worktree is safe to update:
+
+```bash
+git fetch origin
+git status --short
+git log --oneline --decorate --graph -12
+```
+
+If the working tree is dirty, preserve and inspect those changes before proceeding. Never force-push or rewrite shared history.
+
+## 3. Toolchain
+
+### Mini Horizon V2
+
+The repository pins Rust and Cargo **1.85.0** in `components/mini-horizon/rust-toolchain.toml`. The CI/check script requires that exact version and the `rustfmt` and `clippy` components. It also invokes Python 3.
+
+With rustup installed:
+
+```bash
+rustup toolchain install 1.85.0 \
+  --component rustfmt \
+  --component clippy
+rustup default 1.85.0
+rustc --version
+cargo --version
+python3 --version
+```
+
+The expected Rust and Cargo version is 1.85.0. The project check script fails if a different Cargo/Rust version is selected.
+
+### Zero Security Core
+
+The Zero Core Makefile uses a C11 compiler (normally GCC), GNU make and Linux system tools. Some guest qualification scripts additionally need QEMU, cpio, gzip and host-side AppArmor tooling. The signed-manifest guest runner additionally checks for `mkfs.ext4` and `truncate`.
+
+Do not install privileged hooks, arm Zero on the ordinary development host, or assume that a successful compiler run validates kernel security.
+
+## 4. Build and test Mini Horizon V2
+
+The component README specifies a one-time locked dependency fetch followed by its offline check script.
+
+```bash
+cd components/mini-horizon
+
+# One-time dependency fetch; requires access to the configured package registry.
+cargo fetch --locked
+
+# Formatting, strict Clippy, full locked/offline Rust tests,
+# Python template tests, SSDB restart-evidence verifier tests,
+# and optimized locked/offline release build.
+sh ci/check.sh
+```
+
+The script performs these checks in order:
+
+1. exact Rust/Cargo 1.85.0 toolchain check;
+2. `cargo fmt --all -- --check`;
+3. `cargo clippy --locked --offline --all-targets --all-features -- -D warnings`;
+4. `cargo test --locked --offline --all-targets --all-features`;
+5. client-app template/generator tests;
+6. SSDB restart-evidence verifier tests;
+7. `cargo build --locked --offline --release`.
+
+Optional Linux reproducibility check:
+
+```bash
+sh ci/check-reproducible.sh
+```
+
+This compares the configured fresh release build paths. A successful Mini Horizon check validates the Rust component and its included tests/fixtures; it does **not** prove a real provider process is isolated, an enrolled canonical SSDB service is available, production Auth/AMF is connected, or Terminal V4 is live.
+
+Return to the repository root after the check:
+
+```bash
+cd ../..
+```
+
+## 5. Build and test Zero Security Core
+
+From the Zero Horizon repository root:
+
+```bash
+# Build the Zero Core targets and run its source-custody build check.
+make -C zero-core -j2 all
+
+# Run the portable regression suite; this is the documented
+# non-privileged baseline before guest or host qualification.
+make -C zero-core -j2 test-portable
+```
+
+The Zero Core README also describes `make` and `make test` for its broader local test path. Do not treat the broader target as interchangeable with `test-portable`: privileged BPF, kernel, guest and host-dependent tests can have environment requirements or return BLOCKED/NOT RUN. Inspect the target and environment before running privileged tests.
+
+A build or portable-test pass is only software evidence for the checked source and environment. It is not a production-arming, host-root confidentiality, KVM, Firecracker, TPM, hardware or provider-security qualification.
+
+## 6. Guest qualification — only with the exact pinned inputs
+
+The repository contains AArch64 QEMU guest runners. They accept explicit kernel, rootfs-template and output paths; they do not discover or download the correct kernel/rootfs for you.
+
+### Broker/owner recovery guest
+
+```bash
+zero-core/scripts/run-broker-owner-e2e-guest.sh \
+  /absolute/path/to/pinned-kernel-image \
+  /absolute/path/to/rootfs-template \
+  /absolute/path/to/new-evidence-directory
+```
+
+The script defaults to three fresh QEMU runs. It can be configured through the environment variables documented in the script (including `QEMU_SYSTEM_AARCH64`, `E2E_RUNS` and `E2E_RECOVERY_SEED`). The recovery seed accepts `fresh`, `armed` or `corrupt`. Use only a disposable evidence directory and the intended pinned guest inputs.
+
+### Signed-manifest broker/owner guest
+
+```bash
+zero-core/scripts/run-broker-owner-manifest-e2e-guest.sh \
+  /absolute/path/to/pinned-kernel-image \
+  /absolute/path/to/rootfs-template \
+  /absolute/path/to/new-evidence-directory
+```
+
+This runner also builds the required guest tools, creates a disposable ext4 fs-verity image and runs the signed-manifest/LOCK guest acceptance. It requires the additional host tools checked by the script.
+
+**Do not substitute an arbitrary distro kernel and call it equivalent.** Record exact kernel package/build, architecture, QEMU version/mode, rootfs-template identity, commands, outputs and exit codes. QEMU TCG evidence is emulated guest evidence, not native hardware/KVM qualification.
+
+## 7. Zero Workload build status
+
+Zero Workload is the planned, mode-neutral execution/lifecycle boundary between Mini Horizon V2 and the execution backend. The current repository plan assigns it:
+
+- common typed spawn/query/stop semantics and receipts;
+- task/process identity and generation handling;
+- deadlines, termination, cleanup and retry semantics;
+- Host OS backend for Host OS mode;
+- Zero-native measured backend for Zero OS mode, delegating protected admission/control to Zero Security Core.
+
+At the time this guide was added:
+
+- Mini Horizon V2 has a source tree and a documented Rust build/check path.
+- Zero Security Core has a source tree and a documented Makefile build/test path.
+- The separate Zero Workload abstraction/backend integration is not yet represented as a verified standalone crate/daemon/build target in this repository.
+- CP167 (`0fba671`) is an owner-supplied external source handoff. Its branch/commit/evidence must be recovered, pinned, inspected and verified before calling the Zero-native backend integrated.
+- Host OS mode still needs its own implementation, capability detection, least-privilege execution and mode-specific conformance tests.
+
+Do not invent commands such as `cargo build -p zero-workload` or `make zero-workload` until those targets actually exist.
+
+## 8. Recommended full-repository verification sequence
+
+Run from the repository root, and record each result independently:
+
+```bash
+# 1. Mini Horizon V2
+(
+  cd components/mini-horizon
+  cargo fetch --locked
+  sh ci/check.sh
+)
+
+# 2. Zero Security Core
+make -C zero-core -j2 all
+make -C zero-core -j2 test-portable
+
+# 3. Repository diff and source hygiene
+git status --short
+git diff --check
+git diff --stat
+```
+
+Only run guest qualification after obtaining and verifying the exact pinned kernel/rootfs inputs. Do not state that a full Zero Horizon build passed unless all currently implemented components have been checked and any missing component or skipped gate is stated clearly.
+
+## 9. Evidence and checkpoint discipline
+
+For every meaningful build increment, record:
+
+- repository and branch;
+- source commit SHA and relevant upstream provenance;
+- host OS, kernel, architecture, compiler/toolchain and QEMU mode/version;
+- exact commands and exit codes;
+- test counts, failures, skipped tests and blocked prerequisites;
+- evidence directory and SHA-256 manifest;
+- what the run proves and what it does not prove;
+- next measurable acceptance criteria.
+
+Append actual test attempts to `checkpoints/TRYOUTS.md`. Update `checkpoints/LATEST.md` only when a Zero-Horizon-specific checkpoint has been genuinely produced. Preserve historical checkpoint entries. Keep external Zero App `CP` numbers distinct from this repository's `ZH-CP` sequence.
+
+## 10. Build safety rules
+
+- Do not run privileged sealing/arming commands on a normal host as part of a build check.
+- Do not use real owner keys, production credentials, live provider data or production SSDB data in test evidence.
+- Use disposable VMs, guest images and evidence directories for destructive or privileged qualification.
+- Do not weaken kernel checks, skip failed tests, downgrade security modes silently or misreport an inconclusive test as PASS.
+- Do not install services, deploy, change production data, merge to `main`, or publish a release from this guide.
+- Never overwrite another builder's work or force-push.

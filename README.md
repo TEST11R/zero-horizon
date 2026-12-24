@@ -35,6 +35,11 @@ The dual-mode architecture is the current **proposed planning direction**. See [
 - **Arcum Auth** is the canonical identity/authorization dependency.
 - **AMF/ANP** provide separately qualified service and remote-inter-instance routing contracts.
 
+## Build and continuation
+
+- [Build guide](BUILD-GUIDE.md) — pinned toolchains, Mini Horizon V2 checks, Zero Core build/portable tests, and guarded QEMU guest runners.
+- [Continuation prompt](CONTINUATION-PROMPT.md) — canonical architecture, CP167 source-recovery instructions, implementation order, build sequence and builder discipline.
+
 ## Status and handoff
 
 The repository's recorded checkpoint remains the one in [`checkpoints/LATEST.md`](checkpoints/LATEST.md); do not replace its ZH-CP numbering with a separate Zero App CP number. The owner supplied a CP167 Zero App / Zero Core handoff (`0fba671`) as an external integration input; its source/evidence still require reconciliation and verification in this workspace. See [the remaining-work plan](docs/REMAINING-WORK-PLAN.md).
