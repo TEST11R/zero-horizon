@@ -608,6 +608,146 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_console_claim_survives_reopen() {
+        use arcum_domain::{execution_authority::Lease, typed_read::ReadRequest};
+        use arcum_store::ship_authority::{
+            leases::{outcome_signing_bytes, OutcomeEvidence, Phase},
+            runtime_registry::{observation_bytes, HostObservation, ReadQuery},
+        };
+        use std::os::unix::fs::MetadataExt;
+        fn size(path: &Path) -> (u64, u64) {
+            let meta = fs::symlink_metadata(path).unwrap();
+            if meta.is_dir() {
+                return fs::read_dir(path)
+                    .unwrap()
+                    .map(|e| size(&e.unwrap().path()))
+                    .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
+            }
+            (meta.len(), meta.blocks() * 512)
+        }
+        with_provisioned_host(|ids, runtime, cat, state| {
+            let keys = load_keys(state).unwrap();
+            let ctx = runtime.select_member(ids.master).unwrap();
+            let at = now();
+            let observation = HostObservation {
+                id: Uuid::new_v4(),
+                ship: ids.ship,
+                resource: ids.resource,
+                connector: ids.connector,
+                generation: ids.generation,
+                host_identity: [0x5a; 32],
+                observed_at: at,
+                expires: at + 120,
+            };
+            let sig = keys
+                .device
+                .sign(&observation_bytes(&observation))
+                .to_bytes();
+            let mut query = ReadQuery {
+                resource: ids.resource,
+                tool: ids.terminal_tool,
+                grant: ids.terminal_grant,
+                job: Uuid::new_v4(),
+                operation: &ReadRequest::TerminalOpen { cols: 80, rows: 24 },
+                observation: &observation,
+                observation_signature: &sig,
+                independent_host_identity: observation.host_identity,
+                allocation: None,
+                now: at,
+            };
+            let initial = size(state);
+            let resolved = runtime.resolve_operation(&ctx, cat, &query).unwrap();
+            let (_, signature) = resolved
+                .admit_member_signed::<arcum_store::StoreError>(&ctx, |current, issued_at| {
+                    let lease = Lease {
+                        binding: current.binding.clone(),
+                        nonce: Uuid::new_v4(),
+                        issued_at,
+                        expires_at: current
+                            .valid_until
+                            .min(observation.expires)
+                            .min(issued_at + current.max_lease_seconds.min(120)),
+                    };
+                    let signature = keys.issuer.sign(&lease.signing_bytes()).to_bytes();
+                    Ok((lease, signature))
+                })
+                .unwrap();
+            query.now = now();
+            let dispatch = runtime
+                .resolve_operation(&ctx, cat, &query)
+                .unwrap()
+                .claim_member(&ctx, Uuid::new_v4(), &signature)
+                .unwrap();
+            let (job, fence) = runtime
+                .lease_store()
+                .inspect(&ctx, query.job, false)
+                .unwrap();
+            assert_eq!(job.phase, Phase::DispatchClaimed);
+            let evidence = OutcomeEvidence {
+                ship: ids.ship,
+                job: query.job,
+                nonce: job.lease.nonce,
+                connector: ids.connector,
+                generation: ids.generation,
+                job_revision: job.revision,
+                operation_digest: job.lease.binding.operation_digest,
+                phase: Phase::Succeeded,
+                observed_at: now(),
+                digest: arcum_domain::execution_authority::operation_digest(b"terminal-closed"),
+            };
+            let report = keys
+                .device
+                .sign(&outcome_signing_bytes(&evidence))
+                .to_bytes();
+            assert!(runtime
+                .lease_store()
+                .confirm_outcome(fence, Uuid::new_v4(), &evidence, &report, false, now())
+                .is_err());
+            let bridge: serde_json::Value =
+                serde_json::from_slice(&fs::read(state.join("bridge.json")).unwrap()).unwrap();
+            let route: RackRoute = serde_json::from_value(bridge["route"].clone()).unwrap();
+            let registry = RouteRegistry::validate(vec![route]).unwrap();
+            let claimed = size(state);
+            for _ in 0..20 {
+                let fresh = ShipRuntimeRegistry::open(
+                    &registry,
+                    route.scope,
+                    Path::new(bridge["connection"].as_str().unwrap()),
+                )
+                .unwrap();
+                let member = fresh.select_member(ids.master).unwrap();
+                query.now = now();
+                let resolved = fresh.resolve_operation(&member, cat, &query).unwrap();
+                resolved
+                    .authorize_claimed_member_terminal(
+                        &member,
+                        &dispatch,
+                        &signature,
+                        &keys.device.verifying_key().to_bytes(),
+                    )
+                    .unwrap();
+                assert!(resolved
+                    .authorize_claimed_member_terminal(
+                        &member,
+                        &dispatch,
+                        &signature,
+                        &keys.issuer.verifying_key().to_bytes()
+                    )
+                    .is_err());
+                assert_eq!(
+                    fresh
+                        .lease_store()
+                        .inspect(&member, query.job, false)
+                        .unwrap(),
+                    (job.clone(), fence)
+                );
+                assert_eq!(size(state), claimed);
+            }
+            eprintln!("apparent/allocated bytes before {initial:?}, claimed {claimed:?}, after 20 reopens {:?}",size(state));
+        });
+    }
+
+    #[test]
     fn host_facts_requires_current_scoped_policy() {
         with_provisioned_host(|ids, runtime, cat, state| {
             let tools = cat.tools.to_vec();

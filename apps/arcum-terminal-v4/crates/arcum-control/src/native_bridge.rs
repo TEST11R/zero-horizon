@@ -11,7 +11,7 @@ use arcum_domain::{
 use arcum_store::{
     commercial::ship::ShipCommercial,
     ship_authority::{
-        leases::{outcome_signing_bytes, JobSummary, OutcomeEvidence, Phase},
+        leases::JobSummary,
         runtime_registry::{Catalog, ShipRuntimeRegistry},
         workspace::Workspace,
     },
@@ -154,7 +154,6 @@ impl NativeBridge {
         self.terminals = Some(Arc::new(TerminalAccess {
             runtime,
             origin,
-            registry: self.registry.clone(),
             slots: Arc::new(tokio::sync::Semaphore::new(TERMINAL_SLOTS)),
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }));
@@ -1231,7 +1230,6 @@ struct TerminalEntry {
 struct TerminalAccess {
     runtime: Arc<dyn crate::native_terminal::TerminalRuntime>,
     origin: String,
-    registry: ShipRuntimeRegistry,
     slots: Arc<tokio::sync::Semaphore>,
     sessions: std::sync::Mutex<std::collections::HashMap<Uuid, Arc<TerminalEntry>>>,
 }
@@ -1246,83 +1244,8 @@ impl TerminalAccess {
             entry
                 .cancelled
                 .store(true, std::sync::atomic::Ordering::Release);
-            self.confirm_closed(&entry);
-        }
-    }
-
-    fn confirm_closed(&self, entry: &TerminalEntry) {
-        let Ok(session) = entry.session.lock() else {
-            return;
-        };
-        let open = session.signed_open().clone();
-        let ctx = session.context().clone();
-        drop(session);
-        let store = self.registry.lease_store();
-        let Ok((job, fence)) = store.inspect(&ctx, open.dispatch.lease.binding.job, false) else {
-            return;
-        };
-        if !matches!(job.phase, Phase::DispatchClaimed | Phase::CancelRequested) {
-            return;
-        }
-        let Some(now) = now() else {
-            return;
-        };
-        let digest = arcum_domain::execution_authority::operation_digest(b"terminal-closed");
-        let evidence = OutcomeEvidence {
-            ship: job.lease.binding.ship,
-            job: job.lease.binding.job,
-            nonce: job.lease.nonce,
-            connector: job.lease.binding.connector,
-            generation: job.lease.binding.connector_generation,
-            job_revision: job.revision,
-            operation_digest: job.lease.binding.operation_digest,
-            phase: Phase::Succeeded,
-            observed_at: now,
-            digest,
-        };
-        let Ok(signature) = self.runtime.sign_outcome(&outcome_signing_bytes(&evidence)) else {
-            return;
-        };
-        let _ = store.confirm_outcome(fence, Uuid::new_v4(), &evidence, &signature, true, now);
-    }
-
-    fn reap_expired(&self, ctx: &arcum_domain::ship::ShipContext) {
-        let store = self.registry.lease_store();
-        let Ok((jobs, _)) = store.own_jobs(ctx) else {
-            return;
-        };
-        let Some(now) = now() else {
-            return;
-        };
-        for summary in jobs {
-            if summary.capability != arcum_domain::execution_authority::Capability::TerminalOpen {
-                continue;
-            }
-            if summary.phase.terminal() || now < summary.expires_at {
-                continue;
-            }
-            let Ok((job, fence)) = store.inspect(ctx, summary.id, false) else {
-                continue;
-            };
-            if !matches!(job.phase, Phase::DispatchClaimed | Phase::CancelRequested) {
-                continue;
-            }
-            let digest = arcum_domain::execution_authority::operation_digest(b"terminal-expired");
-            let evidence = OutcomeEvidence {
-                ship: job.lease.binding.ship,
-                job: job.lease.binding.job,
-                nonce: job.lease.nonce,
-                connector: job.lease.binding.connector,
-                generation: job.lease.binding.connector_generation,
-                job_revision: job.revision,
-                operation_digest: job.lease.binding.operation_digest,
-                phase: Phase::Failed,
-                observed_at: now,
-                digest,
-            };
-            if let Ok(signature) = self.runtime.sign_outcome(&outcome_signing_bytes(&evidence)) {
-                let _ = store.confirm_outcome(fence, Uuid::new_v4(), &evidence, &signature, true, now);
-            }
+            // Local cancellation releases only the browser permit. Neither
+            // disconnect nor expiry proves the supervisor reaped the worker.
         }
     }
 }
@@ -1369,11 +1292,7 @@ async fn terminal_open(
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let runtime = t.runtime.clone();
-    let reaper = t.clone();
     let session = tokio::task::spawn_blocking(move || {
-        if let Ok(ctx) = reaper.registry.select_member(a.user) {
-            reaper.reap_expired(&ctx);
-        }
         crate::native_terminal::Session::open(
             runtime.as_ref(),
             &s.registry,

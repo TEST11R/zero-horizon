@@ -30,12 +30,6 @@ use uuid::Uuid;
 pub trait TerminalRuntime: Send + Sync {
     fn available(&self, resource: &InventoryResource) -> bool;
     fn open(&self, resource: &InventoryResource) -> Result<TerminalChannel, DeliveryError>;
-    /// Host-mode runtimes can sign a connector outcome so a closed console
-    /// releases its native lease slot. Default keeps the original fail-closed
-    /// behaviour used by fixtures that do not own device custody.
-    fn sign_outcome(&self, _bytes: &[u8]) -> Result<[u8; 64], DeliveryError> {
-        Err(DeliveryError::Signer)
-    }
 }
 
 pub trait TerminalTransport: Read + Write + Send {

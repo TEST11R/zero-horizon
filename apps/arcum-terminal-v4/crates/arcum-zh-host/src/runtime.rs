@@ -392,9 +392,6 @@ impl TerminalRuntime for HostTerminalRuntime {
             }),
         })
     }
-    fn sign_outcome(&self, bytes: &[u8]) -> Result<[u8; 64], DeliveryError> {
-        Ok(self.cfg.device.sign(bytes).to_bytes())
-    }
 }
 
 struct TermStream {

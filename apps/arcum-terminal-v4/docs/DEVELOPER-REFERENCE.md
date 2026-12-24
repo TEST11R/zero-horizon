@@ -1,5 +1,11 @@
 # Developer reference
 
+### Integrated Console persistence
+
+Browser removal cancels the local session and releases its browser permit when references drop. Neither disconnect nor expiry proves task exit. The integrated host no longer signs outcomes on those events. Mini Horizon records PTY readiness in the invocation receipt. Its current observe operation returns the saved receipt. It does not attest later exit. Without independent reconciliation, eight unconfirmed dispatches can exhaust the default TerminalOpen limit. Do not clear jobs or bypass this limit.
+
+Run `cargo test --release --locked --offline -p arcum-zh-host --bin arcum-zh-host unconfirmed_console -- --nocapture` on Linux. The disposable host uses its provisioned local keys, admits and claims one terminal lease, rejects a signed self-report without independent confirmation and reopens the registry 20 times. Each iteration checks the worker key, rejects the issuer key, compares the whole job and fence, and counts regular file bytes and allocated blocks across the lab. This does not run a worker, browser or canonical GRID. AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
 Integrated PTY lifecycle checks run with `cargo test --locked --offline --release -p arcum-zh-host -- --nocapture`. The Linux worker test uses the production PTY spawn and reap functions with a fixed Bash arithmetic fixture, no login profile and no listener. It verifies session ownership, distinct results within one second, direct child disappearance and an empty workspace for 20 cycles. The relay test uses memory streams. HTTP disconnect alone does not release an independently supervised job. AI work, NOT RELEASE, not independently reviewed by a human specialist.
 
 The integrated Linux File Manager worker requires procfs at `/proc/self/fd` and a trusted, stable workspace configuration without symlink ancestors. It pins parent directories during each operation. Root listing remains available. Linked entries may appear in listings but cannot be opened or changed through file actions. Concurrent edits are not transactional. Run `cargo test --release --locked --offline -p arcum-zh-host --test files` for disposable worker coverage. AI work, NOT RELEASE, not independently reviewed by a human specialist.

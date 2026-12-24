@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Removed automatic Console outcome signing from browser disconnect and lease expiry. Unconfirmed dispatches keep their native slots pending independent reconciliation.
+
 - Integrated Console now reaps the PTY child before acknowledging closure. Relay EOF and malformed worker replies fail closed. Browser disconnect remains local.
 
 - Integrated Linux File Manager now pins workspace directories, rejects linked targets and prevents workspace root mutation.

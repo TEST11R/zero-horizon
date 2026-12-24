@@ -758,6 +758,7 @@
       "GET /v4/console-assets/{name}"
     ],
     "carrier": "deployment supplied TerminalRuntime",
+    "disconnect_or_expiry_releases_claimed_slot": false,
     "browser_transport": "bounded same-origin sequential HTTP exchanges",
     "exact_credential_bound": true,
     "session_limit": 8,

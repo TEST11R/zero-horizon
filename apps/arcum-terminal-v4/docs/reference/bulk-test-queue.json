@@ -5,6 +5,14 @@
   "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
   "pending": [
     {
+      "id": "ZH-CONSOLE-PERSISTENCE",
+      "work": "Bind independently observed Zero Workload exit to the exact dispatch before slot release. Measure 20 genuine signed-in sessions and restart.",
+      "source_revision": "24e45dd8fdc09d11c7c5a310b08d9509d8986421 (candidate base)",
+      "command": ["cargo", "test", "--release", "--locked", "--offline", "-p", "arcum-zh-host", "--bin", "arcum-zh-host", "unconfirmed_console", "--", "--nocapture"],
+      "status": "pending",
+      "local_scope": "One durable claim and 20 registry reopens only. Independent completion, slot reuse and multi-session storage growth remain unverified."
+    },
+    {
       "id": "ZH-PTY-LIFECYCLE",
       "work": "Verify signed-in Console cycles through Zero Workload including supervisor receipts, slot recovery and persistent storage bounds",
       "source_revision": "b8c500902307b8aeda2d1e4a455f8e2bf2c9188d (candidate base)",
