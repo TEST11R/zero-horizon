@@ -962,3 +962,11 @@ A test execution and a security result are different claims. A missing prerequis
 - `cargo test --release --locked --offline --test action_module_pipeline --test workload_orchestration`: 11 passed. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
 - No live services or kernel policy changed. Normal Host OS wait behavior is not a qualified independent containment receipt, terminal lease release, or live browser test; cgroup not writable in this disposable lab. Signed owned-exit scope remains unchanged.
 
+## Framed ZHIP historical exit read (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base `4ea828e450522a5766e94f47d24686161b944c5b`; local isolated Linux, Rust/Cargo 1.89.0. Preserved concurrent progress record.
+- `cargo test --release --locked --offline --test owned_exit -- --nocapture --test-threads=1`: 3 passed. After the real 20-cycle fixture and durable restart, a connected Unix socket pair exercised the actual `IpcServer::serve_once`, Ed25519 client handshake, framed `observe_owned_exit`, exact persisted signature verification against the independently expected fixture authority key, anonymous/cross-app/unknown task refusal. No TCP or Unix listener was opened by this fixture. Final apparent/allocated snapshot (7,330, 8,192) to (142,020, 143,360).
+- This is local framed IPC evidence, not a normal live service listener, independent installed signer custody, descendant containment, Terminal lease release or browser E2E. No live or production changes.
+

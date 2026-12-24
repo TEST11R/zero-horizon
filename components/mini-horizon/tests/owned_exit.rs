@@ -311,12 +311,82 @@ fn readiness_then_owned_exit() {
         runtime.observe(&identity, previous).unwrap().result,
         Some(0)
     );
+    let expected_wire = runtime.observe_owned_exit(&identity, previous).unwrap();
     // Exercise the receipt boundary against an actual changed authority key.
     runtime.auth_mut().enroll_app(&different_key).unwrap();
     assert!(runtime.observe(&identity, previous).is_err());
     assert!(runtime.receipts_for(&identity).is_empty());
     assert!(runtime.observe_owned_exit(&identity, previous).is_err());
+    // The changed key above is an unpersisted fixture. Reopen the exact prior
+    // durable state and exercise the real framed ZHIP server over a connected
+    // local socket pair (not a listener, live deployment or browser test).
+    drop(runtime);
+    let runtime = open();
+    verify_wire_observation(runtime, previous, &expected_wire);
     fs::remove_dir_all(dir).unwrap();
+}
+
+fn verify_wire_observation(
+    runtime: HostRuntime,
+    task_id: u64,
+    expected: &mini_horizon_v2::owned_exit::SignedOwnedProcessExit,
+) {
+    use mini_horizon_v2::{
+        auth::{handshake_bytes, hex_decode, hex_encode, public_from_seed, sign_with_seed},
+        ipc::{IpcRequest, IpcResponse, IpcServer, read_frame, write_frame},
+        ipc_client::empty_request,
+    };
+    use std::os::unix::net::UnixStream;
+    let (mut client, mut peer) =
+        UnixStream::pair().expect("local connected ZHIP test transport required");
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server = IpcServer::new(runtime);
+    let thread = std::thread::spawn(move || server.serve_once(&mut peer).unwrap());
+    let challenge: IpcResponse = serde_json::from_slice(&read_frame(&mut client).unwrap()).unwrap();
+    assert!(challenge.ok);
+    let nonce = hex_decode(&challenge.nonce).unwrap();
+    let mut request = empty_request("observe_owned_exit");
+    request.tenant = TENANT.into();
+    request.app = APP.into();
+    request.publisher = PUBLISHER.into();
+    request.task_id = task_id;
+    let mut call = |req: &IpcRequest| -> IpcResponse {
+        write_frame(&mut client, &serde_json::to_vec(req).unwrap()).unwrap();
+        serde_json::from_slice(&read_frame(&mut client).unwrap()).unwrap()
+    };
+    let anonymous = call(&request);
+    assert!(!anonymous.ok && anonymous.body.is_empty());
+    let mut handshake = empty_request("handshake");
+    handshake.tenant = TENANT.into();
+    handshake.app = APP.into();
+    handshake.publisher = PUBLISHER.into();
+    handshake.signature = hex_encode(&sign_with_seed(
+        &TERMINAL_SEED,
+        &handshake_bytes(&nonce, TENANT, APP, PUBLISHER),
+    ));
+    assert!(call(&handshake).ok);
+    let response = call(&request);
+    assert!(response.ok);
+    assert_eq!(response.task_id, task_id);
+    assert!(response.result.is_none() && response.events.is_empty());
+    let evidence: mini_horizon_v2::owned_exit::SignedOwnedProcessExit =
+        serde_json::from_str(&response.body).unwrap();
+    assert_eq!(&evidence, expected);
+    assert!(evidence.verify(&public_from_seed(&AUTH_SEED), &expected.observation.binding));
+    request.app = "app.other".into();
+    let wrong = call(&request);
+    assert!(!wrong.ok && wrong.body.is_empty());
+    request.app = APP.into();
+    request.task_id = u64::MAX;
+    let unknown = call(&request);
+    assert!(!unknown.ok && unknown.body.is_empty());
+    drop(client);
+    thread.join().unwrap();
 }
 
 #[test]
