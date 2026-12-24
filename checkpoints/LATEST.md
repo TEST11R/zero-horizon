@@ -1,3 +1,31 @@
+# Zero-Horizon latest checkpoint — ZH-CP-167
+
+**CP167: VALIDATED for the bounded measured workload dispatcher on disposable AArch64 QEMU.** The broker now exposes authenticated APP_SPAWN, APP_QUERY and APP_STOP commands. A private sequence-protected supervisor protocol carries only a signed-manifest index or opaque task handle; callers cannot provide paths, shell commands, argv/envp or PIDs. The broker derives dispatchable app indexes from the exact owner-verified manifest after FS-verity verification and enrollment. The supervisor independently validates the sealed catalog and only launches the exact measured app entries under /arcum/apps. Supervisor entries remain non-dispatchable regardless of where they appear in the signed manifest.
+
+The measured launch sequence uses kernel-admitted groups and clone3(CLONE_PIDFD), revalidates the supervisor and workload receipts through the original seal-owner thread, freezes/revalidates the group, then releases the application gate. QUERY observes retained pidfds. STOP and abort use admission RPC v3: the owner thread re-verifies the workload receipt and alone sends TERM/KILL. The BPF task_kill owner-only rule is preserved; the supervisor has no direct protected-task signal authority.
+
+**Verification:** native lifecycle and owner-RPC tests pass, including a real TERM through the original owner-thread callback. Signed manifest and dispatch protocol unit tests pass. Owner-RPC and dispatch-protocol repeat suites pass 10/10 each. Nine changed C translation units pass GCC -fanalyzer with -Werror. Disposable AArch64 QEMU standard manifest ordering passes 3/3; a supervisor-first manifest passes 1/1, proving app index 1 launches and supervisor index 0 is refused. Every full guest confirms SPAWN/RUNNING, QUERY/RUNNING, STOP by owner-mediated pidfd, QUERY/STOPPED, supervisor non-dispatchability, authenticated LOCK, data-key wipe and Guardian reaping.
+
+Evidence: [CP167 dispatch engineering note](../docs/CP167-SUPERVISOR-WORKLOAD-DISPATCH.md), [CP167 history](history/ZH-CP-167-2026-12-23.md), and [CP167 validation bundle](../zero-core/tests/results/cp167-owner-mediated-workload-dispatch-20261223/).
+
+**Boundary:** CP167 closes the bounded dispatcher software slice, not overall production readiness. Live Mini Horizon provider registration/readiness, Arcum Auth authorization/revocation, AMF/ANP routing and the Terminal V4 enrollment/remote-operation pilot remain open. Native KVM/Firecracker/jailer, physical TPM anti-rollback, power-loss and provider snapshot rollback, independent security review, signed OS/app packages and upgrade/rollback/backup/operations remain open. No GitHub push or production deployment was made. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
+# Zero-Horizon latest checkpoint — ZH-CP-166
+
+**CP166: VALIDATED for the dedicated measured supervisor bootstrap on disposable AArch64 QEMU.** CP161–CP166 close the core kernel-first bridge: the broker enrolls the owner-signed FS-verity manifest, stages a separate supervisor, obtains an owner-signed lease for that exact PID/TID, registers the Guardians and arms Zero, then transfers only the measured image FD, supervisor pidfd and private owner-RPC endpoint. The stub enters the enforcing `arcum-broker` AppArmor profile and installs Landlock before ARM; both confinement domains are inherited by the measured worker. No broker secret mapping or BPF map FD is transferred.
+
+The owner-thread adapter verifies the supervisor's lease and the workload TASK_STORAGE/inventory records, binds reported image identity to the frozen FS-verity allow map, and rejects tampered digests and role substitution. The lifecycle launcher obtains post-ARM workload pidfds through `clone3(CLONE_PIDFD)`, not the blocked `pidfd_open()` syscall. The supervisor retains a kernel-admitted group object. Authenticated LOCK gates the channel and wipes the data key; the protected-task reaper then kills/reaps the separate supervisor.
+
+**Verification:** 21 lifecycle scenarios plus RPC tests pass; ten full lifecycle/RPC repeats previously passed (10/10); current strict-suite diagnostic passes. Broker, broker-test, BPF guest, measured-exec guest, channel test and separate-PID lease test build/pass. GCC `-fanalyzer` is clean for broker, seal, handshake and owner adapter; seven changed objects compile with `-Werror`. The three-run production owner-manifest QEMU suite passed before the final AppArmor tightening, and a fresh run after the explicit pre-ARM AppArmor+Landlock transition passed with supervisor reaping. The final stricter three-run repeat also passed (3/3), with the explicit pre-ARM AppArmor+Landlock inheritance marker present in every run.
+
+Evidence: [CP161–CP166 integration note](../docs/CP161-CP166-KERNEL-FIRST-LAUNCH-INTEGRATION.md), [CP166 history](history/ZH-CP-166-2026-12-23.md), and [CP161–CP166 validation bundle](../zero-core/tests/results/cp161-cp166-kernel-first-integration-20261223/).
+
+**Boundary:** the supervisor owns a persistent kernel-admitted group but the complete public SPAWN/STOP/QUERY protocol and live measured workload dispatch to Mini Horizon providers are not yet implemented. AppArmor `ix` packaging must match each deployed measured supervisor path. Native KVM/Firecracker/TPM, physical rollback/power-loss, independent security review, live SSDB GRID/Arcum Auth/AMF integration, Terminal V4 pilot and signed release operations remain open. ZH-015 and overall Zero Horizon remain PARTIAL.
+
+---
+
 # Zero-Horizon latest checkpoint — ZH-CP-160
 
 **CP160: VALIDATED for the isolated lifecycle prototype's FS-verity measured-source execution path on era (AArch64).** Added `zp_group_spawn_measured_exec_held()` alongside the sealed-memfd prototype API. It opens the original source read-only with openat2 no-symlink/no-magiclink resolution, validates ELF/permissions, measures FS-verity SHA-256, compares the caller-supplied expected digest, checks source identity stability and executes the same source FD with execveat. It has no memfd or unmeasured fallback. The measured child withholds broad /proc/self EXECUTE and grants READ_FILE|EXECUTE only to the exact source inode after a device/inode check. Process references record the integrity mode and digest.

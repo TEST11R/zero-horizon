@@ -28,6 +28,82 @@ struct cb_state { size_t enrolled, fail_on, arm_calls, arm_members; int fail_arm
 static char self_executable[4096];
 static char temp_directory[] = "/tmp/zp-lifecycle-XXXXXX";
 
+struct kernel_admission_test_state {
+    uint64_t generation;
+    uint8_t expected_sha256[32];
+    int supervisor_checks;
+    int workload_checks;
+    int reject_supervisor;
+    int reject_workload;
+};
+
+static int kernel_test_verify_supervisor(uint64_t generation, void *context) {
+    struct kernel_admission_test_state *state = context;
+    if (!state || generation != state->generation || getpid() <= 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    state->supervisor_checks++;
+    if (state->reject_supervisor) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    return 0;
+}
+
+static int kernel_test_verify_workload(
+    int pidfd, const struct zp_process_ref *ref, void *context) {
+    struct kernel_admission_test_state *state = context;
+    struct pollfd watched = {.fd = pidfd, .events = POLLIN, .revents = 0};
+    int rc;
+    if (!state || !ref || pidfd < 0 ||
+        fcntl(pidfd, F_GETFD) < 0 ||
+        ref->generation != state->generation ||
+        ref->pid <= 0 ||
+        ref->exec_integrity != ZP_EXEC_INTEGRITY_FSVERITY_SHA256 ||
+        ref->role != ZP_ROLE_PROVIDER ||
+        memcmp(ref->exec_sha256, state->expected_sha256, 32) != 0) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    do { rc = poll(&watched, 1, 0); } while (rc < 0 && errno == EINTR);
+    if (rc != 0 || watched.revents != 0) {
+        errno = rc < 0 ? errno : ESRCH;
+        return -1;
+    }
+    state->workload_checks++;
+    if (state->reject_workload) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    return 0;
+}
+
+
+
+static int kernel_test_signal_workload(
+    int pidfd, const struct zp_process_ref *ref, int signal_number,
+    void *context) {
+    struct kernel_admission_test_state *state = context;
+    if (!state || !ref || pidfd < 0 ||
+        fcntl(pidfd, F_GETFD) < 0 ||
+        ref->generation != state->generation || ref->pid <= 0 ||
+        ref->role != ZP_ROLE_PROVIDER ||
+        ref->identity_source != ZP_IDENTITY_SOURCE_KERNEL_PIDFD ||
+        (signal_number != SIGTERM && signal_number != SIGKILL)) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+#ifdef SYS_pidfd_send_signal
+    return (int)syscall(SYS_pidfd_send_signal, pidfd, signal_number, NULL, 0u);
+#else
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+
+
 static int enroll_cb(const struct zp_process_ref *ref, void *context) {
     struct cb_state *state = context;
     if (!ref || ref->pid <= 0 || !ref->start_ticks || !ref->pid_ns_inode ||
@@ -847,6 +923,148 @@ static int test_measured_exec_runs_verified_source_when_available(void) {
     return 0;
 }
 
+static int test_kernel_first_admission_mode_when_available(void) {
+    const char *verity_path = getenv("ZP_TEST_FSVERITY_EXEC");
+    struct kernel_admission_test_state state;
+    struct zp_group group;
+    struct cb_state legacy_callbacks = {0};
+    struct zp_process_ref ref;
+    struct { struct fsverity_digest header; uint8_t bytes[64]; } digest;
+    char marker_fail[256], marker_ok[256];
+    char *argv[5], *envp[] = {"PATH=/usr/bin:/bin", "LANG=C", NULL};
+    int source = -1;
+
+    if (!verity_path || !*verity_path) {
+        puts("SKIP kernel-first launch adapter requires the positive FS-verity fixture");
+        return 0;
+    }
+    memset(&state, 0, sizeof state);
+    state.generation = 2024;
+    source = open(verity_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    CHECK(source >= 0, "open kernel-first FS-verity fixture");
+    memset(&digest, 0, sizeof digest);
+    digest.header.digest_size = sizeof digest.bytes;
+    CHECK(ioctl(source, FS_IOC_MEASURE_VERITY, &digest.header) == 0 &&
+          digest.header.digest_algorithm == FS_VERITY_HASH_ALG_SHA256 &&
+          digest.header.digest_size == 32,
+          "measure kernel-first FS-verity fixture");
+    memcpy(state.expected_sha256, digest.bytes, 32);
+    CHECK(close(source) == 0, "close measured source fixture");
+    source = -1;
+
+    CHECK(make_path(marker_fail, sizeof marker_fail,
+                    "kernel-first-recheck-abort.marker") == 0,
+          "kernel-first abort marker path");
+    state.reject_supervisor = 1;
+    errno = 0;
+    CHECK(zp_group_init_kernel_admitted(
+              &group, state.generation, kernel_test_verify_supervisor,
+              kernel_test_verify_workload,
+              kernel_test_signal_workload, &state) == -1 &&
+          errno == EKEYREJECTED,
+          "kernel-first group creation is denied while supervisor is unarmed/revoked");
+    state.reject_supervisor = 0;
+    CHECK(zp_group_init_kernel_admitted(
+              &group, state.generation, kernel_test_verify_supervisor,
+              kernel_test_verify_workload,
+              kernel_test_signal_workload, &state) == 0,
+          "initialize only after supervisor/armed-state callback succeeds");
+    CHECK(state.supervisor_checks == 2 && group.kernel_admitted,
+          "kernel-first mode records pre-fork supervisor verification");
+
+    argv[0] = (char *)verity_path; argv[1] = "--zp-worker";
+    argv[2] = "exit"; argv[3] = marker_fail; argv[4] = NULL;
+    errno = 0;
+    CHECK(zp_group_spawn_exec_held(&group, verity_path, argv, envp,
+                                   ZP_ROLE_PROVIDER, &ref) == -1 &&
+          errno == EPERM,
+          "kernel-first mode refuses sealed-memfd prototype launch");
+    CHECK(group.member_count == 0,
+          "rejected sealed launch forks no child");
+
+    state.reject_workload = 1;
+    errno = 0;
+    CHECK(zp_group_spawn_measured_exec_held(
+              &group, verity_path, state.expected_sha256, argv, envp,
+              ZP_ROLE_PROVIDER, &ref) == -1 && errno == EKEYREJECTED,
+          "kernel workload-record verifier can reject a newly forked child");
+    CHECK(group.member_count == 0 && marker_absent(marker_fail) == 0,
+          "child rejected by read-only kernel verifier is killed before group admission");
+    state.reject_workload = 0;
+
+    CHECK(zp_group_spawn_measured_exec_held(
+              &group, verity_path, state.expected_sha256, argv, envp,
+              ZP_ROLE_PROVIDER, &ref) == 0,
+          "kernel-first mode launches only measured original source FD");
+    CHECK(state.workload_checks == 2,
+          "kernel-created workload record callback runs immediately after fork");
+
+    errno = 0;
+    CHECK(zp_group_freeze(&group, enroll_cb, arm_cb,
+                         &legacy_callbacks) == -1 && errno == EPERM,
+          "kernel-first mode cannot run prototype enroll/arm callbacks");
+    CHECK(legacy_callbacks.enrolled == 0 && legacy_callbacks.arm_calls == 0,
+          "prototype callbacks are never invoked in kernel-first mode");
+
+    CHECK(zp_group_freeze_kernel_admitted(&group) == 0,
+          "freeze by revalidating pre-armed supervisor and kernel workload records");
+    CHECK(state.supervisor_checks == 5 && state.workload_checks == 3,
+          "freeze rechecks supervisor and kernel-created workload record");
+    CHECK(marker_absent(marker_fail) == 0,
+          "kernel-first workload remains held before shared user gate release");
+
+    /* Simulate the owner lease/Guardian verification becoming invalid between
+     * freeze and release. The final pre-release recheck must abort held work. */
+    state.reject_supervisor = 1;
+    errno = 0;
+    CHECK(zp_group_release_all(&group) == -1 && errno == EKEYREJECTED,
+          "release rechecks the armed supervisor and fails closed on revocation");
+    CHECK(group.state == ZP_GROUP_FAILED_CLOSED &&
+          group.members[0].reaped,
+          "failed final supervisor recheck kills and reaps held child");
+    CHECK(marker_absent(marker_fail) == 0,
+          "revoked kernel-first workload never executes");
+    CHECK(zp_group_destroy(&group) == 0,
+          "destroy aborted kernel-first group");
+
+    state.reject_supervisor = 0;
+    CHECK(make_path(marker_ok, sizeof marker_ok,
+                    "kernel-first-success.marker") == 0,
+          "kernel-first success marker path");
+    CHECK(zp_group_init_kernel_admitted(
+              &group, state.generation, kernel_test_verify_supervisor,
+              kernel_test_verify_workload,
+              kernel_test_signal_workload, &state) == 0,
+          "reinitialize kernel-first group for valid release");
+    argv[3] = marker_ok;
+    CHECK(zp_group_spawn_measured_exec_held(
+              &group, verity_path, state.expected_sha256, argv, envp,
+              ZP_ROLE_PROVIDER, &ref) == 0,
+          "spawn measured workload through reinitialized kernel-first group");
+    CHECK(zp_group_freeze_kernel_admitted(&group) == 0,
+          "revalidate kernel records before freeze");
+    CHECK(zp_group_release_all(&group) == 0,
+          "publish release only after final kernel admission revalidation");
+    CHECK(state.supervisor_checks == 10 && state.workload_checks == 6,
+          "supervisor and workload verifier callbacks ran before spawn, at freeze and at release");
+    CHECK(wait_marker(marker_ok, 3000) == 0,
+          "kernel-first measured workload executes after validated release");
+    CHECK(wait_pidfd_exit(group.members[0].pidfd, 3000) == 0,
+          "kernel-first measured workload naturally exits");
+    CHECK(zp_group_shutdown(&group, 10) == 0,
+          "shutdown successful kernel-first group");
+    CHECK(group.members[0].reaped && WIFEXITED(group.members[0].wait_status) &&
+          WEXITSTATUS(group.members[0].wait_status) == 0,
+          "kernel-first measured workload exits successfully");
+    CHECK(zp_group_destroy(&group) == 0,
+          "destroy successful kernel-first group");
+    memset(&digest, 0, sizeof digest);
+    memset(&state, 0, sizeof state);
+    puts("PASS kernel-first launch requires prior supervisor verification, measured exec and read-only child verification");
+    puts("PASS kernel-first freeze/release revalidate kernel admission and abort held work after supervisor revocation");
+    return 0;
+}
+
 static int test_symlink_exec_target_rejected(void) {
     struct zp_group group;
     struct zp_process_ref ref;
@@ -1457,6 +1675,7 @@ int main(int argc, char **argv) {
         test_exec_image_size_is_bounded() != 0 ||
         test_measured_exec_rejects_unverified_source() != 0 ||
         test_measured_exec_runs_verified_source_when_available() != 0 ||
+        test_kernel_first_admission_mode_when_available() != 0 ||
         test_symlink_exec_target_rejected() != 0 ||
         test_exec_failure_aborts_whole_group() != 0 ||
         test_environment_is_explicit_and_bounded() != 0 ||
