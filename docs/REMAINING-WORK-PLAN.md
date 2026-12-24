@@ -1,12 +1,27 @@
 # Zero-Horizon — Remaining Work and Acceptance Plan
 
-**Prepared:** 2026-12-20
+**Original baseline:** 2026-12-20  
+**Planning addendum:** 2026-12-24
 **Repository:** TEST11R/zero-horizon
 **Baseline landing branch:** integration/mini-horizon-v2-import
 **Baseline HEAD:** 9137c0012482972699bd72685fb7754e5249b3e9
 **Baseline tree:** 2a1270bfecb15f38f032769ad732bc45e4593687
 
 This is the current work plan for the unified Zero-Horizon workspace. It reconciles the source tree, CP-047/048 evidence, the milestone register, Mini Horizon V2 component roadmap and the live pilot acceptance checklist. It supersedes older handoff summaries when their status or test counts conflict with this document.
+
+
+## 2026-12-24 architecture and source-status addendum
+
+This addendum is the current planning direction and supersedes the older dependency order and “immediate next batch” below where they conflict. The detailed CP-047–CP-066 descriptions in this document remain historical evidence from their recorded dates; they are not silently upgraded by this planning update.
+
+**Product direction:** Zero Horizon is one unified core with two integrated responsibilities: Zero Security Core (privileged security authority) and Horizon Execution Core (apps, providers, capabilities, scheduling and tasks). It must have two explicit operating modes: **Host OS mode without Zero OS**, and **Zero OS mode with Zero OS**. These are not separate products or app ecosystems. The security profile and execution adapter differ; shared app/task/capability contracts do not.
+
+Host OS mode is portable and uses only controls verified on the selected host. It must not claim Zero OS measured admission, Zero-protected workload semantics or resistance to host root/kernel/hypervisor compromise. Zero OS mode uses Zero-native authority and must fail closed rather than downgrade to Host OS mode. See [docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md](DUAL-MODE-ARCHITECTURE-AND-PLAN.md).
+
+**CP167 source handoff:** the project owner supplied a report for local commit `0fba671` on `work/cp096-full-lock-receipt-prefix-e2e-20261222`, describing authenticated `APP_SPAWN`, `APP_QUERY`, `APP_STOP`, manifest-bound measured launches, owner-mediated TERM/KILL, retryable pidfd cleanup and passing AArch64 QEMU/static/build checks. The report states the commit was local, not pushed or deployed. This repository branch has not independently fetched or reproduced that commit or the reported 26-file evidence bundle. Record it as an external Zero App / Zero Core input and reconcile it into `zero-core/` with preserved ancestry before claiming it is integrated or using it to close ZH-018. It is not a ZH-CP checkpoint and does not replace `checkpoints/LATEST.md`.
+
+**Planning source of truth:** keep Zero Horizon decisions, architecture, dependency order, milestones and acceptance plans in this repository. Keep Arcum Horizon separate in its own repository. Keep external CP and local ZH-CP namespaces distinct.
+
 
 ## 1. Executive reality
 
@@ -183,18 +198,19 @@ Production readiness after the pilot additionally requires Terminal Console/reco
 - **ANP:** remote/federated transport; not needed for the local-only first pilot, required before claiming multi-host/remote-worker execution.
 - **main:** intentionally unchanged. Integration being complete does not mean mainline promotion or deployment. Promote only after the release/security acceptance gates and explicit approval.
 
-## 7. Recommended execution order
+## 7. Recommended execution order — updated 2026-12-24
 
-1. **CP-047 hardening and threat-model review.** Resolve LOCK/session semantics and update the lock/reconnect tests. Review ADR-0001 and freeze the host-root/hypervisor adversary boundary.
-2. **ZH-015 kernel authority decision.** Select the post-arm admission/revocation model; implement kernel-enforced generation/expiry/revocation and safe descendant/group teardown. Do not add another userspace-only lease layer as a substitute.
-3. **Durable recovery and outer-host trust.** Persist owner/replay lifecycle, introduce a trusted anti-rollback anchor if required, run real power-loss tests, qualify normal KVM/Firecracker/jailer, and complete hardware attestation/key release if host-root confidentiality is required.
-4. **Real Zero-managed Mini Horizon composition.** Build the process supervisor and typed local transport only after the accepted kernel interface and ADR gate pass.
-5. **V2 platform gates.** Complete production provider lifecycle/isolation, general typed SDK transport, canonical Auth/AMF adapters and SSDB witness/service/restart recovery.
-6. **Terminal V4 first pilot.** Complete actual enrollment/grant/provider/storage/cross-host proof and one independently closed harmless read.
-7. **Release/operations.** Signed versioned bundles, install/update/rollback, off-host backup/restore, observability/runbooks and designated-host acceptance.
-8. **Optional federation.** Arcum Horizon/ANP workforce adapter after its own H07 and trust gates; do not let this block local-first completion.
+1. **Reconcile the Zero App CP167 source.** Fetch the exact branch/commit, verify the source tree and evidence hashes, preserve Git ancestry, and import/merge the measured dispatcher into this repository's `zero-core/` lineage. Run the relevant full build, portable suite, static analysis and fresh AArch64 QEMU tests here. Keep the external CP series distinct from ZH-CP history.
+2. **Review ADR-0001 and approve the unified dual-mode architecture.** Define one Zero-Horizon core, its Zero Security and Horizon Execution responsibilities, the privilege boundary, mode selection, capability profiles, receipts and no-downgrade behavior. ADR-0001 remains PROPOSED until reviewed.
+3. **Freeze shared contracts.** Define principal/app/publisher identity references, tenant scope, capability/provider bindings, task/attempt/generation lifecycle, deadlines, cancellation, audit, recovery and mode/security-profile receipts. Do not accept caller-supplied identity as proof.
+4. **Implement Host OS mode (without Zero OS).** Build the host adapter, host capability discovery, least-privilege process launch, available isolation/resource controls and explicit degraded-profile reporting. Reject any workload that requires Zero-only controls.
+5. **Integrate Zero OS mode (with Zero OS).** Wire Horizon scheduling to the reconciled owner-mediated dispatcher through typed authenticated requests/receipts. Validate measured manifest selection, admission, query, owner-mediated stop, revocation and retryable cleanup. Preserve the crypto-broker TCB boundary.
+6. **Integrate canonical services and providers.** Complete real Arcum Auth enrollment, key rotation and revocation; canonical SSDB GRID publisher custody, persistence, restart/restore and anti-rollback; live provider registration/readiness/qualification. Add AMF/ANP routing only for explicitly enabled remote services.
+7. **Qualify applications.** Run the same app/task/capability contract tests in both modes with separate security assertions. Complete the Terminal V4 first pilot with verified publisher/app identity, real grants, qualified provider/storage, an independently verified harmless operation and revocation tests.
+8. **Close platform, security and operations gates.** Native KVM/Firecracker/jailer and TPM-backed anti-rollback/attestation where required; physical power-loss and provider-snapshot rollback; independent LSM/BPF/Guardian and host-root/hypervisor review; signed packages, install/upgrade/rollback, backup/restore, observability and runbooks.
+9. **Keep Arcum Horizon optional and external.** Only add a narrow adapter after its own H07 and Auth/AMF/ANP/ANP-route contracts qualify. Zero Horizon's local Host OS and Zero OS modes must not require Arcum Horizon.
 
-Parallel work is allowed for non-conflicting V2 template/contract work, test harnesses, platform matrix expansion and external adapter design. Do not parallelize edits to the broker/seal authority model or share a single source file across builders without explicit ownership.
+Parallel work is acceptable for non-conflicting contract drafts, host capability probes, test harnesses and external adapter reviews. Do not have two builders edit the same files or change the security-authority boundary without coordinated review.
 
 ## 8. Do not count these as completion
 
@@ -211,8 +227,12 @@ Parallel work is allowed for non-conflicting V2 template/contract work, test har
 
 ## 9. Immediate next engineering batch
 
-CP-063 closes the in-process partial supervisor publication failure path: TASK_STORAGE-first promotion, exact PENDING rollback, fail-closed EOWNERDEAD when rollback itself fails, and idempotent same-process repair. The Oracle 7.0.0-1017 AArch64 QEMU TCG matrix passed 3/3 boots with 258 callbacks, one match/signal, zero failures and one wait-reap per run. CP-064 should target process-death boundaries that cannot be represented by same-process fault injection: owner death after TASK_STORAGE promotion before inventory commit, interrupted multi-supervisor revocation, and broker restart/stale-generation recovery. Continue broad task-exit/reap, PID/TID, namespace/thread/clone3 cases in parallel. Broader task exit/reap, PID/TID, namespace/thread/clone3 cases continue alongside. In parallel, continue canonical SSDB/Auth/AMF integration and ADR-0001 review, without bypassing their trust gates.
+**First: CP167 source reconciliation.** The external report says the owner-mediated measured workload dispatcher is implemented and locally committed, but this workspace has not yet verified or imported that commit. Fetch the exact source branch and commit, inspect ancestry and changed files, validate the reported evidence bundle, then integrate it into `zero-core/` without losing provenance. Re-run the recorded acceptance in this workspace before updating any ZH milestone.
 
-External/approval gates after that batch: independent kernel/BPF review, native x86 host, normal production KVM/Firecracker/jailer and attestation, physical power-loss/host-root anti-rollback, canonical SSDB service custody, accepted ADR-0001, then the first Terminal V4 pilot. Optional Arcum Horizon federation remains deferred and must not block the local pilot.
+**In parallel, documentation/contract work only:** revise ADR-0001 for the unified Zero-Horizon Core and the two operating modes; specify Host OS and Zero OS adapter contracts, mode-specific security profiles, shared identity/task/capability models and fail-closed no-downgrade semantics. Do not declare the architecture accepted until reviewed.
+
+**After source reconciliation and accepted contracts:** connect Horizon scheduling to the native dispatcher; implement the Host OS adapter; qualify both modes against a shared application/task conformance suite; then complete canonical Auth, SSDB GRID, provider readiness, optional AMF/ANP routing and the Terminal V4 pilot.
+
+**Still open release gates:** native KVM/Firecracker/jailer and attestation where required, TPM-backed anti-rollback, physical power-loss and snapshot rollback, independent kernel/LSM/BPF/Guardian review, signed packages, install/upgrade/rollback, off-host backup/restore and production operations.
 
 No deployment, production data mutation, service installation, ordinary-host Zero arming or main-branch promotion is authorized by this plan.

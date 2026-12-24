@@ -1,3 +1,7 @@
+> **Historical handoff notice (2026-12-24):** This document is a dated snapshot from 2026-12-19 and contains checkpoint, branch and test-status details that are no longer the current planning baseline. For current Zero Horizon architecture and dependency order, use [docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md), [MILESTONES.md](MILESTONES.md) and [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md). Do not treat the historical ZH-CP-025 references below as current. The supplied Zero App CP167 report is a separate external checkpoint stream and has not been promoted into this repository's ZH-CP history.
+
+---
+
 # ZERO-HORIZON — CONTINUATION HANDOFF
 
 **Prepared:** 2026-12-19

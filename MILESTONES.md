@@ -1,20 +1,36 @@
-# Zero-Horizon Project Milestones
+# Zero Horizon — Unified Core Project Milestones
 
-**Project:** Arcum Zero + embedded Mini Horizon V2
+**Project:** Zero Horizon — unified Zero Security Core + Horizon Execution Core, with Host OS and Zero OS modes
 **Tracker revision:** ZH-MILESTONES-001
 **Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last reviewed:** 2026-12-20 (CP-066 dual-Guardian crash failover and broker bootstrap passed)
+**Last planning review:** 2026-12-24 (unified dual-mode architecture and CP167 external source handoff recorded; existing ZH-CP evidence remains separately tracked)
 
-This is the top-level milestone tracker for the unified `zero-horizon` workspace (ZH-000 through ZH-015). It governs integration work across Arcum Zero Core and Mini Horizon V2. It does not replace the component-level `components/mini-horizon/ROADMAP.md`.
+This is the top-level milestone tracker for the unified `zero-horizon` workspace. Zero Horizon has one shared application/execution ecosystem with two responsibilities: Zero Security Core and Horizon Execution Core. It is planned to support Host OS mode (without Zero OS) and Zero OS mode (with Zero OS). The component-level `components/mini-horizon/ROADMAP.md` remains a detailed source roadmap, not a separate product plan.
 
 ## Project boundary
 
-- **Arcum Zero** remains the parent protected-execution and security platform.
-- **Mini Horizon V2** is the embedded local application/capability runtime. It does not become the security authority.
-- **Arcum Horizon** is a separate standalone project/repository. It is not being imported into this workspace. Any future connection is optional and separately gated.
-- **SSDB GRID, Auth, AMF and ANP** remain independent dependencies with their own contracts and qualification requirements.
+- **Zero Horizon** is the unified architecture and product boundary. Its shared app, capability, provider and task ecosystem must work in both Host OS mode and Zero OS mode.
+- **Zero Security Core** owns protected authority, policy decisions, cryptographic custody, measured admission and revocation where Zero OS is present.
+- **Horizon Execution Core** owns scheduling, capabilities, providers, applications, task lifecycle and resource allocation. Mini Horizon V2 is its current Rust implementation foundation.
+- **Host OS mode** runs without Zero OS using a host adapter and an explicitly reduced host-managed security profile. It must not claim Zero OS protections.
+- **Zero OS mode** uses the Zero-native adapter and qualified Zero security authority. It must fail closed and never silently downgrade to Host OS mode.
+- **Arcum Horizon** is a separate standalone project/repository, not a Zero Horizon component. Any future connection is optional and separately gated.
+- **SSDB GRID, Arcum Auth, AMF and ANP** remain separate dependencies with their own contracts and qualification requirements.
+
+## Dual-mode architecture direction — 2026-12-24
+
+Zero Horizon is one unified core and product, not two independent products. The shared model covers app/publisher identity references, capabilities, providers, task lifecycle, receipts and recovery. Privileged authority remains compartmentalized: the scheduler and provider runtime must not gain unrestricted access to Zero's cryptographic broker or kernel enforcement authority.
+
+| Mode | Execution backend | Security statement |
+|---|---|---|
+| **Host OS mode (without Zero OS)** | Proposed Host OS adapter using controls present on the selected host | Portable, host-managed isolation. No Zero OS measured-admission, protected-workload or host-root-resistance claim. Missing controls are visible and reduce the declared profile. |
+| **Zero OS mode (with Zero OS)** | Proposed Zero-native adapter using Zero Security Core | Zero-specific protections may be claimed only after the exact build/kernel/architecture path is qualified. Zero failure or loss of authority denies protected work; no silent fallback. |
+
+The adapters must satisfy a shared app/task/capability conformance contract while producing distinct, auditable mode and security-profile receipts. This is the current proposed direction; ADR-0001 remains PROPOSED.
+
+**CP167 is a separate Zero App / Zero Core checkpoint input, not a ZH-CP checkpoint.** The supplied report identifies local commit `0fba671` and describes an owner-mediated measured workload dispatcher. Its source and evidence are not yet independently reconciled into this repository branch. See [the dual-mode architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md).
 
 ## Status vocabulary
 
@@ -47,6 +63,13 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-013 | Architecture target matrix and AArch64/x86-64 guest qualification | **PARTIAL — AArch64 and x86-64 QEMU TCG guest evidence exists** | AArch64 and x86-64 QEMU TCG guest matrices pass; x86-64 cross-compile passes. Still open: native x86 hardware/KVM host, broad distro/kernel/libc/compiler/filesystem/namespace matrix, physical host behavior and independent kernel/BPF review. |
 | ZH-014 | Zero protected-process lifecycle prototype | **PARTIAL — manager-owned launcher prototype only** | Shared-gate launcher, opened-ELF exec, pidfd identity/reaping, descriptor hygiene and 12-scenario native/sanitizer/analyzer evidence exist. Callbacks remain test stubs, it is not wired to the production kernel admission API, and no protected Mini Horizon process has been launched. |
 | ZH-015 | Kernel-backed protected-process group admission | **PARTIAL — atomic admission close/drain, held-fork and failed-fork qualification, bounded 128-slot reaper, PID-reuse rejection, 64-workload and 64-supervisor capacity boundaries, and two-supervisor teardown pass in disposable AArch64 QEMU; broader lifecycle and production security qualification remain open** | Production BPF command mediation, BTF TASK_STORAGE admission, shared 64-token spawn budget, signed broker/owner lease, fs-verity manifest and local recovery journal exist. CP-051 same-channel post-LOCK denial passed 3/3 AArch64 QEMU TCG boots. CP-053 adds signed fixed 24-hour supervisor TTL, BPF deny-new-task at expiry, inherited child deadline and absolute-deadline broker frame receive. CP-054 proves known-PID teardown. CP-055 adds two-pass referenced-task teardown. CP-056 adds atomic CLOSED/in-flight admission reservation and fail-closed drain. CP-057 adds sequential lifecycle churn. CP-058 proves a successful fork held across revocation plus injected failed-fork pending-key rollback, each 3/3. CP-059 replaces the full-system task scan with two map-element iterator passes over a fixed 128-slot array (64 workload admissions plus 64 supervisor entries), with exact PID/start-time and TASK_STORAGE group/generation/policy/slot/role/lifecycle validation; its five-lane matrix passes 15/15. CP-060 proves PID-reuse rejection and 64-workload admission/65th denial, 3/3 each. CP-061 verifies two distinct supervisor slots and teardown of two supervisors plus their workloads (3/3). CP-062 enrolls all 64 supervisor slots, rejects supervisor 65 with E2BIG, authorizes all 64 and reaps all 64 on expiry (3/3); each run reports 258 iterator callbacks, 64 matches/signals, zero failures and all 64 wait-reaped. CP-063 adds transactional supervisor publication: TASK_STORAGE-first ordering, inventory-write rollback, rollback-failure fail-closed behavior, retry repair and idempotent slot accounting, verified 3/3 QEMU boots. CP-064 reproduced the owner-death gap. CP-065 adds one pre-authorised exec-separated Guardian and proves broker-owner-loss and lease-expiry reaping (3/3 each). CP-066 adds two frozen Guardian identity slots and a primary/standby completion-token protocol. In 3/3 owner-death, 3/3 lease-expiry and 3/3 primary-crash/standby-takeover fresh QEMU boots, all protected members were reaped (258 callbacks, two matches/signals, zero failures); broker-owner and unrelated-root attempts to kill either Guardian were denied. The production broker now launches/registers the pair before ARM and compiles with the full suite. Still open: primary death mid-reaper after partial signal delivery, standby/dual-Guardian failure, restart/re-enrollment, durable generation/anti-replay and host/provider recovery; broader task-free/exit/reap, TID/thread, nested PID namespace, clone3 and high-fan-in; fixed signed TTL has no in-place renewal; host/provider anti-rollback; physical power-loss; production KVM/Firecracker/jailer and attestation; native x86 host and independent kernel/BPF review. |
+| ZH-016 | Unified Zero-Horizon Core and dual-mode contract | **PLANNED — proposed architecture; ADR-0001 not yet accepted** | Define the shared identity/task/capability model, Host OS and Zero OS adapter contracts, distinct security profiles, receipts and no-downgrade rules; pass architecture/security review. |
+| ZH-017 | Host OS mode (without Zero OS) | **PLANNED — adapter and conformance work not evidenced** | Implement host capability discovery, least-privilege launch/isolation/resource controls, visible degraded profiles and rejection of Zero-only requirements on supported conventional hosts. |
+| ZH-018 | Zero OS native-mode dispatcher integration | **PARTIAL — external CP167 handoff reported; repository reconciliation pending** | Pin/import CP167 source with provenance, independently verify reported evidence, integrate authenticated spawn/query/stop with Horizon scheduling and close end-to-end mode-specific lifecycle tests. CP167 does not close this milestone by itself. |
+| ZH-019 | Shared identity, capability and task lifecycle contracts | **PLANNED — schema/authority contract required** | Version and test common app/publisher/principal references, provider/capability bindings, task attempts/generations, receipts, revocation and recovery across both modes without trusting caller-supplied identity. |
+| ZH-020 | Live service/provider integration | **PARTIAL — dependencies have component fixtures; production integration gates remain** | Qualify canonical SSDB GRID persistence/restart/restore, Arcum Auth enrollment/key rotation/revocation, provider registration/readiness and AMF/ANP routing where required. Local modes must not depend on a remote workforce service. |
+| ZH-021 | Dual-mode application and release qualification | **PLANNED — no dual-mode release acceptance recorded** | Run shared application conformance in both modes, prove explicit mode receipts and no downgrade, close Terminal V4 pilot, platform/hardware reviews and signed install/upgrade/rollback/backup/restore gates. |
+
 
 ## CP-050–CP-066 focused engineering batch
 
@@ -85,3 +108,10 @@ The latest checkpoint is the handoff authority for current workspace state. Hist
 ## Builder coordination
 
 Dots and the ChatGPT builder use GitHub as the shared coordination boundary; their local disks are not assumed to be shared. Before work, each must synchronize. Assign one owner per file/feature slice or coordinate explicitly. Small focused commits are preferred. Do not merge to `main`, deploy, install services, change SSH access, arm Zero, or modify production data without explicit approval.
+
+
+## Planning update — 2026-12-24
+
+The current proposed product direction and dependency order are documented in [docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md). This update does not retroactively change historical ZH-CP records or close any milestone.
+
+The supplied CP167 report is external Zero App / Zero Core status. It is not the repository's ZH-CP-167 and is not yet a verified merged source checkpoint here. The latest recorded repository checkpoint remains [checkpoints/LATEST.md](checkpoints/LATEST.md) until a new, repository-specific checkpoint is created with source and evidence.

@@ -1,7 +1,8 @@
 # ADR-0001 — Zero security authority and Mini Horizon runtime boundary
 
-**Status:** PROPOSED — architecture review required before runtime code
-**Date:** 2026-12-18
+**Status:** PROPOSED — unified dual-mode architecture amendment added 2026-12-24; architecture/security review required before runtime code
+**Original date:** 2026-12-18  
+**Planning amendment:** 2026-12-24
 **Scope:** TEST11R/zero-horizon
 **Inputs:** Arcum Zero main at 8a64fd0e32a9c4b662737024da987b9be4aecc66; Mini Horizon V2 import at 8df788899e5a81c894a35b4418312a3dabb5cf78; current Zero-Horizon branch baseline a908c4ffb79366e4188cfcd5c6f1b58df6b84454.
 
@@ -18,6 +19,42 @@ The product direction is:
 The actual inspected Arcum Zero source is a C11 broker/owner/guest security project. The broker keeps an encrypted-volume DEK in secret memory and uses a pinned signed owner/broker protocol. Its production broker socket is not a general app runtime interface.
 
 Mini Horizon V2 is a Rust library with an in-process LocalRuntime / LocalClient boundary. Its own integration map explicitly says no generic HTTP, WebSocket, MCP or browser transport is shipped, and that Rust structs are not a stable cross-process ABI.
+
+## Proposed architecture amendment — unified Zero-Horizon Core and two operating modes (2026-12-24)
+
+This amendment records the current product direction without accepting the ADR. It clarifies the product architecture while preserving the security-authority separation proposed below.
+
+### Unified product architecture
+
+Zero Horizon is one unified architecture and application ecosystem. The two integrated responsibilities are:
+
+- **Zero Security Core:** trusted identity admission, security policy, measured workload admission, sealing, cryptographic/key custody, revocation and protected process lifecycle.
+- **Horizon Execution Core:** application/provider registration, capability discovery and binding, scheduling, resource allocation, task lifecycle, recovery and app-facing state. The Mini Horizon V2 Rust source under `components/mini-horizon/` is the current implementation foundation for this responsibility.
+
+They share versioned identity references, app and publisher identifiers, capability/provider contracts, task and lifecycle models, audit correlation and recovery semantics. They are not separate products. This does not mean all code runs in one process or that orchestration receives unrestricted security authority.
+
+### Two deployment modes
+
+**Host OS mode — without Zero OS:** the same Horizon Execution Core runs through a proposed Host OS adapter on a supported conventional operating system. The adapter uses and reports only host controls actually available, such as namespaces, cgroups, seccomp and service-manager boundaries. Its security profile is explicitly host-managed. It does not claim Zero OS measured admission, Zero-protected workload guarantees, Zero sealing, or resistance to privileged host administration, host root, kernel compromise or hypervisor compromise.
+
+**Zero OS mode — with Zero OS:** the same Horizon Execution Core uses a proposed Zero-native adapter and Zero Security Core. Protected launches require authenticated, measured admission and Zero-owned lifecycle/revocation decisions. Zero-specific guarantees may be advertised only for the exact OS build, kernel, architecture and runtime path that have passed the relevant acceptance gates.
+
+The two modes share application and capability contracts, not identical security claims. A workload declares its minimum security requirements. Host OS mode rejects Zero-only requirements. Zero OS mode fails closed on loss of Zero authority and never silently falls back to Host OS mode. Mode and security profile are explicit in admission receipts, task status and audit records.
+
+### Unified core, compartmentalized authority
+
+Horizon scheduling may request admission, query and stop through a narrow typed and authenticated interface. It may not mint trusted principal context, forge admission receipts, bypass manifest/measurement checks, access owner private keys or DEK material, or gain arbitrary protected-process signal authority. Providers and apps remain untrusted. The cryptographic broker stays small; arbitrary provider/application code is not loaded into its address space.
+
+This updates the product relationship from “independent Mini Horizon runtime” to “Horizon Execution Core within Zero Horizon,” while retaining a separate privileged security-authority boundary. The existing proposed Zero-managed process group, typed transport and lifecycle acceptance requirements remain binding for Zero OS mode.
+
+### External product boundary
+
+Arcum Horizon remains a separate standalone project/repository. It is not Zero Horizon and must not be merged into this repository as the local execution engine. A future narrow remote-workforce adapter is optional and separately gated; both local modes must work without Arcum Horizon.
+
+### Decision status
+
+This amendment is **proposed**, not accepted. It does not approve runtime topology, freeze an ABI, waive any security gate, or authorize deployment. Architecture/security review must resolve identity authority, process boundaries, mode profiles, transport, failure semantics, cross-mode migration and the threat model before implementation is treated as production-ready.
+
 
 ## Proposed decision
 
@@ -123,11 +160,11 @@ A future narrow remote-workforce adapter is optional and must wait for actual Ar
 
 ## Next implementation slice
 
-1. Obtain a clean, pinned local checkout of Arcum Zero source with original history.
-2. Run and record the non-destructive make test-portable baseline before touching source.
-3. Add a design/test harness for protected-process inventory and multi-PID admission without changing production arming or launching untrusted app code.
-4. Review the results before selecting the actual runtime process topology.
-5. Only then implement the Zero-owned Mini Horizon supervisor/adapter.
+1. Reconcile the reported CP167 source branch/commit and evidence into the `zero-core/` lineage with provenance; independently rerun its relevant validation in this workspace.
+2. Review this dual-mode amendment and decide the common identity/task/capability contracts, mode receipts and no-downgrade rules.
+3. Define the Host OS adapter and its explicitly reduced host-managed security profile.
+4. Define the Zero OS adapter around Zero-owned measured admission and the protected process group; retain the broker/key boundary.
+5. Only after architecture/security approval, implement and qualify both adapters against the same app/task conformance suite.
 
 **Status remains PROPOSED until reviewed and implemented.**
 

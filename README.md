@@ -1,53 +1,41 @@
-# Arcum Zero — Unified Repository
+# Zero Horizon
 
-This repository is the consolidated engineering home for Arcum Zero.
+**Repository:** `TEST11R/zero-horizon`  
+**Purpose:** Unified application, provider and execution platform with two operating modes.
 
-## Architecture
+Zero Horizon is one architecture with a shared application ecosystem and two tightly integrated responsibilities:
 
-- **Arcum Zero Core** owns security authority, isolation, authentication, and protected execution.
-- **Mini Horizon** is an integrated Arcum Zero runtime component responsible for capabilities, providers, application registration, scheduling, workers, and orchestration.
-- **SSDB** provides persistence; it is not the security authority.
-- Applications such as Arcum Terminal consume authorized capabilities through Mini Horizon.
+- **Zero Security Core** — identity admission, policy enforcement, measured workload admission, sealing, key custody, revocation and protected lifecycle.
+- **Horizon Execution Core** — application and provider catalogues, capability discovery/binding, scheduling, task lifecycle, recovery and resource allocation. The Mini Horizon V2 Rust source under `components/mini-horizon/` is its current implementation foundation, not a separate product boundary.
 
-## Migration status
+The components share identity references, task/capability models and lifecycle contracts. Privileged cryptographic and kernel authority remains compartmentalized; orchestration and provider code do not receive unrestricted security authority.
 
-Mini Horizon V2 has been imported under `components/mini-horizon/` from `implementation/continuous-build` at commit `8df788899e5a81c894a35b4418312a3dabb5cf78`. The import is a Git subtree merge, so the complete source branch ancestry is retained in this repository.
+## Operating modes
 
-The source import is complete; runtime integration with Zero Core, authenticated authority wiring, provider isolation qualification, and end-to-end qualification remain separate engineering work. The original Mini Horizon V2 repository remains untouched as the upstream reference during migration.
+1. **Host OS mode — without Zero OS.** Runs on a supported existing host OS through a host execution adapter. It offers portable, host-managed execution and reports the controls actually available. It does not claim Zero OS protection, Zero measured admission or resistance to host root/kernel/hypervisor compromise.
+2. **Zero OS mode — with Zero OS.** Uses the Zero-native execution adapter and Zero Security Core. It may expose Zero-specific protected workload guarantees only for the exact build, kernel, architecture and runtime path that have passed their qualification gates.
 
-Upstream source: https://github.com/TEST11R/mini-horizon-v2
+These are modes of the same Zero Horizon core and application ecosystem, not separate products. Mode selection is explicit. Zero OS mode never silently downgrades to Host OS mode, and Zero-only workloads are rejected when Zero OS is unavailable.
 
-## Continuation handoff
+The dual-mode architecture is the current **proposed planning direction**. See [the architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [ADR-0001](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md). ADR-0001 remains PROPOSED pending architecture/security review.
 
-Read [ZERO-HORIZON-CONTINUATION-HANDOFF.md](ZERO-HORIZON-CONTINUATION-HANDOFF.md) before continuing cross-repository integration. It records the verified workspace state, roadmap gates, external project checkpoints, and builder instructions.
+## Repository map
 
-## Project checkpoint and milestone tracking
+- `zero-core/` — imported Zero security-core source and history.
+- `components/mini-horizon/` — imported Mini Horizon V2 / Horizon Execution Core source.
+- `docs/` — architecture decisions, source inventory, acceptance plans and integration design.
+- `checkpoints/` — verified Zero-Horizon checkpoint history and evidence ledger.
+- `MILESTONES.md` — top-level Zero-Horizon milestone register.
 
-Use [MILESTONES.md](MILESTONES.md) for the top-level Zero-Horizon integration gates, [checkpoints/LATEST.md](checkpoints/LATEST.md) for the current local project checkpoint, and [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md) for test evidence. The detailed Mini Horizon component milestones remain in [components/mini-horizon/ROADMAP.md](components/mini-horizon/ROADMAP.md). Arcum Horizon is a separate standalone project and is not part of this repository.
+## External boundaries
 
-## Arcum Zero integration investigation
+- **Arcum Horizon** is a separate standalone project and repository. It is not Zero Horizon and is not imported here. Any future connection is an optional, narrow remote-workforce/service adapter.
+- **SSDB GRID** is the intended persistence system, not a security authority.
+- **Arcum Auth** is the canonical identity/authorization dependency.
+- **AMF/ANP** provide separately qualified service and remote-inter-instance routing contracts.
 
-Read [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md) and [proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md) before changing the security/process boundary.
+## Status and handoff
 
-Arcum Zero's pinned source and full Git history are now imported under `zero-core/`. See [the source inventory](docs/ARCUM-ZERO-SOURCE-INVENTORY.md), [the proposed Zero/Mini Horizon integration ADR](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md), and [the latest checkpoint](checkpoints/LATEST.md) for build/test limitations and next gates.
+The repository's recorded checkpoint remains the one in [`checkpoints/LATEST.md`](checkpoints/LATEST.md); do not replace its ZH-CP numbering with a separate Zero App CP number. The owner supplied a CP167 Zero App / Zero Core handoff (`0fba671`) as an external integration input; its source/evidence still require reconciliation and verification in this workspace. See [the remaining-work plan](docs/REMAINING-WORK-PLAN.md).
 
-## Zero process-lifecycle prototype
-
-A non-production pidfd-backed process-group lifecycle prototype and tests are
-kept under integration/zero-process-lifecycle/. It is deliberately separate
-from Zero Core production arming; see its README and the latest checkpoint for
-the exact implemented boundary and remaining kernel/security gates.
-
-## Protected-process admission contract
-
-The design contract for the next kernel-backed Zero process-group admission
-milestone is in docs/PROTECTED-PROCESS-ADMISSION-CONTRACT.md. It is proposed
-and not yet implemented.
-
-
-### Disposable-kernel ZH-015 experiment
-
-The isolated task-storage task_alloc probe and its raw QEMU guest evidence
-are under integration/zero-process-lifecycle/kernel-probe/. It is an
-experimental verifier/runtime proof only; no ordinary-host BPF hook is
-attached and ZH-015 is still PARTIAL.
+[Continuation handoff](ZERO-HORIZON-CONTINUATION-HANDOFF.md) is a historical snapshot; use the current milestone register and remaining-work plan for current architecture and planning.
