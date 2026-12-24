@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Integrated Linux File Manager now pins workspace directories, rejects linked targets and prevents workspace root mutation.
+
 - Integrated Zero Horizon only. Bind the documentation guard to the actual local libssdb package and source hashes. Add a trusted registry operation for the existing HostFacts profile with scoped approval, revision checks and rollback. No automatic migration or new grants.
 
 - Control-side streaming delivery claims the exact native terminal job once, verifies a distinct dispatch signature and supervisor binding, and sends ATO4 on a trusted carrier. Finite member and MCP delivery reject terminal operations before claiming. A successful open send is not session or closure evidence.

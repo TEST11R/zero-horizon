@@ -5,6 +5,14 @@
   "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
   "pending": [
     {
+      "id": "ZH-FILE-WORKSPACE",
+      "work": "Verify signed-in File Manager CRUD, traversal refusal and independent Zero Workload receipts on the authorized Linux lab",
+      "source_revision": "0c1ab3a33b8cffdda64237167fb9336beacbca27 (candidate base)",
+      "command": ["cargo", "test", "--release", "--locked", "--offline", "-p", "arcum-zh-host", "--test", "files"],
+      "status": "pending",
+      "local_scope": "Disposable Linux worker tasks only. No browser, authority or receipt qualification."
+    },
+    {
       "id": "ZH-HOST-FACTS-UPGRADE",
       "work": "Verify current independently authorized resource registry grant and signed-in readback on an existing installation",
       "source_revision": "2c3dd0ec4f1f352d4fca6286d646ca7dcffd8f2b (candidate base)",

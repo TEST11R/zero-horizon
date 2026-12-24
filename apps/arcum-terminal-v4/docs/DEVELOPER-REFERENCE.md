@@ -1,5 +1,7 @@
 # Developer reference
 
+The integrated Linux File Manager worker requires procfs at `/proc/self/fd` and a trusted, stable workspace configuration without symlink ancestors. It pins parent directories during each operation. Root listing remains available. Linked entries may appear in listings but cannot be opened or changed through file actions. Concurrent edits are not transactional. Run `cargo test --release --locked --offline -p arcum-zh-host --test files` for disposable worker coverage. AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
 **Compatibility boundary:** Current commands, routes and schema names below describe the existing runtime. The canonical target product model is [Ship and Bridge](ARCHITECTURE.md): one account, multiple Ship memberships, Master/Pilot roles, custom groups and labels. Do not mistake legacy tenant roles for the new membership model. No runtime rename or migration is included in MAP-003/004. Use the [current handoff](CONTINUATION-HANDOFF.md) for new development; this reference records compatibility, not a competing design.
 
 Laboratory line 0.1.0. The integrated build uses the local durable adapter in `crates/libssdb`. The canonical engine target is inactive. Its reference revision is

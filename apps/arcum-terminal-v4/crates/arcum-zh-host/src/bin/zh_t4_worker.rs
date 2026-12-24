@@ -9,7 +9,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
-            fs::{OpenOptionsExt, PermissionsExt},
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
         },
     },
@@ -109,41 +109,98 @@ fn ensure_workspace(root: &Path) -> Result<(), String> {
     if !root.is_absolute() {
         return Err("workspace must be absolute".into());
     }
-    fs::create_dir_all(root).map_err(|e| e.to_string())?;
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    check_location(root)?;
+    let mut dir = directory(Path::new("/"))?;
+    for component in root.components() {
+        if let Component::Normal(name) = component {
+            let path = pinned(&dir).join(name);
+            create_if_missing(&path)?;
+            dir = directory(&path)?;
+        }
+    }
+    dir.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+}
+
+fn create_if_missing(path: &Path) -> Result<(), String> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn check_location(path: &Path) -> Result<(), String> {
+    if path == Path::new("/") || PROTECTED.iter().any(|p| path.starts_with(p))
+        || path.components().any(|c| c == Component::ParentDir) {
+        return Err("protected path denied".into());
+    }
     Ok(())
 }
 
-fn resolve(root: &Path, rel: Option<&str>) -> Result<PathBuf, String> {
-    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
-    let rel = rel.unwrap_or("").trim().trim_start_matches('/');
-    if rel.is_empty() || rel == "." {
-        return Ok(root);
-    }
-    let mut out = root.clone();
-    for c in Path::new(rel).components() {
-        match c {
-            Component::Normal(p) => out.push(p),
-            Component::CurDir => {}
+fn directory(path: &Path) -> Result<File, String> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path).map_err(|e| e.to_string())
+}
+
+// Keep the parent descriptor alive through the final syscall. Never re-walk
+// user-controlled ancestors after checking them.
+fn pinned(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+
+fn resolve(root: &Path, rel: &str, create_parents: bool) -> Result<(File, PathBuf), String> {
+    let mut parent = directory(root)?;
+    let mut location = fs::canonicalize(pinned(&parent)).map_err(|e| e.to_string())?;
+    check_location(&location)?;
+    let mut parts = Vec::new();
+    for part in Path::new(rel.trim().trim_start_matches('/')).components() {
+        match part {
+            Component::Normal(name) => {
+                location.push(name);
+                check_location(&location)?;
+                parts.push(name);
+            }
+            Component::CurDir => (),
             _ => return Err("path escapes workspace".into()),
         }
     }
-    for pref in PROTECTED {
-        if out == Path::new(pref) || out.starts_with(pref) {
-            return Err("protected path denied".into());
+    let leaf = parts.pop().ok_or("workspace root denied")?;
+    for name in parts {
+        let path = pinned(&parent).join(name);
+        if create_parents {
+            create_if_missing(&path)?;
         }
+        parent = directory(&path)?;
     }
-    if !out.starts_with(&root) {
-        return Err("path escapes workspace".into());
+    let target = pinned(&parent).join(leaf);
+    match fs::symlink_metadata(&target) {
+        Ok(m) if m.is_dir() || (m.is_file() && m.nlink() == 1) => (),
+        Ok(_) => return Err("unsupported workspace entry".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
     }
-    Ok(out)
+    Ok((parent, target))
+}
+
+fn regular(path: &Path, writable: bool) -> Result<File, String> {
+    let file = OpenOptions::new().read(true).write(writable)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err("single-link regular file required".into());
+    }
+    Ok(file)
 }
 
 fn file_list(root: &Path, path: Option<&str>, max_entries: u32) -> Result<Value, String> {
-    let dir = resolve(root, path)?;
-    if !dir.is_dir() {
-        return Err("not a directory".into());
-    }
+    let path = path.unwrap_or("").trim().trim_start_matches('/');
+    let handle = if path.is_empty() || path == "." {
+        directory(root)?
+    } else {
+        let (_parent, target) = resolve(root, path, false)?;
+        directory(&target)?
+    };
+    let dir = pinned(&handle);
     let mut names = Vec::new();
     let mut entries = Vec::new();
     let mut truncated = false;
@@ -180,8 +237,8 @@ fn file_list(root: &Path, path: Option<&str>, max_entries: u32) -> Result<Value,
 }
 
 fn file_stat(root: &Path, path: &str) -> Result<Value, String> {
-    let target = resolve(root, Some(path))?;
-    let m = fs::metadata(&target).map_err(|e| e.to_string())?;
+    let (_parent, target) = resolve(root, path, false)?;
+    let m = fs::symlink_metadata(&target).map_err(|e| e.to_string())?;
     if !m.is_file() {
         return Err("not a file".into());
     }
@@ -195,8 +252,8 @@ fn file_stat(root: &Path, path: &str) -> Result<Value, String> {
 }
 
 fn file_read(root: &Path, path: &str, offset: u64, length: usize) -> Result<Value, String> {
-    let target = resolve(root, Some(path))?;
-    let mut f = File::open(&target).map_err(|e| e.to_string())?;
+    let (_parent, target) = resolve(root, path, false)?;
+    let mut f = regular(&target, false)?;
     use std::io::{Seek, SeekFrom};
     f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     let mut buf = vec![0; length.min(32768)];
@@ -215,24 +272,16 @@ fn file_write(
     if payload.len() > 2048 {
         return Err("payload too large".into());
     }
-    let target = resolve(root, Some(path))?;
-    if replace {
-        let current = fs::read(&target).map_err(|e| e.to_string())?;
-        if let Some(exp) = expected {
-            if hex::encode(Sha256::digest(&current)) != exp && digest_hex(&current) != exp {
-                // Terminal V4 uses operation_digest (SHA-256 of bytes) as raw 32-byte array in JSON.
-            }
-            if !digest_matches(&current, exp) {
-                return Err("digest mismatch".into());
-            }
-        }
-    } else if target.exists() {
-        return Err("file exists".into());
-    }
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(&target, payload).map_err(|e| e.to_string())?;
+    let (_parent, target) = resolve(root, path, !replace)?;
+    let mut file = if replace {
+        let mut file = regular(&target, true)?;
+        verify_digest(&mut file, expected)?;
+        file.set_len(0).map_err(|e| e.to_string())?;
+        file
+    } else {
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(target).map_err(|e| e.to_string())?
+    };
+    file.write_all(payload).map_err(|e| e.to_string())?;
     let body = if replace {
         json!({"replaced": true, "size_bytes": payload.len()})
     } else {
@@ -242,31 +291,26 @@ fn file_write(
 }
 
 fn file_mkdir(root: &Path, path: &str) -> Result<Value, String> {
-    let target = resolve(root, Some(path))?;
+    let (_parent, target) = resolve(root, path, false)?;
     fs::create_dir(&target).map_err(|e| e.to_string())?;
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).ok();
+    directory(&target)?.set_permissions(fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     Ok(json!({"ok": true, "bytes_hex": hex::encode(br#"{"created":true}"#)}))
 }
 
 fn file_delete(root: &Path, path: &str, expected: Option<&str>) -> Result<Value, String> {
-    let target = resolve(root, Some(path))?;
-    if target.is_dir() {
+    let (_parent, target) = resolve(root, path, false)?;
+    if fs::symlink_metadata(&target).map_err(|e| e.to_string())?.is_dir() {
         fs::remove_dir(&target).map_err(|e| e.to_string())?;
     } else {
-        let current = fs::read(&target).map_err(|e| e.to_string())?;
-        if let Some(exp) = expected {
-            if !digest_matches(&current, exp) {
-                return Err("digest mismatch".into());
-            }
-        }
+        verify_digest(&mut regular(&target, false)?, expected)?;
         fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
     Ok(json!({"ok": true, "bytes_hex": hex::encode(br#"{"removed":true}"#)}))
 }
 
 fn file_move(root: &Path, from: &str, to: &str) -> Result<Value, String> {
-    let src = resolve(root, Some(from))?;
-    let dst = resolve(root, Some(to))?;
+    let (_source, src) = resolve(root, from, false)?;
+    let (_destination, dst) = resolve(root, to, false)?;
     if dst.exists() {
         return Err("destination exists".into());
     }
@@ -534,22 +578,19 @@ fn set_nonblock(fd: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn digest_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn digest_matches(bytes: &[u8], expected: &str) -> bool {
-    if expected.len() == 64 {
-        return digest_hex(bytes) == expected;
+fn verify_digest(file: &mut File, expected: Option<&str>) -> Result<(), String> {
+    use std::io::Seek;
+    if let Some(expected) = expected {
+        let mut hash = Sha256::new();
+        std::io::copy(file, &mut hash).map_err(|e| e.to_string())?;
+        let digest = hash.finalize();
+        if hex::encode(digest) != expected
+            && serde_json::from_str::<[u8; 32]>(expected).ok().as_ref().map(|v| v.as_slice()) != Some(&digest[..]) {
+            return Err("digest mismatch".into());
+        }
+        file.rewind().map_err(|e| e.to_string())?;
     }
-    if let Ok(raw) = decode_hex(expected) {
-        return Sha256::digest(bytes).as_slice() == raw.as_slice() || raw == Sha256::digest(bytes).as_slice();
-    }
-    // JSON array of 32 integers
-    if let Ok(arr) = serde_json::from_str::<Vec<u8>>(expected) {
-        return arr == Sha256::digest(bytes).as_slice();
-    }
-    false
+    Ok(())
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
