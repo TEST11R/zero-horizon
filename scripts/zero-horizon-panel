@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 # zero-horizon-panel: Zero Horizon web panel (HTTPS, Python 3 stdlib only).
-# Serves a login page + single-page dark UI on https://0.0.0.0:39443 (default)
-# and a small JSON API wired to the live Zero Horizon runtime, MCP toggle,
-# app installer and journal logs. AI work, NOT RELEASE, not independently
-# reviewed by a human specialist.
+# Serves a login page + 5-section single-page dark UI on https://0.0.0.0:39443
+# (default) and a small JSON API wired to the live Zero Horizon runtime, MCP
+# toggle, app installer, local backups and journal logs. AI work, NOT RELEASE,
+# not independently reviewed by a human specialist.
 import argparse
+import hashlib
 import hmac
 import html
 import json
 import os
+import re
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
 from http import cookies
@@ -24,6 +29,8 @@ DEFAULT_CONFIG = "/etc/zero-horizon/zero-horizon.conf"
 SESSION_TTL = 24 * 3600
 COOKIE = "zh_panel_session"
 MAX_BODY = 64 * 1024
+BACKUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.tar\.gz$")
+BACKUP_EXCLUDE = {"panel-admin.token", "panel-key.pem", "panel-cert.pem"}
 
 
 def load_config(path):
@@ -41,6 +48,78 @@ def load_config(path):
     return cfg
 
 
+def fmt_time(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(ts))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tcp_listening(port, host="127.0.0.1", timeout=0.6):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def parse_toml_light(path):
+    """Minimal TOML reader: tables, [[array tables]], strings, bools, string arrays."""
+    data = {}
+    cur = data
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return None
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("[[") and s.endswith("]]"):
+            name = s[2:-2].strip()
+            lst = data.setdefault(name, [])
+            if not isinstance(lst, list):
+                lst = []
+                data[name] = lst
+            cur = {}
+            lst.append(cur)
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            name = s[1:-1].strip()
+            cur = data.setdefault(name, {})
+            if not isinstance(cur, dict):
+                cur = {}
+                data[name] = cur
+            continue
+        if "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if v.startswith('"'):
+            end = v.find('"', 1)
+            val = v[1:end] if end > 0 else v[1:]
+        elif v.startswith("'"):
+            end = v.find("'", 1)
+            val = v[1:end] if end > 0 else v[1:]
+        elif v.startswith("["):
+            val = [x.strip().strip('"').strip("'") for x in v.strip("[]").split(",") if x.strip()]
+        else:
+            v = v.split("#", 1)[0].strip()
+            if v in ("true", "false"):
+                val = v == "true"
+            else:
+                val = v
+        cur[k] = val
+    return data
+
+
 class Panel:
     def __init__(self, args):
         self.config_path = args.config
@@ -52,6 +131,10 @@ class Panel:
         self.token_file = args.token_file or os.path.join(self.data_dir, "panel-admin.token")
         self.cert = args.cert or os.path.join(self.data_dir, "panel-cert.pem")
         self.key = args.key or os.path.join(self.data_dir, "panel-key.pem")
+        self.apps_dir = os.path.join(self.data_dir, "apps")
+        self.backups_dir = os.path.join(self.data_dir, "backups")
+        self.bind = args.bind
+        self.port = None
         self.sessions = {}
         self.lock = threading.Lock()
         self.action_lock = threading.Lock()
@@ -96,6 +179,22 @@ class Panel:
         with self.lock:
             self.sessions.pop(sid, None)
 
+    def session_count(self):
+        with self.lock:
+            now = time.time()
+            for k in [k for k, exp in self.sessions.items() if exp < now]:
+                del self.sessions[k]
+            return len(self.sessions)
+
+    def revoke_other_sessions(self, keep):
+        with self.lock:
+            revoked = 0
+            for k in list(self.sessions):
+                if k != keep:
+                    del self.sessions[k]
+                    revoked += 1
+            return revoked
+
     def throttled(self, ip):
         with self.lock:
             now = time.time()
@@ -125,6 +224,12 @@ class Panel:
         rc, out = self.run(["systemctl", "is-active", unit], timeout=10)
         return out.splitlines()[0].strip() if out else "unknown"
 
+    def systemd_enabled(self, unit):
+        if not shutil.which("systemctl"):
+            return "unavailable"
+        _, out = self.run(["systemctl", "is-enabled", unit], timeout=10)
+        return out.splitlines()[0].strip() if out else "unknown"
+
     def pid_alive(self, pid):
         try:
             pid = int(pid)
@@ -150,21 +255,19 @@ class Panel:
             st = {}
         state = st.get("activation_state")
         if state == "zero_native_broker_reachable":
-            label, native = "ZERO-NATIVE MODE", True
+            label, level, native = "ZERO-NATIVE MODE", "native", True
         elif state == "host_managed_not_fully_activated":
-            label, native = "HOST OS MODE (NOT fully Zero-activated)", False
+            label, level, native = "HOST OS MODE \u2014 NOT fully Zero-activated", "host", False
         elif state == "failed_closed_zero_os_unavailable":
-            label, native = "NOT RUNNING - zero-os mode failed closed", False
+            label, level, native = "FAILED CLOSED \u2014 Zero OS / CP167 unavailable", "failed", False
         else:
-            label, native = "UNKNOWN (runtime not running or no status file)", False
+            label, level, native = "UNKNOWN \u2014 runtime not running or no status file", "failed", False
         pid = st.get("pid")
-        sd_active = self.systemd_state("zero-horizon.service")
-        sd_enabled = "unavailable"
-        if shutil.which("systemctl"):
-            _, sd_enabled = self.run(["systemctl", "is-enabled", "zero-horizon.service"], timeout=10)
-            sd_enabled = sd_enabled.splitlines()[0] if sd_enabled else "unknown"
+        cp167 = st.get("cp167_socket") or load_config(self.config_path).get("ZH_CP167_SOCKET") or "/run/zero-core/supervisor.sock"
+        ipc = st.get("socket") or os.path.join(self.run_dir, "mini-horizon.sock")
         return {
             "label": label,
+            "level": level,
             "zero_native": native,
             "activation_state": state,
             "mode": st.get("mode"),
@@ -173,13 +276,49 @@ class Panel:
             "fully_zero_activated": st.get("fully_zero_activated"),
             "runtime_pid": pid,
             "runtime_pid_alive": self.pid_alive(pid) if pid is not None else None,
-            "cp167_socket": st.get("cp167_socket"),
-            "ipc_socket": st.get("socket") or os.path.join(self.run_dir, "mini-horizon.sock"),
+            "cp167_socket": cp167,
+            "cp167_socket_present": os.path.exists(cp167),
+            "ipc_socket": ipc,
+            "ipc_socket_present": os.path.exists(ipc),
             "data_dir": st.get("data_dir") or self.data_dir,
             "status_file": path,
             "message": st.get("message"),
-            "systemd_active": sd_active,
-            "systemd_enabled": sd_enabled,
+            "systemd_active": self.systemd_state("zero-horizon.service"),
+            "systemd_enabled": self.systemd_enabled("zero-horizon.service"),
+            "hostname": socket.gethostname(),
+        }
+
+    def components(self, rt):
+        alive = rt.get("runtime_pid_alive")
+        mini_ok = rt.get("systemd_active") == "active" and alive is not False and rt.get("ipc_socket_present")
+        if rt.get("level") == "native":
+            boundary = "Zero-native broker boundary (CP167 reachable)"
+        elif rt.get("level") == "host":
+            boundary = "Host OS process boundary \u2014 not fully Zero-activated"
+        else:
+            boundary = "Failed closed / unavailable"
+        return {
+            "mini_horizon_v2": {
+                "healthy": bool(mini_ok),
+                "runtime_pid": rt.get("runtime_pid"),
+                "runtime_pid_alive": alive,
+                "ipc_socket": rt.get("ipc_socket"),
+                "ipc_socket_present": rt.get("ipc_socket_present"),
+                "systemd_active": rt.get("systemd_active"),
+                "systemd_enabled": rt.get("systemd_enabled"),
+            },
+            "zero_workload": {
+                "execution_boundary": boundary,
+                "mode": rt.get("mode"),
+                "requested_mode": rt.get("requested_mode"),
+                "worker_binary_present": os.path.exists(os.path.join(self.prefix, "bin", "zh-module-worker")),
+            },
+            "zero_security_core": {
+                "cp167_socket": rt.get("cp167_socket"),
+                "cp167_reachable": bool(rt.get("cp167_socket_present")),
+                "zero_os_detected": rt.get("zero_os_detected"),
+                "fully_zero_activated": rt.get("fully_zero_activated"),
+            },
         }
 
     def mcp_status(self):
@@ -194,15 +333,34 @@ class Panel:
         return {"enabled": enabled, "config_value": val, "cli_output": cli_out,
                 "config_file": self.config_path}
 
+    def manifest_info(self, manifest):
+        m = parse_toml_light(manifest)
+        if m is None:
+            return {}
+        app = m.get("app") if isinstance(m.get("app"), dict) else {}
+        mcp = m.get("mcp") if isinstance(m.get("mcp"), dict) else {}
+        caps = m.get("capabilities") if isinstance(m.get("capabilities"), dict) else {}
+        req = []
+        for key in ("capabilities.required", "capabilities.optional"):
+            for c in m.get(key, []) if isinstance(m.get(key), list) else []:
+                if isinstance(c, dict):
+                    req.append({"id": c.get("id"), "operations": c.get("operations"), "kind": key.split(".")[1]})
+        for c in (caps.get("required") if isinstance(caps.get("required"), list) else []):
+            if isinstance(c, str):
+                req.append({"id": c, "kind": "required"})
+        return {"name": app.get("name"), "app_id": app.get("id"), "version": app.get("version"),
+                "runtime": app.get("runtime"), "mcp_declared": mcp.get("enabled"),
+                "mcp_transport": mcp.get("transport"), "mcp_server_name": mcp.get("server_name"),
+                "mcp_expose_actions": mcp.get("expose_actions"), "capabilities": req}
+
     def list_apps(self):
-        apps_dir = os.path.join(self.data_dir, "apps")
         apps = []
         try:
-            names = sorted(os.listdir(apps_dir))
+            names = sorted(os.listdir(self.apps_dir))
         except OSError as e:
-            return {"apps_dir": apps_dir, "apps": [], "readable": False, "error": str(e)}
+            return {"apps_dir": self.apps_dir, "apps": [], "readable": False, "error": str(e)}
         for name in names:
-            full = os.path.join(apps_dir, name)
+            full = os.path.join(self.apps_dir, name)
             try:
                 stt = os.stat(full)
             except OSError:
@@ -213,23 +371,75 @@ class Panel:
                 kind, app_id = "app directory", name
             else:
                 kind, app_id = "record", name
-            entry = {"id": app_id, "entry": name, "kind": kind,
-                     "modified": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(stt.st_mtime))}
-            manifest = os.path.join(full, "app.manifest.toml")
-            if os.path.isdir(full) and os.path.isfile(manifest):
+            entry = {"id": app_id, "entry": name, "kind": kind, "modified": fmt_time(stt.st_mtime)}
+            if os.path.isdir(full):
+                manifest = os.path.join(full, "app.manifest.toml")
+                if os.path.isfile(manifest):
+                    entry.update({k: v for k, v in self.manifest_info(manifest).items() if v is not None})
+                    entry["manifest"] = manifest
                 try:
-                    with open(manifest, "r", encoding="utf-8") as fh:
-                        for line in fh:
-                            s = line.strip()
-                            if s.startswith("name") and "=" in s:
-                                entry["name"] = s.split("=", 1)[1].strip().strip('"')
-                                break
+                    entry["contents"] = sorted(os.listdir(full))[:40]
                 except OSError:
                     pass
             apps.append(entry)
-        return {"apps_dir": apps_dir, "apps": apps, "readable": True}
+        return {"apps_dir": self.apps_dir, "apps": apps, "readable": True}
 
-    def logs(self, n=40):
+    def local_services(self):
+        svcs = [
+            ("terminal-v4-user", "Arcum Terminal V4 (User)", 18790),
+            ("terminal-v4-admin", "Arcum Terminal V4 (Admin)", 18791),
+            ("arcum-horizon", "Arcum Horizon", 18765),
+            ("workforce", "Arcum Horizon Workforce", 18775),
+        ]
+        out = []
+        for sid, name, port in svcs:
+            live = tcp_listening(port)
+            out.append({"id": sid, "name": name, "endpoint": "127.0.0.1:%d" % port,
+                        "live": live, "status": "live (listening)" if live else "inactive (not listening)"})
+        ssdb = self.systemd_state("zero-ssdb.service")
+        out.append({"id": "zero-ssdb", "name": "Zero SSDB engine (zero-ssdb.service)",
+                    "endpoint": "systemd unit", "live": ssdb == "active",
+                    "status": "live (active)" if ssdb == "active" else "inactive (%s)" % ssdb})
+        return out
+
+    def catalogue(self):
+        local = {s["id"]: s for s in self.local_services()}
+        enrolled = self.list_apps().get("apps", [])
+        enrolled_names = " ".join(str(a.get("name") or a.get("id") or "").lower() for a in enrolled)
+        template_present = os.path.isdir(os.path.join(self.prefix, "share", "zero-horizon", "templates", "client-app"))
+        llama = shutil.which("llama-server") or shutil.which("llama-cli") or shutil.which("llama.cpp")
+
+        def det(*ids):
+            hits = [local[i] for i in ids if i in local and local[i]["live"]]
+            return hits
+
+        items = []
+        for cid, name, ids, desc in [
+            ("terminal-v4-user", "Arcum Terminal V4 (User)", ["terminal-v4-user"], "Zero native terminal for users."),
+            ("terminal-v4-admin", "Arcum Terminal V4 (Admin)", ["terminal-v4-admin"], "Zero native terminal admin console."),
+            ("sellxbuy", "SellXBuy", [], "Zero native marketplace app."),
+            ("notes", "Notes", [], "Zero native notes app."),
+            ("llama-cpp", "Local llama.cpp", [], "Local LLM runtime app."),
+            ("custom-template", "Custom App (Zero Horizon Template)", [], "Build your own app from components/mini-horizon/templates/client-app."),
+        ]:
+            hits = det(*ids)
+            is_enrolled = cid.split("-")[0] in enrolled_names or name.lower() in enrolled_names
+            if is_enrolled:
+                badge, level = "enrolled in Zero Horizon", "ok"
+            elif hits:
+                badge, level = "detected locally (managed outside Zero Horizon)", "ok"
+            elif cid == "custom-template":
+                badge, level = "ready for manifest install", "info"
+            elif cid == "llama-cpp" and llama:
+                badge, level = "llama.cpp binary found locally; Zero Horizon package pending", "warn"
+            else:
+                badge, level = "catalogue package pending", "warn"
+            items.append({"id": cid, "name": name, "description": desc, "badge": badge, "level": level,
+                          "local": [h["endpoint"] + " " + h["status"] for h in hits]})
+        return {"catalogue": items, "template_installed_locally": template_present,
+                "note": "Status badges reflect real detection on this host. Apps marked 'catalogue package pending' are not yet packaged for 'zero-horizon app install'."}
+
+    def logs(self, n=50):
         if shutil.which("journalctl"):
             rc, out = self.run(["journalctl", "-u", "zero-horizon.service", "--no-pager", "-n", str(n)], timeout=20)
             if rc == 0 or out:
@@ -241,9 +451,33 @@ class Panel:
         except OSError:
             return "no logs available"
 
+    def access(self):
+        return {
+            "panel_bind": "%s:%s" % (self.bind, self.port),
+            "protocol": "HTTPS (TLS 1.2+)",
+            "token_file": self.token_file,
+            "active_sessions": self.session_count(),
+            "session_ttl_hours": SESSION_TTL // 3600,
+            "auth_note": "Admin-token login; session cookie is HttpOnly, Secure, SameSite=Strict. Failed logins are throttled.",
+            "external_access_note": "Timed external access ('zero open <minutes>') belongs to the older Zero portal flow and is not wired into Zero Horizon; the panel itself listens on the existing port 39443.",
+        }
+
+    def arcum_addon(self):
+        live = tcp_listening(18765)
+        return {
+            "detected": live,
+            "endpoint": "127.0.0.1:18765",
+            "status": "detected locally (listening)" if live else "not detected (not listening)",
+            "when": "Install Arcum Horizon when you need multi-box remote workforce, federation, sharding, cluster backup, or full shard restore.",
+            "installer_note": "A standalone 1-click Arcum Horizon installer is not bundled with Zero Horizon yet; this card shows real detection only.",
+        }
+
     def status(self):
-        return {"runtime": self.runtime_status(), "mcp": self.mcp_status(),
-                "apps": self.list_apps(), "panel_time": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
+        rt = self.runtime_status()
+        return {"runtime": rt, "components": self.components(rt), "mcp": self.mcp_status(),
+                "apps": self.list_apps(), "local_services": self.local_services(),
+                "access": self.access(), "arcum_horizon": self.arcum_addon(),
+                "panel_time": fmt_time(time.time())}
 
     def restart_runtime(self):
         with self.action_lock:
@@ -272,6 +506,138 @@ class Panel:
             rc, out = self.run([self.cli, "app", "install", real], timeout=120)
         return rc, out, real
 
+    # ---- local backups ----
+    def ensure_backups_dir(self):
+        os.makedirs(self.backups_dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.backups_dir, 0o700)
+        except OSError:
+            pass
+
+    def backup_entry(self, name):
+        full = os.path.join(self.backups_dir, name)
+        stt = os.stat(full)
+        digest = sha256_file(full)
+        return {"file": name, "size": stt.st_size, "modified": fmt_time(stt.st_mtime),
+                "sha256": digest, "sha256_prefix": digest[:16]}
+
+    def list_backups(self):
+        items = []
+        if os.path.isdir(self.backups_dir):
+            for name in sorted(os.listdir(self.backups_dir)):
+                if not name.endswith(".tar.gz") or not BACKUP_RE.match(name):
+                    continue
+                full = os.path.join(self.backups_dir, name)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    try:
+                        items.append(self.backup_entry(name))
+                    except OSError:
+                        pass
+        items.sort(key=lambda x: x["file"], reverse=True)
+        return {"backups_dir": self.backups_dir, "backups": items,
+                "boundary": "Zero Horizon owns single-box local backups and single-slice restore (<zero-name>-<app-name>-<slice>). Multi-box cluster backup and full shard restore belong to Arcum Horizon."}
+
+    @staticmethod
+    def _tar_filter(ti):
+        base = os.path.basename(ti.name)
+        if base in BACKUP_EXCLUDE:
+            return None
+        if ti.issym() or ti.islnk() or ti.isdev():
+            return None
+        return ti
+
+    def create_backup(self):
+        with self.action_lock:
+            self.ensure_backups_dir()
+            host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "host"
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            name = "%s-zero-horizon-%s.tar.gz" % (host, stamp)
+            final = os.path.join(self.backups_dir, name)
+            fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".tar.gz", dir=self.backups_dir)
+            os.close(fd)
+            included = []
+            try:
+                os.chmod(tmp, 0o600)
+                with tarfile.open(tmp, "w:gz") as tf:
+                    if os.path.isdir(self.apps_dir):
+                        tf.add(self.apps_dir, arcname="apps", filter=self._tar_filter)
+                        included.append(self.apps_dir)
+                    if os.path.isfile(self.config_path):
+                        tf.add(self.config_path, arcname="config/zero-horizon.conf", filter=self._tar_filter)
+                        included.append(self.config_path)
+                os.replace(tmp, final)
+                os.chmod(final, 0o600)
+            except Exception:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+                raise
+        entry = self.backup_entry(name)
+        entry["included"] = included
+        entry["excluded"] = sorted(BACKUP_EXCLUDE)
+        return entry
+
+    def restore_backup(self, name):
+        if not isinstance(name, str) or not BACKUP_RE.match(name) or ".." in name or "/" in name or "\\" in name:
+            return 2, "invalid backup filename"
+        full = os.path.join(self.backups_dir, name)
+        if os.path.realpath(os.path.dirname(full)) != os.path.realpath(self.backups_dir):
+            return 2, "invalid backup path"
+        if not os.path.isfile(full) or os.path.islink(full):
+            return 2, "backup not found: %s" % name
+        with self.action_lock:
+            self.ensure_backups_dir()
+            stage = tempfile.mkdtemp(prefix=".restore-", dir=self.backups_dir)
+            msgs = []
+            try:
+                with tarfile.open(full, "r:gz") as tf:
+                    members = []
+                    for m in tf.getmembers():
+                        n = m.name
+                        if n.startswith("/") or ".." in n.split("/") or not (n == "apps" or n.startswith("apps/") or n == "config/zero-horizon.conf"):
+                            return 2, "backup contains unexpected member: %s" % n
+                        if os.path.basename(n) in BACKUP_EXCLUDE:
+                            continue
+                        if not (m.isfile() or m.isdir()):
+                            return 2, "backup contains unsupported member type: %s" % n
+                        members.append(m)
+                    try:
+                        tf.extractall(stage, members=members, filter="data")
+                    except TypeError:
+                        tf.extractall(stage, members=members)
+                src_apps = os.path.join(stage, "apps")
+                if os.path.isdir(src_apps):
+                    os.makedirs(self.apps_dir, mode=0o700, exist_ok=True)
+                    pre = None
+                    if os.listdir(self.apps_dir):
+                        pre = os.path.join(self.backups_dir, ".pre-restore-apps-%s" % time.strftime("%Y%m%d-%H%M%S"))
+                        shutil.copytree(self.apps_dir, pre, symlinks=True)
+                    for child in os.listdir(self.apps_dir):
+                        p = os.path.join(self.apps_dir, child)
+                        if os.path.isdir(p) and not os.path.islink(p):
+                            shutil.rmtree(p)
+                        else:
+                            os.unlink(p)
+                    for child in os.listdir(src_apps):
+                        s = os.path.join(src_apps, child)
+                        d = os.path.join(self.apps_dir, child)
+                        if os.path.isdir(s):
+                            shutil.copytree(s, d, symlinks=False)
+                        else:
+                            shutil.copy2(s, d)
+                    if pre:
+                        shutil.rmtree(pre, ignore_errors=True)
+                    msgs.append("restored apps -> %s" % self.apps_dir)
+                src_cfg = os.path.join(stage, "config", "zero-horizon.conf")
+                if os.path.isfile(src_cfg):
+                    os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+                    shutil.copyfile(src_cfg, self.config_path)
+                    msgs.append("restored config -> %s" % self.config_path)
+            except (tarfile.TarError, OSError) as e:
+                return 1, "restore failed: %s" % e
+            finally:
+                shutil.rmtree(stage, ignore_errors=True)
+        return 0, "restored %s: %s" % (name, "; ".join(msgs) or "nothing to restore")
+
 
 LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Zero Horizon - Sign in</title>
@@ -293,72 +659,187 @@ APP_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <style>
 :root{--bg:#0b0f17;--card:#131a26;--line:#233047;--muted:#8b9bb4;--fg:#e6edf3;--blue:#3b82f6;--green:#22c55e;--amber:#f59e0b;--red:#ef4444}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-header{display:flex;align-items:center;justify-content:space-between;padding:16px 24px;border-bottom:1px solid var(--line)}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 24px;border-bottom:1px solid var(--line);background:#0e1420;position:sticky;top:0;z-index:5}
 header h1{font-size:18px;margin:0}header .sub{color:var(--muted);font-size:12px}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px;padding:20px 24px}
+nav{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+nav button.tab{background:transparent;color:var(--muted);border:1px solid transparent;font-weight:600}
+nav button.tab.active{background:#1b2740;color:var(--fg);border-color:var(--line)}
+.modebadge{padding:5px 10px;border-radius:999px;font-size:12px;font-weight:700;border:1px solid var(--line);color:var(--muted)}
+main{padding:20px 24px}
+.tabpane{display:none}.tabpane.active{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
 .card h2{font-size:15px;margin:0 0 12px;color:#cbd5e1}
-.badge{display:inline-block;padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;margin-bottom:12px}
-.native{background:rgba(34,197,94,.15);color:var(--green);border:1px solid var(--green)}
-.host{background:rgba(245,158,11,.15);color:var(--amber);border:1px solid var(--amber)}
-.unknown{background:rgba(239,68,68,.15);color:var(--red);border:1px solid var(--red)}
+.banner{grid-column:1/-1;border-radius:14px;padding:18px 22px;font-size:20px;font-weight:800;border:1px solid var(--line)}
+.banner small{display:block;font-size:12px;font-weight:500;margin-top:6px;opacity:.85}
+.native{background:rgba(34,197,94,.15);color:var(--green);border-color:var(--green)}
+.host{background:rgba(245,158,11,.15);color:var(--amber);border-color:var(--amber)}
+.failed{background:rgba(239,68,68,.15);color:var(--red);border-color:var(--red)}
+.unknown{background:rgba(239,68,68,.15);color:var(--red);border-color:var(--red)}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line)}
+.pill.ok{color:var(--green);border-color:var(--green)}.pill.warn{color:var(--amber);border-color:var(--amber)}.pill.info{color:#60a5fa;border-color:#60a5fa}.pill.bad{color:var(--red);border-color:var(--red)}
 .on{color:var(--green)}.off{color:var(--muted)}
-dl{display:grid;grid-template-columns:150px 1fr;gap:6px 10px;margin:0;font-size:13px}dt{color:var(--muted)}dd{margin:0;word-break:break-all;font-family:ui-monospace,Menlo,monospace}
+dl{display:grid;grid-template-columns:170px 1fr;gap:6px 10px;margin:0;font-size:13px}dt{color:var(--muted)}dd{margin:0;word-break:break-all;font-family:ui-monospace,Menlo,monospace}
 button{padding:8px 14px;border:0;border-radius:8px;background:var(--blue);color:#fff;font-weight:600;cursor:pointer;font-size:13px}
 button.sec{background:#243149}button.danger{background:#7f1d1d}button:disabled{opacity:.5;cursor:wait}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;align-items:center}
 input[type=text]{flex:1;min-width:200px;padding:8px 10px;border-radius:8px;border:1px solid #2c3b55;background:var(--bg);color:var(--fg);font-size:13px}
 pre{background:#070a10;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px;max-height:320px;overflow:auto;white-space:pre-wrap;margin:12px 0 0}
-table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}
-.empty{color:var(--muted);font-size:13px;padding:10px 0}.msg{font-size:12px;color:var(--muted)}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:500}
+.empty{color:var(--muted);font-size:13px;padding:10px 0}.msg{font-size:12px;color:var(--muted)}.note{font-size:12px;color:var(--muted);margin-top:10px;line-height:1.5}
 .wide{grid-column:1/-1}
+#errbar{display:none;margin:12px 24px 0;padding:10px 14px;border-radius:8px;background:rgba(239,68,68,.15);border:1px solid var(--red);color:#fca5a5;font-size:13px;white-space:pre-wrap}
 </style></head><body>
 <header><div><h1>Zero Horizon</h1><div class="sub">Web panel &middot; <span id="ts">loading...</span></div></div>
-<div class="row" style="margin:0"><button class="sec" onclick="refresh()">Refresh</button><button class="sec" onclick="logout()">Sign out</button></div></header>
+<nav>
+<button class="tab active" data-tab="overview" onclick="showTab('overview')">Overview</button>
+<button class="tab" data-tab="apps" onclick="showTab('apps')">Apps &amp; SSDB Catalogue</button>
+<button class="tab" data-tab="mcp" onclick="showTab('mcp')">Native MCP &amp; Grants</button>
+<button class="tab" data-tab="backups" onclick="showTab('backups')">Local Backups &amp; Restore</button>
+<button class="tab" data-tab="addon" onclick="showTab('addon')">Arcum Horizon &amp; Access</button>
+<span id="mode-badge" class="modebadge">mode: loading...</span>
+<button class="sec" onclick="refreshAll()">Refresh</button><button class="sec" onclick="logout()">Sign out</button>
+</nav></header>
+<div id="errbar"></div>
 <main>
-<section class="card"><h2>Runtime &amp; Activation</h2><div id="rt-badge" class="badge unknown">loading</div><dl id="rt"></dl>
+<section id="tab-overview" class="tabpane active">
+<div id="banner" class="banner unknown">loading...<small id="banner-msg"></small></div>
+<section class="card"><h2>Mini Horizon V2 (runtime)</h2><div id="mh-state"></div><dl id="mh" style="margin-top:10px"></dl>
 <div class="row"><button id="btn-restart" onclick="restart()">Restart Runtime</button><span class="msg" id="rt-msg"></span></div></section>
-<section class="card"><h2>Native MCP Server</h2><div id="mcp-state" style="font-size:22px;font-weight:700">...</div><dl id="mcp" style="margin-top:10px"></dl>
-<div class="row"><button id="btn-mcp" onclick="toggleMcp()">Toggle MCP</button><span class="msg" id="mcp-msg"></span></div></section>
-<section class="card"><h2>Installed Apps &amp; Installer</h2><div id="apps"></div>
+<section class="card"><h2>Zero Workload (execution boundary)</h2><dl id="wl"></dl></section>
+<section class="card"><h2>Zero Security Core (CP167 / Zero OS)</h2><dl id="sc"></dl>
+<h2 style="margin-top:18px">Runtime &amp; Activation details</h2><dl id="rt"></dl></section>
+<section class="card wide"><h2>Recent Runtime Logs (last 50)</h2><pre id="logs">loading...</pre></section>
+</section>
+
+<section id="tab-apps" class="tabpane">
+<section class="card wide"><h2>Installed Zero Apps</h2><div id="apps">loading...</div>
+<h2 style="margin-top:18px">Live local services on this host</h2><div id="local-svc">loading...</div></section>
+<section class="card"><h2>Install App from Manifest</h2>
+<div class="note">Runs <code>zero-horizon app install &lt;app-dir&gt;</code>. The directory must contain <code>app.manifest.toml</code>.</div>
 <div class="row"><input type="text" id="appdir" placeholder="/absolute/path/to/app directory (with app.manifest.toml)"><button id="btn-install" onclick="installApp()">Install App</button></div>
 <pre id="install-out" style="display:none"></pre></section>
-<section class="card wide"><h2>Recent Runtime Logs</h2><pre id="logs">loading...</pre></section>
+<section class="card wide"><h2>SSDB Catalogue</h2><div id="catalogue">loading...</div><div class="note" id="catalogue-note"></div></section>
+</section>
+
+<section id="tab-mcp" class="tabpane">
+<section class="card"><h2>Native MCP Server</h2><div id="mcp-state" style="font-size:24px;font-weight:800">loading...</div><dl id="mcp" style="margin-top:10px"></dl>
+<div class="note">When MCP is disabled, Zero Horizon's MCP server fails closed. All app MCP traffic goes through Zero Horizon's grant checks.</div>
+<div class="row"><button id="btn-mcp-on" onclick="setMcp(true)">Enable MCP</button><button id="btn-mcp-off" class="danger" onclick="setMcp(false)">Disable MCP</button><span class="msg" id="mcp-msg"></span></div></section>
+<section class="card wide"><h2>App MCP &amp; Work Module Grants</h2><div id="grants">loading...</div></section>
+</section>
+
+<section id="tab-backups" class="tabpane">
+<section class="card wide"><h2>Local Backups</h2>
+<div class="row" style="margin-top:0"><button id="btn-backup" onclick="createBackup()">Create Local Backup</button><span class="msg" id="backup-msg"></span></div>
+<div id="backups" style="margin-top:12px">loading...</div>
+<div class="note" id="backup-boundary"></div></section>
+</section>
+
+<section id="tab-addon" class="tabpane">
+<section class="card"><h2>Arcum Horizon Add-on</h2><div id="arcum-state"></div><dl id="arcum" style="margin-top:10px"></dl>
+<div class="note" id="arcum-note"></div>
+<div class="row"><input type="text" id="arcum-archive" placeholder="Optional restore archive path (e.g. /path/to/arcum-horizon-backup.tar.gz)" disabled><button disabled title="Standalone installer not bundled yet">Install Arcum Horizon</button></div>
+<div class="note">The install button and restore-archive input are disabled because a standalone Arcum Horizon installer is not bundled with Zero Horizon yet.</div></section>
+<section class="card"><h2>Access Control</h2><dl id="access">loading...</dl>
+<div class="row"><button id="btn-revoke" class="danger" onclick="revokeSessions()">Revoke All Other Sessions</button><span class="msg" id="revoke-msg"></span></div>
+<div class="note" id="access-note"></div></section>
+</section>
 </main>
 <script>
-let mcpEnabled=null;
 const $=id=>document.getElementById(id);
+function showErr(msg){const e=$('errbar');if(!e)return;e.style.display='block';e.textContent='Panel error: '+msg;}
+function clearErr(){const e=$('errbar');if(e){e.style.display='none';e.textContent='';}}
+window.addEventListener('error',ev=>{showErr((ev.message||'script error')+' ('+(ev.filename||'')+':'+(ev.lineno||'')+')');});
+window.addEventListener('unhandledrejection',ev=>{const r=ev.reason;showErr(r&&r.message?r.message:String(r));});
 function esc(s){return String(s===null||s===undefined?'-':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function yn(v){return v===true?'yes':(v===false?'no':'-');}
 async function api(path,opts){const r=await fetch(path,Object.assign({credentials:'same-origin',headers:{'Content-Type':'application/json'}},opts||{}));
- if(r.status===401){location.href='/';throw new Error('unauthenticated');}let j={};try{j=await r.json();}catch(e){}return {ok:r.ok,status:r.status,body:j};}
+ if(r.status===401){location.href='/';throw new Error('unauthenticated');}
+ let j={};const t=await r.text();try{j=t?JSON.parse(t):{};}catch(e){throw new Error(path+' returned non-JSON (HTTP '+r.status+')');}
+ if(!r.ok&&j&&j.error&&!('exit_code' in j)){throw new Error(path+' failed (HTTP '+r.status+'): '+j.error);}
+ return {ok:r.ok,status:r.status,body:j};}
 function dl(pairs){return pairs.map(p=>'<dt>'+esc(p[0])+'</dt><dd>'+esc(p[1])+'</dd>').join('');}
-async function refresh(){try{const s=await api('/api/status');const d=s.body;const rt=d.runtime||{};
+function pill(text,level){return '<span class="pill '+esc(level||'')+'">'+esc(text)+'</span>';}
+function showTab(name){document.querySelectorAll('.tabpane').forEach(p=>p.classList.toggle('active',p.id==='tab-'+name));
+ document.querySelectorAll('nav button.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));
+ try{history.replaceState(null,'','#'+name);}catch(e){showErr('cannot update tab URL: '+e.message);}}
+let lastApps=[];
+async function loadStatus(){const s=await api('/api/status');const d=s.body;const rt=d.runtime||{};const c=d.components||{};
  $('ts').textContent='updated '+esc(d.panel_time);
- const b=$('rt-badge');b.textContent=rt.label;b.className='badge '+(rt.zero_native?'native':(rt.activation_state?'host':'unknown'));
- $('rt').innerHTML=dl([['mode',rt.mode],['activation_state',rt.activation_state],['zero_os_detected',rt.zero_os_detected],['runtime PID',rt.runtime_pid+(rt.runtime_pid_alive===false?' (not alive)':'')],
-  ['CP167 socket',rt.cp167_socket],['IPC socket',rt.ipc_socket],['data dir',rt.data_dir],['systemd active',rt.systemd_active],['systemd enabled',rt.systemd_enabled],['message',rt.message]]);
- const m=d.mcp||{};mcpEnabled=!!m.enabled;$('mcp-state').innerHTML=m.enabled?'<span class="on">Enabled</span>':'<span class="off">Disabled</span>';
+ const lvl=rt.level||'failed';
+ const b=$('banner');b.className='banner '+lvl;b.innerHTML=esc(rt.label)+'<small id="banner-msg">'+esc(rt.message||'')+'</small>';
+ const mb=$('mode-badge');mb.textContent=rt.label||'unknown';mb.className='modebadge '+lvl;
+ const mh=c.mini_horizon_v2||{};
+ $('mh-state').innerHTML=pill(mh.healthy?'healthy':'not healthy',mh.healthy?'ok':'bad');
+ $('mh').innerHTML=dl([['runtime PID',(mh.runtime_pid===null||mh.runtime_pid===undefined?'-':mh.runtime_pid)+(mh.runtime_pid_alive===false?' (not alive)':'')],['IPC socket',mh.ipc_socket],['IPC socket present',yn(mh.ipc_socket_present)],['systemd active',mh.systemd_active],['systemd enabled',mh.systemd_enabled]]);
+ const wl=c.zero_workload||{};
+ $('wl').innerHTML=dl([['execution boundary',wl.execution_boundary],['mode',wl.mode],['requested mode',wl.requested_mode],['worker binary present',yn(wl.worker_binary_present)]]);
+ const sc=c.zero_security_core||{};
+ $('sc').innerHTML=dl([['CP167 socket',sc.cp167_socket],['CP167 reachable',yn(sc.cp167_reachable)],['Zero OS detected',yn(sc.zero_os_detected)],['fully Zero-activated',yn(sc.fully_zero_activated)]]);
+ $('rt').innerHTML=dl([['hostname',rt.hostname],['mode',rt.mode],['activation_state',rt.activation_state],['data dir',rt.data_dir],['status file',rt.status_file]]);
+ const m=d.mcp||{};
+ $('mcp-state').innerHTML=m.enabled?'<span class="on">Enabled</span>':'<span class="off">Disabled</span>';
  $('mcp').innerHTML=dl([['config value',m.config_value],['CLI',m.cli_output],['config file',m.config_file]]);
- $('btn-mcp').textContent=m.enabled?'Disable MCP':'Enable MCP';$('btn-mcp').className=m.enabled?'danger':'';
- const a=d.apps||{};const list=a.apps||[];
- if(!a.readable){$('apps').innerHTML='<div class="empty">Apps directory not readable: '+esc(a.apps_dir)+'</div>';}
- else if(!list.length){$('apps').innerHTML='<div class="empty">No apps installed yet ('+esc(a.apps_dir)+' is empty).</div>';}
- else{$('apps').innerHTML='<table><tr><th>App ID</th><th>Record</th><th>Kind</th><th>Modified</th></tr>'+list.map(x=>'<tr><td>'+esc(x.name||x.id)+'</td><td>'+esc(x.entry)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(x.modified)+'</td></tr>').join('')+'</table>';}
- const l=await api('/api/logs');$('logs').textContent=l.body.logs||'(no logs)';}catch(e){}}
+ $('btn-mcp-on').disabled=!!m.enabled;$('btn-mcp-off').disabled=!m.enabled;
+ const a=d.apps||{};lastApps=a.apps||[];
+ const ls=d.local_services||[];
+ $('local-svc').innerHTML=ls.length?'<table><tr><th>Service</th><th>Endpoint</th><th>Status</th></tr>'+ls.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.endpoint)+'</td><td>'+pill(x.status,x.live?'ok':'warn')+'</td></tr>').join('')+'</table>':'<div class="empty">No local service data.</div>';
+ if(!a.readable){$('apps').innerHTML='<div class="empty">Apps directory not readable: '+esc(a.apps_dir)+' ('+esc(a.error)+')</div>';}
+ else if(!lastApps.length){$('apps').innerHTML='<div class="empty">No apps enrolled in Zero Horizon yet ('+esc(a.apps_dir)+' is empty). Live local services are listed below.</div>';}
+ else{$('apps').innerHTML='<table><tr><th>App</th><th>Record</th><th>Kind</th><th>Version</th><th>Modified</th></tr>'+lastApps.map(x=>'<tr><td>'+esc(x.name||x.id)+'</td><td>'+esc(x.entry)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(x.version)+'</td><td>'+esc(x.modified)+'</td></tr>').join('')+'</table>';}
+ if(!lastApps.length){$('grants').innerHTML='<div class="empty">No apps are enrolled in Zero Horizon yet ('+esc(a.apps_dir)+'), so there are no app MCP or Work Module grants to show.</div>';}
+ else{$('grants').innerHTML='<table><tr><th>App</th><th>MCP declared</th><th>Transport</th><th>Expose actions</th><th>Declared capabilities</th></tr>'+lastApps.map(x=>'<tr><td>'+esc(x.name||x.id)+'</td><td>'+esc(x.mcp_declared===undefined?(x.manifest?'not declared':'no manifest'):x.mcp_declared)+'</td><td>'+esc(x.mcp_transport)+'</td><td>'+esc(x.mcp_expose_actions)+'</td><td>'+esc((x.capabilities||[]).length?(x.capabilities||[]).map(k=>(k.id||'?')+(k.operations?' ['+k.operations.join(', ')+']':'')).join('; '):'none declared')+'</td></tr>').join('')+'</table><div class="note">Declared entries come from each enrolled app\'s app.manifest.toml; a manifest declares requirements and grants no permission by itself.</div>';}
+ const ac=d.access||{};
+ $('access').innerHTML=dl([['panel HTTPS bind',ac.panel_bind],['protocol',ac.protocol],['token file',ac.token_file+' (value never shown)'],['active sessions',ac.active_sessions],['session TTL (hours)',ac.session_ttl_hours]]);
+ $('access-note').textContent=(ac.auth_note||'')+' '+(ac.external_access_note||'');
+ const ah=d.arcum_horizon||{};
+ $('arcum-state').innerHTML=pill(ah.status,ah.detected?'ok':'warn');
+ $('arcum').innerHTML=dl([['endpoint',ah.endpoint],['detected',yn(ah.detected)]]);
+ $('arcum-note').textContent=(ah.when||'')+' '+(ah.installer_note||'');}
+async function loadLogs(){const l=await api('/api/logs');$('logs').textContent=(l.body&&l.body.logs)||'(no logs)';}
+async function loadCatalogue(){const r=await api('/api/catalogue');const list=(r.body&&r.body.catalogue)||[];
+ $('catalogue').innerHTML=list.length?'<table><tr><th>App</th><th>Description</th><th>Status</th><th>Local</th></tr>'+list.map(x=>'<tr><td>'+esc(x.name)+'</td><td>'+esc(x.description)+'</td><td>'+pill(x.badge,x.level)+'</td><td>'+esc((x.local||[]).join('; ')||'-')+'</td></tr>').join('')+'</table>':'<div class="empty">Catalogue unavailable.</div>';
+ $('catalogue-note').textContent=(r.body&&r.body.note)||'';}
+async function loadBackups(){const r=await api('/api/backups');const list=(r.body&&r.body.backups)||[];
+ $('backup-boundary').textContent=(r.body&&r.body.boundary)||'';
+ $('backups').innerHTML=list.length?'<table><tr><th>File</th><th>Size (bytes)</th><th>Modified</th><th>SHA-256</th><th></th></tr>'+list.map(x=>'<tr><td>'+esc(x.file)+'</td><td>'+esc(x.size)+'</td><td>'+esc(x.modified)+'</td><td>'+esc(x.sha256_prefix)+'&hellip;</td><td><button class="sec" data-file="'+esc(x.file)+'" onclick="restoreBackup(this.dataset.file)">Restore</button></td></tr>').join('')+'</table>':'<div class="empty">No local backups yet in '+esc(r.body&&r.body.backups_dir)+'.</div>';}
+async function run(label,fn){try{await fn();}catch(e){showErr(label+': '+(e&&e.message?e.message:String(e)));}}
+async function refreshAll(){clearErr();await run('status',loadStatus);await run('logs',loadLogs);await run('catalogue',loadCatalogue);await run('backups',loadBackups);}
 async function restart(){const b=$('btn-restart');b.disabled=true;$('rt-msg').textContent='restarting...';
- try{const r=await api('/api/runtime/restart',{method:'POST',body:'{}'});$('rt-msg').textContent=(r.ok?'restart ok':'restart failed (exit '+r.body.exit_code+')')+(r.body.output?': '+r.body.output:'');}finally{b.disabled=false;refresh();}}
-async function toggleMcp(){const b=$('btn-mcp');b.disabled=true;
- try{const r=await api('/api/mcp/toggle',{method:'POST',body:JSON.stringify({enabled:!mcpEnabled})});$('mcp-msg').textContent=r.body.output||'';}finally{b.disabled=false;refresh();}}
+ try{const r=await api('/api/runtime/restart',{method:'POST',body:'{}'});$('rt-msg').textContent=(r.ok?'restart ok':'restart failed (exit '+r.body.exit_code+')')+(r.body.output?': '+r.body.output:'');}
+ catch(e){$('rt-msg').textContent='restart error: '+e.message;showErr('restart: '+e.message);}
+ finally{b.disabled=false;refreshAll();}}
+async function setMcp(enable){const o=$('btn-mcp-on'),f=$('btn-mcp-off');o.disabled=true;f.disabled=true;$('mcp-msg').textContent='updating...';
+ try{const r=await api('/api/mcp/toggle',{method:'POST',body:JSON.stringify({enabled:!!enable})});$('mcp-msg').textContent=r.body.output||(r.ok?'updated':'failed');}
+ catch(e){$('mcp-msg').textContent='error: '+e.message;showErr('MCP toggle: '+e.message);}
+ finally{refreshAll();}}
 async function installApp(){const dir=$('appdir').value.trim();const b=$('btn-install');b.disabled=true;const o=$('install-out');o.style.display='block';o.textContent='installing...';
  try{const r=await api('/api/apps/install',{method:'POST',body:JSON.stringify({app_dir:dir})});
-  o.textContent='$ zero-horizon app install '+(r.body.app_dir||dir)+'\nexit code: '+r.body.exit_code+'\n'+(r.body.output||r.body.error||'');}finally{b.disabled=false;refresh();}}
-async function logout(){await api('/api/logout',{method:'POST',body:'{}'});location.href='/';}
-refresh();setInterval(refresh,15000);
-<\/script></body></html>"""
+  o.textContent='$ zero-horizon app install '+(r.body.app_dir||dir)+'\nexit code: '+r.body.exit_code+'\n'+(r.body.output||r.body.error||'');}
+ catch(e){o.textContent='install error: '+e.message;showErr('install: '+e.message);}
+ finally{b.disabled=false;run('status',loadStatus);run('catalogue',loadCatalogue);}}
+async function createBackup(){const b=$('btn-backup');b.disabled=true;$('backup-msg').textContent='creating...';
+ try{const r=await api('/api/backups/create',{method:'POST',body:'{}'});const e=r.body.backup||{};
+  $('backup-msg').textContent=r.ok?('created '+e.file+' ('+e.size+' bytes, sha256 '+e.sha256_prefix+'...)'):('failed: '+(r.body.error||r.status));}
+ catch(e){$('backup-msg').textContent='error: '+e.message;showErr('backup: '+e.message);}
+ finally{b.disabled=false;run('backups',loadBackups);}}
+async function restoreBackup(file){if(!confirm('Restore local backup '+file+'?\nThis replaces the current enrolled apps and Zero Horizon config with the backup contents.'))return;
+ $('backup-msg').textContent='restoring '+file+'...';
+ try{const r=await api('/api/backups/restore',{method:'POST',body:JSON.stringify({file:file})});$('backup-msg').textContent=r.body.output||r.body.error||('HTTP '+r.status);}
+ catch(e){$('backup-msg').textContent='error: '+e.message;showErr('restore: '+e.message);}
+ finally{refreshAll();}}
+async function revokeSessions(){if(!confirm('Revoke all other panel sessions? Other browsers will need to sign in again.'))return;
+ try{const r=await api('/api/sessions/revoke',{method:'POST',body:'{}'});$('revoke-msg').textContent='revoked '+esc(r.body.revoked)+' other session(s)';}
+ catch(e){$('revoke-msg').textContent='error: '+e.message;showErr('revoke: '+e.message);}
+ finally{run('status',loadStatus);}}
+async function logout(){try{await api('/api/logout',{method:'POST',body:'{}'});}catch(e){showErr('sign out: '+e.message);}location.href='/';}
+(function(){const h=(location.hash||'').replace('#','');if(['overview','apps','mcp','backups','addon'].indexOf(h)>=0)showTab(h);})();
+refreshAll();setInterval(refreshAll,15000);
+</script></body></html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ZeroHorizonPanel/1.0"
+    server_version = "ZeroHorizonPanel/1.1"
     sys_version = ""
     panel: Panel = None  # type: ignore
 
@@ -438,9 +919,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/status":
                 return self._send(200, self.panel.status())
             if path == "/api/logs":
-                return self._send(200, {"logs": self.panel.logs(40)})
+                return self._send(200, {"logs": self.panel.logs(50)})
             if path == "/api/apps":
-                return self._send(200, self.panel.list_apps())
+                apps = self.panel.list_apps()
+                apps["local_services"] = self.panel.local_services()
+                return self._send(200, apps)
+            if path == "/api/catalogue":
+                return self._send(200, self.panel.catalogue())
+            if path == "/api/backups":
+                return self._send(200, self.panel.list_backups())
             return self._send(404, {"error": "not found"})
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
@@ -481,6 +968,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 resp["output"] = out
             return self._send(code, resp)
+        if path == "/api/backups/create":
+            try:
+                entry = self.panel.create_backup()
+            except (OSError, tarfile.TarError) as e:
+                return self._send(500, {"ok": False, "error": "backup failed: %s" % e})
+            return self._send(200, {"ok": True, "backup": entry})
+        if path == "/api/backups/restore":
+            rc, out = self.panel.restore_backup(body.get("file"))
+            code = 200 if rc == 0 else (400 if rc == 2 else 500)
+            return self._send(code, {"ok": rc == 0, "output": out, "backups": self.panel.list_backups()})
+        if path == "/api/sessions/revoke":
+            revoked = self.panel.revoke_other_sessions(self._session_id())
+            return self._send(200, {"ok": True, "revoked": revoked, "active_sessions": self.panel.session_count()})
         return self._send(404, {"error": "not found"})
 
     def _login(self, path):
@@ -524,6 +1024,7 @@ def main():
     panel = Panel(args)
     cfg = load_config(args.config)
     port = args.port or int(os.environ.get("ZH_PANEL_PORT") or cfg.get("ZH_PANEL_PORT") or 39443)
+    panel.port = port
     for f in (panel.cert, panel.key):
         if not os.path.isfile(f):
             sys.stderr.write("zero-horizon-panel: missing TLS file %s (run install.sh)\n" % f)
