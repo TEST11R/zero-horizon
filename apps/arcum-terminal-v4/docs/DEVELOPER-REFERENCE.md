@@ -541,3 +541,15 @@ instead of competing or replaying input. The HTTP response remains
 `disconnected: true`; this is neither a signed worker outcome nor independent
 descendant closure. Native lease recovery remains pending until separately
 qualified supervisor evidence exists.
+
+### Integrated local host binding identity
+
+Fresh provisioning derives and persists a per-enrollment local host binding
+identifier from the exact Ship, resource, connector, generation and device
+public key. Terminal observation uses that same persisted identifier instead
+of a universal constant. Reopening checks the saved identity bytes against
+`ids.json`; a missing/mismatched new-format identity fails closed. Legacy
+bindings retain their existing identifier and are not silently migrated.
+A new identity requires authorized re-enrollment/binding rotation. This
+identifier describes the Host OS local binding, not an independently observed
+host, hardware attestation, Zero OS activation or supervisor closure proof.

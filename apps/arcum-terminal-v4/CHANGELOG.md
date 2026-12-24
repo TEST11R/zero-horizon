@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fresh integrated Host OS enrollment persists an exact per-enrollment local host identity; legacy bindings remain unchanged and new-format mismatch refuses reopen. This is not independent attestation.
+
 - Explicit Console close now detaches the exact authenticated browser session and attempts one bounded authority-checked worker close while retaining its local permit; it never promotes that acknowledgement into independent lease closure.
 
 - Bind integrated PTY invocations to the signed dispatch digest. Zero Workload process completion and Terminal lease reconciliation remain separate.

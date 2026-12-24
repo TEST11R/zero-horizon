@@ -57,7 +57,7 @@ fn run() -> Result<(), String> {
         resource: resource.clone(),
         connector: ids.connector,
         generation: ids.generation,
-        host_identity: [0x5a; 32],
+        host_identity: ids.host_identity,
         device: keys.device,
         issuer: keys.issuer,
         dispatch: keys.dispatch,

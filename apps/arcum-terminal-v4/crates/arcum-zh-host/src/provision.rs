@@ -33,6 +33,29 @@ use std::{
 };
 use uuid::Uuid;
 
+// Historic local-only installations retain their original binding until an
+// authorized re-enrollment, never silently migrate an existing grant.
+fn legacy_host_identity() -> [u8; 32] {
+    [0x5a; 32]
+}
+
+fn local_host_identity(
+    ship: Uuid,
+    resource: Uuid,
+    connector: Uuid,
+    generation: u64,
+    device_key: [u8; 32],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"zh-local-host-identity-v1");
+    hash.update(ship.as_bytes());
+    hash.update(resource.as_bytes());
+    hash.update(connector.as_bytes());
+    hash.update(generation.to_be_bytes());
+    hash.update(device_key);
+    hash.finalize().into()
+}
+
 const HOST_FACTS_GRANT: Uuid = Uuid::from_u128(0x5555_5555_5555_4555_8555_5555_5555_5555);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +69,8 @@ pub struct HostIds {
     pub resource_revision: u64,
     pub connector: Uuid,
     pub generation: u64,
+    #[serde(default = "legacy_host_identity")]
+    pub host_identity: [u8; 32],
     pub issuer: Uuid,
     pub files_read_tool: Uuid,
     pub files_write_tool: Uuid,
@@ -219,6 +244,17 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
     if ids_path.exists() && state.join("bridge.json").exists() {
         let ids: HostIds = serde_json::from_slice(&fs::read(&ids_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+        // New-format state must have a consistent persisted local identity.
+        // Legacy absence remains readable; never invent a new binding on reopen.
+        let identity_path = state.join("host-identity");
+        match fs::read(identity_path) {
+            Ok(saved) if saved.as_slice() == ids.host_identity => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && ids.host_identity == legacy_host_identity() => {}
+
+            _ => return Err("local host identity missing or mismatched".into()),
+        }
         ensure_observation_master(&state.join("bridge.json"), ids.master)?;
         return Ok(ids);
     }
@@ -240,6 +276,7 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         resource_revision: 1,
         connector: Uuid::nil(),
         generation: 0,
+        host_identity: [0; 32],
         issuer: Uuid::new_v4(),
         files_read_tool: Uuid::new_v4(),
         files_write_tool: Uuid::new_v4(),
@@ -368,7 +405,14 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         .ok_or("enrolled resource missing")?
         .record;
     ids.resource_revision = resource.revision;
-    let host_identity = [0x5a; 32];
+    ids.host_identity = local_host_identity(
+        ids.ship,
+        ids.resource,
+        ids.connector,
+        ids.generation,
+        keys.device.verifying_key().to_bytes(),
+    );
+    let host_identity = ids.host_identity;
     let registry_grant = RegistryGrant {
         id: Uuid::new_v4(),
         ship: ids.ship,
@@ -512,13 +556,9 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         "sources": []
     });
     write_private(&state.join("admin.json"), admin.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    write_private(&state.join("host-identity"), &ids.host_identity).map_err(|e| e.to_string())?;
     write_private(&ids_path, serde_json::to_vec_pretty(&ids).unwrap().as_slice())
         .map_err(|e| e.to_string())?;
-    write_private(
-        &state.join("host-identity"),
-        &[0x5a; 32],
-    )
-    .map_err(|e| e.to_string())?;
     Ok(ids)
 }
 
@@ -585,7 +625,11 @@ mod tests {
             .unwrap()
         };
         let ids = init();
-        assert_eq!(init().resource, ids.resource);
+        let reopened = init();
+        assert_eq!(reopened.resource, ids.resource);
+        assert_eq!(reopened.host_identity, ids.host_identity);
+        assert_ne!(ids.host_identity, legacy_host_identity());
+        assert_eq!(fs::read(lab.0.join("host-identity")).unwrap(), ids.host_identity);
         let bridge: serde_json::Value =
             serde_json::from_slice(&fs::read(lab.0.join("bridge.json")).unwrap()).unwrap();
         let route: RackRoute = serde_json::from_value(bridge["route"].clone()).unwrap();
@@ -605,6 +649,48 @@ mod tests {
             issuers: &issuers,
         };
         check(&ids, &runtime, &cat, &lab.0);
+    }
+
+    #[test]
+    fn local_identity_binds_exact_enrollment_and_generation() {
+        let ship = Uuid::new_v4(); let resource = Uuid::new_v4(); let connector = Uuid::new_v4();
+        let identity = local_host_identity(ship, resource, connector, 1, [1; 32]);
+        assert_eq!(identity, local_host_identity(ship, resource, connector, 1, [1; 32]));
+        assert_ne!(identity, local_host_identity(ship, resource, connector, 2, [1; 32]));
+        assert_ne!(identity, local_host_identity(ship, resource, connector, 1, [2; 32]));
+        assert_ne!(identity, local_host_identity(ship, resource, Uuid::new_v4(), 1, [1; 32]));
+    }
+
+    #[test]
+    fn local_identity_reopen_is_legacy_compatible_and_rejects_mismatch() {
+        let path = std::env::temp_dir().join(format!("zh-host-identity-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        let lab = Lab(path);
+        let mut raw = serde_json::Map::new();
+        for name in ["ship", "master", "membership", "visibility_grant", "reason", "resource", "connector", "issuer", "files_read_tool", "files_write_tool", "terminal_tool", "files_read_grant", "files_write_grant", "terminal_grant", "platform", "operator", "admin_grant"] {
+            raw.insert(name.into(), serde_json::json!(Uuid::new_v4()));
+        }
+        raw.insert("resource_revision".into(), serde_json::json!(1));
+        raw.insert("generation".into(), serde_json::json!(1));
+        let ids_path = lab.0.join("ids.json");
+        let bridge_path = lab.0.join("bridge.json");
+        let identity_path = lab.0.join("host-identity");
+        let legacy = serde_json::to_vec(&raw).unwrap();
+        fs::write(&ids_path, &legacy).unwrap();
+        fs::write(&bridge_path, serde_json::to_vec(&serde_json::json!({"observation_master":raw["master"]})).unwrap()).unwrap();
+        let reopen = || provision(&lab.0, "https://127.0.0.1:39444", "https://127.0.0.1:39445", "127.0.0.1:18792", "127.0.0.1:18793");
+        assert_eq!(reopen().unwrap().host_identity, legacy_host_identity());
+        assert_eq!(fs::read(&ids_path).unwrap(), legacy);
+        assert!(!identity_path.exists());
+        raw.insert("host_identity".into(), serde_json::to_value([9u8; 32]).unwrap());
+        let current = serde_json::to_vec(&raw).unwrap();
+        fs::write(&ids_path, &current).unwrap();
+        assert!(reopen().is_err());
+        fs::write(&identity_path, [8u8; 32]).unwrap();
+        assert!(reopen().is_err());
+        assert_eq!(fs::read(&ids_path).unwrap(), current);
+        fs::write(&identity_path, [9u8; 32]).unwrap();
+        assert_eq!(reopen().unwrap().host_identity, [9u8; 32]);
     }
 
     #[test]
@@ -635,7 +721,7 @@ mod tests {
                 resource: ids.resource,
                 connector: ids.connector,
                 generation: ids.generation,
-                host_identity: [0x5a; 32],
+                host_identity: ids.host_identity,
                 observed_at: at,
                 expires: at + 120,
             };
@@ -776,7 +862,7 @@ mod tests {
                 resource: ids.resource,
                 connector: ids.connector,
                 generation: ids.generation,
-                host_identity: [0x5a; 32],
+                host_identity: ids.host_identity,
                 observed_at: at,
                 expires: at + 90,
             };
@@ -793,7 +879,7 @@ mod tests {
                 operation: &arcum_domain::typed_read::ReadRequest::HostFacts,
                 observation: &observation,
                 observation_signature: &sig,
-                independent_host_identity: [0x5a; 32],
+                independent_host_identity: ids.host_identity,
                 allocation: None,
                 now: at,
             };
