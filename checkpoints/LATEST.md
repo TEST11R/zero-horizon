@@ -1,41 +1,42 @@
-# Zero-Horizon Checkpoint — ZH-CP-061
+# Zero-Horizon Checkpoint — ZH-T074
 
-Date: 2026-12-20
+Date: 2026-12-24
 Repository: TEST11R/zero-horizon
-Active engineering branch: `work/cp061-multi-supervisor`
-CP-060: `17ba1c64e8ca5e5b18957770f045d78cd4a6c756`
-CP-061 engineering commit: `854c279e821261e700704b1bd6abd61cac577fd8`
-CP-061 checkpoint metadata commit: `e046d777d9cfe279ad0bbb6e8a93afc6b7d45f92`
+Active engineering branch: `cursor/zh-finish-runtime-durability-ipc-d46f`
+Base: PR #17 HEAD `12c0318372f143719d4f80053f4b78d527a7e695`
+Engineering commit: `b2caceb595481f16615fd34539eac2f8d5024598`
+
+**AI work, NOT RELEASE, ready for owner review/acceptance. Not independently reviewed by a human specialist.**
 
 ## Result
 
-CP-061 validates two distinct supervisors in one protected group. Each supervisor is enrolled through its own pidfd, authorized at the same group generation and lease deadline, and stored in its own upper-half inventory slot. Each publishes one workload into the lower-half inventory.
+This checkpoint records the remaining in-repo Host OS runtime work on top of PR #17:
 
-At expiry, the bounded reaper closes admission, revokes both supervisors, validates both supervisors and both workloads through TASK_STORAGE, signals all four protected processes and the owner wait-reaps all four.
+- Crash-safe local `DurableStore` with fsynced temp-rename, append/checkpoint log, monotonic revision/sequence, SHA-256 tamper checks, and an SSDB publisher-bound witness seam.
+- Authenticated Unix-domain IPC server plus Rust and Python SDK clients, with tenant/app scoping on every call.
+- Isolated unprivileged Work Module/provider subprocess execution through Zero Workload, including per-task working directories, health/readiness, drain, live upgrade and rollback.
+- Local Ed25519 `AuthAuthority` embedding for signed enrollment, package verification, short-lived grants, revocation and policy-generation fencing.
+- Dual-mode conformance: Host OS path passes; Zero-native path remains fail-closed with zero Host OS fallback.
+
+Arcum Horizon remains separate. CP167 `0fba671` was not fabricated. Live Zero-native kernel `APP_SPAWN` execution is not claimed.
 
 ## Validation
 
-Oracle 7.0.0-1017 AArch64 QEMU TCG:
+- `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`: PASS
+- Zero Workload: 27 passed, 0 failed
+- Mini Horizon V2: 185 passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests
+- Fresh generated Rust sample app: build/test/clippy PASS; live UDS handshake PASS
+- Fresh generated Python sample app: compile/unittest PASS; live UDS handshake PASS
+- `make -C zero-core -j2 all`: PASS
+- `make -C zero-core -j2 test-portable`: PASS after installing `cpio`
 
-- Two-supervisor enrollment, workload publication and expiry: 3/3 fresh boots.
-- Every run reports 258 iterator callbacks, two supervisor revocations, four matching protected members, four accepted SIGKILLs, zero failures and guest exit 0.
-- Both supervisors and both workloads are wait-reaped.
-- make -j2 all: PASS.
-- make -j2 test-portable: PASS.
-- BPF source-custody checker: PASS.
-- Runner shell syntax: PASS.
-- Evidence logs and SHA-256 manifest: verified.
+Evidence ledger: `checkpoints/TRYOUTS.md` (ZH-T074).
 
-Evidence: `zero-core/tests/results/cp061-multi-supervisor-20261220/final/`.
+## Remaining external gates
 
-## Qualification boundary
-
-CP-061 verifies two distinct supervisor inventory slots, not all 64. Full supervisor slot exhaustion/capacity, partial enrollment/inventory publication rollback, owner death during multi-supervisor teardown, broker restart and durable generation/replay recovery remain open. PID namespace/thread/TID/clone3 and broader task-exit/task_free race families remain open.
-
-ZH-015 remains PARTIAL. Fixed-TTL/no-renewal acceptance, host/provider anti-rollback, native x86 hardware/KVM, production KVM/Firecracker/jailer/attestation, physical power loss and independent kernel/BPF/LSM review remain open.
-
-ZH-003 ADR-0001 remains PROPOSED. ZH-004 protected Mini Horizon runtime remains BLOCKED. ZH-008 canonical SSDB custody remains BLOCKED. ZH-009 Auth/AMF adapters and ZH-010 Terminal V4 pilot remain BLOCKED. ZH-011 release operations remain PLANNED; ZH-012 Arcum Horizon federation remains deferred.
+- CP167 unpushed source `0fba671` is still unavailable.
+- Live Zero-native kernel binding is not integrated.
+- Canonical SSDB GRID service custody, restart/restore and anti-rollback remain unqualified.
+- Production host qualification, Terminal V4 pilot and release operations remain open.
 
 No deployment, canonical SSDB mutation, ordinary-host Zero arming or main/integration merge occurred.
-
-History: `checkpoints/history/ZH-CP-061-2026-12-20.md`.

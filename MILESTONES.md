@@ -2,7 +2,7 @@
 
 **Project:** Zero Horizon — unified Zero Security Core + Horizon Execution Core, with Host OS and Zero OS modes
 **Tracker revision:** ZH-MILESTONES-001
-**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md)
+**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T074, 2026-12-24)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
 **Last planning review:** 2026-12-24 (unified dual-mode architecture and CP167 external source handoff recorded; existing ZH-CP evidence remains separately tracked)

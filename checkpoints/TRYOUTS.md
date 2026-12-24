@@ -885,3 +885,27 @@ A test execution and a security result are different claims. A missing prerequis
   - `make -C zero-core -j2 test-portable`: PASS
 - **Verdict:** PASS for the in-memory ZH-022–ZH-025 / V2-018–V2-021 slice on this host, including Host OS invocation, two-app isolation, grant revocation, cancellation, module upgrade/rollback, and fail-closed Zero-native denial without Host OS fallback.
 - **Does not prove:** CP167 integration, live Zero-native measured execution, canonical Auth/SSDB durability, isolated third-party module execution, or release readiness.
+
+## ZH-T074 — Durable Host OS runtime, authenticated UDS IPC, isolated Work Modules, signed Auth, dual-mode conformance (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0. Branch `cursor/zh-finish-runtime-durability-ipc-d46f`, built on PR #17 HEAD `12c0318372f143719d4f80053f4b78d527a7e695`. Engineering commit `b2caceb595481f16615fd34539eac2f8d5024598`.
+- **Method:**
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `cargo test --locked --offline --all-targets --all-features` for `zero-workload` and `mini-horizon`
+  - Fresh Rust sample: `python3 tools/create_client_app.py --name "Sample App" --slug sample-app --publisher example.publisher --runtime rust --sdk-path "$(pwd)" --output /tmp/zh-sample-rust` then `cargo test --locked --offline` and `cargo clippy --locked --offline --all-targets -- -D warnings`
+  - Fresh Python sample: `python3 tools/create_client_app.py --name "Sample App" --slug sample-app --publisher example.publisher --runtime python --output /tmp/zh-sample-python` then compileall + unittest
+  - Live UDS: start `mini-horizon-runtime --fixture-setup` and run both generated apps with `MINI_HORIZON_SOCKET`, `MINI_HORIZON_APP_SEED` and `MINI_HORIZON_TENANT`
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable` (first attempt BLOCKED: missing `cpio`; after installing `cpio`, rerun)
+- **Observed:**
+  - `sh ci/check.sh`: PASS
+  - Zero Workload: 27 Rust tests passed, 0 failed
+  - Mini Horizon V2: 185 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests; fmt, clippy `-D warnings`, and release build passed
+  - Fresh generated Rust sample app: compile PASS; 1 lib test + action_contracts + work_module_contracts passed; clippy `-D warnings` PASS; live UDS handshake PASS
+  - Fresh generated Python sample app: compileall PASS; 8 config tests PASS; live UDS handshake PASS
+  - `make -C zero-core -j2 all`: PASS
+  - `make -C zero-core -j2 test-portable`: PASS after `cpio` was installed. The first run failed with `BLOCKED T-104: missing cpio`.
+- **Verdict:** PASS for the local Host OS durable runtime, authenticated UDS IPC, isolated Work Module subprocess execution, local Ed25519 Auth embedding, restart/tamper/rollback denial, two-app isolation, live module upgrade/rollback, grant revocation, and fail-closed Zero-native denial without Host OS fallback.
+- **Does not prove:** CP167 integration (`0fba671` remains unavailable), live Zero-native kernel `APP_SPAWN` execution, canonical SSDB GRID service custody, production host qualification, Terminal V4 pilot, or release readiness.
