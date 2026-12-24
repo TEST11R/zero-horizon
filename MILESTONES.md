@@ -12,7 +12,7 @@ This is the top-level milestone tracker for the unified `zero-horizon` workspace
 ## Project boundary
 
 - **Zero Horizon** is the unified architecture and product boundary. Its shared app, capability, provider and task ecosystem must work in both Host OS mode and Zero OS mode.
-- **Mini Horizon V2** is the orchestration/control component: apps, capabilities, providers, scheduling, placement and task coordination.
+- **Mini Horizon V2** is the orchestration/control component: Application, Action and Work Module registries; capabilities/providers; app templates/SDK; scheduling, placement and task coordination.
 - **Zero Workload** is the workload execution/lifecycle component: the common spawn/query/stop contract, process identity, admission receipts, termination and cleanup. This is a logical component boundary; a separate daemon or repository is not implied.
 - **Zero Security Core** is the underlying privileged security authority in Zero OS mode: policy decisions, cryptographic custody, measured admission, sealing and revocation. It is not a separate workforce product.
 - **Host OS mode** runs Mini Horizon V2 plus the Zero Workload Host OS backend, using an explicitly reduced host-managed security profile. It must not claim Zero OS protections.
@@ -70,6 +70,10 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-019 | Shared identity, capability and task lifecycle contracts | **PLANNED — schema/authority contract required** | Version and test common app/publisher/principal references, provider/capability bindings, task attempts/generations, receipts, revocation and recovery across both modes without trusting caller-supplied identity. |
 | ZH-020 | Live service/provider integration | **PARTIAL — dependencies have component fixtures; production integration gates remain** | Qualify canonical SSDB GRID persistence/restart/restore, Arcum Auth enrollment/key rotation/revocation, provider registration/readiness and AMF/ANP routing where required. Local modes must not depend on a remote workforce service. |
 | ZH-021 | Dual-mode application and release qualification | **PLANNED — no dual-mode release acceptance recorded** | Run shared application conformance in both modes, prove explicit mode receipts and no downgrade, close Terminal V4 pilot, platform/hardware reviews and signed install/upgrade/rollback/backup/restore gates. |
+| ZH-022 | Action Registry | **PLANNED — no distinct action catalogue or registration API verified** | Freeze action descriptors and visibility/ownership rules; implement bounded app/module-scoped registration, lookup, revision, publish/deprecate/revoke, audit and authorization separation. |
+| ZH-023 | Work Module Registry and package lifecycle | **PLANNED — design and implementation required** | Define signed/versioned module descriptors/packages, exported actions, dependencies, workflow graph, compatibility, qualification, staging, enablement, upgrade/rollback and revocation. No module code runs during registry resolution. |
+| ZH-024 | App Template action/module scaffolding and SDK | **PLANNED — current template has no action/module registration structure** | Generate app action and Work Module manifests/source stubs plus typed register/publish/invoke/observe APIs; preserve app identity; generated sample builds and validates without granting itself authority. |
+| ZH-025 | End-to-end action-to-workload execution | **PLANNED — no complete invocation path verified** | Prove app action → Work Module → capability/provider binding → authorization → Zero Workload task in Host OS mode and Zero OS mode, with cross-app reuse, events/results, cancellation and revocation tests. |
 
 
 ## CP-050–CP-066 focused engineering batch
@@ -112,6 +116,8 @@ Dots and the ChatGPT builder use GitHub as the shared coordination boundary; the
 
 
 ## Planning update — 2026-12-24
+
+The Action Registry and Work Module Registry are explicit planned Mini Horizon V2 platform services, not present as distinct implementation components today. App Templates are the mechanism through which generated apps declare/register actions and Work Modules and consume shared modules/capabilities. See [the architecture specification](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
 
 The current proposed product direction and dependency order are documented in [docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md). This update does not retroactively change historical ZH-CP records or close any milestone.
 
