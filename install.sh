@@ -26,12 +26,17 @@ REPO_URL="${ZERO_HORIZON_REPO_URL:-https://github.com/TEST11R/zero-horizon.git}"
 SERVICE_DIR="${ZERO_HORIZON_SYSTEMD_DIR:-/etc/systemd/system}"
 MCP_ENABLED="${ZERO_HORIZON_MCP_ENABLED:-true}"
 CONFIG_DIR="${ZERO_HORIZON_CONFIG_DIR:-/etc/zero-horizon}"
+PANEL_PORT="${ZH_PANEL_PORT:-39443}"
+WITH_PANEL=1
 
 usage() {
   cat <<'EOF'
 usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
                   [--mode auto|zero-os|host-os] [--cp167-socket PATH]
                   [--no-systemd] [--skip-deps] [--repo-dir DIR] [--branch BRANCH]
+                  [--panel-port PORT] [--no-panel]
+The HTTPS web panel listens on port 39443 by default (existing Zero panel port).
+Its admin token is stored in DATA_DIR/panel-admin.token (never printed).
 EOF
 }
 
@@ -55,10 +60,20 @@ while [ $# -gt 0 ]; do
     --repo-dir=*) REPO_DIR=${1#*=}; shift ;;
     --branch) need_value "$@"; BRANCH=$2; shift 2 ;;
     --branch=*) BRANCH=${1#*=}; shift ;;
+    --panel-port) need_value "$@"; PANEL_PORT=$2; shift 2 ;;
+    --panel-port=*) PANEL_PORT=${1#*=}; shift ;;
+    --no-panel) WITH_PANEL=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown option $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+case "$PANEL_PORT" in
+  ''|*[!0-9]*) echo "install.sh: invalid --panel-port '$PANEL_PORT' (expected a TCP port number)" >&2; exit 2 ;;
+esac
+if [ "$PANEL_PORT" -lt 1 ] || [ "$PANEL_PORT" -gt 65535 ]; then
+  echo "install.sh: invalid --panel-port '$PANEL_PORT' (expected 1-65535)" >&2; exit 2
+fi
 
 case "$MODE" in
   auto|zero-os|host-os) ;;
@@ -75,7 +90,7 @@ as_root() {
 install_os_deps() {
   [ "$SKIP_DEPS" -eq 0 ] || return 0
   local missing=()
-  for tool in git curl cc make pkg-config python3; do
+  for tool in git curl cc make pkg-config python3 openssl; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if [ "${#missing[@]}" -eq 0 ]; then
@@ -85,15 +100,15 @@ install_os_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
     as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-      build-essential curl git pkg-config ca-certificates python3
+      build-essential curl git pkg-config ca-certificates python3 openssl
   elif command -v dnf >/dev/null 2>&1; then
-    as_root dnf install -y gcc gcc-c++ make curl git pkgconf-pkg-config ca-certificates python3
+    as_root dnf install -y gcc gcc-c++ make curl git pkgconf-pkg-config ca-certificates python3 openssl
   elif command -v yum >/dev/null 2>&1; then
-    as_root yum install -y gcc gcc-c++ make curl git pkgconfig ca-certificates python3
+    as_root yum install -y gcc gcc-c++ make curl git pkgconfig ca-certificates python3 openssl
   elif command -v apk >/dev/null 2>&1; then
-    as_root apk add --no-cache build-base curl git pkgconfig ca-certificates python3 bash
+    as_root apk add --no-cache build-base curl git pkgconfig ca-certificates python3 openssl bash
   elif command -v pacman >/dev/null 2>&1; then
-    as_root pacman -Sy --noconfirm --needed base-devel curl git pkgconf ca-certificates python
+    as_root pacman -Sy --noconfirm --needed base-devel curl git pkgconf ca-certificates python openssl
   else
     die "missing dependencies (${missing[*]}) and no supported package manager (apt-get, dnf, yum, apk, pacman) found"
   fi
@@ -150,6 +165,9 @@ if [ -z "$REPO_DIR" ]; then
 fi
 [ -f "$REPO_DIR/components/mini-horizon/Cargo.toml" ] || die "$REPO_DIR is not a zero-horizon checkout"
 [ -f "$REPO_DIR/scripts/zero-horizon" ] || die "$REPO_DIR/scripts/zero-horizon is missing"
+if [ "$WITH_PANEL" -eq 1 ]; then
+  [ -f "$REPO_DIR/scripts/zero-horizon-panel" ] || die "$REPO_DIR/scripts/zero-horizon-panel is missing"
+fi
 log "Using source: $REPO_DIR"
 
 # 2. Rust toolchain.
@@ -214,6 +232,7 @@ ZH_RUN_DIR=$RUN_DIR
 ZH_MODE=$MODE
 ZH_CP167_SOCKET=$CP167_SOCKET
 ZH_MCP_ENABLED=$MCP_ENABLED
+ZH_PANEL_PORT=$PANEL_PORT
 EOF
 install_file 0644 "$tmp_conf" "$CONFIG"
 rm -f "$tmp_conf"
@@ -224,7 +243,58 @@ sed -e "s|@@CONFIG@@|$CONFIG|g" -e "s|@@PREFIX@@|$PREFIX|g" -e "s|@@DATA_DIR@@|$
     "$REPO_DIR/scripts/zero-horizon" >"$tmp_cli"
 install_file 0755 "$tmp_cli" "$PREFIX/bin/zero-horizon"
 rm -f "$tmp_cli"
+if [ "$WITH_PANEL" -eq 1 ]; then
+  install_file 0755 "$REPO_DIR/scripts/zero-horizon-panel" "$PREFIX/bin/zero-horizon-panel"
+fi
 log "Installed binaries and CLI into $PREFIX/bin"
+
+# 6b. Web panel: admin token and self-signed TLS certificate (kept if present).
+PANEL_TOKEN="$DATA_DIR/panel-admin.token"
+PANEL_CERT="$DATA_DIR/panel-cert.pem"
+PANEL_KEY="$DATA_DIR/panel-key.pem"
+detect_host_ip() {
+  local ip=""
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}') || ip=""
+  if [ -z "$ip" ]; then
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="src") print $(i+1)}') || ip=""
+  fi
+  # Prefer the public address when the host is behind NAT (short timeout, optional).
+  local pub=""
+  if command -v curl >/dev/null 2>&1; then
+    pub=$(curl -4 -fsS -m 3 https://api.ipify.org 2>/dev/null) || pub=""
+  fi
+  case "$pub" in
+    [0-9]*.[0-9]*.[0-9]*.[0-9]*) ip=$pub ;;
+  esac
+  printf '%s' "$ip"
+}
+HOST_IP=$(detect_host_ip)
+if [ "$WITH_PANEL" -eq 1 ]; then
+  if [ ! -s "$PANEL_TOKEN" ]; then
+    tmp_tok=$(mktemp)
+    ( umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$tmp_tok"; printf '\n' >>"$tmp_tok" )
+    install_file 0600 "$tmp_tok" "$PANEL_TOKEN"
+    rm -f "$tmp_tok"
+    log "Generated web panel admin token file $PANEL_TOKEN"
+  else
+    chmod 0600 "$PANEL_TOKEN" 2>/dev/null || as_root chmod 0600 "$PANEL_TOKEN"
+  fi
+  if [ ! -s "$PANEL_CERT" ] || [ ! -s "$PANEL_KEY" ]; then
+    command -v openssl >/dev/null 2>&1 || die "openssl is required for the web panel TLS certificate"
+    san="DNS:localhost,IP:127.0.0.1"
+    case "$HOST_IP" in
+      [0-9]*.[0-9]*.[0-9]*.[0-9]*) [ "$HOST_IP" = 127.0.0.1 ] || san="$san,IP:$HOST_IP" ;;
+    esac
+    tmp_cert=$(mktemp); tmp_key=$(mktemp)
+    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+      -subj "/CN=zero-horizon-panel" -addext "subjectAltName=$san" \
+      -keyout "$tmp_key" -out "$tmp_cert" >/dev/null 2>&1 || die "failed to generate panel TLS certificate"
+    install_file 0644 "$tmp_cert" "$PANEL_CERT"
+    install_file 0600 "$tmp_key" "$PANEL_KEY"
+    rm -f "$tmp_cert" "$tmp_key"
+    log "Generated self-signed web panel TLS certificate $PANEL_CERT"
+  fi
+fi
 
 # 7. systemd service or foreground hint.
 if [ "$USE_SYSTEMD" -eq 1 ]; then
@@ -254,6 +324,30 @@ EOF
   as_root systemctl daemon-reload
   as_root systemctl enable zero-horizon.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon.service
   as_root systemctl restart zero-horizon.service
+  if [ "$WITH_PANEL" -eq 1 ]; then
+    tmp_panel=$(mktemp)
+    cat >"$tmp_panel" <<EOF
+[Unit]
+Description=Zero Horizon web panel (HTTPS on port $PANEL_PORT)
+After=network.target zero-horizon.service
+
+[Service]
+Type=simple
+Environment=ZERO_HORIZON_CONFIG=$CONFIG
+Environment=ZH_PANEL_PORT=$PANEL_PORT
+ExecStart=$PREFIX/bin/zero-horizon-panel --bind 0.0.0.0 --port $PANEL_PORT --config $CONFIG --cert $PANEL_CERT --key $PANEL_KEY --token-file $PANEL_TOKEN
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    install_file 0644 "$tmp_panel" "$SERVICE_DIR/zero-horizon-panel.service"
+    rm -f "$tmp_panel"
+    as_root systemctl daemon-reload
+    as_root systemctl enable zero-horizon-panel.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon-panel.service
+    as_root systemctl restart zero-horizon-panel.service
+  fi
   for _ in $(seq 1 40); do
     [ -s "$RUN_DIR/status.json" ] && break
     sleep 0.5
@@ -272,6 +366,10 @@ echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horiz
 echo "  data dir:  $DATA_DIR"
 echo "  run dir:   $RUN_DIR"
 echo "  mode:      $MODE"
+if [ "$WITH_PANEL" -eq 1 ]; then
+  echo "  web panel: https://${HOST_IP:-<server-ip>}:$PANEL_PORT/"
+  echo "  panel admin token file: $PANEL_TOKEN"
+fi
 if [ -s "$RUN_DIR/status.json" ]; then
   ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" status || true
 elif [ "$USE_SYSTEMD" -eq 1 ] && [ "$MODE" = zero-os ]; then

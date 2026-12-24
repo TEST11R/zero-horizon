@@ -47,7 +47,7 @@ pid_alive() {
   [ -f "$PID_FILE" ] || return 1
   local pid
   pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
-  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+  [ -n "$pid" ] && { [ -d "/proc/$pid" ] || kill -0 "$pid" 2>/dev/null; }
 }
 
 mcp_is_enabled() {
@@ -90,7 +90,8 @@ print_activation() {
   echo "  data_dir:         $(json_field "$STATUS_FILE" data_dir)"
   echo "  runtime_pid:      $pid"
   echo "  message:          $msg"
-  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+  # /proc check first: kill -0 fails with EPERM for non-root users checking a root-owned pid.
+  if [ -n "$pid" ] && ! { [ -d "/proc/$pid" ] || kill -0 "$pid" 2>/dev/null; }; then
     echo "  note:             runtime pid $pid is not alive; status file may be stale"
   fi
 }

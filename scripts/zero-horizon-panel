@@ -1,0 +1,548 @@
+#!/usr/bin/env python3
+# zero-horizon-panel: Zero Horizon web panel (HTTPS, Python 3 stdlib only).
+# Serves a login page + single-page dark UI on https://0.0.0.0:39443 (default)
+# and a small JSON API wired to the live Zero Horizon runtime, MCP toggle,
+# app installer and journal logs. AI work, NOT RELEASE, not independently
+# reviewed by a human specialist.
+import argparse
+import hmac
+import html
+import json
+import os
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_CONFIG = "/etc/zero-horizon/zero-horizon.conf"
+SESSION_TTL = 24 * 3600
+COOKIE = "zh_panel_session"
+MAX_BODY = 64 * 1024
+
+
+def load_config(path):
+    cfg = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+class Panel:
+    def __init__(self, args):
+        self.config_path = args.config
+        cfg = load_config(args.config)
+        self.prefix = os.environ.get("ZERO_HORIZON_PREFIX") or cfg.get("ZH_PREFIX") or "/usr/local"
+        self.data_dir = os.environ.get("ZERO_HORIZON_DATA_DIR") or cfg.get("ZH_DATA_DIR") or "/var/lib/zero-horizon"
+        self.run_dir = os.environ.get("ZERO_HORIZON_RUN_DIR") or cfg.get("ZH_RUN_DIR") or "/run/zero-horizon"
+        self.cli = os.path.join(self.prefix, "bin", "zero-horizon")
+        self.token_file = args.token_file or os.path.join(self.data_dir, "panel-admin.token")
+        self.cert = args.cert or os.path.join(self.data_dir, "panel-cert.pem")
+        self.key = args.key or os.path.join(self.data_dir, "panel-key.pem")
+        self.sessions = {}
+        self.lock = threading.Lock()
+        self.action_lock = threading.Lock()
+        self.failures = {}
+
+    # ---- auth ----
+    def admin_token(self):
+        try:
+            with open(self.token_file, "r", encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+
+    def check_token(self, supplied):
+        expected = self.admin_token()
+        if not expected or not supplied:
+            return False
+        return hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+    def new_session(self):
+        sid = secrets.token_urlsafe(32)
+        with self.lock:
+            now = time.time()
+            for k in [k for k, exp in self.sessions.items() if exp < now]:
+                del self.sessions[k]
+            self.sessions[sid] = now + SESSION_TTL
+        return sid
+
+    def valid_session(self, sid):
+        if not sid:
+            return False
+        with self.lock:
+            exp = self.sessions.get(sid)
+            if exp is None:
+                return False
+            if exp < time.time():
+                del self.sessions[sid]
+                return False
+            return True
+
+    def drop_session(self, sid):
+        with self.lock:
+            self.sessions.pop(sid, None)
+
+    def throttled(self, ip):
+        with self.lock:
+            now = time.time()
+            hits = [t for t in self.failures.get(ip, []) if now - t < 300]
+            self.failures[ip] = hits
+            return len(hits) >= 10
+
+    def note_failure(self, ip):
+        with self.lock:
+            self.failures.setdefault(ip, []).append(time.time())
+
+    # ---- live state ----
+    def run(self, cmd, timeout=60):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               env={**os.environ, "ZERO_HORIZON_CONFIG": self.config_path})
+            out = (p.stdout or "") + (p.stderr or "")
+            return p.returncode, out.strip()
+        except subprocess.TimeoutExpired:
+            return 124, "command timed out: " + " ".join(cmd)
+        except OSError as e:
+            return 127, "cannot run %s: %s" % (cmd[0], e)
+
+    def systemd_state(self, unit):
+        if not shutil.which("systemctl"):
+            return "unavailable"
+        rc, out = self.run(["systemctl", "is-active", unit], timeout=10)
+        return out.splitlines()[0].strip() if out else "unknown"
+
+    def pid_alive(self, pid):
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return None
+        if os.path.isdir("/proc/%d" % pid):
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    def runtime_status(self):
+        st = {}
+        path = os.path.join(self.run_dir, "status.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = {}
+        state = st.get("activation_state")
+        if state == "zero_native_broker_reachable":
+            label, native = "ZERO-NATIVE MODE", True
+        elif state == "host_managed_not_fully_activated":
+            label, native = "HOST OS MODE (NOT fully Zero-activated)", False
+        elif state == "failed_closed_zero_os_unavailable":
+            label, native = "NOT RUNNING - zero-os mode failed closed", False
+        else:
+            label, native = "UNKNOWN (runtime not running or no status file)", False
+        pid = st.get("pid")
+        sd_active = self.systemd_state("zero-horizon.service")
+        sd_enabled = "unavailable"
+        if shutil.which("systemctl"):
+            _, sd_enabled = self.run(["systemctl", "is-enabled", "zero-horizon.service"], timeout=10)
+            sd_enabled = sd_enabled.splitlines()[0] if sd_enabled else "unknown"
+        return {
+            "label": label,
+            "zero_native": native,
+            "activation_state": state,
+            "mode": st.get("mode"),
+            "requested_mode": st.get("requested_mode"),
+            "zero_os_detected": st.get("zero_os_detected"),
+            "fully_zero_activated": st.get("fully_zero_activated"),
+            "runtime_pid": pid,
+            "runtime_pid_alive": self.pid_alive(pid) if pid is not None else None,
+            "cp167_socket": st.get("cp167_socket"),
+            "ipc_socket": st.get("socket") or os.path.join(self.run_dir, "mini-horizon.sock"),
+            "data_dir": st.get("data_dir") or self.data_dir,
+            "status_file": path,
+            "message": st.get("message"),
+            "systemd_active": sd_active,
+            "systemd_enabled": sd_enabled,
+        }
+
+    def mcp_status(self):
+        cfg = load_config(self.config_path)
+        val = os.environ.get("ZERO_HORIZON_MCP_ENABLED") or cfg.get("ZH_MCP_ENABLED", "true")
+        enabled = val.strip().lower() not in ("0", "false", "no", "off", "disabled")
+        cli_out = None
+        if os.access(self.cli, os.X_OK):
+            _, cli_out = self.run([self.cli, "mcp", "status"], timeout=15)
+            if cli_out:
+                enabled = "enabled" in cli_out.lower() and "disabled" not in cli_out.lower()
+        return {"enabled": enabled, "config_value": val, "cli_output": cli_out,
+                "config_file": self.config_path}
+
+    def list_apps(self):
+        apps_dir = os.path.join(self.data_dir, "apps")
+        apps = []
+        try:
+            names = sorted(os.listdir(apps_dir))
+        except OSError as e:
+            return {"apps_dir": apps_dir, "apps": [], "readable": False, "error": str(e)}
+        for name in names:
+            full = os.path.join(apps_dir, name)
+            try:
+                stt = os.stat(full)
+            except OSError:
+                continue
+            if name.endswith(".seed") and os.path.isfile(full):
+                kind, app_id = "app identity seed (enrolled app)", name[:-5]
+            elif os.path.isdir(full):
+                kind, app_id = "app directory", name
+            else:
+                kind, app_id = "record", name
+            entry = {"id": app_id, "entry": name, "kind": kind,
+                     "modified": time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(stt.st_mtime))}
+            manifest = os.path.join(full, "app.manifest.toml")
+            if os.path.isdir(full) and os.path.isfile(manifest):
+                try:
+                    with open(manifest, "r", encoding="utf-8") as fh:
+                        for line in fh:
+                            s = line.strip()
+                            if s.startswith("name") and "=" in s:
+                                entry["name"] = s.split("=", 1)[1].strip().strip('"')
+                                break
+                except OSError:
+                    pass
+            apps.append(entry)
+        return {"apps_dir": apps_dir, "apps": apps, "readable": True}
+
+    def logs(self, n=40):
+        if shutil.which("journalctl"):
+            rc, out = self.run(["journalctl", "-u", "zero-horizon.service", "--no-pager", "-n", str(n)], timeout=20)
+            if rc == 0 or out:
+                return out
+        log_file = os.path.join(self.run_dir, "zero-horizon.log")
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
+                return "".join(fh.readlines()[-n:])
+        except OSError:
+            return "no logs available"
+
+    def status(self):
+        return {"runtime": self.runtime_status(), "mcp": self.mcp_status(),
+                "apps": self.list_apps(), "panel_time": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
+
+    def restart_runtime(self):
+        with self.action_lock:
+            if shutil.which("systemctl") and os.path.isdir("/run/systemd/system"):
+                rc, out = self.run(["systemctl", "restart", "zero-horizon.service"], timeout=60)
+            else:
+                rc, out = self.run([self.cli, "restart"], timeout=60)
+            time.sleep(1.0)
+        return rc, out
+
+    def set_mcp(self, enable):
+        with self.action_lock:
+            rc, out = self.run([self.cli, "mcp", "enable" if enable else "disable"], timeout=30)
+        return rc, out
+
+    def install_app(self, app_dir):
+        if not isinstance(app_dir, str) or not app_dir.strip():
+            return 2, "app_dir is required", None
+        app_dir = app_dir.strip()
+        if not os.path.isabs(app_dir):
+            return 2, "app_dir must be an absolute path", app_dir
+        real = os.path.realpath(app_dir)
+        if not os.path.isdir(real):
+            return 2, "app_dir is not an existing local directory: %s" % app_dir, app_dir
+        with self.action_lock:
+            rc, out = self.run([self.cli, "app", "install", real], timeout=120)
+        return rc, out, real
+
+
+LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Zero Horizon - Sign in</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b0f17;color:#e6edf3;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.card{background:#131a26;border:1px solid #233047;border-radius:14px;padding:32px;width:340px;box-shadow:0 10px 40px rgba(0,0,0,.5)}
+h1{font-size:20px;margin:0 0 4px}p{color:#8b9bb4;font-size:13px;margin:0 0 20px}
+label{font-size:12px;color:#8b9bb4}input{width:100%;box-sizing:border-box;margin-top:6px;padding:10px 12px;border-radius:8px;border:1px solid #2c3b55;background:#0b0f17;color:#e6edf3;font-size:14px}
+button{margin-top:18px;width:100%;padding:10px;border:0;border-radius:8px;background:#3b82f6;color:#fff;font-weight:600;cursor:pointer}
+.err{color:#f87171;font-size:13px;margin-top:12px}
+</style></head><body><form class="card" method="post" action="/login">
+<h1>Zero Horizon</h1><p>Web panel sign in</p>
+<label for="t">Admin token</label><input id="t" name="token" type="password" autocomplete="current-password" autofocus required>
+<button type="submit">Sign in</button>__ERROR__
+</form></body></html>"""
+
+APP_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Zero Horizon Panel</title>
+<style>
+:root{--bg:#0b0f17;--card:#131a26;--line:#233047;--muted:#8b9bb4;--fg:#e6edf3;--blue:#3b82f6;--green:#22c55e;--amber:#f59e0b;--red:#ef4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:16px 24px;border-bottom:1px solid var(--line)}
+header h1{font-size:18px;margin:0}header .sub{color:var(--muted);font-size:12px}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px;padding:20px 24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
+.card h2{font-size:15px;margin:0 0 12px;color:#cbd5e1}
+.badge{display:inline-block;padding:6px 12px;border-radius:999px;font-weight:700;font-size:13px;margin-bottom:12px}
+.native{background:rgba(34,197,94,.15);color:var(--green);border:1px solid var(--green)}
+.host{background:rgba(245,158,11,.15);color:var(--amber);border:1px solid var(--amber)}
+.unknown{background:rgba(239,68,68,.15);color:var(--red);border:1px solid var(--red)}
+.on{color:var(--green)}.off{color:var(--muted)}
+dl{display:grid;grid-template-columns:150px 1fr;gap:6px 10px;margin:0;font-size:13px}dt{color:var(--muted)}dd{margin:0;word-break:break-all;font-family:ui-monospace,Menlo,monospace}
+button{padding:8px 14px;border:0;border-radius:8px;background:var(--blue);color:#fff;font-weight:600;cursor:pointer;font-size:13px}
+button.sec{background:#243149}button.danger{background:#7f1d1d}button:disabled{opacity:.5;cursor:wait}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;align-items:center}
+input[type=text]{flex:1;min-width:200px;padding:8px 10px;border-radius:8px;border:1px solid #2c3b55;background:var(--bg);color:var(--fg);font-size:13px}
+pre{background:#070a10;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:12px;max-height:320px;overflow:auto;white-space:pre-wrap;margin:12px 0 0}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500}
+.empty{color:var(--muted);font-size:13px;padding:10px 0}.msg{font-size:12px;color:var(--muted)}
+.wide{grid-column:1/-1}
+</style></head><body>
+<header><div><h1>Zero Horizon</h1><div class="sub">Web panel &middot; <span id="ts">loading...</span></div></div>
+<div class="row" style="margin:0"><button class="sec" onclick="refresh()">Refresh</button><button class="sec" onclick="logout()">Sign out</button></div></header>
+<main>
+<section class="card"><h2>Runtime &amp; Activation</h2><div id="rt-badge" class="badge unknown">loading</div><dl id="rt"></dl>
+<div class="row"><button id="btn-restart" onclick="restart()">Restart Runtime</button><span class="msg" id="rt-msg"></span></div></section>
+<section class="card"><h2>Native MCP Server</h2><div id="mcp-state" style="font-size:22px;font-weight:700">...</div><dl id="mcp" style="margin-top:10px"></dl>
+<div class="row"><button id="btn-mcp" onclick="toggleMcp()">Toggle MCP</button><span class="msg" id="mcp-msg"></span></div></section>
+<section class="card"><h2>Installed Apps &amp; Installer</h2><div id="apps"></div>
+<div class="row"><input type="text" id="appdir" placeholder="/absolute/path/to/app directory (with app.manifest.toml)"><button id="btn-install" onclick="installApp()">Install App</button></div>
+<pre id="install-out" style="display:none"></pre></section>
+<section class="card wide"><h2>Recent Runtime Logs</h2><pre id="logs">loading...</pre></section>
+</main>
+<script>
+let mcpEnabled=null;
+const $=id=>document.getElementById(id);
+function esc(s){return String(s===null||s===undefined?'-':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+async function api(path,opts){const r=await fetch(path,Object.assign({credentials:'same-origin',headers:{'Content-Type':'application/json'}},opts||{}));
+ if(r.status===401){location.href='/';throw new Error('unauthenticated');}let j={};try{j=await r.json();}catch(e){}return {ok:r.ok,status:r.status,body:j};}
+function dl(pairs){return pairs.map(p=>'<dt>'+esc(p[0])+'</dt><dd>'+esc(p[1])+'</dd>').join('');}
+async function refresh(){try{const s=await api('/api/status');const d=s.body;const rt=d.runtime||{};
+ $('ts').textContent='updated '+esc(d.panel_time);
+ const b=$('rt-badge');b.textContent=rt.label;b.className='badge '+(rt.zero_native?'native':(rt.activation_state?'host':'unknown'));
+ $('rt').innerHTML=dl([['mode',rt.mode],['activation_state',rt.activation_state],['zero_os_detected',rt.zero_os_detected],['runtime PID',rt.runtime_pid+(rt.runtime_pid_alive===false?' (not alive)':'')],
+  ['CP167 socket',rt.cp167_socket],['IPC socket',rt.ipc_socket],['data dir',rt.data_dir],['systemd active',rt.systemd_active],['systemd enabled',rt.systemd_enabled],['message',rt.message]]);
+ const m=d.mcp||{};mcpEnabled=!!m.enabled;$('mcp-state').innerHTML=m.enabled?'<span class="on">Enabled</span>':'<span class="off">Disabled</span>';
+ $('mcp').innerHTML=dl([['config value',m.config_value],['CLI',m.cli_output],['config file',m.config_file]]);
+ $('btn-mcp').textContent=m.enabled?'Disable MCP':'Enable MCP';$('btn-mcp').className=m.enabled?'danger':'';
+ const a=d.apps||{};const list=a.apps||[];
+ if(!a.readable){$('apps').innerHTML='<div class="empty">Apps directory not readable: '+esc(a.apps_dir)+'</div>';}
+ else if(!list.length){$('apps').innerHTML='<div class="empty">No apps installed yet ('+esc(a.apps_dir)+' is empty).</div>';}
+ else{$('apps').innerHTML='<table><tr><th>App ID</th><th>Record</th><th>Kind</th><th>Modified</th></tr>'+list.map(x=>'<tr><td>'+esc(x.name||x.id)+'</td><td>'+esc(x.entry)+'</td><td>'+esc(x.kind)+'</td><td>'+esc(x.modified)+'</td></tr>').join('')+'</table>';}
+ const l=await api('/api/logs');$('logs').textContent=l.body.logs||'(no logs)';}catch(e){}}
+async function restart(){const b=$('btn-restart');b.disabled=true;$('rt-msg').textContent='restarting...';
+ try{const r=await api('/api/runtime/restart',{method:'POST',body:'{}'});$('rt-msg').textContent=(r.ok?'restart ok':'restart failed (exit '+r.body.exit_code+')')+(r.body.output?': '+r.body.output:'');}finally{b.disabled=false;refresh();}}
+async function toggleMcp(){const b=$('btn-mcp');b.disabled=true;
+ try{const r=await api('/api/mcp/toggle',{method:'POST',body:JSON.stringify({enabled:!mcpEnabled})});$('mcp-msg').textContent=r.body.output||'';}finally{b.disabled=false;refresh();}}
+async function installApp(){const dir=$('appdir').value.trim();const b=$('btn-install');b.disabled=true;const o=$('install-out');o.style.display='block';o.textContent='installing...';
+ try{const r=await api('/api/apps/install',{method:'POST',body:JSON.stringify({app_dir:dir})});
+  o.textContent='$ zero-horizon app install '+(r.body.app_dir||dir)+'\nexit code: '+r.body.exit_code+'\n'+(r.body.output||r.body.error||'');}finally{b.disabled=false;refresh();}}
+async function logout(){await api('/api/logout',{method:'POST',body:'{}'});location.href='/';}
+refresh();setInterval(refresh,15000);
+<\/script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ZeroHorizonPanel/1.0"
+    sys_version = ""
+    panel: Panel = None  # type: ignore
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, indent=2)
+        data = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in (extra or []):
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _session_id(self):
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        try:
+            c = cookies.SimpleCookie()
+            c.load(raw)
+        except cookies.CookieError:
+            return None
+        m = c.get(COOKIE)
+        return m.value if m else None
+
+    def _authed(self):
+        return self.panel.valid_session(self._session_id())
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return b""
+        return self.rfile.read(min(n, MAX_BODY))
+
+    def _json_body(self):
+        raw = self._body()
+        if not raw:
+            return {}
+        try:
+            v = json.loads(raw.decode("utf-8"))
+            return v if isinstance(v, dict) else {}
+        except ValueError:
+            return None
+
+    def _cookie(self, sid, clear=False):
+        if clear:
+            return ("Set-Cookie", "%s=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0" % COOKIE)
+        return ("Set-Cookie", "%s=%s; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=%d" % (COOKIE, sid, SESSION_TTL))
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html", "/login"):
+            if self._authed():
+                return self._send(200, APP_PAGE, "text/html; charset=utf-8")
+            return self._send(200, LOGIN_PAGE.replace("__ERROR__", ""), "text/html; charset=utf-8")
+        if path == "/healthz":
+            return self._send(200, {"ok": True})
+        if path.startswith("/api/"):
+            if not self._authed():
+                return self._send(401, {"error": "unauthenticated"})
+            if path == "/api/status":
+                return self._send(200, self.panel.status())
+            if path == "/api/logs":
+                return self._send(200, {"logs": self.panel.logs(40)})
+            if path == "/api/apps":
+                return self._send(200, self.panel.list_apps())
+            return self._send(404, {"error": "not found"})
+        return self._send(404, "not found", "text/plain; charset=utf-8")
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path in ("/login", "/api/login"):
+            return self._login(path)
+        if path == "/api/logout":
+            self.panel.drop_session(self._session_id())
+            self._body()
+            return self._send(200, {"ok": True}, extra=[self._cookie("", clear=True)])
+        if not path.startswith("/api/"):
+            self._body()
+            return self._send(404, {"error": "not found"})
+        if not self._authed():
+            self._body()
+            return self._send(401, {"error": "unauthenticated"})
+        body = self._json_body()
+        if body is None:
+            return self._send(400, {"error": "invalid JSON body"})
+        if path == "/api/runtime/restart":
+            rc, out = self.panel.restart_runtime()
+            return self._send(200 if rc == 0 else 500, {"ok": rc == 0, "exit_code": rc, "output": out,
+                                                         "runtime": self.panel.runtime_status()})
+        if path == "/api/mcp/toggle":
+            cur = self.panel.mcp_status()["enabled"]
+            want = body.get("enabled")
+            enable = (not cur) if not isinstance(want, bool) else want
+            rc, out = self.panel.set_mcp(enable)
+            return self._send(200 if rc == 0 else 500, {"ok": rc == 0, "exit_code": rc, "output": out,
+                                                         "mcp": self.panel.mcp_status()})
+        if path == "/api/apps/install":
+            rc, out, real = self.panel.install_app(body.get("app_dir"))
+            code = 200 if rc == 0 else (400 if rc == 2 else 500)
+            resp = {"ok": rc == 0, "exit_code": rc, "app_dir": real, "apps": self.panel.list_apps()}
+            if rc == 2:
+                resp["error"] = out
+            else:
+                resp["output"] = out
+            return self._send(code, resp)
+        return self._send(404, {"error": "not found"})
+
+    def _login(self, path):
+        ip = self.client_address[0]
+        raw = self._body()
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        token = ""
+        if "application/json" in ctype:
+            try:
+                token = str((json.loads(raw.decode("utf-8")) or {}).get("token", ""))
+            except (ValueError, AttributeError):
+                token = ""
+        else:
+            token = parse_qs(raw.decode("utf-8", "replace")).get("token", [""])[0]
+        token = token.strip()
+        if self.panel.throttled(ip):
+            if path == "/login":
+                return self._send(429, LOGIN_PAGE.replace("__ERROR__", '<div class="err">Too many attempts. Try again later.</div>'), "text/html; charset=utf-8")
+            return self._send(429, {"error": "too many attempts"})
+        if not self.panel.check_token(token):
+            self.panel.note_failure(ip)
+            time.sleep(0.5)
+            if path == "/login":
+                return self._send(401, LOGIN_PAGE.replace("__ERROR__", '<div class="err">Invalid admin token.</div>'), "text/html; charset=utf-8")
+            return self._send(401, {"error": "invalid token"})
+        sid = self.panel.new_session()
+        if path == "/login":
+            return self._send(303, b"", "text/plain", extra=[("Location", "/"), self._cookie(sid)])
+        return self._send(200, {"ok": True}, extra=[self._cookie(sid)])
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Zero Horizon web panel (HTTPS)")
+    ap.add_argument("--bind", default=os.environ.get("ZH_PANEL_BIND", "0.0.0.0"))
+    ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--config", default=os.environ.get("ZERO_HORIZON_CONFIG", DEFAULT_CONFIG))
+    ap.add_argument("--cert")
+    ap.add_argument("--key")
+    ap.add_argument("--token-file")
+    args = ap.parse_args()
+    panel = Panel(args)
+    cfg = load_config(args.config)
+    port = args.port or int(os.environ.get("ZH_PANEL_PORT") or cfg.get("ZH_PANEL_PORT") or 39443)
+    for f in (panel.cert, panel.key):
+        if not os.path.isfile(f):
+            sys.stderr.write("zero-horizon-panel: missing TLS file %s (run install.sh)\n" % f)
+            return 1
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(panel.cert, panel.key)
+    Handler.panel = panel
+    httpd = ThreadingHTTPServer((args.bind, port), Handler)
+    httpd.daemon_threads = True
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    sys.stderr.write("zero-horizon-panel: listening on https://%s:%d/\n" % (args.bind, port))
+    sys.stderr.flush()
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
