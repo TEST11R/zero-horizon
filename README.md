@@ -3,12 +3,13 @@
 **Repository:** `TEST11R/zero-horizon`  
 **Purpose:** Unified application, provider and execution platform with two operating modes.
 
-Zero Horizon is one architecture with a shared application ecosystem and two tightly integrated responsibilities:
+Zero Horizon has two primary runtime components, supported by a protected security foundation:
 
-- **Zero Security Core** — identity admission, policy enforcement, measured workload admission, sealing, key custody, revocation and protected lifecycle.
-- **Horizon Execution Core** — application and provider catalogues, capability discovery/binding, scheduling, task lifecycle, recovery and resource allocation. The Mini Horizon V2 Rust source under `components/mini-horizon/` is its current implementation foundation, not a separate product boundary.
+- **Mini Horizon V2 — orchestration/control component:** application manifests and registration, capability/provider catalogues, compatibility and binding, scheduling, resource allocation, task coordination, events and recovery.
+- **Zero Workload — workload execution/lifecycle component:** the common workload execution interface and lifecycle (spawn, query, stop, process identity, admission receipts and cleanup). It has a Host OS backend for Host OS mode and a Zero-native measured backend for Zero OS mode. This is a logical component boundary; it does not claim a separate daemon or repository already exists.
+- **Zero Security Core — security foundation/authority:** identity admission, policy enforcement, measured workload admission, sealing, key custody, revocation and protected lifecycle in Zero OS mode. It is the authority Zero Workload relies on; it is not a third app/workforce orchestration product.
 
-The components share identity references, task/capability models and lifecycle contracts. Privileged cryptographic and kernel authority remains compartmentalized; orchestration and provider code do not receive unrestricted security authority.
+Mini Horizon V2 chooses and coordinates work. Zero Workload executes and manages workload lifecycle through the selected backend. Zero Security Core supplies the privileged security decisions in Zero OS mode. The components share identity references, task/capability models and lifecycle contracts, while privileged cryptographic and kernel authority remains compartmentalized.
 
 ## Operating modes
 
@@ -29,7 +30,7 @@ The dual-mode architecture is the current **proposed planning direction**. See [
 
 ## External boundaries
 
-- **Arcum Horizon** is a separate standalone project and repository. It is not Zero Horizon and is not imported here. Any future connection is an optional, narrow remote-workforce/service adapter.
+- **Arcum Horizon** is a separate standalone project and repository. It is not Zero Horizon and is not imported here. Any future connection is an optional, narrow remote coordination/service adapter. Do not create a separate Zero Workforce product; the Zero Horizon execution component is Zero Workload.
 - **SSDB GRID** is the intended persistence system, not a security authority.
 - **Arcum Auth** is the canonical identity/authorization dependency.
 - **AMF/ANP** provide separately qualified service and remote-inter-instance routing contracts.

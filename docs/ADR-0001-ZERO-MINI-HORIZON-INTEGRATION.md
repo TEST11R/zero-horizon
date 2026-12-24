@@ -56,6 +56,19 @@ Arcum Horizon remains a separate standalone project/repository. It is not Zero H
 This amendment is **proposed**, not accepted. It does not approve runtime topology, freeze an ABI, waive any security gate, or authorize deployment. Architecture/security review must resolve identity authority, process boundaries, mode profiles, transport, failure semantics, cross-mode migration and the threat model before implementation is treated as production-ready.
 
 
+## Component terminology and responsibility correction — 2026-12-24
+
+Use **Zero Workload**, not “Zero Workforce”. “Zero Workforce” was an erroneous label in a conversational explanation and is not a Zero Horizon component or product.
+
+The planned Zero Horizon runtime has two primary components:
+
+- **Mini Horizon V2:** orchestration/control — application and provider catalogues, capability discovery/binding, scheduling, placement, task coordination and app-visible lifecycle.
+- **Zero Workload:** workload execution/lifecycle — the common spawn/query/stop contract, process identity, launch/admission receipts, deadlines, termination and cleanup. It selects a Host OS backend without Zero OS or the Zero-native measured backend with Zero OS. This is a logical component boundary, not a claim that a standalone daemon/repository already exists.
+
+**Zero Security Core** is the underlying privileged authority for Zero OS mode, not a third workforce/runtime product. It performs the security-sensitive identity, policy, measurement, cryptographic custody, sealing and revocation functions that the Zero Workload native backend must respect. Mini Horizon V2 cannot bypass this authority.
+
+The CP167 owner-mediated measured dispatcher is evidence for the Zero-native Zero Workload backend, subject to source/evidence reconciliation in this repository. The Host OS backend must expose the same workload API shape but a distinctly reduced host-managed security profile; it must never label host-managed execution as Zero-protected.
+
 ## Proposed decision
 
 ### 1. Keep Zero as the only security authority
@@ -68,12 +81,18 @@ Zero must own:
 - lifecycle of protected processes and shutdown/recovery behavior;
 - authority needed to admit or deny side effects.
 
-Mini Horizon may own:
+Mini Horizon V2 may own:
 - application-client manifests and local registration projections;
 - capability/provider metadata and compatibility planning;
 - dependency resolution and app-scoped binding preparation;
-- local task scheduling/orchestration and observable task state;
+- scheduling, placement, resource allocation and task coordination/state;
 - the V2-owned Rust/Python Client App Template and its generator.
+
+Zero Workload owns the common workload execution/lifecycle interface:
+- spawn, query and stop request semantics and typed receipts;
+- execution backend selection for Host OS mode versus Zero OS mode;
+- process/task identity, deadlines, termination, cleanup and retry behavior;
+- forwarding Zero OS mode admission and protected lifecycle operations to Zero Security Core, without minting authority itself.
 
 Mini Horizon must not mint its own production authority, trust caller-supplied tenant identity, turn discovery into permission, or bypass Zero's final allow/deny.
 
@@ -127,7 +146,7 @@ The template is a developer starter, not a privileged app and not a production t
 
 Arcum Horizon remains in TEST11R/arcum-horizon, with its own source tree, checkpoints and releases. Do not copy or merge its application into Zero-Horizon.
 
-A future narrow remote-workforce adapter is optional and must wait for actual Arcum Horizon H07, Auth, AMF and ANP contracts and their qualification. Native Mini Horizon local execution must not depend on Horizon being available and must not require a workforce lease.
+A future narrow remote-coordination adapter is optional and must wait for actual Arcum Horizon H07, Auth, AMF and ANP contracts and their qualification. Local Mini Horizon V2 + Zero Workload execution must not depend on Arcum Horizon being available.
 
 ## Alternatives considered
 

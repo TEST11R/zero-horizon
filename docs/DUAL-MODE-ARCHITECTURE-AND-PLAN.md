@@ -7,12 +7,13 @@
 
 ## 1. Product direction
 
-Zero Horizon is one unified architecture and application ecosystem with two tightly integrated responsibilities:
+Zero Horizon is one unified architecture and application ecosystem with two primary runtime components and one underlying security authority:
 
-1. **Zero Security Core** — the protected authority plane: identity admission, policy enforcement, workload admission, sealing, cryptographic custody, revocation and protected lifecycle.
-2. **Horizon Execution Core** — the execution/orchestration plane: applications, providers, capability discovery and binding, scheduling, task lifecycle, recovery and resource allocation. The Mini Horizon V2 Rust source is the current execution-core foundation under `components/mini-horizon/`; it is not a separate product boundary.
+1. **Mini Horizon V2 — orchestration/control component:** application manifests and registration, capability/provider catalogues, compatibility and binding, scheduling, resource allocation, task coordination, events and recovery. Its Rust source is under components/mini-horizon/.
+2. **Zero Workload — workload execution/lifecycle component:** the common workload contract and backend boundary for spawn, query, stop, process identity, admission receipts, deadlines, termination and cleanup. It uses a Host OS backend in Host OS mode and a Zero-native measured backend in Zero OS mode. This is a logical component boundary, not a claim that a separate Zero Workload daemon or repository already exists.
+3. **Zero Security Core — underlying security foundation and authority:** trusted identity admission, final policy decisions, measured admission, sealing, key custody, revocation and protected process authority when Zero OS is present. Zero Workload delegates privileged decisions to this authority; Mini Horizon and provider code do not receive unrestricted access to it.
 
-These are not two disconnected products. They share a common application model, identity references, task model, capability model, lifecycle vocabulary and operational control plane.
+Mini Horizon V2 decides and coordinates which eligible work should run. Zero Workload performs the execution lifecycle through the selected backend. Zero Security Core is the privileged trust foundation for native Zero OS operation, not a separate workforce product. All three share common app identity references, task/capability models and lifecycle vocabulary.
 
 The security authority boundary remains deliberately narrow. The scheduler, provider catalogue, app templates and arbitrary provider code must not receive unrestricted access to the cryptographic broker, owner keys, workload-signing material or kernel enforcement authority. Horizon requests security decisions through typed, authenticated interfaces; Zero remains the final authority in Zero OS mode.
 
@@ -26,7 +27,7 @@ Zero Horizon must be designed to operate in both modes. They are deployment mode
 
 Zero Horizon runs on a supported existing host operating system, such as a conventional Linux server or VPS, without requiring Zero OS.
 
-- The Horizon Execution Core uses a Host OS execution adapter.
+- Mini Horizon V2 continues to coordinate applications and tasks; Zero Workload uses its Host OS backend for execution and lifecycle.
 - Application, capability, provider, task and scheduling contracts remain the same as the unified core.
 - Isolation and process controls come from the host OS and the controls actually available on that deployment (for example, namespaces, cgroups, seccomp, service-manager controls and filesystem permissions).
 - The runtime must detect and report which host controls are present. Missing controls reduce the declared security profile; they must not be silently assumed.
@@ -36,7 +37,7 @@ Zero Horizon runs on a supported existing host operating system, such as a conve
 
 ### Mode B — Zero OS mode (with Zero OS)
 
-Zero Horizon runs with the Zero OS native execution adapter and the Zero Security Core.
+Zero Horizon runs Mini Horizon V2 with the Zero Workload Zero-native backend, governed by Zero Security Core.
 
 - Workload launch goes through Zero's measured, owner-authorized admission path.
 - Protected lifecycle, pidfd-backed identity, manifest binding, owner-mediated control, sealing and revocation are delegated to the Zero authority boundary.
@@ -96,11 +97,13 @@ The common model should define stable, versioned concepts for:
 
 Identity and task references are shared across modes, but the authority that authenticates and authorizes them is mode-specific. Caller-supplied tenant, app, publisher or privilege claims are never trusted merely because they appear in a request or manifest.
 
-### Privilege boundary
+### Component and privilege boundary
 
-- The Zero Security Core owns cryptographic custody and final protected-workload decisions in Zero OS mode.
-- Horizon owns orchestration decisions such as which eligible provider to request, placement preference, scheduling and app-visible task state.
-- The Zero adapter exposes narrow operations and typed receipts, not raw key material, privileged file descriptors, broker memory or general-purpose signal authority.
+- **Mini Horizon V2** owns orchestration decisions: which eligible capability/provider to request, placement preference, scheduling, app-visible task state and coordination. It does not execute privileged workload operations by bypassing Zero Workload.
+- **Zero Workload** owns the common execution/lifecycle interface and backend selection. It translates authorized spawn/query/stop requests into the selected backend and reports typed, generation-bound receipts. It does not mint trusted identity or security grants.
+- **Zero Security Core** owns cryptographic custody and final protected-workload decisions in Zero OS mode. It is the authority behind the native Zero Workload backend.
+- The Host OS backend can only claim host-managed controls actually detected and qualified on that host; it cannot claim Zero OS protections.
+- The Zero-native backend exposes narrow operations and typed receipts, not raw key material, privileged file descriptors, broker memory or general-purpose signal authority.
 - Providers and apps are untrusted workload participants. They do not become security authorities by registering, becoming healthy or appearing in a catalogue.
 - Do not load arbitrary provider code into the cryptographic broker address space.
 
@@ -143,16 +146,16 @@ ADR-0001 stays PROPOSED until architecture/security review accepts the process t
 
 ### Phase 2 — build both execution adapters against the same contracts
 
-**Host OS adapter (without Zero OS):**
+**Zero Workload Host OS backend (without Zero OS):**
 - Implement host capability discovery and a declared security profile.
 - Implement least-privilege process launch, isolation and resource controls for supported host configurations.
 - Make feature availability and unsupported controls observable.
 - Enforce application/provider requirements and reject workloads that need Zero-only protections.
 - Test unprivileged user, compromised provider, denied namespaces/cgroups, missing seccomp, process crash, restart and resource exhaustion.
 
-**Zero OS adapter (with Zero OS):**
-- Reconcile the CP167 owner-mediated measured workload dispatcher.
-- Integrate Horizon scheduling with authenticated `APP_SPAWN`, `APP_QUERY` and `APP_STOP` requests and validated receipts.
+**Zero Workload Zero-native backend (with Zero OS):**
+- Reconcile the CP167 owner-mediated measured workload dispatcher into the Zero Workload execution/lifecycle boundary.
+- Integrate Mini Horizon V2 scheduling with authenticated `APP_SPAWN`, `APP_QUERY` and `APP_STOP` requests and validated receipts.
 - Bind requests to trusted app/publisher/tenant identity, manifest generation, policy generation and task lifecycle.
 - Verify launch, query, stop, revoked/stale request denial, supervisor non-dispatchability, pidfd identity and retryable cleanup in the unified workspace.
 - Preserve the restricted owner/key authority boundary; do not hand orchestration or provider code unrestricted signal/key authority.
@@ -164,8 +167,8 @@ Both adapters must pass the same app/task/capability conformance suite while the
 1. **Arcum Auth:** real application/publisher enrollment, principal binding, key rotation, expiry, revocation and recovery. No test fake as a production default.
 2. **SSDB GRID:** canonical installed service, scoped publisher custody, append-only authoritative records, managed restart/restore, authenticated reconnect, backup and anti-rollback evidence. It is persistence, never security authority.
 3. **Provider registry/readiness:** live provider registration, signed package/version identity, isolation status, health, qualification generation, resource availability and fenced assignment.
-4. **AMF/ANP:** authenticated service routing and remote inter-instance transport only after destination, peer and authorization contracts are independently qualified. Local Host OS and Zero OS modes must work without a remote workforce dependency.
-5. **Arcum Horizon:** optional remote-workforce adapter only. It remains a separate product/repository; its assignment authority is not merged into Zero Horizon.
+4. **AMF/ANP:** authenticated service routing and remote inter-instance transport only after destination, peer and authorization contracts are independently qualified. Local Host OS and Zero OS modes must work without Arcum Horizon.
+5. **Arcum Horizon:** optional remote coordination adapter only. It remains a separate product/repository; its assignment authority is not merged into Zero Horizon.
 
 ### Phase 4 — application and release qualification
 
@@ -190,9 +193,10 @@ Zero Horizon is not production-complete merely because CP167 or a component test
 
 ## 6. Explicit non-goals and boundaries
 
-- **Arcum Horizon is different and separate.** It is not Zero Horizon, not the Zero Security Core, and not the Horizon Execution Core. Its source, roadmap and release lifecycle stay in its own repository.
-- Mini Horizon V2 is the source foundation for Horizon Execution Core, not a separate product that apps must deploy alongside Zero Horizon.
-- Zero Security Core and Horizon Execution Core are logically integrated but not merged into one unrestricted privilege domain.
+- **Arcum Horizon is different and separate.** It is not Zero Horizon, Zero Workload or Zero Security Core. Its source, roadmap and release lifecycle stay in its own repository.
+- Mini Horizon V2 and Zero Workload are the two primary runtime components of Zero Horizon; the former orchestrates, the latter manages execution/lifecycle through mode-specific backends.
+- Zero Security Core is the underlying privileged authority for Zero OS mode, not a separately invented workforce component.
+- These logical components are integrated but not merged into one unrestricted privilege domain.
 - Host OS mode does not inherit Zero OS security guarantees.
 - No production readiness, confidential-host claim, hardware claim or completed external integration may be inferred from a local build, QEMU TCG run, static check or an unverified external report.
 
