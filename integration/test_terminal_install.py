@@ -70,9 +70,15 @@ esac
 mkdir -p "$CARGO_TARGET_DIR/release"
 for b in $bins; do cp /bin/true "$CARGO_TARGET_DIR/release/$b"; done
 """)
-        env = dict(PATH=f"{tools}:/usr/bin:/bin", HOME=str(base / "home"), TMPDIR=str(base),
-                   EXPECTED_CARGO=str(tools.parent), EXPECTED_RUST=str(rust),
-                   CARGO_TARGET_DIR=str(base / "target"), ZERO_HORIZON_CONFIG_DIR=str(base / "etc"))
+        # Simulate a root-like process with exported Rust homes that do not exist,
+# while the working Rustup installation is discoverable through PATH.
+missing_cargo = base / "missing-root/.cargo"
+missing_rust = base / "missing-root/.rustup"
+env = dict(PATH=f"{tools}:/usr/bin:/bin", HOME=str(base / "home"),
+           CARGO_HOME=str(missing_cargo), RUSTUP_HOME=str(missing_rust),
+           TMPDIR=str(base), EXPECTED_CARGO=str(tools.parent),
+           EXPECTED_RUST=str(rust), CARGO_TARGET_DIR=str(base / "target"),
+           ZERO_HORIZON_CONFIG_DIR=str(base / "etc"))
         prefix = base / "prefix"
         data = base / "data"
         cmd = ["bash", ROOT / "install.sh", "--prefix", prefix, "--data-dir", data,
