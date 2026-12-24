@@ -1,0 +1,30 @@
+# Terminal V4 Zero Workload Work Module declarations.
+format = "mini-horizon-module-catalog/v1"
+
+[owner]
+app = "arcum.terminal.v4"
+publisher = "arcum.official"
+
+[[modules]]
+id = "terminal.workload.fs"
+version = "4.0.0"
+exported_actions = ["terminal.file.list", "terminal.file.read", "terminal.file.write", "terminal.file.mkdir", "terminal.file.delete"]
+required_capabilities = ["arcum.workload.fs"]
+isolation = "zero-workload-boundary"
+health = "ready-probe"
+
+[[modules]]
+id = "terminal.workload.pty"
+version = "4.0.0"
+exported_actions = ["terminal.shell.exec"]
+required_capabilities = ["arcum.workload.pty"]
+isolation = "zero-workload-boundary"
+health = "ready-probe"
+
+[[modules]]
+id = "terminal.workload.sys"
+version = "4.0.0"
+exported_actions = ["terminal.system.status"]
+required_capabilities = ["arcum.workload.sys"]
+isolation = "zero-workload-boundary"
+health = "ready-probe"

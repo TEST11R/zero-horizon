@@ -1,0 +1,90 @@
+# Terminal V4 Zero Workload action declarations.
+format = "mini-horizon-action-catalog/v1"
+
+[owner]
+app = "arcum.terminal.v4"
+publisher = "arcum.official"
+
+[[actions]]
+id = "terminal.file.list"
+version = "4.0.0"
+effect = "read_only"
+resource = "workspace.directory"
+operations = ["list"]
+capability = "arcum.workload.fs"
+module = "terminal.workload.fs"
+handler = "file_list"
+description = "List directory entries inside the bounded Terminal V4 workspace via Zero Workload."
+mcp_exposed = true
+
+[[actions]]
+id = "terminal.file.read"
+version = "4.0.0"
+effect = "read_only"
+resource = "workspace.file"
+operations = ["read"]
+capability = "arcum.workload.fs"
+module = "terminal.workload.fs"
+handler = "file_read"
+description = "Read a file inside the bounded Terminal V4 workspace via Zero Workload."
+mcp_exposed = true
+
+[[actions]]
+id = "terminal.file.write"
+version = "4.0.0"
+effect = "mutating"
+resource = "workspace.file"
+operations = ["write"]
+capability = "arcum.workload.fs"
+module = "terminal.workload.fs"
+handler = "file_write"
+description = "Create or update a file inside the bounded Terminal V4 workspace via Zero Workload."
+mcp_exposed = true
+
+[[actions]]
+id = "terminal.file.mkdir"
+version = "4.0.0"
+effect = "mutating"
+resource = "workspace.directory"
+operations = ["mkdir"]
+capability = "arcum.workload.fs"
+module = "terminal.workload.fs"
+handler = "file_mkdir"
+description = "Create a directory inside the bounded Terminal V4 workspace via Zero Workload."
+mcp_exposed = true
+
+[[actions]]
+id = "terminal.file.delete"
+version = "4.0.0"
+effect = "mutating"
+resource = "workspace.file"
+operations = ["delete"]
+capability = "arcum.workload.fs"
+module = "terminal.workload.fs"
+handler = "file_delete"
+description = "Delete a file or empty directory inside the bounded Terminal V4 workspace via Zero Workload."
+mcp_exposed = true
+
+[[actions]]
+id = "terminal.shell.exec"
+version = "4.0.0"
+effect = "mutating"
+resource = "workload.pty"
+operations = ["exec"]
+capability = "arcum.workload.pty"
+module = "terminal.workload.pty"
+handler = "shell_exec"
+description = "Run a bounded PTY shell command inside Zero Workload with receipt auditing."
+mcp_exposed = true
+
+[[actions]]
+id = "terminal.system.status"
+version = "4.0.0"
+effect = "read_only"
+resource = "workload.host"
+operations = ["read"]
+capability = "arcum.workload.sys"
+module = "terminal.workload.sys"
+handler = "system_status"
+description = "Collect host and Zero Workload telemetry (CPU, memory, disk, uptime, processes)."
+mcp_exposed = true

@@ -1,0 +1,11 @@
+# Native Mini Horizon V2 MCP server binding for Terminal V4.
+format = "mini-horizon-mcp-server/v1"
+
+[mcp]
+enabled = true
+app_id = "arcum.terminal.v4"
+publisher = "arcum.official"
+transport = "stdio"
+runtime_socket = "/run/zero-horizon/mini-horizon.sock"
+command = "mini-horizon-mcp"
+args = ["--app", "arcum.terminal.v4", "--publisher", "arcum.official"]

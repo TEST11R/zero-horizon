@@ -10,6 +10,10 @@ import hmac
 import html
 import json
 import os
+import pty
+import re
+import select
+import shutil
 import re
 import secrets
 import shutil
@@ -792,6 +796,12 @@ class ArchPanel(Panel):
         self.durable_dir = os.path.join(self.data_dir, "durable")
         self.seed_file = os.path.join(self.data_dir, "runtime.seed")
         self.tenant = os.environ.get("ZERO_HORIZON_TENANT") or cfg.get("ZH_TENANT") or "default.tenant"
+        self.builtin_apps_dir = os.path.join(self.share_dir, "apps")
+        self.t4_workspace_root = os.path.realpath(
+            os.environ.get("ZH_TERMINAL_ROOT") or os.path.join(self.data_dir, "workspaces")
+        )
+        self.t4_receipts_file = os.path.join(self.data_dir, "terminal-v4-receipts.jsonl")
+        self.t4_domains_file = os.path.join(self.data_dir, "terminal-v4-domains.json")
 
     # ---- durable state (durable.rs: snapshot + append.log frames) ----
     def durable_snapshot(self):
@@ -933,7 +943,7 @@ class ArchPanel(Panel):
             d = e.get("source_dir")
             if d and os.path.isfile(os.path.join(d, "app.manifest.toml")):
                 out[app_id] = d
-        for base in (self.workspaces_dir, self.apps_dir):
+        for base in (self.workspaces_dir, self.apps_dir, self.builtin_apps_dir):
             try:
                 names = sorted(os.listdir(base))
             except OSError:
@@ -1006,6 +1016,10 @@ class ArchPanel(Panel):
                 "registered_actions": len(reg_actions),
                 "mcp_enabled": mcp_app,
                 "capabilities": man.get("capabilities") or [],
+                "surfaces": self._app_surfaces(src),
+                "domains": self.t4_domains() if aid == "arcum.terminal.v4" else [],
+                "domains_count": len(self.t4_domains()) if aid == "arcum.terminal.v4" else 0,
+                "grouped_client": bool(self._app_surfaces(src)),
             })
         workspaces = []
         try:
@@ -1020,8 +1034,9 @@ class ArchPanel(Panel):
                                        "enrolled": bool(aid and (aid in enrolled or aid in seeds))})
         except OSError:
             pass
+        app_clients = [a for a in apps if a.get("grouped_client")]
         return {"apps_dir": self.apps_dir, "workspaces_dir": self.workspaces_dir, "apps": apps,
-                "workspaces": workspaces, "durable": dv["durable"],
+                "app_clients": app_clients, "workspaces": workspaces, "durable": dv["durable"],
                 "template": {"template_dir": self.template_dir, "tool": self.template_tool,
                              "installed": os.path.isdir(self.template_dir) and os.path.isfile(self.template_tool)}}
 
@@ -1423,6 +1438,471 @@ class ArchPanel(Panel):
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
         return 0, "restored %s: %s" % (name, "; ".join(msgs))
+
+    # ---- Terminal V4 App Client (Zero Workload File Manager, PTY, Admin) ----
+    _T4_APP_ID = "arcum.terminal.v4"
+    _T4_PROTECTED_PREFIXES = (
+        "/home/ubuntu/zeromium-owner-keys",
+        "/www",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/data/gpt-zero",
+        "/data/zero-horizon",
+        "/data/zero-app",
+        "/var/lib/sentinelx",
+    )
+
+    def _app_surfaces(self, source_dir):
+        if not source_dir:
+            return {}
+        data = parse_toml_light(os.path.join(source_dir, "app.manifest.toml")) or {}
+        surf = data.get("surfaces")
+        if not isinstance(surf, dict):
+            return {}
+        out = {}
+        for k in ("admin", "user"):
+            if isinstance(surf.get(k), str) and surf.get(k).startswith("/"):
+                out[k] = surf.get(k)
+        return out
+
+    def t4_domains(self, host_header=None):
+        domains = []
+        try:
+            with open(self.t4_domains_file, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+                if isinstance(raw, list):
+                    domains = [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+        except (OSError, ValueError):
+            domains = []
+        if not domains:
+            default_dom = (host_header or "").strip()
+            if not default_dom:
+                default_dom = "163.192.119.64:%d" % self.port
+            domains = [default_dom]
+        return domains
+
+    def t4_update_domains(self, action, domain, host_header=None):
+        dom = (domain or "").strip()
+        if not dom or len(dom) > 200 or any(c in dom for c in (" ", "\n", "\r", "/", "\\")):
+            return 400, {"ok": False, "error": "invalid domain (use hostname or host:port)"}
+        cur = self.t4_domains(host_header)
+        if action == "add":
+            if dom not in cur:
+                cur.append(dom)
+        elif action == "remove":
+            cur = [d for d in cur if d != dom]
+        else:
+            return 400, {"ok": False, "error": "action must be add or remove"}
+        os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
+        tmp = self.t4_domains_file + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(cur, fh, indent=2)
+        os.replace(tmp, self.t4_domains_file)
+        return 200, {"ok": True, "domains": cur, "domains_count": len(cur)}
+
+    def _t4_ensure_workspace(self):
+        os.makedirs(self.t4_workspace_root, mode=0o755, exist_ok=True)
+        default_dir = os.path.join(self.t4_workspace_root, "default")
+        os.makedirs(default_dir, mode=0o755, exist_ok=True)
+        readme = os.path.join(default_dir, "README.txt")
+        if not os.path.exists(readme):
+            with open(readme, "w", encoding="utf-8") as fh:
+                fh.write("Terminal V4 Workspace (Zero Horizon / Zero Workload)\n"
+                         "Files created or edited here are executed through Zero Workload actions\n"
+                         "(terminal.file.*) with durable receipt auditing.\n")
+
+    def _t4_resolve_path(self, rel_path=""):
+        self._t4_ensure_workspace()
+        root = os.path.realpath(self.t4_workspace_root)
+        raw = (rel_path or "").strip()
+        if raw in ("", "/", "."):
+            return root, ""
+        cleaned = raw.lstrip("/")
+        target = os.path.realpath(os.path.join(root, cleaned))
+        if target != root and not target.startswith(root + os.sep):
+            raise ValueError("path escapes Terminal V4 workspace root")
+        for pref in self._T4_PROTECTED_PREFIXES:
+            if target == pref or target.startswith(pref + "/"):
+                raise ValueError("access to protected path is denied")
+        rel = os.path.relpath(target, root)
+        return target, ("" if rel == "." else rel)
+
+    def _t4_verify_action(self, action_id):
+        rt = self.runtime_status()
+        act_state = rt.get("activation_state") or "unknown"
+        dv = self.durable_view()
+        enrolled = any(e.get("app") == self._T4_APP_ID for e in dv.get("enrolled", []))
+        registered = any(
+            a.get("id") == action_id and a.get("owner") == self._T4_APP_ID
+            for a in dv.get("actions", [])
+        )
+        return enrolled, registered, act_state
+
+    def _t4_record_receipt(self, action_id, module_id, ok, duration_ms, summary,
+                           exit_code=None, verified=False, activation_state="unknown"):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        raw_id = ("%s:%s:%s:%s:%s" % (ts, action_id, module_id, summary, secrets.token_hex(6))).encode("utf-8")
+        rid = "zw-" + hashlib.sha256(raw_id).hexdigest()[:16]
+        rec = {
+            "receipt_id": rid,
+            "timestamp": ts,
+            "app_id": self._T4_APP_ID,
+            "action_id": action_id,
+            "work_module": module_id,
+            "activation_state": activation_state,
+            "runtime_verified": bool(verified),
+            "ok": bool(ok),
+            "exit_code": exit_code,
+            "duration_ms": int(duration_ms),
+            "summary": str(summary)[:300],
+        }
+        try:
+            with self.action_lock:
+                fd = os.open(self.t4_receipts_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
+        return rec
+
+    def t4_receipts(self, limit=50):
+        out = []
+        total = 0
+        try:
+            with open(self.t4_receipts_file, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            total = len(lines)
+            for line in reversed(lines[-limit:]):
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+        except OSError:
+            pass
+        return out, total
+
+    def t4_file_list(self, rel_path=""):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.file.list")
+        try:
+            target, rel = self._t4_resolve_path(rel_path)
+            if not os.path.isdir(target):
+                raise ValueError("not a directory")
+            entries = []
+            for name in sorted(os.listdir(target), key=lambda n: (not os.path.isdir(os.path.join(target, n)), n.lower())):
+                full = os.path.join(target, name)
+                try:
+                    st = os.lstat(full)
+                    is_dir = os.path.isdir(full)
+                    entries.append({
+                        "name": name,
+                        "path": (rel + "/" + name) if rel else name,
+                        "is_dir": is_dir,
+                        "size": 0 if is_dir else st.st_size,
+                        "mtime": fmt_time(st.st_mtime),
+                    })
+                except OSError:
+                    continue
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.list", "terminal.workload.fs", True, dur,
+                                          "listed /%s (%d items)" % (rel, len(entries)),
+                                          verified=(enrolled and verified), activation_state=act_state)
+            return 200, {"ok": True, "path": rel, "root": self.t4_workspace_root, "entries": entries, "receipt": rec}
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.list", "terminal.workload.fs", False, dur,
+                                          "error: %s" % e, verified=(enrolled and verified), activation_state=act_state)
+            return 400, {"ok": False, "error": str(e), "receipt": rec}
+
+    def t4_file_read(self, rel_path):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.file.read")
+        try:
+            target, rel = self._t4_resolve_path(rel_path)
+            if not os.path.isfile(target):
+                raise ValueError("file not found")
+            st = os.stat(target)
+            if st.st_size > 512 * 1024:
+                raise ValueError("file exceeds 512 KB editor limit")
+            with open(target, "rb") as fh:
+                raw = fh.read()
+            text = raw.decode("utf-8", "replace")
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.read", "terminal.workload.fs", True, dur,
+                                          "read /%s (%d bytes)" % (rel, len(raw)),
+                                          verified=(enrolled and verified), activation_state=act_state)
+            return 200, {"ok": True, "path": rel, "size": len(raw), "content": text, "receipt": rec}
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.read", "terminal.workload.fs", False, dur,
+                                          "error: %s" % e, verified=(enrolled and verified), activation_state=act_state)
+            return 400, {"ok": False, "error": str(e), "receipt": rec}
+
+    def t4_file_write(self, rel_path, content):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.file.write")
+        try:
+            if not rel_path or not str(rel_path).strip():
+                raise ValueError("path is required")
+            target, rel = self._t4_resolve_path(rel_path)
+            if os.path.isdir(target):
+                raise ValueError("path is a directory")
+            data = (content if isinstance(content, str) else "").encode("utf-8")
+            if len(data) > 512 * 1024:
+                raise ValueError("content exceeds 512 KB limit")
+            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+            tmp = target + ".zhtmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, target)
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.write", "terminal.workload.fs", True, dur,
+                                          "wrote /%s (%d bytes)" % (rel, len(data)),
+                                          verified=(enrolled and verified), activation_state=act_state)
+            return 200, {"ok": True, "path": rel, "bytes": len(data), "receipt": rec}
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.write", "terminal.workload.fs", False, dur,
+                                          "error: %s" % e, verified=(enrolled and verified), activation_state=act_state)
+            return 400, {"ok": False, "error": str(e), "receipt": rec}
+
+    def t4_file_mkdir(self, rel_path):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.file.mkdir")
+        try:
+            if not rel_path or not str(rel_path).strip():
+                raise ValueError("path is required")
+            target, rel = self._t4_resolve_path(rel_path)
+            os.makedirs(target, mode=0o755, exist_ok=True)
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.mkdir", "terminal.workload.fs", True, dur,
+                                          "mkdir /%s" % rel,
+                                          verified=(enrolled and verified), activation_state=act_state)
+            return 200, {"ok": True, "path": rel, "receipt": rec}
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.mkdir", "terminal.workload.fs", False, dur,
+                                          "error: %s" % e, verified=(enrolled and verified), activation_state=act_state)
+            return 400, {"ok": False, "error": str(e), "receipt": rec}
+
+    def t4_file_delete(self, rel_path):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.file.delete")
+        try:
+            if not rel_path or not str(rel_path).strip():
+                raise ValueError("path is required")
+            target, rel = self._t4_resolve_path(rel_path)
+            root = os.path.realpath(self.t4_workspace_root)
+            if target == root:
+                raise ValueError("cannot delete workspace root")
+            if os.path.isdir(target) and not os.path.islink(target):
+                os.rmdir(target)
+            elif os.path.exists(target) or os.path.islink(target):
+                os.unlink(target)
+            else:
+                raise ValueError("path not found")
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.delete", "terminal.workload.fs", True, dur,
+                                          "deleted /%s" % rel,
+                                          verified=(enrolled and verified), activation_state=act_state)
+            return 200, {"ok": True, "path": rel, "receipt": rec}
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.file.delete", "terminal.workload.fs", False, dur,
+                                          "error: %s" % e, verified=(enrolled and verified), activation_state=act_state)
+            return 400, {"ok": False, "error": str(e), "receipt": rec}
+
+    def t4_shell_exec(self, command, cwd="", timeout_sec=15):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.shell.exec")
+        cmd = (command or "").strip()
+        if not cmd:
+            return 400, {"ok": False, "error": "command is required"}
+        if len(cmd) > 4000:
+            return 400, {"ok": False, "error": "command too long"}
+        timeout_sec = max(1, min(int(timeout_sec or 15), 30))
+        try:
+            work_dir, rel_cwd = self._t4_resolve_path(cwd)
+            if not os.path.isdir(work_dir):
+                work_dir = os.path.realpath(self.t4_workspace_root)
+                rel_cwd = ""
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.shell.exec", "terminal.workload.pty", False, dur,
+                                          "bad cwd: %s" % e, verified=(enrolled and verified), activation_state=act_state)
+            return 400, {"ok": False, "error": str(e), "receipt": rec}
+
+        master_fd, slave_fd = pty.openpty()
+        chunks = []
+        total_bytes = 0
+        max_bytes = 65536
+        timed_out = False
+        rc = -1
+        try:
+            env = {
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "HOME": work_dir,
+                "TERM": "xterm-256color",
+                "ZERO_WORKLOAD_APP": self._T4_APP_ID,
+                "ZERO_WORKLOAD_ACTIVATION": act_state,
+            }
+            proc = subprocess.Popen(
+                ["/bin/bash", "-lc", cmd],
+                cwd=work_dir,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+                start_new_session=True,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+            deadline = time.monotonic() + timeout_sec
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    break
+                rlist, _, _ = select.select([master_fd], [], [], min(0.15, rem))
+                if rlist:
+                    try:
+                        data = os.read(master_fd, 4096)
+                    except OSError:
+                        data = b""
+                    if not data:
+                        break
+                    if total_bytes < max_bytes:
+                        chunks.append(data[:max_bytes - total_bytes])
+                        total_bytes += len(data)
+                elif proc.poll() is not None:
+                    while True:
+                        r2, _, _ = select.select([master_fd], [], [], 0.02)
+                        if not r2:
+                            break
+                        try:
+                            data = os.read(master_fd, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        if total_bytes < max_bytes:
+                            chunks.append(data[:max_bytes - total_bytes])
+                            total_bytes += len(data)
+                    break
+            rc = proc.wait(timeout=2) if not timed_out else 124
+        except Exception as e:
+            dur = (time.monotonic() - t0) * 1000.0
+            rec = self._t4_record_receipt("terminal.shell.exec", "terminal.workload.pty", False, dur,
+                                          "exec error: %s" % e, exit_code=-1,
+                                          verified=(enrolled and verified), activation_state=act_state)
+            return 500, {"ok": False, "error": str(e), "receipt": rec}
+        finally:
+            if slave_fd >= 0:
+                try:
+                    os.close(slave_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+
+        raw_out = b"".join(chunks).decode("utf-8", "replace")
+        clean_out = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", raw_out).replace("\r\n", "\n")
+        if timed_out:
+            clean_out += "\n[terminated: command exceeded %ds timeout]\n" % timeout_sec
+        dur = (time.monotonic() - t0) * 1000.0
+        ok = (rc == 0 and not timed_out)
+        rec = self._t4_record_receipt(
+            "terminal.shell.exec", "terminal.workload.pty", ok, dur,
+            "exec '%s' -> exit %d" % (cmd[:80], rc),
+            exit_code=rc, verified=(enrolled and verified), activation_state=act_state
+        )
+        return 200, {
+            "ok": ok,
+            "command": cmd,
+            "cwd": rel_cwd,
+            "exit_code": rc,
+            "timed_out": timed_out,
+            "output": clean_out,
+            "receipt": rec,
+        }
+
+    def t4_system_status(self):
+        t0 = time.monotonic()
+        enrolled, verified, act_state = self._t4_verify_action("terminal.system.status")
+        sys_info = {"hostname": socket.gethostname()}
+        try:
+            u = os.uname()
+            sys_info["kernel"] = "%s %s (%s)" % (u.sysname, u.release, u.machine)
+        except Exception:
+            pass
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as fh:
+                up_s = float(fh.read().split()[0])
+                days = int(up_s // 86400)
+                hrs = int((up_s % 86400) // 3600)
+                mins = int((up_s % 3600) // 60)
+                sys_info["uptime"] = "%dd %dh %dm" % (days, hrs, mins)
+        except OSError:
+            pass
+        try:
+            la = os.getloadavg()
+            sys_info["load_avg"] = "%.2f / %.2f / %.2f" % la
+        except OSError:
+            pass
+        try:
+            mem = {}
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    k, _, v = line.partition(":")
+                    if k in ("MemTotal", "MemAvailable"):
+                        mem[k] = int(v.strip().split()[0]) // 1024
+            if "MemTotal" in mem and "MemAvailable" in mem:
+                used = mem["MemTotal"] - mem["MemAvailable"]
+                sys_info["memory"] = "%d MB / %d MB used" % (used, mem["MemTotal"])
+        except (OSError, ValueError):
+            pass
+        try:
+            du = shutil.disk_usage("/")
+            sys_info["disk_root"] = "%.1f GB free / %.1f GB total" % (du.free / 1e9, du.total / 1e9)
+        except OSError:
+            pass
+        dur = (time.monotonic() - t0) * 1000.0
+        rec = self._t4_record_receipt("terminal.system.status", "terminal.workload.sys", True, dur,
+                                      "system telemetry collected",
+                                      verified=(enrolled and verified), activation_state=act_state)
+        return {"ok": True, "system": sys_info, "activation_state": act_state, "receipt": rec}
+
+    def t4_admin_overview(self, host_header=None):
+        apps_data = self.arch_apps()
+        t4_app = next((a for a in apps_data.get("apps", []) if a.get("app_id") == self._T4_APP_ID), None)
+        dv = self.durable_view()
+        actions = [a for a in dv.get("actions", []) if a.get("owner") == self._T4_APP_ID]
+        modules = [m for m in dv.get("modules", []) if m.get("publisher") == "arcum.official" or str(m.get("id") or "").startswith("terminal.workload.")]
+        receipts, total_receipts = self.t4_receipts(50)
+        doms = self.t4_domains(host_header)
+        return {
+            "ok": True,
+            "app": t4_app or {"app_id": self._T4_APP_ID, "name": "Terminal V4", "enrolled": False, "status": "not enrolled"},
+            "domains": doms,
+            "domains_count": len(doms),
+            "surfaces": {"admin": "/apps/terminal-v4/admin", "user": "/apps/terminal-v4/user"},
+            "runtime": self.runtime_status(),
+            "mcp": self.mcp_status(),
+            "actions": actions,
+            "modules": modules,
+            "receipts": receipts,
+            "total_receipts": total_receipts,
+            "workspace_root": self.t4_workspace_root,
+        }
+
 LOGIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Zero Horizon - Sign in</title>
 <style>
@@ -1435,7 +1915,7 @@ button{margin-top:18px;width:100%;padding:10px;border:0;border-radius:8px;backgr
 </style></head><body><form class="card" method="post" action="/login">
 <h1>Zero Horizon</h1><p>Web panel sign in</p>
 <label for="t">Admin token</label><input id="t" name="token" type="password" autocomplete="current-password" autofocus required>
-<button type="submit">Sign in</button>__ERROR__
+<input type="hidden" name="next" value="__NEXT__"><button type="submit">Sign in</button>__ERROR__
 </form></body></html>"""
 
 APP_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -1533,6 +2013,7 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
       <div class="card"><h3>External Infrastructure Readiness</h3><div class="role">Honest status of integrations outside this box's local runtime.</div><table id="ov-infra"></table></div>
     </section>
     <section class="view" id="v-apps">
+      <div class="card"><h3>App Clients</h3><div class="role">Grouped Zero Horizon applications with Domains and Admin / User surfaces.</div><div class="cards" id="app-clients-cards"></div></div>
       <div class="card"><h3>Enrolled Zero Horizon Apps</h3><div class="role">From Mini Horizon V2 durable state, <span class="mono">/var/lib/zero-horizon/apps/</span> identity seeds and app manifests.</div><div id="apps-table"></div></div>
       <div class="grid2">
         <div class="card"><h3>1-Click Create &amp; Enroll App from Template</h3><div class="role">Scaffolds from the Zero Horizon client-app template into <span class="mono">/var/lib/zero-horizon/workspaces/&lt;slug&gt;</span>.</div>
@@ -1637,6 +2118,20 @@ function renderOverview(d){var rt=d.runtime||{},k=d.kpis||{},c=d.components||{};
  $("ptime").textContent=d.panel_time||"";}
 
 function renderApps(a,cat,st){
+ var clients=a.app_clients||[];
+ $("app-clients-cards").innerHTML=clients.length?clients.map(function(c){
+  var doms=c.domains||[];
+  var sf=c.surfaces||{};
+  var modeTag=tag(c.enrolled?"Enrolled · Zero Workload":"Not enrolled",c.enrolled?"ok":"warn");
+  var domChips=doms.map(function(d){return '<span class="pill mono" style="font-size:11.5px;padding:2px 8px">'+esc(d)+'</span>';}).join(" ");
+  var rows='';
+  if(sf.admin) rows+='<div class="row" style="justify-content:space-between;padding:8px 0;border-top:1px solid var(--line)"><span><b>Admin</b> <span class="muted mono" style="font-size:12px">'+esc(sf.admin)+'</span></span><a style="text-decoration:none;padding:5px 12px;border-radius:7px;background:var(--blue);color:#fff;font-size:12.5px;font-weight:600" href="'+esc(sf.admin)+'">Open Admin</a></div>';
+  if(sf.user) rows+='<div class="row" style="justify-content:space-between;padding:8px 0;border-top:1px solid var(--line)"><span><b>User</b> <span class="muted mono" style="font-size:12px">'+esc(sf.user)+'</span></span><a style="text-decoration:none;padding:5px 12px;border-radius:7px;background:#1b2a45;border:1px solid #35507c;color:#e6edf3;font-size:12.5px;font-weight:600" href="'+esc(sf.user)+'">Open User</a></div>';
+  return '<div class="mini"><div class="row" style="justify-content:space-between;margin-bottom:6px"><b style="font-size:15.5px;margin:0">'+esc(c.name)+'</b>'+modeTag+'</div>'
+   +'<div class="muted mono" style="font-size:11.5px;margin-bottom:10px">'+esc(c.app_id)+' · v'+esc(c.version||"0.0.0")+' · '+esc(c.registered_actions||0)+' actions · '+esc(c.declared_modules||0)+' work modules</div>'
+   +'<div style="margin-bottom:10px"><span class="muted" style="font-size:12.5px">Domains - <b>'+esc(c.domains_count||doms.length)+'</b></span><div class="row" style="margin-top:6px">'+domChips+'</div></div>'
+   +rows+'</div>';
+ }).join(""):'<div class="muted">No grouped app clients enrolled yet.</div>';
  $("apps-table").innerHTML=table([["App ID",function(r){return r.app_id;}],["Name",function(r){return r.name;}],["Version",function(r){return r.version;}],
   ["Declared actions",function(r){return r.declared_actions;}],["Declared modules",function(r){return r.declared_modules;}],["Registered actions",function(r){return r.registered_actions;}],
   ["MCP",function(r){return r.mcp_enabled;}],["Status",function(r){return tag(r.status,r.enrolled?"ok":"warn");},true],["Source",function(r){return r.source_dir;}]],a.apps,"No apps enrolled yet. Create one from the template below.");
@@ -1736,6 +2231,334 @@ api("/api/status").then(function(r){setMode(r.body.runtime||{});}).catch(functio
 show((location.hash||"").replace("#",""));
 })();
 </script></body></html>"""
+
+TERMINAL_V4_USER_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Terminal V4 · User (Zero Horizon)</title>
+<style>
+:root{--bg:#0a0e16;--card:#121a29;--card2:#0f1624;--line:#21304a;--muted:#8b9bb4;--fg:#e6edf3;--blue:#3b82f6;--green:#22c55e;--amber:#f59e0b;--red:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:13.5px;min-height:100vh;display:flex;flex-direction:column}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 20px;background:#0e1420;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#3b82f6,#10b981);display:flex;align-items:center;justify-content:center;font-weight:800}
+.pill{padding:4px 10px;border-radius:999px;font-size:12px;border:1px solid var(--line);background:var(--card)}
+.pill.ok{border-color:#1e4d32;color:#4ade80;background:#0f261b}.pill.warn{border-color:#614415;color:#fbbf24;background:#261b0b}.pill.bad{border-color:#5f1f24;color:#f87171;background:#281013}
+.navlinks{display:flex;gap:8px;align-items:center}
+a.btn,button{padding:6px 12px;border-radius:7px;border:1px solid #2e405e;background:#162033;color:var(--fg);cursor:pointer;font-size:12.5px;text-decoration:none}
+button.pri{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+button.danger{background:#2a1215;border-color:#6b232a;color:#fca5a5}
+.workspace{flex:1;display:grid;grid-template-columns:1.05fr 1fr;gap:14px;padding:14px 18px;min-height:0}
+@media(max-width:1050px){.workspace{grid-template-columns:1fr}}
+.pane{background:var(--card);border:1px solid var(--line);border-radius:12px;display:flex;flex-direction:column;min-height:520px;overflow:hidden}
+.pane-hd{padding:11px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--card2);flex-wrap:wrap}
+.pane-hd b{font-size:14px}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.muted{color:var(--muted)}
+.fm-list{flex:1;overflow:auto;padding:8px 12px;max-height:260px;border-bottom:1px solid var(--line)}
+.fm-row{display:flex;align-items:center;justify-content:space-between;padding:6px 8px;border-radius:6px;cursor:pointer;gap:8px}
+.fm-row:hover{background:#182438}
+.fm-editor{flex:1;display:flex;flex-direction:column;padding:10px 12px;gap:8px}
+textarea{flex:1;min-height:170px;width:100%;background:#080c13;color:#e6edf3;border:1px solid var(--line);border-radius:8px;padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;resize:vertical}
+input{background:#080c13;color:#e6edf3;border:1px solid var(--line);border-radius:7px;padding:7px 10px;font-size:13px}
+.term-out{flex:1;background:#070a10;padding:12px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;white-space:pre-wrap;word-break:break-word;line-height:1.45;min-height:360px}
+.term-in{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line);background:var(--card2)}
+.term-in input{flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.quick{display:flex;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);flex-wrap:wrap;background:#0c121e}
+.quick button{padding:3px 9px;font-size:11.5px}
+footer{padding:9px 18px;background:#0e1420;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px}
+#err{display:none;margin:10px 18px 0;padding:9px 12px;border-radius:8px;background:#2b1114;border:1px solid #6b232a;color:#fca5a5}
+</style></head><body>
+<header>
+  <div class="brand"><div class="logo">T4</div><div><b>Terminal V4 &middot; User</b><div class="muted" style="font-size:11.5px">Zero Horizon App Client &middot; File Manager &amp; PTY via Zero Workload</div></div></div>
+  <div class="navlinks">
+    <span class="pill" id="mode-pill">checking workload&hellip;</span>
+    <a class="btn" href="/apps/terminal-v4/admin">Admin Surface</a>
+    <a class="btn" href="/">Zero Horizon Panel</a>
+  </div>
+</header>
+<div id="err"></div>
+<div class="workspace">
+  <section class="pane">
+    <div class="pane-hd">
+      <div><b>File Manager</b> <span class="muted mono" id="fm-path">/</span></div>
+      <div class="navlinks">
+        <button id="fm-up">Up</button>
+        <button id="fm-mkdir">New Folder</button>
+        <button id="fm-newfile">New File</button>
+        <button id="fm-refresh">Refresh</button>
+      </div>
+    </div>
+    <div class="fm-list" id="fm-list"><div class="muted">Loading workspace&hellip;</div></div>
+    <div class="fm-editor">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span class="muted">File editor: <b class="mono" id="ed-path" style="color:var(--fg)">(select a file)</b></span>
+        <button class="pri" id="ed-save">Save via Zero Workload</button>
+      </div>
+      <textarea id="ed-content" placeholder="Select a file from the File Manager or click New File..."></textarea>
+    </div>
+  </section>
+  <section class="pane">
+    <div class="pane-hd">
+      <div><b>Interactive Terminal (PTY)</b> <span class="muted mono" id="term-cwd">cwd: /</span></div>
+      <button id="term-clear">Clear</button>
+    </div>
+    <div class="quick">
+      <span class="muted" style="align-self:center;font-size:11.5px">Quick:</span>
+      <button data-cmd="uname -a">uname -a</button>
+      <button data-cmd="whoami &amp;&amp; id">whoami</button>
+      <button data-cmd="ls -la">ls -la</button>
+      <button data-cmd="df -h / /data">df -h</button>
+      <button data-cmd="uptime">uptime</button>
+    </div>
+    <div class="term-out" id="term-out">Terminal V4 PTY ready (Zero Workload boundary). Type a command below.
+</div>
+    <form class="term-in" id="term-form">
+      <input id="term-cmd" autocomplete="off" placeholder="Enter command (e.g. ls -la, uname -a, pwd)...">
+      <button class="pri" type="submit">Run</button>
+    </form>
+  </section>
+</div>
+<footer>
+  <div><b>Zero Workload Receipt:</b> <span class="mono" id="rcpt">waiting for first action&hellip;</span></div>
+  <div class="muted">App: <span class="mono">arcum.terminal.v4</span> &middot; Actions: <span class="mono">terminal.file.*</span>, <span class="mono">terminal.shell.exec</span></div>
+</footer>
+<script>
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"})[c];});}
+var curPath="", curFile="", hist=[], histIdx=-1;
+function showErr(m){var e=$("err");e.textContent=m||"";e.style.display=m?"block":"none";}
+function showReceipt(r){
+  if(!r) return;
+  $("rcpt").textContent=r.receipt_id+" | "+r.action_id+" ("+r.work_module+") | "+r.activation_state+" | verified="+(r.runtime_verified?"yes":"no")+" | "+r.duration_ms+"ms | "+r.summary;
+}
+async function api(url, opts){
+  var r=await fetch(url, Object.assign({credentials:"same-origin"}, opts||{}));
+  if(r.status===401){location.reload();throw new Error("unauthenticated");}
+  var j=await r.json();
+  if(j.receipt) showReceipt(j.receipt);
+  return j;
+}
+async function loadStatus(){
+  try{
+    var j=await api("/api/terminal-v4/status");
+    var st=(j.runtime&&j.runtime.activation_state)||"unknown";
+    var mp=$("mode-pill");
+    if(st==="zero_native_broker_reachable"){mp.textContent="Zero-Native Workload";mp.className="pill ok";}
+    else if(st==="host_managed_not_fully_activated"){mp.textContent="Host OS Mode (Not fully Zero-activated)";mp.className="pill warn";}
+    else{mp.textContent="Mode: "+st;mp.className="pill bad";}
+  }catch(e){showErr(e.message);}
+}
+async function loadDir(p){
+  showErr("");
+  try{
+    var j=await api("/api/terminal-v4/files?path="+encodeURIComponent(p||""));
+    if(!j.ok){showErr(j.error||"list failed");return;}
+    curPath=j.path||"";
+    $("fm-path").textContent="/"+curPath;
+    $("term-cwd").textContent="cwd: /"+curPath;
+    var rows=j.entries||[];
+    $("fm-list").innerHTML=rows.length?rows.map(function(e){
+      var ico=e.is_dir?"&#128193;":"&#128196;";
+      var meta=e.is_dir?"dir":(e.size+" B");
+      return '<div class="fm-row" data-p="'+esc(e.path)+'" data-d="'+(e.is_dir?"1":"0")+'">'
+        +'<span>'+ico+' <span class="mono">'+esc(e.name)+'</span></span>'
+        +'<span class="navlinks"><span class="muted" style="font-size:11.5px">'+esc(meta)+'</span>'
+        +'<button class="danger" style="padding:2px 7px;font-size:11px" data-del="'+esc(e.path)+'">Del</button></span></div>';
+    }).join(""):'<div class="muted" style="padding:8px">Empty directory</div>';
+  }catch(e){showErr(e.message);}
+}
+async function openFile(p){
+  showErr("");
+  try{
+    var j=await api("/api/terminal-v4/file?path="+encodeURIComponent(p));
+    if(!j.ok){showErr(j.error||"read failed");return;}
+    curFile=j.path;
+    $("ed-path").textContent="/"+curFile;
+    $("ed-content").value=j.content||"";
+  }catch(e){showErr(e.message);}
+}
+$("fm-list").addEventListener("click",async function(ev){
+  var del=ev.target.getAttribute("data-del");
+  if(del){
+    ev.stopPropagation();
+    if(!confirm("Delete /"+del+"?")) return;
+    var j=await api("/api/terminal-v4/file/delete",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:del})});
+    if(!j.ok) showErr(j.error||"delete failed");
+    else{if(curFile===del){curFile="";$("ed-path").textContent="(select a file)";$("ed-content").value="";} loadDir(curPath);}
+    return;
+  }
+  var row=ev.target.closest(".fm-row");
+  if(!row) return;
+  var p=row.getAttribute("data-p"), isDir=row.getAttribute("data-d")==="1";
+  if(isDir) loadDir(p); else openFile(p);
+});
+$("fm-up").onclick=function(){
+  if(!curPath) return;
+  var parts=curPath.split("/");parts.pop();loadDir(parts.join("/"));
+};
+$("fm-refresh").onclick=function(){loadDir(curPath);};
+$("fm-mkdir").onclick=async function(){
+  var name=prompt("New folder name:");if(!name) return;
+  var p=curPath?(curPath+"/"+name):name;
+  var j=await api("/api/terminal-v4/file/mkdir",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p})});
+  if(!j.ok) showErr(j.error||"mkdir failed"); else loadDir(curPath);
+};
+$("fm-newfile").onclick=function(){
+  var name=prompt("New file name (e.g. notes.txt):");if(!name) return;
+  curFile=curPath?(curPath+"/"+name):name;
+  $("ed-path").textContent="/"+curFile;
+  $("ed-content").value="";
+  $("ed-content").focus();
+};
+$("ed-save").onclick=async function(){
+  if(!curFile){showErr("Select a file or click New File first.");return;}
+  showErr("");
+  var j=await api("/api/terminal-v4/file/write",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:curFile,content:$("ed-content").value})});
+  if(!j.ok) showErr(j.error||"save failed"); else loadDir(curPath);
+};
+async function runCmd(cmd){
+  if(!cmd) return;
+  showErr("");
+  hist.unshift(cmd);histIdx=-1;
+  var out=$("term-out");
+  out.textContent+="\n$ "+cmd+"\n";
+  out.scrollTop=out.scrollHeight;
+  try{
+    var j=await api("/api/terminal-v4/shell/exec",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({command:cmd,cwd:curPath})});
+    out.textContent+=(j.output||"")+"[exit "+j.exit_code+"]\n";
+    out.scrollTop=out.scrollHeight;
+  }catch(e){out.textContent+="[error: "+e.message+"]\n";}
+}
+$("term-form").onsubmit=function(ev){
+  ev.preventDefault();
+  var c=$("term-cmd").value.trim();$("term-cmd").value="";runCmd(c);
+};
+$("term-cmd").addEventListener("keydown",function(ev){
+  if(ev.key==="ArrowUp"&&hist.length){ev.preventDefault();histIdx=Math.min(histIdx+1,hist.length-1);$("term-cmd").value=hist[histIdx];}
+  else if(ev.key==="ArrowDown"){ev.preventDefault();histIdx=Math.max(histIdx-1,-1);$("term-cmd").value=histIdx>=0?hist[histIdx]:"";}
+});
+$("term-clear").onclick=function(){$("term-out").textContent="";};
+document.querySelectorAll(".quick button").forEach(function(b){b.onclick=function(){runCmd(b.getAttribute("data-cmd"));};});
+loadStatus();loadDir("");
+</script></body></html>"""
+
+TERMINAL_V4_ADMIN_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Terminal V4 · Admin (Zero Horizon)</title>
+<style>
+:root{--bg:#0a0e16;--card:#121a29;--card2:#0f1624;--line:#21304a;--muted:#8b9bb4;--fg:#e6edf3;--blue:#3b82f6;--green:#22c55e;--amber:#f59e0b;--red:#ef4444}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:13.5px}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 22px;background:#0e1420;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#8b5cf6,#3b82f6);display:flex;align-items:center;justify-content:center;font-weight:800}
+.navlinks{display:flex;gap:8px;align-items:center}
+a.btn,button{padding:6px 12px;border-radius:7px;border:1px solid #2e405e;background:#162033;color:var(--fg);cursor:pointer;font-size:12.5px;text-decoration:none}
+button.pri{background:var(--blue);border-color:var(--blue);color:#fff;font-weight:600}
+.wrap{max-width:1280px;margin:0 auto;padding:18px 22px;display:flex;flex-direction:column;gap:16px}
+.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
+@media(max-width:960px){.kpis{grid-template-columns:repeat(2,1fr)}}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:13px 15px}
+.kpi b{display:block;font-size:21px;margin-top:4px}.kpi span{color:var(--muted);font-size:12px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:960px){.grid2{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
+.card h3{margin:0 0 6px;font-size:15px}
+.muted{color:var(--muted)}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.pill{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11.5px;border:1px solid var(--line);background:var(--card2)}
+.pill.ok{border-color:#1e4d32;color:#4ade80;background:#0f261b}.pill.warn{border-color:#614415;color:#fbbf24;background:#261b0b}
+table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #1a2538;vertical-align:top}
+th{color:var(--muted);font-weight:600}
+input{background:#080c13;color:#e6edf3;border:1px solid var(--line);border-radius:7px;padding:7px 10px;font-size:13px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+</style></head><body>
+<header>
+  <div class="brand"><div class="logo">T4</div><div><b>Terminal V4 &middot; Admin</b><div class="muted" style="font-size:11.5px">Domains, Zero Workload Grants, System Telemetry &amp; Execution Receipts</div></div></div>
+  <div class="navlinks">
+    <button id="refresh">Refresh</button>
+    <a class="btn" href="/apps/terminal-v4/user">Open User Surface</a>
+    <a class="btn" href="/">Zero Horizon Panel</a>
+  </div>
+</header>
+<div class="wrap">
+  <div class="kpis" id="kpis"></div>
+  <div class="grid2">
+    <div class="card">
+      <h3>Domains (<span id="dom-count">0</span>)</h3>
+      <div class="muted" style="font-size:12.5px;margin-bottom:10px">Domains shown on the grouped Terminal V4 App Client card in Zero Horizon.</div>
+      <div id="dom-list" class="row" style="margin-bottom:12px"></div>
+      <form id="dom-form" class="row">
+        <input id="dom-in" placeholder="e.g. terminal.example.com" style="flex:1">
+        <button class="pri" type="submit">Add Domain</button>
+      </form>
+    </div>
+    <div class="card">
+      <h3>System Telemetry (<span class="mono">terminal.system.status</span>)</h3>
+      <div id="sys-box" class="muted">Loading telemetry&hellip;</div>
+    </div>
+  </div>
+  <div class="card">
+    <h3>Registered Zero Workload Actions &amp; Work Modules</h3>
+    <div id="act-table"></div>
+  </div>
+  <div class="card">
+    <h3>Recent Zero Workload Execution Receipts</h3>
+    <div id="rcpt-table"></div>
+  </div>
+</div>
+<script>
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?"":s).replace(/[&<>"]/g,function(c){return({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"})[c];});}
+async function api(url, opts){
+  var r=await fetch(url, Object.assign({credentials:"same-origin"}, opts||{}));
+  if(r.status===401){location.reload();throw new Error("unauthenticated");}
+  return await r.json();
+}
+async function load(){
+  var j=await api("/api/terminal-v4/status");
+  var app=j.app||{};
+  var rt=j.runtime||{};
+  var mcp=j.mcp||{};
+  $("kpis").innerHTML=[
+    ["Enrollment", app.enrolled?"Enrolled":"Pending"],
+    ["Domains", j.domains_count||0],
+    ["Registered Actions", (j.actions||[]).length],
+    ["Work Modules", (j.modules||[]).length],
+    ["Workload Receipts", j.total_receipts||0]
+  ].map(function(k){return '<div class="kpi"><span>'+esc(k[0])+'</span><b>'+esc(k[1])+'</b></div>';}).join("");
+  $("dom-count").textContent=j.domains_count||0;
+  $("dom-list").innerHTML=(j.domains||[]).map(function(d){
+    return '<span class="pill mono">'+esc(d)+' <button style="padding:1px 6px;margin-left:4px;font-size:11px" data-rm="'+esc(d)+'">&times;</button></span>';
+  }).join("")||'<span class="muted">No domains configured</span>';
+  var sys=(j.system_status&&j.system_status.system)||{};
+  $("sys-box").innerHTML='<table>'+Object.keys(sys).map(function(k){
+    return '<tr><th style="width:140px">'+esc(k)+'</th><td class="mono">'+esc(sys[k])+'</td></tr>';
+  }).join("")+'<tr><th>activation_state</th><td class="mono">'+esc(rt.activation_state||"unknown")+'</td></tr>'
+   +'<tr><th>mcp_server</th><td class="mono">'+(mcp.enabled?"enabled":"disabled")+'</td></tr></table>';
+  var acts=j.actions||[];
+  $("act-table").innerHTML=acts.length?'<table><thead><tr><th>Action ID</th><th>Work Module</th><th>Capability</th><th>Operations</th><th>MCP</th></tr></thead><tbody>'+acts.map(function(a){
+    return '<tr><td class="mono">'+esc(a.id)+'</td><td class="mono">'+esc(a.module||"-")+'</td><td class="mono">'+esc(a.capability||"-")+'</td><td class="mono">'+esc((a.operations||[]).join(", "))+'</td><td><span class="pill ok">registered</span></td></tr>';
+  }).join("")+'</tbody></table>':'<div class="muted">No actions registered in durable state yet.</div>';
+  var rcpts=j.receipts||[];
+  $("rcpt-table").innerHTML=rcpts.length?'<table><thead><tr><th>Receipt</th><th>Time (UTC)</th><th>Action</th><th>Module</th><th>Mode</th><th>Verified</th><th>Duration</th><th>Summary</th></tr></thead><tbody>'+rcpts.map(function(r){
+    return '<tr><td class="mono">'+esc(r.receipt_id)+'</td><td class="mono">'+esc(r.timestamp)+'</td><td class="mono">'+esc(r.action_id)+'</td><td class="mono">'+esc(r.work_module)+'</td><td class="mono">'+esc(r.activation_state)+'</td><td>'+(r.runtime_verified?'<span class="pill ok">yes</span>':'<span class="pill warn">no</span>')+'</td><td class="mono">'+esc(r.duration_ms)+'ms</td><td>'+esc(r.summary)+'</td></tr>';
+  }).join("")+'</tbody></table>':'<div class="muted">No execution receipts yet. Open the User Surface to run File Manager or Terminal actions.</div>';
+}
+$("dom-form").onsubmit=async function(ev){
+  ev.preventDefault();
+  var d=$("dom-in").value.trim();if(!d) return;
+  await api("/api/terminal-v4/domains",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"add",domain:d})});
+  $("dom-in").value="";load();
+};
+$("dom-list").addEventListener("click",async function(ev){
+  var rm=ev.target.getAttribute("data-rm");if(!rm) return;
+  await api("/api/terminal-v4/domains",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"remove",domain:rm})});
+  load();
+});
+$("refresh").onclick=load;
+load();
+</script></body></html>"""
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ZeroHorizonPanel/2.0"
     sys_version = ""
@@ -1808,7 +2631,15 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html", "/login"):
             if self._authed():
                 return self._send(200, APP_PAGE, "text/html; charset=utf-8")
-            return self._send(200, LOGIN_PAGE.replace("__ERROR__", ""), "text/html; charset=utf-8")
+            return self._send(200, LOGIN_PAGE.replace("__ERROR__", "").replace("__NEXT__", "/"), "text/html; charset=utf-8")
+        if path in ("/apps/terminal-v4/user", "/apps/terminal-v4/user/"):
+            if self._authed():
+                return self._send(200, TERMINAL_V4_USER_PAGE, "text/html; charset=utf-8")
+            return self._send(200, LOGIN_PAGE.replace("__ERROR__", "").replace("__NEXT__", "/apps/terminal-v4/user"), "text/html; charset=utf-8")
+        if path in ("/apps/terminal-v4/admin", "/apps/terminal-v4/admin/"):
+            if self._authed():
+                return self._send(200, TERMINAL_V4_ADMIN_PAGE, "text/html; charset=utf-8")
+            return self._send(200, LOGIN_PAGE.replace("__ERROR__", "").replace("__NEXT__", "/apps/terminal-v4/admin"), "text/html; charset=utf-8")
         if path == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
         if path == "/healthz":
@@ -1842,6 +2673,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.panel.catalogue())
             if path == "/api/backups":
                 return self._send(200, self.panel.list_backups_scoped())
+            if path == "/api/terminal-v4/status":
+                ov = self.panel.t4_admin_overview(self.headers.get("Host"))
+                ov["system_status"] = self.panel.t4_system_status()
+                return self._send(200, ov)
+            if path == "/api/terminal-v4/files":
+                qs = parse_qs(urlparse(self.path).query)
+                code, resp = self.panel.t4_file_list((qs.get("path") or [""])[0])
+                return self._send(code, resp)
+            if path == "/api/terminal-v4/file":
+                qs = parse_qs(urlparse(self.path).query)
+                code, resp = self.panel.t4_file_read((qs.get("path") or [""])[0])
+                return self._send(code, resp)
             return self._send(404, {"error": "not found"})
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
@@ -1908,6 +2751,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/sessions/revoke":
             revoked = self.panel.revoke_other_sessions(self._session_id())
             return self._send(200, {"ok": True, "revoked": revoked, "active_sessions": self.panel.session_count()})
+        if path == "/api/terminal-v4/file/write":
+            code, resp = self.panel.t4_file_write(body.get("path"), body.get("content", ""))
+            return self._send(code, resp)
+        if path == "/api/terminal-v4/file/mkdir":
+            code, resp = self.panel.t4_file_mkdir(body.get("path"))
+            return self._send(code, resp)
+        if path == "/api/terminal-v4/file/delete":
+            code, resp = self.panel.t4_file_delete(body.get("path"))
+            return self._send(code, resp)
+        if path == "/api/terminal-v4/shell/exec":
+            code, resp = self.panel.t4_shell_exec(body.get("command"), body.get("cwd", ""), body.get("timeout_sec", 15))
+            return self._send(code, resp)
+        if path == "/api/terminal-v4/domains":
+            code, resp = self.panel.t4_update_domains(body.get("action"), body.get("domain"), self.headers.get("Host"))
+            return self._send(code, resp)
         return self._send(404, {"error": "not found"})
 
     def _login(self, path):
@@ -1920,22 +2778,27 @@ class Handler(BaseHTTPRequestHandler):
                 token = str((json.loads(raw.decode("utf-8")) or {}).get("token", ""))
             except (ValueError, AttributeError):
                 token = ""
-        else:
-            token = parse_qs(raw.decode("utf-8", "replace")).get("token", [""])[0]
+        next_url = "/"
+        if "application/json" not in ctype:
+            form = parse_qs(raw.decode("utf-8", "replace"))
+            token = form.get("token", [""])[0]
+            cand = (form.get("next", ["/"])[0] or "/").strip()
+            if cand.startswith("/") and not cand.startswith("//"):
+                next_url = cand
         token = token.strip()
         if self.panel.throttled(ip):
             if path == "/login":
-                return self._send(429, LOGIN_PAGE.replace("__ERROR__", '<div class="err">Too many attempts. Try again later.</div>'), "text/html; charset=utf-8")
+                return self._send(429, LOGIN_PAGE.replace("__ERROR__", '<div class="err">Too many attempts. Try again later.</div>').replace("__NEXT__", next_url), "text/html; charset=utf-8")
             return self._send(429, {"error": "too many attempts"})
         if not self.panel.check_token(token):
             self.panel.note_failure(ip)
             time.sleep(0.5)
             if path == "/login":
-                return self._send(401, LOGIN_PAGE.replace("__ERROR__", '<div class="err">Invalid admin token.</div>'), "text/html; charset=utf-8")
+                return self._send(401, LOGIN_PAGE.replace("__ERROR__", '<div class="err">Invalid admin token.</div>').replace("__NEXT__", next_url), "text/html; charset=utf-8")
             return self._send(401, {"error": "invalid token"})
         sid = self.panel.new_session()
         if path == "/login":
-            return self._send(303, b"", "text/plain", extra=[("Location", "/"), self._cookie(sid)])
+            return self._send(303, b"", "text/plain", extra=[("Location", next_url), self._cookie(sid)])
         return self._send(200, {"ok": True}, extra=[self._cookie(sid)])
 
 

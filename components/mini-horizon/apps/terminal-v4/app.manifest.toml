@@ -1,0 +1,25 @@
+# Built-in Zero Horizon App Client manifest for Terminal V4.
+# Enrolled automatically by install.sh via 'zero-horizon app install'.
+format = "mini-horizon-client-template/v2"
+
+[app]
+id = "arcum.terminal.v4"
+name = "Terminal V4"
+publisher = "arcum.official"
+version = "4.0.0"
+runtime = "zero-workload"
+
+[surfaces]
+admin = "/apps/terminal-v4/admin"
+user = "/apps/terminal-v4/user"
+grouped_client = true
+
+[mcp]
+enabled = true
+transport = "stdio"
+server_name = "arcum.terminal.v4"
+expose_actions = true
+
+[capabilities]
+required = ["arcum.workload.fs", "arcum.workload.pty", "arcum.workload.sys"]
+optional = []

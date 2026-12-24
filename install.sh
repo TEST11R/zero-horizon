@@ -265,6 +265,23 @@ if [ -d "$MH_SRC/templates/client-app" ] && [ -f "$MH_SRC/tools/create_client_ap
   chmod -R a+rX "$SHARE/templates/client-app" 2>/dev/null || as_root chmod -R a+rX "$SHARE/templates/client-app"
   install_file 0644 "$MH_SRC/tools/create_client_app.py" "$SHARE/tools/create_client_app.py"
   log "Installed app template engine into $SHARE"
+  if [ -d "$MH_SRC/apps" ]; then
+    install_dir 0755 "$SHARE/apps"
+    for app_src in "$MH_SRC/apps"/*; do
+      [ -d "$app_src" ] || continue
+      app_name=$(basename "$app_src")
+      if [ -d "$SHARE/apps/$app_name" ]; then
+        rm -rf "$SHARE/apps/$app_name" 2>/dev/null || as_root rm -rf "$SHARE/apps/$app_name"
+      fi
+      if [ -w "$SHARE/apps" ]; then
+        cp -R "$app_src" "$SHARE/apps/$app_name"
+      else
+        as_root cp -R "$app_src" "$SHARE/apps/$app_name"
+      fi
+      chmod -R a+rX "$SHARE/apps/$app_name" 2>/dev/null || as_root chmod -R a+rX "$SHARE/apps/$app_name"
+      log "Installed built-in Zero Horizon app '$app_name' into $SHARE/apps/$app_name"
+    done
+  fi
 else
   log "WARNING: app template assets not found under $MH_SRC; panel template builder will be unavailable"
 fi
@@ -371,9 +388,19 @@ EOF
     as_root systemctl restart zero-horizon-panel.service
   fi
   for _ in $(seq 1 40); do
-    [ -s "$RUN_DIR/status.json" ] && break
+    [ -s "$RUN_DIR/status.json" ] && [ -S "$RUN_DIR/mini-horizon.sock" ] && break
     sleep 0.5
   done
+  install_dir 0755 "$DATA_DIR/workspaces"
+  install_dir 0755 "$DATA_DIR/workspaces/default"
+  if [ -d "$PREFIX/share/zero-horizon/apps/terminal-v4" ] && [ -S "$RUN_DIR/mini-horizon.sock" ]; then
+    log "Enrolling built-in Terminal V4 app client into Zero Horizon..."
+    if ZERO_HORIZON_CONFIG="$CONFIG" as_root "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" >/dev/null 2>&1; then
+      log "Enrolled Terminal V4 (arcum.terminal.v4) into Zero Horizon"
+    else
+      log "WARNING: Terminal V4 auto-enrollment returned non-zero; retry with: zero-horizon app install $PREFIX/share/zero-horizon/apps/terminal-v4"
+    fi
+  fi
 else
   log "Skipping systemd (--no-systemd)."
   if ! { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
@@ -389,7 +416,9 @@ echo "  data dir:  $DATA_DIR"
 echo "  run dir:   $RUN_DIR"
 echo "  mode:      $MODE"
 if [ "$WITH_PANEL" -eq 1 ]; then
-  echo "  web panel: https://${HOST_IP:-<server-ip>}:$PANEL_PORT/"
+  echo "  web panel:         https://${HOST_IP:-<server-ip>}:$PANEL_PORT/"
+  echo "  terminal v4 user:  https://${HOST_IP:-<server-ip>}:$PANEL_PORT/apps/terminal-v4/user"
+  echo "  terminal v4 admin: https://${HOST_IP:-<server-ip>}:$PANEL_PORT/apps/terminal-v4/admin"
   echo "  panel admin token file: $PANEL_TOKEN"
 fi
 if [ -s "$RUN_DIR/status.json" ]; then
