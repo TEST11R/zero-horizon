@@ -176,7 +176,9 @@ log "Using source: $REPO_DIR"
 # missing /root defaults while the installed rustup proxies/toolchains are in
 # a service-account home. A nonexistent exported path must not mask that install.
 cargo_home_has_rustup() {
-  [ -x "$1/bin/cargo" ] || [ -x "$1/bin/rustup" ]
+  # A distro cargo binary alone is not a rustup home. Require the rustup
+  # proxy in the same bin directory so the pinned toolchains stay coherent.
+  [ -x "$1/bin/rustup" ]
 }
 rustup_home_has_state() {
   [ -d "$1/toolchains" ] || [ -f "$1/settings.toml" ]
