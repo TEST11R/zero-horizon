@@ -12,6 +12,13 @@ use std::{
 };
 use zero_workload::contract::OperatingMode;
 
+const APP: &str = "arcum.terminal.v4";
+const PUBLISHER: &str = "arcum.official";
+const ACTION: &str = "terminal.shell.exec";
+const CAPABILITY: &str = "arcum.workload.pty";
+const OPERATION: &str = "exec";
+const MODULE: &str = "terminal.workload.pty";
+
 #[test]
 fn readiness_then_owned_exit() {
     let dir = temp_dir("owned-exit");
@@ -28,8 +35,17 @@ fn readiness_then_owned_exit() {
     let open = || HostRuntime::create(&dir, &worker, AUTH_SEED, OperatingMode::HostOs).unwrap();
     let mut runtime = open();
     let tenant = TenantId::new(TENANT).unwrap();
-    let terminal = ClientId::new("app.terminal").unwrap();
-    enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
+    let terminal = ClientId::new(APP).unwrap();
+    let publisher = mini_horizon_v2::contracts::PublisherId::new(PUBLISHER).unwrap();
+    let enrollment = runtime.auth().sign_enrollment(
+        &tenant,
+        &terminal,
+        &publisher,
+        mini_horizon_v2::auth::public_from_seed(&TERMINAL_SEED),
+    );
+    runtime
+        .enroll_signed(&enrollment, CAPABILITY, OPERATION)
+        .unwrap();
     runtime
         .register_capability_provider(&tenant, CAPABILITY, "arcum.host.native", OPERATION)
         .unwrap();
@@ -44,7 +60,7 @@ fn readiness_then_owned_exit() {
         )
         .unwrap();
     let digest = [5; 32];
-    let signature = sign_module(&runtime, digest);
+    let signature = runtime.auth().sign_package(&publisher, &digest);
     runtime
         .register_module(
             &tenant,
@@ -69,6 +85,28 @@ fn readiness_then_owned_exit() {
         let m = fs::metadata(dir.join("durable/snapshot")).unwrap();
         (m.len(), m.blocks() * 512)
     };
+    // A valid PTY grant does not authorize an unrelated helper operation.
+    let initial = runtime.receipts_for(&identity);
+    for wrong_input in [
+        br#"{"zh_op":"file.delete"}"#.as_slice(),
+        br#"{"zh_op":"pty.open","zh_op":"file.delete"}"#,
+    ] {
+        assert!(
+            runtime
+                .invoke(
+                    &identity,
+                    ACTION,
+                    CAPABILITY,
+                    OPERATION,
+                    Some(MODULE),
+                    99,
+                    wrong_input
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(runtime.receipts_for(&identity), initial);
+    assert_eq!(runtime.owned_reservations(&identity).unwrap(), 0);
     let before = sample();
     let mut previous = 0;
     let mut admissions = std::collections::BTreeSet::new();
@@ -129,7 +167,7 @@ fn readiness_then_owned_exit() {
         let binding = &evidence.observation.binding;
         assert_eq!(binding.task_id, previous);
         assert_eq!(binding.tenant, TENANT);
-        assert_eq!(binding.app, "app.terminal");
+        assert_eq!(binding.app, APP);
         assert_eq!(binding.publisher, PUBLISHER);
         assert_eq!(
             binding.enrolled_key,
@@ -278,5 +316,35 @@ fn readiness_then_owned_exit() {
     assert!(runtime.observe(&identity, previous).is_err());
     assert!(runtime.receipts_for(&identity).is_empty());
     assert!(runtime.observe_owned_exit(&identity, previous).is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn installed_helper_is_not_implicit_generic_worker() {
+    let dir = temp_dir("terminal-helper-route");
+    let worker = dir.join("zh-module-worker");
+    fs::copy(worker_path(), &worker).unwrap();
+    let helper = dir.join("zh-t4-worker");
+    fs::write(&helper, b"#!/bin/sh\necho ran > helper-ran\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("input"), br#"{"zh_op":"pty.open"}"#).unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(&worker)
+            .args(args)
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+    };
+    assert!(run(&["--patch", "0"]).success());
+    assert!(!dir.join("helper-ran").exists());
+    assert!(
+        fs::read_to_string(dir.join("result"))
+            .unwrap()
+            .starts_with("ok patch=")
+    );
+    assert!(!run(&["--terminal-op", "file.read"]).success());
+    assert!(!dir.join("helper-ran").exists());
+    assert!(run(&["--terminal-op", "pty.open"]).success());
+    assert_eq!(fs::read_to_string(dir.join("helper-ran")).unwrap(), "ran\n");
     fs::remove_dir_all(dir).unwrap();
 }

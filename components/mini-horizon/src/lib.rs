@@ -44,5 +44,6 @@ pub mod recovery;
 pub mod registry;
 pub mod sdk;
 pub mod tasks;
+mod terminal_route;
 pub mod work_module_registry;
 pub mod workload;

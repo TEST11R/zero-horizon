@@ -335,3 +335,21 @@ Focused disposable verification from `components/mini-horizon`:
 
 The local authority and real worker fixture are not canonical Arcum Auth or
 SSDB GRID qualification; authenticated live IPC is a separate gate.
+
+### Terminal helper operation routing
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The installed Terminal-specific helper is selected only by the runtime after
+an enrolled `arcum.terminal.v4` / `arcum.official` action grant matches its exact
+capability, operation, module and typed `zh_op` payload. A read grant cannot
+select a write, deletion, or PTY action. Unknown/malformed/duplicate operation
+selectors fail before a work directory or reservation is created. The runtime
+passes the worker a fixed `--terminal-op` selector; the worker checks input again
+before invoking the helper. Other applications continue using their own generic
+worker path, even when the Terminal helper is installed. This is not a generic
+provider extension contract, independent filesystem authority, descendant
+containment, or canonical Auth/GRID qualification.
+
+Run the existing `owned_exit` release test and `--lib` tests to exercise the
+route fence, real worker delegation, and the separately scoped Console receipt.

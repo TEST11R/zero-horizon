@@ -944,3 +944,12 @@ A test execution and a security result are different claims. A missing prerequis
 - `cargo test --release --locked --offline --lib`: 11 passed, zero failed. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
 - New authenticated ZHIP `observe_owned_exit` and pinned-key SDK verification compile. The real worker test exercises the runtime observation/verification directly; no live socket or browser test was run. This observation is explicitly Host OS owned process only, descendants unconfirmed; it cannot release Terminal's lease. Independent containment and exact descendant proof, trusted key provisioning to Terminal, live IPC/browser and canonical GRID remain open.
 
+## Terminal helper operation fence (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base `d803d15a291818237ebbb70869975f617d9f19a0`, `work/project-status-sync`; local Linux sandbox, Rust/Cargo 1.89.0. No live service changes.
+- Bound the existing installed Terminal helper to the verified app/publisher and exact action/capability/operation/module. Explicit payload-operation matching precedes workdir/launch/reservation; worker requires runtime-selected op and independently rechecks payload consistency. Generic apps no longer auto-select installed Terminal helper.
+- `cargo test --release --locked --offline --test owned_exit`: 2 passed (real generic/helper route test and 20 real PTY-module worker cycles, denied wrong/duplicate selectors before reservation). `cargo test --release --locked --offline --lib`: 12 passed. `cargo test --release --locked --offline --test action_module_pipeline --test workload_orchestration`: 11 passed. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
+- This is a local exact helper-routing fence, not independent filesystem resource authority, descendant containment, live IPC/browser, or canonical Auth/GRID qualification. No production grant or existing service changed.
+

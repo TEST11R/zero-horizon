@@ -835,6 +835,17 @@ impl HostRuntime {
             operation: request.operation.clone(),
         };
         let grant_revision = self.auth.check_action_grant(&scope, None)?;
+        let terminal_op = crate::terminal_route::helper_operation(
+            identity.client.as_str(),
+            identity.publisher.as_str(),
+            action,
+            capability,
+            operation,
+            module,
+            input,
+        )
+        .map_err(|_| HostRuntimeError::Denied)?;
+
         // Length-delimited invocation, authenticated enrollment and exact
         // generations. Old weaker fingerprints cannot authorize a replay.
         let encoded = serde_json::to_vec(&(
@@ -937,8 +948,12 @@ impl HostRuntime {
             )
             .map_err(|_| HostRuntimeError::Denied)?;
         std::fs::write(launch.workdir.join("input"), input).map_err(|_| HostRuntimeError::Io)?;
-        let pty = input.windows(8).any(|w| w == b"pty.open");
-        let args = ["--patch", &module_patch.to_string(), "--sleep-ms", "20"];
+        let pty = terminal_op == Some("pty.open");
+        let patch_arg = module_patch.to_string();
+        let mut args = vec!["--patch", patch_arg.as_str(), "--sleep-ms", "20"];
+        if let Some(op) = terminal_op {
+            args.extend(["--terminal-op", op]);
+        }
         let spawned = self
             .workloads
             .spawn_in(
