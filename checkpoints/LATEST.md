@@ -1,42 +1,44 @@
-# Zero-Horizon Checkpoint — ZH-T074
+# Zero-Horizon Checkpoint — ZH-T075
 
 Date: 2026-12-24
 Repository: TEST11R/zero-horizon
-Active engineering branch: `cursor/zh-finish-runtime-durability-ipc-d46f`
-Base: PR #17 HEAD `12c0318372f143719d4f80053f4b78d527a7e695`
-Engineering commit: `b2caceb595481f16615fd34539eac2f8d5024598`
+Active engineering branch: `cursor/zh-cp167-zero-native-dispatch-2e8b`
+Base: PR #18 HEAD `cf5131687a33544b5b07bb35440c398f64a1646b`
+CP167 import: `origin/grok/cp167-source-import-20261224` HEAD `c579f0b8a1842f7c38dbdefb58b0436822920194`
+Era source identity: `0fba671e14747031b436fa2363e62b7634a305f7`
+Engineering commit: `18f7ee7d4ce3bfa990d3de055164a27dfa1d90a4`
 
 **AI work, NOT RELEASE, ready for owner review/acceptance. Not independently reviewed by a human specialist.**
 
 ## Result
 
-This checkpoint records the remaining in-repo Host OS runtime work on top of PR #17:
+This checkpoint reconciles CP161–CP167 text source into `zero-core/` and `integration/zero-process-lifecycle/`, then wires Zero Workload Slice C to the CP167 `APP_SPAWN` / `APP_QUERY` / `APP_STOP` Unix protocol.
 
-- Crash-safe local `DurableStore` with fsynced temp-rename, append/checkpoint log, monotonic revision/sequence, SHA-256 tamper checks, and an SSDB publisher-bound witness seam.
-- Authenticated Unix-domain IPC server plus Rust and Python SDK clients, with tenant/app scoping on every call.
-- Isolated unprivileged Work Module/provider subprocess execution through Zero Workload, including per-task working directories, health/readiness, drain, live upgrade and rollback.
-- Local Ed25519 `AuthAuthority` embedding for signed enrollment, package verification, short-lived grants, revocation and policy-generation fencing.
-- Dual-mode conformance: Host OS path passes; Zero-native path remains fail-closed with zero Host OS fallback.
+- CP167 dispatcher, admission owner, kernel admission RPC and related CP160-era build files required to compile that dispatcher are present.
+- Executable bits were restored on `zero-core/scripts/run-measured-exec-guest.sh` and `zero-core/scripts/run-broker-owner-manifest-e2e-guest.sh`.
+- The static BPF custody check was aligned with the CP167 broker handshake, dedicated supervisor fork and multiline receive path.
+- Zero Workload `ZeroNative` talks CP167 broker commands and packed `supervisor_dispatch.h` frames. Missing broker, invalid receipt, expired lease and revoked generation fail closed with no Host OS fallback.
+- Mini Horizon V2 Action → Work Module → grant re-check → Zero Workload `ZeroNative` succeeds against a local CP167 harness and denies when the broker is absent or the grant is revoked.
 
-Arcum Horizon remains separate. CP167 `0fba671` was not fabricated. Live Zero-native kernel `APP_SPAWN` execution is not claimed.
+The 16 binary `.gz` historical QEMU serial logs were omitted from the text-only GitHub export and remain intact on `era`. Arcum Horizon remains separate. Auth remains an embedding boundary.
 
 ## Validation
 
-- `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`: PASS
-- Zero Workload: 27 passed, 0 failed
-- Mini Horizon V2: 185 passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests
-- Fresh generated Rust sample app: build/test/clippy PASS; live UDS handshake PASS
-- Fresh generated Python sample app: compile/unittest PASS; live UDS handshake PASS
-- `make -C zero-core -j2 all`: PASS
-- `make -C zero-core -j2 test-portable`: PASS after installing `cpio`
+Local Linux host, not a live Zero OS QEMU boot:
 
-Evidence ledger: `checkpoints/TRYOUTS.md` (ZH-T074).
+- `make -C zero-core -j2 all`: PASS
+- `make -C zero-core -j2 test-portable`: PASS
+- `make -C zero-core test-supervisor-dispatch-protocol test-supervisor-lease-handshake`: PASS
+- `make -C integration/zero-process-lifecycle test CC=gcc`: PASS (`cc`/clang rejects the GNU fsverity flexible-array extension under `-Werror`)
+- `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`: PASS
+- Zero Workload: 32 passed, 0 failed
+- Mini Horizon V2: 188 passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests
 
 ## Remaining external gates
 
-- CP167 unpushed source `0fba671` is still unavailable.
-- Live Zero-native kernel binding is not integrated.
-- Canonical SSDB GRID service custody, restart/restore and anti-rollback remain unqualified.
-- Production host qualification, Terminal V4 pilot and release operations remain open.
+- Live Zero OS QEMU/hardware boot qualification on the 21C OS image.
+- Re-attachment or independent review of the 16 omitted `.gz` serial logs from `era`.
+- Canonical SSDB GRID service custody, restart/restore and anti-rollback.
+- Production host qualification, Terminal V4 pilot and release operations.
 
 No deployment, canonical SSDB mutation, ordinary-host Zero arming or main/integration merge occurred.

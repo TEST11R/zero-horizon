@@ -909,3 +909,29 @@ A test execution and a security result are different claims. A missing prerequis
   - `make -C zero-core -j2 test-portable`: PASS after `cpio` was installed. The first run failed with `BLOCKED T-104: missing cpio`.
 - **Verdict:** PASS for the local Host OS durable runtime, authenticated UDS IPC, isolated Work Module subprocess execution, local Ed25519 Auth embedding, restart/tamper/rollback denial, two-app isolation, live module upgrade/rollback, grant revocation, and fail-closed Zero-native denial without Host OS fallback.
 - **Does not prove:** CP167 integration (`0fba671` remains unavailable), live Zero-native kernel `APP_SPAWN` execution, canonical SSDB GRID service custody, production host qualification, Terminal V4 pilot, or release readiness.
+
+## ZH-T075 — CP167 source reconciliation and local Zero-native APP_SPAWN/APP_QUERY/APP_STOP wiring (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0. Branch `cursor/zh-cp167-zero-native-dispatch-2e8b`, built on PR #18 HEAD `cf5131687a33544b5b07bb35440c398f64a1646b`. CP167 import `c579f0b8a1842f7c38dbdefb58b0436822920194`. Engineering commit `18f7ee7d4ce3bfa990d3de055164a27dfa1d90a4`.
+- **Method:**
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable`
+  - `make -C zero-core test-supervisor-dispatch-protocol test-supervisor-lease-handshake`
+  - `make -C integration/zero-process-lifecycle test CC=gcc`
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `cargo test --locked --offline --all-targets --all-features` for `zero-workload` and `mini-horizon`
+- **Observed:**
+  - `make -C zero-core -j2 all`: PASS
+  - `make -C zero-core -j2 test-portable`: PASS
+  - supervisor dispatch protocol: PASS
+  - supervisor lease handshake: PASS
+  - lifecycle suite: PASS, with positive FS-verity fixture SKIPPED because none was supplied
+  - kernel-admission RPC suite: PASS, including owner-thread SIGTERM
+  - `sh ci/check.sh`: PASS
+  - Zero Workload: 32 Rust tests passed, 0 failed
+  - Mini Horizon V2: 188 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests
+- **Verdict:** PASS for local CP167 source reconciliation, C protocol/lifecycle tests, CP167 Unix-socket `APP_SPAWN` → `APP_QUERY` → `APP_STOP` plus retryable cleanup, and Mini Horizon Zero-native fail-closed/success harness paths.
+- **Does not prove:** live Zero OS QEMU/hardware boot on the 21C OS image, recovery of the 16 omitted `.gz` serial logs, canonical SSDB GRID custody, Terminal V4 pilot, or release readiness. The omitted logs remain intact on `era`.
+
