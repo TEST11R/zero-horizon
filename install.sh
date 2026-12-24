@@ -185,7 +185,7 @@ detected_cargo_home=""
 if [ -n "${CARGO_HOME:-}" ] && cargo_home_has_rustup "$CARGO_HOME"; then
   detected_cargo_home=$CARGO_HOME
 else
-  for candidate in "$HOME/.cargo" /opt/sentinelx-cloud-core/.cargo; do
+  for candidate in "$HOME/.cargo"; do
     if cargo_home_has_rustup "$candidate"; then
       detected_cargo_home=$candidate
       break
@@ -203,6 +203,11 @@ else
         break
       fi
     done
+  fi
+  # Prefer a Rustup proxy discovered on PATH, including a nonstandard home.
+  # The service-account installation is a fallback when root PATH is sparse.
+  if [ -z "$detected_cargo_home" ] && cargo_home_has_rustup /opt/sentinelx-cloud-core/.cargo; then
+    detected_cargo_home=/opt/sentinelx-cloud-core/.cargo
   fi
   CARGO_HOME=${detected_cargo_home:-"$HOME/.cargo"}
 fi
