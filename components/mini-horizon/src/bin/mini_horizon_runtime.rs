@@ -67,7 +67,7 @@ fn fixture_setup_runtime(runtime: &mut HostRuntime) -> Result<(), HostRuntimeErr
     Ok(())
 }
 
-const USAGE: &str = "usage: mini-horizon-runtime [--mode auto|zero-os|host-os] [--cp167-socket PATH] [--data-dir PATH] [--socket PATH] [--worker PATH] [--seed-file PATH] [--seed-byte N] [--status-file PATH] [--fixture-setup]";
+const USAGE: &str = "usage: mini-horizon-runtime [--mode auto|zero-os|host-os] [--cp167-socket PATH] [--data-dir PATH] [--socket PATH] [--worker PATH] [--seed-file PATH] [--seed-byte N] [--status-file PATH] [--terminal-workspace PATH] [--fixture-setup]";
 
 struct Options {
     data: PathBuf,
@@ -76,6 +76,7 @@ struct Options {
     seed_byte: Option<u8>,
     seed_file: Option<PathBuf>,
     status_file: Option<PathBuf>,
+    terminal_workspace: Option<PathBuf>,
     cp167_socket: Option<PathBuf>,
     mode: RequestedMode,
     fixture_setup: bool,
@@ -92,6 +93,7 @@ fn parse_options() -> Result<Options, String> {
         seed_byte: None,
         seed_file: None,
         status_file: None,
+        terminal_workspace: None,
         cp167_socket: None,
         mode: RequestedMode::Auto,
         fixture_setup: false,
@@ -117,6 +119,7 @@ fn parse_options() -> Result<Options, String> {
             "--worker" => options.worker = PathBuf::from(value()?),
             "--seed-file" => options.seed_file = Some(PathBuf::from(value()?)),
             "--status-file" => options.status_file = Some(PathBuf::from(value()?)),
+            "--terminal-workspace" => options.terminal_workspace = Some(PathBuf::from(value()?)),
             "--cp167-socket" => options.cp167_socket = Some(PathBuf::from(value()?)),
             "--seed-byte" => {
                 if let Ok(value) = value()?.parse::<u8>() {
@@ -344,6 +347,11 @@ fn main() -> ExitCode {
             return fail(&format!("runtime start failed: {error:?}"));
         }
     };
+    if let Some(workspace) = options.terminal_workspace {
+        if runtime.set_terminal_workspace(workspace).is_err() {
+            return fail("invalid terminal workspace configuration");
+        }
+    }
     if runtime.mode() != decision.mode {
         return fail("runtime mode does not match activation decision");
     }

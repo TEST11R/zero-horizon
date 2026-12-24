@@ -209,6 +209,7 @@ struct LiveTask {
 /// Durable Mini Horizon Host OS runtime.
 pub struct HostRuntime {
     data_dir: PathBuf,
+    terminal_workspace: PathBuf,
     store: FileDurableStore,
     auth: LocalEd25519Authority,
     catalogues: Catalogues,
@@ -241,8 +242,12 @@ impl HostRuntime {
             OperatingMode::HostOs => WorkloadOrchestrator::host_os(1),
             OperatingMode::ZeroNative => WorkloadOrchestrator::zero_native_unready(1),
         };
+        let terminal_workspace = std::fs::canonicalize(&data_dir)
+            .map_err(|_| HostRuntimeError::Io)?
+            .join("workspaces/default");
         let mut runtime = Self {
             data_dir,
+            terminal_workspace,
             store,
             auth: LocalEd25519Authority::from_seed(auth_seed),
             catalogues: Catalogues::default(),
@@ -281,6 +286,15 @@ impl HostRuntime {
         )
         .map_err(|_| HostRuntimeError::NotReady)?;
         Ok(runtime)
+    }
+
+    /// Operator-side configuration, never a ZHIP registration or grant operation.
+    pub fn set_terminal_workspace(&mut self, path: PathBuf) -> Result<(), HostRuntimeError> {
+        if !crate::terminal_route::valid_workspace(&path) || !self.live.is_empty() {
+            return Err(HostRuntimeError::Denied);
+        }
+        self.terminal_workspace = path;
+        Ok(())
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -842,6 +856,7 @@ impl HostRuntime {
             capability,
             operation,
             module,
+            &self.terminal_workspace,
             input,
         )
         .map_err(|_| HostRuntimeError::Denied)?;

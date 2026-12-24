@@ -2,10 +2,12 @@
 //! The application payload can select parameters, never a different provider
 //! operation or the runtime's helper executable.
 use serde::Deserialize;
+use std::path::{Component, Path};
 
 #[derive(Deserialize)]
 struct TerminalInput<'a> {
     zh_op: &'a str,
+    workspace: &'a str,
 }
 
 pub(crate) fn helper_operation<'a>(
@@ -15,6 +17,7 @@ pub(crate) fn helper_operation<'a>(
     capability: &str,
     operation: &str,
     module: Option<&str>,
+    workspace: &Path,
     input: &'a [u8],
 ) -> Result<Option<&'a str>, ()> {
     // Other applications retain their registered generic worker path. Merely
@@ -28,6 +31,10 @@ pub(crate) fn helper_operation<'a>(
     // Typed parsing rejects duplicate zh_op keys and malformed JSON. The
     // fixed helper route is checked before any workdir, launch or reservation.
     let payload: TerminalInput<'_> = serde_json::from_slice(input).map_err(|_| ())?;
+    let requested = Path::new(payload.workspace);
+    if !valid_workspace(workspace) || !valid_workspace(requested) || requested != workspace {
+        return Err(());
+    }
     let allowed = match payload.zh_op {
         "file.list" => (
             "terminal.file.list",
@@ -80,6 +87,14 @@ pub(crate) fn helper_operation<'a>(
     Ok(Some(payload.zh_op))
 }
 
+/// Lexical admission fence. The helper independently pins each directory with
+/// O_NOFOLLOW; this does not assert containment against a hostile host UID.
+pub(crate) fn valid_workspace(path: &Path) -> bool {
+    path.is_absolute()
+        && path != Path::new("/")
+        && !path.components().any(|part| part == Component::ParentDir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,14 +107,18 @@ mod tests {
             "arcum.workload.fs",
             "read",
             Some("terminal.workload.fs"),
-            br#"{"zh_op":"file.stat"}"#,
+            Path::new("/lab/workspace"),
+            br#"{"zh_op":"file.stat","workspace":"/lab/workspace"}"#,
         );
         assert_eq!(allowed, Ok(Some("file.stat")));
         for denied in [
-            br#"{"zh_op":"file.delete"}"#.as_slice(),
-            br#"{"zh_op":"pty.open"}"#,
-            br#"{"zh_op":"file.read","zh_op":"file.delete"}"#,
-            br#"{"zh_op":"shell.exec"}"#,
+            br#"{"zh_op":"file.delete","workspace":"/lab/workspace"}"#.as_slice(),
+            br#"{"zh_op":"pty.open","workspace":"/lab/workspace"}"#,
+            br#"{"zh_op":"file.read","zh_op":"file.delete","workspace":"/lab/workspace"}"#,
+            br#"{"zh_op":"shell.exec","workspace":"/lab/workspace"}"#,
+            br#"{"zh_op":"file.read","workspace":"/lab/other"}"#,
+            br#"{"zh_op":"file.read","workspace":"/lab/other/../workspace"}"#,
+            br#"{"zh_op":"file.read","workspace":"/lab/workspace","workspace":"/lab/other"}"#,
         ] {
             assert!(
                 helper_operation(
@@ -109,6 +128,7 @@ mod tests {
                     "arcum.workload.fs",
                     "read",
                     Some("terminal.workload.fs"),
+                    Path::new("/lab/workspace"),
                     denied
                 )
                 .is_err()
@@ -122,7 +142,8 @@ mod tests {
                 "other.cap",
                 "read",
                 None,
-                br#"{"zh_op":"pty.open"}"#
+                Path::new("/lab/workspace"),
+                br#"{"zh_op":"pty.open","workspace":"/lab/workspace"}"#
             ),
             Ok(None)
         );
@@ -134,7 +155,8 @@ mod tests {
                 "arcum.workload.fs",
                 "read",
                 Some("terminal.workload.fs"),
-                br#"{"zh_op":"file.read"}"#
+                Path::new("/lab/workspace"),
+                br#"{"zh_op":"file.read","workspace":"/lab/workspace"}"#
             )
             .is_err()
         );

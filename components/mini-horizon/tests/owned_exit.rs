@@ -85,11 +85,19 @@ fn readiness_then_owned_exit() {
         let m = fs::metadata(dir.join("durable/snapshot")).unwrap();
         (m.len(), m.blocks() * 512)
     };
+    let workspace = fs::canonicalize(&dir).unwrap().join("workspaces/default");
+    let input_json =
+        serde_json::to_vec(&serde_json::json!({"zh_op":"pty.open","workspace":workspace})).unwrap();
+    let wrong_workspace = serde_json::to_vec(
+        &serde_json::json!({"zh_op":"pty.open","workspace":fs::canonicalize(&dir).unwrap().join("elsewhere")}),
+    )
+    .unwrap();
     // A valid PTY grant does not authorize an unrelated helper operation.
     let initial = runtime.receipts_for(&identity);
     for wrong_input in [
         br#"{"zh_op":"file.delete"}"#.as_slice(),
         br#"{"zh_op":"pty.open","zh_op":"file.delete"}"#,
+        wrong_workspace.as_slice(),
     ] {
         assert!(
             runtime
@@ -125,7 +133,7 @@ fn readiness_then_owned_exit() {
                 input,
             )
         };
-        let input = br#"{"zh_op":"pty.open"}"#;
+        let input = input_json.as_slice();
         let ready = invoke(&mut runtime, input).unwrap();
         assert!(ready.task_id > previous);
         previous = ready.task_id;
@@ -236,7 +244,7 @@ fn readiness_then_owned_exit() {
             OPERATION,
             Some(MODULE),
             key,
-            br#"{"zh_op":"pty.open"}"#,
+            input_json.as_slice(),
         )
         .unwrap()
     };
@@ -282,7 +290,7 @@ fn readiness_then_owned_exit() {
                 OPERATION,
                 Some(MODULE),
                 22,
-                br#"{"zh_op":"pty.open"}"#
+                input_json.as_slice()
             )
             .is_err()
     );

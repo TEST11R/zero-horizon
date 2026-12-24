@@ -367,3 +367,19 @@ authority path. The historical signed owned-process exit remains explicitly
 `descendants_unconfirmed`: a same-UID wrapper's ordinary successful exit is
 not an independently qualified containment attestation. Terminal lease recovery
 and live authenticated browser qualification remain gated.
+
+### Trusted Terminal workspace root
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The installed Terminal helper's authorized route now requires its workspace
+argument to match the runtime-owned workspace root exactly. The default is
+`<runtime data-dir>/workspaces/default` (under the resolved data directory),
+matching the normal installer and Terminal launcher. An operator using a
+custom Terminal launcher workspace must also configure the same absolute root
+on the Mini Horizon runtime using `--terminal-workspace PATH` at startup.
+Root `/`, relative paths, parent traversal and mismatched or duplicate
+workspace fields fail closed before launch. No ZHIP caller can change this
+configuration. The helper continues opening directories without following
+links; the check is a local routing fence, not independent host UID isolation,
+full PTY confinement or authority to access arbitrary server files.

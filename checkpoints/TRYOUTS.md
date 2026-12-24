@@ -970,3 +970,11 @@ A test execution and a security result are different claims. A missing prerequis
 - `cargo test --release --locked --offline --test owned_exit -- --nocapture --test-threads=1`: 3 passed. After the real 20-cycle fixture and durable restart, a connected Unix socket pair exercised the actual `IpcServer::serve_once`, Ed25519 client handshake, framed `observe_owned_exit`, exact persisted signature verification against the independently expected fixture authority key, anonymous/cross-app/unknown task refusal. No TCP or Unix listener was opened by this fixture. Final apparent/allocated snapshot (7,330, 8,192) to (142,020, 143,360).
 - This is local framed IPC evidence, not a normal live service listener, independent installed signer custody, descendant containment, Terminal lease release or browser E2E. No live or production changes.
 
+## Terminal helper workspace root admission (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base `0bef06aa3e3750b68854130b0c51ffd8670a4eb0`; local Linux sandbox with Rust/Cargo 1.89.0. No live changes. Runtime now checks the exact configured workspace independently of the request; no new caller path authority. Default matches the installer; trusted custom root is an explicit runtime startup option.
+- First focused run denied fixture's noncanonical `../` temporary path as intended; corrected the fixture to use its canonical allocated directory, not the runtime rule. Final focused test passed including exact path positive, unrelated workspace, duplicate/mismatched op, and zero reservations on refusal; real worker 20 cycles, local signed framed observation and gated descendant tests. This is not a native browser or independently isolated filesystem/PTY authorization claim.
+
+- Final `cargo test --release --locked --offline --test owned_exit -- --nocapture --test-threads=1`: 3 passed; `--lib`: 12 passed; `cargo build --release --locked --offline`: PASS. Git whitespace check PASS. Custom startup option compiled, live listener not started.
