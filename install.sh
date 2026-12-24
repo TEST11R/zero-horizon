@@ -11,6 +11,7 @@
 # a CP167 broker socket is reachable, otherwise Host OS mode reported as NOT
 # fully Zero-activated. Socket reachability is not live Zero OS kernel
 # qualification.
+# AI work, NOT RELEASE, not independently reviewed by a human specialist.
 set -euo pipefail
 
 PREFIX=/usr/local
@@ -171,16 +172,32 @@ fi
 log "Using source: $REPO_DIR"
 
 # 2. Rust toolchain.
-for d in /opt/sentinelx-cloud-core/.cargo/bin "$HOME/.cargo/bin"; do
-  if [ -d "$d" ]; then case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac; fi
-done
+# Respect explicit homes. Resolve a rustup proxy by its installation
+# directory (following the cargo symlink would lose that information).
+if [ -n "${CARGO_HOME:-}" ]; then
+  PATH="$CARGO_HOME/bin:$PATH"
+elif [ -x "$HOME/.cargo/bin/cargo" ]; then
+  PATH="$HOME/.cargo/bin:$PATH"
+elif ! command -v cargo >/dev/null && [ -x /opt/sentinelx-cloud-core/.cargo/bin/cargo ]; then
+  PATH="/opt/sentinelx-cloud-core/.cargo/bin:$PATH"
+fi
 export PATH
+if command -v rustup >/dev/null; then
+  rust_bin=$(dirname "$(command -v rustup)")
+  if [[ "$rust_bin" == */.cargo/bin ]]; then
+    export CARGO_HOME="${CARGO_HOME:-${rust_bin%/bin}}"
+    sibling="${rust_bin%/.cargo/bin}/.rustup"
+    if [ -d "$sibling/toolchains" ]; then
+      export RUSTUP_HOME="${RUSTUP_HOME:-$sibling}"
+    fi
+  fi
+fi
 if ! command -v cargo >/dev/null 2>&1; then
   log "cargo not found; installing the Rust toolchain via rustup"
   command -v curl >/dev/null 2>&1 || die "curl is required to install Rust"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain 1.85.0
-  PATH="$HOME/.cargo/bin:$PATH"
+  PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
   export PATH
 fi
 command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup install"
@@ -188,7 +205,12 @@ if command -v rustup >/dev/null 2>&1; then
   rustup toolchain install 1.85.0 --profile minimal >/dev/null
   rustup toolchain install 1.89.0 --profile minimal >/dev/null
 fi
-log "Using $(cargo --version)"
+if command -v rustup >/dev/null 2>&1; then
+  rustup run 1.85.0 cargo --version
+  rustup run 1.89.0 cargo --version
+else
+  cargo --version
+fi
 
 # 3. Build.
 MH="$REPO_DIR/components/mini-horizon"
@@ -440,10 +462,15 @@ EOF
   fi
   if [ -d "$PREFIX/share/zero-horizon/apps/terminal-v4" ] && [ -S "$RUN_DIR/mini-horizon.sock" ]; then
     log "Enrolling built-in Terminal V4 app client into Zero Horizon..."
-    if ZERO_HORIZON_CONFIG="$CONFIG" as_root "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" >/dev/null 2>&1; then
-      log "Enrolled Terminal V4 (arcum.terminal.v4) into Zero Horizon"
+    # The app seed must be readable by the service on the very first start.
+    enroll_as=()
+    if [ "$(id -u)" -eq 0 ]; then
+      enroll_as=(runuser -u "$RUN_USER" --)
+    fi
+    if "${enroll_as[@]}" env ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" --ensure-enrolled >/dev/null 2>&1; then
+      log "Verified enrollment of Terminal V4 (arcum.terminal.v4) into Zero Horizon"
     else
-      log "WARNING: Terminal V4 auto-enrollment returned non-zero; retry with: zero-horizon app install $PREFIX/share/zero-horizon/apps/terminal-v4"
+      die "Terminal V4 enrollment or identity verification failed. Inspect runtime state before retrying."
     fi
   fi
   tmp_t4=$(mktemp)

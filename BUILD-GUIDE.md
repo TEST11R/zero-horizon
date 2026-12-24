@@ -260,3 +260,27 @@ Use [the Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHIT
 - Do not weaken kernel checks, skip failed tests, downgrade security modes silently or misreport an inconclusive test as PASS.
 - Do not install services, deploy, change production data, merge to `main`, or publish a release from this guide.
 - Never overwrite another builder's work or force-push.
+
+### Terminal V4 installer reruns
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+Set CARGO_HOME and RUSTUP_HOME explicitly for nonstandard Rust locations.
+The installer also recognizes an existing .cargo/bin/rustup on PATH and
+its sibling .rustup/toolchains. Both pinned cargo versions are invoked
+through rustup when available. A standalone compatible Cargo remains supported.
+
+The launcher prefers the existing internal loopback pair 18792/18793 on
+fresh hosts and can use 18790/18791 when free. Existing bridge.json and
+admin.json binds and service drop-ins must agree. Conflicts fail closed.
+Linux /proc visibility for the service's own listener descriptors is required.
+The public TLS ports remain 39444 and 39445.
+
+The built-in Terminal app install uses --ensure-enrolled. Existing seeds
+require authenticated ZHIP and an exact match of the app's registered action
+IDs, publisher, tenant, capabilities and modules. This leaves grants and MCP
+settings unchanged. A partial installation needs review before retrying.
+The check verifies registration only, not execution or grant validity.
+
+Run python3 -B integration/test_terminal_install.py for disposable launcher
+and installer checks. Live service and authenticated browser tests are separate.
