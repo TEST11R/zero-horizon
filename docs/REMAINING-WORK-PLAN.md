@@ -1,8 +1,8 @@
 # Zero Horizon — Remaining Production Work and Acceptance Gates
 
-## Current verified software checkpoint — 2026-12-23
+## Current verified software checkpoint — 2026-12-23/24
 
-The integrated Zero Horizon branch is at CP160. CP130–CP145 establish
+The integrated Zero Horizon branch is at CP167 (kernel-first measured supervisor plus bounded workload dispatch). CP130–CP145 establish
 signed recovery capabilities, secret-memory custody, fork-child secret
 unmapping, authority anti-replay, lease lifecycle invalidation and
 recovery-journal tamper refusal. CP146 cross-builds the complete Zero Core
@@ -33,8 +33,7 @@ pidfd verifier for the workload TASK_STORAGE record created by the kernel
 task_alloc/fork-publication hooks. It cross-checks the exact workload
 inventory and (PID, kernel start_time) identity, rejects absent/dead/stale/
 wrong-policy/supervisor targets and rechecks the records before returning;
-three disposable AArch64 QEMU Guardian modes pass. CP159 does not yet wire
-the production launcher into the kernel-first admission sequence. CP160 adds
+three disposable AArch64 QEMU Guardian modes pass. At CP159, the production launcher sequence was still open; CP161–CP166 subsequently add and validate the broker-to-dedicated-supervisor kernel-first bridge. CP160 adds
 a separate measured-source API: it opens the original FS-verity SHA-256 file
 read-only, compares an expected digest and executes the same FD with no
 unmeasured fallback. A temporary ext4 -O verity fixture passes the positive
@@ -42,12 +41,7 @@ path and the suite reaches 21/21 with ten full repeats. Wrong digest and
 unmeasured files fail before fork. However, the positive fixture's digest was
 read directly rather than taken from an owner-signed manifest; the production
 caller still has to validate the owner signature and enroll the exact
-device/inode/digest in Zero Core's BPF measured-exec map before ARM. CP160 also
-does not change the prototype's pre-arm callback ordering to Zero's
-kernel-first supervisor/Guardian/child sequence. These remain prototype-only:
-/tmp is shared scratch, /proc/self EXECUTE is a memfd compatibility exception
-for the sealed mode, UDP/device/full-host policy is not proven, and userspace
-gate/callback coordination is not kernel-owned admission. See
+device/inode/digest in Zero Core's BPF measured-exec map before ARM. CP160 by itself did not change the prototype's pre-arm callback ordering; CP161–CP166 subsequently add the Zero Core owner-thread/pidfd adapter and separate measured-supervisor sequence. The generic lifecycle APIs CP151–CP160 remain a separate prototype: /tmp is shared scratch, /proc/self EXECUTE is a memfd compatibility exception for the sealed mode, UDP/device/full-host policy is not proven, and that legacy userspace gate/callback mode is not kernel-owned admission. See
 `docs/CP147-TASK-KILL-TASK-STORAGE-ENFORCEMENT.md`,
 `docs/CP148-UNTRACKED-TASK-SIGNAL-POSITIVE-CONTROL.md`,
 `docs/CP149-SAME-TGID-SIBLING-THREAD-SELF-SIGNAL.md`,
@@ -61,6 +55,8 @@ gate/callback coordination is not kernel-owned admission. See
 `docs/CP158-GATE-MAPPING-REMOVAL.md`,
 `docs/CP159-ZERO-KERNEL-ADMISSION-INTEGRATION-GAP.md`,
 `docs/CP160-FSVERITY-DIRECT-EXEC.md`,
+`docs/CP161-CP166-KERNEL-FIRST-LAUNCH-INTEGRATION.md`,
+`docs/CP167-SUPERVISOR-WORKLOAD-DISPATCH.md`,
 `docs/X86-64-QEMU-RUNTIME-QUALIFICATION.md`,
 `zero-core/docs/CP130-LEASE-PROOF-CAPABILITY.md`, and the CP130–CP160
 evidence bundles.
@@ -69,16 +65,49 @@ CP146–CP149 add x86-64 guest-emulation coverage, not native x86 hardware
 sign-off. CP150–CP154 and CP156–CP160 cross-compile x86 test binaries but do not execute
 them on native x86. CP151–CP160 are userspace prototype policies, not
 kernel-owned group admission or full sandboxing. CP156's sealed memfd snapshot prevents post-copy byte mutation but does not
-authenticate the source. CP160 adds an FS-verity-measured direct-source exec
-variant with a positive ext4 runtime test, but the test digest is not signed;
-owner-manifest signature verification, Zero Core allow-map enrollment and
-the kernel-first launch order still need production integration. CP157's
+authenticate the source. CP160 adds an FS-verity-measured direct-source exec variant with a positive ext4 runtime test; its standalone prototype test digest is not signed. CP161–CP166 add a distinct production-broker QEMU path that verifies an owner-signed two-entry FS-verity manifest, enrolls those exact images in the frozen Zero Core map and runs the dedicated measured supervisor in the kernel-first order. CP167 adds bounded measured workload dispatch and owner-mediated pidfd stop, validated on disposable AArch64 QEMU in standard and supervisor-first manifest orders. CP157's
 Landlock scope is host-specific and does not provide a private per-app root,
 UDP restriction or complete device/network policy. CP158 removes the gate
 map only after release; it does not change the userspace nature of the commit
 protocol or provide kernel-owned admission. These remain scoped
 software checkpoints, not a production release gate. ZH-013, ZH-015 and
 overall Zero Horizon remain PARTIAL.
+
+## CP161–CP166 update — kernel-first supervisor bridge
+
+CP161–CP166 close the previously open owner-thread/pidfd integration slice.
+The kernel-admitted launcher now obtains post-ARM workload pidfds atomically
+with `clone3(CLONE_PIDFD)`, revalidates the supervisor before each fork and
+admits a child only after its pidfd-backed WORKLOAD record is verified.
+Zero Core now has read-only owner-thread verifiers for the supervisor lease,
+workload TASK_STORAGE/inventory and exact frozen FS-verity executable
+identity. A bounded private pidfd RPC transports those requests to the
+original seal-owner thread without exporting BPF map FDs or broker secrets.
+
+The production broker now stages a separate measured supervisor, obtains an
+owner-signed lease for its exact PID/TID, and transfers only the measured
+executable FD, its pidfd and private RPC endpoint after ARM. The stub enters
+the enforcing AppArmor profile and installs Landlock before the syscall
+blindfold; the measured worker inherits both. The owner-manifest AArch64
+QEMU fixture validates authenticated PUT/GET/LOCK, same-channel denial after
+LOCK, data-key wipe and Guardian SIGKILL/reap of the separate supervisor.
+See `docs/CP161-CP166-KERNEL-FIRST-LAUNCH-INTEGRATION.md`.
+
+## CP167 update — bounded measured workload dispatch
+
+CP167 closes the supervisor SPAWN/STOP/QUERY gap. The broker maps actual app
+indexes from the owner-verified signed manifest, and the supervisor
+independently validates the sealed catalog and measured app path. Workloads
+launch through kernel-admitted groups; the original seal-owner thread
+revalidates pidfd receipts and alone sends TERM/KILL through RPC v3. Standard
+manifest ordering passes 3/3 QEMU runs; a supervisor-first manifest passes
+1/1, proving that the supervisor record is not assumed to be last.
+
+The remaining software integration is service composition and application
+acceptance: Mini Horizon V2 provider registration/readiness, Arcum Auth
+authorization/revocation, AMF/ANP route selection and Terminal V4 enrollment
+plus remote-operation pilot. AppArmor packaging must install the exact
+measured supervisor ix path for each deployed image.
 
 ## Remaining acceptance work (not documentation-only)
 
@@ -148,9 +177,9 @@ and reproducible. QEMU TCG/native unit tests alone cannot close this gate.
 
 ## Work ordering
 
-The next software-only work should be to finish the remaining broker
-capability-lifecycle audit and cross-path race/teardown tests, then run the
-actual Mini Horizon + Zero Core integration against canonical SSDB/Auth
-interfaces. In parallel, schedule the independent kernel/LSM/BPF review and
-reserve real hardware/provider test environments. Terminal V4 should remain
-the first end-to-end customer pilot after these dependencies are deployed.
+The next software-only work should be the live Mini Horizon V2 + Zero Core
+provider integration against canonical SSDB GRID, Arcum Auth and AMF/ANP
+interfaces, followed by the Terminal V4 pilot. In parallel, schedule the
+independent kernel/LSM/BPF review and reserve native hardware/provider test
+environments. Keep the broker capability-lifecycle audit and cross-path
+race/teardown tests in the release hardening queue.

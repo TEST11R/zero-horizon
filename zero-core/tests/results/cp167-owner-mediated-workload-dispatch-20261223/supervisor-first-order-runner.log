@@ -1,0 +1,8 @@
+make: Entering directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+make: 'bin/arcum-broker-test' is up to date.
+make: 'bin/arcum-owner-e2e-test' is up to date.
+make: Nothing to be done for 'broker-manifest-guest-tools'.
+make: Leaving directory '/data/gpt-zero/zero-horizon-cp087/zero-core'
+	not a dynamic executable
+	not a dynamic executable
+PASS production broker signed-manifest e2e run 1

@@ -28,6 +28,77 @@ static int init_pair(struct arcum_channel *o, struct arcum_channel *b) {
            arcum_channel_init(b, shared, transcript, sizeof transcript - 1, 1);
 }
 
+struct owner_control_test_context {
+    int network_peer_fd;
+    struct arcum_channel *sender;
+    int calls;
+};
+
+static int owner_control_test_service(int control_fd, void *opaque) {
+    struct owner_control_test_context *context = opaque;
+    char command = 0;
+    ssize_t n;
+    if (!context || !context->sender || context->network_peer_fd < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    do { n = recv(control_fd, &command, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || command != 'R') {
+        errno = EPROTO;
+        return -1;
+    }
+    context->calls++;
+    static const uint8_t message[] = "owner-rpc-serviced";
+    return arcum_channel_socket_send(context->network_peer_fd,
+                                     context->sender,
+                                     message, sizeof message - 1u);
+}
+
+static int test_owner_control_multiplex(void) {
+    int network[2] = {-1, -1};
+    int control[2] = {-1, -1};
+    int primary_pipe[2] = {-1, -1};
+    int standby_pipe[2] = {-1, -1};
+    struct arcum_channel owner, broker;
+    uint8_t plain[128];
+    size_t written = 0;
+    struct owner_control_test_context context;
+
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, network) == 0,
+          "owner-control network socketpair");
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, control) == 0,
+          "owner-control RPC socketpair");
+    CHECK(pipe(primary_pipe) == 0 && pipe(standby_pipe) == 0,
+          "owner-control Guardian watch descriptors");
+    CHECK(init_pair(&owner, &broker) == 0,
+          "owner-control encrypted channel init");
+    memset(&context, 0, sizeof context);
+    context.network_peer_fd = network[0];
+    context.sender = &owner;
+
+    CHECK(send(control[0], "R", 1, MSG_NOSIGNAL) == 1,
+          "queue one owner-control request");
+    CHECK(arcum_channel_socket_recv_until_guardians_control(
+              network[1], &broker, plain, sizeof plain, &written,
+              deadline_after_ms(1000),
+              &primary_pipe[0], &standby_pipe[0],
+              control[1], owner_control_test_service, &context) == 0,
+          "control callback serviced without starving encrypted receive");
+    CHECK(context.calls == 1 &&
+          written == sizeof "owner-rpc-serviced" - 1u &&
+          memcmp(plain, "owner-rpc-serviced", written) == 0,
+          "owner-control callback ran once and encrypted stream resumed");
+    arcum_channel_clear(&owner);
+    arcum_channel_clear(&broker);
+    close(network[0]); close(network[1]);
+    close(control[0]); close(control[1]);
+    close(primary_pipe[0]); close(primary_pipe[1]);
+    close(standby_pipe[0]); close(standby_pipe[1]);
+    puts("PASS Guardian-aware encrypted receive services one owner-control RPC on the same thread before resuming network frame receive");
+    return 0;
+}
+
 int main(void) {
     int fds[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair");
@@ -238,6 +309,8 @@ int main(void) {
     arcum_channel_clear(&owner);
     close(fds[0]); close(fds[1]);
 
+    CHECK(test_owner_control_multiplex() == 0,
+          "owner-control multiplex regression");
     puts("PASS authenticated AF_UNIX transport: two-way, absolute send/receive deadlines, idle/partial slow-trickle expiry, backpressure, truncated, oversized and tampered");
     return 0;
 }

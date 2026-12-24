@@ -78,31 +78,53 @@ Disposable guest:
 Evidence:
 `zero-core/tests/results/cp159-workload-record-verifier-20261223/`.
 
-## Still open — production launcher integration
+## CP161–CP166 — production-sequencing bridge validated in disposable QEMU
 
-CP159 completes the read-only verification API and its current guest
-regression, not the entire production launch adapter.
+The sequencing gap identified in CP159 is now closed for the broker-to-
+dedicated-supervisor boundary:
 
-The separate production sequencing work remains:
+1. the owner-signed FS-verity manifest is enrolled before task admission;
+2. the broker stages and protects a separate supervisor PID/TID;
+3. the remote owner signs a lease for that exact PID/TID and generation;
+4. Guardians are registered and Zero is armed;
+5. the measured executable FD, supervisor pidfd and private owner-RPC
+   endpoint are transferred after ARM, without BPF map FDs or broker secrets;
+6. the stub enters enforcing AppArmor and installs Landlock before the
+   syscall blindfold; its measured worker inherits both;
+7. the owner-thread adapter verifies the supervisor and each kernel-created
+   workload pidfd, and binds workload executable identity to the frozen
+   FS-verity allow map; and
+8. authenticated LOCK is verified to wipe the data key and trigger Guardian
+   SIGKILL/reaping of the separate supervisor.
 
-1. enroll the owner-signed FS-verity executable manifest before task admission;
-2. pre-enroll and authorize the intended supervisor using its signed lease;
-3. complete Guardian registration and BPF ARM;
-4. let that authorized supervisor fork the workload;
-5. call this verifier on the resulting workload pidfd—never reseed it; and
-6. release the higher-level application gate only after verification succeeds.
+The lifecycle launcher obtains post-ARM workload pidfds through
+`clone3(CLONE_PIDFD)`; it does not call the intentionally blocked
+`pidfd_open()` syscall. The owner-control RPC is serviced on the original
+seal-owner thread, inside the Guardian-aware encrypted receive path.
 
-The current isolated userspace lifecycle prototype still creates held
-children before its enroll/arm callbacks, so it must not be wired directly
-to this kernel-first flow.
+Evidence and limits are recorded in
+`docs/CP161-CP166-KERNEL-FIRST-LAUNCH-INTEGRATION.md`. This validates the
+broker/supervisor bridge on disposable AArch64 QEMU; it is not native
+hardware qualification or a live production deployment.
 
-CP156's anonymous sealed MFD_EXEC image protects post-copy bytes but is not
-an FS-verity SHA-256 manifest measurement. Production must execute the
-already-open read-only FS-verity-measured source descriptor or implement a
-separately reviewed kernel measurement contract. No unmeasured fallback is
-permitted. The tested ext4 filesystem on era returned EOPNOTSUPP for
-FS-verity enablement, so this runtime gate needs an appropriately provisioned
-guest filesystem/image.
+## Still open — application dispatch and release integration
+
+1. The supervisor retains a kernel-admitted group, but its public
+   SPAWN/STOP/QUERY command protocol and end-to-end measured workload
+   dispatcher are not yet implemented. It must validate signed app-manifest
+   entries, launch the exact measured source, verify the returned pidfd
+   through the owner thread and release the app gate only after success.
+2. Integrate Mini Horizon V2 provider registration/assignment and Arcum Auth
+   authorization with this dispatch path; complete AMF/ANP routing and the
+   Terminal V4 pilot.
+3. Package the exact AppArmor inherit-exec rule for each deployed measured
+   supervisor executable path and re-run the confinement acceptance checks.
+4. Complete native KVM/Firecracker/jailer/TPM, power-loss/provider rollback,
+   independent security review and signed release/upgrade/backup operations.
+
+CP156's anonymous sealed MFD_EXEC image remains a distinct prototype feature;
+it is not an FS-verity manifest measurement and must not be substituted for
+the signed measured-source path. No unmeasured fallback is permitted.
 
 Native KVM/Firecracker/TPM, physical power-loss/provider rollback,
 independent security review, live SSDB GRID/Arcum Auth/AMF integration,

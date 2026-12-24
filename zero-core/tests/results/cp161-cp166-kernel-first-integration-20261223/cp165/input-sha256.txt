@@ -1,0 +1,15 @@
+c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  /tmp/cp159-vmlinuz-7.0.0-1017-oracle
+d7d4dfb5706d7572fa9d713a9c04bfd558f7e208055e9b65dc7918e27f79fd6f  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/arcum-measured-exec-guest
+5c4f8462044d008a1868138b04022b8073e7d6e57c7ccafdb8da2729b4042770  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/exec-verity-target
+7d7879d3bb33f28e956cf8eba694534a920ed6018effd81a28c84537b5da8002  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-1/verity.ext4
+30c5372b011d285bce8a7e5149b50c150b65f31674b650aab0d6d79335a8a616  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-1/initramfs.cpio.gz
+182f9700c2134bea26e4c89602dfe65f68f67a42338b5ffa62af979e9ac21524  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-1/serial.log
+cc4a47ac20793700b994b42d16627f2222c3e883559a810f3963c815884132aa  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-1/serial.log.gz
+10703486b135c58565c583613a3d4429e1b2e74221b0668fb1822a6932d628e4  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-2/verity.ext4
+5b04fd320b25c7b3b3eb52e11437f612e1a04cb0c5424575cc850b1fe5205440  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-2/initramfs.cpio.gz
+86598742466e7f2f3a42e8f8e3ec62d766cd8bb8cea86c0d0f9ed015d0aabfe3  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-2/serial.log
+c1344fa8139d92c9405890db524a20717dfa491016e54b9cd3872c53ac343938  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-2/serial.log.gz
+e96854dbc41fd655175df3da90f5eeeb9e88803238c9e8ff064e29e6f2fbfa4e  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-3/verity.ext4
+716c822bcf3f8eda0932c1b0a563ea04f77e8e0dc835579f5fefa18a22eea0ab  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-3/initramfs.cpio.gz
+5ddbeadcc3c366c18ea1c1ff80758923fc60ca59c22c0c3e6f2057b8a48f2f10  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-3/serial.log
+f8806d094b4c3565c8e76e5a1062d0177dc4ff680ab7c7f8babf6cad39b5854e  /tmp/cp165-real-bpf-owner-adapter-20261223-final/run-3/serial.log.gz

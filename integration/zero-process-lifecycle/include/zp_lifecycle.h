@@ -41,6 +41,11 @@ enum zp_gate_state {
     ZP_GATE_ABORTED = 2
 };
 
+enum zp_identity_source {
+    ZP_IDENTITY_SOURCE_PROCFS = 0,
+    ZP_IDENTITY_SOURCE_KERNEL_PIDFD = 1
+};
+
 struct zp_gate_page {
     _Atomic uint32_t state;
 };
@@ -56,6 +61,7 @@ struct zp_process_ref {
     int64_t exec_mtime_ns;
     uint8_t exec_sha256[32];
     uint32_t exec_integrity;
+    uint32_t identity_source;
     uint32_t slot;
     pid_t pid;
     enum zp_member_role role;
@@ -70,6 +76,19 @@ struct zp_member {
     enum zp_member_state state;
 };
 
+typedef int (*zp_enroll_fn)(const struct zp_process_ref *, void *);
+typedef int (*zp_arm_fn)(uint64_t, size_t, void *);
+/* Called before a kernel-admitted group is initialized. Must verify that the
+ * current caller is the authorized, armed supervisor for this generation. */
+typedef int (*zp_kernel_supervisor_verify_fn)(uint64_t generation, void *);
+/* Called by pidfd after each fork and again before release. Must validate the
+ * kernel-created WORKLOAD TASK_STORAGE/inventory record read-only. */
+typedef int (*zp_kernel_workload_verify_fn)(
+    int pidfd, const struct zp_process_ref *ref, void *context);
+typedef int (*zp_kernel_workload_signal_fn)(
+    int pidfd, const struct zp_process_ref *ref, int signal_number,
+    void *context);
+
 struct zp_group {
     uint64_t generation;
     pid_t owner_pid;
@@ -79,13 +98,32 @@ struct zp_group {
     size_t gate_size;
     struct zp_gate_page *gate;
     struct zp_member members[ZP_GROUP_MAX_MEMBERS];
+    int kernel_admitted;
+    zp_kernel_supervisor_verify_fn verify_kernel_supervisor;
+    zp_kernel_workload_verify_fn verify_kernel_workload;
+    zp_kernel_workload_signal_fn signal_kernel_workload;
+    void *kernel_admission_context;
 };
-
-typedef int (*zp_enroll_fn)(const struct zp_process_ref *, void *);
-typedef int (*zp_arm_fn)(uint64_t, size_t, void *);
 
 /* Creates a sealed-size shared gate page inherited by spawned children. */
 int zp_group_init(struct zp_group *group, uint64_t generation);
+
+/*
+ * Kernel-first mode. The caller must already be the authorized supervisor
+ * and Zero Core/Guardian enforcement must already be armed. The supervisor
+ * callback is checked before the group is created and again before release.
+ * Only the measured FS-verity spawn API is permitted. Each forked child is
+ * checked through its pidfd using a read-only verifier before being admitted
+ * to this userspace group. TERM/KILL are routed through an owner-thread signal
+ * callback because the supervisor is deliberately denied direct task signals.
+ * No enroll or arm callbacks are run in this mode.
+ */
+int zp_group_init_kernel_admitted(
+    struct zp_group *group, uint64_t generation,
+    zp_kernel_supervisor_verify_fn verify_supervisor,
+    zp_kernel_workload_verify_fn verify_workload,
+    zp_kernel_workload_signal_fn signal_workload,
+    void *context);
 
 /*
  * Snapshot a validated ELF executable into a sealed executable memfd and
@@ -148,9 +186,13 @@ int zp_group_spawn_measured_exec_held(
                              enum zp_member_role role,
                              struct zp_process_ref *out_ref);
 
-/* Enroll every held member, then invoke exactly one group-arm callback. */
+/* Prototype mode: enroll every held member, then invoke one group-arm callback. */
 int zp_group_freeze(struct zp_group *group, zp_enroll_fn enroll_fn,
                     zp_arm_fn arm_fn, void *context);
+
+/* Kernel-first mode: revalidate the armed supervisor and all kernel-created
+ * workload records, then freeze without re-enrolling or re-arming. */
+int zp_group_freeze_kernel_admitted(struct zp_group *group);
 
 /*
  * Atomically publish RELEASED to the shared gate, wake every held child,
