@@ -284,3 +284,25 @@ The check verifies registration only, not execution or grant validity.
 
 Run python3 -B integration/test_terminal_install.py for disposable launcher
 and installer checks. Live service and authenticated browser tests are separate.
+
+### HostFacts on newly provisioned Terminal V4 servers
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+Fresh local server bindings pair the existing resource-scoped InventoryRead
+grant with a fourth execution policy. The four-policy profile requires
+FilesRead, FilesWrite, TerminalOpen and InventoryRead, with HostFacts as
+the only supported inventory tool. The registry rechecks this constraint
+at dispatch resolution. All membership, ceiling, device, grant, mode and
+lease checks still apply. Candidate is a discovery status only.
+
+From apps/arcum-terminal-v4, run the following local checks.
+
+    cargo test --release --locked --offline -p arcum-store --lib host_facts
+    cargo test --release --locked --offline -p arcum-zh-host --bin arcum-zh-host host_facts
+
+Existing three-policy bindings are preserved on restart. Updating them
+requires an authorized revision-checked binding change with current scope.
+Do not delete or recreate state to force provisioning. The local test uses
+the integrated libssdb adapter and synthetic observations. Signed-in
+execution and a Zero Workload receipt must be checked separately.

@@ -33,6 +33,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const HOST_FACTS_GRANT: Uuid = Uuid::from_u128(0x5555_5555_5555_4555_8555_5555_5555_5555);
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HostIds {
     pub ship: Uuid,
@@ -400,6 +402,7 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
                     policy_for(ids.ship, ids.resource, Capability::FilesRead, ctx.policy_revision()),
                     policy_for(ids.ship, ids.resource, Capability::FilesWrite, ctx.policy_revision()),
                     policy_for(ids.ship, ids.resource, Capability::TerminalOpen, ctx.policy_revision()),
+                    policy_for(ids.ship, ids.resource, Capability::InventoryRead, ctx.policy_revision()),
                 ],
             },
             None,
@@ -413,7 +416,7 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         (ids.files_read_grant, Capability::FilesRead),
         (ids.files_write_grant, Capability::FilesWrite),
         (ids.terminal_grant, Capability::TerminalOpen),
-        (Uuid::from_u128(0x5555_5555_5555_4555_8555_5555_5555_5555), Capability::InventoryRead),
+        (HOST_FACTS_GRANT, Capability::InventoryRead),
     ] {
         let manager = GrantManager {
             id: Uuid::new_v4(),
@@ -545,4 +548,127 @@ pub fn load_keys(state: &Path) -> Result<HostKeys, String> {
         dispatch: load_or_create_key(&state.join("dispatch.seed")).map_err(|e| e.to_string())?,
         admin: load_or_create_key(&state.join("admin.seed")).map_err(|e| e.to_string())?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    // AI work, NOT RELEASE, not independently reviewed by a human specialist.
+    use super::*;
+    use arcum_store::ship_authority::workspace::Availability;
+
+    struct Lab(std::path::PathBuf);
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn host_facts_requires_current_scoped_policy() {
+        let path = std::env::temp_dir().join(format!("zh-host-facts-{}", Uuid::new_v4()));
+        fs::create_dir(&path).unwrap();
+        let lab = Lab(path);
+        let init = || {
+            provision(
+                &lab.0,
+                "https://127.0.0.1:39444",
+                "https://127.0.0.1:39445",
+                "127.0.0.1:18792",
+                "127.0.0.1:18793",
+            )
+            .unwrap()
+        };
+        let ids = init();
+        assert_eq!(init().resource, ids.resource);
+        let bridge: serde_json::Value =
+            serde_json::from_slice(&fs::read(lab.0.join("bridge.json")).unwrap()).unwrap();
+        let route: RackRoute = serde_json::from_value(bridge["route"].clone()).unwrap();
+        let registry = RouteRegistry::validate(vec![route]).unwrap();
+        let runtime = ShipRuntimeRegistry::open(
+            &registry,
+            route.scope,
+            Path::new(bridge["connection"].as_str().unwrap()),
+        )
+        .unwrap();
+        let tools: Vec<ReadTool> = serde_json::from_value(bridge["tools"].clone()).unwrap();
+        let issuers: Vec<Issuer> = serde_json::from_value(bridge["issuers"].clone()).unwrap();
+        let cat = arcum_store::ship_authority::runtime_registry::Catalog {
+            types: &serde_json::from_value(bridge["types"].clone()).unwrap(),
+            relations: &Default::default(),
+            tools: &tools,
+            issuers: &issuers,
+        };
+        let view = runtime
+            .workspace_for_member(ids.master, &cat, HOST_FACTS_GRANT, ids.resource, now())
+            .unwrap();
+        let facts = view
+            .tools
+            .iter()
+            .find(|t| t.operation == OperationKind::HostFacts)
+            .unwrap();
+        assert!(
+            matches!(facts.availability, Availability::Candidate),
+            "{:?}",
+            facts.availability
+        );
+        assert_eq!(facts.capability, Capability::InventoryRead);
+        assert_eq!(facts.grants, vec![HOST_FACTS_GRANT]);
+        use arcum_store::ship_authority::runtime_registry::{
+            observation_bytes, HostObservation, ReadQuery,
+        };
+        let at = now();
+        let observation = HostObservation {
+            id: Uuid::new_v4(),
+            ship: ids.ship,
+            resource: ids.resource,
+            connector: ids.connector,
+            generation: ids.generation,
+            host_identity: [0x5a; 32],
+            observed_at: at,
+            expires: at + 90,
+        };
+        let sig = load_keys(&lab.0)
+            .unwrap()
+            .device
+            .sign(&observation_bytes(&observation))
+            .to_bytes();
+        let mut query = ReadQuery {
+            resource: ids.resource,
+            tool: facts.id,
+            grant: HOST_FACTS_GRANT,
+            job: Uuid::new_v4(),
+            operation: &arcum_domain::typed_read::ReadRequest::HostFacts,
+            observation: &observation,
+            observation_signature: &sig,
+            independent_host_identity: [0x5a; 32],
+            allocation: None,
+            now: at,
+        };
+        let ctx = runtime.select_member(ids.master).unwrap();
+        let resolved = runtime.resolve_read(&ctx, &cat, &query).unwrap();
+        assert!(resolved.prepare_member(&ctx).is_ok());
+        // A later catalog change must not extend the fourth slot to metrics.
+        let mut expanded = tools.clone();
+        let mut metrics = tools.iter().find(|t| t.id == facts.id).unwrap().clone();
+        metrics.id = Uuid::new_v4();
+        metrics.kind = OperationKind::ServerMetrics;
+        expanded.push(metrics);
+        let wider = arcum_store::ship_authority::runtime_registry::Catalog {
+            tools: &expanded,
+            ..cat
+        };
+        assert!(runtime.resolve_read(&ctx, &wider, &query).is_err());
+        query.independent_host_identity = [0x33; 32];
+        assert!(runtime.resolve_read(&ctx, &cat, &query).is_err());
+        assert!(view
+            .tools
+            .iter()
+            .all(|tool| matches!(tool.availability, Availability::Candidate)));
+        assert!(runtime
+            .workspace_for_member(ids.master, &cat, ids.terminal_grant, ids.resource, now())
+            .is_err());
+        assert!(runtime
+            .workspace_for_member(Uuid::new_v4(), &cat, HOST_FACTS_GRANT, ids.resource, now())
+            .is_err());
+    }
 }

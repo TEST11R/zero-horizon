@@ -84,6 +84,30 @@ pub struct RuntimeBinding {
     pub policies: Vec<ExecutionPolicy>,
     pub active: bool,
 }
+// Only the server HostFacts profile may exceed the historical three-policy
+// limit. All normal grant, issuer, generation, policy and ceiling checks still apply.
+fn policy_count_allowed(
+    policies: &[ExecutionPolicy],
+    resource_type: &ResourceType,
+    tools: &[ReadTool],
+) -> bool {
+    if policies.len() <= 3 {
+        return true;
+    }
+    use Capability::{FilesRead, FilesWrite, InventoryRead, TerminalOpen};
+    if policies.len() != 4
+        || resource_type.id != "server"
+        || ![FilesRead, FilesWrite, TerminalOpen, InventoryRead]
+            .iter()
+            .all(|cap| policies.iter().any(|p| p.capability == *cap))
+    {
+        return false;
+    }
+    let mut reads = tools.iter().filter(|t| t.supports(resource_type, InventoryRead));
+    matches!(reads.next(), Some(t) if t.kind == arcum_domain::typed_read::OperationKind::HostFacts)
+        && reads.next().is_none()
+}
+
 impl RuntimeBinding {
     fn row(&self) -> Result<Row, StoreError> {
         typed_row(
@@ -360,7 +384,7 @@ impl ShipRuntimeRegistry {
                 != 1
             || !catalog.issuers.contains(&binding.issuer)
             || binding.policies.is_empty()
-            || binding.policies.len() > 3
+            || !policy_count_allowed(&binding.policies, &r.value.record.resource_type, catalog.tools)
         {
             return Err(StoreError::Denied);
         }
@@ -698,6 +722,7 @@ impl ShipRuntimeRegistry {
             .ok_or(StoreError::Denied)?
             .value;
         if !r.active
+            || !policy_count_allowed(&b.policies, &r.record.resource_type, catalog.tools)
             || !b.active
             || b.resource_revision != r.record.revision
             || !catalog.issuers.contains(&b.issuer)
@@ -1206,3 +1231,59 @@ impl ResolvedRead {
 
 pub type OperationQuery<'a> = ReadQuery<'a>;
 pub type ResolvedOperation = ResolvedRead;
+
+#[cfg(test)]
+mod host_facts_policy_tests {
+    use super::*;
+    use arcum_domain::typed_read::OperationKind;
+
+    #[test]
+    fn fourth_slot_is_exclusive_to_the_host_facts_profile() {
+        use Capability::{FilesRead, FilesWrite, InventoryRead, TerminalOpen};
+        let server = ResourceType {
+            id: "server".into(),
+            version: 1,
+        };
+        let facts = ReadTool {
+            id: Uuid::new_v4(),
+            resource_type: server.clone(),
+            version: 1,
+            adapter: Uuid::new_v4(),
+            adapter_version: 1,
+            kind: OperationKind::HostFacts,
+            active: true,
+        };
+        let mut policies = [FilesRead, FilesWrite, TerminalOpen, InventoryRead]
+            .map(|capability| ExecutionPolicy {
+                ship: Uuid::new_v4(),
+                resource: Uuid::new_v4(),
+                capability,
+                revision: 1,
+                policy_revision: 1,
+                max_lease_seconds: 120,
+                concurrency_limit: 8,
+                maintenance_allowed: false,
+                active: true,
+            })
+            .to_vec();
+        let tools = std::slice::from_ref(&facts);
+        assert!(policy_count_allowed(&policies[..3], &server, &[]));
+        assert!(policy_count_allowed(&policies, &server, tools));
+        assert!(!policy_count_allowed(&policies, &server, &[]));
+        let mut extra = facts.clone();
+        extra.id = Uuid::new_v4();
+        extra.kind = OperationKind::ServerMetrics;
+        assert!(!policy_count_allowed(
+            &policies,
+            &server,
+            &[facts.clone(), extra]
+        ));
+        policies[3].capability = Capability::ServicesManage;
+        assert!(!policy_count_allowed(&policies, &server, tools));
+        policies[3].capability = FilesRead;
+        assert!(!policy_count_allowed(&policies, &server, tools));
+        policies.push(policies[0].clone());
+        policies[4].capability = InventoryRead;
+        assert!(!policy_count_allowed(&policies, &server, tools));
+    }
+}

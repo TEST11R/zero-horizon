@@ -5,6 +5,14 @@
   "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
   "pending": [
     {
+      "id": "ZH-HOST-FACTS",
+      "work": "Verify HostFacts on a signed-in Terminal with scoped InventoryRead and actual Zero Workload receipts",
+      "source_revision": "e389855ac2bfe8e9b25adb80a57ca8b2c3656f96 (candidate base)",
+      "command": ["cargo", "test", "--release", "--locked", "--offline", "-p", "arcum-zh-host", "--bin", "arcum-zh-host", "host_facts"],
+      "status": "pending",
+      "local_scope": "Local provisioning and workspace projection only. Existing installations and signed-in execution remain separate."
+    },
+    {
       "id": "T4-B01",
       "work": "workspace type check",
       "command": [
