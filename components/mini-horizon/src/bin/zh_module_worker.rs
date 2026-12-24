@@ -12,6 +12,7 @@ fn main() {
     let mut sleep_ms = 0u64;
     let mut crash = false;
     let mut terminal_op = None;
+    let mut host_reap = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--patch" => {
@@ -28,6 +29,7 @@ fn main() {
             }
             "--crash" => crash = true,
             "--terminal-op" => terminal_op = args.next(),
+            "--host-reap" => host_reap = true,
             _ => {}
         }
     }
@@ -53,11 +55,19 @@ fn main() {
         let Some(helper) = t4_helper() else {
             std::process::exit(1);
         };
+        // Adopt orphaned children within this wrapper's own process tree.
+        // A normal wrapper success must not precede their observed exits.
+        // This is Host OS lifecycle hygiene, not a containment attestation.
+        if host_reap && !enable_child_reaping() {
+            std::process::exit(1);
+        }
         let status = std::process::Command::new(helper)
             .current_dir(&cwd)
             .status();
+        // Zero-native execution keeps its pre-existing authority path.
+        let all_reaped = !host_reap || reap_adopted_children(Duration::from_secs(2));
         match status {
-            Ok(code) if code.success() => std::process::exit(0),
+            Ok(code) if code.success() && all_reaped => std::process::exit(0),
             _ => std::process::exit(1),
         }
     }
@@ -80,4 +90,45 @@ fn t4_helper() -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(target_os = "linux")]
+fn enable_child_reaping() -> bool {
+    use rustix::process::{child_subreaper, getpid, set_child_subreaper};
+    set_child_subreaper(Some(getpid())).is_ok() && child_subreaper().is_ok_and(|v| v.is_some())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enable_child_reaping() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn reap_adopted_children(timeout: Duration) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{WaitOptions, wait};
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match wait(WaitOptions::NOHANG) {
+            Ok(Some(_)) => {}
+            // ECHILD is kernel-observed absence of waitable children in this
+            // subreaper, rather than an application-supplied ready marker.
+            Err(Errno::CHILD) => return true,
+            Err(Errno::INTR) | Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reap_adopted_children(_timeout: Duration) -> bool {
+    false
 }

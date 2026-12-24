@@ -344,7 +344,56 @@ fn installed_helper_is_not_implicit_generic_worker() {
     );
     assert!(!run(&["--terminal-op", "file.read"]).success());
     assert!(!dir.join("helper-ran").exists());
-    assert!(run(&["--terminal-op", "pty.open"]).success());
+    assert!(run(&["--terminal-op", "pty.open", "--host-reap"]).success());
     assert_eq!(fs::read_to_string(dir.join("helper-ran")).unwrap(), "ran\n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminal_wrapper_waits_for_adopted_child_before_success() {
+    let dir = temp_dir("terminal-descendant-reap");
+    let worker = dir.join("zh-module-worker");
+    fs::copy(worker_path(), &worker).unwrap();
+    let helper = dir.join("zh-t4-worker");
+    // A normal orphaned child outlives the helper's successful direct exit.
+    // Its file marker is only the test oracle, not production exit evidence.
+    fs::write(&helper, b"#!/bin/sh\n(i=0; while [ ! -f release-child ] && [ \"$i\" -lt 100 ]; do /bin/sleep 0.01; i=$((i+1)); done; [ -f release-child ] && echo done > descendant-finished) &\necho $$ > parent-finished\nexit 0\n").unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(dir.join("input"), br#"{"zh_op":"pty.open"}"#).unwrap();
+    let mut child = std::process::Command::new(worker)
+        .args(["--terminal-op", "pty.open", "--host-reap"])
+        .current_dir(&dir)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !dir.join("parent-finished").is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "helper failed before test observation"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let helper_pid: u32 = fs::read_to_string(dir.join("parent-finished"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    while std::path::Path::new(&format!("/proc/{helper_pid}")).exists() {
+        assert!(Instant::now() < deadline, "helper was not reaped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let still_running = child.try_wait().unwrap().is_none();
+    // Always release our bounded fixture, including in a negative case.
+    fs::write(dir.join("release-child"), b"release").unwrap();
+    assert!(
+        still_running,
+        "wrapper exited while its adopted child was still gated"
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(dir.join("descendant-finished")).unwrap(),
+        "done\n"
+    );
     fs::remove_dir_all(dir).unwrap();
 }

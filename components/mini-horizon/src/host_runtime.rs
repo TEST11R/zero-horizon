@@ -953,6 +953,9 @@ impl HostRuntime {
         let mut args = vec!["--patch", patch_arg.as_str(), "--sleep-ms", "20"];
         if let Some(op) = terminal_op {
             args.extend(["--terminal-op", op]);
+            if self.mode == OperatingMode::HostOs {
+                args.push("--host-reap");
+            }
         }
         let spawned = self
             .workloads

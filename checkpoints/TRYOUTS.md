@@ -953,3 +953,12 @@ A test execution and a security result are different claims. A missing prerequis
 - `cargo test --release --locked --offline --test owned_exit`: 2 passed (real generic/helper route test and 20 real PTY-module worker cycles, denied wrong/duplicate selectors before reservation). `cargo test --release --locked --offline --lib`: 12 passed. `cargo test --release --locked --offline --test action_module_pipeline --test workload_orchestration`: 11 passed. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
 - This is a local exact helper-routing fence, not independent filesystem resource authority, descendant containment, live IPC/browser, or canonical Auth/GRID qualification. No production grant or existing service changed.
 
+## Host OS Terminal wrapper descendant lifecycle (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base `1215515123f552b3dd37ad25d461356d0fed1af1`. Linux disposable local workspace, Rust/Cargo 1.89.0. Host-only subreaper, bounded adopted-child reaping; no Zero-native downgrade.
+- `cargo test --release --locked --offline --test owned_exit -- --nocapture --test-threads=1`: 3 passed, including a gated real orphaned child that remains alive after helper parent has been reaped; wrapper did not exit until child release and observed exit. Real 20-cycle fixture and generic/helper routing passed. Earlier parallel run of a separate fixture hit ETXTBSY (two tests passed); final full serial run passed.
+- `cargo test --release --locked --offline --test action_module_pipeline --test workload_orchestration`: 11 passed. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
+- No live services or kernel policy changed. Normal Host OS wait behavior is not a qualified independent containment receipt, terminal lease release, or live browser test; cgroup not writable in this disposable lab. Signed owned-exit scope remains unchanged.
+

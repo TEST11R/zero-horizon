@@ -353,3 +353,17 @@ containment, or canonical Auth/GRID qualification.
 
 Run the existing `owned_exit` release test and `--lib` tests to exercise the
 route fence, real worker delegation, and the separately scoped Console receipt.
+
+### Host OS Terminal helper descendant lifecycle
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The Host OS Terminal wrapper enables Linux child subreaping before spawning the
+already-authorized helper. Normal success waits for adopted children to be reaped
+and kernel `ECHILD`, with a bounded two-second post-helper wait. Failure or
+incomplete reaping returns nonzero; it does not manufacture a successful close
+or signal unrelated processes. Zero-native launches keep their existing
+authority path. The historical signed owned-process exit remains explicitly
+`descendants_unconfirmed`: a same-UID wrapper's ordinary successful exit is
+not an independently qualified containment attestation. Terminal lease recovery
+and live authenticated browser qualification remain gated.
