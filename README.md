@@ -5,7 +5,7 @@
 
 Zero Horizon has two primary runtime components, supported by a protected security foundation:
 
-- **Mini Horizon V2 — orchestration/control component:** application manifests and registration, capability/provider catalogues, compatibility and binding, scheduling, resource allocation, task coordination, events and recovery.
+- **Mini Horizon V2 — orchestration/control component:** Application, Action and Work Module registries; capability/provider catalogues; app templates and SDK; compatibility, binding, scheduling, resource allocation, task coordination, events and recovery.
 - **Zero Workload — workload execution/lifecycle component:** the common workload execution interface and lifecycle (spawn, query, stop, process identity, admission receipts and cleanup). It has a Host OS backend for Host OS mode and a Zero-native measured backend for Zero OS mode. This is a logical component boundary; it does not claim a separate daemon or repository already exists.
 - **Zero Security Core — security foundation/authority:** identity admission, policy enforcement, measured workload admission, sealing, key custody, revocation and protected lifecycle in Zero OS mode. It is the authority Zero Workload relies on; it is not a third app/workforce orchestration product.
 
@@ -17,6 +17,8 @@ Mini Horizon V2 chooses and coordinates work. Zero Workload executes and manages
 2. **Zero OS mode — with Zero OS.** Uses the Zero-native execution adapter and Zero Security Core. It may expose Zero-specific protected workload guarantees only for the exact build, kernel, architecture and runtime path that have passed their qualification gates.
 
 These are modes of the same Zero Horizon core and application ecosystem, not separate products. Mode selection is explicit. Zero OS mode never silently downgrades to Host OS mode, and Zero-only workloads are rejected when Zero OS is unavailable.
+
+Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. The Action Registry and Work Module Registry are required planned components, not implemented source today. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
 
 The dual-mode architecture is the current **proposed planning direction**. See [the architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [ADR-0001](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md). ADR-0001 remains PROPOSED pending architecture/security review.
 
@@ -38,6 +40,7 @@ The dual-mode architecture is the current **proposed planning direction**. See [
 ## Build and continuation
 
 - [Build guide](BUILD-GUIDE.md) — pinned toolchains, Mini Horizon V2 checks, Zero Core build/portable tests, and guarded QEMU guest runners.
+- [Action and Work Module architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) — why app templates exist, registry responsibilities, invocation path and implementation gaps.
 - [Continuation prompt](CONTINUATION-PROMPT.md) — canonical architecture, CP167 source-recovery instructions, implementation order, build sequence and builder discipline.
 
 ## Status and handoff
