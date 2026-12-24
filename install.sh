@@ -246,6 +246,28 @@ rm -f "$tmp_cli"
 if [ "$WITH_PANEL" -eq 1 ]; then
   install_file 0755 "$REPO_DIR/scripts/zero-horizon-panel" "$PREFIX/bin/zero-horizon-panel"
 fi
+
+# 4b. App template engine assets (used by the web panel's 1-click "Create from template").
+MH_SRC="$REPO_DIR/components/mini-horizon"
+if [ -d "$MH_SRC/templates/client-app" ] && [ -f "$MH_SRC/tools/create_client_app.py" ]; then
+  SHARE="$PREFIX/share/zero-horizon"
+  install_dir 0755 "$SHARE"
+  install_dir 0755 "$SHARE/templates"
+  install_dir 0755 "$SHARE/tools"
+  if [ -d "$SHARE/templates/client-app" ]; then
+    rm -rf "$SHARE/templates/client-app" 2>/dev/null || as_root rm -rf "$SHARE/templates/client-app"
+  fi
+  if [ -w "$SHARE/templates" ]; then
+    cp -R "$MH_SRC/templates/client-app" "$SHARE/templates/client-app"
+  else
+    as_root cp -R "$MH_SRC/templates/client-app" "$SHARE/templates/client-app"
+  fi
+  chmod -R a+rX "$SHARE/templates/client-app" 2>/dev/null || as_root chmod -R a+rX "$SHARE/templates/client-app"
+  install_file 0644 "$MH_SRC/tools/create_client_app.py" "$SHARE/tools/create_client_app.py"
+  log "Installed app template engine into $SHARE"
+else
+  log "WARNING: app template assets not found under $MH_SRC; panel template builder will be unavailable"
+fi
 log "Installed binaries and CLI into $PREFIX/bin"
 
 # 6b. Web panel: admin token and self-signed TLS certificate (kept if present).
