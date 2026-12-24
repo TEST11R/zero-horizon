@@ -297,6 +297,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Err(error) = mini_horizon_v2::ipc::require_unused_socket_path(&options.socket) {
+        return fail(&format!("IPC socket startup refused: {error}"));
+    }
+
     let decision: ActivationDecision =
         match select_activation(options.mode, options.cp167_socket.as_deref()) {
             Ok(decision) => decision,
@@ -381,24 +385,26 @@ fn main() -> ExitCode {
         },
         _ => return fail("terminal peer uid and tenant must be configured together"),
     };
-    if let Some(status) = &options.status_file {
-        if let Err(message) = write_status(
-            status,
-            &StatusReport {
-                requested: options.mode,
-                mode: decision.mode_str(),
-                state: decision.state.as_str(),
-                detected: decision.detection.detected,
-                cp167_socket: &decision.detection.socket,
-                socket: &options.socket,
-                data_dir: &options.data,
-                message: &banner,
-            },
-        ) {
-            return fail(&message);
+    let ready = || {
+        if let Some(status) = &options.status_file {
+            write_status(
+                status,
+                &StatusReport {
+                    requested: options.mode,
+                    mode: decision.mode_str(),
+                    state: decision.state.as_str(),
+                    detected: decision.detection.detected,
+                    cp167_socket: &decision.detection.socket,
+                    socket: &options.socket,
+                    data_dir: &options.data,
+                    message: &banner,
+                },
+            )
+            .map_err(std::io::Error::other)?;
         }
-    }
-    if let Err(error) = server.serve(&options.socket) {
+        Ok(())
+    };
+    if let Err(error) = server.serve_with_ready(&options.socket, ready) {
         eprintln!("ipc serve failed: {error}");
         return ExitCode::from(1);
     }

@@ -207,10 +207,19 @@ impl IpcServer {
     }
 
     pub fn serve(self, socket: impl AsRef<Path>) -> std::io::Result<()> {
+        self.serve_with_ready(socket, || Ok(()))
+    }
+
+    /// Publish readiness only after the kernel has accepted our own socket.
+    pub fn serve_with_ready(
+        self,
+        socket: impl AsRef<Path>,
+        ready: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let socket = socket.as_ref();
-        if socket.exists() {
-            std::fs::remove_file(socket)?;
-        }
+        require_unused_socket_path(socket)?;
+        // bind remains the atomic collision check; never unlink any path,
+        // including a socket that may belong to another live listener.
         let listener = UnixListener::bind(socket)?;
         if self.terminal_peer.is_some() {
             restrict_peer_socket(socket)?;
@@ -228,6 +237,7 @@ impl IpcServer {
                     std::thread::sleep(Duration::from_millis(100));
                 }
             })?;
+        ready()?;
         for stream in listener.incoming() {
             let mut stream = stream?;
             let runtime = Arc::clone(&self.runtime);
@@ -241,6 +251,19 @@ impl IpcServer {
 
     pub fn serve_once(&self, stream: &mut UnixStream) -> std::io::Result<()> {
         handle_client(&self.runtime, stream, self.terminal_peer.as_deref())
+    }
+}
+
+/// Refuse any occupied filesystem entry, including dangling symlinks. Service
+/// managers should own the lifecycle of the private runtime directory.
+pub fn require_unused_socket_path(socket: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(socket) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "IPC socket path is occupied; existing entry preserved",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

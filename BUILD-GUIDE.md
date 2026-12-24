@@ -411,3 +411,17 @@ runtime public key for Terminal. Keep the runtime signing seed inaccessible
 to the Terminal service; never share the data directory to solve socket access.
 No live installation or cross-UID handshake was exercised in the disposable
 sandbox. Descendant containment and actual independent closure remain separate.
+
+### IPC runtime startup collision handling
+
+The runtime refuses to start while the configured Unix socket path is
+occupied, including regular files, directories, symlinks and sockets. It
+never unlinks the path to take over an existing listener. The kernel bind
+remains the final collision check and activation success status is published
+only after the runtime has bound its own socket. The normal systemd
+`RuntimeDirectory` lifecycle provides a fresh directory on service restart.
+For manual lab execution, use a private, unused runtime directory; if a
+stale socket remains, have its owner verify the prior service is stopped
+before clearing the stale entry. Never remove an unrelated or live socket
+as a startup workaround. This guard does not provide a general duplicate
+state-directory lock or establish cross-UID custody.
