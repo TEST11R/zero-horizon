@@ -1,0 +1,23 @@
+use {{CRATE_NAME}}::work_modules::example_module;
+use mini_horizon_v2::contracts::TenantId;
+use mini_horizon_v2::sdk::{self, AppIdentity};
+use std::fs;
+use std::path::PathBuf;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn module_catalog_declares_exports_without_self_enablement() {
+    let catalog = fs::read_to_string(root().join("work-modules/module-catalog.toml")).unwrap();
+    assert!(catalog.contains("example.module"));
+    assert!(catalog.contains("example.action"));
+    assert!(!catalog.contains("enabled = true"));
+    let identity = AppIdentity::parse({{APP_ID_JSON}}, {{PUBLISHER_ID_JSON}}, sdk::example_version()).unwrap();
+    let tenant = TenantId::new("tenant.example").unwrap();
+    let descriptor = example_module::descriptor(&identity, &tenant).unwrap();
+    assert_eq!(descriptor.id.as_str(), "example.module");
+    assert_eq!(example_module::workflow::steps(), ["run"]);
+    assert_eq!(sdk::generated_app_self_authority(), (false, false, false));
+}

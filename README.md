@@ -18,7 +18,7 @@ Mini Horizon V2 chooses and coordinates work. Zero Workload executes and manages
 
 These are modes of the same Zero Horizon core and application ecosystem, not separate products. Mode selection is explicit. Zero OS mode never silently downgrades to Host OS mode, and Zero-only workloads are rejected when Zero OS is unavailable.
 
-Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. The Action Registry and Work Module Registry are required planned components, not implemented source today. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
+Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. In-memory Action and Work Module registries, template scaffolding and a Host OS invocation path are now in source; durable Auth/SSDB governance and live Zero-native execution remain open. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
 
 The dual-mode architecture is the current **proposed planning direction**. See [the architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [ADR-0001](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md). ADR-0001 remains PROPOSED pending architecture/security review.
 

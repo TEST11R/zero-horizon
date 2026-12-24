@@ -146,7 +146,12 @@ def main() -> int:
         if key not in replacements:
             fail(f"unresolved template token in {relative}: {token}")
         return replacements[key]
-    sources = list(TEMPLATE.glob("*.template"))
+    sources = [
+        path
+        for path in TEMPLATE.rglob("*.template")
+        if not path.is_relative_to(TEMPLATE / "rust")
+        and not path.is_relative_to(TEMPLATE / "python")
+    ]
     sources.extend((TEMPLATE / args.runtime).rglob("*.template"))
     for source in sorted(sources):
         if source.is_relative_to(TEMPLATE / args.runtime):

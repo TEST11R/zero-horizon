@@ -1,0 +1,24 @@
+//! Example Work Module descriptor stub. Packaging and qualification stay outside the app.
+
+pub mod workflow;
+
+use mini_horizon_v2::contracts::TenantId;
+use mini_horizon_v2::sdk::{self, AppIdentity};
+
+pub const ID: &str = "example.module";
+
+pub fn descriptor(
+    identity: &AppIdentity,
+    tenant: &TenantId,
+) -> Result<
+    mini_horizon_v2::work_module_registry::ModuleDescriptor,
+    mini_horizon_v2::work_module_registry::WorkModuleRegistryError,
+> {
+    sdk::example_module_descriptor(
+        identity,
+        tenant,
+        ID,
+        "example.action",
+        "arcum.host.arithmetic",
+    )
+}

@@ -864,3 +864,24 @@ A test execution and a security result are different claims. A missing prerequis
   - `make -C zero-core -j2 test-portable`: PASS after `cpio` was installed. The first run failed with `BLOCKED T-104: missing cpio`.
 - **Verdict:** PASS for the implemented Host OS / fail-closed Zero-native / Mini Horizon orchestration slice on this host.
 - **Does not prove:** CP167 integration, Zero OS measured admission, production Auth/SSDB, namespace/cgroup/seccomp enforcement on every host, hardware isolation, or release readiness.
+
+## ZH-T073 — Action Registry, Work Module Registry, template scaffolding and Host OS invocation path (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0. Branch `cursor/zh-022-025-action-work-module-00b7`, built on merge of PR #16 (`5810dbfcb98843cc05b78a832f7314987d682fec`) into `work/project-status-sync` (`d836a344cd16`).
+- **Method:**
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `cargo test --locked --offline --all-targets --all-features` for `zero-workload` and `mini-horizon`
+  - Fresh sample app: `python3 tools/create_client_app.py --name "Sample App" --slug sample-app --publisher example.publisher --runtime rust --sdk-path "$(pwd)" --output /tmp/zh-sample-app-final` then `cargo test --locked --offline`
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable`
+- **Observed:**
+  - `sh ci/check.sh`: PASS
+  - Zero Workload: 27 Rust tests passed, 0 failed
+  - Mini Horizon V2: 171 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; fmt, clippy `-D warnings`, and release build passed
+  - Fresh generated sample app: compile PASS; 1 lib test + action_contracts + work_module_contracts passed
+  - `make -C zero-core -j2 all`: PASS
+  - `make -C zero-core -j2 test-portable`: PASS
+- **Verdict:** PASS for the in-memory ZH-022–ZH-025 / V2-018–V2-021 slice on this host, including Host OS invocation, two-app isolation, grant revocation, cancellation, module upgrade/rollback, and fail-closed Zero-native denial without Host OS fallback.
+- **Does not prove:** CP167 integration, live Zero-native measured execution, canonical Auth/SSDB durability, isolated third-party module execution, or release readiness.

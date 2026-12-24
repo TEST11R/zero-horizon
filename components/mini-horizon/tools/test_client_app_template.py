@@ -41,6 +41,11 @@ class ClientAppTemplateTests(unittest.TestCase):
             expected = [
                 "Cargo.toml", "README.md", "app.manifest.toml",
                 "client.config.toml", "src/lib.rs", "src/main.rs", "src/product.rs",
+                "actions/action-catalog.toml", "work-modules/module-catalog.toml",
+                "src/actions/mod.rs", "src/actions/example_action.rs",
+                "src/work_modules/mod.rs", "src/work_modules/example_module/mod.rs",
+                "src/work_modules/example_module/workflow.rs",
+                "tests/action_contracts.rs", "tests/work_module_contracts.rs",
             ]
             for relative in expected:
                 self.assertTrue((output / relative).is_file(), relative)
@@ -78,6 +83,7 @@ class ClientAppTemplateTests(unittest.TestCase):
                 "README.md", "app.manifest.toml", "client.config.toml",
                 "pyproject.toml", "src/example_app/config.py",
                 "src/example_app/main.py", "tests/test_config.py",
+                "actions/action-catalog.toml", "work-modules/module-catalog.toml",
             ]
             for relative in expected:
                 self.assertTrue((output / relative).is_file(), relative)

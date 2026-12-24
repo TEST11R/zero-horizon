@@ -54,7 +54,7 @@ Action ≠ capability; Work Module ≠ provider; provider ≠ workload. A Work M
 
 **Why the App Template exists:** each generated product app must have a consistent manifest and SDK structure to register its identity, declare/register its own actions, package/declare Work Modules, request shared capabilities, bind under authority and invoke/observe work through Mini Horizon. The template should generate action and Work Module manifests/source stubs and typed SDK helpers. App-specific business logic stays in the app; reusable Work Modules/providers are shared through registries. The template does not auto-publish, auto-install, grant permissions or confer authority.
 
-**Current gap — do not claim complete:** current registry.rs contains client, capability and provider catalogues only; the app manifest has only capability requirements; the Rust template exposes planning/binding helpers. A distinct Action Registry, Work Module Registry, descriptors, registration APIs and generated action/module layout do not yet exist. Treat docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md as the architecture specification.
+**Current implementation — do not over-claim:** distinct in-memory Action and Work Module registries, template action/module scaffolding, SDK helpers and a Host OS Action → Module → Capability/Provider → Zero Workload path now exist and are tested. Durable SSDB persistence, canonical Auth, isolated third-party module execution and live Zero-native dispatch remain open. Registry membership is never authorization. Treat docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md as the architecture specification.
 
 **Required execution path:** app action request → Action Registry → Work Module Registry → capability/provider resolution → exact Auth/policy check → Zero Workload → Host OS or Zero-native backend → scoped events/results/audit. Zero Security Core remains the final privileged authority in Zero OS mode.
 
@@ -145,9 +145,10 @@ Work in dependency order and prefer real code over more narrative planning:
 Follow `BUILD-GUIDE.md`. The current documented component checks are:
 
 ```bash
-# Mini Horizon V2
+# Mini Horizon V2 and Zero Workload
 cd components/mini-horizon
 cargo fetch --locked
+cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml
 sh ci/check.sh
 cd ../..
 

@@ -1,6 +1,6 @@
 # Mini Horizon V2
 
-**Status: Native tasks run in memory. Isolated provider activation and the enrolled SSDB service are not qualified. Terminal V4 is not yet connected.**
+**Status: Native tasks run in memory. In-memory Action and Work Module registries and a Host OS invocation path exist. Isolated provider activation, enrolled SSDB, canonical Auth and live Zero-native execution are not qualified. Terminal V4 is not yet connected.**
 
 Mini Horizon V2 is the capability-oriented successor to [Mini Horizon](https://github.com/TEST11R/mini-horizon). V2 is designed as a shared runtime in which applications declare the abilities they need, the runtime resolves and binds qualified capability providers, and applications consume those abilities through versioned asynchronous contracts.
 

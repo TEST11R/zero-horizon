@@ -1,0 +1,22 @@
+use {{CRATE_NAME}}::actions::ExampleAction;
+use mini_horizon_v2::sdk::{self, AppIdentity};
+use std::fs;
+use std::path::PathBuf;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn action_catalog_preserves_stable_identity_and_does_not_self_authorize() {
+    let catalog = fs::read_to_string(root().join("actions/action-catalog.toml")).unwrap();
+    assert!(catalog.contains({{APP_ID_JSON}}));
+    assert!(catalog.contains({{PUBLISHER_ID_JSON}}));
+    assert!(catalog.contains("example.action"));
+    assert!(!catalog.contains("grant"));
+    assert!(!catalog.contains("self_publish = true"));
+    let identity = AppIdentity::parse({{APP_ID_JSON}}, {{PUBLISHER_ID_JSON}}, sdk::example_version()).unwrap();
+    let descriptor = ExampleAction::descriptor(&identity).unwrap();
+    assert_eq!(descriptor.id.as_str(), "example.action");
+    assert_eq!(sdk::generated_app_self_authority(), (false, false, false));
+}

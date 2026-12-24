@@ -1,0 +1,21 @@
+//! Example app-owned action stub. This is product logic, not a platform grant.
+
+use mini_horizon_v2::sdk::{self, AppIdentity};
+
+pub struct ExampleAction;
+
+impl ExampleAction {
+    pub const ID: &'static str = "example.action";
+
+    pub fn descriptor(
+        identity: &AppIdentity,
+    ) -> Result<mini_horizon_v2::action_registry::ActionDescriptor, mini_horizon_v2::action_registry::ActionRegistryError>
+    {
+        sdk::example_action_descriptor(
+            identity,
+            Self::ID,
+            "arcum.host.arithmetic",
+            Some("example.module"),
+        )
+    }
+}

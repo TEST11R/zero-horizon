@@ -4,13 +4,19 @@
 //! LocalClient. Application code must not construct the runtime, authorities,
 //! provider registry, grants, or host execution drivers.
 
+pub mod actions;
 pub mod product;
+pub mod work_modules;
 
 use mini_horizon_v2::{
+    action_registry::{ActionDescriptor, ActionRegistryError},
     bindings::{BindRequest, Binding, BindingError},
     bootstrap::{BootstrapError, Plan},
-    contracts::{CapabilityId, OperationId},
+    contracts::{ActionId, CapabilityId, ModuleId, OperationId, Version},
+    invocation::{ActionInvokeRequest, ActionTask, InvocationError},
     local_runtime::LocalClient,
+    sdk,
+    work_module_registry::{ModuleDescriptor, WorkModuleRegistryError},
 };
 
 /// Product application body. Keep product-specific behavior in this crate;
@@ -40,6 +46,59 @@ impl ClientApp {
             capability,
             operation,
         })
+    }
+
+    /// Register an app-owned action descriptor. This does not publish, enable,
+    /// or authorize the action.
+    pub fn register_action(
+        client: &mut LocalClient<'_, '_, '_>,
+        descriptor: ActionDescriptor,
+    ) -> Result<std::num::NonZeroU64, ActionRegistryError> {
+        sdk::register_action(client, descriptor)
+    }
+
+    pub fn inspect_action(
+        client: &LocalClient<'_, '_, '_>,
+        action: &ActionId,
+        version: Version,
+    ) -> Result<mini_horizon_v2::action_registry::ActionRecord, ActionRegistryError> {
+        sdk::inspect_action(client, action, version)
+    }
+
+    /// Propose a Work Module. Qualification and enablement remain separate gates.
+    pub fn register_module(
+        client: &mut LocalClient<'_, '_, '_>,
+        descriptor: ModuleDescriptor,
+    ) -> Result<std::num::NonZeroU64, WorkModuleRegistryError> {
+        sdk::register_module(client, descriptor)
+    }
+
+    pub fn inspect_module(
+        client: &LocalClient<'_, '_, '_>,
+        module: &ModuleId,
+    ) -> Result<mini_horizon_v2::work_module_registry::ModuleRecord, WorkModuleRegistryError> {
+        sdk::inspect_module(client, module)
+    }
+
+    pub fn invoke_action(
+        client: &mut LocalClient<'_, '_, '_>,
+        request: ActionInvokeRequest,
+    ) -> Result<ActionTask, InvocationError> {
+        sdk::invoke_action(client, request)
+    }
+
+    pub fn observe_task(
+        client: &mut LocalClient<'_, '_, '_>,
+        task_id: u64,
+    ) -> Result<sdk::ObservedTask, InvocationError> {
+        sdk::observe_task(client, task_id)
+    }
+
+    pub fn cancel_task(
+        client: &mut LocalClient<'_, '_, '_>,
+        task_id: u64,
+    ) -> Result<sdk::ObservedTask, InvocationError> {
+        sdk::cancel_task(client, task_id)
     }
 }
 

@@ -15,7 +15,7 @@ Zero Horizon is one platform with two operating modes:
 
 | Component | Responsibility | Source location / present state |
 |---|---|---|
-| **Mini Horizon V2** | App, Action and Work Module registries (planned), capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. Client/capability/provider catalogues, template helpers, and Zero Workload orchestration are currently in source. Distinct Action and Work Module registries remain planned until implemented and tested. |
+| **Mini Horizon V2** | App, Action and Work Module registries, capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. In-memory Action and Work Module registries, template scaffolding and the Host OS invocation path are in source. Durable Auth/SSDB governance remains open. |
 | **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | `components/zero-workload/`; library crate, not a daemon. Mini Horizon V2 depends on it by path. |
 | **Zero Security Core** | Privileged security authority: policy, measured admission, key custody, sealing, revocation and protected lifecycle | Imported C source under `zero-core/`; builds through its Makefile |
 
@@ -88,6 +88,7 @@ cd components/mini-horizon
 
 # One-time dependency fetch; requires access to the configured package registry.
 cargo fetch --locked
+cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml
 
 # Formatting, strict Clippy, full locked/offline Rust tests,
 # Python template tests, SSDB restart-evidence verifier tests,
@@ -98,12 +99,13 @@ sh ci/check.sh
 The script performs these checks in order:
 
 1. exact Rust/Cargo 1.85.0 toolchain check;
-2. `cargo fmt --all -- --check`;
-3. `cargo clippy --locked --offline --all-targets --all-features -- -D warnings`;
-4. `cargo test --locked --offline --all-targets --all-features`;
-5. client-app template/generator tests;
-6. SSDB restart-evidence verifier tests;
-7. `cargo build --locked --offline --release`.
+2. Zero Workload fmt, clippy, tests and release build;
+3. `cargo fmt --all -- --check`;
+4. `cargo clippy --locked --offline --all-targets --all-features -- -D warnings`;
+5. `cargo test --locked --offline --all-targets --all-features`;
+6. client-app template/generator tests;
+7. SSDB restart-evidence verifier tests;
+8. `cargo build --locked --offline --release`.
 
 Optional Linux reproducibility check:
 
@@ -238,16 +240,17 @@ Append actual test attempts to `checkpoints/TRYOUTS.md`. Update `checkpoints/LAT
 
 The App Template exists because every application must join the same Zero Horizon platform contracts. A generated app is expected to declare its stable identity, exported actions, owned/consumed Work Modules and required capabilities, then use the Mini Horizon SDK to register descriptors and invoke authorized work. Product-specific domain code remains app-owned; reusable Work Modules and providers are shared through platform registries.
 
-Current source inspection shows:
+Current source includes:
 
-- components/mini-horizon/src/registry.rs has client, capability and provider catalogues only.
-- The generated app.manifest.toml has app metadata and required/optional capability declarations.
-- The Rust template exposes capability planning and exact operation binding helpers.
-- There is no distinct Action Registry, Work Module Registry, action/module schema, registration SDK or generated action/module source structure.
+- `components/mini-horizon/src/registry.rs` client, capability and provider catalogues.
+- Distinct in-memory Action Registry (`src/action_registry.rs`) and Work Module Registry (`src/work_module_registry.rs`).
+- Generated `actions/action-catalog.toml`, `work-modules/module-catalog.toml`, action/module source stubs and contract tests.
+- SDK helpers to register/inspect descriptors, invoke with an idempotency key, observe scoped task results and request cancellation.
+- An invocation path through capability/provider binding, grant re-check and Zero Workload Host OS execution. Zero-native mode remains fail-closed.
 
-These are **planned implementation work**, not build targets today. Do not invent registry build commands or report registry tests passing until the source modules and tests exist.
+These registries are covered by the Mini Horizon check script. They are in-memory catalogues, not durable production governance. Canonical Auth, SSDB persistence and live Zero-native dispatch remain open.
 
-Use [the Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) for the data model, invocation chain, proposed template output and acceptance criteria. The next Mini Horizon slices are: freeze descriptors; implement separate registries; extend the generator/SDK; close the action/module-to-Zero-Workload path.
+Use [the Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) for the data model, invocation chain, template output and remaining acceptance criteria.
 
 ## 11. Build safety rules
 

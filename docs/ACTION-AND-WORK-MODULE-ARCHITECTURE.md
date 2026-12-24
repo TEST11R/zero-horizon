@@ -1,7 +1,7 @@
 # Zero Horizon — Action Registry and Work Module Architecture
 
 **Planning revision:** 2026-12-24
-**Status:** Required architecture; schemas and runtime implementation are not yet accepted or complete.
+**Status:** Required architecture. In-memory Action Registry, Work Module Registry, template scaffolding and Host OS invocation path are implemented and tested; durable signed governance, canonical Auth and live Zero-native execution remain open.
 **Owner:** Mini Horizon V2 within Zero Horizon.
 
 ## 1. Why application templates exist
@@ -34,13 +34,13 @@ Mini Horizon V2 should expose distinct, versioned registries under one control p
 
 Tracks stable app identity, publisher, manifest revision/digest, deployment generation, declared actions, owned/consumed Work Modules, requested capabilities and lifecycle. The current source has a foundational client catalogue in components/mini-horizon/src/registry.rs.
 
-### Action Registry — required, not yet implemented
+### Action Registry — in-memory implementation present
 
 Indexes action descriptors exported by applications and Work Modules. It needs stable action ID and version; owning app/module and publisher; typed input/output/error schemas; effect class; requested permission/resource scope; capability and module dependencies; supported modes/platforms; resource/deadline/cancellation/idempotency semantics; handler/module reference and immutable artifact digest; revision, compatibility, qualification and lifecycle state.
 
 App-owned actions are private to that app by default. Sharing an action with other apps must be an explicit publisher-authenticated publication decision. The registry stores descriptors and trusted references; it is not a code loader and does not grant invocation rights.
 
-### Work Module Registry — required, not yet implemented
+### Work Module Registry — in-memory implementation present
 
 Indexes reusable Work Module descriptors and verified package references. A module may export one or more actions and compose other actions/capabilities. It needs stable module ID, publisher/version, package digest/signature, exported action IDs, dependencies, bounded workflow/step graph, input/output mapping, triggers, required capabilities, effect and permission declarations, tenant/resource scope, resource limits, supported runtime/platform/modes, isolation class, health/readiness protocol, upgrade/rollback/migration semantics, qualification evidence and generation-fenced lifecycle.
 
@@ -124,15 +124,13 @@ Template responsibilities: preserve stable app/publisher identity; declare app-o
 
 The generated app does not automatically publish, install, enable or authorize its code. Signature verification, qualification, approval and exact grants remain separate gates. A template is a contract-conforming client scaffold, not a universal privileged app.
 
-## 7. Current implementation reality — repository inspection, 2026-12-24
+## 7. Current implementation reality — 2026-12-24
 
-**Present:** components/mini-horizon/src/registry.rs defines in-memory client, capability and provider catalogues with tenant-scoped records/revisions. The app manifest template currently contains app metadata and required/optional capability declarations. The Rust app helper can inspect capability plans and request exact operation bindings. The template has a product module stub.
+**Present as in-memory Mini Horizon V2 components:** `src/registry.rs` still holds client, capability and provider catalogues. Distinct `src/action_registry.rs` and `src/work_module_registry.rs` catalogues now store versioned action and Work Module descriptors, revisions, publication/lifecycle, audit and tenant fences. `src/invocation.rs` resolves Action → Work Module → capability/provider binding → grant re-check → Zero Workload. The Client App Template generates action/module catalogs, source stubs, contract tests and SDK helpers. A generated sample app builds and its contract tests pass.
 
-**Not present as distinct platform components:** Action Registry, Work Module Registry, action descriptor schema, Work Module package/manifest schema, action/module registration SDK, generated action-handler tree, generated Work Module tree, or the complete Action → Module → Capability/Provider → Zero Workload invocation path.
+**Still not production-complete:** durable SSDB-backed registries, canonical Auth enrollment, independently reviewed wire schemas, isolated third-party module execution, and live Zero-native measured dispatch. CP167 source remains unavailable; Zero-native invocation stays fail-closed and never falls back to Host OS mode. Registry membership is never authorization.
 
 The capability-acquisition and extensibility documents describe parts of the intended lifecycle, but their full durable governance, signed-package pipeline, isolated execution, approval and activation flows are not end-to-end implemented.
-
-Do not claim these registries or generated directories are implemented until source, tests and a generated sample app prove them.
 
 ## 8. Implementation milestones and acceptance
 
