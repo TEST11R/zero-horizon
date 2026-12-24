@@ -569,7 +569,10 @@ impl ApplicationClients {
         }
         // Preserve the established duplicate-catalogue error for a client
         // row whose exact manifest metadata is unavailable.
-        if catalogues.client(&identity.tenant, &identity.client).is_some() {
+        if catalogues
+            .client(&identity.tenant, &identity.client)
+            .is_some()
+        {
             return Err(BootstrapError::Registry(RegistryError::Duplicate));
         }
         catalogues
