@@ -20,6 +20,7 @@ mod tests {
 }
 
 pub mod action_registry;
+pub mod app_install;
 pub mod auth;
 pub mod bindings;
 pub mod bootstrap;
@@ -33,6 +34,7 @@ pub mod invocation;
 pub mod ipc;
 pub mod ipc_client;
 pub mod local_runtime;
+pub mod mcp;
 pub mod module_exec;
 pub mod native_host;
 pub mod provider_package;

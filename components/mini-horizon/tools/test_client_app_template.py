@@ -41,7 +41,7 @@ class ClientAppTemplateTests(unittest.TestCase):
             expected = [
                 "Cargo.toml", "README.md", "app.manifest.toml",
                 "client.config.toml", "src/lib.rs", "src/main.rs", "src/product.rs",
-                "actions/action-catalog.toml", "work-modules/module-catalog.toml",
+                "actions/action-catalog.toml", "work-modules/module-catalog.toml", "mcp/server.toml",
                 "src/actions/mod.rs", "src/actions/example_action.rs",
                 "src/work_modules/mod.rs", "src/work_modules/example_module/mod.rs",
                 "src/work_modules/example_module/workflow.rs",
@@ -56,6 +56,8 @@ class ClientAppTemplateTests(unittest.TestCase):
             config = (output / "client.config.toml").read_text(encoding="utf-8")
             self.assertIn(str(ROOT), cargo)
             self.assertIn('id = "app.example-app"', manifest)
+            self.assertIn("[mcp]", manifest)
+            self.assertIn("enabled = true", manifest)
             self.assertIn('publisher = "example.publisher"', manifest)
             self.assertIn('runtime = "rust"', config)
             self.assertNotIn("client_secret =", config)
@@ -84,7 +86,7 @@ class ClientAppTemplateTests(unittest.TestCase):
                 "pyproject.toml",                 "src/example_app/config.py",
                 "src/example_app/main.py", "src/example_app/ipc.py",
                 "tests/test_config.py",
-                "actions/action-catalog.toml", "work-modules/module-catalog.toml",
+                "actions/action-catalog.toml", "work-modules/module-catalog.toml", "mcp/server.toml",
             ]
             for relative in expected:
                 self.assertTrue((output / relative).is_file(), relative)

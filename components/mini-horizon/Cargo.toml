@@ -29,3 +29,11 @@ path = "src/bin/mini_horizon_runtime.rs"
 [[bin]]
 name = "zh-module-worker"
 path = "src/bin/zh_module_worker.rs"
+
+[[bin]]
+name = "mini-horizon-app-install"
+path = "src/bin/mini_horizon_app_install.rs"
+
+[[bin]]
+name = "mini-horizon-mcp"
+path = "src/bin/mini_horizon_mcp.rs"

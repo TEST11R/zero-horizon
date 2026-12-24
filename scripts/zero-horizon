@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# zero-horizon: manage and inspect the Zero Horizon runtime.
-# Usage: zero-horizon {status|start|stop|restart|logs|mode [auto|zero-os|host-os]}
+# zero-horizon: manage and inspect the Zero Horizon runtime, apps, and MCP server.
+# Usage:
+#   zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]}
+#   zero-horizon app install <app-dir> [options]
+#   zero-horizon mcp [enable|disable|status|serve|--http HOST:PORT ...]
 set -uo pipefail
 
 SERVICE=zero-horizon.service
@@ -12,6 +15,7 @@ ZH_DATA_DIR="@@DATA_DIR@@"
 ZH_RUN_DIR="@@RUN_DIR@@"
 ZH_MODE="@@MODE@@"
 ZH_CP167_SOCKET="@@CP167_SOCKET@@"
+ZH_MCP_ENABLED="@@MCP_ENABLED@@"
 if [ -r "$CONFIG" ]; then
   # shellcheck disable=SC1090
   . "$CONFIG"
@@ -21,10 +25,14 @@ DATA_DIR="${ZERO_HORIZON_DATA_DIR:-$ZH_DATA_DIR}"
 RUN_DIR="${ZERO_HORIZON_RUN_DIR:-$ZH_RUN_DIR}"
 MODE="${ZERO_HORIZON_MODE:-$ZH_MODE}"
 CP167_SOCKET="${ZERO_HORIZON_CP167_SOCKET:-$ZH_CP167_SOCKET}"
+MCP_ENABLED="${ZERO_HORIZON_MCP_ENABLED:-${ZH_MCP_ENABLED:-true}}"
 STATUS_FILE="$RUN_DIR/status.json"
 PID_FILE="$RUN_DIR/zero-horizon.pid"
 LOG_FILE="$RUN_DIR/zero-horizon.log"
+IPC_SOCKET="$RUN_DIR/mini-horizon.sock"
 RUNTIME_BIN="$PREFIX/bin/mini-horizon-runtime"
+APP_INSTALL_BIN="$PREFIX/bin/mini-horizon-app-install"
+MCP_BIN="$PREFIX/bin/mini-horizon-mcp"
 
 have_systemd_unit() {
   command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] \
@@ -42,8 +50,14 @@ pid_alive() {
   [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
+mcp_is_enabled() {
+  case "$(printf '%s' "$MCP_ENABLED" | tr '[:upper:]' '[:lower:]')" in
+    0|false|no|off|disabled) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 json_field() {
-  # json_field FILE KEY -> raw value (without quotes)
   sed -n "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}[[:space:]]*$/\1/p" "$1" | head -n1
 }
 
@@ -84,6 +98,11 @@ print_activation() {
 cmd_status() {
   echo "Zero Horizon status"
   echo "  configured mode:  $MODE"
+  if mcp_is_enabled; then
+    echo "  mcp server:       enabled"
+  else
+    echo "  mcp server:       disabled"
+  fi
   if have_systemd_unit; then
     echo "  service manager:  systemd ($SERVICE)"
     echo "  systemd active:   $(systemctl is-active "$SERVICE" 2>/dev/null || true)"
@@ -106,7 +125,7 @@ start_background() {
   mkdir -p "$RUN_DIR"
   rm -f "$STATUS_FILE"
   nohup "$RUNTIME_BIN" --mode "$MODE" --cp167-socket "$CP167_SOCKET" \
-    --data-dir "$DATA_DIR" --socket "$RUN_DIR/mini-horizon.sock" \
+    --data-dir "$DATA_DIR" --socket "$IPC_SOCKET" \
     --status-file "$STATUS_FILE" --seed-file "$DATA_DIR/runtime.seed" \
     --worker "$PREFIX/bin/zh-module-worker" >>"$LOG_FILE" 2>&1 &
   echo $! >"$PID_FILE"
@@ -166,6 +185,27 @@ cmd_logs() {
   fi
 }
 
+set_config_key() {
+  local key=$1 value=$2
+  if [ ! -f "$CONFIG" ]; then
+    echo "config $CONFIG not found; run install.sh first" >&2
+    return 1
+  fi
+  if grep -q "^$key=" "$CONFIG" 2>/dev/null; then
+    if [ -w "$CONFIG" ]; then
+      sed -i "s/^$key=.*/$key=$value/" "$CONFIG"
+    else
+      as_root sed -i "s/^$key=.*/$key=$value/" "$CONFIG"
+    fi
+  else
+    if [ -w "$CONFIG" ]; then
+      printf '%s=%s\n' "$key" "$value" >>"$CONFIG"
+    else
+      printf '%s=%s\n' "$key" "$value" | as_root tee -a "$CONFIG" >/dev/null
+    fi
+  fi
+}
+
 cmd_mode() {
   if [ $# -eq 0 ]; then
     echo "configured mode: $MODE"
@@ -176,17 +216,70 @@ cmd_mode() {
     auto|zero-os|host-os) ;;
     *) echo "invalid mode '$1' (expected auto, zero-os or host-os)" >&2; return 2 ;;
   esac
-  if [ ! -f "$CONFIG" ]; then
-    echo "config $CONFIG not found; run install.sh first" >&2
-    return 1
-  fi
-  if [ -w "$CONFIG" ]; then
-    sed -i "s/^ZH_MODE=.*/ZH_MODE=$1/" "$CONFIG"
-  else
-    as_root sed -i "s/^ZH_MODE=.*/ZH_MODE=$1/" "$CONFIG"
-  fi
+  set_config_key "ZH_MODE" "$1" || return 1
   echo "configured mode set to $1"
   cmd_restart
+}
+
+cmd_app() {
+  case "${1:-}" in
+    install)
+      shift
+      if [ $# -eq 0 ]; then
+        echo "usage: zero-horizon app install <app-dir> [options]" >&2
+        return 2
+      fi
+      if [ ! -x "$APP_INSTALL_BIN" ]; then
+        echo "mini-horizon-app-install not found at $APP_INSTALL_BIN" >&2
+        return 1
+      fi
+      exec "$APP_INSTALL_BIN" "$@" --socket "$IPC_SOCKET" --data-dir "$DATA_DIR" --seed-file "$DATA_DIR/runtime.seed" --apps-dir "$DATA_DIR/apps"
+      ;;
+    *)
+      echo "usage: zero-horizon app install <app-dir> [options]" >&2
+      return 2
+      ;;
+  esac
+}
+
+cmd_mcp() {
+  case "${1:-}" in
+    enable)
+      set_config_key "ZH_MCP_ENABLED" "true" || return 1
+      echo "mcp server: enabled"
+      return 0
+      ;;
+    disable)
+      set_config_key "ZH_MCP_ENABLED" "false" || return 1
+      echo "mcp server: disabled"
+      return 0
+      ;;
+    status)
+      if mcp_is_enabled; then
+        echo "mcp server: enabled"
+      else
+        echo "mcp server: disabled"
+      fi
+      return 0
+      ;;
+    serve)
+      shift
+      ;;
+  esac
+
+  if ! mcp_is_enabled; then
+    echo "zero-horizon mcp: MCP server is disabled (run 'zero-horizon mcp enable' or set ZERO_HORIZON_MCP_ENABLED=true)" >&2
+    return 4
+  fi
+  if [ ! -x "$MCP_BIN" ]; then
+    echo "mini-horizon-mcp not found at $MCP_BIN" >&2
+    return 1
+  fi
+  exec "$MCP_BIN" --socket "$IPC_SOCKET" --data-dir "$DATA_DIR" --seed-file "$DATA_DIR/runtime.seed" --apps-dir "$DATA_DIR/apps" "$@"
+}
+
+usage() {
+  echo "usage: zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]|app install <dir>|mcp [enable|disable|status|serve|--http HOST:PORT]}"
 }
 
 case "${1:-status}" in
@@ -196,9 +289,8 @@ case "${1:-status}" in
   restart) cmd_restart ;;
   logs) shift; cmd_logs "$@" ;;
   mode) shift; cmd_mode "$@" ;;
-  -h|--help|help)
-    echo "usage: zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]}" ;;
-  *)
-    echo "usage: zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]}" >&2
-    exit 2 ;;
+  app) shift; cmd_app "$@" ;;
+  mcp) shift; cmd_mcp "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
 esac

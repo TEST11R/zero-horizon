@@ -15,3 +15,5 @@ operations = ["invoke"]
 capability = "arcum.host.arithmetic"
 module = "example.module"
 handler = "example_action"
+description = "Invoke the example app action through Mini Horizon V2."
+mcp_exposed = true

@@ -21,6 +21,7 @@ REPO_DIR=""
 BRANCH=work/project-status-sync
 REPO_URL="${ZERO_HORIZON_REPO_URL:-https://github.com/TEST11R/zero-horizon.git}"
 SERVICE_DIR="${ZERO_HORIZON_SYSTEMD_DIR:-/etc/systemd/system}"
+MCP_ENABLED="${ZERO_HORIZON_MCP_ENABLED:-true}"
 CONFIG_DIR="${ZERO_HORIZON_CONFIG_DIR:-/etc/zero-horizon}"
 
 usage() {
@@ -142,18 +143,19 @@ else
   cargo build --release --manifest-path "$MH/Cargo.toml" --bins
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$MH/target}"
-for b in mini-horizon-runtime zh-module-worker mini-horizon-host; do
+for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp; do
   [ -x "$TARGET_DIR/release/$b" ] || die "build did not produce $b"
 done
 
 # 4. Install binaries and CLI.
 install_dir 0755 "$PREFIX/bin"
-for b in mini-horizon-runtime zh-module-worker mini-horizon-host; do
+for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp; do
   install_file 0755 "$TARGET_DIR/release/$b" "$PREFIX/bin/$b"
 done
 
 # 5. State directories and persistent seed.
 install_dir 0700 "$DATA_DIR"
+install_dir 0700 "$DATA_DIR/apps"
 install_dir 0755 "$RUN_DIR"
 SEED="$DATA_DIR/runtime.seed"
 if [ ! -s "$SEED" ]; then
@@ -177,13 +179,14 @@ ZH_DATA_DIR=$DATA_DIR
 ZH_RUN_DIR=$RUN_DIR
 ZH_MODE=$MODE
 ZH_CP167_SOCKET=$CP167_SOCKET
+ZH_MCP_ENABLED=$MCP_ENABLED
 EOF
 install_file 0644 "$tmp_conf" "$CONFIG"
 rm -f "$tmp_conf"
 
 tmp_cli=$(mktemp)
 sed -e "s|@@CONFIG@@|$CONFIG|g" -e "s|@@PREFIX@@|$PREFIX|g" -e "s|@@DATA_DIR@@|$DATA_DIR|g" \
-    -e "s|@@RUN_DIR@@|$RUN_DIR|g" -e "s|@@MODE@@|$MODE|g" -e "s|@@CP167_SOCKET@@|$CP167_SOCKET|g" \
+    -e "s|@@RUN_DIR@@|$RUN_DIR|g" -e "s|@@MODE@@|$MODE|g" -e "s|@@CP167_SOCKET@@|$CP167_SOCKET|g" -e "s|@@MCP_ENABLED@@|$MCP_ENABLED|g" \
     "$REPO_DIR/scripts/zero-horizon" >"$tmp_cli"
 install_file 0755 "$tmp_cli" "$PREFIX/bin/zero-horizon"
 rm -f "$tmp_cli"
@@ -229,7 +232,7 @@ fi
 
 echo
 echo "Zero Horizon installed."
-echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,zero-horizon}"
+echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,mini-horizon-app-install,mini-horizon-mcp,zero-horizon}"
 echo "  data dir:  $DATA_DIR"
 echo "  run dir:   $RUN_DIR"
 echo "  mode:      $MODE"

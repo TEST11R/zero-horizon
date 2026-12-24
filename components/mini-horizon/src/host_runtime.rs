@@ -24,7 +24,7 @@ use crate::work_module_registry::{
 };
 use crate::workload::WorkloadOrchestrator;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -70,6 +70,8 @@ struct RuntimeSnapshot {
     revoked_grants: Vec<String>,
     grants: Vec<GrantSnap>,
     enrolled: Vec<EnrolledSnap>,
+    #[serde(default)]
+    mcp_disabled_apps: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -203,6 +205,7 @@ pub struct HostRuntime {
     supervisor: ModuleSupervisor,
     receipts: BTreeMap<(String, String, u64), ReceiptSnap>,
     live: BTreeMap<u64, LiveTask>,
+    mcp_disabled_apps: BTreeSet<(String, String)>,
     revision: u64,
     mode: OperatingMode,
 }
@@ -236,6 +239,7 @@ impl HostRuntime {
             supervisor,
             receipts: BTreeMap::new(),
             live: BTreeMap::new(),
+            mcp_disabled_apps: BTreeSet::new(),
             revision: 0,
             mode,
         };
@@ -468,6 +472,103 @@ impl HostRuntime {
         }
         self.persist()?;
         Ok(revision.get())
+    }
+
+    pub fn ensure_capability_provider(
+        &mut self,
+        tenant: &TenantId,
+        capability: &str,
+        provider: &str,
+        operation: &str,
+    ) -> Result<(), HostRuntimeError> {
+        let capability_id = CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?;
+        if self.catalogues.capability(tenant, &capability_id).is_none() {
+            return self.register_capability_provider(tenant, capability, provider, operation);
+        }
+        let provider_id = ProviderId::new(provider).map_err(|_| HostRuntimeError::Denied)?;
+        let operation_id = OperationId::new(operation).map_err(|_| HostRuntimeError::Denied)?;
+        let _ = self
+            .bindings
+            .ensure_operation(tenant, &provider_id, operation_id);
+        self.persist()?;
+        Ok(())
+    }
+
+    pub fn set_app_mcp_enabled(
+        &mut self,
+        tenant: &TenantId,
+        app: &ClientId,
+        enabled: bool,
+    ) -> Result<u64, HostRuntimeError> {
+        let key = (tenant.as_str().to_owned(), app.as_str().to_owned());
+        if enabled {
+            self.mcp_disabled_apps.remove(&key);
+        } else {
+            self.mcp_disabled_apps.insert(key);
+        }
+        self.persist()
+    }
+
+    pub fn is_app_mcp_enabled(&self, tenant: &TenantId, app: &ClientId) -> bool {
+        !self
+            .mcp_disabled_apps
+            .contains(&(tenant.as_str().to_owned(), app.as_str().to_owned()))
+    }
+
+    pub fn list_actions(
+        &self,
+        tenant: &TenantId,
+        app_filter: Option<&ClientId>,
+    ) -> Vec<ActionSummary> {
+        let manifests = self.clients.export_manifests();
+        let mut out = Vec::new();
+        for (rec_tenant, record) in self.actions.export_records() {
+            if &rec_tenant != tenant {
+                continue;
+            }
+            let ActionOwner::App(owner_app) = &record.descriptor.owner else {
+                continue;
+            };
+            if let Some(filter) = app_filter {
+                if owner_app != filter {
+                    continue;
+                }
+            }
+            let capability = record
+                .descriptor
+                .capability_deps
+                .first()
+                .map(|c| c.as_str().to_owned())
+                .unwrap_or_else(|| "arcum.host.arithmetic".to_owned());
+            let operation = manifests
+                .iter()
+                .find(|(t, m)| t == tenant && &m.client.id == owner_app)
+                .and_then(|(_, m)| {
+                    m.requirements
+                        .iter()
+                        .find(|r| r.capability.as_str() == capability)
+                        .and_then(|r| r.operations.iter().next())
+                        .map(|op| op.as_str().to_owned())
+                })
+                .unwrap_or_else(|| "invoke".to_owned());
+            out.push(ActionSummary {
+                tenant: tenant.as_str().to_owned(),
+                app: owner_app.as_str().to_owned(),
+                publisher: record.descriptor.publisher.as_str().to_owned(),
+                action: record.descriptor.id.as_str().to_owned(),
+                capability,
+                operation,
+                module: record
+                    .descriptor
+                    .handler
+                    .module
+                    .as_ref()
+                    .map(|m| m.as_str().to_owned()),
+                revision: record.revision.get(),
+                mcp_enabled: self.is_app_mcp_enabled(tenant, owner_app),
+            });
+        }
+        out
     }
 
     pub fn lookup_action(
@@ -1148,6 +1249,7 @@ impl HostRuntime {
                     public_key: app.public_key,
                 })
                 .collect(),
+            mcp_disabled_apps: self.mcp_disabled_apps.iter().cloned().collect(),
         }
     }
 
@@ -1243,17 +1345,18 @@ impl HostRuntime {
         for item in &snapshot.providers {
             let tenant = TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?;
             let provider = ProviderId::new(&item.id).map_err(|_| HostRuntimeError::Denied)?;
-            let operation = snapshot
-                .manifests
-                .iter()
-                .find(|manifest| manifest.tenant == item.tenant)
-                .map(|manifest| manifest.operation.clone())
-                .unwrap_or_else(|| "checked-add".to_owned());
-            let _ = self.bindings.register(
-                &tenant,
-                &provider,
-                [OperationId::new(&operation).map_err(|_| HostRuntimeError::Denied)?].into(),
-            );
+            let mut ops: BTreeSet<OperationId> = BTreeSet::new();
+            for manifest in &snapshot.manifests {
+                if manifest.tenant == item.tenant && manifest.capability == item.capability {
+                    if let Ok(op) = OperationId::new(&manifest.operation) {
+                        ops.insert(op);
+                    }
+                }
+            }
+            if ops.is_empty() {
+                ops.insert(OperationId::new("checked-add").map_err(|_| HostRuntimeError::Denied)?);
+            }
+            let _ = self.bindings.register(&tenant, &provider, ops);
             let _ = self
                 .bindings
                 .observe(&tenant, &provider, NonZeroU64::MIN, true, true);
@@ -1395,6 +1498,7 @@ impl HostRuntime {
                 item,
             );
         }
+        self.mcp_disabled_apps = snapshot.mcp_disabled_apps.into_iter().collect();
         self.revision = snapshot.revision;
         let _ = snapshot.policy_generation;
         let _ = snapshot.grants;
@@ -1535,3 +1639,16 @@ fn parse_module_lifecycle(value: &str) -> Result<ModuleLifecycle, HostRuntimeErr
 // Silence unused import if IsolatedLaunch is only used for typing.
 #[allow(dead_code)]
 fn _launch_type(_: IsolatedLaunch) {}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActionSummary {
+    pub tenant: String,
+    pub app: String,
+    pub publisher: String,
+    pub action: String,
+    pub capability: String,
+    pub operation: String,
+    pub module: Option<String>,
+    pub revision: u64,
+    pub mcp_enabled: bool,
+}

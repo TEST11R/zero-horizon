@@ -200,6 +200,20 @@ impl BindingManager {
         }
     }
 
+    pub fn ensure_operation(
+        &mut self,
+        tenant: &TenantId,
+        provider: &ProviderId,
+        operation: OperationId,
+    ) -> Result<(), BindingError> {
+        let p = self
+            .providers
+            .get_mut(&(tenant.clone(), provider.clone()))
+            .ok_or(BindingError::Denied)?;
+        p.operations.insert(operation);
+        Ok(())
+    }
+
     fn get_mut(
         &mut self,
         tenant: &TenantId,

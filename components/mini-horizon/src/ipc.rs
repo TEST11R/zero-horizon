@@ -3,7 +3,9 @@
 //! Caller-supplied tenant/app fields are labels checked against enrolled
 //! identity. Cross-app task lookup, cancel and event reads are denied.
 
-use crate::auth::{AuthError, hex_decode, hex_encode, verify_app_handshake};
+use crate::auth::{
+    AuthAuthority, AuthError, SignedEnrollment, hex_decode, hex_encode, verify_app_handshake,
+};
 use crate::bootstrap::VerifiedApp;
 use crate::contracts::{ClientId, PublisherId, TenantId};
 use crate::host_runtime::{HostRuntime, HostRuntimeError};
@@ -187,6 +189,9 @@ fn dispatch(
     if request.op == "handshake" {
         return handshake(runtime, nonce, session, &request);
     }
+    if request.op == "enroll_app" {
+        return enroll_app(runtime, &request);
+    }
     let Some(identity) = session.clone() else {
         return err("unauthenticated");
     };
@@ -343,6 +348,59 @@ fn dispatch(
             },
             Err(_) => err("denied"),
         },
+        "list_actions" => {
+            let is_admin = identity.client.as_str() == crate::mcp::ADMIN_CLIENT_ID;
+            let app_filter = if is_admin {
+                nonempty(&request.input).and_then(|s| ClientId::new(s).ok())
+            } else {
+                Some(identity.client.clone())
+            };
+            let actions = runtime.list_actions(&identity.tenant, app_filter.as_ref());
+            match serde_json::to_string(&actions) {
+                Ok(body) => IpcResponse {
+                    ok: true,
+                    error: String::new(),
+                    nonce: String::new(),
+                    task_id: 0,
+                    result: None,
+                    events: Vec::new(),
+                    revision: 0,
+                    generation: 0,
+                    body,
+                },
+                Err(_) => err("encode failed"),
+            }
+        }
+        "set_app_mcp" => {
+            let is_admin = identity.client.as_str() == crate::mcp::ADMIN_CLIENT_ID;
+            let target_app = if is_admin {
+                match ClientId::new(&request.action) {
+                    Ok(id) => id,
+                    Err(_) => return err("invalid app"),
+                }
+            } else {
+                identity.client.clone()
+            };
+            let enabled = crate::mcp::parse_enabled_flag(&request.input);
+            match runtime.set_app_mcp_enabled(&identity.tenant, &target_app, enabled) {
+                Ok(revision) => ok_revision(revision),
+                Err(_) => err("denied"),
+            }
+        }
+        "revoke_grant" => match runtime.revoke_grant(&request.input) {
+            Ok(()) => IpcResponse {
+                ok: true,
+                error: String::new(),
+                nonce: String::new(),
+                task_id: 0,
+                result: None,
+                events: Vec::new(),
+                revision: 0,
+                generation: 0,
+                body: "revoked".to_owned(),
+            },
+            Err(_) => err("denied"),
+        },
         _ => err("unknown op"),
     }
 }
@@ -369,14 +427,26 @@ fn handshake(
         Ok(value) => value,
         Err(_) => return err("denied"),
     };
-    let Some(identity) = runtime.auth().enrolled_identity(&tenant, &app) else {
-        return err("denied");
-    };
-    if identity.publisher != publisher {
-        return err("denied");
-    }
-    let Some(public_key) = runtime.auth().app_public_key(&tenant, &app) else {
-        return err("denied");
+    let (identity, public_key) = if app.as_str() == crate::mcp::ADMIN_CLIENT_ID {
+        (
+            VerifiedApp {
+                tenant: tenant.clone(),
+                client: app.clone(),
+                publisher: publisher.clone(),
+            },
+            runtime.auth().public_key_bytes(),
+        )
+    } else {
+        let Some(identity) = runtime.auth().enrolled_identity(&tenant, &app) else {
+            return err("denied");
+        };
+        if identity.publisher != publisher {
+            return err("denied");
+        }
+        let Some(public_key) = runtime.auth().app_public_key(&tenant, &app) else {
+            return err("denied");
+        };
+        (identity, public_key)
     };
     let signature = match decode64(&request.signature) {
         Some(value) => value,
@@ -405,6 +475,76 @@ fn handshake(
         revision: 0,
         generation: 0,
         body: "authenticated".to_owned(),
+    }
+}
+
+fn enroll_app(runtime: &Arc<Mutex<HostRuntime>>, request: &IpcRequest) -> IpcResponse {
+    let mut runtime = match runtime.lock() {
+        Ok(runtime) => runtime,
+        Err(_) => return err("busy"),
+    };
+    let tenant = match TenantId::new(&request.tenant) {
+        Ok(id) => id,
+        Err(_) => return err("invalid tenant"),
+    };
+    let app = match ClientId::new(&request.app) {
+        Ok(id) => id,
+        Err(_) => return err("invalid app"),
+    };
+    let publisher = match PublisherId::new(&request.publisher) {
+        Ok(id) => id,
+        Err(_) => return err("invalid publisher"),
+    };
+    let Some(public_key) = decode32(&request.public_key) else {
+        return err("invalid public key");
+    };
+    let Some(signature) = decode64(&request.signature) else {
+        return err("invalid signature");
+    };
+    let capability = if request.capability.is_empty() {
+        "arcum.host.arithmetic"
+    } else {
+        request.capability.as_str()
+    };
+    let operation = if request.operation.is_empty() {
+        "invoke"
+    } else {
+        request.operation.as_str()
+    };
+    if runtime
+        .ensure_capability_provider(&tenant, capability, "arcum.host.native", operation)
+        .is_err()
+    {
+        return err("capability provider failed");
+    }
+    let enrollment = SignedEnrollment {
+        tenant: tenant.clone(),
+        app: app.clone(),
+        publisher,
+        public_key,
+        signature,
+    };
+    if runtime
+        .enroll_signed(&enrollment, capability, operation)
+        .is_err()
+    {
+        return err("enrollment denied");
+    }
+    if request.input.contains("mcp_enabled=false") {
+        let _ = runtime.set_app_mcp_enabled(&tenant, &app, false);
+    } else if request.input.contains("mcp_enabled=true") {
+        let _ = runtime.set_app_mcp_enabled(&tenant, &app, true);
+    }
+    IpcResponse {
+        ok: true,
+        error: String::new(),
+        nonce: String::new(),
+        task_id: 0,
+        result: None,
+        events: Vec::new(),
+        revision: 0,
+        generation: 0,
+        body: "enrolled".to_owned(),
     }
 }
 
