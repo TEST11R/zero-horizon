@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optional operator-pinned runtime key allows the integrated Terminal relay to verify exact historical owned-process exit evidence after local disconnect. No descendant or lease closure claim.
+
 - Fresh integrated Host OS enrollment persists an exact per-enrollment local host identity; legacy bindings remain unchanged and new-format mismatch refuses reopen. This is not independent attestation.
 
 - Explicit Console close now detaches the exact authenticated browser session and attempts one bounded authority-checked worker close while retaining its local permit; it never promotes that acknowledgement into independent lease closure.

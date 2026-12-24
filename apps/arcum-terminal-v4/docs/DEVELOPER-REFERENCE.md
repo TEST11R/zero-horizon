@@ -553,3 +553,22 @@ bindings retain their existing identifier and are not silently migrated.
 A new identity requires authorized re-enrollment/binding rotation. This
 identifier describes the Host OS local binding, not an independently observed
 host, hardware attestation, Zero OS activation or supervisor closure proof.
+
+### Optional historical owned-process readback after Console relay
+
+For the integrated host, `ZH_T4_RUNTIME_PUBLIC_KEY_HEX` may contain the exact
+operator-pinned 32-byte runtime authority public key. It is not learned from
+ZHIP, the app seed or the browser. Without this setting no exit verification
+is claimed. With a valid pin, the host retains the exact Terminal invocation
+scope, idempotency key, input digest (which includes the hash of the signed
+Terminal dispatch), returned task and prior admission fingerprints. After the
+local relay ends it attempts one historical signed owned-exit read. Signature,
+matching task, app, publisher, enrollment key, input and admission are checked;
+missing, mismatched, unknown or unconfirmed responses do not advance authority.
+
+The observation is explicitly Host OS owned-process only, with descendants
+unconfirmed. It is logged as historical diagnostic evidence only; no Terminal
+job is completed and no lease slot is released. This optional interface is not
+independently qualified signing-key custody, an attestation, or live browser
+acceptance. The existing same-service-UID deployment does not establish custody
+separation; an operator must separately qualify any future closure authority.

@@ -44,6 +44,17 @@ fn run() -> Result<(), String> {
         "ZH_T4_WORKSPACE",
         "/var/lib/zero-horizon/workspaces/default",
     ));
+    // Public authority key must come from trusted operator configuration, not
+    // from the untrusted peer response. Absence leaves evidence unverified.
+    let runtime_authority_pin = match env::var("ZH_T4_RUNTIME_PUBLIC_KEY_HEX") {
+        Ok(value) => {
+            let bytes: [u8; 32] = hex::decode(value).map_err(|_| "invalid runtime public key")?.try_into().map_err(|_| "invalid runtime public key length")?;
+            ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| "invalid runtime public key")?;
+            Some(bytes)
+        },
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err("invalid runtime public key configuration".into()),
+    };
     fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
     eprintln!("arcum-zh-host: provisioning {}", state.display());
     let ids = provision(&state, &user_origin, &admin_origin, &user_bind, &admin_bind)?;
@@ -67,6 +78,7 @@ fn run() -> Result<(), String> {
         app: "arcum.terminal.v4".into(),
         publisher: "arcum.official".into(),
         workspace,
+        runtime_authority_pin,
     };
     let files = Arc::new(HostFileRuntime::new(cfg.clone()));
     let terminals = Arc::new(HostTerminalRuntime::new(cfg.clone()));

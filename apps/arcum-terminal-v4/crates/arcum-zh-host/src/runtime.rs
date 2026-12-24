@@ -1,6 +1,6 @@
 //! File and terminal runtimes that execute through Zero Horizon / Zero Workload.
 
-use crate::zhip::ZhipClient;
+use crate::zhip::{Invocation, ZhipClient};
 use arcum_control::{
     native_delivery::{DeliveryError, DispatchSigner, TerminalObserver},
     native_files::{Channel, FileRuntime},
@@ -40,6 +40,7 @@ pub struct HostConfig {
     pub app: String,
     pub publisher: String,
     pub workspace: PathBuf,
+    pub runtime_authority_pin: Option<[u8; 32]>,
 }
 
 fn now() -> u64 {
@@ -319,9 +320,14 @@ fn invoke(
     module: &str,
     input: &str,
 ) -> Result<serde_json::Value, String> {
+    let invocation = invoke_bound(cfg, action, capability, operation, module, input)?;
+    serde_json::from_str(&invocation.body).or_else(|_| Ok(json!({"ok": true, "raw": invocation.body})))
+}
+
+fn invoke_bound(cfg: &HostConfig, action: &str, capability: &str, operation: &str, module: &str, input: &str) -> Result<Invocation, String> {
     let mut client = ZhipClient::connect(&cfg.socket, cfg.seed, &cfg.tenant, &cfg.app, &cfg.publisher)
         .map_err(|e| e.to_string())?;
-    let (_task, body) = client
+    client
         .invoke(
             &cfg.tenant,
             &cfg.app,
@@ -332,8 +338,7 @@ fn invoke(
             module,
             input,
         )
-        .map_err(|e| e.to_string())?;
-    serde_json::from_str(&body).or_else(|_| Ok(json!({"ok": true, "raw": body})))
+        .map_err(|e| e.to_string())
 }
 
 pub struct HostTerminalRuntime {
@@ -460,7 +465,7 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
         "cols": cols,
         "rows": rows,
     });
-    let result = invoke(
+    let invocation = invoke_bound(
         &cfg,
         "terminal.shell.exec",
         "arcum.workload.pty",
@@ -472,6 +477,7 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
         eprintln!("terminal v4 pty invoke: {e}");
         io::Error::other(e)
     })?;
+    let result: serde_json::Value = serde_json::from_str(&invocation.body).map_err(io::Error::other)?;
     let socket = result
         .get("socket")
         .and_then(|v| v.as_str())
@@ -480,7 +486,21 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
     let nonce = *open.dispatch.lease.nonce.as_bytes();
     stream.set_nonblocking(true)?;
     pty.set_nonblocking(true)?;
-    relay(stream, pty, nonce)
+    let result = relay(stream, pty, nonce);
+    // Optional historical observation, not a native completion signal. The
+    // exact invocation includes the hash of the signed Terminal dispatch.
+    // Never infer the authority pin from the peer or the application seed.
+    if let Some(pin) = cfg.runtime_authority_pin {
+        let verified = (|| -> io::Result<bool> {
+            let mut client = ZhipClient::connect_readback(&cfg.socket, cfg.seed, &cfg.tenant, &cfg.app, &cfg.publisher)?;
+            let app_key = SigningKey::from_bytes(&cfg.seed).verifying_key().to_bytes();
+            client.observe_owned_exit(&pin, &cfg.tenant, &cfg.app, &cfg.publisher, &app_key, &invocation)
+        })().unwrap_or(false);
+        if verified {
+            eprintln!("terminal v4 task {}: signed owned-process exit verified; descendants/lease closure unconfirmed", invocation.task_id);
+        }
+    }
+    result
 }
 
 fn relay(

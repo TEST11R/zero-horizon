@@ -760,6 +760,7 @@
     "carrier": "deployment supplied TerminalRuntime",
     "disconnect_or_expiry_releases_claimed_slot": false,
     "explicit_close": "one bounded authority-checked worker close if stream ownership is available; otherwise local cancellation; no lease release",
+    "historical_owned_exit_readback": {"optional_pin_environment": "ZH_T4_RUNTIME_PUBLIC_KEY_HEX", "scope": "host_managed_owned_process_only_descendants_unconfirmed", "releases_lease": false},
     "browser_transport": "bounded same-origin sequential HTTP exchanges",
     "exact_credential_bound": true,
     "session_limit": 8,

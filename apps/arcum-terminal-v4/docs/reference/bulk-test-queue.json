@@ -10,7 +10,7 @@
       "work": "Verify authority-backed task-to-dispatch reconciliation and descendant cleanup before releasing Terminal lease slots.",
       "command": ["cargo", "test", "--manifest-path", "../../components/mini-horizon/Cargo.toml", "--locked", "--release", "--test", "owned_exit", "--", "--nocapture"],
       "status": "pending",
-      "local_scope": "Mini Horizon module wrapper and fixed helper only. No signed supervisor closure delivered to Terminal."
+      "local_scope": "Real local worker and signed historical owned-process ZHIP observation; Terminal verifies the producer contract with an operator pin, but no qualified descendant closure or lease release."
     },
     {
       "id": "ZH-CONSOLE-PERSISTENCE",
