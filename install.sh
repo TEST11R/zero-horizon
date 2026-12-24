@@ -1,0 +1,242 @@
+#!/usr/bin/env bash
+# Zero Horizon 1-click installer.
+#   ./install.sh
+#   curl -fsSL <raw install.sh URL> | sudo bash
+# Builds and installs mini-horizon-runtime, zh-module-worker, mini-horizon-host
+# and the zero-horizon CLI, creates persistent state, and (unless --no-systemd)
+# enables and starts zero-horizon.service. Startup mode defaults to "auto":
+# full Zero OS mode when a live CP167 broker socket is found, otherwise Host OS
+# mode reported as NOT fully Zero-activated.
+set -euo pipefail
+
+PREFIX=/usr/local
+DATA_DIR=/var/lib/zero-horizon
+RUN_DIR=/run/zero-horizon
+MODE=auto
+CP167_SOCKET=/run/zero-core/supervisor.sock
+USE_SYSTEMD=1
+REPO_DIR=""
+BRANCH=work/project-status-sync
+REPO_URL="${ZERO_HORIZON_REPO_URL:-https://github.com/TEST11R/zero-horizon.git}"
+SERVICE_DIR="${ZERO_HORIZON_SYSTEMD_DIR:-/etc/systemd/system}"
+CONFIG_DIR="${ZERO_HORIZON_CONFIG_DIR:-/etc/zero-horizon}"
+
+usage() {
+  cat <<'EOF'
+usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
+                  [--mode auto|zero-os|host-os] [--cp167-socket PATH]
+                  [--no-systemd] [--repo-dir DIR] [--branch BRANCH]
+EOF
+}
+
+need_value() { [ $# -ge 2 ] && [ -n "$2" ] || { echo "install.sh: $1 requires a value" >&2; exit 2; }; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --prefix) need_value "$@"; PREFIX=$2; shift 2 ;;
+    --prefix=*) PREFIX=${1#*=}; shift ;;
+    --data-dir) need_value "$@"; DATA_DIR=$2; shift 2 ;;
+    --data-dir=*) DATA_DIR=${1#*=}; shift ;;
+    --run-dir) need_value "$@"; RUN_DIR=$2; shift 2 ;;
+    --run-dir=*) RUN_DIR=${1#*=}; shift ;;
+    --mode) need_value "$@"; MODE=$2; shift 2 ;;
+    --mode=*) MODE=${1#*=}; shift ;;
+    --cp167-socket) need_value "$@"; CP167_SOCKET=$2; shift 2 ;;
+    --cp167-socket=*) CP167_SOCKET=${1#*=}; shift ;;
+    --no-systemd) USE_SYSTEMD=0; shift ;;
+    --repo-dir) need_value "$@"; REPO_DIR=$2; shift 2 ;;
+    --repo-dir=*) REPO_DIR=${1#*=}; shift ;;
+    --branch) need_value "$@"; BRANCH=$2; shift 2 ;;
+    --branch=*) BRANCH=${1#*=}; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "install.sh: unknown option $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$MODE" in
+  auto|zero-os|host-os) ;;
+  *) echo "install.sh: invalid --mode '$MODE' (expected auto, zero-os or host-os)" >&2; exit 2 ;;
+esac
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+# Use sudo only when the target directory is not writable by this user.
+install_dir() { # mode dir
+  local mode=$1 dir=$2
+  if mkdir -p "$dir" 2>/dev/null && [ -w "$dir" ]; then
+    chmod "$mode" "$dir"
+  else
+    as_root mkdir -p "$dir"
+    as_root chmod "$mode" "$dir"
+    as_root chown "$(id -u):$(id -g)" "$dir"
+  fi
+}
+
+install_file() { # mode src dst
+  local dstdir
+  dstdir=$(dirname "$3")
+  if [ -w "$dstdir" ]; then
+    install -m "$1" "$2" "$3"
+  else
+    as_root install -m "$1" "$2" "$3"
+  fi
+}
+
+CLONE_DIR=""
+cleanup() {
+  if [ -n "$CLONE_DIR" ] && [ -d "$CLONE_DIR" ]; then rm -rf "$CLONE_DIR"; fi
+}
+trap cleanup EXIT
+
+# 1. Locate the source tree.
+if [ -z "$REPO_DIR" ]; then
+  src="${BASH_SOURCE[0]:-}"
+  if [ -n "$src" ] && [ -f "$src" ]; then
+    here=$(CDPATH= cd -- "$(dirname -- "$src")" && pwd -P)
+    if [ -f "$here/components/mini-horizon/Cargo.toml" ]; then REPO_DIR=$here; fi
+  fi
+fi
+if [ -z "$REPO_DIR" ] && [ -f "./components/mini-horizon/Cargo.toml" ]; then
+  REPO_DIR=$(pwd -P)
+fi
+if [ -z "$REPO_DIR" ]; then
+  command -v git >/dev/null 2>&1 || die "git is required to clone $REPO_URL"
+  CLONE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/zero-horizon-src.XXXXXX")
+  log "No checkout found; cloning $REPO_URL (branch $BRANCH)"
+  git clone --quiet --depth 1 --branch "$BRANCH" "$REPO_URL" "$CLONE_DIR/repo"
+  REPO_DIR="$CLONE_DIR/repo"
+fi
+[ -f "$REPO_DIR/components/mini-horizon/Cargo.toml" ] || die "$REPO_DIR is not a zero-horizon checkout"
+[ -f "$REPO_DIR/scripts/zero-horizon" ] || die "$REPO_DIR/scripts/zero-horizon is missing"
+log "Using source: $REPO_DIR"
+
+# 2. Rust toolchain.
+for d in /opt/sentinelx-cloud-core/.cargo/bin "$HOME/.cargo/bin"; do
+  if [ -d "$d" ]; then case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac; fi
+done
+export PATH
+if ! command -v cargo >/dev/null 2>&1; then
+  log "cargo not found; installing the Rust toolchain via rustup"
+  command -v curl >/dev/null 2>&1 || die "curl is required to install Rust"
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain 1.85.0
+  PATH="$HOME/.cargo/bin:$PATH"
+  export PATH
+fi
+command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup install"
+log "Using $(cargo --version)"
+
+# 3. Build.
+MH="$REPO_DIR/components/mini-horizon"
+log "Building release binaries"
+if [ -f "$MH/Cargo.lock" ]; then
+  cargo build --release --locked --manifest-path "$MH/Cargo.toml" --bins
+else
+  cargo build --release --manifest-path "$MH/Cargo.toml" --bins
+fi
+TARGET_DIR="${CARGO_TARGET_DIR:-$MH/target}"
+for b in mini-horizon-runtime zh-module-worker mini-horizon-host; do
+  [ -x "$TARGET_DIR/release/$b" ] || die "build did not produce $b"
+done
+
+# 4. Install binaries and CLI.
+install_dir 0755 "$PREFIX/bin"
+for b in mini-horizon-runtime zh-module-worker mini-horizon-host; do
+  install_file 0755 "$TARGET_DIR/release/$b" "$PREFIX/bin/$b"
+done
+
+# 5. State directories and persistent seed.
+install_dir 0700 "$DATA_DIR"
+install_dir 0755 "$RUN_DIR"
+SEED="$DATA_DIR/runtime.seed"
+if [ ! -s "$SEED" ]; then
+  tmp_seed=$(mktemp)
+  head -c 32 /dev/urandom >"$tmp_seed"
+  install_file 0600 "$tmp_seed" "$SEED"
+  rm -f "$tmp_seed"
+  log "Generated persistent runtime seed $SEED"
+else
+  chmod 0600 "$SEED" 2>/dev/null || as_root chmod 0600 "$SEED"
+fi
+
+# 6. Configuration used by the CLI and the service.
+CONFIG="$CONFIG_DIR/zero-horizon.conf"
+install_dir 0755 "$CONFIG_DIR"
+tmp_conf=$(mktemp)
+cat >"$tmp_conf" <<EOF
+# Written by Zero Horizon install.sh
+ZH_PREFIX=$PREFIX
+ZH_DATA_DIR=$DATA_DIR
+ZH_RUN_DIR=$RUN_DIR
+ZH_MODE=$MODE
+ZH_CP167_SOCKET=$CP167_SOCKET
+EOF
+install_file 0644 "$tmp_conf" "$CONFIG"
+rm -f "$tmp_conf"
+
+tmp_cli=$(mktemp)
+sed -e "s|@@CONFIG@@|$CONFIG|g" -e "s|@@PREFIX@@|$PREFIX|g" -e "s|@@DATA_DIR@@|$DATA_DIR|g" \
+    -e "s|@@RUN_DIR@@|$RUN_DIR|g" -e "s|@@MODE@@|$MODE|g" -e "s|@@CP167_SOCKET@@|$CP167_SOCKET|g" \
+    "$REPO_DIR/scripts/zero-horizon" >"$tmp_cli"
+install_file 0755 "$tmp_cli" "$PREFIX/bin/zero-horizon"
+rm -f "$tmp_cli"
+log "Installed binaries and CLI into $PREFIX/bin"
+
+# 7. systemd service or foreground hint.
+if [ "$USE_SYSTEMD" -eq 1 ]; then
+  command -v systemctl >/dev/null 2>&1 || die "systemctl not found; re-run with --no-systemd"
+  tmp_unit=$(mktemp)
+  cat >"$tmp_unit" <<EOF
+[Unit]
+Description=Zero Horizon runtime (auto-detects Zero OS; Host OS mode is not fully Zero-activated)
+After=network.target
+
+[Service]
+Type=simple
+Environment=ZERO_HORIZON_CONFIG=$CONFIG
+ExecStart=$PREFIX/bin/mini-horizon-runtime --mode $MODE --cp167-socket $CP167_SOCKET --data-dir $DATA_DIR --socket $RUN_DIR/mini-horizon.sock --status-file $RUN_DIR/status.json --seed-file $DATA_DIR/runtime.seed --worker $PREFIX/bin/zh-module-worker
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  install_dir 0755 "$SERVICE_DIR"
+  install_file 0644 "$tmp_unit" "$SERVICE_DIR/zero-horizon.service"
+  rm -f "$tmp_unit"
+  rm -f "$RUN_DIR/status.json"
+  as_root systemctl daemon-reload
+  as_root systemctl enable zero-horizon.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon.service
+  as_root systemctl restart zero-horizon.service
+  for _ in $(seq 1 40); do
+    [ -s "$RUN_DIR/status.json" ] && break
+    sleep 0.5
+  done
+else
+  log "Skipping systemd (--no-systemd)."
+  if ! { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
+         && systemctl cat zero-horizon.service >/dev/null 2>&1; }; then
+    log "Start it with: $PREFIX/bin/zero-horizon start"
+  fi
+fi
+
+echo
+echo "Zero Horizon installed."
+echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,zero-horizon}"
+echo "  data dir:  $DATA_DIR"
+echo "  run dir:   $RUN_DIR"
+echo "  mode:      $MODE"
+if [ -s "$RUN_DIR/status.json" ]; then
+  ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" status || true
+elif [ "$USE_SYSTEMD" -eq 1 ] && [ "$MODE" = zero-os ]; then
+  echo "  activation: NOT RUNNING - --mode zero-os failed closed (Zero OS / CP167 broker unavailable)."
+  echo "  check: journalctl -u zero-horizon.service"
+  exit 3
+else
+  echo "  activation: pending (runtime not started yet). Check with: $PREFIX/bin/zero-horizon status"
+fi

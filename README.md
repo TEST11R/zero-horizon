@@ -11,6 +11,31 @@ Zero Horizon has two primary runtime components, supported by a protected securi
 
 Mini Horizon V2 chooses and coordinates work. Zero Workload executes and manages workload lifecycle through the selected backend. Zero Security Core supplies the privileged security decisions in Zero OS mode. The components share identity references, task/capability models and lifecycle contracts, while privileged cryptographic and kernel authority remains compartmentalized.
 
+## 1-Click Install
+
+On a fresh VPS or KVM, from a checkout of this repository:
+
+```sh
+./install.sh
+zero-horizon status
+```
+
+Or without a checkout (clones the repository itself):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/TEST11R/zero-horizon/work/project-status-sync/install.sh | sudo bash
+```
+
+`install.sh` installs the Rust toolchain if `cargo` is missing, builds `mini-horizon-runtime`, `zh-module-worker` and `mini-horizon-host`, installs them plus the `zero-horizon` CLI into `/usr/local/bin`, creates `/var/lib/zero-horizon` (0700) with a persistent 32-byte `runtime.seed` (0600), and enables and starts `zero-horizon.service`. Options: `--prefix`, `--data-dir`, `--run-dir`, `--mode auto|zero-os|host-os`, `--cp167-socket`, `--no-systemd`, `--repo-dir`, `--branch`.
+
+Startup mode (`--mode`, default `auto`):
+
+- **auto**: if a live Zero OS CP167 broker socket (`/run/zero-core/supervisor.sock`, or `ZERO_HORIZON_CP167_SOCKET` / `--cp167-socket`) is reachable, Zero Horizon starts in **FULL ZERO OS MODE (activated)**. If Zero OS is not found, it starts in **HOST OS MODE (Zero OS not found - NOT fully Zero-activated)** and never claims Zero protections.
+- **zero-os**: requires Zero OS. If the CP167 broker is missing or unreachable, the runtime fails closed with a non-zero exit and never falls back to Host OS mode.
+- **host-os**: always Host OS mode, reported as not fully Zero-activated.
+
+Once running in Zero OS mode, the runtime stays fail-closed and never silently downgrades to Host OS mode. `zero-horizon status` prints the activation state from `/run/zero-horizon/status.json`; `zero-horizon mode auto|zero-os|host-os` changes the configured mode and restarts.
+
 ## Operating modes
 
 1. **Host OS mode — without Zero OS.** Runs on a supported existing host OS through a host execution adapter. It offers portable, host-managed execution and reports the controls actually available. It does not claim Zero OS protection, Zero measured admission or resistance to host root/kernel/hypervisor compromise.

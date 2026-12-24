@@ -7,6 +7,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod activation;
 pub mod contract;
 pub mod cp167;
 pub mod error;
@@ -18,6 +19,11 @@ pub mod receipt;
 pub mod runtime;
 pub mod zero_native;
 
+pub use activation::{
+    ActivationDecision, ActivationError, ActivationState, CP167_SOCKET_ENV, DEFAULT_CP167_SOCKET,
+    RequestedMode, ZeroOsDetection, decide_activation, detect_zero_os, resolve_cp167_socket,
+    select_activation,
+};
 pub use contract::{
     CONTRACT_VERSION, CleanupStatus, EffectClass, ExecutionReceipt, ExitState, OperatingMode,
     QueryRequest, ResourceCeilings, SecurityProfile, SecurityRequirement, SpawnRequest,
