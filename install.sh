@@ -172,46 +172,85 @@ fi
 log "Using source: $REPO_DIR"
 
 # 2. Rust toolchain.
-# Respect explicit homes. Resolve a rustup proxy by its installation
-# directory (following the cargo symlink would lose that information).
-if [ -n "${CARGO_HOME:-}" ]; then
-  PATH="$CARGO_HOME/bin:$PATH"
-elif [ -x "$HOME/.cargo/bin/cargo" ]; then
-  PATH="$HOME/.cargo/bin:$PATH"
-elif ! command -v cargo >/dev/null && [ -x /opt/sentinelx-cloud-core/.cargo/bin/cargo ]; then
-  PATH="/opt/sentinelx-cloud-core/.cargo/bin:$PATH"
-fi
-export PATH
-if command -v rustup >/dev/null; then
-  rust_bin=$(dirname "$(command -v rustup)")
-  if [[ "$rust_bin" == */.cargo/bin ]]; then
-    export CARGO_HOME="${CARGO_HOME:-${rust_bin%/bin}}"
-    sibling="${rust_bin%/.cargo/bin}/.rustup"
-    if [ -d "$sibling/toolchains" ]; then
-      export RUSTUP_HOME="${RUSTUP_HOME:-$sibling}"
+# Resolve CARGO_HOME and RUSTUP_HOME independently. A root process can inherit
+# missing /root defaults while the installed rustup proxies/toolchains are in
+# a service-account home. A nonexistent exported path must not mask that install.
+cargo_home_has_rustup() {
+  [ -x "$1/bin/cargo" ] || [ -x "$1/bin/rustup" ]
+}
+rustup_home_has_state() {
+  [ -d "$1/toolchains" ] || [ -f "$1/settings.toml" ]
+}
+detected_cargo_home=""
+if [ -n "${CARGO_HOME:-}" ] && cargo_home_has_rustup "$CARGO_HOME"; then
+  detected_cargo_home=$CARGO_HOME
+else
+  for candidate in "$HOME/.cargo" /opt/sentinelx-cloud-core/.cargo; do
+    if cargo_home_has_rustup "$candidate"; then
+      detected_cargo_home=$candidate
+      break
     fi
+  done
+  if [ -z "$detected_cargo_home" ]; then
+    for proxy in "$(command -v cargo 2>/dev/null || true)" "$(command -v rustup 2>/dev/null || true)"; do
+      case "$proxy" in
+        */bin/cargo) candidate=${proxy%/bin/cargo} ;;
+        */bin/rustup) candidate=${proxy%/bin/rustup} ;;
+        *) continue ;;
+      esac
+      if cargo_home_has_rustup "$candidate"; then
+        detected_cargo_home=$candidate
+        break
+      fi
+    done
+  fi
+  CARGO_HOME=${detected_cargo_home:-"$HOME/.cargo"}
+fi
+
+if [ -n "${RUSTUP_HOME:-}" ] && rustup_home_has_state "$RUSTUP_HOME"; then
+  : # Preserve a valid explicitly configured Rustup home.
+else
+  detected_rustup_home=""
+  for candidate in "$(dirname "$CARGO_HOME")/.rustup" "$HOME/.rustup" /opt/sentinelx-cloud-core/.rustup; do
+    if rustup_home_has_state "$candidate"; then
+      detected_rustup_home=$candidate
+      break
+    fi
+  done
+  if [ -n "$detected_rustup_home" ]; then
+    RUSTUP_HOME=$detected_rustup_home
+  elif [ -n "${RUSTUP_HOME:-}" ]; then
+    : # Keep an explicit empty target when no pre-existing toolchain exists.
+  else
+    RUSTUP_HOME="$(dirname "$CARGO_HOME")/.rustup"
   fi
 fi
-if ! command -v cargo >/dev/null 2>&1; then
-  log "cargo not found; installing the Rust toolchain via rustup"
+export CARGO_HOME RUSTUP_HOME
+for d in "$CARGO_HOME/bin" "$HOME/.cargo/bin" /opt/sentinelx-cloud-core/.cargo/bin; do
+  if [ -d "$d" ]; then
+    case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+  fi
+done
+export PATH
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustup >/dev/null 2>&1; then
+  log "Installing Rustup into CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME"
   command -v curl >/dev/null 2>&1 || die "curl is required to install Rust"
+  mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain 1.85.0
-  PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+    | sh -s -- -y --profile minimal --default-toolchain 1.85.0 --no-modify-path
+  PATH="$CARGO_HOME/bin:$PATH"
   export PATH
 fi
-command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup install"
-if command -v rustup >/dev/null 2>&1; then
-  rustup toolchain install 1.85.0 --profile minimal >/dev/null
-  rustup toolchain install 1.89.0 --profile minimal >/dev/null
-fi
+command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup setup"
+command -v rustup >/dev/null 2>&1 || die "rustup is still not available after rustup setup"
+rustup toolchain install 1.85.0 --profile minimal >/dev/null
+rustup toolchain install 1.89.0 --profile minimal >/dev/null
 if command -v rustup >/dev/null 2>&1; then
   rustup run 1.85.0 cargo --version
   rustup run 1.89.0 cargo --version
 else
   cargo --version
 fi
-
 # 3. Build.
 MH="$REPO_DIR/components/mini-horizon"
 T4="$REPO_DIR/apps/arcum-terminal-v4"
