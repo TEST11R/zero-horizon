@@ -20,6 +20,7 @@ static int channel_exchange(int fd, struct arcum_channel *ch, const char *cmd,
                             char *resp, size_t cap, size_t *reply_len);
 #ifdef ARCUM_TEST_HOOKS
 static int g_e2e_roundtrip;
+static int g_e2e_app_dispatch;
 static int g_e2e_lock_after_roundtrip;
 static int g_e2e_lock_drop_receipt;
 static int g_e2e_lock_reset_receipt;
@@ -29,6 +30,114 @@ static int g_e2e_preauth_trickle;
 static int g_e2e_lock_partial_receipt;
 static int g_e2e_lock_pipeline;
 static unsigned int g_e2e_hold_after_roundtrip_ms;
+
+
+static int owner_e2e_parse_task_reply(const char *response, size_t response_len,
+                                     const char *expected_state,
+                                     uint64_t *task_id) {
+    static const char prefix[] = "OK task=";
+    char suffix[64];
+    size_t prefix_len = sizeof prefix - 1u;
+    int n;
+    if (!response || !task_id || response_len <= prefix_len ||
+        response_len >= 128u || memcmp(response, prefix, prefix_len) != 0)
+        return -1;
+    n = snprintf(suffix, sizeof suffix, " state=%s\n", expected_state);
+    if (n < 0 || (size_t)n >= sizeof suffix ||
+        response_len <= prefix_len + (size_t)n ||
+        memcmp(response + response_len - (size_t)n, suffix, (size_t)n) != 0)
+        return -1;
+    size_t digits_len = response_len - prefix_len - (size_t)n;
+    if (digits_len == 0 || digits_len > 20u) return -1;
+    char digits[21];
+    memcpy(digits, response + prefix_len, digits_len);
+    digits[digits_len] = '\0';
+    if (digits[0] == '0') return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long value = strtoull(digits, &end, 10);
+    if (errno || !end || *end || value == 0) return -1;
+    *task_id = (uint64_t)value;
+    return 0;
+}
+
+static int owner_e2e_app_dispatch(int fd, struct arcum_channel *ch) {
+    char response[256], command[128];
+    size_t response_len = 0;
+    uint64_t task_id = 0, queried_id = 0;
+    memset(response, 0, sizeof response);
+    int exchange_rc = channel_exchange(fd, ch, "APP_SPAWN index=1", response,
+                                       sizeof response, &response_len);
+    int parse_rc = exchange_rc == 0
+        ? owner_e2e_parse_task_reply(response, response_len, "RUNNING", &task_id)
+        : -1;
+    if (exchange_rc != 0 || parse_rc != 0) {
+        fprintf(stderr,
+            "auth-unlock: CP167 measured APP_SPAWN rejected exchange=%d parse=%d len=%zu response=[%.*s] errno=%d\n",
+            exchange_rc, parse_rc, response_len, (int)response_len, response,
+            errno);
+        return -1;
+    }
+    puts("ZH167_APP_SPAWN_RUNNING_PASS");
+
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    int n = snprintf(command, sizeof command, "APP_QUERY task=%llu",
+                     (unsigned long long)task_id);
+    if (n < 0 || (size_t)n >= sizeof command ||
+        channel_exchange(fd, ch, command, response, sizeof response,
+                         &response_len) != 0 ||
+        owner_e2e_parse_task_reply(response, response_len, "RUNNING",
+                                   &queried_id) != 0 || queried_id != task_id) {
+        fprintf(stderr, "auth-unlock: CP167 live APP_QUERY rejected\n");
+        return -1;
+    }
+    puts("ZH167_APP_QUERY_LIVE_PASS");
+
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    n = snprintf(command, sizeof command, "APP_STOP task=%llu",
+                 (unsigned long long)task_id);
+    if (n < 0 || (size_t)n >= sizeof command ||
+        channel_exchange(fd, ch, command, response, sizeof response,
+                         &response_len) != 0 ||
+        owner_e2e_parse_task_reply(response, response_len, "STOPPED",
+                                   &queried_id) != 0 || queried_id != task_id) {
+        fprintf(stderr, "auth-unlock: CP167 APP_STOP rejected\n");
+        return -1;
+    }
+    puts("ZH167_APP_STOP_PIDFD_PASS");
+
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    n = snprintf(command, sizeof command, "APP_QUERY task=%llu",
+                 (unsigned long long)task_id);
+    if (n < 0 || (size_t)n >= sizeof command ||
+        channel_exchange(fd, ch, command, response, sizeof response,
+                         &response_len) != 0 ||
+        owner_e2e_parse_task_reply(response, response_len, "STOPPED",
+                                   &queried_id) != 0 || queried_id != task_id) {
+        fprintf(stderr, "auth-unlock: CP167 post-STOP QUERY rejected\n");
+        return -1;
+    }
+    puts("ZH167_APP_QUERY_STOPPED_PASS");
+
+    /* The first signed manifest entry is deliberately the supervisor image.
+     * It is signed and enrolled for boot, but must never be dispatchable as an
+     * application. The app entry following it must still launch by actual
+     * manifest index; broker policy must not assume supervisor is last. */
+    memset(response, 0, sizeof response);
+    response_len = 0;
+    if (channel_exchange(fd, ch, "APP_SPAWN index=0", response,
+                         sizeof response, &response_len) != 0 ||
+        response_len != strlen("ERR app-dispatch-denied\n") ||
+        memcmp(response, "ERR app-dispatch-denied\n", response_len) != 0) {
+        fprintf(stderr, "auth-unlock: CP167 supervisor-image selector was not denied\n");
+        return -1;
+    }
+    puts("ZH167_SUPERVISOR_NOT_DISPATCHABLE_PASS");
+    return 0;
+}
 
 static int owner_e2e_channel_roundtrip(int fd, struct arcum_channel *ch) {
     static const uint8_t plain[] = "arcum-owner-broker-same-session-roundtrip-v1";
@@ -466,6 +575,8 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
     puts("OK state=KEY_HELD");
     fflush(stdout);
 #ifdef ARCUM_TEST_HOOKS
+    if (g_e2e_app_dispatch && owner_e2e_app_dispatch(fd, &ch) != 0)
+        goto done;
     if (g_e2e_roundtrip && owner_e2e_channel_roundtrip(fd, &ch) != 0) {
         fprintf(stderr, "auth-unlock: same-session object round-trip failed\n");
         goto done;
@@ -550,7 +661,7 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
         static const uint8_t lock_command[] = "LOCK";
         if (arcum_channel_socket_send(fd, &ch, lock_command,
                                       sizeof lock_command - 1u) != 0) {
-            fprintf(stderr, "auth-unlock: unable to send LOCK before partial receipt test\\n");
+            fprintf(stderr, "auth-unlock: unable to send LOCK before partial receipt test\n");
             goto done;
         }
         size_t partial_len = 0;
@@ -559,7 +670,7 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
                                                 &partial_len);
         if (recv_rc == 0 || ch.initialized) {
             fprintf(stderr,
-                    "auth-unlock: truncated GATED receipt was accepted as a complete frame\\n");
+                    "auth-unlock: truncated GATED receipt was accepted as a complete frame\n");
             goto done;
         }
         close(fd);
@@ -709,11 +820,11 @@ static int do_auth_unlock(const char *runtime, const char *owner, const char *vo
                                  resp, sizeof resp, &after_lock_len) == 0) {
                 fprintf(stderr,
                         "auth-unlock: same channel accepted %s after LOCK "
-                        "(reply length=%zu)\\\n",
+                        "(reply length=%zu)\\n",
                         post_lock_probes[i].description, after_lock_len);
                 goto done;
             }
-            printf("PASS same-channel %s denied after LOCK\\\n",
+            printf("PASS same-channel %s denied after LOCK\\n",
                    post_lock_probes[i].description);
         }
         puts("PASS same-channel PUT/GET/UNLOCK/duplicate-LOCK denial after LOCK");
@@ -903,6 +1014,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--require-host-confidential") == 0) require_host_confidential = 1;
 #ifdef ARCUM_TEST_HOOKS
         else if (strcmp(argv[i], "--e2e-roundtrip") == 0) g_e2e_roundtrip = 1;
+        else if (strcmp(argv[i], "--e2e-app-dispatch") == 0) g_e2e_app_dispatch = 1;
         else if (strcmp(argv[i], "--e2e-hold-after-roundtrip-ms") == 0 &&
                  i + 1 < argc) {
             char *end = NULL;

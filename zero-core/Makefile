@@ -162,10 +162,13 @@ $(BIN)/arcum-link-lifetime-guest: tests/guest-bpf-link-lifetime.c src/seal.c src
 $(BIN)/arcum-link-retain-guest: tests/guest-bpf-link-retain.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
 	$(CC) $(CFLAGS) -Isrc -DARCUM_LINK_TESTING -static -o $@ tests/guest-bpf-link-retain.c src/seal.c src/measured_exec.c src/util.c
 
-$(BIN)/arcum-measured-exec-guest: tests/guest-measured-exec.c src/seal.c src/measured_exec.c src/measured_exec.h src/util.c src/arcum.h | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -pthread -Isrc -o $@ tests/guest-measured-exec.c src/seal.c src/measured_exec.c src/util.c
+$(BIN)/arcum-measured-exec-guest: tests/guest-measured-exec.c src/seal.c src/measured_exec.c src/measured_exec.h src/seccomp.c src/util.c src/arcum.h src/admission_owner.c src/admission_owner.h ../integration/zero-process-lifecycle/include/zp_kernel_admission_rpc.h ../integration/zero-process-lifecycle/include/zp_lifecycle.h | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_LINK_TESTING -static -pthread -Isrc -o $@ tests/guest-measured-exec.c src/seal.c src/measured_exec.c src/seccomp.c src/util.c src/admission_owner.c
 
 $(BIN)/exec-verity-target: tests/exec-verity-target.S | $(BIN)
+	$(CC) -nostdlib -static -Wl,-e,_start -Wl,--build-id=none -o $@ $<
+
+$(BIN)/exec-supervisor-provider-target: tests/exec-supervisor-provider-target.S | $(BIN)
 	$(CC) -nostdlib -static -Wl,-e,_start -Wl,--build-id=none -o $@ $<
 
 $(BIN)/arcum-bpf-command-policy-guest: tests/guest-bpf-command-policy.c src/seal.c src/measured_exec.c src/measured_exec.h src/seccomp.c src/util.c src/arcum.h | $(BIN)
@@ -206,11 +209,11 @@ test-portable: test-owner-key-lease
 test-owner-key-lease: $(BIN)/arcum-owner-key-lease-test
 	$(BIN)/arcum-owner-key-lease-test
 
-$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/secretmem_layout.c src/secretmem_layout.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/secretmem_layout.c src/secretmem_layout.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c src/admission_owner.c src/admission_owner.h src/supervisor_dispatch.c src/supervisor_dispatch.h ../integration/zero-process-lifecycle/src/zp_kernel_admission_rpc.c ../integration/zero-process-lifecycle/src/zp_lifecycle.c ../integration/zero-process-lifecycle/include/zp_kernel_admission_rpc.h ../integration/zero-process-lifecycle/include/zp_lifecycle.h | $(BIN)
+	$(CC) $(CFLAGS) -static -I../integration/zero-process-lifecycle/include -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/admission_owner.c src/supervisor_dispatch.c ../integration/zero-process-lifecycle/src/zp_kernel_admission_rpc.c ../integration/zero-process-lifecycle/src/zp_lifecycle.c $(LDFLAGS)
 
-$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/secretmem_layout.c src/secretmem_layout.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
-	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
+$(BIN)/arcum-broker-test: src/broker.c src/nonce_journal.c src/nonce_journal.h src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/owner_key_lease.h src/seal_recovery.c src/seal_recovery.h src/secretmem_layout.c src/secretmem_layout.h src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c src/admission_owner.c src/admission_owner.h src/supervisor_dispatch.c src/supervisor_dispatch.h ../integration/zero-process-lifecycle/src/zp_kernel_admission_rpc.c ../integration/zero-process-lifecycle/src/zp_lifecycle.c ../integration/zero-process-lifecycle/include/zp_kernel_admission_rpc.h ../integration/zero-process-lifecycle/include/zp_lifecycle.h | $(BIN)
+	$(CC) $(CFLAGS) -DARCUM_TEST_HOOKS -static -I../integration/zero-process-lifecycle/include -o $@ src/broker.c src/nonce_journal.c src/stream_io.c src/rpc_reply.c src/rpc_budget.c src/rpc_policy.c src/volume.c src/crypto.c src/aead.c src/util.c src/probe.c src/seccomp.c src/seal.c src/measured_exec.c src/exec_manifest.c src/landlock.c src/apparmor.c src/broker_identity.c src/secure_handshake.c src/supervisor_lease.c src/owner_key_lease.c src/seal_recovery.c src/secretmem_layout.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c src/admission_owner.c src/supervisor_dispatch.c ../integration/zero-process-lifecycle/src/zp_kernel_admission_rpc.c ../integration/zero-process-lifecycle/src/zp_lifecycle.c $(LDFLAGS)
 
 $(BIN)/arcum-owner: src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/measured_exec.h src/exec_manifest.c src/exec_manifest.h src/owner_keyfile.c src/owner_keyfile.h src/owner_file.c src/owner_file.h src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/supervisor_lease.h src/channel_socket.c src/channel_frame.c | $(BIN)
 	$(CC) $(CFLAGS) -o $@ src/owner.c src/volume.c src/crypto.c src/aead.c src/util.c src/seal.c src/measured_exec.c src/exec_manifest.c src/owner_keyfile.c src/owner_file.c src/owner_object_reply.c src/rpc_budget.c src/owner_reply.c src/owner_auth_client.c src/secure_handshake.c src/supervisor_lease.c src/owner_channel.c src/owner_auth.c src/channel_socket.c src/channel_frame.c $(LDFLAGS)
@@ -394,7 +397,7 @@ $(BIN)/arcum-measured-exec-manifest-init: tests/guest-init-measured-exec-manifes
 
 # Guest-side fs-verity fixture setup for the production broker manifest pilot.
 .PHONY: broker-manifest-guest-tools
-broker-manifest-guest-tools: $(BIN)/arcum-enable-fsverity $(BIN)/exec-verity-target
+broker-manifest-guest-tools: $(BIN)/arcum-enable-fsverity $(BIN)/exec-verity-target $(BIN)/exec-supervisor-provider-target
 
 $(BIN)/arcum-enable-fsverity: tests/guest-enable-fsverity.c | $(BIN)
 	$(CC) $(CFLAGS) -static -o $@ tests/guest-enable-fsverity.c
@@ -419,3 +422,14 @@ all: $(BIN)/arcum-task-admission-cas-test
 test-portable: test-task-admission-cas
 test-task-admission-cas: $(BIN)/arcum-task-admission-cas-test
 	$(BIN)/arcum-task-admission-cas-test
+
+
+# CP167: strict, sequenced private supervisor command protocol.
+$(BIN)/arcum-supervisor-dispatch-protocol-test: tests/supervisor-dispatch-protocol-test.c src/supervisor_dispatch.c src/supervisor_dispatch.h | $(BIN)
+	$(CC) $(CFLAGS) -Isrc -o $@ tests/supervisor-dispatch-protocol-test.c src/supervisor_dispatch.c
+
+.PHONY: test-supervisor-dispatch-protocol
+all: $(BIN)/arcum-supervisor-dispatch-protocol-test
+test-portable: test-supervisor-dispatch-protocol
+test-supervisor-dispatch-protocol: $(BIN)/arcum-supervisor-dispatch-protocol-test
+	$(BIN)/arcum-supervisor-dispatch-protocol-test

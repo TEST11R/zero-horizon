@@ -13,6 +13,7 @@
 #include <linux/memfd.h>
 #include <linux/openat2.h>
 #include <linux/seccomp.h>
+#include <linux/sched.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -29,6 +30,15 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef SYS_clone3
+# if defined(__x86_64__) || defined(__aarch64__)
+#  define SYS_clone3 435
+# endif
+#endif
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x00001000
+#endif
 
 #ifndef SYS_pidfd_open
 # if defined(__x86_64__) || defined(__aarch64__)
@@ -133,6 +143,26 @@ static int proc_snapshot_read(pid_t pid, struct proc_snapshot *out) {
     }
     if (out->ppid < 0 || out->start_ticks == 0) { errno = EPROTO; return -1; }
     return 0;
+}
+
+static pid_t clone_with_pidfd(int *pidfd_out) {
+#if defined(SYS_clone3)
+    struct clone_args args;
+    if (!pidfd_out) {
+        errno = EINVAL;
+        return -1;
+    }
+    *pidfd_out = -1;
+    memset(&args, 0, sizeof args);
+    args.flags = CLONE_PIDFD;
+    args.pidfd = (uint64_t)(uintptr_t)pidfd_out;
+    args.exit_signal = SIGCHLD;
+    return (pid_t)syscall(SYS_clone3, &args, sizeof args);
+#else
+    (void)pidfd_out;
+    errno = ENOSYS;
+    return -1;
+#endif
 }
 
 static int pidfd_open_checked(pid_t pid) {
@@ -900,9 +930,15 @@ static int open_measured_exec_image(const char *path,
     how.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
     how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
     fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof how);
-    if (fd < 0) return -1;
+    if (fd < 0) {
+        fprintf(stderr, "zp-lifecycle: openat2 failed path=%s errno=%d\n", path, errno);
+        return -1;
+    }
 
-    if (fstat(fd, &before) != 0) goto fail;
+    if (fstat(fd, &before) != 0) {
+        fprintf(stderr, "zp-lifecycle: measured image fstat failed errno=%d\n", errno);
+        goto fail;
+    }
     if (!S_ISREG(before.st_mode) ||
         before.st_size <= 0 ||
         (before.st_mode & (S_ISUID | S_ISGID)) != 0 ||
@@ -910,12 +946,17 @@ static int open_measured_exec_image(const char *path,
         errno = EACCES;
         goto fail;
     }
-    if (validate_exec_elf_fd(fd) != 0) goto fail;
+    if (validate_exec_elf_fd(fd) != 0) {
+        fprintf(stderr, "zp-lifecycle: measured image ELF validation failed errno=%d\n", errno);
+        goto fail;
+    }
 
     memset(&measured, 0, sizeof measured);
     measured.header.digest_size = sizeof measured.bytes;
-    if (ioctl(fd, FS_IOC_MEASURE_VERITY, &measured.header) != 0)
+    if (ioctl(fd, FS_IOC_MEASURE_VERITY, &measured.header) != 0) {
+        fprintf(stderr, "zp-lifecycle: FS_IOC_MEASURE_VERITY failed errno=%d\n", errno);
         goto fail;
+    }
     if (measured.header.digest_algorithm != FS_VERITY_HASH_ALG_SHA256 ||
         measured.header.digest_size != 32u) {
         errno = EPROTONOSUPPORT;
@@ -924,11 +965,15 @@ static int open_measured_exec_image(const char *path,
     for (size_t i = 0; i < 32; i++)
         diff |= (uint8_t)(measured.bytes[i] ^ expected_sha256[i]);
     if (diff != 0) {
+        fprintf(stderr, "zp-lifecycle: measured app digest differs from signed catalog\n");
         errno = EKEYREJECTED;
         goto fail;
     }
 
-    if (fstat(fd, &after) != 0) goto fail;
+    if (fstat(fd, &after) != 0) {
+        fprintf(stderr, "zp-lifecycle: measured image post-ioctl fstat failed errno=%d\n", errno);
+        goto fail;
+    }
     if (!exec_source_stat_unchanged(&before, &after)) {
         errno = ESTALE;
         goto fail;
@@ -969,8 +1014,21 @@ static int read_child_message(int fd, struct child_message *msg, int timeout_ms)
 
 static int member_alive(const struct zp_member *member) {
     uint64_t ticks, ns_device, ns_inode;
-    int alive = pidfd_alive(member->pidfd);
+    int alive;
+    if (!member || member->pidfd < 0) { errno = EINVAL; return -1; }
+    alive = pidfd_alive(member->pidfd);
     if (alive != 1) { if (alive == 0) errno = ESRCH; return -1; }
+    if (member->ref.identity_source == ZP_IDENTITY_SOURCE_KERNEL_PIDFD) {
+        /* pidfd pins the task identity. Zero Core separately validates its
+         * exact TASK_STORAGE + inventory identity on every admission/release. */
+        alive = pidfd_alive(member->pidfd);
+        if (alive != 1) { if (alive == 0) errno = ESRCH; return -1; }
+        return 0;
+    }
+    if (member->ref.identity_source != ZP_IDENTITY_SOURCE_PROCFS) {
+        errno = EPROTO;
+        return -1;
+    }
     if (snapshot_identity(member->ref.pid, &ticks, &ns_device, &ns_inode) != 0)
         return -1;
     if (ticks != member->ref.start_ticks ||
@@ -1016,6 +1074,25 @@ static int reap_member(struct zp_member *member) {
     return 0;
 }
 
+static int signal_member(struct zp_group *group,
+                         struct zp_member *member, int signal_number) {
+    if (!group || !member || member->pidfd < 0 ||
+        (signal_number != SIGTERM && signal_number != SIGKILL)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (group->kernel_admitted) {
+        if (!group->signal_kernel_workload) {
+            errno = EPERM;
+            return -1;
+        }
+        return group->signal_kernel_workload(
+            member->pidfd, &member->ref, signal_number,
+            group->kernel_admission_context);
+    }
+    return pidfd_send(member->pidfd, signal_number);
+}
+
 static int kill_all(struct zp_group *group) {
     size_t i;
     int result = 0;
@@ -1029,7 +1106,8 @@ static int kill_all(struct zp_group *group) {
         if (member->pidfd < 0) continue;
         alive = pidfd_alive(member->pidfd);
         if (alive == 0) continue;
-        if (alive < 0 || (pidfd_send(member->pidfd, SIGKILL) != 0 && errno != ESRCH))
+        if (alive < 0 ||
+            (signal_member(group, member, SIGKILL) != 0 && errno != ESRCH))
             result = -1;
     }
     for (i = 0; i < group->member_count; i++) {
@@ -1084,6 +1162,37 @@ int zp_group_init(struct zp_group *group, uint64_t generation) {
     return 0;
 }
 
+int zp_group_init_kernel_admitted(
+    struct zp_group *group, uint64_t generation,
+    zp_kernel_supervisor_verify_fn verify_supervisor,
+    zp_kernel_workload_verify_fn verify_workload,
+    zp_kernel_workload_signal_fn signal_workload,
+    void *context) {
+    int saved;
+
+    if (!group || generation == 0 || !verify_supervisor || !verify_workload ||
+        !signal_workload) {
+        errno = EINVAL;
+        return -1;
+    }
+    /* The Zero Core owner-thread adapter must attest that this process is the
+     * authorized supervisor and the kernel enforcement/Guardian set is armed
+     * before any workload fork can occur. */
+    errno = 0;
+    if (verify_supervisor(generation, context) != 0) {
+        saved = errno ? errno : EKEYREJECTED;
+        errno = saved;
+        return -1;
+    }
+    if (zp_group_init(group, generation) != 0) return -1;
+    group->kernel_admitted = 1;
+    group->verify_kernel_supervisor = verify_supervisor;
+    group->verify_kernel_workload = verify_workload;
+    group->signal_kernel_workload = signal_workload;
+    group->kernel_admission_context = context;
+    return 0;
+}
+
 static int zp_group_spawn_exec_held_internal(
                              struct zp_group *group, const char *path,
                              const uint8_t expected_sha256[32],
@@ -1092,8 +1201,8 @@ static int zp_group_spawn_exec_held_internal(
                              enum zp_member_role role,
                              struct zp_process_ref *out_ref) {
     struct stat executable_stat;
-    struct proc_snapshot snap;
-    struct zp_member member;
+    struct proc_snapshot snap = {0};
+    struct zp_member member = {0};
     struct child_message msg;
     uint8_t measured_sha256[32] = {0};
     int executable_fd = -1, status_pipe[2] = {-1, -1};
@@ -1108,9 +1217,20 @@ static int zp_group_spawn_exec_held_internal(
         errno = EINVAL;
         return -1;
     }
+    if (group->kernel_admitted &&
+        (!fsverity_source || !group->verify_kernel_workload ||
+         !group->verify_kernel_supervisor)) {
+        errno = EPERM;
+        return -1;
+    }
+    member.pidfd = -1;
+    member.exec_status_fd = -1;
     if (group->state != ZP_GROUP_PREPARING) { errno = EPERM; return -1; }
     if (group->member_count >= ZP_GROUP_MAX_MEMBERS) { errno = ENOSPC; return -1; }
-    if (validate_launch_vectors(argv, envp) != 0) return -1;
+    if (validate_launch_vectors(argv, envp) != 0) {
+        fprintf(stderr, "zp-lifecycle: launch vector validation failed errno=%d\n", errno);
+        return -1;
+    }
 
     if (fsverity_source)
         executable_fd = open_measured_exec_image(path, expected_sha256,
@@ -1118,12 +1238,52 @@ static int zp_group_spawn_exec_held_internal(
                                                   measured_sha256);
     else
         executable_fd = open_exec_image(path, &executable_stat);
-    if (executable_fd < 0) return -1;
-    if (pipe2(status_pipe, O_CLOEXEC) != 0) goto parent_fail;
+    if (executable_fd < 0) {
+        fprintf(stderr, "zp-lifecycle: measured executable open failed path=%s errno=%d\n", path, errno);
+        return -1;
+    }
+    member.ref.generation = group->generation;
+    member.ref.role = role;
+    member.ref.slot = (uint32_t)group->member_count;
+    member.ref.exec_integrity = fsverity_source
+        ? ZP_EXEC_INTEGRITY_FSVERITY_SHA256 : ZP_EXEC_INTEGRITY_SEALED_SNAPSHOT;
+    member.ref.exec_device = (uint64_t)executable_stat.st_dev;
+    member.ref.exec_inode = (uint64_t)executable_stat.st_ino;
+    member.ref.exec_size = (uint64_t)executable_stat.st_size;
+    member.ref.exec_mtime_ns =
+        (int64_t)executable_stat.st_mtim.tv_sec * 1000000000LL +
+        (int64_t)executable_stat.st_mtim.tv_nsec;
+    if (fsverity_source)
+        memcpy(member.ref.exec_sha256, measured_sha256,
+               sizeof member.ref.exec_sha256);
+    if (pipe2(status_pipe, O_CLOEXEC) != 0) {
+        fprintf(stderr, "zp-lifecycle: status pipe creation failed errno=%d\n", errno);
+        goto parent_fail;
+    }
 
-    pid = fork();
-    if (pid < 0) goto parent_fail;
+    /* A lease/Guardian can be revoked after group initialization. Revalidate
+     * the authorized supervisor at the last userspace point before fork so a
+     * stale supervisor cannot consume another kernel spawn permit. */
+    if (group->kernel_admitted) {
+        errno = 0;
+        if (group->verify_kernel_supervisor(
+                group->generation, group->kernel_admission_context) != 0) {
+            int saved = errno ? errno : EKEYREJECTED;
+            errno = saved;
+            goto parent_fail;
+        }
+    }
+    /* After Zero ARM, pidfd_open is intentionally blindfolded with
+     * ESRCH. Kernel-admitted mode must receive the pidfd atomically from
+     * clone3(CLONE_PIDFD); it must never fall back to opening by PID. */
+    pid = group->kernel_admitted ?
+        clone_with_pidfd(&pidfd) : fork();
+    if (pid < 0) {
+        fprintf(stderr, "zp-lifecycle: clone/fork failed errno=%d\n", errno);
+        goto parent_fail;
+    }
     if (pid == 0) {
+        if (pidfd >= 0) close(pidfd);
         close(status_pipe[0]);
         child_launch_exec(group->owner_pid, executable_fd, status_pipe[1],
                           fsverity_source, group->gate, group->gate_size,
@@ -1136,10 +1296,35 @@ static int zp_group_spawn_exec_held_internal(
     close(executable_fd);
     executable_fd = -1;
 
-    pidfd = pidfd_open_checked(pid);
-    if (pidfd < 0) goto child_fail;
-    if (proc_snapshot_read(pid, &snap) != 0) goto child_fail;
-    if (snap.ppid != group->owner_pid) { errno = EPERM; goto child_fail; }
+    member.ref.pid = pid;
+    if (group->kernel_admitted) {
+        member.ref.identity_source = ZP_IDENTITY_SOURCE_KERNEL_PIDFD;
+        member.ref.start_ticks = 0;
+        member.ref.pid_ns_device = 0;
+        member.ref.pid_ns_inode = 0;
+        /* clone3(CLONE_PIDFD) atomically binds the returned descriptor to
+         * the child PID; unlike pidfd_open(), this remains available after
+         * the supervisor's post-ARM pidfd syscall blindfold. */
+        if (pidfd < 0 || pidfd_alive(pidfd) != 1) {
+            if (pidfd >= 0) {
+                close(pidfd);
+                pidfd = -1;
+            }
+            errno = ESTALE;
+            goto child_fail;
+        }
+    } else {
+        pidfd = pidfd_open_checked(pid);
+        if (pidfd < 0) goto child_fail;
+    }
+    if (!group->kernel_admitted) {
+        if (proc_snapshot_read(pid, &snap) != 0) {
+            fprintf(stderr, "zp-lifecycle: procfs child identity read failed pid=%ld errno=%d\n",
+                    (long)pid, errno);
+            goto child_fail;
+        }
+        if (snap.ppid != group->owner_pid) { errno = EPERM; goto child_fail; }
+    }
 
     message_rc = read_child_message(status_pipe[0], &msg, ZP_EXEC_READY_TIMEOUT_MS);
     if (message_rc != 1 || msg.type != CHILD_READY) {
@@ -1147,10 +1332,11 @@ static int zp_group_spawn_exec_held_internal(
             errno = msg.error_number > 0 ? msg.error_number : EACCES;
         else if (message_rc == 0)
             errno = ECHILD;
+        fprintf(stderr, "zp-lifecycle: child pre-exec setup failed type=%u child_errno=%d read_rc=%d\n",
+                msg.type, msg.error_number, message_rc);
         goto child_fail;
     }
 
-    memset(&member, 0, sizeof(member));
     member.pidfd = pidfd;
     member.exec_status_fd = status_pipe[0];
     member.state = ZP_MEMBER_HELD;
@@ -1158,16 +1344,17 @@ static int zp_group_spawn_exec_held_internal(
     member.ref.pid = pid;
     member.ref.role = role;
     member.ref.slot = (uint32_t)group->member_count;
-    member.ref.exec_integrity = fsverity_source ?
-        ZP_EXEC_INTEGRITY_FSVERITY_SHA256 :
-        ZP_EXEC_INTEGRITY_SEALED_SNAPSHOT;
     if (fsverity_source)
         memcpy(member.ref.exec_sha256, measured_sha256,
                sizeof member.ref.exec_sha256);
-    member.ref.start_ticks = snap.start_ticks;
-    if (snapshot_identity(pid, &member.ref.start_ticks,
-                          &member.ref.pid_ns_device, &member.ref.pid_ns_inode) != 0)
-        goto child_fail;
+    if (!group->kernel_admitted) {
+        member.ref.identity_source = ZP_IDENTITY_SOURCE_PROCFS;
+        member.ref.start_ticks = snap.start_ticks;
+        if (snapshot_identity(pid, &member.ref.start_ticks,
+                              &member.ref.pid_ns_device,
+                              &member.ref.pid_ns_inode) != 0)
+            goto child_fail;
+    }
     member.ref.exec_device = (uint64_t)executable_stat.st_dev;
     member.ref.exec_inode = (uint64_t)executable_stat.st_ino;
     member.ref.exec_size = (uint64_t)executable_stat.st_size;
@@ -1175,6 +1362,17 @@ static int zp_group_spawn_exec_held_internal(
         (int64_t)executable_stat.st_mtim.tv_sec * 1000000000LL +
         (int64_t)executable_stat.st_mtim.tv_nsec;
     if (pidfd_alive(pidfd) != 1) { errno = ESRCH; goto child_fail; }
+    if (group->kernel_admitted) {
+        errno = 0;
+        if (group->verify_kernel_workload(
+                pidfd, &member.ref, group->kernel_admission_context) != 0) {
+            int saved = errno ? errno : EKEYREJECTED;
+            fprintf(stderr, "zp-lifecycle: owner workload pidfd verification failed pid=%ld errno=%d\n",
+                    (long)pid, saved);
+            errno = saved;
+            goto child_fail;
+        }
+    }
 
     group->members[group->member_count++] = member;
     *out_ref = member.ref;
@@ -1185,7 +1383,12 @@ child_fail:
     {
         int saved = errno;
         if (pidfd >= 0) {
-            (void)pidfd_send(pidfd, SIGKILL);
+            member.pidfd = pidfd;
+            if (group->kernel_admitted &&
+                member.ref.identity_source == ZP_IDENTITY_SOURCE_KERNEL_PIDFD)
+                (void)signal_member(group, &member, SIGKILL);
+            else
+                (void)pidfd_send(pidfd, SIGKILL);
             (void)pidfd_wait(pidfd, 1000);
             close(pidfd);
         } else {
@@ -1266,11 +1469,61 @@ int zp_group_abort(struct zp_group *group) {
     return rc;
 }
 
+static int zp_group_revalidate_kernel_admission(struct zp_group *group,
+                                                   int mark_enrolled) {
+    if (!group || !group->kernel_admitted ||
+        !group->verify_kernel_supervisor ||
+        !group->verify_kernel_workload) {
+        errno = EPERM;
+        return -1;
+    }
+    if (getpid() != group->owner_pid) {
+        errno = ECHILD;
+        return -1;
+    }
+    errno = 0;
+    if (group->verify_kernel_supervisor(group->generation,
+                                        group->kernel_admission_context) != 0) {
+        if (errno == 0) errno = EKEYREJECTED;
+        return -1;
+    }
+    for (size_t i = 0; i < group->member_count; i++) {
+        struct zp_member *member = &group->members[i];
+        if (member_alive(member) != 0) return -1;
+        errno = 0;
+        if (group->verify_kernel_workload(
+                member->pidfd, &member->ref,
+                group->kernel_admission_context) != 0) {
+            if (errno == 0) errno = EKEYREJECTED;
+            return -1;
+        }
+        if (mark_enrolled) member->state = ZP_MEMBER_ENROLLED;
+    }
+    return 0;
+}
+
+int zp_group_freeze_kernel_admitted(struct zp_group *group) {
+    if (!group || !group->kernel_admitted ||
+        group->state != ZP_GROUP_PREPARING || group->member_count == 0) {
+        errno = EPERM;
+        return -1;
+    }
+    if (zp_group_revalidate_kernel_admission(group, 1) != 0) {
+        int saved = errno ? errno : EKEYREJECTED;
+        (void)zp_group_abort(group);
+        errno = saved;
+        return -1;
+    }
+    group->state = ZP_GROUP_FROZEN;
+    return 0;
+}
+
 int zp_group_freeze(struct zp_group *group, zp_enroll_fn enroll_fn,
                     zp_arm_fn arm_fn, void *context) {
     size_t i;
     int saved;
     if (!group || !enroll_fn || !arm_fn) { errno = EINVAL; return -1; }
+    if (group->kernel_admitted) { errno = EPERM; return -1; }
     if (group->state != ZP_GROUP_PREPARING || group->member_count == 0) {
         errno = EPERM;
         return -1;
@@ -1327,6 +1580,13 @@ int zp_group_release_all(struct zp_group *group) {
     if (!group) { errno = EINVAL; return -1; }
     if (group->state != ZP_GROUP_FROZEN || !group->gate) {
         errno = EPERM;
+        return -1;
+    }
+    if (group->kernel_admitted &&
+        zp_group_revalidate_kernel_admission(group, 0) != 0) {
+        int saved = errno ? errno : EKEYREJECTED;
+        (void)zp_group_abort(group);
+        errno = saved;
         return -1;
     }
     for (i = 0; i < group->member_count; i++) {
@@ -1405,7 +1665,8 @@ int zp_group_shutdown(struct zp_group *group, int grace_ms) {
         int alive = pidfd_alive(group->members[i].pidfd);
         if (alive == 0) continue;
         if (alive < 0 ||
-            (pidfd_send(group->members[i].pidfd, SIGTERM) != 0 && errno != ESRCH))
+            (signal_member(group, &group->members[i], SIGTERM) != 0 &&
+             errno != ESRCH))
             result = -1;
     }
     for (i = 0; i < group->member_count; i++) {
@@ -1421,7 +1682,8 @@ int zp_group_shutdown(struct zp_group *group, int grace_ms) {
             result = -1;
         } else if (wait_rc == 0) {
             int kill_wait;
-            if (pidfd_send(group->members[i].pidfd, SIGKILL) != 0 && errno != ESRCH)
+            if (signal_member(group, &group->members[i], SIGKILL) != 0 &&
+                errno != ESRCH)
                 result = -1;
             kill_wait = pidfd_wait(group->members[i].pidfd, 1000);
             if (kill_wait != 1 || reap_member(&group->members[i]) != 0)
@@ -1456,6 +1718,11 @@ int zp_group_destroy(struct zp_group *group) {
         group->gate_fd = -1;
     }
     group->member_count = 0;
+    group->kernel_admitted = 0;
+    group->verify_kernel_supervisor = NULL;
+    group->verify_kernel_workload = NULL;
+    group->signal_kernel_workload = NULL;
+    group->kernel_admission_context = NULL;
     group->state = ZP_GROUP_EMPTY;
     return 0;
 }
