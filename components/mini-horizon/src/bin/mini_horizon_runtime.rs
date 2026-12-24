@@ -67,7 +67,7 @@ fn fixture_setup_runtime(runtime: &mut HostRuntime) -> Result<(), HostRuntimeErr
     Ok(())
 }
 
-const USAGE: &str = "usage: mini-horizon-runtime [--mode auto|zero-os|host-os] [--cp167-socket PATH] [--data-dir PATH] [--socket PATH] [--worker PATH] [--seed-file PATH] [--seed-byte N] [--status-file PATH] [--terminal-workspace PATH] [--fixture-setup]";
+const USAGE: &str = "usage: mini-horizon-runtime [--mode auto|zero-os|host-os] [--cp167-socket PATH] [--data-dir PATH] [--socket PATH] [--worker PATH] [--seed-file PATH] [--seed-byte N] [--status-file PATH] [--terminal-workspace PATH] [--terminal-peer-uid UID --terminal-peer-tenant ID] [--fixture-setup]";
 
 struct Options {
     data: PathBuf,
@@ -77,6 +77,8 @@ struct Options {
     seed_file: Option<PathBuf>,
     status_file: Option<PathBuf>,
     terminal_workspace: Option<PathBuf>,
+    terminal_peer_uid: Option<u32>,
+    terminal_peer_tenant: Option<String>,
     cp167_socket: Option<PathBuf>,
     mode: RequestedMode,
     fixture_setup: bool,
@@ -94,6 +96,8 @@ fn parse_options() -> Result<Options, String> {
         seed_file: None,
         status_file: None,
         terminal_workspace: None,
+        terminal_peer_uid: None,
+        terminal_peer_tenant: None,
         cp167_socket: None,
         mode: RequestedMode::Auto,
         fixture_setup: false,
@@ -120,6 +124,11 @@ fn parse_options() -> Result<Options, String> {
             "--seed-file" => options.seed_file = Some(PathBuf::from(value()?)),
             "--status-file" => options.status_file = Some(PathBuf::from(value()?)),
             "--terminal-workspace" => options.terminal_workspace = Some(PathBuf::from(value()?)),
+            "--terminal-peer-uid" => {
+                options.terminal_peer_uid =
+                    Some(value()?.parse().map_err(|_| "invalid terminal peer uid")?)
+            }
+            "--terminal-peer-tenant" => options.terminal_peer_tenant = Some(value()?),
             "--cp167-socket" => options.cp167_socket = Some(PathBuf::from(value()?)),
             "--seed-byte" => {
                 if let Ok(value) = value()?.parse::<u8>() {
@@ -360,6 +369,18 @@ fn main() -> ExitCode {
             return fail(&format!("fixture setup failed: {error:?}"));
         }
     }
+    let server = IpcServer::new(runtime);
+    let server = match (
+        options.terminal_peer_uid,
+        options.terminal_peer_tenant.as_deref(),
+    ) {
+        (None, None) => server,
+        (Some(uid), Some(tenant)) => match server.with_terminal_peer(uid, tenant) {
+            Ok(server) => server,
+            Err(_) => return fail("invalid distinct Terminal peer configuration"),
+        },
+        _ => return fail("terminal peer uid and tenant must be configured together"),
+    };
     if let Some(status) = &options.status_file {
         if let Err(message) = write_status(
             status,
@@ -377,7 +398,6 @@ fn main() -> ExitCode {
             return fail(&message);
         }
     }
-    let server = IpcServer::new(runtime);
     if let Err(error) = server.serve(&options.socket) {
         eprintln!("ipc serve failed: {error}");
         return ExitCode::from(1);

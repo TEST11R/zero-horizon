@@ -383,3 +383,31 @@ workspace fields fail closed before launch. No ZHIP caller can change this
 configuration. The helper continues opening directories without following
 links; the check is a local routing fence, not independent host UID isolation,
 full PTY confinement or authority to access arbitrary server files.
+
+### Optional distinct-UID Terminal IPC path (Host OS lab)
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The default same-UID deployment is unchanged and does not prove independent
+runtime signing-key custody. An independently administered Host OS lab may
+start Mini Horizon with `--terminal-peer-uid UID --terminal-peer-tenant ID`
+together. The UID must be a distinct, non-root service identity and the tenant
+must be valid. The runtime-owned Unix socket is restricted to mode 0660 in
+this opt-in configuration. Its group must already be provisioned specifically
+for the two authorized services; other group members still fail the exact
+kernel peer UID check. The separate peer can authenticate only the enrolled
+`arcum.terminal.v4` / `arcum.official` client for that tenant and only invoke,
+read/cancel its own tasks, issue its existing scoped action-grant request and
+read historical owned-process exits. Enrollment, registration and unrelated
+operator actions remain unavailable on that peer. Existing Ed25519 application
+handshake and runtime grant/resource checks still apply. Zero OS startup does
+not accept this Host OS peer option.
+
+This code does not create users, change existing service ownership, expose
+runtime.seed, configure group membership, alter existing filesystem ACLs or
+install a new service. An operator must provision distinct UID and private
+app credential custody, a suitable socket group, and an independently pinned
+runtime public key for Terminal. Keep the runtime signing seed inaccessible
+to the Terminal service; never share the data directory to solve socket access.
+No live installation or cross-UID handshake was exercised in the disposable
+sandbox. Descendant containment and actual independent closure remain separate.

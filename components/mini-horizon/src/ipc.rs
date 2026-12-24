@@ -105,14 +105,104 @@ pub fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Optional operator-provisioned, distinct non-root Terminal service UID.
+/// This affects only local transport admission, never application authority.
+#[derive(Clone)]
+struct TerminalPeer {
+    uid: u32,
+    tenant: String,
+}
+
+#[derive(Clone, Copy)]
+enum PeerRole<'a> {
+    RuntimeOwner,
+    Terminal(&'a TerminalPeer),
+}
+
+fn peer_role<'a>(
+    runtime_uid: u32,
+    peer_uid: u32,
+    terminal: Option<&'a TerminalPeer>,
+) -> Option<PeerRole<'a>> {
+    if peer_uid == runtime_uid {
+        Some(PeerRole::RuntimeOwner)
+    } else if peer_uid != 0 {
+        terminal
+            .filter(|p| p.uid == peer_uid)
+            .map(PeerRole::Terminal)
+    } else {
+        None
+    }
+}
+
+impl PeerRole<'_> {
+    fn permits(&self, request: &IpcRequest) -> bool {
+        match self {
+            Self::RuntimeOwner => true,
+            Self::Terminal(peer) => {
+                request.tenant == peer.tenant
+                    && request.app == "arcum.terminal.v4"
+                    && request.publisher == "arcum.official"
+                    && matches!(
+                        request.op.as_str(),
+                        "handshake"
+                            | "issue_grant"
+                            | "invoke"
+                            | "observe"
+                            | "events"
+                            | "cancel"
+                            | "observe_owned_exit"
+                    )
+            }
+        }
+    }
+}
+
 pub struct IpcServer {
     runtime: Arc<Mutex<HostRuntime>>,
+    terminal_peer: Option<Arc<TerminalPeer>>,
 }
 
 impl IpcServer {
     pub fn new(runtime: HostRuntime) -> Self {
         Self {
             runtime: Arc::new(Mutex::new(runtime)),
+            terminal_peer: None,
+        }
+    }
+
+    /// Enable the existing Terminal action path for one distinct service UID.
+    /// The operator must provide a private provisioned account and socket group.
+    /// Same-UID deployments are unchanged unless explicitly configured.
+    pub fn with_terminal_peer(mut self, uid: u32, tenant: &str) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let own = rustix::process::geteuid().as_raw();
+            if uid == 0
+                || uid == own
+                || own == 0
+                || TenantId::new(tenant).is_err()
+                || self
+                    .runtime
+                    .lock()
+                    .map_err(|_| std::io::Error::other("busy"))?
+                    .mode()
+                    != zero_workload::OperatingMode::HostOs
+            {
+                return Err(std::io::Error::other(
+                    "invalid distinct Host OS Terminal peer",
+                ));
+            }
+            self.terminal_peer = Some(Arc::new(TerminalPeer {
+                uid,
+                tenant: tenant.to_owned(),
+            }));
+            Ok(self)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (uid, tenant);
+            Err(std::io::Error::other("unsupported distinct peer"))
         }
     }
 
@@ -122,6 +212,9 @@ impl IpcServer {
             std::fs::remove_file(socket)?;
         }
         let listener = UnixListener::bind(socket)?;
+        if self.terminal_peer.is_some() {
+            restrict_peer_socket(socket)?;
+        }
         listener.set_nonblocking(false)?;
         let runtime = Arc::downgrade(&self.runtime);
         std::thread::Builder::new()
@@ -138,29 +231,48 @@ impl IpcServer {
         for stream in listener.incoming() {
             let mut stream = stream?;
             let runtime = Arc::clone(&self.runtime);
+            let terminal = self.terminal_peer.clone();
             std::thread::spawn(move || {
-                let _ = handle_client(&runtime, &mut stream);
+                let _ = handle_client(&runtime, &mut stream, terminal.as_deref());
             });
         }
         Ok(())
     }
 
     pub fn serve_once(&self, stream: &mut UnixStream) -> std::io::Result<()> {
-        handle_client(&self.runtime, stream)
+        handle_client(&self.runtime, stream, self.terminal_peer.as_deref())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn restrict_peer_socket(socket: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    let metadata = std::fs::symlink_metadata(socket)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(std::io::Error::other("socket ownership denied"));
+    }
+    // No world access. Exact peer UID plus Ed25519 enrollment still governs
+    // dispatch even for other members of the socket group.
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o660))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn restrict_peer_socket(_socket: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("unsupported distinct peer"))
 }
 
 fn handle_client(
     runtime: &Arc<Mutex<HostRuntime>>,
     stream: &mut UnixStream,
+    terminal: Option<&TerminalPeer>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    if !peer_uid_ok(stream) {
+    let Some(role) = peer_scope(stream, terminal) else {
         let response = err("peer uid denied");
         write_frame(stream, &serde_json::to_vec(&response).unwrap())?;
         return Ok(());
-    }
+    };
     let nonce = random_nonce();
     let challenge = IpcResponse {
         ok: true,
@@ -187,7 +299,11 @@ fn handle_client(
                 continue;
             }
         };
-        let response = dispatch(runtime, &nonce, &mut session, request);
+        let response = if role.permits(&request) {
+            dispatch(runtime, &nonce, &mut session, request)
+        } else {
+            err("peer scope denied")
+        };
         write_frame(stream, &serde_json::to_vec(&response).unwrap())?;
     }
 }
@@ -578,19 +694,75 @@ fn enroll_app(runtime: &Arc<Mutex<HostRuntime>>, request: &IpcRequest) -> IpcRes
     }
 }
 
-fn peer_uid_ok(stream: &UnixStream) -> bool {
+fn peer_scope<'a>(stream: &UnixStream, terminal: Option<&'a TerminalPeer>) -> Option<PeerRole<'a>> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsFd;
-        match rustix::net::sockopt::socket_peercred(stream.as_fd()) {
-            Ok(cred) => cred.uid.as_raw() == rustix::process::geteuid().as_raw(),
-            Err(_) => false,
-        }
+        let cred = rustix::net::sockopt::socket_peercred(stream.as_fd()).ok()?;
+        peer_role(
+            rustix::process::geteuid().as_raw(),
+            cred.uid.as_raw(),
+            terminal,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = stream;
-        false
+        let _ = (stream, terminal);
+        None
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use crate::ipc_client::empty_request;
+    #[test]
+    fn optional_distinct_peer_is_exact_terminal_scope_not_owner() {
+        let peer = TerminalPeer {
+            uid: 2000,
+            tenant: "lab.tenant".into(),
+        };
+        assert!(peer_role(1000, 2000, None).is_none());
+        assert!(peer_role(1000, 2001, Some(&peer)).is_none());
+        assert!(peer_role(1000, 0, Some(&peer)).is_none());
+        let restricted = peer_role(1000, 2000, Some(&peer)).unwrap();
+        let owner = peer_role(1000, 1000, Some(&peer)).unwrap();
+        let mut request = empty_request("handshake");
+        request.tenant = "lab.tenant".into();
+        request.app = "arcum.terminal.v4".into();
+        request.publisher = "arcum.official".into();
+        for op in [
+            "handshake",
+            "issue_grant",
+            "invoke",
+            "observe",
+            "events",
+            "cancel",
+            "observe_owned_exit",
+        ] {
+            request.op = op.into();
+            assert!(restricted.permits(&request));
+        }
+        for op in [
+            "enroll_app",
+            "register_action",
+            "register_module",
+            "set_mcp_enabled",
+            "issue_owner_grant",
+        ] {
+            request.op = op.into();
+            assert!(!restricted.permits(&request));
+            assert!(owner.permits(&request));
+        }
+        request.op = "invoke".into();
+        request.app = "another.app".into();
+        assert!(!restricted.permits(&request));
+        request.app = "arcum.terminal.v4".into();
+        request.tenant = "another.tenant".into();
+        assert!(!restricted.permits(&request));
+        request.tenant = "lab.tenant".into();
+        request.publisher = "another.publisher".into();
+        assert!(!restricted.permits(&request));
     }
 }
 

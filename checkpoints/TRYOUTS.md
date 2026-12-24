@@ -999,3 +999,11 @@ A test execution and a security result are different claims. A missing prerequis
 
 - Base `c6011e985bac6052d7919adcd709ea5aabffc95e`; local Linux / Rust 1.89.0. The actual Terminal relay now retains exact dispatch-bound invocation/admission and, only with an operator-pinned public key, attempts one historical signed exit read after relay teardown. This never releases an independent native lease or asserts descendant proof. No new authority credentials, deployments or live services changed.
 - `cargo test --release --locked --offline -p arcum-zh-host --bin arcum-zh-host zhip::tests`: 1 passed; actual producer wire serialization test including distinct wrong pin/task/input/overclaim and duplicate admission refusal. Test-only reuse of producer contract, no runtime dependency in Terminal product. `cargo build --release --locked --offline -p arcum-zh-host`: PASS. Relay tests 2/2 passed; docs guard and Git whitespace check passed. No actual live listener readback or independently provisioned signer custody was available for this test.
+
+## Optional exact distinct-UID Host OS Terminal IPC access (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Base `db3b573aef3d89f7484d878fe90db6a6ec3b7084`; operator opt-in distinct non-root Terminal UID and tenant, no existing service accounts or ownership changed. Exact kernel peer UID is only transport admission; Ed25519 enrollment and action grant checks remain required. Separate peer cannot enroll or register apps/modules and must use exact Terminal identity and scoped request classes. Existing default same-UID behavior unchanged; Zero-native rejects this Host OS option.
+- `cargo test --release --locked --offline --lib peer_tests`: 1 passed (exact UID/tenant/app/publisher and request-class refusal, no owner equivalence). `cargo test --release --locked --offline --test owned_exit -- --nocapture --test-threads=1`: 3 passed, 20 real worker cycles and existing authenticated framed socketpair regression. `cargo build --release --locked --offline`: PASS. Git whitespace check PASS.
+- Cross-UID deployed connection, separately provisioned runtime-key custody, installer service identity migration and independent descendant containment remain unqualified. No new account, listener on live host, credential, root privilege or lease release occurred.
