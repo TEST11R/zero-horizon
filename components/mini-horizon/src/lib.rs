@@ -19,16 +19,29 @@ mod tests {
     }
 }
 
+pub mod action_registry;
+pub mod app_install;
+pub mod auth;
 pub mod bindings;
 pub mod bootstrap;
 pub mod contracts;
+pub mod durable;
 pub mod host_request;
+pub mod host_runtime;
 pub mod host_startup;
 pub mod install_approval;
+pub mod invocation;
+pub mod ipc;
+pub mod ipc_client;
 pub mod local_runtime;
+pub mod mcp;
+pub mod module_exec;
 pub mod native_host;
 pub mod provider_package;
 pub mod provider_wire;
 pub mod recovery;
 pub mod registry;
+pub mod sdk;
 pub mod tasks;
+pub mod work_module_registry;
+pub mod workload;

@@ -52,7 +52,10 @@ logical_ids!(
     NativeHostId,
     InstallationId,
     AppResourceId,
-    PublisherKeyId
+    PublisherKeyId,
+    ActionId,
+    ModuleId,
+    SchemaId
 );
 
 /// This initial contract supports an exact major and inclusive minor range.

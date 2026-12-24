@@ -70,8 +70,24 @@ int main(int argc, char **argv) {
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
     int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     dprintf(1, "[ZH044] guest mode %s exit=%d status=0x%x\n", mode, rc, status);
-    if (rc == 0) dprintf(1, "ZH044_X86_64_%s_PASS\n", strcmp(mode, "--arm-success") == 0 ? "TASK_STORAGE_ARM" : "FULL_SEAL_INIT");
-    else dprintf(1, "ZH044_X86_64_GUEST_FAIL\n");
+    if (rc == 0) {
+        if (strcmp(mode, "--arm-success") == 0)
+            dprintf(1, "ZH044_X86_64_TASK_STORAGE_ARM_PASS\n");
+        else if (strcmp(mode, "--task-free-cleanup") == 0)
+            dprintf(1, "ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS\n");
+        else if (strcmp(mode, "--task-free-capacity-cleanup") == 0)
+            dprintf(1, "ZH100_X86_64_TASK_FREE_FULL_CAPACITY_PASS\n");
+        else if (strcmp(mode, "--task-free-concurrent-reaper") == 0)
+            dprintf(1, "ZH101_X86_64_TASK_FREE_DURING_REAPER_PASS\n");
+        else if (strcmp(mode, "--task-free-capacity-primary-crash-after-signal") == 0)
+            dprintf(1, "ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS\n");
+        else if (strcmp(mode, "--supervisor-exit-cleanup") == 0)
+            dprintf(1, "ZH082_X86_64_SUPERVISOR_TASK_FREE_RETIRE_PASS\n");
+        else
+            dprintf(1, "ZH044_X86_64_FULL_SEAL_INIT_PASS\n");
+    } else {
+        dprintf(1, "ZH044_X86_64_GUEST_FAIL\n");
+    }
     sync();
     (void)reboot(RB_POWER_OFF);
     for (;;) pause();

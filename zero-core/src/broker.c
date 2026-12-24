@@ -3,11 +3,16 @@
 #include "supervisor_lease.h"
 #include "owner_key_lease.h"
 #include "seal_recovery.h"
+#include "secretmem_layout.h"
 #include "exec_manifest.h"
 #include "measured_exec.h"
+#include "admission_owner.h"
+#include "supervisor_dispatch.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/fsverity.h>
 #include <signal.h>
 #include <stdio.h>
 #include <poll.h>
@@ -19,12 +24,31 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
+#define ARCUM_SECRET_CHANNEL_OFFSET 256u
+#define ARCUM_SECRET_CAPABILITY_KEY_OFFSET \
+    (ARCUM_SECRET_CHANNEL_OFFSET + sizeof(struct arcum_channel))
+#define ARCUM_SECRET_CAPABILITY_KEY_BYTES 32u
+#define ARCUM_SECRET_AUTHORITY_MAC_BYTES 32u
+#define ARCUM_SECRET_CAPABILITY_STATE_BYTES \
+    (ARCUM_SECRET_CAPABILITY_KEY_BYTES + ARCUM_SECRET_AUTHORITY_MAC_BYTES)
+#define ARCUM_SECRET_CAPABILITY_STATE_END \
+    (ARCUM_SECRET_CAPABILITY_KEY_OFFSET + ARCUM_SECRET_CAPABILITY_STATE_BYTES)
+_Static_assert(ARCUM_SECRET_CAPABILITY_STATE_END <= 4096u,
+               "broker capability state must fit inside the secretmem page");
+
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
 #ifndef __NR_memfd_secret
 #define __NR_memfd_secret 447
 #endif
@@ -39,6 +63,7 @@ static char g_runtime[384];
 static char g_volume[384];
 static char g_policy[384];
 static char g_exec_manifest[512];
+static char g_supervisor_image[512];
 static char g_self[384];
 static char g_profile[16];
 static char g_canonical[512];
@@ -72,18 +97,170 @@ static int g_recovery_owner_proof_required;
 /* Only the disposable QEMU e2e binary may waive KVM/Firecracker/jailer
  * availability. All in-guest security primitives remain hard requirements. */
 static int g_e2e_production_test;
+static int g_e2e_partial_receipt_injected;
+static int g_e2e_peer_reset;
+static int e2e_dual_guardian_loss_enabled(void) {
+    const char *value = getenv("ARCUM_E2E_DUAL_GUARDIAN_LOSS");
+    return value && strcmp(value, "1") == 0;
+}
+
+/* Disposable-guest barrier: wait until the owner has closed the LOCK channel
+ * before attempting the final GATED receipt, making receipt-loss deterministic. */
+static int e2e_wait_for_lock_receipt_disconnect(void) {
+    const char *path = getenv("ARCUM_E2E_LOCK_RECEIPT_GATE");
+    if (!path || !*path) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char marker = 0;
+    ssize_t n;
+    do { n = read(fd, &marker, 1); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (n != 1 || (marker != 'D' && marker != 'R')) {
+        errno = n < 0 ? saved : EPROTO;
+        return -1;
+    }
+    if (marker == 'R') {
+        g_e2e_peer_reset = 1;
+        fprintf(stderr, "arcum-broker: CP104 owner abortively closed the LOCK channel before GATED receipt attempt\n");
+    } else
+        fprintf(stderr, "arcum-broker: CP084 owner disconnected before GATED receipt attempt\n");
+    return 0;
+}
+
+/* CP086 rendezvous: the owner pipelines LOCK plus additional encrypted
+ * commands. The broker waits before sending its sole GATED receipt so the
+ * guest can prove those frames were already queued when LOCK closed the loop. */
+static int e2e_wait_for_lock_pipeline_release(void) {
+    const char *path = getenv("ARCUM_E2E_LOCK_PIPELINE_GATE");
+    if (!path || !*path) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    fprintf(stderr,
+            "arcum-broker: CP086 LOCK accepted; waiting with queued follow-up frames unread\n");
+    char marker = 0;
+    ssize_t n;
+    do { n = read(fd, &marker, 1); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (n != 1 || marker != 'P') {
+        errno = n < 0 ? saved : EPROTO;
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-broker: CP086 pipeline barrier released; sending sole GATED receipt\n");
+    return 0;
+}
+
+/* Fault-inject a truncated but correctly encrypted GATED frame. The owner
+ * receives a valid length header and only a prefix of ciphertext/tag; socket
+ * close then exercises the real strict-frame receive failure path. */
+static int e2e_send_partial_gated_receipt(int fd, struct arcum_channel *ch,
+                                         const char *resp) {
+    const char *value = getenv("ARCUM_E2E_LOCK_RECEIPT_PARTIAL_BYTES");
+    if (!value || !*value || strcmp(resp, "OK state=GATED\n") != 0)
+        return 0;
+    char *end = NULL;
+    errno = 0;
+    unsigned long requested = strtoul(value, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || requested == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint8_t frame[64];
+    size_t written = 0;
+    size_t plain_len = strlen(resp);
+    if (arcum_channel_seal(ch, (const uint8_t *)resp, plain_len,
+                           frame, sizeof frame, &written) != 0 ||
+        written == 0 || requested >= written) {
+        arcum_cleanse(frame, sizeof frame);
+        errno = EINVAL;
+        return -1;
+    }
+    size_t sent = 0;
+    while (sent < (size_t)requested) {
+        ssize_t n = send(fd, frame + sent, (size_t)requested - sent,
+                         MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            arcum_cleanse(frame, sizeof frame);
+            arcum_channel_clear(ch);
+            errno = saved;
+            return -1;
+        }
+        if (n == 0) {
+            arcum_cleanse(frame, sizeof frame);
+            arcum_channel_clear(ch);
+            errno = EIO;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    arcum_cleanse(frame, sizeof frame);
+    arcum_channel_clear(ch);
+    g_e2e_partial_receipt_injected = 1;
+    fprintf(stderr,
+            "arcum-broker: CP085 transmitted partial GATED receipt bytes=%zu total=%zu; terminating framed channel\n",
+            sent, written);
+    fflush(stderr);
+    errno = EIO;
+    return 1;
+}
 #endif
 
 
 /* Non-NULL only while an authenticated production command is in flight.
  * Replies then go out as channel frames, not plaintext. */
 static struct arcum_channel *g_reply_channel;
+/* Optional dedicated-supervisor control endpoint. It remains -1 until a
+ * separately enrolled supervisor is launched and bound; the default broker
+ * receive path therefore preserves its existing owner/supervisor identity. */
+static int g_admission_rpc_fd = -1;
+static int g_supervisor_rpc_child_fd = -1;
+static int g_supervisor_bootstrap_fd = -1;
+static int g_supervisor_pidfd = -1;
+static pid_t g_supervisor_pid = -1;
+static int g_supervisor_image_fd = -1;
+static int g_supervisor_manifest_fd = -1;
+static size_t g_supervisor_manifest_size;
+static uint64_t g_supervisor_dispatch_sequence;
+static size_t g_supervisor_app_count;
+static uint32_t g_supervisor_app_indices[ARCUM_EXEC_MANIFEST_MAX_ENTRIES];
+static struct arcum_exec_measurement g_supervisor_measurement;
+static struct zp_kernel_admission_rpc_owner g_admission_rpc_owner;
+static struct arcum_admission_owner_context g_admission_owner_context;
+
+static int broker_supervisor_dispatch_call(
+    uint16_t operation, uint32_t manifest_index, uint64_t task_id,
+    struct arcum_supervisor_dispatch_response *response);
+static int broker_parse_single_u64_argument(const char *line,
+                                             const char *field,
+                                             uint64_t *out);
+
+static int broker_manifest_index_is_app(uint64_t requested_index) {
+    if (requested_index > UINT32_MAX) return 0;
+    for (size_t i = 0; i < g_supervisor_app_count; i++)
+        if (g_supervisor_app_indices[i] == (uint32_t)requested_index)
+            return 1;
+    return 0;
+}
+
+static int broker_service_admission_rpc(int control_fd, void *context) {
+    return zp_kernel_admission_rpc_serve_one(
+        control_fd, (struct zp_kernel_admission_rpc_owner *)context);
+}
 
 static int reply_send(int cfd, const char *resp) {
     if (!resp) return -1;
     size_t n = strlen(resp);
     if (g_reply_channel) {
         if (!g_reply_channel->initialized) return -1;
+#ifdef ARCUM_TEST_HOOKS
+        int partial = e2e_send_partial_gated_receipt(cfd, g_reply_channel,
+                                                     resp);
+        if (partial != 0) return -1;
+#endif
         return arcum_channel_socket_send(cfd, g_reply_channel,
                                          (const uint8_t *)resp, n);
     }
@@ -163,22 +340,18 @@ static void wipe_secret(void) {
     g_key_held = 0;
 }
 
-/* A channel is stored at g_secret + 256. Expiry/LOCK must wipe the DEK and
- * ephemeral key material without destroying the channel before its reply is
- * authenticated and sent. The channel itself is cleared at connection close. */
+/* The channel and process capability MAC key survive a normal LOCK/expiry
+ * wipe. The DEK, ephemeral key and transient bytes do not. Full process
+ * teardown still calls wipe_secret() and clears the entire secretmem page. */
 static void wipe_held_key_preserve_channel(void) {
-    const size_t channel_offset = 256u;
-    const size_t channel_end = channel_offset + sizeof(struct arcum_channel);
-    if (g_secret) {
-        if (g_secret_len < channel_end) {
-            /* Fail closed if the secretmem layout ever shrinks unexpectedly. */
-            explicit_bzero(g_secret, g_secret_len);
-        } else {
-            explicit_bzero(g_secret, channel_offset);
-            if (channel_end < g_secret_len)
-                explicit_bzero(g_secret + channel_end,
-                               g_secret_len - channel_end);
-        }
+    if (g_secret &&
+        (g_secret_len < ARCUM_SECRET_CAPABILITY_STATE_END ||
+         arcum_secretmem_wipe_except_two(g_secret, g_secret_len,
+             ARCUM_SECRET_CHANNEL_OFFSET, sizeof(struct arcum_channel),
+             ARCUM_SECRET_CAPABILITY_KEY_OFFSET,
+             ARCUM_SECRET_CAPABILITY_STATE_BYTES) != 0)) {
+        /* Any layout ambiguity wipes the whole mapping and fails closed. */
+        explicit_bzero(g_secret, g_secret_len);
     }
     g_key_held = 0;
 }
@@ -348,6 +521,12 @@ static int field_copy(const char *line, const char *key, char *out, size_t cap) 
     return -1;
 }
 
+/* Replay admission invariant: nonce_seen() is only an early reject. The
+ * authoritative nonce_claim() runs after successful owner-wrapper decryption
+ * and atomically tests/appends under one journal lock. The current broker
+ * still handles connections synchronously because its protected DEK/channel
+ * globals are not per-request state; do not parallelize dispatch until those
+ * secrets and all request state are isolated per connection. */
 static int nonce_seen(const uint8_t nonce[32]) {
     uint8_t dig[32] = {0};
     char hex[65] = {0};
@@ -363,7 +542,7 @@ static int nonce_seen(const uint8_t nonce[32]) {
     return result;
 }
 
-static int nonce_commit(const uint8_t nonce[32]) {
+static int nonce_claim(const uint8_t nonce[32]) {
     uint8_t dig[32] = {0};
     char hex[65] = {0};
     if (arcum_sha256(nonce, 32, dig) != 0 ||
@@ -372,11 +551,38 @@ static int nonce_commit(const uint8_t nonce[32]) {
         arcum_cleanse(hex, sizeof hex);
         return -1;
     }
-    int result = arcum_nonce_journal_commit(g_runtime, hex);
+    int result = arcum_nonce_journal_claim(g_runtime, hex);
     arcum_cleanse(dig, sizeof dig);
     arcum_cleanse(hex, sizeof hex);
     return result;
 }
+
+#ifdef ARCUM_TEST_HOOKS
+/* CP121: model a broker process dying after the nonce journal has durably
+ * claimed UNLOCK, but before KEY_HELD publication or the owner ACK. This hook
+ * is compiled only into the disposable broker-test binary. */
+static void e2e_crash_after_nonce_claim_if_enabled(void) {
+    const char *value = getenv("ARCUM_E2E_CRASH_AFTER_NONCE_CLAIM");
+    if (value && strcmp(value, "1") == 0) {
+        fprintf(stderr,
+                "CP121_CRASH_AFTER_DURABLE_NONCE_CLAIM before_key_publication_ack\n");
+        fflush(stderr);
+        _exit(97);
+    }
+}
+
+/* CP122: model loss of the owner ACK after KEY_HELD was written to the
+ * non-authoritative status file. Restart must rebuild GATED with no DEK. */
+static void e2e_crash_after_key_state_if_enabled(void) {
+    const char *value = getenv("ARCUM_E2E_CRASH_AFTER_KEY_STATE");
+    if (value && strcmp(value, "1") == 0) {
+        fprintf(stderr,
+                "CP122_CRASH_AFTER_KEY_HELD_STATE before_owner_ack\n");
+        fflush(stderr);
+        _exit(98);
+    }
+}
+#endif
 
 static void handle(int cfd, char *line, int authenticated) {
     guard_inputs(cfd);
@@ -487,10 +693,29 @@ static void handle(int cfd, char *line, int authenticated) {
         arcum_cleanse(shared, sizeof shared);
         arcum_cleanse(key, sizeof key);
         explicit_bzero(g_secret + 32, 32);
-        if (nonce_commit(nonce) != 0) halt_now(cfd, "nonce-store");
+        int nonce_claimed = nonce_claim(nonce);
+        if (nonce_claimed < 0) halt_now(cfd, "nonce-store");
+        if (nonce_claimed > 0) {
+            /* This request decrypted a valid owner wrapper, but another
+             * claimant already durably consumed the nonce. Wipe only the
+             * provisional DEK; keep the authenticated channel alive. */
+            explicit_bzero(g_secret, 32);
+            arcum_cleanse(nonce, sizeof nonce);
+            arcum_cleanse(wrapped, sizeof wrapped);
+            arcum_cleanse(msg, sizeof msg);
+            snprintf(resp, sizeof resp, "ERR replay\n");
+            reply_send(cfd, resp);
+            return;
+        }
+#ifdef ARCUM_TEST_HOOKS
+        e2e_crash_after_nonce_claim_if_enabled();
+#endif
         g_key_held = 1;
         g_secret[64] = 1;
         write_state("KEY_HELD");
+#ifdef ARCUM_TEST_HOOKS
+        e2e_crash_after_key_state_if_enabled();
+#endif
         snprintf(resp, sizeof resp, "OK state=KEY_HELD\n");
         reply_send(cfd, resp);
         arcum_cleanse(nonce, sizeof nonce);
@@ -506,6 +731,58 @@ static void handle(int cfd, char *line, int authenticated) {
         }
         /* The production loop sends the receipt only after wiping the DEK. */
         g_lock_requested = 1;
+        return;
+    }
+    if (strcmp(cmd, "APP_SPAWN") == 0 ||
+        strcmp(cmd, "APP_STOP") == 0 ||
+        strcmp(cmd, "APP_QUERY") == 0) {
+        uint64_t value = 0;
+        int parse_rc = broker_parse_single_u64_argument(line,
+            strcmp(cmd, "APP_SPAWN") == 0 ? "index=" : "task=", &value);
+        if (!authenticated || !g_key_held || !g_sealed || parse_rc != 0 ||
+            (strcmp(cmd, "APP_SPAWN") == 0 &&
+             !broker_manifest_index_is_app(value))) {
+            fprintf(stderr,
+                "arcum-broker: app dispatch input denied cmd=%s line=[%s] auth=%d key=%d sealed=%d parse=%d value=%llu app_count=%zu\n",
+                cmd, line, authenticated, g_key_held, g_sealed, parse_rc,
+                (unsigned long long)value, g_supervisor_app_count);
+            snprintf(resp, sizeof resp, "ERR app-dispatch-denied\n");
+            reply_send(cfd, resp);
+            return;
+        }
+        uint16_t operation = strcmp(cmd, "APP_SPAWN") == 0
+            ? ARCUM_SUPERVISOR_DISPATCH_SPAWN
+            : (strcmp(cmd, "APP_STOP") == 0
+                ? ARCUM_SUPERVISOR_DISPATCH_STOP
+                : ARCUM_SUPERVISOR_DISPATCH_QUERY);
+        struct arcum_supervisor_dispatch_response result;
+        if (broker_supervisor_dispatch_call(operation,
+                operation == ARCUM_SUPERVISOR_DISPATCH_SPAWN
+                    ? (uint32_t)value : 0u,
+                operation == ARCUM_SUPERVISOR_DISPATCH_SPAWN
+                    ? 0u : value,
+                &result) != 0) {
+            fprintf(stderr,
+                "arcum-broker: app dispatch request failed op=%u index=%u task=%llu errno=%d (%s)\n",
+                operation, operation == ARCUM_SUPERVISOR_DISPATCH_SPAWN
+                    ? (uint32_t)value : 0u,
+                (unsigned long long)(operation == ARCUM_SUPERVISOR_DISPATCH_SPAWN
+                    ? 0u : value), errno, strerror(errno));
+            snprintf(resp, sizeof resp, "ERR app-dispatch errno=%d\n", errno);
+            reply_send(cfd, resp);
+            return;
+        }
+        if (operation == ARCUM_SUPERVISOR_DISPATCH_SPAWN)
+            snprintf(resp, sizeof resp,
+                "OK task=%llu state=%s\n",
+                (unsigned long long)result.task_id,
+                arcum_supervisor_task_state_name(result.task_state));
+        else
+            snprintf(resp, sizeof resp,
+                "OK task=%llu state=%s\n",
+                (unsigned long long)result.task_id,
+                arcum_supervisor_task_state_name(result.task_state));
+        reply_send(cfd, resp);
         return;
     }
     if (strcmp(cmd, "PUT") == 0 || strcmp(cmd, "GET") == 0) {
@@ -742,6 +1019,7 @@ static int production_recovery_prepare(void) {
     case ARCUM_RECOVERY_PREPARING:
     case ARCUM_RECOVERY_ARMING:
     case ARCUM_RECOVERY_ARMED:
+    case ARCUM_RECOVERY_GUARDIAN_LOST:
         g_recovery_owner_proof_required = 1;
         fprintf(stderr,
                 "arcum-broker: interrupted recovery state=%u generation=%llu; fresh owner proof required for generation=%llu\n",
@@ -755,7 +1033,10 @@ static int production_recovery_prepare(void) {
     /* The lease verifier's in-process replay window starts from the last
      * durable generation. This prevents an older owner lease being accepted
      * merely because the broker process restarted. */
-    g_supervisor_authority.highest_generation = status.generation;
+    if (arcum_supervisor_authority_restore_generation(
+            &g_supervisor_authority, status.generation) != 0)
+        arcum_die("cannot authenticate restored supervisor generation floor: %s",
+                  strerror(errno));
     fprintf(stderr,
             "arcum-broker: recovery journal state=%u generation=%llu sequence=%llu; session generation=%llu%s\n",
             status.state, (unsigned long long)status.generation,
@@ -765,8 +1046,1458 @@ static int production_recovery_prepare(void) {
     return 0;
 }
 
+
+#define BROKER_GUARDIAN_WIRE_MAGIC UINT32_C(0x5a475731)
+#define BROKER_GUARDIAN_FD_COUNT 8U
+
+struct broker_guardian_wire {
+    uint32_t magic;
+    uint32_t status;
+    uint64_t pid_tgid;
+    uint64_t generation;
+    uint64_t lease_expires_ns;
+};
+
+static int g_guardian_pair_ready;
+static int g_guardian_primary_pidfd = -1;
+static int g_guardian_standby_pidfd = -1;
+static int g_guardian_pair_starting;
+
+static int broker_guardian_send_fds(int sock,
+                                    const struct broker_guardian_wire *wire,
+                                    const int *fds, size_t count) {
+    char control[CMSG_SPACE(sizeof(int) * BROKER_GUARDIAN_FD_COUNT)];
+    struct iovec iov = {.iov_base = (void *)wire, .iov_len = sizeof *wire};
+    struct msghdr msg;
+    if (!wire || !fds || count != BROKER_GUARDIAN_FD_COUNT) {
+        errno = EINVAL;
+        return -1;
+    }
+    memset(&msg, 0, sizeof msg);
+    memset(control, 0, sizeof control);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = CMSG_SPACE(sizeof(int) * count);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg) {
+        errno = EINVAL;
+        return -1;
+    }
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int) * count);
+    memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * count);
+    ssize_t n;
+    do { n = sendmsg(sock, &msg, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof *wire ? 0 : -1;
+}
+
+static int broker_guardian_recv_fds(int sock,
+                                    struct broker_guardian_wire *wire,
+                                    int fds[BROKER_GUARDIAN_FD_COUNT]) {
+    char control[CMSG_SPACE(sizeof(int) * BROKER_GUARDIAN_FD_COUNT)];
+    struct iovec iov = {.iov_base = wire, .iov_len = sizeof *wire};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    memset(control, 0, sizeof control);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t n;
+    do { n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof *wire ||
+        (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        wire->magic != BROKER_GUARDIAN_WIRE_MAGIC) {
+        errno = EPROTO;
+        return -1;
+    }
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len != CMSG_LEN(sizeof(int) * BROKER_GUARDIAN_FD_COUNT)) {
+        errno = EPROTO;
+        return -1;
+    }
+    memcpy(fds, CMSG_DATA(cmsg), sizeof(int) * BROKER_GUARDIAN_FD_COUNT);
+    return 0;
+}
+
+static int broker_guardian_send_ready(int sock, uint64_t identity) {
+    struct broker_guardian_wire ready = {
+        .magic = BROKER_GUARDIAN_WIRE_MAGIC,
+        .pid_tgid = identity,
+    };
+    ssize_t n;
+    do { n = send(sock, &ready, sizeof ready, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof ready ? 0 : -1;
+}
+
+/* Child-only unmapping of inherited broker secret pages. These are MAP_SHARED
+ * secretmem pages: never cleanse them in a fork child, because that would erase
+ * the parent's still-live keys. Unmapping affects only this child's address
+ * space. The same helper is used by Guardian exec children and test workload
+ * children that deliberately remain alive without the broker's secrets. */
+static int broker_drop_inherited_secret_mappings(void) {
+    if (g_secret) {
+        if (munmap(g_secret, g_secret_len) != 0) return -1;
+        g_secret = NULL;
+    }
+    if (g_broker_id.private_page && g_broker_id.page_len) {
+        if (munmap(g_broker_id.private_page,
+                   g_broker_id.page_len) != 0)
+            return -1;
+        g_broker_id.private_page = NULL;
+        g_broker_id.page_len = 0;
+    }
+#ifdef ARCUM_TEST_HOOKS
+    if (g_auth_identity.private_page && g_auth_identity.page_len) {
+        if (munmap(g_auth_identity.private_page,
+                   g_auth_identity.page_len) != 0)
+            return -1;
+        g_auth_identity.private_page = NULL;
+        g_auth_identity.page_len = 0;
+    }
+#endif
+    return 0;
+}
+
+/* Same executable, distinct exec entrypoint. The child closes every inherited
+ * descriptor except its one authenticated broker-control socket. */
+static pid_t broker_guardian_launch(int *socket_out, uint64_t *identity_out) {
+    int sockets[2] = {-1, -1};
+    if (!socket_out || !identity_out ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) != 0)
+        return -1;
+    struct timeval timeout = {.tv_sec = 10, .tv_usec = 0};
+    (void)setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO,
+                     &timeout, sizeof timeout);
+    (void)setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO,
+                     &timeout, sizeof timeout);
+    pid_t child = fork();
+    if (child < 0) {
+        int saved = errno;
+        close(sockets[0]);
+        close(sockets[1]);
+        errno = saved;
+        return -1;
+    }
+    if (child == 0) {
+        close(sockets[0]);
+        if (broker_drop_inherited_secret_mappings() != 0) _exit(125);
+        if (sockets[1] != 3) {
+            if (dup3(sockets[1], 3, 0) < 0) _exit(121);
+            close(sockets[1]);
+        } else {
+            int flags = fcntl(3, F_GETFD);
+            if (flags < 0 || fcntl(3, F_SETFD, flags & ~FD_CLOEXEC) < 0)
+                _exit(122);
+        }
+        if (syscall(SYS_close_range, 4u, UINT_MAX, 0u) != 0)
+            _exit(123);
+        execl("/proc/self/exe", "arcum-broker", "--guardian-worker", (char *)NULL);
+        _exit(124);
+    }
+    close(sockets[1]);
+    struct broker_guardian_wire ready;
+    ssize_t n;
+    do { n = recv(sockets[0], &ready, sizeof ready, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof ready ||
+        ready.magic != BROKER_GUARDIAN_WIRE_MAGIC ||
+        ready.status != 0 || ready.pid_tgid == 0 ||
+        (pid_t)(uint32_t)(ready.pid_tgid >> 32) != child ||
+        (pid_t)(uint32_t)ready.pid_tgid != child) {
+        int saved = n < 0 ? errno : EPROTO;
+        close(sockets[0]);
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
+        errno = saved;
+        return -1;
+    }
+    *socket_out = sockets[0];
+    *identity_out = ready.pid_tgid;
+    return child;
+}
+
+static int broker_guardian_worker_main(void) {
+    const int sock = 3;
+    int fds[BROKER_GUARDIAN_FD_COUNT];
+    for (size_t i = 0; i < BROKER_GUARDIAN_FD_COUNT; i++) fds[i] = -1;
+    if (arcum_seal_guardian_prepare() != 0 ||
+        arcum_seccomp_deny_dangerous() != 0) {
+        fprintf(stderr, "arcum-guardian: confinement setup failed: %s\n",
+                strerror(errno));
+        return 91;
+    }
+    uint64_t identity = ((uint64_t)(uint32_t)getpid() << 32) |
+                        (uint32_t)syscall(SYS_gettid);
+    if (broker_guardian_send_ready(sock, identity) != 0) {
+        fprintf(stderr, "arcum-guardian: READY failed: %s\n", strerror(errno));
+        return 92;
+    }
+    struct broker_guardian_wire handoff;
+    if (broker_guardian_recv_fds(sock, &handoff, fds) != 0 ||
+        handoff.generation == 0 || handoff.lease_expires_ns == 0) {
+        fprintf(stderr, "arcum-guardian: descriptor handoff failed: %s\n",
+                strerror(errno));
+        return 93;
+    }
+    if (arcum_seal_guardian_attach(fds[1], fds[2], fds[3], fds[4], fds[5],
+                                   handoff.generation,
+                                   handoff.lease_expires_ns) != 0) {
+        fprintf(stderr, "arcum-guardian: descriptor validation failed: %s\n",
+                strerror(errno));
+        return 94;
+    }
+    char ack = 'A';
+    ssize_t n;
+    do { n = send(sock, &ack, 1, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) return 95;
+    char mode = 0;
+    do { n = recv(sock, &mode, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || (mode != 'P' && mode != 'S'
+#ifdef ARCUM_TEST_HOOKS
+                   && !(mode == 'X' && e2e_dual_guardian_loss_enabled())
+#endif
+                   )) return 96;
+
+    /* Enter the same mandatory AppArmor profile used by the broker after
+     * successful attachment; the pre-opened descriptors are the worker's
+     * entire post-arm authority surface. */
+    if (!arcum_apparmor_available() ||
+        arcum_apparmor_apply("arcum-broker") != 0) {
+        fprintf(stderr, "arcum-guardian: AppArmor transition failed\n");
+        return 97;
+    }
+#ifdef ARCUM_TEST_HOOKS
+    if (mode == 'X' && e2e_dual_guardian_loss_enabled()) {
+        /* Test-only autonomous Guardian crash after ARM. The delay lets the
+         * owner complete an authenticated round-trip and hold the channel;
+         * the broker must then notice both pidfds and run its own reaper. */
+        fprintf(stderr, "arcum-guardian: test-only dual-loss self-exit armed\n");
+        fflush(stderr);
+        struct timespec delay = {.tv_sec = 12, .tv_nsec = 0};
+        while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
+        _exit(0);
+    }
+#endif
+    struct arcum_seal_reap_result result;
+    memset(&result, 0, sizeof result);
+    int rc = mode == 'S'
+        ? arcum_seal_guardian_monitor_standby(fds[6], fds[7], &result)
+        : arcum_seal_guardian_monitor(fds[0], &result);
+    if (rc != 0 || result.failed != 0 ||
+        result.matched != result.signaled) {
+        fprintf(stderr,
+                "arcum-guardian: reaper failed mode=%c rc=%d matched=%llu signaled=%llu failed=%llu errno=%d\n",
+                mode, rc, (unsigned long long)result.matched,
+                (unsigned long long)result.signaled,
+                (unsigned long long)result.failed, errno);
+        return 98;
+    }
+    if (mode == 'P') {
+        char completed = 'D';
+        do { n = write(fds[7], &completed, 1); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) {
+            fprintf(stderr, "arcum-guardian: completion handoff failed\n");
+            return 99;
+        }
+    }
+    fprintf(stderr, "arcum-guardian: worker exit mode=%c matched=%llu signaled=%llu failed=0\n",
+            mode, (unsigned long long)result.matched,
+            (unsigned long long)result.signaled);
+    for (size_t i = 0; i < BROKER_GUARDIAN_FD_COUNT; i++) close(fds[i]);
+    close(sock);
+    return 0;
+}
+
+static int production_guardian_pair_start(void) {
+    if (g_guardian_pair_ready) return 0;
+    if (g_guardian_pair_starting) {
+        errno = EBUSY;
+        return -1;
+    }
+    g_guardian_pair_starting = 1;
+    int primary_sock = -1, standby_sock = -1;
+    int primary_pidfd = -1, standby_pidfd = -1, owner_pidfd = -1;
+    int peer[2] = {-1, -1};
+    int reaper_fds[5] = {-1, -1, -1, -1, -1};
+    pid_t primary = -1, standby = -1;
+    int rc = -1;
+    uint64_t primary_identity = 0, standby_identity = 0;
+    primary = broker_guardian_launch(&primary_sock, &primary_identity);
+    standby = broker_guardian_launch(&standby_sock, &standby_identity);
+    if (primary < 0 || standby < 0) goto out;
+    primary_pidfd = (int)syscall(SYS_pidfd_open, primary, 0);
+    standby_pidfd = (int)syscall(SYS_pidfd_open, standby, 0);
+    if (primary_pidfd < 0 || standby_pidfd < 0 ||
+        arcum_seal_register_guardian_pidfd_slot(primary_pidfd,
+                                                 primary_identity, 1) != 0 ||
+        arcum_seal_register_guardian_pidfd_slot(standby_pidfd,
+                                                 standby_identity, 2) != 0)
+        goto out;
+    owner_pidfd = arcum_seal_guardian_export_owner_pidfd();
+    if (owner_pidfd < 0 || arcum_seal_guardian_export_fds(reaper_fds) != 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peer) != 0)
+        goto out;
+    struct broker_guardian_wire handoff = {
+        .magic = BROKER_GUARDIAN_WIRE_MAGIC,
+        .generation = g_recovery_generation,
+        .lease_expires_ns = g_supervisor_authority.current.expires_at_ns,
+    };
+    int primary_fds[BROKER_GUARDIAN_FD_COUNT] = {
+        owner_pidfd, reaper_fds[0], reaper_fds[1], reaper_fds[2],
+        reaper_fds[3], reaper_fds[4], standby_pidfd, peer[0]
+    };
+    int standby_fds[BROKER_GUARDIAN_FD_COUNT] = {
+        owner_pidfd, reaper_fds[0], reaper_fds[1], reaper_fds[2],
+        reaper_fds[3], reaper_fds[4], primary_pidfd, peer[1]
+    };
+    if (broker_guardian_send_fds(primary_sock, &handoff, primary_fds,
+                                  BROKER_GUARDIAN_FD_COUNT) != 0 ||
+        broker_guardian_send_fds(standby_sock, &handoff, standby_fds,
+                                  BROKER_GUARDIAN_FD_COUNT) != 0)
+        goto out;
+    for (size_t i = 0; i < 5; i++) { close(reaper_fds[i]); reaper_fds[i] = -1; }
+    close(owner_pidfd); owner_pidfd = -1;
+    close(peer[0]); peer[0] = -1;
+    close(peer[1]); peer[1] = -1;
+    char primary_ack = 0, standby_ack = 0;
+    ssize_t n;
+    do { n = recv(primary_sock, &primary_ack, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || primary_ack != 'A') goto out;
+    do { n = recv(standby_sock, &standby_ack, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || standby_ack != 'A') goto out;
+    char standby_mode = 'S', primary_mode = 'P';
+#ifdef ARCUM_TEST_HOOKS
+    if (e2e_dual_guardian_loss_enabled())
+        standby_mode = primary_mode = 'X';
+#endif
+    do { n = send(standby_sock, &standby_mode, 1, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) goto out;
+    do { n = send(primary_sock, &primary_mode, 1, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1) goto out;
+    /* Keep broker-owned pidfd references only after both Guardian workers
+     * have attached and accepted their monitor modes. The workers receive
+     * separate SCM_RIGHTS copies. */
+    g_guardian_primary_pidfd = primary_pidfd;
+    primary_pidfd = -1;
+    g_guardian_standby_pidfd = standby_pidfd;
+    standby_pidfd = -1;
+    g_guardian_pair_ready = 1;
+    rc = 0;
+    fprintf(stderr, "arcum-broker: two Guardians registered and attached before ARM generation=%llu\n",
+            (unsigned long long)g_recovery_generation);
+out:
+    if (primary_sock >= 0) close(primary_sock);
+    if (standby_sock >= 0) close(standby_sock);
+    if (primary_pidfd >= 0) close(primary_pidfd);
+    if (standby_pidfd >= 0) close(standby_pidfd);
+    if (owner_pidfd >= 0) close(owner_pidfd);
+    for (size_t i = 0; i < 5; i++) if (reaper_fds[i] >= 0) close(reaper_fds[i]);
+    if (peer[0] >= 0) close(peer[0]);
+    if (peer[1] >= 0) close(peer[1]);
+    if (rc != 0) {
+        if (primary > 0) { (void)kill(primary, SIGKILL); (void)waitpid(primary, NULL, 0); }
+        if (standby > 0) { (void)kill(standby, SIGKILL); (void)waitpid(standby, NULL, 0); }
+    }
+    g_guardian_pair_starting = 0;
+    return rc;
+}
+
 /* Seal only after the remote owner has signed a session-bound supervisor
  * lease. The local BPF task record is pending until this transition succeeds. */
+#define BROKER_SUPERVISOR_WIRE_MAGIC UINT32_C(0x5a535731)
+#define BROKER_SUPERVISOR_FD_COUNT 4u
+
+struct broker_supervisor_wire {
+    uint32_t magic;
+    uint32_t status;
+    uint64_t pid_tgid;
+    uint64_t generation;
+    uint64_t lease_expires_ns;
+    uint32_t policy_id;
+    uint32_t manifest_size;
+    uint32_t reserved;
+    struct arcum_exec_measurement measurement;
+    uint8_t proof_digest[32];
+    char supervisor_path[512];
+};
+
+static int broker_supervisor_send_fds(
+    int sock, const struct broker_supervisor_wire *wire,
+    const int fds[BROKER_SUPERVISOR_FD_COUNT]) {
+    char control[CMSG_SPACE(sizeof(int) * BROKER_SUPERVISOR_FD_COUNT)];
+    struct iovec iov = {.iov_base = (void *)wire, .iov_len = sizeof *wire};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    memset(control, 0, sizeof control);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg) { errno = EPROTO; return -1; }
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len =
+        CMSG_LEN(sizeof(int) * BROKER_SUPERVISOR_FD_COUNT);
+    memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * BROKER_SUPERVISOR_FD_COUNT);
+    ssize_t n;
+    do { n = sendmsg(sock, &msg, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof *wire) {
+        if (n >= 0) errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+static int broker_supervisor_receive_fds(
+    int sock, struct broker_supervisor_wire *wire,
+    int fds[BROKER_SUPERVISOR_FD_COUNT]) {
+    char control[CMSG_SPACE(sizeof(int) * BROKER_SUPERVISOR_FD_COUNT)];
+    struct iovec iov = {.iov_base = wire, .iov_len = sizeof *wire};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    memset(control, 0, sizeof control);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    ssize_t n;
+    do { n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof *wire ||
+        (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
+        wire->magic != BROKER_SUPERVISOR_WIRE_MAGIC) {
+        errno = EPROTO;
+        return -1;
+    }
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    if (!cmsg || cmsg->cmsg_level != SOL_SOCKET ||
+        cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len !=
+            CMSG_LEN(sizeof(int) * BROKER_SUPERVISOR_FD_COUNT)) {
+        errno = EPROTO;
+        return -1;
+    }
+    memcpy(fds, CMSG_DATA(cmsg), sizeof(int) * BROKER_SUPERVISOR_FD_COUNT);
+    return 0;
+}
+
+static int broker_supervisor_stub_main(int argc, char **argv) {
+    char runtime_path[512], volume_path[512], policy_path[512];
+    if (argc != 5 || !argv || !argv[2] || !argv[3] || !argv[4] ||
+        strlen(argv[2]) >= sizeof runtime_path ||
+        strlen(argv[3]) >= sizeof volume_path ||
+        strlen(argv[4]) >= sizeof policy_path) {
+        errno = EINVAL;
+        return 100;
+    }
+    memcpy(runtime_path, argv[2], strlen(argv[2]) + 1u);
+    memcpy(volume_path, argv[3], strlen(argv[3]) + 1u);
+    memcpy(policy_path, argv[4], strlen(argv[4]) + 1u);
+    /* The stub was forked before the broker's AppArmor transition. Enter
+     * the exact enforcing profile now, before ARM; the measured worker will
+     * inherit this label across execveat. Then install Landlock, also before
+     * the post-ARM syscall blindfold. */
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    if (!arcum_apparmor_available() ||
+        arcum_apparmor_apply("arcum-broker") != 0) {
+        fprintf(stderr, "arcum-supervisor-stub: pre-ARM enforcing AppArmor setup failed: %s\n",
+                strerror(errno));
+        return 100;
+    }
+    if (arcum_landlock_restrict_apps(runtime_path, volume_path, policy_path,
+                                     "/arcum/apps") != 0) {
+        fprintf(stderr, "arcum-supervisor-stub: pre-ARM Landlock setup failed: %s\n",
+                strerror(errno));
+        return 100;
+    }
+    fprintf(stderr,
+            "arcum-supervisor-stub: pre-ARM AppArmor enforce and Landlock domains installed; both inherited by measured worker\n");
+    const int bootstrap_fd = 3;
+    int stub_stage = 1;
+    struct broker_supervisor_wire ready;
+    memset(&ready, 0, sizeof ready);
+    ready.magic = BROKER_SUPERVISOR_WIRE_MAGIC;
+    ready.pid_tgid = ((uint64_t)(uint32_t)getpid() << 32) |
+                     (uint32_t)syscall(SYS_gettid);
+    ssize_t n;
+    do { n = send(bootstrap_fd, &ready, sizeof ready, MSG_NOSIGNAL); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof ready) return 101;
+
+    struct broker_supervisor_wire config;
+    int fds[BROKER_SUPERVISOR_FD_COUNT] = {-1, -1, -1, -1};
+    stub_stage = 2;
+    if (broker_supervisor_receive_fds(bootstrap_fd, &config, fds) != 0) {
+        fprintf(stderr, "arcum-supervisor-stub: receive FD handoff failed: %s\n",
+                strerror(errno));
+        return 102;
+    }
+    stub_stage = 3;
+    if (config.status != 0 || config.generation == 0 ||
+        config.lease_expires_ns == 0 || config.policy_id == 0 ||
+        config.manifest_size == 0 ||
+        config.manifest_size > ARCUM_EXEC_MANIFEST_MAX_BYTES ||
+        config.reserved != 0 || config.measurement.version != 1 ||
+        config.measurement.algorithm != ARCUM_EXEC_MEASURE_SHA256 ||
+        config.measurement.device == 0 || config.measurement.inode == 0 ||
+        config.measurement.size == 0 ||
+        !memchr(config.supervisor_path, 0, sizeof config.supervisor_path) ||
+        config.supervisor_path[0] != '/') {
+        fprintf(stderr,
+                "arcum-supervisor-stub: invalid config status=%u gen=%llu expiry=%llu policy=%u reserved=%u measure(v=%u alg=%u dev=%llu ino=%llu size=%llu mode=%o uid=%u)\n",
+                config.status, (unsigned long long)config.generation,
+                (unsigned long long)config.lease_expires_ns,
+                config.policy_id, config.reserved,
+                config.measurement.version, config.measurement.algorithm,
+                (unsigned long long)config.measurement.device,
+                (unsigned long long)config.measurement.inode,
+                (unsigned long long)config.measurement.size,
+                config.measurement.mode, config.measurement.uid);
+        errno = EPROTO;
+        goto fail;
+    }
+    /* The broker owner verified this exact retained FS-verity FD against
+     * the frozen owner allow map before sending it via SCM_RIGHTS. The stub
+     * inherits the post-ARM seccomp blindfold, which blocks stat/ioctl probes;
+     * no post-ARM metadata or measurement syscall is needed. Check only that
+     * the transferred descriptor remains read-only, then exec the same FD.
+     * The kernel bprm measured-exec hook is the final authority. */
+    int image_flags = fcntl(fds[0], F_GETFL);
+    if (image_flags < 0 || (image_flags & O_ACCMODE) != O_RDONLY) {
+        fprintf(stderr, "arcum-supervisor-stub: image fd is not read-only flags=%d errno=%d (%s)\n",
+                image_flags, errno, strerror(errno));
+        errno = EKEYREJECTED;
+        goto fail;
+    }
+    stub_stage = 4;
+
+    int rpc_flags = fcntl(fds[1], F_GETFD);
+    int pidfd_flags = fcntl(fds[2], F_GETFD);
+    int manifest_flags = fcntl(fds[3], F_GETFD);
+    if (rpc_flags < 0 || pidfd_flags < 0 || manifest_flags < 0 ||
+        fcntl(fds[1], F_SETFD, rpc_flags & ~FD_CLOEXEC) != 0 ||
+        fcntl(fds[2], F_SETFD, pidfd_flags & ~FD_CLOEXEC) != 0 ||
+        fcntl(fds[3], F_SETFD, manifest_flags & ~FD_CLOEXEC) != 0)
+        goto fail;
+
+    char rpc_text[24], pidfd_text[24], manifest_text[24], manifest_size_text[24];
+    char generation_text[32], policy_text[24], expiry_text[32];
+    char digest_hex[65], supervisor_digest_hex[65];
+    (void)snprintf(rpc_text, sizeof rpc_text, "%d", fds[1]);
+    (void)snprintf(pidfd_text, sizeof pidfd_text, "%d", fds[2]);
+    (void)snprintf(manifest_text, sizeof manifest_text, "%d", fds[3]);
+    (void)snprintf(manifest_size_text, sizeof manifest_size_text, "%u",
+                   config.manifest_size);
+    (void)snprintf(generation_text, sizeof generation_text, "%llu",
+                   (unsigned long long)config.generation);
+    (void)snprintf(policy_text, sizeof policy_text, "%u", config.policy_id);
+    (void)snprintf(expiry_text, sizeof expiry_text, "%llu",
+                   (unsigned long long)config.lease_expires_ns);
+    if (arcum_hex_encode(config.proof_digest, 32, digest_hex,
+                          sizeof digest_hex) != 0 ||
+        arcum_hex_encode(config.measurement.digest, 32,
+                         supervisor_digest_hex,
+                         sizeof supervisor_digest_hex) != 0)
+        goto fail;
+    stub_stage = 5;
+    fprintf(stderr,
+            "arcum-supervisor-stub: received measured image fd and owner RPC/pidfd; execing supervisor worker\n");
+    char *const worker_argv[] = {
+        (char *)"arcum-supervisor",
+        (char *)"--supervisor-worker",
+        rpc_text, pidfd_text, generation_text, policy_text, expiry_text,
+        digest_hex, runtime_path, volume_path, policy_path, manifest_text,
+        manifest_size_text, config.supervisor_path, supervisor_digest_hex, NULL
+    };
+    char *const worker_env[] = {
+        (char *)"PATH=/usr/bin:/bin", (char *)"LANG=C", NULL
+    };
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    syscall(SYS_execveat, fds[0], "", worker_argv, worker_env, AT_EMPTY_PATH);
+    fprintf(stderr, "arcum-supervisor-stub: execveat failed stage=%d errno=%d (%s)\n",
+            stub_stage, errno, strerror(errno));
+    arcum_cleanse(digest_hex, sizeof digest_hex);
+    arcum_cleanse(supervisor_digest_hex, sizeof supervisor_digest_hex);
+fail:
+    {
+        int saved = errno ? errno : EKEYREJECTED;
+        fprintf(stderr, "arcum-supervisor-stub: failed stage=%d errno=%d (%s)\n",
+                stub_stage, saved, strerror(saved));
+        for (size_t i = 0; i < BROKER_SUPERVISOR_FD_COUNT; i++)
+            if (fds[i] >= 0) close(fds[i]);
+        errno = saved;
+    }
+    return 103;
+}
+
+struct broker_supervisor_task {
+    uint64_t id;
+    uint32_t state;
+    int group_initialized;
+    struct zp_group group;
+    struct zp_process_ref ref;
+};
+
+/* The broker verifies the owner's Ed25519 signature and every FS-verity
+ * entry before it creates this sealed snapshot. After ARM the worker must not
+ * dlopen crypto; it verifies the kernel seals and canonical signed-document
+ * envelope/body, relying on the parent-to-child SCM_RIGHTS custody boundary. */
+static int broker_supervisor_parse_verified_snapshot(
+    const uint8_t *document, size_t document_size,
+    struct arcum_exec_manifest *out) {
+    static const uint8_t signature_prefix[] = "signature=";
+    const size_t footer_size = sizeof signature_prefix - 1u + 128u + 1u;
+    size_t body_size;
+    if (!document || !out || document_size <= footer_size ||
+        document[document_size - 1u] != '\n') {
+        errno = EBADMSG;
+        return -1;
+    }
+    body_size = document_size - footer_size;
+    if (memcmp(document + body_size, signature_prefix,
+               sizeof signature_prefix - 1u) != 0) {
+        errno = EBADMSG;
+        return -1;
+    }
+    for (size_t i = body_size + sizeof signature_prefix - 1u;
+         i < document_size - 1u; i++) {
+        uint8_t c = document[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            errno = EBADMSG;
+            return -1;
+        }
+    }
+    return arcum_exec_manifest_parse_body(document, body_size, out);
+}
+
+static int broker_supervisor_read_manifest(
+    int fd, size_t document_size, const char *supervisor_path,
+    const uint8_t supervisor_digest[32], struct arcum_exec_manifest *out) {
+    uint8_t *document = NULL;
+    int seals, rc = -1;
+    if (fd < 0 || !supervisor_path || !supervisor_digest || !out) {
+        errno = EINVAL;
+        return -1;
+    }
+    seals = fcntl(fd, F_GET_SEALS);
+    if (seals < 0 ||
+        (seals & (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL)) !=
+            (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
+        document_size == 0 || document_size > ARCUM_EXEC_MANIFEST_MAX_BYTES) {
+        fprintf(stderr,
+            "arcum-supervisor: manifest fd custody rejected fd=%d seals=%d errno=%d size=%zu\n",
+            fd, seals, errno, document_size);
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    document = malloc(document_size);
+    if (!document) return -1;
+    size_t have = 0;
+    while (have < document_size) {
+        ssize_t n = pread(fd, document + have, document_size - have,
+                          (off_t)have);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            errno = n == 0 ? EIO : errno;
+            goto done;
+        }
+        have += (size_t)n;
+    }
+    if (broker_supervisor_parse_verified_snapshot(
+            document, have, out) != 0) {
+        fprintf(stderr,
+            "arcum-supervisor: sealed verified manifest envelope/body rejected errno=%d\n",
+            errno);
+        goto done;
+    }
+
+    /* Exactly one entry outside the app tree is allowed: this measured
+     * supervisor. It is never an app selector; all other entries must be apps. */
+    size_t app_count = 0, supervisor_count = 0;
+    for (size_t i = 0; i < out->count; i++) {
+        const struct arcum_exec_manifest_entry *entry = &out->entries[i];
+        if (strncmp(entry->path, "/arcum/apps/", 12u) == 0 &&
+            entry->path[12] != '\0') {
+            app_count++;
+        } else if (strcmp(entry->path, supervisor_path) == 0 &&
+                   memcmp(entry->digest, supervisor_digest, 32u) == 0) {
+            supervisor_count++;
+        } else {
+            fprintf(stderr,
+                "arcum-supervisor: manifest entry outside app namespace rejected path=%s expected-supervisor=%s digest_match=%d\n",
+                entry->path, supervisor_path,
+                memcmp(entry->digest, supervisor_digest, 32u) == 0);
+            arcum_cleanse(out, sizeof *out);
+            errno = EPERM;
+            goto done;
+        }
+    }
+    if (app_count == 0 || supervisor_count != 1) {
+        fprintf(stderr,
+            "arcum-supervisor: manifest catalog counts apps=%zu supervisor=%zu expected_path=%s\n",
+            app_count, supervisor_count, supervisor_path);
+        arcum_cleanse(out, sizeof *out);
+        errno = EKEYREJECTED;
+        goto done;
+    }
+    rc = 0;
+done:
+    {
+        int saved = errno;
+        arcum_cleanse(document, document_size);
+        free(document);
+        errno = saved;
+    }
+    return rc;
+}
+
+static struct broker_supervisor_task *broker_supervisor_find_task(
+    struct broker_supervisor_task tasks[ARCUM_SUPERVISOR_DISPATCH_MAX_TASKS],
+    uint64_t id) {
+    if (!id) return NULL;
+    for (size_t i = 0; i < ARCUM_SUPERVISOR_DISPATCH_MAX_TASKS; i++)
+        if (tasks[i].id == id) return &tasks[i];
+    return NULL;
+}
+
+static int broker_supervisor_spawn_task(
+    struct broker_supervisor_task *task,
+    const struct arcum_exec_manifest *manifest,
+    struct zp_kernel_admission_rpc_client *client,
+    uint64_t generation, uint32_t manifest_index, uint64_t task_id) {
+    char *const envp[] = {(char *)"PATH=/usr/bin:/bin", (char *)"LANG=C", NULL};
+    char *argv[2];
+    const struct arcum_exec_manifest_entry *entry;
+    int saved;
+    if (!task || !manifest || !client || manifest_index >= manifest->count ||
+        !task_id || task->group_initialized) { errno = EINVAL; return -1; }
+    entry = &manifest->entries[manifest_index];
+    if (strncmp(entry->path, "/arcum/apps/", 12u) != 0 ||
+        entry->path[12] == '\0') { errno = EPERM; return -1; }
+    argv[0] = (char *)entry->path;
+    argv[1] = NULL;
+    memset(&task->group, 0, sizeof task->group);
+    if (zp_group_init_kernel_admitted(&task->group, generation,
+            zp_kernel_admission_rpc_verify_supervisor,
+            zp_kernel_admission_rpc_verify_workload,
+            zp_kernel_admission_rpc_signal_workload, client) != 0) {
+        fprintf(stderr, "arcum-supervisor: app task group init rejected errno=%d\n", errno);
+        return -1;
+    }
+    task->group_initialized = 1;
+    if (zp_group_spawn_measured_exec_held(&task->group, entry->path,
+            entry->digest, argv, envp, ZP_ROLE_PROVIDER, &task->ref) != 0) {
+        saved = errno ? errno : EKEYREJECTED;
+        fprintf(stderr, "arcum-supervisor: measured app spawn failed path=%s errno=%d\n", entry->path, saved);
+        goto spawn_fail;
+    }
+    if (zp_group_freeze_kernel_admitted(&task->group) != 0) {
+        saved = errno ? errno : EKEYREJECTED;
+        fprintf(stderr, "arcum-supervisor: app group freeze failed errno=%d\n", saved);
+        goto spawn_fail;
+    }
+    if (zp_group_release_all(&task->group) != 0) {
+        saved = errno ? errno : EKEYREJECTED;
+        fprintf(stderr, "arcum-supervisor: app gate release failed errno=%d\n", saved);
+        goto spawn_fail;
+    }
+    task->id = task_id;
+    task->state = ARCUM_SUPERVISOR_TASK_RUNNING;
+    return 0;
+spawn_fail:
+    {
+        (void)zp_group_abort(&task->group);
+        (void)zp_group_destroy(&task->group);
+        task->group_initialized = 0;
+        errno = saved;
+        return -1;
+    }
+}
+
+static int broker_supervisor_stop_task(struct broker_supervisor_task *task,
+                                       uint32_t final_state) {
+    int saved = 0;
+    if (!task || !task->id) { errno = ENOENT; return -1; }
+    if (task->state == ARCUM_SUPERVISOR_TASK_RUNNING &&
+        task->group_initialized) {
+        if (zp_group_shutdown(&task->group, 1000) != 0)
+            saved = errno ? errno : EIO;
+        if (zp_group_destroy(&task->group) == 0) {
+            /* Drop the task record's live group reference only after destroy
+             * has closed every retained pidfd and status descriptor. A failed
+             * cleanup keeps the handle retryable for a later STOP/QUERY. */
+            task->group_initialized = 0;
+            task->state = final_state;
+        } else {
+            if (!saved) saved = errno ? errno : EIO;
+            /* Keep group_initialized and RUNNING state. The group is
+             * fail-closed; a subsequent STOP retries abort/destroy rather
+             * than orphaning the remaining pidfd authority. */
+        }
+    }
+    if (saved) { errno = saved; return -1; }
+    return 0;
+}
+
+static int broker_supervisor_query_task(struct broker_supervisor_task *task) {
+    if (!task || !task->id) { errno = ENOENT; return -1; }
+    if (task->state != ARCUM_SUPERVISOR_TASK_RUNNING ||
+        !task->group_initialized) return 0;
+    if (task->ref.slot >= task->group.member_count) { errno = ESTALE; return -1; }
+    struct pollfd p = {
+        .fd = task->group.members[task->ref.slot].pidfd,
+        .events = POLLIN, .revents = 0
+    };
+    int ready;
+    do { ready = poll(&p, 1, 0); } while (ready < 0 && errno == EINTR);
+    if (ready < 0) return -1;
+    if (ready > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR)))
+        return broker_supervisor_stop_task(task, ARCUM_SUPERVISOR_TASK_EXITED);
+    if (ready > 0 && (p.revents & POLLNVAL)) { errno = EBADF; return -1; }
+    return 0;
+}
+
+static int broker_supervisor_worker_main(int argc, char **argv) {
+    uint64_t generation, lease_expires_ns, next_task_id = 1, last_sequence = 0;
+    uint32_t policy_id;
+    int rpc_fd, supervisor_pidfd, manifest_fd, n;
+    size_t manifest_size;
+    uint8_t proof_digest[32], supervisor_digest[32];
+    char supervisor_path[512];
+    char *end = NULL;
+    struct arcum_exec_manifest manifest;
+    struct broker_supervisor_task tasks[ARCUM_SUPERVISOR_DISPATCH_MAX_TASKS];
+    memset(&manifest, 0, sizeof manifest);
+    memset(tasks, 0, sizeof tasks);
+    memset(supervisor_digest, 0, sizeof supervisor_digest);
+    memset(supervisor_path, 0, sizeof supervisor_path);
+
+    if (argc != 15) { errno = EINVAL; return 111; }
+    errno = 0;
+    long parsed_rpc = strtol(argv[2], &end, 10);
+    if (errno || end == argv[2] || *end || parsed_rpc < 0 ||
+        parsed_rpc > INT_MAX) return 112;
+    rpc_fd = (int)parsed_rpc;
+    errno = 0;
+    long parsed_pidfd = strtol(argv[3], &end, 10);
+    if (errno || end == argv[3] || *end || parsed_pidfd < 0 ||
+        parsed_pidfd > INT_MAX) return 113;
+    supervisor_pidfd = (int)parsed_pidfd;
+    errno = 0;
+    generation = strtoull(argv[4], &end, 10);
+    if (errno || end == argv[4] || *end || generation == 0) return 114;
+    errno = 0;
+    unsigned long parsed_policy = strtoul(argv[5], &end, 10);
+    if (errno || end == argv[5] || *end || parsed_policy == 0 ||
+        parsed_policy > UINT32_MAX) return 115;
+    policy_id = (uint32_t)parsed_policy;
+    errno = 0;
+    lease_expires_ns = strtoull(argv[6], &end, 10);
+    if (errno || end == argv[6] || *end || lease_expires_ns == 0) return 116;
+    if (arcum_hex_decode_exact(argv[7], proof_digest, sizeof proof_digest) != 0)
+        return 117;
+    if (strlen(argv[8]) >= sizeof g_runtime ||
+        strlen(argv[9]) >= sizeof g_volume ||
+        strlen(argv[10]) >= sizeof g_policy)
+        return 118;
+    memcpy(g_runtime, argv[8], strlen(argv[8]) + 1u);
+    memcpy(g_volume, argv[9], strlen(argv[9]) + 1u);
+    memcpy(g_policy, argv[10], strlen(argv[10]) + 1u);
+    errno = 0;
+    long parsed_manifest = strtol(argv[11], &end, 10);
+    if (errno || end == argv[11] || *end || parsed_manifest < 0 ||
+        parsed_manifest > INT_MAX) return 119;
+    manifest_fd = (int)parsed_manifest;
+    errno = 0;
+    unsigned long parsed_manifest_size = strtoul(argv[12], &end, 10);
+    if (errno || end == argv[12] || *end || parsed_manifest_size == 0 ||
+        parsed_manifest_size > ARCUM_EXEC_MANIFEST_MAX_BYTES)
+        return 120;
+    manifest_size = (size_t)parsed_manifest_size;
+    if (strlen(argv[13]) == 0 || strlen(argv[13]) >= sizeof supervisor_path ||
+        argv[13][0] != '/' ||
+        arcum_hex_decode_exact(argv[14], supervisor_digest,
+                               sizeof supervisor_digest) != 0)
+        return 121;
+    memcpy(supervisor_path, argv[13], strlen(argv[13]) + 1u);
+    snprintf(g_profile, sizeof g_profile, "production");
+
+    struct zp_kernel_admission_rpc_client client;
+    int rc = 1;
+    int startup_stage = 0;
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    /* The stub installed enforcing AppArmor and Landlock before ARM. */
+    startup_stage = 1;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || chdir("/") != 0)
+        goto done;
+    startup_stage = 2;
+    (void)umask(0077);
+    struct rlimit core = {.rlim_cur = 0, .rlim_max = 0};
+    if (setrlimit(RLIMIT_CORE, &core) != 0) goto done;
+    startup_stage = 3;
+    if (broker_supervisor_read_manifest(manifest_fd, manifest_size,
+            supervisor_path, supervisor_digest, &manifest) != 0)
+        goto done;
+    close(manifest_fd);
+    manifest_fd = -1;
+    if (manifest.count == 0) { errno = ENOENT; goto done; }
+
+    startup_stage = 4;
+    if (zp_kernel_admission_rpc_client_init(
+            &client, rpc_fd, generation, policy_id, lease_expires_ns,
+            proof_digest) != 0 ||
+        zp_kernel_admission_rpc_client_set_supervisor_pidfd(
+            &client, supervisor_pidfd) != 0)
+        goto done;
+    startup_stage = 5;
+    if (zp_kernel_admission_rpc_verify_supervisor(generation, &client) != 0)
+        goto done;
+
+    {
+        char ready = 'S';
+        do { n = send(3, &ready, 1, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != 1) goto done;
+    }
+    rc = 0;
+    fprintf(stderr,
+            "arcum-supervisor: owner verified generation=%llu policy=%u; signed app catalog=%zu; SPAWN/STOP/QUERY dispatcher active\n",
+            (unsigned long long)generation, policy_id, manifest.count);
+
+    for (;;) {
+        struct pollfd p = {.fd = 3, .events = POLLIN | POLLHUP, .revents = 0};
+        int ready = poll(&p, 1, -1);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (p.revents & (POLLERR | POLLNVAL))) { rc = 1; break; }
+        if (!(p.revents & POLLIN)) break;
+
+        struct arcum_supervisor_dispatch_request request;
+        struct arcum_supervisor_dispatch_response response;
+        char control[CMSG_SPACE(sizeof(int) * 4u)];
+        struct iovec iov = {.iov_base = &request, .iov_len = sizeof request};
+        struct msghdr msg;
+        memset(&request, 0, sizeof request);
+        memset(&response, 0, sizeof response);
+        memset(&msg, 0, sizeof msg);
+        memset(control, 0, sizeof control);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof control;
+        do { n = (int)recvmsg(3, &msg, MSG_CMSG_CLOEXEC); }
+        while (n < 0 && errno == EINTR);
+        if (n <= 0) { rc = n == 0 ? 0 : 1; break; }
+        int ancillary = CMSG_FIRSTHDR(&msg) != NULL;
+        if (ancillary) {
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+                 c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                    size_t bytes = c->cmsg_len >= CMSG_LEN(0)
+                        ? c->cmsg_len - CMSG_LEN(0) : 0;
+                    size_t count = bytes / sizeof(int);
+                    int *received = (int *)CMSG_DATA(c);
+                    for (size_t i = 0; i < count; i++) close(received[i]);
+                }
+            }
+        }
+        if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || ancillary ||
+            n != (int)sizeof request || last_sequence == UINT64_MAX ||
+            arcum_supervisor_dispatch_validate_request(
+                &request, last_sequence + 1u, manifest.count) != 0) {
+            rc = 1;
+            break;
+        }
+        last_sequence = request.sequence;
+        response.magic = ARCUM_SUPERVISOR_DISPATCH_MAGIC;
+        response.version = ARCUM_SUPERVISOR_DISPATCH_VERSION;
+        response.operation = request.operation;
+        response.sequence = request.sequence;
+
+        if (request.operation == ARCUM_SUPERVISOR_DISPATCH_SPAWN) {
+            struct broker_supervisor_task *slot = NULL;
+            for (size_t i = 0; i < ARCUM_SUPERVISOR_DISPATCH_MAX_TASKS; i++) {
+                if (!tasks[i].group_initialized) { slot = &tasks[i]; break; }
+            }
+            if (!slot) { response.status = -1; response.error_number = EUSERS; }
+            else if (next_task_id == UINT64_MAX) {
+                response.status = -1; response.error_number = EOVERFLOW;
+            } else {
+                uint64_t id = next_task_id++;
+                if (broker_supervisor_spawn_task(slot, &manifest, &client,
+                        generation, request.manifest_index, id) != 0) {
+                    response.status = -1;
+                    response.error_number = errno ? errno : EKEYREJECTED;
+                } else {
+                    response.task_id = id;
+                    response.task_state = ARCUM_SUPERVISOR_TASK_RUNNING;
+                }
+            }
+        } else if (request.operation == ARCUM_SUPERVISOR_DISPATCH_STOP) {
+            struct broker_supervisor_task *task =
+                broker_supervisor_find_task(tasks, request.task_id);
+            if (!task || broker_supervisor_stop_task(
+                    task, ARCUM_SUPERVISOR_TASK_STOPPED) != 0) {
+                response.status = -1;
+                response.error_number = errno ? errno : ENOENT;
+            } else {
+                response.task_id = task->id;
+                response.task_state = task->state;
+            }
+        } else if (request.operation == ARCUM_SUPERVISOR_DISPATCH_QUERY) {
+            struct broker_supervisor_task *task =
+                broker_supervisor_find_task(tasks, request.task_id);
+            if (!task || broker_supervisor_query_task(task) != 0) {
+                response.status = -1;
+                response.error_number = errno ? errno : ENOENT;
+            } else {
+                response.task_id = task->id;
+                response.task_state = task->state;
+            }
+        } else if (request.operation == ARCUM_SUPERVISOR_DISPATCH_QUIT) {
+            response.task_state = ARCUM_SUPERVISOR_TASK_EMPTY;
+        }
+
+        do { n = (int)send(3, &response, sizeof response, MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != (int)sizeof response) { rc = 1; break; }
+        if (request.operation == ARCUM_SUPERVISOR_DISPATCH_QUIT) break;
+    }
+
+done:
+    if (rc != 0)
+        fprintf(stderr,
+                "arcum-supervisor: startup/dispatch failed stage=%d errno=%d (%s)\n",
+                startup_stage, errno, strerror(errno));
+    for (size_t i = 0; i < ARCUM_SUPERVISOR_DISPATCH_MAX_TASKS; i++) {
+        if (tasks[i].group_initialized) {
+            if (tasks[i].state == ARCUM_SUPERVISOR_TASK_RUNNING)
+                (void)zp_group_shutdown(&tasks[i].group, 1000);
+            (void)zp_group_destroy(&tasks[i].group);
+        }
+    }
+    arcum_cleanse(&manifest, sizeof manifest);
+    arcum_cleanse(proof_digest, sizeof proof_digest);
+    arcum_cleanse(supervisor_digest, sizeof supervisor_digest);
+    arcum_cleanse(supervisor_path, sizeof supervisor_path);
+    if (manifest_fd >= 0) close(manifest_fd);
+    close(rpc_fd);
+    close(supervisor_pidfd);
+    return rc;
+}
+
+
+/* Preserve the narrow fork/exec descriptor custody boundary: the pre-ARM
+ * stub inherits no broker secret mappings and receives only its bootstrap
+ * endpoint. This helper is noreturn and every failure exits the child. */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wanalyzer-fd-leak"
+#endif
+static __attribute__((noreturn)) void broker_supervisor_stub_child_exec(
+    int bootstrap_read, int bootstrap_write, int rpc_read, int rpc_write,
+    const char *runtime_path, const char *volume_path,
+    const char *policy_path) {
+    close(bootstrap_read);
+    close(rpc_read);
+    close(rpc_write);
+    if (broker_drop_inherited_secret_mappings() != 0) _exit(121);
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() == 1)
+        _exit(122);
+    if (dup3(bootstrap_write, 3, 0) < 0) _exit(123);
+    if (bootstrap_write != 3) close(bootstrap_write);
+    int nullfd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nullfd < 0) _exit(124);
+    if (dup2(nullfd, STDIN_FILENO) < 0 ||
+        dup2(nullfd, STDOUT_FILENO) < 0) {
+        close(nullfd);
+        _exit(125);
+    }
+    if (nullfd > STDERR_FILENO) close(nullfd);
+    if (syscall(SYS_close_range, 4u, UINT_MAX, 0u) != 0)
+        _exit(126);
+    execl("/proc/self/exe", "arcum-broker", "--supervisor-stub",
+          runtime_path, volume_path, policy_path, (char *)NULL);
+    _exit(127);
+}
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+static int broker_supervisor_stub_launch(void) {
+    int bootstrap[2] = {-1, -1}, rpc[2] = {-1, -1};
+    if (!g_supervisor_image[0]) { errno = EINVAL; return -1; }
+    struct stat current_image, supervisor_image;
+    if (!g_self[0] || stat(g_self, &current_image) != 0) {
+        if (errno == 0) errno = EINVAL;
+        return -1;
+    }
+    g_supervisor_image_fd = arcum_exec_open_path(g_supervisor_image);
+    if (g_supervisor_image_fd < 0 ||
+        arcum_exec_measure_fd(g_supervisor_image_fd,
+                              &g_supervisor_measurement) != 0 ||
+        fstat(g_supervisor_image_fd, &supervisor_image) != 0)
+        goto fail;
+    /* The worker entrypoint is built into this exact broker executable. Do
+     * not allow the broker to re-exec an unrelated program under this stub. */
+    if (current_image.st_dev != supervisor_image.st_dev ||
+        current_image.st_ino != supervisor_image.st_ino) {
+        errno = EKEYREJECTED;
+        goto fail;
+    }
+    if (g_supervisor_measurement.version != 1 ||
+        g_supervisor_measurement.algorithm != ARCUM_EXEC_MEASURE_SHA256) {
+        errno = EKEYREJECTED;
+        goto fail;
+    }
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC,
+                   0, bootstrap) != 0 ||
+        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, rpc) != 0)
+        goto fail;
+
+    pid_t child = fork();
+    if (child < 0) goto fail;
+    if (child == 0)
+        broker_supervisor_stub_child_exec(
+            bootstrap[0], bootstrap[1], rpc[0], rpc[1],
+            g_runtime, g_volume, g_policy);
+    close(bootstrap[1]); bootstrap[1] = -1;
+    /* Keep the child endpoint in the owner until ARM; it is transferred to
+     * the measured supervisor later with SCM_RIGHTS. The forked stub closed
+     * both inherited RPC endpoints and must receive this one only after the
+     * signed lease and BPF arm are complete. */
+
+    struct timeval timeout = {.tv_sec = 10, .tv_usec = 0};
+    (void)setsockopt(bootstrap[0], SOL_SOCKET, SO_RCVTIMEO,
+                     &timeout, sizeof timeout);
+    struct broker_supervisor_wire ready;
+    ssize_t n;
+    do { n = recv(bootstrap[0], &ready, sizeof ready, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof ready ||
+        ready.magic != BROKER_SUPERVISOR_WIRE_MAGIC ||
+        ready.status != 0 ||
+        (pid_t)(uint32_t)(ready.pid_tgid >> 32) != child ||
+        (pid_t)(uint32_t)ready.pid_tgid != child) {
+        errno = n < 0 ? errno : EPROTO;
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
+        goto fail;
+    }
+    g_supervisor_pid = child;
+    g_supervisor_subject_pid_tgid = ready.pid_tgid;
+    g_supervisor_pidfd = (int)syscall(SYS_pidfd_open, child, 0);
+    if (g_supervisor_pidfd < 0 ||
+        arcum_seal_add_pid(child) != 0)
+        goto child_fail;
+
+    g_supervisor_bootstrap_fd = bootstrap[0]; bootstrap[0] = -1;
+    g_admission_rpc_fd = rpc[0]; rpc[0] = -1;
+    g_supervisor_rpc_child_fd = rpc[1]; rpc[1] = -1;
+    fprintf(stderr,
+            "arcum-broker: staged secret-free supervisor pid=%d pid_tgid=%llu; measured image dev=%llu ino=%llu size=%llu\n",
+            (int)child, (unsigned long long)g_supervisor_subject_pid_tgid,
+            (unsigned long long)g_supervisor_measurement.device,
+            (unsigned long long)g_supervisor_measurement.inode,
+            (unsigned long long)g_supervisor_measurement.size);
+    return 0;
+
+child_fail:
+    {
+        int saved = errno;
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, NULL, 0);
+        errno = saved;
+    }
+fail:
+    {
+        int saved = errno;
+        if (bootstrap[0] >= 0) close(bootstrap[0]);
+        if (bootstrap[1] >= 0) close(bootstrap[1]);
+        if (rpc[0] >= 0) close(rpc[0]);
+        if (rpc[1] >= 0) close(rpc[1]);
+        if (g_supervisor_pidfd >= 0) {
+            close(g_supervisor_pidfd);
+            g_supervisor_pidfd = -1;
+        }
+        if (g_supervisor_image_fd >= 0) {
+            close(g_supervisor_image_fd);
+            g_supervisor_image_fd = -1;
+        }
+        errno = saved;
+    }
+    return -1;
+}
+
+static int broker_supervisor_activate(
+    const struct arcum_channel *channel) {
+    if (!channel || g_supervisor_bootstrap_fd < 0 ||
+        g_supervisor_rpc_child_fd < 0 || g_supervisor_pidfd < 0 ||
+        g_supervisor_image_fd < 0 || g_supervisor_manifest_fd < 0 ||
+        channel->supervisor_pid_tgid !=
+            g_supervisor_subject_pid_tgid || !channel->supervisor_lease_verified) {
+        errno = EINVAL;
+        return -1;
+    }
+    uint32_t policy_id = 0;
+    if (arcum_seal_verify_measured_exec_identity(
+            g_supervisor_measurement.device,
+            g_supervisor_measurement.inode,
+            g_supervisor_measurement.size,
+            g_supervisor_measurement.digest) != 0 ||
+        arcum_seal_get_task_policy_id(&policy_id) != 0)
+        return -1;
+
+    uint64_t expiry = g_supervisor_authority.current.expires_at_ns;
+    if (arcum_admission_owner_configure(
+            &g_admission_rpc_owner, &g_admission_owner_context,
+            channel->supervisor_generation, policy_id, expiry,
+            g_supervisor_pid, channel->supervisor_lease_digest) != 0)
+        return -1;
+
+    struct broker_supervisor_wire config;
+    memset(&config, 0, sizeof config);
+    config.magic = BROKER_SUPERVISOR_WIRE_MAGIC;
+    config.generation = channel->supervisor_generation;
+    config.lease_expires_ns = expiry;
+    config.policy_id = policy_id;
+    if (g_supervisor_manifest_size == 0 ||
+        g_supervisor_manifest_size > ARCUM_EXEC_MANIFEST_MAX_BYTES) {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    config.manifest_size = (uint32_t)g_supervisor_manifest_size;
+    config.measurement = g_supervisor_measurement;
+    if (strlen(g_supervisor_image) >= sizeof config.supervisor_path) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(config.supervisor_path, g_supervisor_image,
+           strlen(g_supervisor_image) + 1u);
+    memcpy(config.proof_digest, channel->supervisor_lease_digest,
+           sizeof config.proof_digest);
+    int fds[BROKER_SUPERVISOR_FD_COUNT] = {
+        g_supervisor_image_fd, g_supervisor_rpc_child_fd,
+        g_supervisor_pidfd, g_supervisor_manifest_fd
+    };
+    if (broker_supervisor_send_fds(
+            g_supervisor_bootstrap_fd, &config, fds) != 0)
+        return -1;
+    close(g_supervisor_rpc_child_fd);
+    g_supervisor_rpc_child_fd = -1;
+    close(g_supervisor_manifest_fd);
+    g_supervisor_manifest_fd = -1;
+    g_supervisor_dispatch_sequence = 0;
+
+    /* The measured worker validates the owner-signed supervisor lease once
+     * before reporting ready. Each subsequent workload group revalidates the
+     * supervisor from the original seal-owner thread before any fork. */
+    for (unsigned int i = 0; i < 1; i++) {
+        struct pollfd request_ready = {
+            .fd = g_admission_rpc_fd, .events = POLLIN, .revents = 0
+        };
+        int ready;
+        do { ready = poll(&request_ready, 1, 10000); }
+        while (ready < 0 && errno == EINTR);
+        if (ready != 1 || !(request_ready.revents & POLLIN)) {
+            errno = ready == 0 ? ETIMEDOUT :
+                (ready < 0 ? errno : ECONNRESET);
+            return -1;
+        }
+        if (zp_kernel_admission_rpc_serve_one(
+                g_admission_rpc_fd, &g_admission_rpc_owner) != 0)
+            return -1;
+    }
+    char status = 0;
+    ssize_t n;
+    do { n = recv(g_supervisor_bootstrap_fd, &status, 1, 0); }
+    while (n < 0 && errno == EINTR);
+    if (n != 1 || status != 'S') {
+        errno = EKEYREJECTED;
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-broker: secret-free measured supervisor verified by owner RPC; generation=%llu policy=%u\n",
+            (unsigned long long)channel->supervisor_generation, policy_id);
+    return 0;
+}
+
+
+static int broker_supervisor_dispatch_call(
+    uint16_t operation, uint32_t manifest_index, uint64_t task_id,
+    struct arcum_supervisor_dispatch_response *response) {
+    if (!response || !g_reply_channel || !g_reply_channel->initialized ||
+        g_supervisor_bootstrap_fd < 0 || g_admission_rpc_fd < 0 ||
+        g_supervisor_dispatch_sequence == UINT64_MAX) {
+        errno = EHOSTDOWN;
+        return -1;
+    }
+    struct arcum_supervisor_dispatch_request request;
+    memset(&request, 0, sizeof request);
+    request.magic = ARCUM_SUPERVISOR_DISPATCH_MAGIC;
+    request.version = ARCUM_SUPERVISOR_DISPATCH_VERSION;
+    request.operation = operation;
+    request.sequence = g_supervisor_dispatch_sequence + 1u;
+    request.task_id = task_id;
+    request.manifest_index = manifest_index;
+    ssize_t sent;
+    do {
+        sent = send(g_supervisor_bootstrap_fd, &request, sizeof request,
+                    MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent != (ssize_t)sizeof request) {
+        if (sent >= 0) errno = EIO;
+        return -1;
+    }
+    g_supervisor_dispatch_sequence = request.sequence;
+    fprintf(stderr, "arcum-broker: dispatch sent op=%u seq=%llu index=%u task=%llu\n",
+            operation, (unsigned long long)request.sequence, manifest_index,
+            (unsigned long long)task_id);
+
+    uint64_t now_ns = 0;
+    if (monotonic_now_ns(&now_ns) != 0) return -1;
+    uint64_t hard_deadline = now_ns + UINT64_C(30000000000);
+    if (hard_deadline < now_ns) { errno = EOVERFLOW; return -1; }
+
+    for (;;) {
+        if (monotonic_now_ns(&now_ns) != 0) return -1;
+        if (now_ns >= hard_deadline) { errno = ETIMEDOUT; return -1; }
+        if (arcum_supervisor_lease_check(&g_supervisor_authority,
+                g_reply_channel->supervisor_pid_tgid,
+                g_reply_channel->supervisor_generation) != 0)
+            return -1;
+        if (now_ns >= g_supervisor_authority.current.expires_at_ns) {
+            errno = EKEYEXPIRED;
+            return -1;
+        }
+
+        struct pollfd fds[4] = {
+            {.fd = g_supervisor_bootstrap_fd, .events = POLLIN},
+            {.fd = g_admission_rpc_fd, .events = POLLIN},
+            {.fd = g_guardian_primary_pidfd, .events = POLLIN},
+            {.fd = g_guardian_standby_pidfd, .events = POLLIN}
+        };
+        uint64_t remaining_ns = hard_deadline - now_ns;
+        uint64_t remaining_ms = (remaining_ns + UINT64_C(999999)) /
+                                UINT64_C(1000000);
+        int timeout_ms = remaining_ms > 1000u ? 1000 : (int)remaining_ms;
+        int ready;
+        do { ready = poll(fds, 4, timeout_ms); }
+        while (ready < 0 && errno == EINTR);
+        if (ready < 0) return -1;
+        if (ready == 0) continue;
+        if ((fds[2].revents | fds[3].revents) &
+            (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+            errno = EOWNERDEAD;
+            return -1;
+        }
+        if (fds[1].revents & POLLIN) {
+            if (zp_kernel_admission_rpc_serve_one(
+                    g_admission_rpc_fd, &g_admission_rpc_owner) != 0)
+                return -1;
+        }
+        if (fds[1].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            errno = ECONNRESET;
+            return -1;
+        }
+        if (fds[0].revents & POLLIN) {
+            struct arcum_supervisor_dispatch_response received;
+            char control[CMSG_SPACE(sizeof(int) * 4u)];
+            struct iovec iov = {
+                .iov_base = &received, .iov_len = sizeof received
+            };
+            struct msghdr msg;
+            memset(&received, 0, sizeof received);
+            memset(&msg, 0, sizeof msg);
+            memset(control, 0, sizeof control);
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control;
+            msg.msg_controllen = sizeof control;
+            ssize_t n;
+            do { n = recvmsg(g_supervisor_bootstrap_fd, &msg,
+                             MSG_CMSG_CLOEXEC); }
+            while (n < 0 && errno == EINTR);
+            int ancillary = CMSG_FIRSTHDR(&msg) != NULL;
+            if (ancillary) {
+                for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c;
+                     c = CMSG_NXTHDR(&msg, c)) {
+                    if (c->cmsg_level == SOL_SOCKET &&
+                        c->cmsg_type == SCM_RIGHTS) {
+                        size_t bytes = c->cmsg_len >= CMSG_LEN(0)
+                            ? c->cmsg_len - CMSG_LEN(0) : 0;
+                        size_t count = bytes / sizeof(int);
+                        int *received_fds = (int *)CMSG_DATA(c);
+                        for (size_t i = 0; i < count; i++)
+                            close(received_fds[i]);
+                    }
+                }
+            }
+            if (n != (ssize_t)sizeof received || ancillary ||
+                (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+                arcum_supervisor_dispatch_validate_response(
+                    &received, operation, request.sequence) != 0) {
+                errno = EPROTO;
+                return -1;
+            }
+            *response = received;
+            fprintf(stderr,
+                "arcum-broker: dispatch response op=%u seq=%llu status=%d task=%llu state=%u errno=%d\n",
+                received.operation, (unsigned long long)received.sequence,
+                received.status, (unsigned long long)received.task_id,
+                received.task_state, received.error_number);
+            if (received.status != 0) {
+                errno = received.error_number;
+                return -1;
+            }
+            return 0;
+        }
+        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            errno = ECONNRESET;
+            return -1;
+        }
+    }
+}
+
+static int broker_parse_single_u64_argument(const char *line,
+                                             const char *field,
+                                             uint64_t *out) {
+    if (!line || !field || !*field || !out) { errno = EINVAL; return -1; }
+    const char *space = strchr(line, ' ');
+    if (!space || space[1] == '\0') { errno = EINVAL; return -1; }
+    const char *arg = space + 1;
+    size_t field_len = strlen(field);
+    if (strncmp(arg, field, field_len) != 0) { errno = EINVAL; return -1; }
+    const char *value = arg + field_len;
+    if (!*value || *value == '+' || *value == '-' || strchr(value, ' ') ||
+        strchr(value, '\t')) { errno = EINVAL; return -1; }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(value, &end, 10);
+    if (errno || end == value || !end || *end) {
+        errno = EINVAL;
+        return -1;
+    }
+    *out = (uint64_t)parsed;
+    return 0;
+}
+
 static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
     if (!ch || !ch->initialized || !ch->supervisor_lease_verified ||
         ch->supervisor_pid_tgid == 0 || ch->supervisor_generation == 0 ||
@@ -790,10 +2521,17 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
         return -1;
     }
     if (g_recovery_owner_proof_required) {
-        if (!ch->supervisor_lease_verified ||
+        struct arcum_supervisor_lease_capability recovery_capability = {{0}};
+        int capability_issued = arcum_supervisor_lease_capability_issue(
+            &g_supervisor_authority, ch->supervisor_pid_tgid,
+            ch->supervisor_generation, &recovery_capability);
+        int recovery_completed = capability_issued == 0 ?
             arcum_seal_recovery_complete(g_runtime,
-                g_recovery_previous_generation, 1) != 0) {
-            fprintf(stderr, "arcum-broker: owner proof could not close interrupted recovery generation %llu: %s\n",
+                g_recovery_previous_generation, &g_supervisor_authority,
+                ch->supervisor_pid_tgid, &recovery_capability) : -1;
+        arcum_supervisor_lease_capability_clear(&recovery_capability);
+        if (capability_issued != 0 || recovery_completed != 0) {
+            fprintf(stderr, "arcum-broker: owner proof capability could not close interrupted recovery generation %llu: %s\n",
                     (unsigned long long)g_recovery_previous_generation,
                     strerror(errno));
             return -1;
@@ -822,11 +2560,21 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
                 strerror(errno));
         return -1;
     }
+    if (production_guardian_pair_start() != 0) {
+        arcum_die("production Guardian pair startup/registration failed closed: %s",
+                  strerror(errno));
+    }
     /* The policy was parsed at production startup before BPF links were
      * attached. Apply the already-loaded enforcing profile only after the
      * owner-signed lease has promoted TASK_STORAGE and BPF arm succeeds. */
     if (arcum_seal_arm() != 0) {
         fprintf(stderr, "arcum-broker: BPF seal arm failed after owner lease: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (broker_supervisor_activate(ch) != 0) {
+        fprintf(stderr,
+                "arcum-broker: separate measured supervisor activation failed closed: %s\n",
                 strerror(errno));
         return -1;
     }
@@ -851,8 +2599,27 @@ static int production_arm_after_owner_lease(int cfd, struct arcum_channel *ch) {
                 strerror(errno));
         return -1;
     }
-    fprintf(stderr, "arcum-broker: recovery journal ARMED generation=%llu\n",
-            (unsigned long long)g_recovery_generation);
+    /* The append path fsyncs the journal and its parent when first created.
+     * Re-open and validate the durable chain before reporting the session
+     * armed; a write success alone is not a sufficient recovery checkpoint. */
+    struct arcum_seal_recovery_status armed_status;
+    if (arcum_seal_recovery_read(g_runtime, &armed_status) != 0) {
+        fprintf(stderr, "arcum-broker: recovery journal ARMED readback I/O/validation failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    if (armed_status.state != ARCUM_RECOVERY_ARMED ||
+        armed_status.generation != g_recovery_generation ||
+        armed_status.sequence == 0) {
+        errno = EKEYREJECTED;
+        fprintf(stderr, "arcum-broker: recovery journal ARMED readback mismatch: %s\n",
+                strerror(errno));
+        return -1;
+    }
+    fprintf(stderr,
+            "arcum-broker: recovery journal ARMED generation=%llu sequence=%llu readback=verified\n",
+            (unsigned long long)armed_status.generation,
+            (unsigned long long)armed_status.sequence);
     g_supervisor_subject_pid_tgid = ch->supervisor_pid_tgid;
     g_sealed = 1;
     g_seccomp = 1;
@@ -897,18 +2664,26 @@ static void serve_production(int cfd) {
         arcum_cleanse(owner, sizeof owner);
         return;
     }
-    struct arcum_channel *ch = (struct arcum_channel *)(g_secret + 256);
+    struct arcum_channel *ch = (struct arcum_channel *)(
+        g_secret + ARCUM_SECRET_CHANNEL_OFFSET);
     if (g_supervisor_authority.highest_generation == UINT64_MAX) {
         arcum_cleanse(owner, sizeof owner);
         return;
     }
     uint64_t next_generation = g_supervisor_authority.highest_generation + 1;
-    if (arcum_handshake_broker_lease(cfd,
+    if (arcum_handshake_broker_lease_subject(cfd,
             (const uint8_t *)g_broker_id.private_page,
             g_broker_id.public_key, owner, measurement,
-            &g_supervisor_authority, next_generation, ch) != 0) {
+            &g_supervisor_authority, g_supervisor_subject_pid_tgid,
+            next_generation, ch) != 0) {
+        int handshake_errno = errno;
+        fprintf(stderr,
+                "arcum-broker: pre-auth owner handshake failed errno=%d\n",
+                handshake_errno);
+        fflush(stderr);
         arcum_channel_clear(ch);
         arcum_cleanse(owner, sizeof owner);
+        errno = handshake_errno;
         return;
     }
     arcum_cleanse(owner, sizeof owner);
@@ -919,10 +2694,28 @@ static void serve_production(int cfd) {
         halt_now(cfd, "owner-key-lease-clock");
     if (production_arm_after_owner_lease(cfd, ch) != 0)
         halt_now(cfd, "owner-supervisor-lease-arm");
+#ifdef ARCUM_TEST_HOOKS
+    if (e2e_dual_guardian_loss_enabled()) {
+        /* The broker is the authorized supervisor in this fixture. Create a
+         * real protected descendant after ARM so the emergency fallback must
+         * revoke both the workload and its supervisor, not just clear state. */
+        pid_t workload = fork();
+        if (workload < 0)
+            halt_now(cfd, "e2e-protected-workload-fork");
+        if (workload == 0) {
+            if (broker_drop_inherited_secret_mappings() != 0) _exit(125);
+            for (;;) pause();
+            _exit(0);
+        }
+        fprintf(stderr, "ZH075_PROTECTED_WORKLOAD_PID=%d\n", (int)workload);
+        fflush(stderr);
+    }
+#endif
     if (g_key_held && refresh_owner_key_lease(lease_generation) != 0)
         halt_now(cfd, "owner-key-lease-refresh");
     g_reply_channel = ch;
     int session_locked = 0;
+    const char *revoke_reason = "channel-close";
     /* Channel frames support up to ARCUM_CHANNEL_MAX_PLAIN. An 8-KiB
      * stack array silently capped production PUTs to about 4 KiB of
      * hex-decoded data. Allocate the defined maximum once and wipe it
@@ -940,9 +2733,49 @@ static void serve_production(int cfd) {
                                         0, "lease-expired-before-receive");
             halt_now(cfd, "owner-supervisor-lease-expired");
         }
-        if (arcum_channel_socket_recv_until(cfd, ch, (uint8_t *)cmd,
-                    ARCUM_CHANNEL_MAX_PLAIN, &n,
-                    lease_expires_ns) != 0) {
+        int receive_rc;
+        if (g_admission_rpc_fd >= 0) {
+            /* One pidfd RPC packet is serviced synchronously on this exact
+             * seal-owner thread. Guardian readiness is checked first, and
+             * the encrypted frame retains its existing absolute deadline. */
+            receive_rc = arcum_channel_socket_recv_until_guardians_control(
+                cfd, ch, (uint8_t *)cmd, ARCUM_CHANNEL_MAX_PLAIN, &n,
+                lease_expires_ns, &g_guardian_primary_pidfd,
+                &g_guardian_standby_pidfd, g_admission_rpc_fd,
+                broker_service_admission_rpc, &g_admission_rpc_owner);
+        } else {
+            receive_rc = arcum_channel_socket_recv_until_guardians(
+                cfd, ch, (uint8_t *)cmd, ARCUM_CHANNEL_MAX_PLAIN, &n,
+                lease_expires_ns, &g_guardian_primary_pidfd,
+                &g_guardian_standby_pidfd);
+        }
+        if (receive_rc != 0) {
+            if (errno == EOWNERDEAD) {
+                revoke_reason = "both-guardians-lost";
+                fprintf(stderr,
+                        "arcum-broker: both Guardian pidfds exited; activating broker owner-thread emergency reaper\n");
+                fflush(stderr);
+                if (arcum_seal_recovery_guardians_lost(g_runtime,
+                        g_recovery_generation, 1) != 0) {
+                    fprintf(stderr,
+                            "arcum-broker: durable dual-Guardian-loss record failed: %s\n",
+                            strerror(errno));
+                    halt_now(cfd, "guardian-loss-journal-failed");
+                }
+                struct arcum_seal_recovery_status lost_status;
+                if (arcum_seal_recovery_read(g_runtime, &lost_status) != 0 ||
+                    lost_status.state != ARCUM_RECOVERY_GUARDIAN_LOST ||
+                    lost_status.generation != g_recovery_generation ||
+                    lost_status.sequence == 0) {
+                    halt_now(cfd, "guardian-loss-journal-readback");
+                }
+                fprintf(stderr,
+                        "arcum-broker: durable Guardian-loss journal state=%u generation=%llu sequence=%llu readback=verified\n",
+                        lost_status.state,
+                        (unsigned long long)lost_status.generation,
+                        (unsigned long long)lost_status.sequence);
+                fflush(stderr);
+            }
             if (arcum_supervisor_lease_check(&g_supervisor_authority,
                     lease_subject, lease_generation) != 0) {
                 log_supervisor_group_revoke(lease_generation, lease_expires_ns,
@@ -971,14 +2804,46 @@ static void serve_production(int cfd) {
                 halt_now(cfd, "owner-key-lease-revoke");
             wipe_held_key_preserve_channel();
             write_state("GATED");
+            fprintf(stderr,
+                    "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
+#ifdef ARCUM_TEST_HOOKS
+            if (e2e_wait_for_lock_pipeline_release() != 0) {
+                fprintf(stderr,
+                        "arcum-broker: CP086 pipeline test gate failed: %s\n",
+                        strerror(errno));
+                fflush(stderr);
+                break;
+            }
+            if (e2e_wait_for_lock_receipt_disconnect() != 0) {
+                fprintf(stderr,
+                        "arcum-broker: CP084 receipt-disconnect test gate failed: %s\n",
+                        strerror(errno));
+                fflush(stderr);
+                break; /* common session/group revoke still runs */
+            }
+#endif
             if (!ch->initialized ||
                 reply_send(cfd, "OK state=GATED\n") != 0) {
-                /* Key is already wiped; a broken reply channel is revoked
-                 * by the normal close path below. */
+                int receipt_errno = errno;
+#ifdef ARCUM_TEST_HOOKS
+                if (g_e2e_partial_receipt_injected)
+                    fprintf(stderr,
+                            "arcum-broker: LOCK GATED receipt delivery failed after partial frame; continuing revoke errno=%d\n",
+                            receipt_errno);
+                else if (g_e2e_peer_reset)
+                    fprintf(stderr,
+                            "arcum-broker: LOCK GATED receipt delivery failed after peer reset; continuing revoke errno=%d\n",
+                            receipt_errno);
+                else
+#endif
+                    fprintf(stderr,
+                            "arcum-broker: LOCK GATED receipt delivery failed after peer disconnect; continuing revoke errno=%d\n",
+                            receipt_errno);
+                fflush(stderr);
                 break;
             }
             fprintf(stderr,
-                    "arcum-broker: owner-authenticated LOCK revoked the held data key\n");
+                    "arcum-broker: LOCK GATED receipt delivered; channel closing\n");
             /* LOCK is also the owner-session revocation boundary. The GATED
              * receipt is the final frame on this channel: do not accept a
              * second command (including another UNLOCK) before peer close. */
@@ -1009,7 +2874,15 @@ static void serve_production(int cfd) {
             (unsigned long long)lease_generation);
     int broker_is_group_supervisor =
         log_supervisor_group_revoke(lease_generation, lease_expires_ns, 1,
-                                    session_locked ? "owner-lock" : "channel-close");
+                                    session_locked ? "owner-lock" : revoke_reason);
+    if (strcmp(revoke_reason, "both-guardians-lost") == 0) {
+        /* Both independent reapers are gone. The original owner thread has
+         * just completed emergency group revoke; now retire the broker and
+         * wipe its DEK/private identity instead of returning to accept(). */
+        fprintf(stderr, "arcum-broker: dual-Guardian emergency revoke complete; halting broker\n");
+        fflush(stderr);
+        halt_now(-1, "both-guardians-lost-emergency-reaper-complete");
+    }
     if (broker_is_group_supervisor) {
         if (session_locked) {
             /* LOCK has already revoked/wiped the held data key and delivered
@@ -1091,6 +2964,13 @@ static int daemon_main(void) {
     explicit_bzero(g_secret, g_secret_len);
     mlock(g_secret, g_secret_len);
     madvise(g_secret, g_secret_len, MADV_DONTDUMP);
+    /* Keep the proof-capability key and current authority MAC in the same
+     * secretmem mapping as DEK/channel state, immediately after the channel. */
+    if (g_secret_len < ARCUM_SECRET_CAPABILITY_STATE_END ||
+        arcum_supervisor_lease_capability_bind_secretmem(
+            g_secret + ARCUM_SECRET_CAPABILITY_KEY_OFFSET) != 0)
+        arcum_die("cannot bind supervisor recovery capability key to secretmem: %s",
+                  strerror(errno));
 
     prctl(PR_SET_DUMPABLE, 0);
     struct rlimit rl = {.rlim_cur = 0, .rlim_max = 0};
@@ -1119,7 +2999,9 @@ static int daemon_main(void) {
      * the listener. A corrupt/interrupted journal must never expose a broker
      * socket before its owner-proof recovery gate is established. */
     if (strcmp(g_profile, "production") == 0) {
-        arcum_supervisor_authority_init(&g_supervisor_authority);
+        if (arcum_supervisor_authority_init(&g_supervisor_authority) != 0)
+            arcum_die("cannot initialize authenticated supervisor authority: %s",
+                      strerror(errno));
         arcum_owner_key_lease_init(&g_owner_key_lease);
         if (production_recovery_prepare() != 0)
             arcum_die("production recovery journal preparation failed: %s",
@@ -1195,25 +3077,65 @@ static int daemon_main(void) {
         if (g_exec_manifest[0]) {
             uint8_t header[ARCUM_HEADER_SIZE];
             uint8_t owner_pub[32];
+            struct arcum_exec_manifest verified_manifest;
             size_t registered = 0;
+            memset(&verified_manifest, 0, sizeof verified_manifest);
+            g_supervisor_app_count = 0;
+            memset(g_supervisor_app_indices, 0,
+                   sizeof g_supervisor_app_indices);
             if (volume_read_header(g_volume, header) != AR_OK)
                 arcum_die("cannot read owner pin for executable manifest");
             memcpy(owner_pub, header + ARCUM_OFF_OWNER_ED, sizeof owner_pub);
             arcum_cleanse(header, sizeof header);
-            if (arcum_exec_manifest_enroll(g_exec_manifest, owner_pub,
-                    broker_enroll_measured_exec, NULL, &registered) != 0) {
+            if (arcum_exec_manifest_enroll_snapshot(g_exec_manifest, owner_pub,
+                    broker_enroll_measured_exec, NULL,
+                    &g_supervisor_manifest_fd, &g_supervisor_manifest_size,
+                    &verified_manifest, &registered) != 0) {
                 int saved = errno;
                 arcum_cleanse(owner_pub, sizeof owner_pub);
                 arcum_die("owner-signed measured-exec manifest enrollment failed: %s",
                           strerror(saved));
             }
             arcum_cleanse(owner_pub, sizeof owner_pub);
+            size_t supervisor_entries = 0;
+            for (size_t i = 0; i < verified_manifest.count; i++) {
+                const struct arcum_exec_manifest_entry *entry =
+                    &verified_manifest.entries[i];
+                if (strncmp(entry->path, "/arcum/apps/", 12u) == 0 &&
+                    entry->path[12] != '\0') {
+                    if (g_supervisor_app_count >=
+                        ARCUM_EXEC_MANIFEST_MAX_ENTRIES)
+                        arcum_die("owner-signed app manifest index table overflow");
+                    g_supervisor_app_indices[g_supervisor_app_count++] =
+                        (uint32_t)i;
+                    continue;
+                }
+                /* Enrollment above has already validated this signed entry's
+                 * FS-verity digest against the path. The dedicated supervisor
+                 * is measured/staged immediately after this loop; the worker
+                 * rechecks path AND measured digest after ARM. Do not compare
+                 * against g_supervisor_measurement here: it is populated by
+                 * broker_supervisor_stub_launch below. */
+                if (strcmp(entry->path, g_supervisor_image) == 0) {
+                    supervisor_entries++;
+                    continue;
+                }
+                fprintf(stderr,
+                    "arcum-broker: manifest entry rejected idx=%zu path=[%s] expected-app-root=/arcum/apps/ or supervisor=[%s]\n",
+                    i, entry->path, g_supervisor_image);
+                arcum_die("owner-signed manifest contains a path outside the app bundle and measured supervisor");
+            }
+            if (g_supervisor_app_count == 0 || supervisor_entries != 1u ||
+                registered != verified_manifest.count)
+                arcum_die("owner-signed measured-exec manifest must contain app entries and exactly one measured supervisor");
             fprintf(stderr,
-                    "arcum-broker: owner-signed measured-exec manifest accepted entries=%zu\n",
-                    registered);
+                    "arcum-broker: owner-signed measured-exec manifest accepted entries=%zu apps=%zu supervisor-index-bound=verified\n",
+                    registered, g_supervisor_app_count);
+            arcum_cleanse(&verified_manifest, sizeof verified_manifest);
         }
-        if (arcum_seal_add_pid(getpid()) != 0)
-            arcum_die("bpf lsm seal add broker pid failed");
+        if (broker_supervisor_stub_launch() != 0)
+            arcum_die("cannot launch and pre-enroll the dedicated measured supervisor: %s",
+                      strerror(errno));
         g_sealed = 0;
         g_seccomp = 0;
     } else {
@@ -1373,6 +3295,7 @@ static int cmd_client(int argc, char **argv) {
         }
         if (strcmp(sub, "measure") == 0) snprintf(tmp, sizeof tmp, "MEASURE");
         req = strdup(tmp);
+        if (!req) arcum_die("oom");
     } else if (strcmp(sub, "put") == 0) {
         if (argc < 3) arcum_die("put <name> <file>");
         uint8_t *data = NULL;
@@ -1391,6 +3314,7 @@ static int cmd_client(int argc, char **argv) {
     } else if (strcmp(sub, "get") == 0) {
         if (argc < 3) arcum_die("get <name> <file>");
         req = malloc(strlen(argv[1]) + 32);
+        if (!req) arcum_die("oom");
         sprintf(req, "GET name=%s", argv[1]);
     } else if (strcmp(sub, "raw") == 0) {
         if (argc < 2) arcum_die("raw <file>");
@@ -1398,6 +3322,11 @@ static int cmd_client(int argc, char **argv) {
         size_t n = 0;
         if (arcum_read_file(argv[1], &data, &n, 2000000) != 0) arcum_die("read raw");
         req = malloc(n + 1);
+        if (!req) {
+            arcum_cleanse(data, n ? n : 1);
+            free(data);
+            arcum_die("oom");
+        }
         memcpy(req, data, n);
         req[n] = 0;
         free(data);
@@ -1442,12 +3371,18 @@ static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  arcum-broker init --runtime DIR --volume PATH --ed-pub HEX --x-pub HEX\n"
-            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--exec-manifest PATH] [--supervise] [--self PATH]\n"
+            "  arcum-broker daemon --runtime DIR --volume PATH --policy PATH --profile lab|production [--exec-manifest PATH] [--supervisor-image PATH] [--supervise] [--self PATH]\n"
             "  arcum-broker arm --runtime DIR --profile lab|production\n"
             "  arcum-broker client --runtime DIR status|measure|session|put|get|zero|hold|syscall|raw\n");
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--guardian-worker") == 0)
+        return broker_guardian_worker_main();
+    if (argc > 1 && strcmp(argv[1], "--supervisor-stub") == 0)
+        return broker_supervisor_stub_main(argc, argv);
+    if (argc > 1 && strcmp(argv[1], "--supervisor-worker") == 0)
+        return broker_supervisor_worker_main(argc, argv);
     const char *cmd = NULL;
     const char *ed = NULL, *xpub = NULL;
     snprintf(g_profile, sizeof g_profile, "lab");
@@ -1460,6 +3395,13 @@ int main(int argc, char **argv) {
             if (strlen(manifest_path) >= sizeof g_exec_manifest)
                 arcum_die("exec manifest path too long");
             memcpy(g_exec_manifest, manifest_path, strlen(manifest_path) + 1u);
+        }
+        else if (strcmp(argv[i], "--supervisor-image") == 0 && i + 1 < argc) {
+            const char *supervisor_path = argv[++i];
+            if (strlen(supervisor_path) >= sizeof g_supervisor_image)
+                arcum_die("supervisor image path too long");
+            memcpy(g_supervisor_image, supervisor_path,
+                   strlen(supervisor_path) + 1u);
         }
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) snprintf(g_profile, sizeof g_profile, "%s", argv[++i]);
         else if (strcmp(argv[i], "--self") == 0 && i + 1 < argc) snprintf(g_self, sizeof g_self, "%s", argv[++i]);
@@ -1495,7 +3437,11 @@ int main(int argc, char **argv) {
         return cmd_init(ed, xpub);
     }
     if (strcmp(cmd, "daemon") == 0) {
-        if (!g_runtime[0] || !g_volume[0] || !g_policy[0]) arcum_die("daemon needs --runtime --volume --policy");
+        if (!g_runtime[0] || !g_volume[0] || !g_policy[0])
+            arcum_die("daemon needs --runtime --volume --policy");
+        if (strcmp(g_profile, "production") == 0 &&
+            (!g_exec_manifest[0] || !g_supervisor_image[0]))
+            arcum_die("production daemon requires owner-signed --exec-manifest and --supervisor-image");
         return daemon_main();
     }
     if (strcmp(cmd, "arm") == 0) {

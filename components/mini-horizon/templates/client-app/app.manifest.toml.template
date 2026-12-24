@@ -9,6 +9,12 @@ publisher = {{PUBLISHER_ID_JSON}}
 version = {{APP_VERSION_JSON}}
 runtime = "{{RUNTIME}}"
 
+[mcp]
+enabled = true
+transport = "stdio"
+server_name = {{APP_ID_JSON}}
+expose_actions = true
+
 [capabilities]
 required = []
 optional = []

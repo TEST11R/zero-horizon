@@ -52,6 +52,7 @@ for run in $(seq 1 "$runs"); do
 /bin/arcum-measured-exec-guest /mnt/verity/approved /mnt/verity/unregistered /mnt/verity/plain
 rc=$?
 echo "[ZH039] measured-exec guest exit=$rc"
+/bin/busybox sleep 1
 /bin/busybox umount /mnt/verity
 /bin/busybox sync
 /bin/busybox poweroff -f
@@ -72,6 +73,11 @@ INIT
         }
     grep -q 'ZH039_MEASURED_EXEC_POSITIVE_NEGATIVE_PASS' "$work/serial.log" || {
         echo "FAIL measured-exec acceptance marker missing in run $run" >&2
+        tail -160 "$work/serial.log" >&2
+        exit 1
+    }
+    grep -q 'PASS measured-exec Guardian exited after owner death and reaped the remaining protected workload' "$work/serial.log" || {
+        echo "FAIL measured-exec Guardian did not reap the protected workload in run $run" >&2
         tail -160 "$work/serial.log" >&2
         exit 1
     }

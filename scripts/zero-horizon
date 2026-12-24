@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+# zero-horizon: manage and inspect the Zero Horizon runtime, apps, and MCP server.
+# Usage:
+#   zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]}
+#   zero-horizon app install <app-dir> [options]
+#   zero-horizon mcp [enable|disable|status|serve|--http HOST:PORT ...]
+set -uo pipefail
+
+SERVICE=zero-horizon.service
+CONFIG="${ZERO_HORIZON_CONFIG:-@@CONFIG@@}"
+
+# Defaults (overridden by the config written by install.sh, then by environment).
+ZH_PREFIX="@@PREFIX@@"
+ZH_DATA_DIR="@@DATA_DIR@@"
+ZH_RUN_DIR="@@RUN_DIR@@"
+ZH_MODE="@@MODE@@"
+ZH_CP167_SOCKET="@@CP167_SOCKET@@"
+ZH_MCP_ENABLED="@@MCP_ENABLED@@"
+if [ -r "$CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+fi
+PREFIX="${ZERO_HORIZON_PREFIX:-$ZH_PREFIX}"
+DATA_DIR="${ZERO_HORIZON_DATA_DIR:-$ZH_DATA_DIR}"
+RUN_DIR="${ZERO_HORIZON_RUN_DIR:-$ZH_RUN_DIR}"
+MODE="${ZERO_HORIZON_MODE:-$ZH_MODE}"
+CP167_SOCKET="${ZERO_HORIZON_CP167_SOCKET:-$ZH_CP167_SOCKET}"
+MCP_ENABLED="${ZERO_HORIZON_MCP_ENABLED:-${ZH_MCP_ENABLED:-true}}"
+STATUS_FILE="$RUN_DIR/status.json"
+PID_FILE="$RUN_DIR/zero-horizon.pid"
+LOG_FILE="$RUN_DIR/zero-horizon.log"
+IPC_SOCKET="$RUN_DIR/mini-horizon.sock"
+RUNTIME_BIN="$PREFIX/bin/mini-horizon-runtime"
+APP_INSTALL_BIN="$PREFIX/bin/mini-horizon-app-install"
+MCP_BIN="$PREFIX/bin/mini-horizon-mcp"
+
+have_systemd_unit() {
+  command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] \
+    && systemctl cat "$SERVICE" >/dev/null 2>&1
+}
+
+as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+pid_alive() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+mcp_is_enabled() {
+  case "$(printf '%s' "$MCP_ENABLED" | tr '[:upper:]' '[:lower:]')" in
+    0|false|no|off|disabled) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+json_field() {
+  sed -n "s/^[[:space:]]*\"$2\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",]*\)\"\{0,1\},\{0,1\}[[:space:]]*$/\1/p" "$1" | head -n1
+}
+
+print_activation() {
+  if [ ! -r "$STATUS_FILE" ]; then
+    echo "Activation: UNKNOWN (no status file at $STATUS_FILE; Zero Horizon is not running or not installed)"
+    return 1
+  fi
+  local state mode detected pid msg
+  state=$(json_field "$STATUS_FILE" activation_state)
+  mode=$(json_field "$STATUS_FILE" mode)
+  detected=$(json_field "$STATUS_FILE" zero_os_detected)
+  pid=$(json_field "$STATUS_FILE" pid)
+  msg=$(json_field "$STATUS_FILE" message)
+  case "$state" in
+    zero_native_broker_reachable)
+      echo "Activation: ZERO-NATIVE MODE (CP167 broker socket reachable; live Zero OS kernel boot not claimed)" ;;
+    host_managed_not_fully_activated)
+      echo "Activation: HOST OS MODE (Zero OS not found - NOT fully Zero-activated)" ;;
+    failed_closed_zero_os_unavailable)
+      echo "Activation: NOT RUNNING - --mode zero-os failed closed (Zero OS / CP167 broker unavailable; no Host OS fallback)" ;;
+    *)
+      echo "Activation: UNKNOWN (activation_state=$state)" ;;
+  esac
+  echo "  mode:             $mode"
+  echo "  activation_state: $state"
+  echo "  zero_os_detected: $detected"
+  echo "  cp167_socket:     $(json_field "$STATUS_FILE" cp167_socket)"
+  echo "  ipc_socket:       $(json_field "$STATUS_FILE" socket)"
+  echo "  data_dir:         $(json_field "$STATUS_FILE" data_dir)"
+  echo "  runtime_pid:      $pid"
+  echo "  message:          $msg"
+  if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+    echo "  note:             runtime pid $pid is not alive; status file may be stale"
+  fi
+}
+
+cmd_status() {
+  echo "Zero Horizon status"
+  echo "  configured mode:  $MODE"
+  if mcp_is_enabled; then
+    echo "  mcp server:       enabled"
+  else
+    echo "  mcp server:       disabled"
+  fi
+  if have_systemd_unit; then
+    echo "  service manager:  systemd ($SERVICE)"
+    echo "  systemd active:   $(systemctl is-active "$SERVICE" 2>/dev/null || true)"
+    echo "  systemd enabled:  $(systemctl is-enabled "$SERVICE" 2>/dev/null || true)"
+  elif pid_alive; then
+    echo "  service manager:  pid file ($PID_FILE)"
+    echo "  process:          running (pid $(cat "$PID_FILE"))"
+  else
+    echo "  service manager:  none detected"
+    if pgrep -f "$RUNTIME_BIN" >/dev/null 2>&1; then
+      echo "  process:          running"
+    else
+      echo "  process:          not running"
+    fi
+  fi
+  print_activation
+}
+
+start_background() {
+  mkdir -p "$RUN_DIR"
+  rm -f "$STATUS_FILE"
+  nohup "$RUNTIME_BIN" --mode "$MODE" --cp167-socket "$CP167_SOCKET" \
+    --data-dir "$DATA_DIR" --socket "$IPC_SOCKET" \
+    --status-file "$STATUS_FILE" --seed-file "$DATA_DIR/runtime.seed" \
+    --worker "$PREFIX/bin/zh-module-worker" >>"$LOG_FILE" 2>&1 &
+  echo $! >"$PID_FILE"
+}
+
+wait_status() {
+  local i
+  for i in $(seq 1 30); do
+    [ -s "$STATUS_FILE" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+cmd_start() {
+  if have_systemd_unit; then
+    as_root systemctl start "$SERVICE"
+  else
+    if pid_alive; then echo "zero-horizon already running (pid $(cat "$PID_FILE"))"; return 0; fi
+    start_background
+  fi
+  wait_status || true
+  print_activation || true
+}
+
+cmd_stop() {
+  if have_systemd_unit; then
+    as_root systemctl stop "$SERVICE"
+  elif pid_alive; then
+    kill "$(cat "$PID_FILE")" 2>/dev/null || true
+    rm -f "$PID_FILE"
+  else
+    echo "zero-horizon is not running"
+  fi
+  rm -f "$STATUS_FILE"
+}
+
+cmd_restart() {
+  if have_systemd_unit; then
+    as_root systemctl restart "$SERVICE"
+    wait_status || true
+    print_activation || true
+  else
+    cmd_stop >/dev/null
+    cmd_start
+  fi
+}
+
+cmd_logs() {
+  if have_systemd_unit; then
+    journalctl -u "$SERVICE" -n "${1:-100}" --no-pager
+  elif [ -r "$LOG_FILE" ]; then
+    tail -n "${1:-100}" "$LOG_FILE"
+  else
+    echo "no logs found ($LOG_FILE)"
+    return 1
+  fi
+}
+
+set_config_key() {
+  local key=$1 value=$2
+  if [ ! -f "$CONFIG" ]; then
+    echo "config $CONFIG not found; run install.sh first" >&2
+    return 1
+  fi
+  if grep -q "^$key=" "$CONFIG" 2>/dev/null; then
+    if [ -w "$CONFIG" ]; then
+      sed -i "s/^$key=.*/$key=$value/" "$CONFIG"
+    else
+      as_root sed -i "s/^$key=.*/$key=$value/" "$CONFIG"
+    fi
+  else
+    if [ -w "$CONFIG" ]; then
+      printf '%s=%s\n' "$key" "$value" >>"$CONFIG"
+    else
+      printf '%s=%s\n' "$key" "$value" | as_root tee -a "$CONFIG" >/dev/null
+    fi
+  fi
+}
+
+cmd_mode() {
+  if [ $# -eq 0 ]; then
+    echo "configured mode: $MODE"
+    print_activation || true
+    return 0
+  fi
+  case "$1" in
+    auto|zero-os|host-os) ;;
+    *) echo "invalid mode '$1' (expected auto, zero-os or host-os)" >&2; return 2 ;;
+  esac
+  set_config_key "ZH_MODE" "$1" || return 1
+  echo "configured mode set to $1"
+  cmd_restart
+}
+
+cmd_app() {
+  case "${1:-}" in
+    install)
+      shift
+      if [ $# -eq 0 ]; then
+        echo "usage: zero-horizon app install <app-dir> [options]" >&2
+        return 2
+      fi
+      if [ ! -x "$APP_INSTALL_BIN" ]; then
+        echo "mini-horizon-app-install not found at $APP_INSTALL_BIN" >&2
+        return 1
+      fi
+      exec "$APP_INSTALL_BIN" "$@" --socket "$IPC_SOCKET" --data-dir "$DATA_DIR" --seed-file "$DATA_DIR/runtime.seed" --apps-dir "$DATA_DIR/apps"
+      ;;
+    *)
+      echo "usage: zero-horizon app install <app-dir> [options]" >&2
+      return 2
+      ;;
+  esac
+}
+
+cmd_mcp() {
+  case "${1:-}" in
+    enable)
+      set_config_key "ZH_MCP_ENABLED" "true" || return 1
+      echo "mcp server: enabled"
+      return 0
+      ;;
+    disable)
+      set_config_key "ZH_MCP_ENABLED" "false" || return 1
+      echo "mcp server: disabled"
+      return 0
+      ;;
+    status)
+      if mcp_is_enabled; then
+        echo "mcp server: enabled"
+      else
+        echo "mcp server: disabled"
+      fi
+      return 0
+      ;;
+    serve)
+      shift
+      ;;
+  esac
+
+  if ! mcp_is_enabled; then
+    echo "zero-horizon mcp: MCP server is disabled (run 'zero-horizon mcp enable' or set ZERO_HORIZON_MCP_ENABLED=true)" >&2
+    return 4
+  fi
+  if [ ! -x "$MCP_BIN" ]; then
+    echo "mini-horizon-mcp not found at $MCP_BIN" >&2
+    return 1
+  fi
+  exec "$MCP_BIN" --socket "$IPC_SOCKET" --data-dir "$DATA_DIR" --seed-file "$DATA_DIR/runtime.seed" --apps-dir "$DATA_DIR/apps" "$@"
+}
+
+usage() {
+  echo "usage: zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]|app install <dir>|mcp [enable|disable|status|serve|--http HOST:PORT]}"
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  logs) shift; cmd_logs "$@" ;;
+  mode) shift; cmd_mode "$@" ;;
+  app) shift; cmd_app "$@" ;;
+  mcp) shift; cmd_mcp "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

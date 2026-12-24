@@ -1,0 +1,15 @@
+# Work Module declarations. The generated app may propose a package; it cannot
+# self-verify, self-qualify, self-enable, or execute module code in Mini Horizon.
+format = "mini-horizon-module-catalog/v1"
+
+[owner]
+app = {{APP_ID_JSON}}
+publisher = {{PUBLISHER_ID_JSON}}
+
+[[modules]]
+id = "example.module"
+version = {{APP_VERSION_JSON}}
+exported_actions = ["example.action"]
+required_capabilities = ["arcum.host.arithmetic"]
+isolation = "isolated-process"
+health = "ready-probe"

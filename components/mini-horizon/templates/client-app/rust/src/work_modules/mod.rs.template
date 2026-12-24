@@ -1,0 +1,4 @@
+//! App-declared Work Modules for {{APP_NAME}}.
+//! Reusable modules may later be shared; this crate does not install or enable them.
+
+pub mod example_module;

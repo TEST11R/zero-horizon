@@ -1,0 +1,6 @@
+//! App-owned action declarations for {{APP_NAME}}.
+//! Product handlers stay in this crate. Shared execution remains in Mini Horizon.
+
+pub mod example_action;
+
+pub use example_action::ExampleAction;

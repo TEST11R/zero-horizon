@@ -10,6 +10,14 @@ profile arcum-broker flags=(attach_disconnected) {
   network unix,
 
   /arcum/** r,
+  # The dedicated supervisor stub re-execs this exact measured inode with
+  # the profile inherited; no transition to another profile is permitted.
+  /arcum/arcum-broker ix,
+  /arcum/arcum-broker-test ix,
+  # Application launch is restricted to the owner-signed FS-verity catalog;
+  # Zero Core's frozen measured-exec map is the final exec authority.
+  /arcum/apps/ r,
+  /arcum/apps/** rix,
   /lib/** r,
   /lib64/** r,
   /usr/lib/** r,
@@ -20,11 +28,23 @@ profile arcum-broker flags=(attach_disconnected) {
   /dev/null rw,
   /dev/urandom r,
   /dev/random r,
+  # Repeated owner-thread pidfd RPC resolves /proc/self/fdinfo/<fd> to the
+  # broker's numeric proc entry. Permit read-only fdinfo files only.
+  /proc/[0-9]*/fdinfo/ r,
+  /proc/[0-9]*/fdinfo/* r,
+  /proc/self/fdinfo/ r,
+  /proc/self/fdinfo/* r,
   /proc/self/** r,
   /proc/thread-self/** r,
   /proc/[0-9]*/attr/** r,
   /proc/[0-9]*/task/[0-9]*/attr/** r,
   /sys/kernel/security/apparmor/** r,
+
+  # Measured provider tasks share this profile with the broker/supervisor.
+  # Permit only lifecycle TERM/KILL signals between members of this profile;
+  # pidfd identity and the kernel task-group policy still authorize targets.
+  signal (send) set=(term,kill) peer=arcum-broker,
+  signal (receive) set=(term,kill) peer=arcum-broker,
 
   deny ptrace,
   deny ptrace (readby, tracedby),

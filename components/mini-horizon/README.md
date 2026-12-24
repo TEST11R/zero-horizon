@@ -1,6 +1,6 @@
 # Mini Horizon V2
 
-**Status: Native tasks run in memory. Isolated provider activation and the enrolled SSDB service are not qualified. Terminal V4 is not yet connected.**
+**Status: Native tasks run in memory. In-memory Action and Work Module registries and a Host OS invocation path exist. Isolated provider activation, enrolled SSDB, canonical Auth and live Zero-native execution are not qualified. Terminal V4 is not yet connected.**
 
 Mini Horizon V2 is the capability-oriented successor to [Mini Horizon](https://github.com/TEST11R/mini-horizon). V2 is designed as a shared runtime in which applications declare the abilities they need, the runtime resolves and binds qualified capability providers, and applications consume those abilities through versioned asynchronous contracts.
 
@@ -52,7 +52,9 @@ Mini Horizon maintains a V2-owned Client App Template and an application-client 
 
 Authorization remains a trusted embedding interface. No canonical Auth/AMF adapter, remote workforce route, or production provider launcher is included. See [the foundation ADR](docs/adr/0001-foundation.md).
 
-With the repository-pinned Rust toolchain, run `cargo fetch --locked` once and then `sh ci/check.sh` for the offline checks. On Linux, `sh ci/check-reproducible.sh` also compares fresh release outputs across build paths.
+With the repository-pinned Rust toolchain, run `cargo fetch --locked` and `cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml` once, then `sh ci/check.sh` for the offline checks. That script now also checks the Zero Workload path dependency. On Linux, `sh ci/check-reproducible.sh` also compares fresh release outputs across build paths.
+
+Mini Horizon V2 orchestrates. Workload spawn/query/stop goes through Zero Workload, not a private process-control path.
 
 ## Source baseline
 

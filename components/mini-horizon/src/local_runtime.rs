@@ -2,6 +2,7 @@
 //! There is no default authority implementation, socket, or remote fallback.
 //! The embedding must keep catalogue control private from applications.
 
+use crate::action_registry::{ActionDescriptor, ActionRecord, ActionRegistry, ActionRegistryError};
 use crate::bindings::{
     AppContext, BindRequest, Binding, BindingCoverage, BindingError, BindingManager,
     OperationAuthority, ProviderState, ResourceScope,
@@ -10,7 +11,13 @@ use crate::bootstrap::{
     AppVerifier, ApplicationClients, BootstrapError, ClientState, DeploymentView, Manifest, Plan,
     PlanState, RegistrationView, RetirementReceipt, VerifiedApp,
 };
-use crate::contracts::{CapabilityId, OperationId, ProviderDescriptor, ProviderId, TenantId};
+use crate::contracts::{
+    ActionId, CapabilityId, ModuleId, OperationId, ProviderDescriptor, ProviderId, TenantId,
+    Version,
+};
+use crate::invocation::{
+    ActionGrantAuthority, ActionInvokeRequest, ActionTask, InvocationEngine, InvocationError,
+};
 use crate::native_host::{HostCapacity, HostUsage, NativeHost};
 use crate::registry::{Catalogues, RegistryError};
 use crate::tasks::NativeTaskJournal;
@@ -19,6 +26,11 @@ use crate::tasks::{
     NativeSnapshotResult, RequestHistoryError, SnapshotRead, Start, TaskAttempt, TaskError,
     TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
 };
+use crate::work_module_registry::{
+    ModuleDescriptor, ModulePackageVerifier, ModuleRecord, WorkModuleRegistry,
+    WorkModuleRegistryError,
+};
+use crate::workload::{OrchestrationError, WorkloadOrchestrator};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -77,6 +89,12 @@ pub struct LocalRuntime<'trust> {
     verifier: &'trust dyn AppVerifier,
     authority: &'trust dyn OperationAuthority,
     task_journal: Option<&'trust dyn NativeTaskJournal>,
+    workloads: WorkloadOrchestrator,
+    actions: ActionRegistry,
+    modules: WorkModuleRegistry,
+    invocations: InvocationEngine,
+    action_authority: Option<&'trust dyn ActionGrantAuthority>,
+    module_verifier: Option<&'trust dyn ModulePackageVerifier>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,6 +251,12 @@ impl<'trust> LocalRuntime<'trust> {
             verifier,
             authority,
             task_journal: None,
+            workloads: WorkloadOrchestrator::host_os(1),
+            actions: ActionRegistry::default(),
+            modules: WorkModuleRegistry::default(),
+            invocations: InvocationEngine::default(),
+            action_authority: None,
+            module_verifier: None,
         }
     }
 
@@ -256,6 +280,12 @@ impl<'trust> LocalRuntime<'trust> {
             verifier,
             authority,
             task_journal: None,
+            workloads: WorkloadOrchestrator::host_os(1),
+            actions: ActionRegistry::default(),
+            modules: WorkModuleRegistry::default(),
+            invocations: InvocationEngine::default(),
+            action_authority: None,
+            module_verifier: None,
         })
     }
 
@@ -282,6 +312,189 @@ impl<'trust> LocalRuntime<'trust> {
     /// app or provider capability.
     pub fn configure(&mut self) -> (&mut Catalogues, &mut BindingManager) {
         (&mut self.catalogues, &mut self.bindings)
+    }
+
+    /// Trusted embedding only. Action and Work Module registries stay distinct
+    /// from capability/provider catalogues and never authorize invocation.
+    pub fn configure_actions(&mut self) -> &mut ActionRegistry {
+        &mut self.actions
+    }
+
+    pub fn configure_modules(&mut self) -> &mut WorkModuleRegistry {
+        &mut self.modules
+    }
+
+    pub fn set_action_authority(&mut self, authority: &'trust dyn ActionGrantAuthority) {
+        self.action_authority = Some(authority);
+    }
+
+    pub fn set_module_verifier(&mut self, verifier: &'trust dyn ModulePackageVerifier) {
+        self.module_verifier = Some(verifier);
+    }
+
+    /// Switch this in-process runtime to the fail-closed Zero-native backend.
+    /// There is no Host OS fallback.
+    pub fn use_zero_native_unready(&mut self) {
+        self.workloads = WorkloadOrchestrator::zero_native_unready(1);
+    }
+
+    /// Bind the CP167 broker `APP_*` Unix socket. Missing sockets fail closed.
+    pub fn use_zero_native_cp167(
+        &mut self,
+        socket: impl AsRef<std::path::Path>,
+        manifest_index: u32,
+        lease_expires_unix_ms: u64,
+    ) -> Result<(), crate::workload::OrchestrationError> {
+        self.workloads = WorkloadOrchestrator::zero_native_cp167(
+            1,
+            socket,
+            manifest_index,
+            lease_expires_unix_ms,
+        )?;
+        Ok(())
+    }
+
+    /// Registration or provider health never authorizes workload execution.
+    pub fn registration_or_health_authorizes(&self, registered: bool, healthy: bool) -> bool {
+        self.workloads
+            .registration_or_health_authorizes(registered, healthy)
+    }
+
+    pub fn record_app_grant(
+        &mut self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        grant: &str,
+    ) -> Result<(), BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        self.workloads.record_grant(&identity, grant);
+        Ok(())
+    }
+
+    pub fn put_app_secret(
+        &mut self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        name: &str,
+        secret: crate::workload::AppSecret,
+    ) -> Result<(), BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        self.workloads.put_secret(&identity, name, secret);
+        Ok(())
+    }
+
+    pub fn app_secret(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        name: &str,
+    ) -> Result<Option<String>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self
+            .workloads
+            .secret(&identity, name)
+            .map(|secret| secret.as_str().to_owned()))
+    }
+
+    pub fn app_events(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<Vec<String>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.events(&identity).to_vec())
+    }
+
+    pub fn app_result(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        task_id: u64,
+    ) -> Result<Option<u64>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.result(&identity, task_id))
+    }
+
+    pub fn app_reservations(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<std::collections::BTreeSet<u64>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.reservations(&identity))
+    }
+
+    pub fn app_grants(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<std::collections::BTreeSet<String>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.grants(&identity))
+    }
+
+    pub fn query_foreign_workload(
+        &self,
+        requester_evidence: &[u8],
+        requester: &Manifest,
+        owner_evidence: &[u8],
+        owner: &Manifest,
+        task_id: u64,
+    ) -> Result<(), OrchestrationError> {
+        let requester = self
+            .verifier
+            .verify(requester_evidence, requester)
+            .map_err(|_| OrchestrationError::Denied)?;
+        let owner = self
+            .verifier
+            .verify(owner_evidence, owner)
+            .map_err(|_| OrchestrationError::Denied)?;
+        self.workloads
+            .query_foreign_task(&requester, &owner, task_id)
+    }
+
+    pub fn query_foreign_action_task(
+        &self,
+        requester_evidence: &[u8],
+        requester: &Manifest,
+        owner_evidence: &[u8],
+        owner: &Manifest,
+        task_id: u64,
+    ) -> Result<(), InvocationError> {
+        let requester = self
+            .verifier
+            .verify(requester_evidence, requester)
+            .map_err(|_| InvocationError::Denied)?;
+        let owner = self
+            .verifier
+            .verify(owner_evidence, owner)
+            .map_err(|_| InvocationError::Denied)?;
+        self.invocations.query_foreign(&requester, &owner, task_id)
+    }
+
+    pub fn action_events(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<Vec<String>, InvocationError> {
+        let identity = self
+            .verifier
+            .verify(evidence, manifest)
+            .map_err(|_| InvocationError::Denied)?;
+        Ok(self.invocations.events(&identity).to_vec())
+    }
+
+    pub fn action_result(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        task_id: u64,
+    ) -> Result<Option<u64>, InvocationError> {
+        let identity = self
+            .verifier
+            .verify(evidence, manifest)
+            .map_err(|_| InvocationError::Denied)?;
+        Ok(self.invocations.result(&identity, task_id))
     }
 
     /// Apply availability withdrawal only, after the trusted embedding
@@ -995,6 +1208,224 @@ impl LocalClient<'_, '_, '_> {
             request,
             Some(self.runtime.authority),
         )
+    }
+
+    /// Execute a host workload through Zero Workload. Binding and grant checks
+    /// happen first; this is not a private Mini Horizon process launcher.
+    pub fn spawn_workload(
+        &mut self,
+        binding: &Binding,
+        executable: &str,
+        args: &[&str],
+        deadline: std::time::Duration,
+    ) -> Result<zero_workload::SpawnResult, OrchestrationError> {
+        let manifest = self.manifest;
+        let evidence = self.evidence;
+        let verifier = match &self.installed {
+            Some(installed) => installed.verifier,
+            None => self.runtime.verifier,
+        };
+        let identity = verifier
+            .verify(evidence, manifest)
+            .map_err(|_| OrchestrationError::Denied)?;
+        let context = AppContext {
+            manifest,
+            evidence,
+            verifier: Some(verifier),
+        };
+        let runtime = &mut *self.runtime;
+        runtime.workloads.spawn(
+            &runtime.clients,
+            &runtime.catalogues,
+            &runtime.bindings,
+            context,
+            &identity,
+            manifest,
+            binding,
+            Some(runtime.authority),
+            executable,
+            args,
+            deadline,
+        )
+    }
+
+    pub fn query_workload(
+        &mut self,
+        spawned: &zero_workload::SpawnResult,
+    ) -> Result<zero_workload::WorkloadStatus, OrchestrationError> {
+        let identity = self.workload_identity()?;
+        self.runtime.workloads.query(&identity, spawned)
+    }
+
+    pub fn stop_workload(
+        &mut self,
+        spawned: &zero_workload::SpawnResult,
+    ) -> Result<zero_workload::WorkloadStatus, OrchestrationError> {
+        let identity = self.workload_identity()?;
+        self.runtime.workloads.stop(&identity, spawned)
+    }
+
+    /// Register an app-owned action descriptor. Registration is not publication,
+    /// qualification, enablement, or authorization.
+    pub fn register_action(
+        &mut self,
+        descriptor: ActionDescriptor,
+    ) -> Result<NonZeroU64, ActionRegistryError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| ActionRegistryError::InvalidDescriptor)?;
+        match &descriptor.owner {
+            crate::action_registry::ActionOwner::App(owner) if owner == &identity.client => {}
+            _ => return Err(ActionRegistryError::InvalidDescriptor),
+        }
+        if descriptor.publisher != identity.publisher {
+            return Err(ActionRegistryError::PublisherMismatch);
+        }
+        self.runtime.actions.register(&identity.tenant, descriptor)
+    }
+
+    pub fn inspect_action(
+        &self,
+        action: &ActionId,
+        version: Version,
+    ) -> Result<ActionRecord, ActionRegistryError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| ActionRegistryError::Missing)?;
+        self.runtime
+            .actions
+            .lookup_for_owner(&identity.tenant, action, version)
+            .filter(|record| match &record.descriptor.owner {
+                crate::action_registry::ActionOwner::App(owner) => owner == &identity.client,
+                crate::action_registry::ActionOwner::Module(_) => {
+                    record.visibility == crate::action_registry::ActionVisibility::Published
+                }
+            })
+            .cloned()
+            .ok_or(ActionRegistryError::Missing)
+    }
+
+    /// Propose a Work Module package. The app cannot verify, qualify, enable,
+    /// or mark the module ready.
+    pub fn register_module(
+        &mut self,
+        descriptor: ModuleDescriptor,
+    ) -> Result<NonZeroU64, WorkModuleRegistryError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| WorkModuleRegistryError::InvalidDescriptor)?;
+        if descriptor.publisher != identity.publisher {
+            return Err(WorkModuleRegistryError::InvalidDescriptor);
+        }
+        self.runtime.modules.propose(&identity.tenant, descriptor)
+    }
+
+    pub fn inspect_module(
+        &self,
+        module: &ModuleId,
+    ) -> Result<ModuleRecord, WorkModuleRegistryError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| WorkModuleRegistryError::Missing)?;
+        self.runtime
+            .modules
+            .get(&identity.tenant, module)
+            .cloned()
+            .ok_or(WorkModuleRegistryError::Missing)
+    }
+
+    pub fn invoke_action(
+        &mut self,
+        request: ActionInvokeRequest,
+    ) -> Result<ActionTask, InvocationError> {
+        self.invoke_action_with(request, "/usr/bin/true", &[])
+    }
+
+    pub fn invoke_action_with(
+        &mut self,
+        request: ActionInvokeRequest,
+        executable: &str,
+        args: &[&str],
+    ) -> Result<ActionTask, InvocationError> {
+        let manifest = self.manifest;
+        let evidence = self.evidence;
+        let verifier = match &self.installed {
+            Some(installed) => installed.verifier,
+            None => self.runtime.verifier,
+        };
+        let identity = verifier
+            .verify(evidence, manifest)
+            .map_err(|_| InvocationError::Denied)?;
+        let context = AppContext {
+            manifest,
+            evidence,
+            verifier: Some(verifier),
+        };
+        let runtime = &mut *self.runtime;
+        runtime.invocations.invoke(
+            &runtime.clients,
+            &runtime.catalogues,
+            &runtime.bindings,
+            &mut runtime.actions,
+            &mut runtime.modules,
+            &mut runtime.workloads,
+            context,
+            &identity,
+            manifest,
+            Some(runtime.authority),
+            runtime.action_authority,
+            &request,
+            executable,
+            args,
+        )
+    }
+
+    pub fn observe_action_task(
+        &mut self,
+        task_id: u64,
+    ) -> Result<zero_workload::WorkloadStatus, InvocationError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| InvocationError::Denied)?;
+        self.runtime
+            .invocations
+            .observe(&identity, &mut self.runtime.workloads, task_id)
+    }
+
+    pub fn cancel_action_task(
+        &mut self,
+        task_id: u64,
+    ) -> Result<zero_workload::WorkloadStatus, InvocationError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| InvocationError::Denied)?;
+        self.runtime
+            .invocations
+            .cancel(&identity, &mut self.runtime.workloads, task_id)
+    }
+
+    pub fn action_events(&self) -> Result<Vec<String>, InvocationError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| InvocationError::Denied)?;
+        Ok(self.runtime.invocations.events(&identity).to_vec())
+    }
+
+    pub fn action_result(&self, task_id: u64) -> Result<Option<u64>, InvocationError> {
+        let identity = self
+            .workload_identity()
+            .map_err(|_| InvocationError::Denied)?;
+        Ok(self.runtime.invocations.result(&identity, task_id))
+    }
+
+    fn workload_identity(&self) -> Result<VerifiedApp, OrchestrationError> {
+        let verifier = match &self.installed {
+            Some(installed) => installed.verifier,
+            None => self.runtime.verifier,
+        };
+        verifier
+            .verify(self.evidence, self.manifest)
+            .map_err(|_| OrchestrationError::Denied)
     }
 
     /// Resource-specific handles are opt-in and never stand for app-wide readiness.

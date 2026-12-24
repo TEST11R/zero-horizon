@@ -1,0 +1,17 @@
+CP167 final GCC static analysis
+Command: cc -Wall -Wextra -Werror -fanalyzer -O1 -std=c11 -D_GNU_SOURCE
+         -I../integration/zero-process-lifecycle/include -Isrc -c
+
+PASS (exit 0), nine translation units:
+1. zero-core/src/broker.c (ARCUM_TEST_HOOKS)
+2. zero-core/src/seal.c
+3. zero-core/src/secure_handshake.c
+4. zero-core/src/admission_owner.c
+5. zero-core/src/exec_manifest.c
+6. zero-core/src/landlock.c
+7. zero-core/src/supervisor_dispatch.c
+8. integration/zero-process-lifecycle/src/zp_kernel_admission_rpc.c
+9. integration/zero-process-lifecycle/src/zp_lifecycle.c
+
+The final broker failure-path retention change was separately rerun through
+GCC -fanalyzer -Werror and passed.

@@ -1,0 +1,1654 @@
+//! Durable Host OS runtime composition: registries, signed Auth, isolated
+//! Work Module execution, and crash-safe restart. Zero-native mode remains
+//! fail-closed and never falls back to Host OS execution.
+
+use crate::action_registry::{
+    ActionDescriptor, ActionLifecycle, ActionOwner, ActionRecord, ActionRegistry, ActionSemantics,
+    ActionVisibility, HandlerReference, PermissionScope, SchemaDescriptor,
+};
+use crate::auth::{AuthAuthority, AuthError, LocalEd25519Authority, SignedEnrollment};
+use crate::bindings::{AppContext, BindRequest, BindingManager};
+use crate::bootstrap::{ApplicationClients, Manifest, Requirement, VerifiedApp};
+use crate::contracts::{
+    ActionId, CapabilityDescriptor, CapabilityId, ClientDescriptor, ClientId, ModuleId,
+    OperationId, ProviderDescriptor, ProviderId, PublisherId, SchemaId, SupportedVersions,
+    TenantId, Version,
+};
+use crate::durable::{DurableError, FileDurableStore, load_snapshot, persist_snapshot};
+use crate::invocation::{ActionGrantScope, ActionInvokeRequest, request_fingerprint};
+use crate::module_exec::{IsolatedLaunch, ModuleSupervisor};
+use crate::registry::Catalogues;
+use crate::work_module_registry::{
+    IsolationClass, ModuleDescriptor, ModuleLifecycle, ModuleRecord, PackageMetadata,
+    WorkModuleRegistry, WorkflowStep,
+};
+use crate::workload::WorkloadOrchestrator;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zero_workload::contract::OperatingMode;
+use zero_workload::{ExitState, WorkloadStatus};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostRuntimeError {
+    Durable(DurableError),
+    Auth(AuthError),
+    Denied,
+    NotReady,
+    Stale,
+    CrossApp,
+    UnknownTask,
+    Io,
+    Mode,
+}
+
+impl From<DurableError> for HostRuntimeError {
+    fn from(error: DurableError) -> Self {
+        Self::Durable(error)
+    }
+}
+
+impl From<AuthError> for HostRuntimeError {
+    fn from(error: AuthError) -> Self {
+        Self::Auth(error)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RuntimeSnapshot {
+    revision: u64,
+    policy_generation: u64,
+    catalogues_clients: Vec<ClientSnap>,
+    capabilities: Vec<CapabilitySnap>,
+    providers: Vec<ProviderSnap>,
+    manifests: Vec<ManifestSnap>,
+    actions: Vec<ActionSnap>,
+    modules: Vec<ModuleSnap>,
+    receipts: Vec<ReceiptSnap>,
+    revoked_grants: Vec<String>,
+    grants: Vec<GrantSnap>,
+    enrolled: Vec<EnrolledSnap>,
+    #[serde(default)]
+    mcp_disabled_apps: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct EnrolledSnap {
+    tenant: String,
+    app: String,
+    publisher: String,
+    public_key: [u8; 32],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ClientSnap {
+    tenant: String,
+    id: String,
+    publisher: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CapabilitySnap {
+    tenant: String,
+    id: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ProviderSnap {
+    tenant: String,
+    id: String,
+    capability: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ManifestSnap {
+    tenant: String,
+    app: String,
+    publisher: String,
+    capability: String,
+    operation: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ActionSnap {
+    tenant: String,
+    id: String,
+    owner: String,
+    publisher: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u64,
+    lifecycle: String,
+    visibility: String,
+    qualified: bool,
+    capability: String,
+    module: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ModuleSnap {
+    tenant: String,
+    id: String,
+    publisher: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    revision: u64,
+    generation: u64,
+    lifecycle: String,
+    quarantined: bool,
+    digest: [u8; 32],
+    signature: String,
+    exported: String,
+    capability: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReceiptSnap {
+    tenant: String,
+    app: String,
+    idempotency_key: u64,
+    fingerprint: [u8; 32],
+    task_id: u64,
+    action: String,
+    module: Option<String>,
+    result: Option<u64>,
+    events: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GrantSnap {
+    grant_id: String,
+    tenant: String,
+    app: String,
+    action: String,
+    capability: String,
+    operation: String,
+    policy_generation: u64,
+    expires_unix_ms: u64,
+    revision: u64,
+    signature: String,
+}
+
+struct LiveTask {
+    tenant: String,
+    app: String,
+    spawned: zero_workload::SpawnResult,
+}
+
+/// Durable Mini Horizon Host OS runtime.
+pub struct HostRuntime {
+    data_dir: PathBuf,
+    store: FileDurableStore,
+    auth: LocalEd25519Authority,
+    catalogues: Catalogues,
+    clients: ApplicationClients,
+    bindings: BindingManager,
+    actions: ActionRegistry,
+    modules: WorkModuleRegistry,
+    workloads: WorkloadOrchestrator,
+    supervisor: ModuleSupervisor,
+    receipts: BTreeMap<(String, String, u64), ReceiptSnap>,
+    live: BTreeMap<u64, LiveTask>,
+    mcp_disabled_apps: BTreeSet<(String, String)>,
+    revision: u64,
+    mode: OperatingMode,
+}
+
+impl HostRuntime {
+    pub fn create(
+        data_dir: impl AsRef<Path>,
+        worker: impl AsRef<Path>,
+        auth_seed: [u8; 32],
+        mode: OperatingMode,
+    ) -> Result<Self, HostRuntimeError> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&data_dir).map_err(|_| HostRuntimeError::Io)?;
+        let store = FileDurableStore::open(data_dir.join("durable"))?;
+        let supervisor = ModuleSupervisor::new(data_dir.join("work"), worker)
+            .map_err(|_| HostRuntimeError::Io)?;
+        let workloads = match mode {
+            OperatingMode::HostOs => WorkloadOrchestrator::host_os(1),
+            OperatingMode::ZeroNative => WorkloadOrchestrator::zero_native_unready(1),
+        };
+        let mut runtime = Self {
+            data_dir,
+            store,
+            auth: LocalEd25519Authority::from_seed(auth_seed),
+            catalogues: Catalogues::default(),
+            clients: ApplicationClients::default(),
+            bindings: BindingManager::default(),
+            actions: ActionRegistry::default(),
+            modules: WorkModuleRegistry::default(),
+            workloads,
+            supervisor,
+            receipts: BTreeMap::new(),
+            live: BTreeMap::new(),
+            mcp_disabled_apps: BTreeSet::new(),
+            revision: 0,
+            mode,
+        };
+        runtime.restore_if_present()?;
+        Ok(runtime)
+    }
+
+    /// Zero-native runtime bound to a CP167 broker `APP_*` Unix socket.
+    /// Missing or unready sockets fail closed; Host OS fallback is rejected.
+    pub fn create_zero_native_cp167(
+        data_dir: impl AsRef<Path>,
+        worker: impl AsRef<Path>,
+        auth_seed: [u8; 32],
+        socket: impl AsRef<Path>,
+        manifest_index: u32,
+        lease_expires_unix_ms: u64,
+    ) -> Result<Self, HostRuntimeError> {
+        let mut runtime = Self::create(data_dir, worker, auth_seed, OperatingMode::ZeroNative)?;
+        runtime.workloads = WorkloadOrchestrator::zero_native_cp167(
+            1,
+            socket,
+            manifest_index,
+            lease_expires_unix_ms,
+        )
+        .map_err(|_| HostRuntimeError::NotReady)?;
+        Ok(runtime)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn auth(&self) -> &LocalEd25519Authority {
+        &self.auth
+    }
+
+    pub fn auth_mut(&mut self) -> &mut LocalEd25519Authority {
+        &mut self.auth
+    }
+
+    pub fn mode(&self) -> OperatingMode {
+        self.mode
+    }
+
+    pub fn supervisor(&self) -> &ModuleSupervisor {
+        &self.supervisor
+    }
+
+    pub fn persist(&mut self) -> Result<u64, HostRuntimeError> {
+        self.revision = self.revision.saturating_add(1);
+        let snapshot = self.export_snapshot();
+        let payload = serde_json::to_vec(&snapshot).map_err(|_| HostRuntimeError::Io)?;
+        persist_snapshot(&mut self.store, self.revision, &payload)?;
+        Ok(self.revision)
+    }
+
+    pub fn enroll_signed(
+        &mut self,
+        enrollment: &SignedEnrollment,
+        capability: &str,
+        operation: &str,
+    ) -> Result<VerifiedApp, HostRuntimeError> {
+        let identity = self.auth.enroll_app(enrollment)?;
+        let manifest = Manifest {
+            client: ClientDescriptor {
+                id: identity.client.clone(),
+                publisher: identity.publisher.clone(),
+                manifest_version: version(1, 0, 0),
+            },
+            requirements: vec![Requirement {
+                capability: CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?,
+                versions: SupportedVersions::new(NonZeroU32::MIN, 0, 0)
+                    .map_err(|_| HostRuntimeError::Denied)?,
+                required: true,
+                operations: [OperationId::new(operation).map_err(|_| HostRuntimeError::Denied)?]
+                    .into(),
+            }],
+        };
+        self.clients
+            .enroll(
+                &mut self.catalogues,
+                Some(&self.auth),
+                identity.client.as_str().as_bytes(),
+                manifest,
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        self.persist()?;
+        Ok(identity)
+    }
+
+    pub fn register_capability_provider(
+        &mut self,
+        tenant: &TenantId,
+        capability: &str,
+        provider: &str,
+        operation: &str,
+    ) -> Result<(), HostRuntimeError> {
+        let _ = operation;
+        let capability_id = CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?;
+        self.catalogues
+            .register_capability(
+                tenant,
+                CapabilityDescriptor {
+                    id: capability_id.clone(),
+                    contract_version: version(1, 0, 0),
+                    dependencies: BTreeMap::new(),
+                },
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        self.catalogues
+            .register_provider(
+                tenant,
+                ProviderDescriptor {
+                    id: ProviderId::new(provider).map_err(|_| HostRuntimeError::Denied)?,
+                    implementation_version: version(1, 0, 0),
+                    capability: capability_id.clone(),
+                    supports: SupportedVersions::new(NonZeroU32::MIN, 0, 0)
+                        .map_err(|_| HostRuntimeError::Denied)?,
+                },
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        let provider_id = ProviderId::new(provider).map_err(|_| HostRuntimeError::Denied)?;
+        let operation_id = OperationId::new(operation).map_err(|_| HostRuntimeError::Denied)?;
+        self.bindings
+            .register(tenant, &provider_id, [operation_id].into())
+            .map_err(|_| HostRuntimeError::Denied)?;
+        self.bindings
+            .observe(tenant, &provider_id, NonZeroU64::MIN, true, true)
+            .map_err(|_| HostRuntimeError::Denied)?;
+        self.bindings
+            .transition(
+                tenant,
+                &provider_id,
+                NonZeroU64::MIN,
+                crate::bindings::ProviderState::Enabled,
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        self.persist()?;
+        Ok(())
+    }
+
+    pub fn register_action(
+        &mut self,
+        tenant: &TenantId,
+        app: &ClientId,
+        publisher: &PublisherId,
+        action: &str,
+        capability: &str,
+        module: Option<&str>,
+    ) -> Result<u64, HostRuntimeError> {
+        let descriptor = ActionDescriptor {
+            id: ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
+            version: version(1, 0, 0),
+            owner: ActionOwner::App(app.clone()),
+            publisher: publisher.clone(),
+            input_schema: schema("schema.input")?,
+            output_schema: schema("schema.output")?,
+            error_schema: schema("schema.error")?,
+            effect: zero_workload::EffectClass::Idempotent,
+            permission_scope: PermissionScope {
+                resource: "app.resource".to_owned(),
+                operations: ["invoke".to_owned()].into(),
+            },
+            capability_deps: vec![
+                CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?,
+            ],
+            module_deps: module
+                .map(ModuleId::new)
+                .transpose()
+                .map_err(|_| HostRuntimeError::Denied)?
+                .into_iter()
+                .collect(),
+            modes: ["host-os".to_owned(), "zero-native".to_owned()].into(),
+            platforms: ["linux".to_owned()].into(),
+            semantics: ActionSemantics {
+                deadline: Duration::from_secs(5),
+                cancellable: true,
+                idempotent: true,
+                max_input_bytes: 4096,
+            },
+            handler: HandlerReference {
+                module: module
+                    .map(ModuleId::new)
+                    .transpose()
+                    .map_err(|_| HostRuntimeError::Denied)?,
+                handler: "invoke".to_owned(),
+                artifact_digest: [2; 32],
+            },
+            compatibility_major: 1,
+        };
+        let action_id = ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?;
+        let mut revision = if let Some(existing) =
+            self.actions
+                .lookup_for_owner(tenant, &action_id, version(1, 0, 0))
+        {
+            existing.revision
+        } else {
+            self.actions
+                .register(tenant, descriptor)
+                .map_err(|_| HostRuntimeError::Denied)?
+        };
+        if self
+            .actions
+            .lookup_for_owner(tenant, &action_id, version(1, 0, 0))
+            .is_some_and(|record| record.visibility != ActionVisibility::Published)
+        {
+            revision = self
+                .actions
+                .publish(tenant, publisher, &action_id, version(1, 0, 0), revision)
+                .map_err(|_| HostRuntimeError::Denied)?;
+        }
+        for next in [
+            ActionLifecycle::Qualified,
+            ActionLifecycle::Enabled,
+            ActionLifecycle::Invocable,
+        ] {
+            let current = self
+                .actions
+                .lookup_for_owner(tenant, &action_id, version(1, 0, 0))
+                .ok_or(HostRuntimeError::Denied)?;
+            if current.lifecycle == ActionLifecycle::Invocable {
+                revision = current.revision;
+                break;
+            }
+            revision = current.revision;
+            revision = self
+                .actions
+                .transition(tenant, &action_id, version(1, 0, 0), revision, next)
+                .map_err(|_| HostRuntimeError::Denied)?;
+        }
+        self.persist()?;
+        Ok(revision.get())
+    }
+
+    pub fn ensure_capability_provider(
+        &mut self,
+        tenant: &TenantId,
+        capability: &str,
+        provider: &str,
+        operation: &str,
+    ) -> Result<(), HostRuntimeError> {
+        let capability_id = CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?;
+        if self.catalogues.capability(tenant, &capability_id).is_none() {
+            return self.register_capability_provider(tenant, capability, provider, operation);
+        }
+        let provider_id = ProviderId::new(provider).map_err(|_| HostRuntimeError::Denied)?;
+        let operation_id = OperationId::new(operation).map_err(|_| HostRuntimeError::Denied)?;
+        let _ = self
+            .bindings
+            .ensure_operation(tenant, &provider_id, operation_id);
+        self.persist()?;
+        Ok(())
+    }
+
+    pub fn set_app_mcp_enabled(
+        &mut self,
+        tenant: &TenantId,
+        app: &ClientId,
+        enabled: bool,
+    ) -> Result<u64, HostRuntimeError> {
+        let key = (tenant.as_str().to_owned(), app.as_str().to_owned());
+        if enabled {
+            self.mcp_disabled_apps.remove(&key);
+        } else {
+            self.mcp_disabled_apps.insert(key);
+        }
+        self.persist()
+    }
+
+    pub fn is_app_mcp_enabled(&self, tenant: &TenantId, app: &ClientId) -> bool {
+        !self
+            .mcp_disabled_apps
+            .contains(&(tenant.as_str().to_owned(), app.as_str().to_owned()))
+    }
+
+    pub fn list_actions(
+        &self,
+        tenant: &TenantId,
+        app_filter: Option<&ClientId>,
+    ) -> Vec<ActionSummary> {
+        let manifests = self.clients.export_manifests();
+        let mut out = Vec::new();
+        for (rec_tenant, record) in self.actions.export_records() {
+            if &rec_tenant != tenant {
+                continue;
+            }
+            let ActionOwner::App(owner_app) = &record.descriptor.owner else {
+                continue;
+            };
+            if let Some(filter) = app_filter {
+                if owner_app != filter {
+                    continue;
+                }
+            }
+            let capability = record
+                .descriptor
+                .capability_deps
+                .first()
+                .map(|c| c.as_str().to_owned())
+                .unwrap_or_else(|| "arcum.host.arithmetic".to_owned());
+            let operation = manifests
+                .iter()
+                .find(|(t, m)| t == tenant && &m.client.id == owner_app)
+                .and_then(|(_, m)| {
+                    m.requirements
+                        .iter()
+                        .find(|r| r.capability.as_str() == capability)
+                        .and_then(|r| r.operations.iter().next())
+                        .map(|op| op.as_str().to_owned())
+                })
+                .unwrap_or_else(|| "invoke".to_owned());
+            out.push(ActionSummary {
+                tenant: tenant.as_str().to_owned(),
+                app: owner_app.as_str().to_owned(),
+                publisher: record.descriptor.publisher.as_str().to_owned(),
+                action: record.descriptor.id.as_str().to_owned(),
+                capability,
+                operation,
+                module: record
+                    .descriptor
+                    .handler
+                    .module
+                    .as_ref()
+                    .map(|m| m.as_str().to_owned()),
+                revision: record.revision.get(),
+                mcp_enabled: self.is_app_mcp_enabled(tenant, owner_app),
+            });
+        }
+        out
+    }
+
+    pub fn lookup_action(
+        &self,
+        tenant: &TenantId,
+        _app: &ClientId,
+        action: &str,
+    ) -> Result<ActionRecord, HostRuntimeError> {
+        self.actions
+            .lookup_for_owner(
+                tenant,
+                &ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
+                version(1, 0, 0),
+            )
+            .cloned()
+            .ok_or(HostRuntimeError::Denied)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_module(
+        &mut self,
+        tenant: &TenantId,
+        publisher: &PublisherId,
+        module: &str,
+        action: &str,
+        capability: &str,
+        patch: u32,
+        digest: [u8; 32],
+        signature: [u8; 64],
+    ) -> Result<u64, HostRuntimeError> {
+        if self
+            .auth
+            .verify_package(publisher, &digest, &signature)
+            .is_err()
+        {
+            let descriptor = module_descriptor(
+                tenant, publisher, module, action, capability, patch, digest, signature,
+            )?;
+            let _ = self.modules.propose(tenant, descriptor);
+            if let Some(record) = self.modules.get(tenant, &ModuleId::new(module).unwrap()) {
+                let mut revision = record.revision;
+                for next in [
+                    ModuleLifecycle::Reviewed,
+                    ModuleLifecycle::Packaged,
+                    ModuleLifecycle::SignatureVerified,
+                ] {
+                    let result = self.modules.advance(
+                        tenant,
+                        &ModuleId::new(module).unwrap(),
+                        revision,
+                        next,
+                        Some(&self.auth),
+                        None,
+                    );
+                    if next == ModuleLifecycle::SignatureVerified {
+                        self.persist()?;
+                        return Err(HostRuntimeError::Denied);
+                    }
+                    revision = result.map_err(|_| HostRuntimeError::Denied)?;
+                }
+            }
+            return Err(HostRuntimeError::Denied);
+        }
+        let descriptor = module_descriptor(
+            tenant, publisher, module, action, capability, patch, digest, signature,
+        )?;
+        let id = descriptor.id.clone();
+        let mut revision = if let Some(existing) = self.modules.get(tenant, &id) {
+            if patch > existing.descriptor.version.patch {
+                self.modules
+                    .upgrade(tenant, existing.generation, descriptor)
+                    .map_err(|_| HostRuntimeError::Denied)?;
+                self.modules.get(tenant, &id).unwrap().revision
+            } else {
+                existing.revision
+            }
+        } else {
+            self.modules
+                .propose(tenant, descriptor)
+                .map_err(|_| HostRuntimeError::Denied)?
+        };
+        let reviewer = PublisherId::new("platform.reviewer").unwrap();
+        let start = self.modules.get(tenant, &id).unwrap().lifecycle;
+        let path: &[ModuleLifecycle] = match start {
+            ModuleLifecycle::Proposed => &[
+                ModuleLifecycle::Reviewed,
+                ModuleLifecycle::Packaged,
+                ModuleLifecycle::SignatureVerified,
+                ModuleLifecycle::CompatibilityChecked,
+                ModuleLifecycle::Staged,
+                ModuleLifecycle::Registered,
+                ModuleLifecycle::Qualified,
+                ModuleLifecycle::Enabled,
+                ModuleLifecycle::Ready,
+            ],
+            ModuleLifecycle::Packaged | ModuleLifecycle::RolledBack => &[
+                ModuleLifecycle::SignatureVerified,
+                ModuleLifecycle::CompatibilityChecked,
+                ModuleLifecycle::Staged,
+                ModuleLifecycle::Registered,
+                ModuleLifecycle::Qualified,
+                ModuleLifecycle::Enabled,
+                ModuleLifecycle::Ready,
+            ],
+            ModuleLifecycle::Ready => &[],
+            _ => return Err(HostRuntimeError::Denied),
+        };
+        for next in path {
+            revision = self
+                .modules
+                .advance(
+                    tenant,
+                    &id,
+                    revision,
+                    *next,
+                    Some(&self.auth),
+                    Some(&reviewer),
+                )
+                .map_err(|_| HostRuntimeError::Denied)?;
+        }
+        let generation = self.modules.get(tenant, &id).unwrap().generation.get();
+        self.supervisor
+            .mark_ready(tenant.as_str(), module, generation, patch)
+            .map_err(|_| HostRuntimeError::NotReady)?;
+        self.persist()?;
+        Ok(generation)
+    }
+
+    pub fn lookup_module(
+        &self,
+        tenant: &TenantId,
+        module: &str,
+    ) -> Result<ModuleRecord, HostRuntimeError> {
+        self.modules
+            .get(
+                tenant,
+                &ModuleId::new(module).map_err(|_| HostRuntimeError::Denied)?,
+            )
+            .cloned()
+            .ok_or(HostRuntimeError::Denied)
+    }
+
+    pub fn issue_grant(
+        &mut self,
+        identity: &VerifiedApp,
+        action: &str,
+        capability: &str,
+        operation: &str,
+        module: Option<&str>,
+    ) -> Result<String, HostRuntimeError> {
+        let scope = ActionGrantScope {
+            tenant: identity.tenant.clone(),
+            app: identity.client.clone(),
+            publisher: identity.publisher.clone(),
+            action: ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
+            version: version(1, 0, 0),
+            module: module
+                .map(ModuleId::new)
+                .transpose()
+                .map_err(|_| HostRuntimeError::Denied)?,
+            capability: CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?,
+            operation: OperationId::new(operation).map_err(|_| HostRuntimeError::Denied)?,
+        };
+        let pass = self.auth.issue_action_grant(&scope)?;
+        self.persist()?;
+        Ok(pass.grant_id)
+    }
+
+    pub fn revoke_grant(&mut self, grant_id: &str) -> Result<(), HostRuntimeError> {
+        self.auth.revoke_grant(grant_id)?;
+        self.persist()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke(
+        &mut self,
+        identity: &VerifiedApp,
+        action: &str,
+        capability: &str,
+        operation: &str,
+        module: Option<&str>,
+        idempotency_key: u64,
+        input: &[u8],
+    ) -> Result<ReceiptSnapView, HostRuntimeError> {
+        let request = ActionInvokeRequest {
+            action: ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
+            version: version(1, 0, 0),
+            module: module
+                .map(ModuleId::new)
+                .transpose()
+                .map_err(|_| HostRuntimeError::Denied)?,
+            module_generation: module.and_then(|id| {
+                self.modules
+                    .get(&identity.tenant, &ModuleId::new(id).ok()?)
+                    .map(|record| record.generation)
+            }),
+            capability: CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?,
+            operation: OperationId::new(operation).map_err(|_| HostRuntimeError::Denied)?,
+            idempotency_key: NonZeroU64::new(idempotency_key).ok_or(HostRuntimeError::Denied)?,
+            expected_app_generation: self
+                .catalogues
+                .client(&identity.tenant, &identity.client)
+                .ok_or(HostRuntimeError::Denied)?
+                .revision,
+            input: input.to_vec(),
+            deadline: Duration::from_secs(5),
+            mode: self.mode,
+        };
+        let fingerprint = request_fingerprint(&request);
+        if let Some(existing) = self.receipts.get(&(
+            identity.tenant.as_str().to_owned(),
+            identity.client.as_str().to_owned(),
+            idempotency_key,
+        )) {
+            if existing.fingerprint != fingerprint {
+                return Err(HostRuntimeError::Denied);
+            }
+            return Ok(ReceiptSnapView::from(existing));
+        }
+        self.actions
+            .require_invocable(
+                &identity.tenant,
+                &identity.client,
+                &request.action,
+                request.version,
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        if let Some(module_id) = request.module.as_ref() {
+            let generation = request.module_generation.ok_or(HostRuntimeError::Stale)?;
+            self.modules
+                .require_ready(&identity.tenant, module_id, generation)
+                .map_err(|_| HostRuntimeError::NotReady)?;
+            self.supervisor
+                .health(identity.tenant.as_str(), module_id.as_str())
+                .map_err(|_| HostRuntimeError::NotReady)?;
+        }
+        let scope = ActionGrantScope {
+            tenant: identity.tenant.clone(),
+            app: identity.client.clone(),
+            publisher: identity.publisher.clone(),
+            action: request.action.clone(),
+            version: request.version,
+            module: request.module.clone(),
+            capability: request.capability.clone(),
+            operation: request.operation.clone(),
+        };
+        self.auth.check_action_grant(&scope, None)?;
+        let manifest = self
+            .clients
+            .export_manifests()
+            .into_iter()
+            .find(|(tenant, manifest)| {
+                tenant == &identity.tenant && manifest.client.id == identity.client
+            })
+            .map(|(_, manifest)| manifest)
+            .ok_or(HostRuntimeError::Denied)?;
+        let evidence = identity.client.as_str().as_bytes();
+        let binding = self
+            .bindings
+            .bind(
+                &self.clients,
+                &self.catalogues,
+                AppContext {
+                    manifest: &manifest,
+                    evidence,
+                    verifier: Some(&self.auth),
+                },
+                BindRequest {
+                    capability: &request.capability,
+                    operation: &request.operation,
+                },
+                Some(&self.auth),
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        let module_patch = request
+            .module
+            .as_ref()
+            .and_then(|id| {
+                self.modules
+                    .get(&identity.tenant, id)
+                    .map(|record| record.descriptor.version.patch)
+            })
+            .unwrap_or(0);
+        let task_hint = self.live.len() as u64 + self.receipts.len() as u64 + 1;
+        let launch = self
+            .supervisor
+            .prepare_launch(
+                identity.tenant.as_str(),
+                identity.client.as_str(),
+                module.unwrap_or("module.none"),
+                module_patch,
+                task_hint,
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        let args = ["--patch", &module_patch.to_string(), "--sleep-ms", "20"];
+        let spawned = self
+            .workloads
+            .spawn_in(
+                &self.clients,
+                &self.catalogues,
+                &self.bindings,
+                AppContext {
+                    manifest: &manifest,
+                    evidence,
+                    verifier: Some(&self.auth),
+                },
+                identity,
+                &manifest,
+                &binding,
+                Some(&self.auth),
+                launch.executable.to_str().ok_or(HostRuntimeError::Denied)?,
+                &args,
+                Duration::from_secs(5),
+                Some(&launch.workdir),
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
+        let task_id = spawned.task.task_id;
+        self.live.insert(
+            task_id,
+            LiveTask {
+                tenant: identity.tenant.as_str().to_owned(),
+                app: identity.client.as_str().to_owned(),
+                spawned: spawned.clone(),
+            },
+        );
+        let status = self.wait_task(identity, task_id)?;
+        let result = match status.exit {
+            ExitState::Exited { code } => Some(code as u64),
+            _ => None,
+        };
+        let receipt = ReceiptSnap {
+            tenant: identity.tenant.as_str().to_owned(),
+            app: identity.client.as_str().to_owned(),
+            idempotency_key,
+            fingerprint,
+            task_id,
+            action: action.to_owned(),
+            module: module.map(str::to_owned),
+            result,
+            events: vec![format!("invoked:{action}:{task_id}")],
+        };
+        self.receipts.insert(
+            (
+                receipt.tenant.clone(),
+                receipt.app.clone(),
+                receipt.idempotency_key,
+            ),
+            receipt.clone(),
+        );
+        self.persist()?;
+        let _ = launch;
+        Ok(ReceiptSnapView::from(&receipt))
+    }
+
+    pub fn observe(
+        &mut self,
+        identity: &VerifiedApp,
+        task_id: u64,
+    ) -> Result<ReceiptSnapView, HostRuntimeError> {
+        if let Some(live) = self.live.get(&task_id) {
+            if live.tenant != identity.tenant.as_str() || live.app != identity.client.as_str() {
+                return Err(HostRuntimeError::CrossApp);
+            }
+        }
+        self.receipts
+            .values()
+            .find(|receipt| {
+                receipt.task_id == task_id
+                    && receipt.tenant == identity.tenant.as_str()
+                    && receipt.app == identity.client.as_str()
+            })
+            .map(ReceiptSnapView::from)
+            .ok_or_else(|| {
+                if self
+                    .receipts
+                    .values()
+                    .any(|receipt| receipt.task_id == task_id)
+                {
+                    HostRuntimeError::CrossApp
+                } else {
+                    HostRuntimeError::UnknownTask
+                }
+            })
+    }
+
+    pub fn cancel(
+        &mut self,
+        identity: &VerifiedApp,
+        task_id: u64,
+    ) -> Result<ReceiptSnapView, HostRuntimeError> {
+        let live = self
+            .live
+            .get(&task_id)
+            .ok_or(HostRuntimeError::UnknownTask)?;
+        if live.tenant != identity.tenant.as_str() || live.app != identity.client.as_str() {
+            return Err(HostRuntimeError::CrossApp);
+        }
+        let spawned = live.spawned.clone();
+        let _ = self.workloads.stop(identity, &spawned);
+        self.observe(identity, task_id)
+    }
+
+    pub fn receipts_for(&self, identity: &VerifiedApp) -> Vec<ReceiptSnapView> {
+        self.receipts
+            .values()
+            .filter(|receipt| {
+                receipt.tenant == identity.tenant.as_str()
+                    && receipt.app == identity.client.as_str()
+            })
+            .map(ReceiptSnapView::from)
+            .collect()
+    }
+
+    pub fn rollback_module(
+        &mut self,
+        tenant: &TenantId,
+        module: &str,
+    ) -> Result<u64, HostRuntimeError> {
+        let id = ModuleId::new(module).map_err(|_| HostRuntimeError::Denied)?;
+        let generation = self
+            .modules
+            .get(tenant, &id)
+            .ok_or(HostRuntimeError::Denied)?
+            .generation;
+        self.modules
+            .rollback(tenant, &id, generation)
+            .map_err(|_| HostRuntimeError::Denied)?;
+        let record = self
+            .modules
+            .get(tenant, &id)
+            .ok_or(HostRuntimeError::Denied)?;
+        let reviewer = PublisherId::new("platform.reviewer").unwrap();
+        let mut revision = record.revision;
+        for next in [
+            ModuleLifecycle::SignatureVerified,
+            ModuleLifecycle::CompatibilityChecked,
+            ModuleLifecycle::Staged,
+            ModuleLifecycle::Registered,
+            ModuleLifecycle::Qualified,
+            ModuleLifecycle::Enabled,
+            ModuleLifecycle::Ready,
+        ] {
+            revision = self
+                .modules
+                .advance(
+                    tenant,
+                    &id,
+                    revision,
+                    next,
+                    Some(&self.auth),
+                    Some(&reviewer),
+                )
+                .map_err(|_| HostRuntimeError::Denied)?;
+        }
+        let ready = self.modules.get(tenant, &id).unwrap();
+        let generation = ready.generation.get();
+        let patch = ready.descriptor.version.patch;
+        self.supervisor
+            .rollback(tenant.as_str(), module, generation, patch)
+            .map_err(|_| HostRuntimeError::NotReady)?;
+        self.persist()?;
+        Ok(patch as u64)
+    }
+
+    pub fn module_quarantined(&self, tenant: &TenantId, module: &str) -> bool {
+        self.modules
+            .get(tenant, &ModuleId::new(module).unwrap())
+            .map(|record| record.quarantined)
+            .unwrap_or(false)
+    }
+
+    pub fn action_revision(&self, tenant: &TenantId, action: &str) -> Option<u64> {
+        self.actions
+            .lookup_for_owner(tenant, &ActionId::new(action).ok()?, version(1, 0, 0))
+            .map(|record| record.revision.get())
+    }
+
+    fn wait_task(
+        &mut self,
+        identity: &VerifiedApp,
+        task_id: u64,
+    ) -> Result<WorkloadStatus, HostRuntimeError> {
+        let spawned = self
+            .live
+            .get(&task_id)
+            .ok_or(HostRuntimeError::UnknownTask)?
+            .spawned
+            .clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = self
+                .workloads
+                .query(identity, &spawned)
+                .map_err(|_| HostRuntimeError::Denied)?;
+            if status.exit != ExitState::Running {
+                return Ok(status);
+            }
+            if self.mode == OperatingMode::ZeroNative {
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = self.workloads.stop(identity, &spawned);
+                return Err(HostRuntimeError::Denied);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn restore_if_present(&mut self) -> Result<(), HostRuntimeError> {
+        let Some(payload) = load_snapshot(&self.store)? else {
+            return Ok(());
+        };
+        let snapshot: RuntimeSnapshot = serde_json::from_slice(&payload)
+            .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))?;
+        self.apply_snapshot(snapshot)
+    }
+
+    fn export_snapshot(&self) -> RuntimeSnapshot {
+        RuntimeSnapshot {
+            revision: self.revision,
+            policy_generation: self.auth.policy_generation(),
+            catalogues_clients: self
+                .catalogues
+                .export_clients()
+                .into_iter()
+                .map(|(tenant, record)| ClientSnap {
+                    tenant: tenant.as_str().to_owned(),
+                    id: record.descriptor.id.as_str().to_owned(),
+                    publisher: record.descriptor.publisher.as_str().to_owned(),
+                    major: record.descriptor.manifest_version.major.get(),
+                    minor: record.descriptor.manifest_version.minor,
+                    patch: record.descriptor.manifest_version.patch,
+                    revision: record.revision.get(),
+                })
+                .collect(),
+            capabilities: self
+                .catalogues
+                .export_capabilities()
+                .into_iter()
+                .map(|(tenant, record)| CapabilitySnap {
+                    tenant: tenant.as_str().to_owned(),
+                    id: record.descriptor.id.as_str().to_owned(),
+                    major: record.descriptor.contract_version.major.get(),
+                    minor: record.descriptor.contract_version.minor,
+                    patch: record.descriptor.contract_version.patch,
+                    revision: record.revision.get(),
+                })
+                .collect(),
+            providers: self
+                .catalogues
+                .export_providers()
+                .into_iter()
+                .map(|(tenant, record)| ProviderSnap {
+                    tenant: tenant.as_str().to_owned(),
+                    id: record.descriptor.id.as_str().to_owned(),
+                    capability: record.descriptor.capability.as_str().to_owned(),
+                    major: record.descriptor.implementation_version.major.get(),
+                    minor: record.descriptor.implementation_version.minor,
+                    patch: record.descriptor.implementation_version.patch,
+                    revision: record.revision.get(),
+                })
+                .collect(),
+            manifests: self
+                .clients
+                .export_manifests()
+                .into_iter()
+                .map(|(tenant, manifest)| ManifestSnap {
+                    tenant: tenant.as_str().to_owned(),
+                    app: manifest.client.id.as_str().to_owned(),
+                    publisher: manifest.client.publisher.as_str().to_owned(),
+                    capability: manifest
+                        .requirements
+                        .first()
+                        .map(|requirement| requirement.capability.as_str().to_owned())
+                        .unwrap_or_default(),
+                    operation: manifest
+                        .requirements
+                        .first()
+                        .and_then(|requirement| requirement.operations.iter().next())
+                        .map(|operation| operation.as_str().to_owned())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+            actions: self
+                .actions
+                .export_records()
+                .into_iter()
+                .map(|(tenant, record)| ActionSnap {
+                    tenant: tenant.as_str().to_owned(),
+                    id: record.descriptor.id.as_str().to_owned(),
+                    owner: match &record.descriptor.owner {
+                        ActionOwner::App(app) => app.as_str().to_owned(),
+                        ActionOwner::Module(module) => module.as_str().to_owned(),
+                    },
+                    publisher: record.descriptor.publisher.as_str().to_owned(),
+                    major: record.descriptor.version.major.get(),
+                    minor: record.descriptor.version.minor,
+                    patch: record.descriptor.version.patch,
+                    revision: record.revision.get(),
+                    lifecycle: format!("{:?}", record.lifecycle),
+                    visibility: format!("{:?}", record.visibility),
+                    qualified: record.qualified,
+                    capability: record
+                        .descriptor
+                        .capability_deps
+                        .first()
+                        .map(|id| id.as_str().to_owned())
+                        .unwrap_or_default(),
+                    module: record
+                        .descriptor
+                        .handler
+                        .module
+                        .as_ref()
+                        .map(|id| id.as_str().to_owned()),
+                })
+                .collect(),
+            modules: self
+                .modules
+                .export_records()
+                .into_iter()
+                .map(|(tenant, record)| ModuleSnap {
+                    tenant: tenant.as_str().to_owned(),
+                    id: record.descriptor.id.as_str().to_owned(),
+                    publisher: record.descriptor.publisher.as_str().to_owned(),
+                    major: record.descriptor.version.major.get(),
+                    minor: record.descriptor.version.minor,
+                    patch: record.descriptor.version.patch,
+                    revision: record.revision.get(),
+                    generation: record.generation.get(),
+                    lifecycle: format!("{:?}", record.lifecycle),
+                    quarantined: record.quarantined,
+                    digest: record.descriptor.package.digest,
+                    signature: crate::auth::hex_encode(&record.descriptor.package.signature),
+                    exported: record
+                        .descriptor
+                        .exported_actions
+                        .first()
+                        .map(|id| id.as_str().to_owned())
+                        .unwrap_or_default(),
+                    capability: record
+                        .descriptor
+                        .required_capabilities
+                        .first()
+                        .map(|id| id.as_str().to_owned())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+            receipts: self.receipts.values().cloned().collect(),
+            revoked_grants: self.auth.export_state().revoked,
+            grants: self
+                .auth
+                .export_state()
+                .grants
+                .into_iter()
+                .map(|grant| GrantSnap {
+                    grant_id: grant.grant_id,
+                    tenant: grant.tenant,
+                    app: grant.app,
+                    action: grant.action,
+                    capability: grant.capability,
+                    operation: grant.operation,
+                    policy_generation: grant.policy_generation,
+                    expires_unix_ms: grant.expires_unix_ms,
+                    revision: grant.revision,
+                    signature: crate::auth::hex_encode(&grant.signature),
+                })
+                .collect(),
+            enrolled: self
+                .auth
+                .export_state()
+                .apps
+                .into_iter()
+                .map(|app| EnrolledSnap {
+                    tenant: app.tenant.as_str().to_owned(),
+                    app: app.app.as_str().to_owned(),
+                    publisher: app.publisher.as_str().to_owned(),
+                    public_key: app.public_key,
+                })
+                .collect(),
+            mcp_disabled_apps: self.mcp_disabled_apps.iter().cloned().collect(),
+        }
+    }
+
+    fn apply_snapshot(&mut self, snapshot: RuntimeSnapshot) -> Result<(), HostRuntimeError> {
+        use crate::registry::Record;
+        let mut clients = Vec::new();
+        for item in snapshot.catalogues_clients {
+            clients.push((
+                TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?,
+                Record {
+                    revision: NonZeroU64::new(item.revision).ok_or(HostRuntimeError::Denied)?,
+                    descriptor: ClientDescriptor {
+                        id: ClientId::new(&item.id).map_err(|_| HostRuntimeError::Denied)?,
+                        publisher: PublisherId::new(&item.publisher)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                        manifest_version: version(item.major, item.minor, item.patch),
+                    },
+                },
+            ));
+        }
+        let mut capabilities = Vec::new();
+        for item in snapshot.capabilities {
+            capabilities.push((
+                TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?,
+                Record {
+                    revision: NonZeroU64::new(item.revision).ok_or(HostRuntimeError::Denied)?,
+                    descriptor: CapabilityDescriptor {
+                        id: CapabilityId::new(&item.id).map_err(|_| HostRuntimeError::Denied)?,
+                        contract_version: version(item.major, item.minor, item.patch),
+                        dependencies: BTreeMap::new(),
+                    },
+                },
+            ));
+        }
+        let mut providers = Vec::new();
+        for item in &snapshot.providers {
+            providers.push((
+                TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?,
+                Record {
+                    revision: NonZeroU64::new(item.revision).ok_or(HostRuntimeError::Denied)?,
+                    descriptor: ProviderDescriptor {
+                        id: ProviderId::new(&item.id).map_err(|_| HostRuntimeError::Denied)?,
+                        implementation_version: version(item.major, item.minor, item.patch),
+                        capability: CapabilityId::new(&item.capability)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                        supports: SupportedVersions::new(NonZeroU32::MIN, 0, 0)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                    },
+                },
+            ));
+        }
+        self.catalogues
+            .restore(clients, capabilities, providers)
+            .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))?;
+        let mut manifests = Vec::new();
+        for item in &snapshot.manifests {
+            manifests.push((
+                TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?,
+                Manifest {
+                    client: ClientDescriptor {
+                        id: ClientId::new(&item.app).map_err(|_| HostRuntimeError::Denied)?,
+                        publisher: PublisherId::new(&item.publisher)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                        manifest_version: version(1, 0, 0),
+                    },
+                    requirements: vec![Requirement {
+                        capability: CapabilityId::new(&item.capability)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                        versions: SupportedVersions::new(NonZeroU32::MIN, 0, 0)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                        required: true,
+                        operations: [OperationId::new(&item.operation)
+                            .map_err(|_| HostRuntimeError::Denied)?]
+                        .into(),
+                    }],
+                },
+            ));
+        }
+        self.clients
+            .restore_manifests(manifests, Vec::new())
+            .map_err(|_| HostRuntimeError::Denied)?;
+        for item in &snapshot.enrolled {
+            self.auth.restore_enrolled(
+                VerifiedApp {
+                    tenant: TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?,
+                    client: ClientId::new(&item.app).map_err(|_| HostRuntimeError::Denied)?,
+                    publisher: PublisherId::new(&item.publisher)
+                        .map_err(|_| HostRuntimeError::Denied)?,
+                },
+                item.public_key,
+            );
+        }
+        for item in &snapshot.providers {
+            let tenant = TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?;
+            let provider = ProviderId::new(&item.id).map_err(|_| HostRuntimeError::Denied)?;
+            let mut ops: BTreeSet<OperationId> = BTreeSet::new();
+            for manifest in &snapshot.manifests {
+                if manifest.tenant == item.tenant && manifest.capability == item.capability {
+                    if let Ok(op) = OperationId::new(&manifest.operation) {
+                        ops.insert(op);
+                    }
+                }
+            }
+            if ops.is_empty() {
+                ops.insert(OperationId::new("checked-add").map_err(|_| HostRuntimeError::Denied)?);
+            }
+            let _ = self.bindings.register(&tenant, &provider, ops);
+            let _ = self
+                .bindings
+                .observe(&tenant, &provider, NonZeroU64::MIN, true, true);
+            let _ = self.bindings.transition(
+                &tenant,
+                &provider,
+                NonZeroU64::MIN,
+                crate::bindings::ProviderState::Enabled,
+            );
+        }
+        let mut grants = Vec::new();
+        for grant in &snapshot.grants {
+            grants.push(crate::auth::SignedGrantPass {
+                grant_id: grant.grant_id.clone(),
+                tenant: grant.tenant.clone(),
+                app: grant.app.clone(),
+                action: grant.action.clone(),
+                capability: grant.capability.clone(),
+                operation: grant.operation.clone(),
+                policy_generation: grant.policy_generation,
+                expires_unix_ms: grant.expires_unix_ms,
+                revision: grant.revision,
+                signature: decode_sig(&grant.signature)?,
+            });
+        }
+        self.auth
+            .restore_state(crate::auth::AuthSnapshot {
+                policy_generation: snapshot.policy_generation,
+                next_grant: snapshot.grants.len() as u64 + 1,
+                revoked: snapshot.revoked_grants.clone(),
+                grants,
+                apps: Vec::new(),
+            })
+            .map_err(|_| HostRuntimeError::Auth(AuthError::Tampered))?;
+        let mut actions = Vec::new();
+        for item in snapshot.actions {
+            actions.push((
+                TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?,
+                ActionRecord {
+                    revision: NonZeroU64::new(item.revision).ok_or(HostRuntimeError::Denied)?,
+                    descriptor: ActionDescriptor {
+                        id: ActionId::new(&item.id).map_err(|_| HostRuntimeError::Denied)?,
+                        version: version(item.major, item.minor, item.patch),
+                        owner: ActionOwner::App(
+                            ClientId::new(&item.owner).map_err(|_| HostRuntimeError::Denied)?,
+                        ),
+                        publisher: PublisherId::new(&item.publisher)
+                            .map_err(|_| HostRuntimeError::Denied)?,
+                        input_schema: schema("schema.input")?,
+                        output_schema: schema("schema.output")?,
+                        error_schema: schema("schema.error")?,
+                        effect: zero_workload::EffectClass::Idempotent,
+                        permission_scope: PermissionScope {
+                            resource: "app.resource".to_owned(),
+                            operations: ["invoke".to_owned()].into(),
+                        },
+                        capability_deps: vec![
+                            CapabilityId::new(&item.capability)
+                                .map_err(|_| HostRuntimeError::Denied)?,
+                        ],
+                        module_deps: item
+                            .module
+                            .as_deref()
+                            .map(ModuleId::new)
+                            .transpose()
+                            .map_err(|_| HostRuntimeError::Denied)?
+                            .into_iter()
+                            .collect(),
+                        modes: ["host-os".to_owned()].into(),
+                        platforms: ["linux".to_owned()].into(),
+                        semantics: ActionSemantics {
+                            deadline: Duration::from_secs(5),
+                            cancellable: true,
+                            idempotent: true,
+                            max_input_bytes: 4096,
+                        },
+                        handler: HandlerReference {
+                            module: item
+                                .module
+                                .as_deref()
+                                .map(ModuleId::new)
+                                .transpose()
+                                .map_err(|_| HostRuntimeError::Denied)?,
+                            handler: "invoke".to_owned(),
+                            artifact_digest: [2; 32],
+                        },
+                        compatibility_major: 1,
+                    },
+                    lifecycle: parse_action_lifecycle(&item.lifecycle)?,
+                    visibility: if item.visibility.contains("Published") {
+                        ActionVisibility::Published
+                    } else {
+                        ActionVisibility::Private
+                    },
+                    qualified: item.qualified,
+                },
+            ));
+        }
+        self.actions
+            .restore_records(actions, 0, Vec::new())
+            .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))?;
+        let mut modules = Vec::new();
+        for item in snapshot.modules {
+            let tenant = TenantId::new(&item.tenant).map_err(|_| HostRuntimeError::Denied)?;
+            let publisher =
+                PublisherId::new(&item.publisher).map_err(|_| HostRuntimeError::Denied)?;
+            modules.push((
+                tenant.clone(),
+                ModuleRecord {
+                    revision: NonZeroU64::new(item.revision).ok_or(HostRuntimeError::Denied)?,
+                    generation: NonZeroU64::new(item.generation).ok_or(HostRuntimeError::Denied)?,
+                    descriptor: module_descriptor(
+                        &tenant,
+                        &publisher,
+                        &item.id,
+                        &item.exported,
+                        &item.capability,
+                        item.patch,
+                        item.digest,
+                        decode_sig(&item.signature)?,
+                    )?,
+                    previous: None,
+                    lifecycle: parse_module_lifecycle(&item.lifecycle)?,
+                    quarantined: item.quarantined,
+                },
+            ));
+            if item.lifecycle.contains("Ready") && !item.quarantined {
+                let _ =
+                    self.supervisor
+                        .mark_ready(&item.tenant, &item.id, item.generation, item.patch);
+            }
+        }
+        self.modules
+            .restore_records(modules, 0, Vec::new())
+            .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))?;
+        for item in snapshot.receipts {
+            self.receipts.insert(
+                (item.tenant.clone(), item.app.clone(), item.idempotency_key),
+                item,
+            );
+        }
+        self.mcp_disabled_apps = snapshot.mcp_disabled_apps.into_iter().collect();
+        self.revision = snapshot.revision;
+        let _ = snapshot.policy_generation;
+        let _ = snapshot.grants;
+        let _ = snapshot.revoked_grants;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReceiptSnapView {
+    pub task_id: u64,
+    pub action: String,
+    pub module: Option<String>,
+    pub result: Option<u64>,
+    pub events: Vec<String>,
+}
+
+impl From<&ReceiptSnap> for ReceiptSnapView {
+    fn from(receipt: &ReceiptSnap) -> Self {
+        Self {
+            task_id: receipt.task_id,
+            action: receipt.action.clone(),
+            module: receipt.module.clone(),
+            result: receipt.result,
+            events: receipt.events.clone(),
+        }
+    }
+}
+
+fn version(major: u32, minor: u32, patch: u32) -> Version {
+    Version {
+        major: NonZeroU32::new(major).unwrap_or(NonZeroU32::MIN),
+        minor,
+        patch,
+    }
+}
+
+fn schema(id: &str) -> Result<SchemaDescriptor, HostRuntimeError> {
+    Ok(SchemaDescriptor {
+        id: SchemaId::new(id).map_err(|_| HostRuntimeError::Denied)?,
+        digest: [1; 32],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn module_descriptor(
+    tenant: &TenantId,
+    publisher: &PublisherId,
+    module: &str,
+    action: &str,
+    capability: &str,
+    patch: u32,
+    digest: [u8; 32],
+    signature: [u8; 64],
+) -> Result<ModuleDescriptor, HostRuntimeError> {
+    Ok(ModuleDescriptor {
+        id: ModuleId::new(module).map_err(|_| HostRuntimeError::Denied)?,
+        publisher: publisher.clone(),
+        version: version(1, 0, patch),
+        package: PackageMetadata {
+            digest,
+            signature,
+            signer: publisher.clone(),
+        },
+        exported_actions: vec![ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?],
+        dependencies: Vec::new(),
+        steps: vec![WorkflowStep {
+            id: "run".to_owned(),
+            action: ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
+            depends_on: Vec::new(),
+        }],
+        input_mapping: BTreeMap::from([("in".to_owned(), "payload".to_owned())]),
+        output_mapping: BTreeMap::from([("out".to_owned(), "result".to_owned())]),
+        triggers: ["invoke".to_owned()].into(),
+        required_capabilities: vec![
+            CapabilityId::new(capability).map_err(|_| HostRuntimeError::Denied)?,
+        ],
+        effects: ["idempotent".to_owned()].into(),
+        permissions: ["invoke".to_owned()].into(),
+        tenant_scope: tenant.clone(),
+        resource_scope: "module.resource".to_owned(),
+        max_steps: 8,
+        modes: ["host-os".to_owned(), "zero-native".to_owned()].into(),
+        platforms: ["linux".to_owned()].into(),
+        isolation: IsolationClass::IsolatedProcess,
+        health_protocol: "ready-probe".to_owned(),
+        upgrade_from: None,
+        rollback_to: None,
+        qualification_evidence: "signed".to_owned(),
+    })
+}
+
+fn decode_sig(text: &str) -> Result<[u8; 64], HostRuntimeError> {
+    let bytes = crate::auth::hex_decode(text)
+        .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))?;
+    bytes
+        .try_into()
+        .map_err(|_| HostRuntimeError::Durable(DurableError::Tampered))
+}
+
+fn parse_action_lifecycle(value: &str) -> Result<ActionLifecycle, HostRuntimeError> {
+    Ok(match value {
+        "Draft" => ActionLifecycle::Draft,
+        "Validated" => ActionLifecycle::Validated,
+        "Registered" => ActionLifecycle::Registered,
+        "Qualified" => ActionLifecycle::Qualified,
+        "Enabled" => ActionLifecycle::Enabled,
+        "Invocable" => ActionLifecycle::Invocable,
+        "Disabled" => ActionLifecycle::Disabled,
+        "Deprecated" => ActionLifecycle::Deprecated,
+        "Revoked" => ActionLifecycle::Revoked,
+        _ => return Err(HostRuntimeError::Durable(DurableError::Tampered)),
+    })
+}
+
+fn parse_module_lifecycle(value: &str) -> Result<ModuleLifecycle, HostRuntimeError> {
+    Ok(match value {
+        "Proposed" => ModuleLifecycle::Proposed,
+        "Reviewed" => ModuleLifecycle::Reviewed,
+        "Packaged" => ModuleLifecycle::Packaged,
+        "SignatureVerified" => ModuleLifecycle::SignatureVerified,
+        "CompatibilityChecked" => ModuleLifecycle::CompatibilityChecked,
+        "Staged" => ModuleLifecycle::Staged,
+        "Registered" => ModuleLifecycle::Registered,
+        "Qualified" => ModuleLifecycle::Qualified,
+        "Enabled" => ModuleLifecycle::Enabled,
+        "Ready" => ModuleLifecycle::Ready,
+        "Draining" => ModuleLifecycle::Draining,
+        "Stopped" => ModuleLifecycle::Stopped,
+        "Failed" => ModuleLifecycle::Failed,
+        "RolledBack" => ModuleLifecycle::RolledBack,
+        "Revoked" => ModuleLifecycle::Revoked,
+        "Removed" => ModuleLifecycle::Removed,
+        _ => return Err(HostRuntimeError::Durable(DurableError::Tampered)),
+    })
+}
+
+// Silence unused import if IsolatedLaunch is only used for typing.
+#[allow(dead_code)]
+fn _launch_type(_: IsolatedLaunch) {}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActionSummary {
+    pub tenant: String,
+    pub app: String,
+    pub publisher: String,
+    pub action: String,
+    pub capability: String,
+    pub operation: String,
+    pub module: Option<String>,
+    pub revision: u64,
+    pub mcp_enabled: bool,
+}

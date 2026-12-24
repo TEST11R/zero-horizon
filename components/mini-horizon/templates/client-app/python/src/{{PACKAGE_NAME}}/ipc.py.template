@@ -1,0 +1,104 @@
+"""Authenticated Unix-domain Mini Horizon client for {{APP_NAME}}."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import socket
+import struct
+from typing import Any
+
+MAGIC = b"ZHIP"
+VERSION = 1
+MAX_FRAME = 64 * 1024
+
+
+class IpcError(RuntimeError):
+    """The runtime rejected or could not complete an IPC call."""
+
+
+def write_frame(sock: socket.socket, payload: bytes) -> None:
+    if len(payload) > MAX_FRAME:
+        raise IpcError("frame too large")
+    header = MAGIC + bytes([VERSION, 0]) + struct.pack(">I", len(payload))
+    sock.sendall(header + payload)
+
+
+def read_frame(sock: socket.socket) -> bytes:
+    header = _read_exact(sock, 10)
+    if header[:4] != MAGIC or header[4] != VERSION:
+        raise IpcError("bad frame")
+    (length,) = struct.unpack(">I", header[6:10])
+    if length > MAX_FRAME:
+        raise IpcError("frame too large")
+    return _read_exact(sock, length)
+
+
+def _read_exact(sock: socket.socket, size: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < size:
+        piece = sock.recv(size - len(chunks))
+        if not piece:
+            raise IpcError("connection closed")
+        chunks.extend(piece)
+    return bytes(chunks)
+
+
+def handshake_digest(nonce: bytes, tenant: str, app: str, publisher: str) -> bytes:
+    hasher = hashlib.sha256()
+    hasher.update(b"zh-handshake-v1")
+    hasher.update(nonce)
+    hasher.update(tenant.encode())
+    hasher.update(app.encode())
+    hasher.update(publisher.encode())
+    return hasher.digest()
+
+
+class RuntimeClient:
+    """Talk to a local Mini Horizon runtime. This client cannot self-authorize."""
+
+    def __init__(self, socket_path: str, seed: bytes, tenant: str, app: str, publisher: str) -> None:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        except ImportError as exc:
+            raise IpcError("Ed25519 handshake requires the cryptography package") from exc
+        self.tenant = tenant
+        self.app = app
+        self.publisher = publisher
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(5)
+        self._sock.connect(socket_path)
+        challenge = json.loads(read_frame(self._sock).decode("utf-8"))
+        nonce = bytes.fromhex(str(challenge.get("nonce", "")))
+        signature = Ed25519PrivateKey.from_private_bytes(seed).sign(
+            handshake_digest(nonce, tenant, app, publisher)
+        ).hex()
+        response = self.call({"op": "handshake", "signature": signature})
+        if not response.get("ok"):
+            raise IpcError(str(response.get("error", "handshake denied")))
+
+    def call(self, fields: dict[str, Any]) -> dict[str, Any]:
+        payload = {
+            "op": "",
+            "tenant": self.tenant,
+            "app": self.app,
+            "publisher": self.publisher,
+            "action": "",
+            "module": "",
+            "capability": "",
+            "operation": "",
+            "idempotency_key": 0,
+            "task_id": 0,
+            "input": "",
+            "signature": "",
+            "public_key": "",
+            "patch": 0,
+            "digest": "",
+            "package_signature": "",
+        }
+        payload.update(fields)
+        write_frame(self._sock, json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        data = json.loads(read_frame(self._sock).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise IpcError("malformed response")
+        return data

@@ -27,6 +27,13 @@ copy_inputs() (
     mkdir -p "$work"
     cp -- "$root/Cargo.toml" "$root/Cargo.lock" "$root/rust-toolchain.toml" "$work/"
     cp -R -- "$root/src" "$root/examples" "$work/"
+    mkdir -p "$work/zero-workload"
+    cp -- "$root/../zero-workload/Cargo.toml" "$root/../zero-workload/Cargo.lock" \
+        "$root/../zero-workload/rust-toolchain.toml" "$work/zero-workload/"
+    cp -R -- "$root/../zero-workload/src" "$work/zero-workload/"
+    # The live crate is a sibling of mini-horizon; the copied tree vendors it.
+    sed -i 's|path = "../zero-workload"|path = "zero-workload"|' "$work/Cargo.toml"
+    sed -i 's|path = "../zero-workload"|path = "zero-workload"|' "$work/Cargo.lock" || true
 )
 
 input_digest() (
@@ -40,7 +47,7 @@ def report_error(error):
     raise error
 
 inputs = [Path("Cargo.toml"), Path("Cargo.lock"), Path("rust-toolchain.toml")]
-for root in (Path("src"), Path("examples")):
+for root in (Path("src"), Path("examples"), Path("zero-workload")):
     if root.is_symlink() or not root.is_dir():
         raise ValueError("invalid build input directory")
     for directory, dirs, files in os.walk(root, onerror=report_error):

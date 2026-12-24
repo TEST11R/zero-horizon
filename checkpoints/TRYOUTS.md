@@ -837,3 +837,101 @@ A test execution and a security result are different claims. A missing prerequis
 - Final AArch64 Oracle 7.0.0-1017 QEMU TCG matrix: full-seal-init 3/3, two-supervisor arm-success 3/3, lease-expiry/group teardown 3/3, signed-manifest broker/owner LOCK E2E 3/3. Native AArch64 build, portable suite, x86-64 compile-only build, BPF custody checker, runner shell syntax and git diff --check passed before final secret-wipe ordering hardening; final revalidation is run before publication.
 - Evidence: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/ (12 compressed serial logs, two input SHA-256 manifests and SHA256SUMS).
 - Limits: two whole-task-list scans, O(system task count); not a bounded group-size reaper. No atomic in-flight task_alloc drain barrier, so concurrent task admission can race revoke/kill. Generic production wait/reap, task_free/exit, PID/TID/namespace, high-fan-in and simultaneous revoke/admission races remain open. Fixed 24-hour lease has no renewal. QEMU TCG is not native x86/ARM hardware or outer-runtime/attestation/power-loss qualification. ZH-015 remains PARTIAL; ZH-004 blocked; ZH-008 blocked; ADR-0001 PROPOSED.
+
+## ZH-T071 — CP167 source availability check (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** cloud workspace `/workspace`; branch `work/project-status-sync` at `4d8341a94f4107afa41041f35003d537b5821a6b`; remote `origin` `TEST11R/zero-horizon`.
+- **Method:** `git fetch origin --prune`; `git cat-file -t 0fba671`; `git rev-parse origin/work/cp096-full-lock-receipt-prefix-e2e-20261222`; GitHub commit lookup for `0fba671`; search for `zero-core/tests/results/cp167-owner-mediated-workload-dispatch-20261223/`; search `zero-core` for `APP_SPAWN`.
+- **Observed:** `0fba671` is not a valid object in this checkout. GitHub returned no commit for that SHA. The named remote branch exists and tips at `0a7cf3660fe535688f121b5d6e2a5d1b522c7d5d` (`CP160: add FS-verity measured-source launch path`). The CP167 evidence folder is absent. Current `zero-core/` has no `APP_SPAWN` symbols.
+- **Verdict:** BLOCKED for CP167 reconciliation. The commit remains unavailable in this environment.
+- **Does not prove:** that the owner never created `0fba671` on another machine. It proves only that this repository and its remotes do not currently contain it.
+
+## ZH-T072 — Zero Workload contract, Host OS backend, fail-closed Zero-native interface, Mini Horizon orchestration (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0.
+- **Method:**
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable` (first attempt BLOCKED: missing `cpio`; after installing `cpio`, rerun)
+- **Observed:**
+  - Zero Workload: 27 Rust tests passed, 0 failed. Includes Zero-only rejection in Host OS mode, degraded/root denial, crash, timeout, cancellation, stale/invalid receipt, generation revoke, cleanup, Zero-not-ready, missing/invalid receipt, expired lease, revoked generation, and no Host OS fallback.
+  - Mini Horizon V2: 155 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; fmt, clippy `-D warnings`, and release build passed.
+  - `make -C zero-core -j2 all`: PASS.
+  - `make -C zero-core -j2 test-portable`: PASS after `cpio` was installed. The first run failed with `BLOCKED T-104: missing cpio`.
+- **Verdict:** PASS for the implemented Host OS / fail-closed Zero-native / Mini Horizon orchestration slice on this host.
+- **Does not prove:** CP167 integration, Zero OS measured admission, production Auth/SSDB, namespace/cgroup/seccomp enforcement on every host, hardware isolation, or release readiness.
+
+## ZH-T073 — Action Registry, Work Module Registry, template scaffolding and Host OS invocation path (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0. Branch `cursor/zh-022-025-action-work-module-00b7`, built on merge of PR #16 (`5810dbfcb98843cc05b78a832f7314987d682fec`) into `work/project-status-sync` (`d836a344cd16`).
+- **Method:**
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `cargo test --locked --offline --all-targets --all-features` for `zero-workload` and `mini-horizon`
+  - Fresh sample app: `python3 tools/create_client_app.py --name "Sample App" --slug sample-app --publisher example.publisher --runtime rust --sdk-path "$(pwd)" --output /tmp/zh-sample-app-final` then `cargo test --locked --offline`
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable`
+- **Observed:**
+  - `sh ci/check.sh`: PASS
+  - Zero Workload: 27 Rust tests passed, 0 failed
+  - Mini Horizon V2: 171 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; fmt, clippy `-D warnings`, and release build passed
+  - Fresh generated sample app: compile PASS; 1 lib test + action_contracts + work_module_contracts passed
+  - `make -C zero-core -j2 all`: PASS
+  - `make -C zero-core -j2 test-portable`: PASS
+- **Verdict:** PASS for the in-memory ZH-022–ZH-025 / V2-018–V2-021 slice on this host, including Host OS invocation, two-app isolation, grant revocation, cancellation, module upgrade/rollback, and fail-closed Zero-native denial without Host OS fallback.
+- **Does not prove:** CP167 integration, live Zero-native measured execution, canonical Auth/SSDB durability, isolated third-party module execution, or release readiness.
+
+## ZH-T074 — Durable Host OS runtime, authenticated UDS IPC, isolated Work Modules, signed Auth, dual-mode conformance (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0. Branch `cursor/zh-finish-runtime-durability-ipc-d46f`, built on PR #17 HEAD `12c0318372f143719d4f80053f4b78d527a7e695`. Engineering commit `b2caceb595481f16615fd34539eac2f8d5024598`.
+- **Method:**
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `cargo test --locked --offline --all-targets --all-features` for `zero-workload` and `mini-horizon`
+  - Fresh Rust sample: `python3 tools/create_client_app.py --name "Sample App" --slug sample-app --publisher example.publisher --runtime rust --sdk-path "$(pwd)" --output /tmp/zh-sample-rust` then `cargo test --locked --offline` and `cargo clippy --locked --offline --all-targets -- -D warnings`
+  - Fresh Python sample: `python3 tools/create_client_app.py --name "Sample App" --slug sample-app --publisher example.publisher --runtime python --output /tmp/zh-sample-python` then compileall + unittest
+  - Live UDS: start `mini-horizon-runtime --fixture-setup` and run both generated apps with `MINI_HORIZON_SOCKET`, `MINI_HORIZON_APP_SEED` and `MINI_HORIZON_TENANT`
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable` (first attempt BLOCKED: missing `cpio`; after installing `cpio`, rerun)
+- **Observed:**
+  - `sh ci/check.sh`: PASS
+  - Zero Workload: 27 Rust tests passed, 0 failed
+  - Mini Horizon V2: 185 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests; fmt, clippy `-D warnings`, and release build passed
+  - Fresh generated Rust sample app: compile PASS; 1 lib test + action_contracts + work_module_contracts passed; clippy `-D warnings` PASS; live UDS handshake PASS
+  - Fresh generated Python sample app: compileall PASS; 8 config tests PASS; live UDS handshake PASS
+  - `make -C zero-core -j2 all`: PASS
+  - `make -C zero-core -j2 test-portable`: PASS after `cpio` was installed. The first run failed with `BLOCKED T-104: missing cpio`.
+- **Verdict:** PASS for the local Host OS durable runtime, authenticated UDS IPC, isolated Work Module subprocess execution, local Ed25519 Auth embedding, restart/tamper/rollback denial, two-app isolation, live module upgrade/rollback, grant revocation, and fail-closed Zero-native denial without Host OS fallback.
+- **Does not prove:** CP167 integration (`0fba671` remains unavailable), live Zero-native kernel `APP_SPAWN` execution, canonical SSDB GRID service custody, production host qualification, Terminal V4 pilot, or release readiness.
+
+## ZH-T075 — CP167 source reconciliation and local Zero-native APP_SPAWN/APP_QUERY/APP_STOP wiring (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0. Branch `cursor/zh-cp167-zero-native-dispatch-2e8b`, built on PR #18 HEAD `cf5131687a33544b5b07bb35440c398f64a1646b`. CP167 import `c579f0b8a1842f7c38dbdefb58b0436822920194`. Engineering commit `18f7ee7d4ce3bfa990d3de055164a27dfa1d90a4`.
+- **Method:**
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable`
+  - `make -C zero-core test-supervisor-dispatch-protocol test-supervisor-lease-handshake`
+  - `make -C integration/zero-process-lifecycle test CC=gcc`
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `cargo test --locked --offline --all-targets --all-features` for `zero-workload` and `mini-horizon`
+- **Observed:**
+  - `make -C zero-core -j2 all`: PASS
+  - `make -C zero-core -j2 test-portable`: PASS
+  - supervisor dispatch protocol: PASS
+  - supervisor lease handshake: PASS
+  - lifecycle suite: PASS, with positive FS-verity fixture SKIPPED because none was supplied
+  - kernel-admission RPC suite: PASS, including owner-thread SIGTERM
+  - `sh ci/check.sh`: PASS
+  - Zero Workload: 32 Rust tests passed, 0 failed
+  - Mini Horizon V2: 188 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; 2 Python IPC tests
+- **Verdict:** PASS for local CP167 source reconciliation, C protocol/lifecycle tests, CP167 Unix-socket `APP_SPAWN` → `APP_QUERY` → `APP_STOP` plus retryable cleanup, and Mini Horizon Zero-native fail-closed/success harness paths.
+- **Does not prove:** live Zero OS QEMU/hardware boot on the 21C OS image, recovery of the 16 omitted `.gz` serial logs, canonical SSDB GRID custody, Terminal V4 pilot, or release readiness. The omitted logs remain intact on `era`.
+

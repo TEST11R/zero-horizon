@@ -86,6 +86,32 @@ int arcum_apparmor_load(const char *profile_path) {
     return -1;
 }
 
+int arcum_apparmor_current_is_enforcing(const char *profile_name) {
+    char current[512];
+    int fd;
+    ssize_t n;
+
+    if (!profile_name || !*profile_name) {
+        errno = EINVAL;
+        return -1;
+    }
+    fd = open("/proc/self/attr/current", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    do { n = read(fd, current, sizeof current - 1u); }
+    while (n < 0 && errno == EINTR);
+    {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+    }
+    if (n <= 0) {
+        if (n == 0) errno = EPROTO;
+        return -1;
+    }
+    current[n] = '\0';
+    return arcum_apparmor_label_enforcing(current, (size_t)n, profile_name);
+}
+
 int arcum_apparmor_apply(const char *profile_name) {
     if (!profile_name) {
         profile_name = "arcum-broker";

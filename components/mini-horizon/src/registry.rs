@@ -295,6 +295,104 @@ impl Catalogues {
         })
     }
 
+    pub fn export_clients(&self) -> Vec<(TenantId, Record<ClientDescriptor>)> {
+        self.clients
+            .iter()
+            .map(|((tenant, _), record)| (tenant.clone(), record.clone()))
+            .collect()
+    }
+
+    pub fn export_capabilities(&self) -> Vec<(TenantId, Record<CapabilityDescriptor>)> {
+        self.capabilities
+            .iter()
+            .map(|((tenant, _), record)| (tenant.clone(), record.clone()))
+            .collect()
+    }
+
+    pub fn export_providers(&self) -> Vec<(TenantId, Record<ProviderDescriptor>)> {
+        self.providers
+            .iter()
+            .map(|((tenant, _), record)| (tenant.clone(), record.clone()))
+            .collect()
+    }
+
+    /// Restore catalogues with exact CAS revisions. Duplicate or over-limit
+    /// snapshots fail closed and leave the previous catalogues untouched.
+    pub fn restore(
+        &mut self,
+        clients: Vec<(TenantId, Record<ClientDescriptor>)>,
+        capabilities: Vec<(TenantId, Record<CapabilityDescriptor>)>,
+        providers: Vec<(TenantId, Record<ProviderDescriptor>)>,
+    ) -> Result<(), RegistryError> {
+        let mut restored = Self::default();
+        for (tenant, record) in clients {
+            restored.insert_client_at(&tenant, record.descriptor, record.revision)?;
+        }
+        for (tenant, record) in capabilities {
+            if record.descriptor.dependencies.len() > 32 {
+                return Err(RegistryError::LimitReached);
+            }
+            let capability_id = record.descriptor.id.clone();
+            register(
+                &mut restored.capabilities,
+                &mut restored.capability_counts,
+                &tenant,
+                capability_id.clone(),
+                record.descriptor,
+                CAPABILITY_LIMITS,
+            )?;
+            if let Some(stored) = restored.capabilities.get_mut(&(tenant, capability_id)) {
+                stored.revision = record.revision;
+            }
+        }
+        for (tenant, record) in providers {
+            let capability = restored
+                .capabilities
+                .get(&(tenant.clone(), record.descriptor.capability.clone()))
+                .ok_or(RegistryError::Missing)?;
+            if !record
+                .descriptor
+                .supports
+                .supports(capability.descriptor.contract_version)
+            {
+                return Err(RegistryError::IncompatibleContract);
+            }
+            let provider = record.descriptor.id.clone();
+            let scope = (tenant.clone(), record.descriptor.capability.clone());
+            if restored
+                .providers
+                .contains_key(&(tenant.clone(), provider.clone()))
+            {
+                return Err(RegistryError::Duplicate);
+            }
+            if restored
+                .providers_by_capability
+                .get(&scope)
+                .is_some_and(|ids| ids.len() >= MAX_PROVIDERS_PER_CAPABILITY)
+            {
+                return Err(RegistryError::LimitReached);
+            }
+            register(
+                &mut restored.providers,
+                &mut restored.provider_counts,
+                &tenant,
+                provider.clone(),
+                record.descriptor,
+                PROVIDER_LIMITS,
+            )?;
+            if let Some(stored) = restored.providers.get_mut(&(tenant, provider.clone())) {
+                stored.revision = record.revision;
+            }
+            restored
+                .providers_by_capability
+                .entry(scope)
+                .or_default()
+                .insert(provider);
+        }
+        *self = restored;
+        Ok(())
+    }
+
     pub fn providers_for<'a>(
         &'a self,
         tenant: &'a TenantId,

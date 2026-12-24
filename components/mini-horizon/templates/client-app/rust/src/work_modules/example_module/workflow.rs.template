@@ -1,0 +1,6 @@
+//! Bounded example workflow. Mini Horizon resolves this graph; it does not run
+//! untrusted module code inside the registry or Zero's cryptographic broker.
+
+pub fn steps() -> [&'static str; 1] {
+    ["run"]
+}

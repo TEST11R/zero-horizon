@@ -1,0 +1,19 @@
+# App-owned action declarations. Registration is not publication, enablement,
+# or authorization. Cross-app sharing requires a publisher-authenticated publish.
+format = "mini-horizon-action-catalog/v1"
+
+[owner]
+app = {{APP_ID_JSON}}
+publisher = {{PUBLISHER_ID_JSON}}
+
+[[actions]]
+id = "example.action"
+version = {{APP_VERSION_JSON}}
+effect = "idempotent"
+resource = "app.resource"
+operations = ["invoke"]
+capability = "arcum.host.arithmetic"
+module = "example.module"
+handler = "example_action"
+description = "Invoke the example app action through Mini Horizon V2."
+mcp_exposed = true

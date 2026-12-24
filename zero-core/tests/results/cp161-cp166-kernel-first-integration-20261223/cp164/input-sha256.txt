@@ -1,0 +1,15 @@
+c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  /tmp/cp159-vmlinuz-7.0.0-1017-oracle
+2288e6f29c4c6547b00b9cc3e0318c10eb2d188a1f5d35f316dbe4b574dcc636  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/arcum-measured-exec-guest
+9a9467afe9c25290344023231a274628083813e9e2cea37e06c1bfdde3a5998f  /data/gpt-zero/zero-horizon-cp087/zero-core/bin/exec-verity-target
+7fa75fa53bfe228eebfd57b24494311c2739d5566a2b155afe1af4a5012e4a0f  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-1/verity.ext4
+dc8916eae3c6ff7c93c29dc70b49a5e47ed2d3b11a1fc79710c497b45c075abd  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-1/initramfs.cpio.gz
+940d7a76905d0325462e42f8f5f3d0c1cdc93edf2ccacbcf4cc0c850c692ed94  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-1/serial.log
+3bdb44148bf373b80aaa5eb5616abcc6e572df0f11d64ce775f661fe80f2b73b  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-1/serial.log.gz
+4411fcae4e6342f3713741f1bc3ae450d857ebeb63fa45c225ed707167312d60  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-2/verity.ext4
+9b905537f187e7b5f9a43cd36c2f7658abd81e94eb2015c2b800ea0e9500b62c  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-2/initramfs.cpio.gz
+9daec37a5dd10b108c1121aee1bd2707a2ec2331e93e0e283dddc60e5ad6a469  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-2/serial.log
+7d06dc7668b9e7824b59db884245e60f12c23b4e5b585834e4d7fb3894ec1525  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-2/serial.log.gz
+dad59cc87969020d0c0e415947ec61a5cfd47ef66b77a9fb2a71ce04f28fbba8  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-3/verity.ext4
+34c45e187b2e0e35b27cad261bb4c29b237b366b077bf36c0194e51059abce44  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-3/initramfs.cpio.gz
+4b893dea3170a2c16eae3777688cbd0b074350944c1511ac9bb585595193b782  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-3/serial.log
+8405c9e8c1f8cce9544de0b74850fc65da9c2859d85ae05b31fdff5ae1255268  /tmp/cp164-measured-exec-owner-lookup-guardian-20261223-final/run-3/serial.log.gz

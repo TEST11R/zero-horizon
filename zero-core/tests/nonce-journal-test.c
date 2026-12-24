@@ -46,15 +46,42 @@ int main(void) {
     CHECK(arcum_nonce_journal_seen(home, b) == 0, "second nonce still fresh");
     CHECK(arcum_nonce_journal_commit(home, b) == 0, "durably commit second nonce");
     CHECK(arcum_nonce_journal_seen(home, b) == 1, "detect replayed second nonce");
+    char claim_digest[65];
+    memset(claim_digest, 'c', 64);
+    claim_digest[64] = 0;
+    CHECK(arcum_nonce_journal_claim(home, claim_digest) == 0,
+          "atomic claim accepts fresh digest");
+    CHECK(arcum_nonce_journal_claim(home, claim_digest) == 1,
+          "atomic claim rejects duplicate digest");
+    CHECK(arcum_nonce_journal_seen(home, claim_digest) == 1,
+          "atomic claim is visible to replay lookup");
     struct stat st;
-    CHECK(stat(path, &st) == 0 && st.st_size == 130 &&
-          (st.st_mode & 077) == 0, "two exact 65-byte private records");
+    CHECK(stat(path, &st) == 0 && st.st_size == 195 &&
+          (st.st_mode & 077) == 0, "three exact 65-byte private records including atomic claim");
     CHECK(arcum_nonce_journal_seen(home, upper) == -1,
           "reject uppercase digest lookup");
     CHECK(arcum_nonce_journal_commit(home, invalid) == -1,
           "reject malformed digest append");
     CHECK(arcum_nonce_journal_commit(home, "") == -1,
           "reject empty digest append");
+    CHECK(arcum_nonce_journal_seen(home, "abc") == -1,
+          "reject short digest lookup without reading beyond terminator");
+    CHECK(arcum_nonce_journal_commit(home, "abc") == -1,
+          "reject short digest append without reading beyond terminator");
+    CHECK(arcum_nonce_journal_claim(home, "abc") == -1,
+          "reject short digest claim without reading beyond terminator");
+    char digest_length_probe[68];
+    for (size_t length = 0; length <= 66u; ++length) {
+        if (length == 64u) continue;
+        memset(digest_length_probe, 'a', length);
+        digest_length_probe[length] = 0;
+        CHECK(arcum_nonce_journal_seen(home, digest_length_probe) == -1,
+              "reject every non-64-byte digest lookup length");
+        CHECK(arcum_nonce_journal_commit(home, digest_length_probe) == -1,
+              "reject every non-64-byte digest append length");
+        CHECK(arcum_nonce_journal_claim(home, digest_length_probe) == -1,
+              "reject every non-64-byte digest claim length");
+    }
 
     CHECK(change_byte(path, 64, '!') == 0, "inject malformed record terminator");
     CHECK(arcum_nonce_journal_seen(home, a) == -1,
@@ -86,14 +113,43 @@ int main(void) {
     CHECK(arcum_nonce_journal_commit(home, b) == -1,
           "reject world-readable append");
     CHECK(chmod(path, 0600) == 0, "restore private journal permissions");
+    CHECK(chmod(home, 0755) == 0, "broaden runtime directory permissions");
+    CHECK(arcum_nonce_journal_seen(home, a) == -1,
+          "reject group/world-accessible runtime directory read");
+    CHECK(arcum_nonce_journal_commit(home, b) == -1,
+          "reject group/world-accessible runtime directory append");
+    CHECK(arcum_nonce_journal_claim(home, b) == -1,
+          "reject group/world-accessible runtime directory claim");
+    CHECK(chmod(home, 0700) == 0, "restore private runtime directory");
 
-    CHECK(unlink(path) == 0, "remove original journal");
+    char dir_alias[512];
+    CHECK(snprintf(dir_alias, sizeof dir_alias, "%s/dir-alias", home) <
+          (int)sizeof dir_alias, "runtime directory alias path");
+    CHECK(symlink(home, dir_alias) == 0, "create runtime directory symlink");
+    CHECK(arcum_nonce_journal_seen(dir_alias, a) == -1,
+          "reject symlinked runtime directory read");
+    CHECK(arcum_nonce_journal_commit(dir_alias, b) == -1,
+          "reject symlinked runtime directory append");
+    CHECK(arcum_nonce_journal_claim(dir_alias, b) == -1,
+          "reject symlinked runtime directory claim");
+    CHECK(unlink(dir_alias) == 0, "remove runtime directory symlink");
+
+    CHECK(unlink(path) == 0, "remove journal before FIFO substitution");
+    CHECK(mkfifo(path, 0600) == 0, "replace journal with FIFO");
+    CHECK(arcum_nonce_journal_seen(home, a) == -1,
+          "reject FIFO journal read without blocking");
+    CHECK(arcum_nonce_journal_commit(home, a) == -1,
+          "reject FIFO journal append without blocking");
+    CHECK(arcum_nonce_journal_claim(home, a) == -1,
+          "reject FIFO journal claim without blocking");
+    CHECK(unlink(path) == 0, "remove FIFO journal fixture");
     fd = open(external, O_CREAT | O_EXCL | O_WRONLY, 0600);
     CHECK(fd >= 0 && write(fd, "safe", 4) == 4 && close(fd) == 0,
           "create external fixture");
     CHECK(symlink(external, path) == 0, "replace journal with symlink");
     CHECK(arcum_nonce_journal_seen(home, a) == -1, "refuse symlink read");
     CHECK(arcum_nonce_journal_commit(home, a) == -1, "refuse symlink write");
+    CHECK(arcum_nonce_journal_claim(home, a) == -1, "refuse symlink claim");
     char bytes[4];
     fd = open(external, O_RDONLY);
     CHECK(fd >= 0 && read(fd, bytes, sizeof bytes) == 4 &&

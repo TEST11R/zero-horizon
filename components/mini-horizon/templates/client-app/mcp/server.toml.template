@@ -1,0 +1,13 @@
+# Native Mini Horizon V2 MCP server binding for this application.
+# Toggle [mcp].enabled in app.manifest.toml (or globally via 'zero-horizon mcp enable|disable').
+format = "mini-horizon-mcp-server/v1"
+
+[mcp]
+enabled = true
+app_id = {{APP_ID_JSON}}
+publisher = {{PUBLISHER_ID_JSON}}
+transport = "stdio" # stdio | http
+http_bind = "127.0.0.1:18890"
+runtime_socket = "/run/zero-horizon/mini-horizon.sock"
+command = "mini-horizon-mcp"
+args = ["--app", {{APP_ID_JSON}}, "--publisher", {{PUBLISHER_ID_JSON}}]

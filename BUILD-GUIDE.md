@@ -7,14 +7,16 @@
 
 This guide separates the buildable code that exists today from planned Zero Workload integration. It does not claim that both operating modes, a standalone Zero Workload daemon, or a production deployment are already implemented.
 
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.** The 2026-12-24 Zero Workload crate notes below describe implemented source and tests, not a release.
+
 ## 1. Product and source layout
 
 Zero Horizon is one platform with two operating modes:
 
 | Component | Responsibility | Source location / present state |
 |---|---|---|
-| **Mini Horizon V2** | App, Action and Work Module registries (planned), capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. Only client/capability/provider catalogues and early template helpers are currently in source. |
-| **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | Logical component boundary in the current plan. Do not assume a separate crate, daemon or build target exists yet. |
+| **Mini Horizon V2** | App, Action and Work Module registries, capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. In-memory Action and Work Module registries, template scaffolding and the Host OS invocation path are in source. Durable Auth/SSDB governance remains open. |
+| **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | `components/zero-workload/`; library crate, not a daemon. Mini Horizon V2 depends on it by path. |
 | **Zero Security Core** | Privileged security authority: policy, measured admission, key custody, sealing, revocation and protected lifecycle | Imported C source under `zero-core/`; builds through its Makefile |
 
 The two planned execution backends belong to Zero Workload:
@@ -86,6 +88,7 @@ cd components/mini-horizon
 
 # One-time dependency fetch; requires access to the configured package registry.
 cargo fetch --locked
+cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml
 
 # Formatting, strict Clippy, full locked/offline Rust tests,
 # Python template tests, SSDB restart-evidence verifier tests,
@@ -96,12 +99,13 @@ sh ci/check.sh
 The script performs these checks in order:
 
 1. exact Rust/Cargo 1.85.0 toolchain check;
-2. `cargo fmt --all -- --check`;
-3. `cargo clippy --locked --offline --all-targets --all-features -- -D warnings`;
-4. `cargo test --locked --offline --all-targets --all-features`;
-5. client-app template/generator tests;
-6. SSDB restart-evidence verifier tests;
-7. `cargo build --locked --offline --release`.
+2. Zero Workload fmt, clippy, tests and release build;
+3. `cargo fmt --all -- --check`;
+4. `cargo clippy --locked --offline --all-targets --all-features -- -D warnings`;
+5. `cargo test --locked --offline --all-targets --all-features`;
+6. client-app template/generator tests;
+7. SSDB restart-evidence verifier tests;
+8. `cargo build --locked --offline --release`.
 
 Optional Linux reproducibility check:
 
@@ -164,7 +168,7 @@ This runner also builds the required guest tools, creates a disposable ext4 fs-v
 
 ## 7. Zero Workload build status
 
-Zero Workload is the planned, mode-neutral execution/lifecycle boundary between Mini Horizon V2 and the execution backend. The current repository plan assigns it:
+Zero Workload is the mode-neutral execution/lifecycle boundary between Mini Horizon V2 and the execution backend. The current source assigns it:
 
 - common typed spawn/query/stop semantics and receipts;
 - task/process identity and generation handling;
@@ -176,21 +180,32 @@ At the time this guide was added:
 
 - Mini Horizon V2 has a source tree and a documented Rust build/check path.
 - Zero Security Core has a source tree and a documented Makefile build/test path.
-- The separate Zero Workload abstraction/backend integration is not yet represented as a verified standalone crate/daemon/build target in this repository.
-- CP167 (`0fba671`) is an owner-supplied external source handoff. Its branch/commit/evidence must be recovered, pinned, inspected and verified before calling the Zero-native backend integrated.
-- Host OS mode still needs its own implementation, capability detection, least-privilege execution and mode-specific conformance tests.
+- Zero Workload now exists as the library crate `components/zero-workload/`. It is not a daemon.
+- `components/mini-horizon/ci/check.sh` checks Zero Workload and Mini Horizon V2 together.
+- CP167 (`0fba671`) remains an owner-supplied external source handoff. Until that commit and its evidence are recovered, the Zero-native backend stays fail-closed.
+- Host OS mode is implemented as a host-managed backend. It does not claim Zero-protected guarantees.
 
-Do not invent commands such as `cargo build -p zero-workload` or `make zero-workload` until those targets actually exist.
+Zero Workload check commands, from the repository root:
+
+```bash
+cd components/zero-workload
+cargo fetch --locked
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+cargo test --locked --offline --all-targets --all-features
+cargo build --locked --offline --release
+```
 
 ## 8. Recommended full-repository verification sequence
 
 Run from the repository root, and record each result independently:
 
 ```bash
-# 1. Mini Horizon V2
+# 1. Mini Horizon V2 and Zero Workload
 (
   cd components/mini-horizon
   cargo fetch --locked
+  cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml
   sh ci/check.sh
 )
 
@@ -225,16 +240,17 @@ Append actual test attempts to `checkpoints/TRYOUTS.md`. Update `checkpoints/LAT
 
 The App Template exists because every application must join the same Zero Horizon platform contracts. A generated app is expected to declare its stable identity, exported actions, owned/consumed Work Modules and required capabilities, then use the Mini Horizon SDK to register descriptors and invoke authorized work. Product-specific domain code remains app-owned; reusable Work Modules and providers are shared through platform registries.
 
-Current source inspection shows:
+Current source includes:
 
-- components/mini-horizon/src/registry.rs has client, capability and provider catalogues only.
-- The generated app.manifest.toml has app metadata and required/optional capability declarations.
-- The Rust template exposes capability planning and exact operation binding helpers.
-- There is no distinct Action Registry, Work Module Registry, action/module schema, registration SDK or generated action/module source structure.
+- `components/mini-horizon/src/registry.rs` client, capability and provider catalogues.
+- Distinct in-memory Action Registry (`src/action_registry.rs`) and Work Module Registry (`src/work_module_registry.rs`).
+- Generated `actions/action-catalog.toml`, `work-modules/module-catalog.toml`, action/module source stubs and contract tests.
+- SDK helpers to register/inspect descriptors, invoke with an idempotency key, observe scoped task results and request cancellation.
+- An invocation path through capability/provider binding, grant re-check and Zero Workload Host OS execution. Zero-native mode remains fail-closed.
 
-These are **planned implementation work**, not build targets today. Do not invent registry build commands or report registry tests passing until the source modules and tests exist.
+These registries are covered by the Mini Horizon check script. They are in-memory catalogues, not durable production governance. Canonical Auth, SSDB persistence and live Zero-native dispatch remain open.
 
-Use [the Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) for the data model, invocation chain, proposed template output and acceptance criteria. The next Mini Horizon slices are: freeze descriptors; implement separate registries; extend the generator/SDK; close the action/module-to-Zero-Workload path.
+Use [the Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) for the data model, invocation chain, template output and remaining acceptance criteria.
 
 ## 11. Build safety rules
 

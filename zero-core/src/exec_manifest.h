@@ -53,5 +53,17 @@ int arcum_exec_manifest_enroll(const char *manifest_path,
                                arcum_exec_manifest_enroll_fn enroll,
                                void *context,
                                size_t *registered_count);
+/* As above, but also returns a sealed memfd containing the exact signed
+ * document bytes consumed by this successful verification/enrollment pass.
+ * Caller owns the returned descriptor. */
+int arcum_exec_manifest_enroll_snapshot(
+                               const char *manifest_path,
+                               const uint8_t owner_ed25519_pub[32],
+                               arcum_exec_manifest_enroll_fn enroll,
+                               void *context,
+                               int *sealed_document_fd,
+                               size_t *sealed_document_size,
+                               struct arcum_exec_manifest *verified_manifest,
+                               size_t *registered_count);
 
 #endif
