@@ -14,7 +14,7 @@ pub const MAX_ARG_LEN: usize = 4096;
 pub const MAX_ENV_VARS: usize = 32;
 pub const MAX_ENV_KEY_LEN: usize = 128;
 pub const MAX_ENV_VALUE_LEN: usize = 4096;
-pub const MAX_DEADLINE: Duration = Duration::from_secs(60);
+pub const MAX_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Explicit operating mode. There is no implicit default at spawn time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,10 +91,10 @@ pub struct ResourceCeilings {
 impl Default for ResourceCeilings {
     fn default() -> Self {
         Self {
-            cpu_seconds: 5,
+            cpu_seconds: 130,
             memory_bytes: 256 * 1024 * 1024,
             open_files: 64,
-            processes: 16,
+            processes: 512,
         }
     }
 }

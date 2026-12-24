@@ -1,0 +1,548 @@
+//! Idempotent local provisioning for a fresh Zero Horizon VPS.
+
+use arcum_domain::{
+    administration::{Action, Grant as AdminGrant, Module},
+    common_authority::{Issuer, Target},
+    enrollment::InstallClaim,
+    execution_authority::{Capability, Mode},
+    inventory::ResourceType,
+    typed_read::{OperationKind, ReadTool},
+};
+use arcum_store::{
+    commercial::initialize_empty_lab_rack,
+    mapper::{Protection, Purpose, RackIdentity, RackRoute, ScopeKey, Visibility},
+    route_registry::RouteRegistry,
+    ship_authority::{
+        access::{GrantManager, GrantRequest, ShipAccessStore},
+        bootstrap::{initialize_empty_ship_lab, Bootstrap},
+        enrollment::ShipEnrollmentStore,
+        operating_policy::ShipPolicyStore,
+        runtime_registry::{RegistryGrant, RuntimeBinding, ShipRuntimeRegistry},
+        ShipAuthorityReader,
+    },
+};
+use ed25519_dalek::{Signer, SigningKey};
+use libssdb::client::{Endpoint, provision_local};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostIds {
+    pub ship: Uuid,
+    pub master: Uuid,
+    pub membership: Uuid,
+    pub visibility_grant: Uuid,
+    pub reason: Uuid,
+    pub resource: Uuid,
+    pub resource_revision: u64,
+    pub connector: Uuid,
+    pub generation: u64,
+    pub issuer: Uuid,
+    pub files_read_tool: Uuid,
+    pub files_write_tool: Uuid,
+    pub terminal_tool: Uuid,
+    pub files_read_grant: Uuid,
+    pub files_write_grant: Uuid,
+    pub terminal_grant: Uuid,
+    pub platform: Uuid,
+    pub operator: Uuid,
+    pub admin_grant: Uuid,
+}
+
+#[derive(Clone)]
+pub struct HostKeys {
+    pub device: SigningKey,
+    pub issuer: SigningKey,
+    pub dispatch: SigningKey,
+    pub admin: SigningKey,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
+
+fn chmod_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        chmod_dir(parent)?;
+    }
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+fn ensure_observation_master(path: &Path, master: Uuid) -> Result<(), String> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if value.get("observation_master").and_then(|v| v.as_str()) == Some(&master.to_string()) {
+        return Ok(());
+    }
+    value["observation_master"] = serde_json::json!(master);
+    write_private(path, value.to_string().as_bytes()).map_err(|e| e.to_string())
+}
+
+fn load_or_create_key(path: &Path) -> std::io::Result<SigningKey> {
+    if path.exists() {
+        let raw = fs::read(path)?;
+        if raw.len() != 32 {
+            return Err(std::io::Error::other("invalid key length"));
+        }
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&raw);
+        return Ok(SigningKey::from_bytes(&seed));
+    }
+    let key = arcum_domain::generate_connector_key();
+    write_private(path, &key.to_bytes())?;
+    Ok(key)
+}
+
+fn route_for(connection: &Path, tenant: Uuid, purpose: Purpose) -> Result<RackRoute, String> {
+    let endpoint = Endpoint::read(connection).map_err(|e| e.to_string())?;
+    Ok(RackRoute {
+        scope: ScopeKey {
+            tenant,
+            purpose,
+            policy_revision: 1,
+        },
+        visibility: Visibility::Private,
+        protection: Protection::Protected,
+        identity: RackIdentity::from_endpoint(&endpoint),
+    })
+}
+
+fn issue_session(path: &Path, user: Uuid, ship: Uuid, token_path: &Path) -> Result<String, String> {
+    let mut raw = [0u8; 32];
+    getrandom(&mut raw)?;
+    if raw == [0; 32] {
+        raw[0] = 1;
+    }
+    let token = hex::encode(raw);
+    write_private(token_path, format!("{token}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let hash = Sha256::digest(raw);
+    let sessions = serde_json::json!({
+        "sessions": [{
+            "user": user,
+            "ship": ship,
+            "hash": hash.to_vec(),
+            "expires": now() + 30 * 86400,
+            "active": true
+        }]
+    });
+    write_private(path, sessions.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+fn issue_admin_session(
+    path: &Path,
+    operator: Uuid,
+    grant: Uuid,
+    token_path: &Path,
+) -> Result<String, String> {
+    let mut raw = [0u8; 32];
+    getrandom(&mut raw)?;
+    if raw == [0; 32] {
+        raw[0] = 1;
+    }
+    let token = hex::encode(raw);
+    write_private(token_path, format!("{token}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let hash = Sha256::digest(raw);
+    let sessions = serde_json::json!({
+        "sessions": [{
+            "operator": operator,
+            "hash": hash.to_vec(),
+            "expires": now() + 30 * 86400,
+            "active": true,
+            "grants": [grant]
+        }]
+    });
+    write_private(path, sessions.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    Ok(token)
+}
+
+fn getrandom(buf: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .map_err(|e| e.to_string())
+}
+
+pub fn catalog(ids: &HostIds, keys: &HostKeys) -> serde_json::Value {
+    let server = ResourceType {
+        id: "server".into(),
+        version: 1,
+    };
+    let adapter = Uuid::from_u128(0x1111_1111_1111_4111_8111_1111_1111_1111);
+    serde_json::json!({
+        "types": [server],
+        "relations": [],
+        "tools": [
+            ReadTool { id: ids.files_read_tool, resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::DirectoryList, active: true },
+            ReadTool { id: Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2221), resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::FileRead, active: true },
+            ReadTool { id: Uuid::from_u128(0x2222_2222_2222_4222_8222_2222_2222_2222), resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::FileStat, active: true },
+            ReadTool { id: ids.files_write_tool, resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::FileCreate, active: true },
+            ReadTool { id: Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3331), resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::DirectoryCreate, active: true },
+            ReadTool { id: Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3332), resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::FileMove, active: true },
+            ReadTool { id: Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3333), resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::FileReplace, active: true },
+            ReadTool { id: Uuid::from_u128(0x3333_3333_3333_4333_8333_3333_3333_3334), resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::FileRemove, active: true },
+            ReadTool { id: ids.terminal_tool, resource_type: server.clone(), version: 1, adapter, adapter_version: 1, kind: OperationKind::TerminalOpen, active: true },
+            ReadTool { id: Uuid::from_u128(0x4444_4444_4444_4444_8444_4444_4444_4444), resource_type: server, version: 1, adapter, adapter_version: 1, kind: OperationKind::HostFacts, active: true },
+        ],
+        "issuers": [Issuer {
+            id: ids.issuer,
+            ship: ids.ship,
+            generation: 1,
+            public_key: keys.issuer.verifying_key().to_bytes(),
+            expires: now() + 30 * 86400,
+            active: true,
+        }],
+    })
+}
+
+pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind: &str, admin_bind: &str) -> Result<HostIds, String> {
+    chmod_dir(state).map_err(|e| e.to_string())?;
+    let ids_path = state.join("ids.json");
+    if ids_path.exists() && state.join("bridge.json").exists() {
+        let ids: HostIds = serde_json::from_slice(&fs::read(&ids_path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        ensure_observation_master(&state.join("bridge.json"), ids.master)?;
+        return Ok(ids);
+    }
+
+    let keys = HostKeys {
+        device: load_or_create_key(&state.join("device.seed")).map_err(|e| e.to_string())?,
+        issuer: load_or_create_key(&state.join("issuer.seed")).map_err(|e| e.to_string())?,
+        dispatch: load_or_create_key(&state.join("dispatch.seed")).map_err(|e| e.to_string())?,
+        admin: load_or_create_key(&state.join("admin.seed")).map_err(|e| e.to_string())?,
+    };
+
+    let mut ids = HostIds {
+        ship: Uuid::new_v4(),
+        master: Uuid::new_v4(),
+        membership: Uuid::new_v4(),
+        visibility_grant: Uuid::new_v4(),
+        reason: Uuid::new_v4(),
+        resource: Uuid::nil(),
+        resource_revision: 1,
+        connector: Uuid::nil(),
+        generation: 0,
+        issuer: Uuid::new_v4(),
+        files_read_tool: Uuid::new_v4(),
+        files_write_tool: Uuid::new_v4(),
+        terminal_tool: Uuid::new_v4(),
+        files_read_grant: Uuid::new_v4(),
+        files_write_grant: Uuid::new_v4(),
+        terminal_grant: Uuid::new_v4(),
+        platform: Uuid::new_v4(),
+        operator: Uuid::new_v4(),
+        admin_grant: Uuid::new_v4(),
+    };
+
+    let ship_conn = provision_local(
+        &state.join("db-ship"),
+        "ship",
+        &[("ship-memberships", 6)],
+    )
+    .map_err(|e| e.to_string())?;
+    let commercial_conn = provision_local(
+        &state.join("db-commercial"),
+        "commercial",
+        &[("commercial-v1", 6)],
+    )
+    .map_err(|e| e.to_string())?;
+    let admin_conn = provision_local(
+        &state.join("db-admin"),
+        "admin",
+        &[("commercial-v1", 6)],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let ship_route = route_for(&ship_conn, ids.ship, Purpose::TenantAuthority)?;
+    let registry = RouteRegistry::validate(vec![ship_route]).map_err(|e| format!("{e:?}"))?;
+    initialize_empty_ship_lab(
+        &registry,
+        ship_route.scope,
+        &ship_conn,
+        Bootstrap {
+            master: ids.master,
+            membership: ids.membership,
+            visibility_grant: ids.visibility_grant,
+            reason: ids.reason,
+            now: now(),
+            visibility_expires: now() + 30 * 86400,
+        },
+        true,
+    )
+    .map_err(|e| format!("ship bootstrap: {e:?}"))?;
+
+    let commercial_route = route_for(&commercial_conn, ids.ship, Purpose::ShipCommercial)?;
+    let commercial_registry =
+        RouteRegistry::validate_commercial_lab(vec![commercial_route]).map_err(|e| format!("{e:?}"))?;
+    initialize_empty_lab_rack(&commercial_registry, commercial_route.scope, &commercial_conn, true)
+        .map_err(|e| format!("commercial bootstrap: {e:?}"))?;
+
+    let ctx = ShipAuthorityReader::open(&registry, ship_route.scope, &ship_conn)
+        .map_err(|e| format!("{e:?}"))?
+        .memberships(ship_route.scope)
+        .map_err(|e| format!("{e:?}"))?
+        .select(ids.master)
+        .map_err(|_| "master membership missing".to_string())?;
+
+    let policy = ShipPolicyStore::open(&registry, ship_route.scope, &ship_conn)
+        .map_err(|e| format!("{e:?}"))?;
+    let fence = policy.load(&ctx).map_err(|e| format!("{e:?}"))?.1;
+    let ready = policy
+        .set_mode(&ctx, fence, Uuid::new_v4(), Mode::Ready, Uuid::new_v4(), true, now())
+        .map_err(|e| format!("ready mode: {e:?}"))?;
+    let mut live_route = ship_route;
+    live_route.scope = ready.scope;
+    let live_registry = RouteRegistry::validate(vec![live_route]).map_err(|e| format!("{e:?}"))?;
+    let ctx = ShipAuthorityReader::open(&live_registry, live_route.scope, &ship_conn)
+        .map_err(|e| format!("{e:?}"))?
+        .memberships(live_route.scope)
+        .map_err(|e| format!("{e:?}"))?
+        .select(ids.master)
+        .map_err(|_| "master membership missing after READY".to_string())?;
+
+    let enrollment = ShipEnrollmentStore::open(&live_registry, live_route.scope, &ship_conn)
+        .map_err(|e| format!("{e:?}"))?;
+    let token = enrollment
+        .issue_install(&ctx, None, true, true, now() + 30 * 86400, now())
+        .map_err(|e| format!("install token: {e:?}"))?;
+    let mut claim = InstallClaim {
+        token,
+        name: "zero-horizon-local".into(),
+        existing_resource: None,
+        request: Uuid::new_v4(),
+        generation_id: Uuid::new_v4(),
+        connector: Uuid::new_v4(),
+        public_key: keys.device.verifying_key().to_bytes(),
+        signature: Vec::new(),
+    };
+    claim.signature = arcum_domain::sign_connector(
+        &keys.device,
+        &claim.signing_bytes().ok_or("claim signing bytes")?,
+    )
+    .to_vec();
+    let receipt = enrollment
+        .redeem_install(claim, now())
+        .map_err(|e| format!("redeem install: {e:?}"))?;
+    ids.resource = receipt.resource;
+    ids.connector = receipt.receipt.connector;
+    ids.generation = receipt.receipt.generation;
+
+    let runtime = ShipRuntimeRegistry::open(&live_registry, live_route.scope, &ship_conn)
+        .map_err(|e| format!("{e:?}"))?;
+    let catalog_value = catalog(&ids, &keys);
+    let types: Vec<ResourceType> = serde_json::from_value(catalog_value["types"].clone()).unwrap();
+    let tools: Vec<ReadTool> = serde_json::from_value(catalog_value["tools"].clone()).unwrap();
+    let issuers: Vec<Issuer> = serde_json::from_value(catalog_value["issuers"].clone()).unwrap();
+    let type_set = types.iter().cloned().collect();
+    let relations = Default::default();
+    let cat = arcum_store::ship_authority::runtime_registry::Catalog {
+        types: &type_set,
+        relations: &relations,
+        tools: &tools,
+        issuers: &issuers,
+    };
+    let (inventory, fence) = runtime
+        .inventory_snapshot(&ctx, &cat)
+        .map_err(|e| format!("{e:?}"))?;
+    let resource = inventory
+        .into_iter()
+        .find(|r| r.record.id == ids.resource)
+        .ok_or("enrolled resource missing")?
+        .record;
+    ids.resource_revision = resource.revision;
+    let host_identity = [0x5a; 32];
+    let registry_grant = RegistryGrant {
+        id: Uuid::new_v4(),
+        ship: ids.ship,
+        membership: ctx.membership_id(),
+        membership_revision: ctx.membership_revision(),
+        policy_revision: ctx.policy_revision(),
+        resource: Some(ids.resource),
+        revision: 1,
+        expires: now() + 30 * 86400,
+        active: true,
+    };
+    runtime
+        .put_binding(
+            &ctx,
+            fence,
+            &registry_grant,
+            &cat,
+            Uuid::new_v4(),
+            RuntimeBinding {
+                id: Uuid::new_v4(),
+                ship: ids.ship,
+                resource: ids.resource,
+                revision: 1,
+                resource_revision: resource.revision,
+                connector: ids.connector,
+                generation: ids.generation,
+                host_identity,
+                issuer: issuers[0].clone(),
+                active: true,
+                policies: vec![
+                    policy_for(ids.ship, ids.resource, Capability::FilesRead, ctx.policy_revision()),
+                    policy_for(ids.ship, ids.resource, Capability::FilesWrite, ctx.policy_revision()),
+                    policy_for(ids.ship, ids.resource, Capability::TerminalOpen, ctx.policy_revision()),
+                ],
+            },
+            None,
+            now(),
+        )
+        .map_err(|e| format!("binding: {e:?}"))?;
+
+    let access = ShipAccessStore::open(&live_registry, live_route.scope, &ship_conn)
+        .map_err(|e| format!("{e:?}"))?;
+    for (grant_id, capability) in [
+        (ids.files_read_grant, Capability::FilesRead),
+        (ids.files_write_grant, Capability::FilesWrite),
+        (ids.terminal_grant, Capability::TerminalOpen),
+        (Uuid::from_u128(0x5555_5555_5555_4555_8555_5555_5555_5555), Capability::InventoryRead),
+    ] {
+        let manager = GrantManager {
+            id: Uuid::new_v4(),
+            ship: ids.ship,
+            membership: ctx.membership_id(),
+            membership_revision: ctx.membership_revision(),
+            policy_revision: ctx.policy_revision(),
+            revision: 1,
+            target: Target::Ship,
+            capabilities: vec![capability],
+            expires: now() + 30 * 86400,
+            active: true,
+        };
+        access
+            .issue_member_grant(
+                &ctx,
+                access.authority_fence(&ctx).map_err(|e| format!("{e:?}"))?,
+                &manager,
+                &[resource.clone()],
+                Uuid::new_v4(),
+                GrantRequest {
+                    id: grant_id,
+                    user: ids.master,
+                    target: Target::Resource(ids.resource),
+                    capability,
+                    expires: now() + 29 * 86400,
+                },
+                now(),
+            )
+            .map_err(|e| format!("grant {capability:?}: {e:?}"))?;
+    }
+
+    let sessions = state.join("auth/sessions.json");
+    chmod_dir(&state.join("auth")).map_err(|e| e.to_string())?;
+    issue_session(&sessions, ids.master, ids.ship, &state.join("user.token"))?;
+
+    let bridge = serde_json::json!({
+        "bind": user_bind,
+        "https_origin": user_origin,
+        "route": live_route,
+        "connection": ship_conn,
+        "sessions": sessions,
+        "types": catalog_value["types"],
+        "relations": catalog_value["relations"],
+        "tools": catalog_value["tools"],
+        "issuers": catalog_value["issuers"],
+        "observation_master": ids.master,
+    });
+    write_private(&state.join("bridge.json"), bridge.to_string().as_bytes()).map_err(|e| e.to_string())?;
+
+    let admin_route = route_for(&admin_conn, ids.platform, Purpose::Platform)?;
+    let admin_registry =
+        RouteRegistry::validate_admin_lab(vec![admin_route]).map_err(|e| format!("{e:?}"))?;
+    initialize_empty_lab_rack(&admin_registry, admin_route.scope, &admin_conn, true)
+        .map_err(|e| format!("admin bootstrap: {e:?}"))?;
+    let admin_grant = AdminGrant {
+        id: ids.admin_grant,
+        operator: ids.operator,
+        platform: ids.platform,
+        module: Module::ShipManager,
+        action: Action::Read,
+        subject: ids.ship,
+        object: ids.resource,
+        revision: 1,
+        policy_revision: 1,
+        expires: now() + 30 * 86400,
+        active: true,
+    };
+    let signature = keys.admin.sign(&admin_grant.signing_bytes()).to_bytes();
+    let admin_auth = arcum_store::commercial::administration::AdminAuthority::open(
+        &admin_registry,
+        admin_route.scope,
+        &admin_conn,
+        keys.admin.verifying_key().to_bytes(),
+    )
+    .map_err(|e| format!("admin authority: {e:?}"))?;
+    admin_auth
+        .install_grant(admin_grant, signature, now())
+        .map_err(|e| format!("admin grant: {e:?}"))?;
+    let admin_sessions = state.join("auth/admin-sessions.json");
+    issue_admin_session(
+        &admin_sessions,
+        ids.operator,
+        ids.admin_grant,
+        &state.join("admin.token"),
+    )?;
+    let admin = serde_json::json!({
+        "bind": admin_bind,
+        "https_origin": admin_origin,
+        "authority": { "route": admin_route, "connection": admin_conn },
+        "issuer": keys.admin.verifying_key().to_bytes(),
+        "sessions": admin_sessions,
+        "sources": []
+    });
+    write_private(&state.join("admin.json"), admin.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    write_private(&ids_path, serde_json::to_vec_pretty(&ids).unwrap().as_slice())
+        .map_err(|e| e.to_string())?;
+    write_private(
+        &state.join("host-identity"),
+        &[0x5a; 32],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(ids)
+}
+
+fn policy_for(
+    ship: Uuid,
+    resource: Uuid,
+    capability: Capability,
+    policy_revision: u64,
+) -> arcum_domain::common_authority::ExecutionPolicy {
+    arcum_domain::common_authority::ExecutionPolicy {
+        ship,
+        resource,
+        capability,
+        revision: 1,
+        policy_revision,
+        max_lease_seconds: 120,
+        concurrency_limit: 8,
+        maintenance_allowed: false,
+        active: true,
+    }
+}
+
+pub fn load_keys(state: &Path) -> Result<HostKeys, String> {
+    Ok(HostKeys {
+        device: load_or_create_key(&state.join("device.seed")).map_err(|e| e.to_string())?,
+        issuer: load_or_create_key(&state.join("issuer.seed")).map_err(|e| e.to_string())?,
+        dispatch: load_or_create_key(&state.join("dispatch.seed")).map_err(|e| e.to_string())?,
+        admin: load_or_create_key(&state.join("admin.seed")).map_err(|e| e.to_string())?,
+    })
+}

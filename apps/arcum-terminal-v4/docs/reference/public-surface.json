@@ -1,0 +1,761 @@
+{
+  "name": "arcum-terminal",
+  "version": "0.1.0",
+  "production": false,
+  "installer_stage_recovery": {
+    "verify_command": "bundle.py verify-stage",
+    "verify_pack_command": "bundle.py verify-bundle",
+    "scope": "inactive fresh lab prefix",
+    "starts_services": false,
+    "power_loss_qualified": false
+  },
+  "metering_candidate": {
+    "scope": "pure domain",
+    "independent_review": true,
+    "format": "meter-report/v1 and meter-review/v1",
+    "signatures": "strict Ed25519 using current pinned keys and epochs",
+    "runtime_ingest": false,
+    "posting": false
+  },
+  "ssdb_grid_rev": "c2715349e4b3fdcfb517e6e86fd7510bdac91742",
+  "contract": {
+    "minimum": 1,
+    "maximum": 2
+  },
+  "required": [
+    "READ",
+    "MUTATE",
+    "FILTER",
+    "ATOMIC_BATCH"
+  ],
+  "optional": [
+    "INTEGER_RANGE",
+    "PROJECTION_PAGE"
+  ],
+  "commands": [
+    "arcum-operations",
+    "arcum-admin",
+    "arcum-connector",
+    "arcum-connector enroll",
+    "arcum-connector exec",
+    "arcum-connector heartbeat",
+    "arcum-connector facts",
+    "arcum-connector packages",
+    "arcum-connector services",
+    "arcum-connector unit",
+    "arcum-connector pkg",
+    "arcum-connector container",
+    "arcum-connector pty",
+    "arcum-schema describe",
+    "arcum-schema invoices",
+    "arcum-mcp",
+    "arcum-connector enroll-stdin"
+  ],
+  "env": [
+    "ARCUM_SSDB_CONNECTION",
+    "ARCUM_PLATFORM_TOKEN",
+    "ARCUM_OPERATIONS_BIND",
+    "ARCUM_ADMIN_BIND",
+    "ARCUM_FILES_ROOT",
+    "ARCUM_RELEASE_PUBLIC",
+    "ARCUM_INSTALLED",
+    "ARCUM_DEMO_CREDENTIAL_FILE",
+    "ARCUM_MCP_SESSION_TOKEN",
+    "ARCUM_FILE_BROWSER_ROOT",
+    "ARCUM_FILE_BROWSER_WRITE",
+    "ARCUM_FILE_BROWSER_TRASH",
+    "ARCUM_SSDB_NATIVE_SCHEMA_READY"
+  ],
+  "routes": [
+    "/health",
+    "/v1/login",
+    "/v1/tenants",
+    "/v1/servers",
+    "/v1/servers/revoke",
+    "/v1/servers/key",
+    "/v1/users",
+    "/v1/enrollments",
+    "/v1/terminals",
+    "/v1/terminals/touch",
+    "/v1/files/read",
+    "/v1/files/write",
+    "/v1/scripts",
+    "/v1/deployments",
+    "/v1/modules",
+    "/v1/modules/uninstall",
+    "/v1/monitoring",
+    "/v1/monitoring/range",
+    "/v1/pages",
+    "/v1/fleet",
+    "/v1/fleet/approve",
+    "/v1/mcp",
+    "/v1/audit",
+    "/v1/artifacts",
+    "/v1/subscriptions",
+    "/v1/invoices",
+    "/v1/invoices/capture",
+    "/v1/invoices/void",
+    "/v1/stages",
+    "/v1/stages/restore",
+    "/v1/upgrades",
+    "/v1/upgrades/rollback",
+    "/",
+    "/demo.css",
+    "/demo.js",
+    "/v1/demo/login",
+    "/v1/session",
+    "/v1/user/audit",
+    "/v1/user/servers",
+    "/v1/user/servers/{id}/health",
+    "/v1/user/enrollment",
+    "/v1/user/file-browser/list",
+    "/v1/user/file-browser/read",
+    "/v1/user/invoices",
+    "/v1/user/session/revoke",
+    "/v1/user/servers/revoke",
+    "/v1/user/file-browser/create",
+    "/v1/user/file-browser/mkdir",
+    "/v1/user/file-browser/trash",
+    "/v1/user/file-browser/restore",
+    "/v1/user/jobs"
+  ],
+  "not_implemented": [
+    "remote PTY",
+    "package install or removal",
+    "service start or stop",
+    "container worker",
+    "oauth",
+    "payment capture",
+    "ubuntu qualification"
+  ],
+  "mcp": {
+    "transport": "stdio",
+    "protocol": "2025-11-25",
+    "tools": [
+      "list_servers",
+      "get_server_status"
+    ],
+    "read_only": true
+  },
+  "demo": {
+    "panel": "Operations",
+    "role": "TenantViewer",
+    "enabled_by_default": false
+  },
+  "user_panel": {
+    "panel": "Operations",
+    "authentication": "existing expiring tenant bearer",
+    "owner_routes": [
+      "GET /v1/user/audit",
+      "POST /v1/user/servers",
+      "GET /v1/user/servers/{id}/health",
+      "POST /v1/user/enrollment",
+      "POST /v1/user/file-browser/list",
+      "POST /v1/user/file-browser/read",
+      "GET /v1/user/invoices",
+      "POST /v1/user/servers/revoke",
+      "POST /v1/user/file-browser/create",
+      "POST /v1/user/file-browser/mkdir",
+      "POST /v1/user/file-browser/trash",
+      "POST /v1/user/file-browser/restore",
+      "GET /v1/user/jobs"
+    ],
+    "registration_capability": "inventory.read",
+    "enrollment": {
+      "scope": "new connector in the caller tenant",
+      "capability": "inventory.read",
+      "existing_server_binding": false
+    },
+    "current_session_revoke": "POST /v1/user/session/revoke; no shared demo session"
+  },
+  "inventory_telemetry": {
+    "version": 1,
+    "verifier_only": true,
+    "live_intake": false
+  },
+  "semi_switch_mapper": {
+    "checkpoint": "MAP-002",
+    "state": "additive lab library; no application cutover",
+    "enabled_target": "PRIVATE/PROTECTED tenant registration only",
+    "native_profile": "private",
+    "projections": [
+      "id",
+      "name",
+      "revoked"
+    ],
+    "unsupported_profiles_gated": true,
+    "native_read_only_credential": false,
+    "native_reference": false,
+    "application_routes_migrated": false,
+    "live_test_ubuntu": [
+      "24.04",
+      "26.04"
+    ],
+    "engine_pin_unchanged": true
+  },
+  "target_product_model": {
+    "checkpoint": "MAP-011",
+    "implemented": false,
+    "vocabulary": {
+      "tenant": "Ship",
+      "dashboard": "Bridge",
+      "primary_owner": "Master",
+      "delegated_member": "Pilot"
+    },
+    "account_to_ships": "many-to-many through versioned memberships",
+    "primary_master": "one active per Ship (target invariant)",
+    "server_groups": "Ship-owned custom groups and assignments",
+    "server_labels": "Ship-owned custom labels and assignments; no implicit authority",
+    "libssdb": "one common SDK with scoped sessions",
+    "legacy_api_unchanged": true,
+    "architecture": "docs/ARCHITECTURE.md",
+    "mapper": "docs/SEMI-SWITCH-MAPPER.md",
+    "builder_baseline": "docs/reference/architecture-baseline.json",
+    "active_continuation": "checkpoints/LATEST.md",
+    "historical_design_authoritative": false,
+    "inventory": {
+      "implemented": false,
+      "server_is_resource_type": true,
+      "extensible_adapters": true,
+      "typed_relations": true,
+      "draggable_layout": true
+    },
+    "marketplace": {
+      "implemented": false,
+      "rental_terms": [
+        "hourly",
+        "monthly"
+      ],
+      "live_paid_actions_enabled": false,
+      "provider_allocation": true,
+      "explicit_spending_authority": true
+    },
+    "domain_validators": {
+      "ship_memberships": true,
+      "typed_inventory": true,
+      "trusted_complete_snapshots_required": true,
+      "persistent": false,
+      "runtime_wired": false,
+      "tests": {
+        "ubuntu_24_04": {
+          "passed": 19,
+          "failed": 0,
+          "exit_code": 0
+        },
+        "ubuntu_26_04": {
+          "passed": 19,
+          "failed": 0,
+          "doc_test_summary": true,
+          "exit_code": 0
+        }
+      }
+    },
+    "security_preflight": {
+      "implemented": true,
+      "trusted_snapshots_required": true,
+      "explicit_action_grants": true,
+      "physical_alias_guard": true,
+      "persistent": false,
+      "runtime_wired": false,
+      "exact_execution_lease": false,
+      "paid_operations_enabled": false,
+      "transfer_enabled": false,
+      "tests": {
+        "ubuntu_24_04": {
+          "domain": 23,
+          "store": 8,
+          "native_registration": 1,
+          "exit_code": 0
+        },
+        "ubuntu_26_04": "pending at checkpoint; trailing newline difference in transferred source"
+      }
+    },
+    "native_lifecycle": {
+      "engine_revision": "c2715349e4b3fdcfb517e6e86fd7510bdac91742",
+      "engine_owned": true,
+      "critical_default": "SEALED",
+      "critical_immediate_verified_reseal": true,
+      "critical_auto_unseal": false,
+      "critical_hibernate": false,
+      "hibernate_retains_usable_secrets": false,
+      "public_wakes_private_origin": false,
+      "uncertain_closure": "QUARANTINED",
+      "recovery_requires_explicit_authority": true,
+      "ordinary_vault_access": false,
+      "terminal_critical_activation_enabled": false,
+      "terminal_rack_key_access": false,
+      "conceptual_contract": true,
+      "terminal_runtime_changed": false,
+      "intelligence_default": "CODE_ONLY",
+      "droid_core_default": "DISABLED",
+      "ai_required": false,
+      "r2d2_required": false,
+      "r2d2_integration_enabled": false,
+      "advice_can_override_denial": false
+    },
+    "mapping_reference": {
+      "document": "docs/reference/INVENTORY-MAPPING.md",
+      "registry": "docs/reference/inventory-mapping.json",
+      "version": 3,
+      "target_not_deployed": true,
+      "stable_ids": true
+    },
+    "management_model": {
+      "default_mode": "READY",
+      "policy_modes": [
+        "READY",
+        "LOCKED",
+        "MAINTENANCE"
+      ],
+      "active_is_operation_state": true,
+      "ready_grants_authority": false,
+      "mcp_independent_identity": true,
+      "mcp_per_ship_delegation": true,
+      "mcp_revalidate_each_call": true,
+      "mcp_common_grants": true,
+      "mcp_direct_database": false,
+      "mcp_raw_credentials": false,
+      "connector_preferred": true,
+      "ssh_fallback_qualified_only": true,
+      "critical_default": "SEALED",
+      "critical_activation_enabled": false,
+      "live_paid_operations_enabled": false,
+      "persistent_privileged_lease": false,
+      "runtime_wired": false
+    },
+    "marketplace_integrity_model": {
+      "provider_is_optional_ship_role": true,
+      "underlying_resource_single_owner": true,
+      "rental_transfers_ownership": false,
+      "admin_owns_all_ship_data": false,
+      "admin_blanket_ship_access": false,
+      "verification_independent": true,
+      "provider_self_report_authoritative": false,
+      "customer_can_edit_meter": false,
+      "unknown_is_verified_delivery": false,
+      "idle_reserved_capacity_billable_by_contract": true,
+      "immutable_contract_and_price": true,
+      "balanced_ledger_required": true,
+      "posted_entries_mutable": false,
+      "cross_rack_atomicity_assumed": false,
+      "independent_settlement_review": true,
+      "ai_only_financial_sanction": false,
+      "live_charges_or_payouts_enabled": false,
+      "runtime_wired": false,
+      "admin_modules": [
+        "Ship Manager",
+        "Provider Manager",
+        "Verification",
+        "Anti-Cheat",
+        "Metering",
+        "Billing",
+        "Settlement",
+        "Disputes",
+        "Audit"
+      ]
+    }
+  },
+  "v4_bootstrap": {
+    "source_revision": "458187d3cecec51501366f0b9281d8b391fcd4e8",
+    "qualification": "development-only",
+    "economy": {
+      "source": "crates/arcum-domain/src/economy.rs",
+      "compiled": true,
+      "runtime_wired": false,
+      "persistent": false,
+      "live_payments": false
+    },
+    "installer": {
+      "command": "python3 installers/install.py BUNDLE PREFIX MANIFEST_SHA256",
+      "mode": "lab-only staging",
+      "services_started": false,
+      "fixture_tests_passed": 53,
+      "release_ready": false,
+      "signed_lab_bundle": {
+        "pack": "python3 installers/bundle.py pack BINARY_DIR DESTINATION SIGNING_KEY",
+        "stage": "python3 installers/bundle.py stage BUNDLE PREFIX TRUSTED_PUBLIC_KEY",
+        "signature": "Ed25519",
+        "synthetic_fixtures": true,
+        "production": false,
+        "versioned_manifest_format": 2,
+        "versioned_pack_flags": "--version MAJOR.MINOR.PATCH --source-revision SOURCE_SHA",
+        "version_check_flag": "--expect-version MAJOR.MINOR.PATCH",
+        "source_revision_check_flag": "--expect-source-revision SOURCE_SHA",
+        "native_state_release_binding": "release.json: exact signed manifest digest"
+      }
+    },
+    "inherited_evidence_only": true,
+    "local_build": {
+      "command": "sh scripts/build-local.sh V4_CHECKOUT ENGINE_CHECKOUT LAB_DIR [--fetch | --vendor VENDOR_DIR]",
+      "syntax_checked": true,
+      "full_pipeline_run": false,
+      "missing_cargo_exit": 2,
+      "no_github_actions": true
+    },
+    "dependency_import": {
+      "command": "python3 installers/import_dependencies.py TOOLCHAIN_ZST TOOLCHAIN_SHA256 CACHE_ZST CACHE_SHA256 FRESH_PREFIX",
+      "fixture_tests": 9,
+      "real_archives_imported": false,
+      "toolchain_executed": false
+    },
+    "delivery_milestones": {
+      "document": "docs/V4-MILESTONES.md",
+      "registry": "docs/reference/v4-milestones.json",
+      "canonical_gates": 33
+    },
+    "execution_authority": {
+      "source": "crates/arcum-domain/src/execution_authority.rs",
+      "compiled": true,
+      "runtime_wired": false,
+      "durable_replay_admission": false,
+      "lease_signature": "Ed25519",
+      "candidate_max_lease_seconds": 300,
+      "rust_tests_written": 5,
+      "rust_tests_run": 5
+    },
+    "offline_source": {
+      "importer": "installers/import_source.py",
+      "vendor": "installers/prepare_vendor.py",
+      "source_fixture_tests": 9,
+      "vendor_fixture_tests": 8,
+      "actual_sources_imported": false,
+      "cargo_source_replacement_verified": false,
+      "lockfiles_modified": false
+    },
+    "native_lab": {
+      "ubuntu": "24.04",
+      "baseline_workspace_passed": 107,
+      "mapper_live_passed": 1,
+      "legacy_store_live_exit": 101,
+      "ship_store_unit_passed": 9,
+      "ship_membership_live_passed": 1,
+      "source_blobs_matched": 186,
+      "engine_build_input_blobs_matched": 187,
+      "runtime_wired": false,
+      "full_pipeline_qualified": false,
+      "v4_010_workspace_passed": 108,
+      "v4_010_actual_bins_built": 6,
+      "v4_010_signed_stage_verified": true,
+      "v4_010_staged_mapper_passed": 2,
+      "legacy_control_live_passed": 1,
+      "legacy_control_live_failed": 2,
+      "legacy_mcp_live_passed": 1,
+      "legacy_connector_live_passed": 1,
+      "ubuntu_26_04": {
+        "runtime_blobs_matched": 60,
+        "engine_build_input_blobs_matched": 187,
+        "v4_010_focused_unit_passed": 49,
+        "v4_010_mapper_and_membership_passed": 2,
+        "legacy_store_first_exit": 101,
+        "legacy_store_short_socket_qualified": false
+      }
+    },
+    "ship_membership_reader": {
+      "source": "crates/arcum-store/src/ship_authority.rs",
+      "mapping_id": "MAPT-003",
+      "physical_table": "ship-memberships",
+      "reader_only": true,
+      "runtime_wired": false,
+      "native_credential_readonly_proven": false,
+      "durable_policy_fence": true,
+      "fence_required": true,
+      "marker_row": 1
+    },
+    "ship_membership_writer": {
+      "source": "crates/arcum-store/src/ship_authority.rs",
+      "master_only": true,
+      "pilot_add_revoke": true,
+      "master_transfer": false,
+      "same_table_atomic_changes": 3,
+      "local_intent_reconciliation": true,
+      "canonical_audit_projection": false,
+      "runtime_wired": false,
+      "ubuntu_24_04_store_unit_passed": 10,
+      "ubuntu_24_04_live_rerun_passed": 1,
+      "first_concurrent_live_exit": 101,
+      "cross_process_qualified": false
+    }
+  },
+  "native_admin_candidate": {
+    "production": false,
+    "environment": "ARCUM_NATIVE_ADMIN_CONFIG",
+    "routes": [
+      "/",
+      "/v4/admin",
+      "/v4/admin.js",
+      "/v4/admin.css",
+      "/v4/admin/session",
+      "/v4/admin/signout",
+      "/v4/admin/modules",
+      "/v4/admin/record"
+    ],
+    "authentication": "separate protected operator session and exact native signed read grant",
+    "write_routes": false,
+    "modules": [
+      "ship_manager",
+      "provider_manager",
+      "verification",
+      "anti_cheat",
+      "metering",
+      "billing",
+      "settlement",
+      "disputes",
+      "audit"
+    ],
+    "grant_import": "arcum-admin import-grant PRIVATE_SIGNED_GRANT_JSON",
+    "bootstrap": "arcum-schema native-admin-init --fresh-exclusive CONNECTION SCOPE PURPOSE",
+    "physical_table": "commercial-v1 (dedicated private RACK per purpose, lab only)",
+    "processor_send": false
+  },
+  "native_server_candidate": {
+    "production": false,
+    "mapping": [
+      "MAPT-007",
+      "MAPT-021",
+      "MAPT-023",
+      "MAPT-024",
+      "ACT-01",
+      "ACT-04"
+    ],
+    "bootstrap": "GET /v4/ship/bootstrap; current member mode and own unexpired grants at one rechecked native fence; separate legacy read routes retained",
+    "workspace": "GET /v4/ship/workspace",
+    "workspace_loading": "Server tabs render immediately; no operations until a current grant-scoped response. Slow notice after 5 seconds, read timeout after 70 seconds, manual retry on transient failure. No route or response shape change.",
+    "server_field": "nullable; only exact server type",
+    "operations": [
+      "server_describe",
+      "server_metrics",
+      "service_status"
+    ],
+    "required_capability": "InventoryRead with separately registered exact tool, current authority, lease and dispatch",
+    "details_import": "internal completed receipt and independently verified host identity",
+    "metrics": "Linux procfs point-in-time counters; no persistent observation stream",
+    "service_status": "exact systemd service, read only; 2-second bound",
+    "execution_http": false,
+    "deployed": true,
+    "passive_observations": "signed current generation verified under one native Ship fence; volatile, 120 second freshness; no command dispatch",
+    "resource_history_refresh": "Authenticated existing own-job summaries, filtered to the selected resource in the inspector",
+    "file_manager_candidate": {
+      "browser_idle_seconds": 300,
+      "browser_request_timeout_seconds": 90,
+      "concurrent_native_operations_per_listener": 4,
+      "browser_reopen_refreshes_workspace": true,
+      "route": "POST /v4/ship/files",
+      "copy_candidate": {
+        "route": "POST /v4/ship/files/copy",
+        "scope": "two distinct resources in the same Ship",
+        "maximum_bytes": 2048,
+        "destination": "create only",
+        "response": [
+          "copied_bytes",
+          "source_job",
+          "destination_job"
+        ],
+        "browser_action": true
+      },
+      "move_candidate": {
+        "route": "POST /v4/ship/files/move",
+        "scope": "two distinct resources in the same Ship",
+        "maximum_bytes": 2048,
+        "source_removal": [
+          "confirmed",
+          "unconfirmed"
+        ],
+        "browser_action": true
+      },
+      "asset": "GET /v4/server-files.js",
+      "file_identity": {
+        "stat_response": "identity",
+        "remove_request": "optional signed expected_identity"
+      },
+      "workspace_field": "file_manager: bool; true only with qualified runtime and candidate tools",
+      "operations": [
+        "directory_list",
+        "file_stat",
+        "file_read",
+        "file_create",
+        "directory_create",
+        "file_move",
+        "file_replace",
+        "file_remove"
+      ],
+      "max_entries": 32,
+      "max_read_bytes": 32768,
+      "max_create_bytes": 2048,
+      "managed_root": "qualified connector private root",
+      "overwrite": false,
+      "conditional_replace": "separately qualified FileReplace; exact prior content digest and new payload digest; old and new files up to 2048 bytes",
+      "conditional_remove": "separately qualified FileRemove; exact prior content digest; regular private single-link file up to 2048 bytes; explicit confirmation; never recursive",
+      "write_serialization": "nonblocking exclusive lock on managed root; all cooperating writers; exclusive custody required",
+      "move": "regular single-link connector-owned file; exclusive private roots; no overwrite",
+      "runtime_mounted": false,
+      "scoped_linux_unix_runtime": "opt-in trusted composition; exact resource/generation, independent signer/host pins, deferred peer exchange",
+      "browser_read_only_fixture": "passed directory list, preview and byte-exact download; same-host non-root; writes disabled",
+      "preview": "single bounded read; complete download checks fresh metadata and exact length",
+      "read_consistency": "exact bounded read length with pinned inode size, modification and change metadata checked before and after read; no cross-operation snapshot",
+      "peer_exchange_deadline": "single monotonic deadline for deferred Unix peer exchange; no reconnect after failure",
+      "mutation_refresh": "confirmed create, upload, move, replace and remove clear stale entries and distinguish subsequent listing failure; no retry",
+      "uncertain_transfer": "after submitted copy or move fails, times out or returns malformed result, close picker and clear source entries; inspect both resources and history before manual refresh; preflight failure does not submit a transfer; no automatic replay"
+    },
+    "terminal_candidate": {
+      "xterm": "6.0.0",
+      "fit": "0.11.0",
+      "assets": "ui/server-components/stage-assets.mjs",
+      "native_pty_tested": true,
+      "idle_lease_expiry_watchdog": true,
+      "explicit_close_releases_master": true,
+      "idle_expiry_releases_master": true,
+      "trusted_idle_revalidation": true,
+      "browser_frame_limits": {
+        "input_bytes": 8192,
+        "output_bytes": 32768,
+        "pending_input_bytes": 65536,
+        "pending_output_bytes": 262144,
+        "pending_events": 128
+      },
+      "async_transport_lifecycle": "serialized sends/resizes; fail-closed on rejection, invalid output or queue overflow; late connections closed",
+      "session_wire": {
+        "magic": "ATV4",
+        "header_bytes": 33,
+        "nonce_bytes": 16,
+        "sequence": "zero-based per direction",
+        "input_bytes": 8192,
+        "output_bytes": 32768,
+        "pending_input_bytes": 65536,
+        "pending_events": 128,
+        "send_deadline_ms": 5000,
+        "explicit_close_notice": "one empty local notice; not independent job closure",
+        "transport": "qualified authenticated packet channel required"
+      },
+      "local_unix_stream_candidate": {
+        "peer": "trusted non-root kernel UID and exact nonzero PID",
+        "io": "nonblocking fragmented ATV4 frames",
+        "frame_deadline_ms": 5000,
+        "buffer": "one input and one output frame",
+        "idle_and_backpressure": "fresh trusted authority required each step",
+        "authority_lookup_failure": "close PTY and socket; no cached fallback or retry",
+        "closure": "immediate local descriptor release; independent evidence still required"
+      },
+      "live_transport_mounted": false,
+      "claimed_open_candidate": {
+        "operation": "terminal_open",
+        "discriminator": 13,
+        "dimensions": {
+          "cols": [
+            1,
+            500
+          ],
+          "rows": [
+            1,
+            200
+          ]
+        },
+        "open_wire": "ATO4",
+        "max_open_body_bytes": 16384,
+        "scope": "brought-in Server; exact member grant and enrolled device key; independent signed native claim",
+        "finite_dispatch": "refused",
+        "local_nonce": "durably consumed before non-root PTY spawn",
+        "program": "trusted local deployment only",
+        "runtime_mounted": false,
+        "independent_closure_qualified": false
+      },
+      "independent_attestation_candidate": {
+        "wire": "AFP1",
+        "request_kind": 5,
+        "reply_kind": 6,
+        "scope": "exact brought-in terminal claim; distinct signer and exact enrolled device key",
+        "refresh": "new signed proof for each scheduled step; no cached fallback",
+        "initial_open_deadline_ms": 5000,
+        "live_transport_mounted": false
+      },
+      "control_delivery_candidate": {
+        "claim": "exact native member claim, once",
+        "wire": "ATO4",
+        "supervisor_binding": "required before send",
+        "finite_delivery": "refused before claim",
+        "terminal_mcp_mounted": false,
+        "live_transport_mounted": false
+      }
+    }
+  },
+  "native_server_enrollment_candidate": {
+    "agent_http_response": {
+      "claim_status": 200,
+      "observe_status": 204,
+      "redirects": "refused",
+      "diagnostics": "status-only; no response body or token"
+    },
+    "production": false,
+    "commands": [
+      "pull.sh HTTPS_ORIGIN TOKEN",
+      "run.sh enroll --server TOKEN",
+      "run.sh status",
+      "run.sh observe"
+    ],
+    "routes": [
+      "POST /v4/ship/install-token",
+      "POST /v4/enrollment/claim",
+      "POST /v4/observe"
+    ],
+    "authentication": "Master account creates opaque one-time token, claim proves generated device key, stored read/write scope and expiry",
+    "ceiling": "read and write flags map to exact native capabilities",
+    "expiry": "selected absolute timestamp bounds redemption and generation access",
+    "replacement": true,
+    "automatic_inventory_registration": true,
+    "manual_registration_cli": false,
+    "package": "https://github.com/TEST11R/arc-installers/tree/f343b9c04926a1edb9a9825f9188199c8375d738/arcum-terminal-v4/enrollment-v3",
+    "execution_daemon": false,
+    "v3_end_to_end_confirmed": false,
+    "legacy_generation_retained": true,
+    "linked_predecessor_revocation": "new linked tokens transition to REVOKED atomically with generation replacement; legacy replay rejected by generation fence",
+    "disposable_native_rotation_test_passed": true
+  },
+  "native_exact_key_read": {
+    "operation": "bounded Match on unique key",
+    "native_requests_per_lookup": 1,
+    "max_matches": 2,
+    "accept_at_most": 1,
+    "fence_recheck_required": true,
+    "schema_or_authority_change": false
+  },
+  "native_login_reliability": {
+    "get": "/v4/session",
+    "post": "/v4/session",
+    "invalid_session": 401,
+    "denied_membership": 403,
+    "native_unavailable": 503,
+    "fresh_read_retry_max": 1,
+    "concurrent_logins": 1,
+    "reverify_session_after_membership": true,
+    "cache": "private, no-store",
+    "credential_or_grant_changes": false
+  },
+  "file_manager_mutation_recovery": {
+    "uncertain_response": "invalidate listing and form; explicit successful listing required before further writes",
+    "automatic_retry": false
+  },
+  "native_shared_pacing_candidate": {
+    "platform": "linux",
+    "environment": "ARCUM_SSDB_PACING_DIR",
+    "scope": "same host, same trusted UID, canonical private directory, exact reception and principal",
+    "default": "process_local",
+    "authority_changed": false,
+    "live_deployed": false
+  },
+  "native_console_http_candidate": {
+    "routes": [
+      "POST /v4/ship/console/open",
+      "POST /v4/ship/console/exchange",
+      "POST /v4/ship/console/close",
+      "GET /v4/console-assets/{name}"
+    ],
+    "carrier": "deployment supplied TerminalRuntime",
+    "browser_transport": "bounded same-origin sequential HTTP exchanges",
+    "exact_credential_bound": true,
+    "session_limit": 8,
+    "lease_limit_seconds": 120,
+    "live_transport_mounted": false,
+    "remote_qualified": false,
+    "independent_closure_qualified": false,
+    "production": false
+  }
+}

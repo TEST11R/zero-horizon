@@ -1,0 +1,983 @@
+//! Connector-side typed bounded execution. Read-only entry point is preserved.
+//! Requires both a valid operation lease and an independent dispatch signature,
+//! plus trusted fresh local authority. Local replay claims are durable and never
+//! reopened on errors. No network listener or credential-bearing service.
+use arcum_domain::{
+    common_authority::{request_digest, Connection, ExecutionPolicy, Tool},
+    execution_authority::{operation_digest, verify_exact_lease, CurrentAuthority},
+    inventory::InventoryResource,
+    typed_read::{ReadDispatch, ReadRequest, ReadTool},
+};
+use std::{
+    ffi::CString,
+    fs::{File, Metadata, OpenOptions},
+    io::{Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub enum ReadError {
+    Denied,
+    Stale,
+    Replay,
+    Io,
+    Unsupported,
+}
+/// These fields come from a locally trusted current authority loader, never
+/// from the request envelope. The dispatch signer is separately pinned.
+pub struct ReadPin<'a> {
+    pub authority: &'a CurrentAuthority,
+    pub resource: &'a InventoryResource,
+    pub tool: &'a Tool,
+    pub qualified_tool: &'a ReadTool,
+    pub connection: &'a Connection,
+    pub policy: &'a ExecutionPolicy,
+    pub dispatch_public_key: [u8; 32],
+    pub dispatch_key_expires: u64,
+    pub checked_at: u64,
+    pub local_ship: Uuid,
+    pub local_resource: Uuid,
+    pub local_connector: Uuid,
+    pub local_generation: u64,
+    pub local_host_identity: [u8; 32],
+}
+pub struct ReadResult {
+    pub job: Uuid,
+    pub nonce: Uuid,
+    pub bytes: Vec<u8>,
+    pub digest: [u8; 32],
+}
+pub(crate) fn unix_now() -> Result<u64, ReadError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|t| t.as_secs())
+        .map_err(|_| ReadError::Stale)
+}
+pub(crate) fn root_dir(path: &Path, strict_private: bool) -> Result<File, ReadError> {
+    if !path.is_absolute()
+        || path == Path::new("/")
+        || path.canonicalize().map_err(|_| ReadError::Io)? != path
+    {
+        return Err(ReadError::Denied);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| ReadError::Io)?;
+    let meta = file.metadata().map_err(|_| ReadError::Io)?;
+    if !meta.is_dir()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & if strict_private { 0o077 } else { 0o022 } != 0
+    {
+        return Err(ReadError::Denied);
+    }
+    Ok(file)
+}
+/// Never re-execute a nonce, including after a crash following the durable claim.
+/// The directory is dedicated per device generation and must be kept in protected
+/// local custody across restarts and upgrades. No automatic pruning.
+pub(crate) fn claim_nonce(dir: &File, dispatch: &ReadDispatch) -> Result<(), ReadError> {
+    let name = CString::new(dispatch.lease.nonce.to_string()).map_err(|_| ReadError::Denied)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
+                ReadError::Replay
+            } else {
+                ReadError::Io
+            },
+        );
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    file.write_all(&operation_digest(
+        &dispatch.signing_bytes().map_err(|_| ReadError::Denied)?,
+    ))
+    .map_err(|_| ReadError::Io)?;
+    file.sync_all().map_err(|_| ReadError::Io)?;
+    dir.sync_all().map_err(|_| ReadError::Io)?;
+    Ok(())
+}
+// Linux openat2 rejects all symlinks, magic links and mount crossings,
+// including bind mounts on the same filesystem. Fail closed on older kernels.
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+fn pinned_path(root: &File, path: &str) -> Result<File, ReadError> {
+    let name = CString::new(path).map_err(|_| ReadError::Denied)?;
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH,
+    };
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(ReadError::Denied);
+    }
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
+}
+fn pinned_file(root: &File, path: &str) -> Result<File, ReadError> {
+    let pinned = pinned_path(root, path)?;
+    let m = pinned.metadata().map_err(|_| ReadError::Io)?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(ReadError::Denied);
+    }
+    Ok(pinned)
+}
+/// Names only, without following entries or reading child contents. This
+/// bounded preview is not a paginated or complete directory snapshot.
+fn directory_list(root: &File, path: Option<&str>, max_entries: u32) -> Result<Vec<u8>, ReadError> {
+    let pinned = match path {
+        Some(p) => pinned_path(root, p)?,
+        None => root.try_clone().map_err(|_| ReadError::Io)?,
+    };
+    if !pinned.metadata().map_err(|_| ReadError::Io)?.is_dir() {
+        return Err(ReadError::Denied);
+    }
+    let iter = std::fs::read_dir(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .map_err(|_| ReadError::Io)?;
+    let mut names = Vec::new();
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut omitted = false;
+    for (i, entry) in iter.enumerate() {
+        if i >= 256 || names.len() >= max_entries as usize {
+            truncated = true;
+            break;
+        }
+        let entry = entry.map_err(|_| ReadError::Io)?;
+        let name = entry.file_name();
+        match name.to_str() {
+            Some(n) if n.len() <= 255 && !n.chars().any(char::is_control) => {
+                let kind = entry.file_type().map_err(|_| ReadError::Io)?;
+                // Do not follow links or open entries merely to list them.
+                let kind = if kind.is_symlink() {
+                    "symlink"
+                } else if kind.is_dir() {
+                    "directory"
+                } else if kind.is_file() {
+                    "file"
+                } else {
+                    "other"
+                };
+                names.push(n.to_owned());
+                entries.push(serde_json::json!({"name":n,"kind":kind}));
+            }
+            _ => omitted = true,
+        }
+    }
+    names.sort_unstable();
+    entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    let output = serde_json::to_vec(
+        &serde_json::json!({"names":names,"entries":entries,"truncated":truncated,"omitted_names":omitted}),
+    )
+    .map_err(|_| ReadError::Io)?;
+    if output.len() > arcum_domain::typed_read::MAX_FILE_READ as usize {
+        return Err(ReadError::Denied);
+    }
+    Ok(output)
+}
+fn file_identity(metadata: &Metadata) -> [u8; 32] {
+    let mut identity = b"arcum/file-identity/v1\0".to_vec();
+    for field in [
+        metadata.dev().to_be_bytes(),
+        metadata.ino().to_be_bytes(),
+        metadata.len().to_be_bytes(),
+        metadata.mtime().to_be_bytes(),
+        metadata.mtime_nsec().to_be_bytes(),
+        metadata.ctime().to_be_bytes(),
+        metadata.ctime_nsec().to_be_bytes(),
+    ] {
+        identity.extend_from_slice(&field);
+    }
+    operation_digest(&identity)
+}
+
+fn file_stat(root: &File, path: &str) -> Result<Vec<u8>, ReadError> {
+    let pinned = pinned_file(root, path)?;
+    let m = pinned.metadata().map_err(|_| ReadError::Io)?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(ReadError::Denied);
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "size_bytes": m.len(),
+        "modified_unix_seconds": m.mtime(),
+        "identity": file_identity(&m),
+    }))
+    .map_err(|_| ReadError::Io)
+}
+// Compare the pinned inode and content metadata without treating read-induced
+// atime updates as a change. This is a bounded read consistency check, not a
+// snapshot across independently authorized operations.
+fn same_file_snapshot(a: &Metadata, b: &Metadata) -> bool {
+    a.is_file()
+        && b.is_file()
+        && a.nlink() == 1
+        && b.nlink() == 1
+        && a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+}
+fn bounded_file(root: &File, path: &str, offset: u64, length: u32) -> Result<Vec<u8>, ReadError> {
+    let pinned = pinned_file(root, path)?;
+    let m = pinned.metadata().map_err(|_| ReadError::Io)?;
+    if !m.is_file() || m.nlink() != 1 || offset > m.len() {
+        return Err(ReadError::Denied);
+    }
+    // Reopen only the pinned, already inspected regular inode, never the
+    // caller's pathname. Refuse if the file was replaced or gained links.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .map_err(|_| ReadError::Io)?;
+    let actual = file.metadata().map_err(|_| ReadError::Io)?;
+    if !same_file_snapshot(&m, &actual) {
+        return Err(ReadError::Stale);
+    }
+    let expected = u64::from(length).min(actual.len() - offset) as usize;
+    let mut bytes = vec![0u8; expected];
+    // A short kernel read is not itself an EOF or a complete file response.
+    file.read_exact_at(&mut bytes, offset)
+        .map_err(|_| ReadError::Io)?;
+    if !same_file_snapshot(&actual, &file.metadata().map_err(|_| ReadError::Io)?) {
+        return Err(ReadError::Stale);
+    }
+    Ok(bytes)
+}
+/// Create-only publication retains the original no-overwrite contract.
+fn create_file(
+    root: &File,
+    path: &str,
+    payload: &[u8],
+    expires: u64,
+) -> Result<Vec<u8>, ReadError> {
+    publish_file(root, path, payload, None, expires)
+}
+/// Replacement is restricted to plain, private, small files in an exclusively
+/// managed write root. All cooperating connector mutations share a root lock.
+fn publish_file(
+    root: &File,
+    path: &str,
+    payload: &[u8],
+    expected: Option<&[u8; 32]>,
+    expires: u64,
+) -> Result<Vec<u8>, ReadError> {
+    if payload.len() > arcum_domain::typed_read::MAX_FILE_CREATE as usize {
+        return Err(ReadError::Denied);
+    }
+    let (dir, name) = move_parent(root, path)?;
+    let original = expected
+        .map(|digest| verified_private_file(&dir, &name, digest))
+        .transpose()?;
+    let temp =
+        CString::new(format!(".arcum-create-{}", Uuid::new_v4())).map_err(|_| ReadError::Denied)?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            temp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(ReadError::Io);
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let result = (|| {
+        file.write_all(payload).map_err(|_| ReadError::Io)?;
+        file.sync_all().map_err(|_| ReadError::Io)?;
+        if unix_now()? >= expires {
+            return Err(ReadError::Stale);
+        }
+        if let (Some(digest), Some(old)) = (expected, original.as_ref()) {
+            let fresh = verified_private_file(&dir, &name, digest)?;
+            let a = old.metadata().map_err(|_| ReadError::Io)?;
+            let b = fresh.metadata().map_err(|_| ReadError::Io)?;
+            if a.dev() != b.dev() || a.ino() != b.ino() {
+                return Err(ReadError::Denied);
+            }
+        }
+        if unix_now()? >= expires {
+            return Err(ReadError::Stale);
+        }
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir.as_raw_fd(),
+                temp.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                if expected.is_some() { 0u32 } else { 1u32 },
+            )
+        }; // Create uses RENAME_NOREPLACE; replace requires exact old content.
+        if rc != 0 {
+            return Err(ReadError::Io);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // Only our uncommitted private temporary name is removed. The target
+        // is never removed or retried. Crash leftovers need operator review.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) };
+        return result.map(|_| Vec::new());
+    }
+    // Publication may have occurred even when fsync/receipt fails: UNKNOWN.
+    dir.sync_all().map_err(|_| ReadError::Io)?;
+    let value = if expected.is_some() {
+        serde_json::json!({"replaced":true,"size_bytes":payload.len()})
+    } else {
+        serde_json::json!({"created":true,"size_bytes":payload.len()})
+    };
+    serde_json::to_vec(&value).map_err(|_| ReadError::Io)
+}
+/// Create exactly one directory under the separately qualified private write root.
+fn create_directory(root: &File, path: &str, expires: u64) -> Result<Vec<u8>, ReadError> {
+    let (parent, name) = match path.rsplit_once('/') {
+        Some((p, n)) => (pinned_path(root, p)?, n),
+        None => (root.try_clone().map_err(|_| ReadError::Io)?, path),
+    };
+    let m = parent.metadata().map_err(|_| ReadError::Io)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(ReadError::Denied);
+    }
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+        .map_err(|_| ReadError::Io)?;
+    let a = dir.metadata().map_err(|_| ReadError::Io)?;
+    if a.dev() != m.dev() || a.ino() != m.ino() || a.uid() != m.uid() || a.mode() & 0o077 != 0 {
+        return Err(ReadError::Denied);
+    }
+    let name = CString::new(name).map_err(|_| ReadError::Denied)?;
+    if unix_now()? >= expires {
+        return Err(ReadError::Stale);
+    }
+    // mkdirat never replaces an existing entry. Uncertain fsync is not retried.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(ReadError::Io);
+    }
+    dir.sync_all().map_err(|_| ReadError::Io)?;
+    Ok(br#"{"created":true}"#.to_vec())
+}
+// Only private, connector-owned directory parents are writable. The adapter
+// must keep this tree under exclusive mutation custody; no arbitrary host root.
+fn move_parent(root: &File, path: &str) -> Result<(File, CString), ReadError> {
+    let (parent, name) = match path.rsplit_once('/') {
+        Some((p, n)) => (pinned_path(root, p)?, n),
+        None => (root.try_clone().map_err(|_| ReadError::Io)?, path),
+    };
+    let m = parent.metadata().map_err(|_| ReadError::Io)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(ReadError::Denied);
+    }
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+        .map_err(|_| ReadError::Io)?;
+    let a = dir.metadata().map_err(|_| ReadError::Io)?;
+    if a.dev() != m.dev() || a.ino() != m.ino() || a.uid() != m.uid() || a.mode() & 0o077 != 0 {
+        return Err(ReadError::Denied);
+    }
+    Ok((dir, CString::new(name).map_err(|_| ReadError::Denied)?))
+}
+/// Verify exact contents and reject files whose metadata would be silently
+/// discarded by replacement (including extended attributes and special modes).
+/// External same-UID writers are prohibited by the root custody contract.
+fn verified_private_file(dir: &File, name: &CString, digest: &[u8; 32]) -> Result<File, ReadError> {
+    let pinned = pinned_file(dir, name.to_str().map_err(|_| ReadError::Denied)?)?;
+    let initial = pinned.metadata().map_err(|_| ReadError::Io)?;
+    let limit = arcum_domain::typed_read::MAX_FILE_CREATE as u64;
+    if initial.uid() != unsafe { libc::geteuid() }
+        || initial.mode() & 0o7777 != 0o600
+        || initial.len() > limit
+    {
+        return Err(ReadError::Denied);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+        .map_err(|_| ReadError::Io)?;
+    let same = |m: &std::fs::Metadata| {
+        m.is_file()
+            && m.nlink() == 1
+            && m.uid() == initial.uid()
+            && m.mode() == initial.mode()
+            && m.dev() == initial.dev()
+            && m.ino() == initial.ino()
+            && m.len() == initial.len()
+            && m.mtime() == initial.mtime()
+            && m.mtime_nsec() == initial.mtime_nsec()
+            && m.ctime() == initial.ctime()
+            && m.ctime_nsec() == initial.ctime_nsec()
+    };
+    if !same(&file.metadata().map_err(|_| ReadError::Io)?)
+        || unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0) } != 0
+    {
+        return Err(ReadError::Denied);
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ReadError::Io)?;
+    if bytes.len() as u64 != initial.len()
+        || operation_digest(&bytes) != *digest
+        || !same(&file.metadata().map_err(|_| ReadError::Io)?)
+        || !same(
+            &pinned_path(dir, name.to_str().map_err(|_| ReadError::Denied)?)?
+                .metadata()
+                .map_err(|_| ReadError::Io)?,
+        )
+    {
+        return Err(ReadError::Denied);
+    }
+    Ok(file)
+}
+/// Exact small-file deletion; never recursive and never follows a symlink.
+fn remove_file(
+    root: &File,
+    path: &str,
+    digest: &[u8; 32],
+    expected_identity: Option<&[u8; 32]>,
+    expires: u64,
+) -> Result<Vec<u8>, ReadError> {
+    let (dir, name) = move_parent(root, path)?;
+    let original = verified_private_file(&dir, &name, digest)?;
+    if let Some(identity) = expected_identity {
+        let actual = original.metadata().map_err(|_| ReadError::Io)?;
+        if file_identity(&actual) != *identity {
+            return Err(ReadError::Stale);
+        }
+    }
+    if unix_now()? >= expires {
+        return Err(ReadError::Stale);
+    }
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(ReadError::Io);
+    }
+    dir.sync_all().map_err(|_| ReadError::Io)?;
+    Ok(br#"{"removed":true}"#.to_vec())
+}
+/// Lock the independently provisioned root, not a caller-created lockfile.
+/// Nonblocking contention fails closed; no mutation is retried after claim.
+fn lock_write_root(root: &File) -> Result<(), ReadError> {
+    if unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(ReadError::Io);
+    }
+    Ok(())
+}
+/// Move a regular, single-link file without replacing any destination.
+fn move_file(root: &File, from: &str, to: &str, expires: u64) -> Result<Vec<u8>, ReadError> {
+    let (src, old) = move_parent(root, from)?;
+    let (dst, new) = move_parent(root, to)?;
+    let original = pinned_path(&src, old.to_str().map_err(|_| ReadError::Denied)?)?;
+    let m = original.metadata().map_err(|_| ReadError::Io)?;
+    if !m.is_file() || m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() } {
+        return Err(ReadError::Denied);
+    }
+    if unix_now()? >= expires {
+        return Err(ReadError::Stale);
+    }
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            src.as_raw_fd(),
+            old.as_ptr(),
+            dst.as_raw_fd(),
+            new.as_ptr(),
+            1u32,
+        )
+    }; // RENAME_NOREPLACE
+    if rc != 0 {
+        return Err(ReadError::Io);
+    }
+    // Publication already occurred if fsync fails; do not automatically retry.
+    dst.sync_all().map_err(|_| ReadError::Io)?;
+    src.sync_all().map_err(|_| ReadError::Io)?;
+    Ok(br#"{"moved":true}"#.to_vec())
+}
+fn proc_text(path: &str) -> Result<String, ReadError> {
+    let mut s = String::new();
+    File::open(path)
+        .map_err(|_| ReadError::Io)?
+        .take(32768)
+        .read_to_string(&mut s)
+        .map_err(|_| ReadError::Io)?;
+    Ok(s)
+}
+fn host_facts() -> Result<Vec<u8>, ReadError> {
+    let uptime = proc_text("/proc/uptime")?
+        .split_whitespace()
+        .next()
+        .ok_or(ReadError::Io)?
+        .parse::<f64>()
+        .map_err(|_| ReadError::Io)?;
+    if !uptime.is_finite() || uptime < 0.0 || uptime > u64::MAX as f64 {
+        return Err(ReadError::Io);
+    }
+    let mem = proc_text("/proc/meminfo")?;
+    let mut available = None;
+    for line in mem.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let mut fields = rest.split_whitespace();
+            let value = fields
+                .next()
+                .ok_or(ReadError::Io)?
+                .parse::<u64>()
+                .map_err(|_| ReadError::Io)?;
+            if fields.next() != Some("kB") || fields.next().is_some() {
+                return Err(ReadError::Io);
+            }
+            available = Some(value);
+            break;
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({"uptime_seconds":uptime as u64,
+        "memory_available_kib":available.ok_or(ReadError::Io)?}))
+    .map_err(|_| ReadError::Io)
+}
+/// Execute a bounded typed read on this connector host. The caller must use
+/// a fresh authenticated local authority loader; this is not a network API.
+pub fn execute(
+    dispatch: &ReadDispatch,
+    lease_signature: &[u8; 64],
+    dispatch_signature: &[u8; 64],
+    pin: &ReadPin<'_>,
+    journal: &Path,
+    file_root: Option<&Path>,
+) -> Result<ReadResult, ReadError> {
+    if !dispatch.operation.capability().read_only() {
+        return Err(ReadError::Denied);
+    }
+    execute_operation(
+        dispatch,
+        lease_signature,
+        dispatch_signature,
+        pin,
+        journal,
+        file_root,
+        None,
+        &[],
+    )
+}
+/// Shared exact pin validation for the finite and streaming adapters. The
+/// independently sourced current authority is not taken from the dispatch.
+pub(crate) fn verify_dispatch_pin(
+    dispatch: &ReadDispatch,
+    lease_signature: &[u8; 64],
+    dispatch_signature: &[u8; 64],
+    pin: &ReadPin<'_>,
+    payload: &[u8],
+) -> Result<u64, ReadError> {
+    dispatch
+        .operation
+        .validate_payload(payload)
+        .map_err(|_| ReadError::Denied)?;
+    let now = unix_now()?;
+    if pin.checked_at > now
+        || now - pin.checked_at > 5
+        || dispatch.claimed_at > now
+        || now >= pin.dispatch_key_expires
+        || pin.dispatch_public_key == [0; 32]
+        || pin.dispatch_public_key == pin.authority.issuer_public_key
+    {
+        return Err(ReadError::Stale);
+    }
+    verify_exact_lease(&dispatch.lease, lease_signature, pin.authority, now)
+        .map_err(|_| ReadError::Denied)?;
+    let bytes = dispatch.signing_bytes().map_err(|_| ReadError::Denied)?;
+    arcum_domain::verify_execution_outcome(&pin.dispatch_public_key, &bytes, dispatch_signature)
+        .map_err(|_| ReadError::Denied)?;
+    let b = &dispatch.lease.binding;
+    let params = dispatch
+        .operation
+        .canonical_bytes()
+        .map_err(|_| ReadError::Denied)?;
+    if pin.local_ship != b.ship
+        || pin.local_resource != b.resource
+        || pin.local_connector != b.connector
+        || pin.local_generation != b.connector_generation
+        || pin.local_host_identity != pin.connection.host_identity
+        || (pin.authority.read_only && !b.capability.read_only())
+        || b.capability != dispatch.operation.capability()
+        || pin.resource.id != b.resource
+        || pin.resource.ship_id != b.ship
+        || pin.resource.revision != b.resource_revision
+        || !pin
+            .qualified_tool
+            .matches(&pin.resource.resource_type, &dispatch.operation)
+        || pin.qualified_tool.id != pin.tool.id
+        || pin.qualified_tool.version != pin.tool.version
+        || pin.qualified_tool.adapter != pin.tool.adapter
+        || pin.qualified_tool.adapter_version != pin.tool.adapter_version
+        || pin.tool.resource_type != pin.resource.resource_type
+        || pin.tool.id != b.tool
+        || pin.tool.version != b.tool_version
+        || pin.tool.adapter != b.adapter
+        || pin.tool.adapter_version != b.adapter_version
+        || pin.tool.capability != b.capability
+        || !pin.tool.active
+        || pin.connection.ship != b.ship
+        || pin.connection.resource != b.resource
+        || pin.connection.connector != b.connector
+        || pin.connection.generation != b.connector_generation
+        || pin.connection.host_identity == [0; 32]
+        || pin.connection.host_identity != pin.connection.observed_host_identity
+        || !pin.connection.active
+        || pin.policy.ship != b.ship
+        || pin.policy.resource != b.resource
+        || pin.policy.policy_revision != b.policy_revision
+        || pin.policy.capability != b.capability
+        || !pin.policy.active
+        || request_digest(
+            pin.resource,
+            pin.tool,
+            pin.connection,
+            pin.policy,
+            b.grant,
+            b.job,
+            &params,
+        ) != b.operation_digest
+    {
+        return Err(ReadError::Denied);
+    }
+    Ok(now)
+}
+
+/// Operation entry point: mutation is available only with a qualified exact
+/// FilesWrite tool, non-read-only authority and independent private root.
+pub fn execute_operation(
+    dispatch: &ReadDispatch,
+    lease_signature: &[u8; 64],
+    dispatch_signature: &[u8; 64],
+    pin: &ReadPin<'_>,
+    journal: &Path,
+    file_root: Option<&Path>,
+    write_root: Option<&Path>,
+    payload: &[u8],
+) -> Result<ReadResult, ReadError> {
+    if matches!(dispatch.operation, ReadRequest::TerminalOpen { .. }) {
+        return Err(ReadError::Unsupported);
+    }
+    verify_dispatch_pin(dispatch, lease_signature, dispatch_signature, pin, payload)?;
+    let b = &dispatch.lease.binding;
+    let journal_dir = root_dir(journal, true)?;
+    let root = match &dispatch.operation {
+        ReadRequest::TerminalOpen { .. } => return Err(ReadError::Unsupported),
+        ReadRequest::HostFacts
+        | ReadRequest::ServerMetrics
+        | ReadRequest::ServerDescribe { .. }
+        | ReadRequest::ServiceStatus { .. } => None,
+        ReadRequest::FileCreate { .. }
+        | ReadRequest::DirectoryCreate { .. }
+        | ReadRequest::FileMove { .. }
+        | ReadRequest::FileReplace { .. }
+        | ReadRequest::FileRemove { .. } => {
+            let path = write_root.ok_or(ReadError::Denied)?;
+            if path.starts_with(journal) || journal.starts_with(path) {
+                return Err(ReadError::Denied);
+            }
+            Some(root_dir(path, true)?)
+        }
+
+        ReadRequest::FileRead { .. }
+        | ReadRequest::FileStat { .. }
+        | ReadRequest::DirectoryList { .. } => {
+            let path = file_root.ok_or(ReadError::Denied)?;
+            if path.starts_with(journal) || journal.starts_with(path) {
+                return Err(ReadError::Denied);
+            }
+            Some(root_dir(path, false)?)
+        }
+    };
+    claim_nonce(&journal_dir, dispatch)?;
+    if b.capability == arcum_domain::execution_authority::Capability::FilesWrite {
+        lock_write_root(root.as_ref().ok_or(ReadError::Denied)?)?;
+    }
+    if unix_now()?
+        >= dispatch
+            .lease
+            .expires_at
+            .min(pin.dispatch_key_expires)
+            .min(pin.authority.valid_until)
+    {
+        return Err(ReadError::Stale);
+    }
+    let output = match &dispatch.operation {
+        ReadRequest::TerminalOpen { .. } => return Err(ReadError::Unsupported),
+        ReadRequest::HostFacts => host_facts()?,
+        ReadRequest::ServerMetrics => crate::server::metrics()?,
+        ReadRequest::ServerDescribe { revision } => {
+            crate::server::describe(pin, *revision, unix_now()?)?
+        }
+        ReadRequest::ServiceStatus { unit } => crate::server::service_status(unit)?,
+        ReadRequest::FileMove { from, to } => move_file(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            from,
+            to,
+            dispatch
+                .lease
+                .expires_at
+                .min(pin.dispatch_key_expires)
+                .min(pin.authority.valid_until),
+        )?,
+        ReadRequest::FileReplace {
+            path,
+            expected_digest,
+            ..
+        } => publish_file(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            path,
+            payload,
+            Some(expected_digest),
+            dispatch
+                .lease
+                .expires_at
+                .min(pin.dispatch_key_expires)
+                .min(pin.authority.valid_until),
+        )?,
+        ReadRequest::FileRemove {
+            path,
+            expected_digest,
+            expected_identity,
+        } => remove_file(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            path,
+            expected_digest,
+            expected_identity.as_ref(),
+            dispatch
+                .lease
+                .expires_at
+                .min(pin.dispatch_key_expires)
+                .min(pin.authority.valid_until),
+        )?,
+        ReadRequest::DirectoryCreate { path } => create_directory(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            path,
+            dispatch
+                .lease
+                .expires_at
+                .min(pin.dispatch_key_expires)
+                .min(pin.authority.valid_until),
+        )?,
+        ReadRequest::FileCreate { path, .. } => create_file(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            path,
+            payload,
+            dispatch
+                .lease
+                .expires_at
+                .min(pin.dispatch_key_expires)
+                .min(pin.authority.valid_until),
+        )?,
+
+        ReadRequest::DirectoryList { path, max_entries } => directory_list(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            path.as_deref(),
+            *max_entries,
+        )?,
+        ReadRequest::FileStat { path } => file_stat(root.as_ref().ok_or(ReadError::Denied)?, path)?,
+        ReadRequest::FileRead {
+            path,
+            offset,
+            length,
+        } => bounded_file(
+            root.as_ref().ok_or(ReadError::Denied)?,
+            path,
+            *offset,
+            *length,
+        )?,
+    };
+    if unix_now()?
+        >= dispatch
+            .lease
+            .expires_at
+            .min(pin.dispatch_key_expires)
+            .min(pin.authority.valid_until)
+    {
+        return Err(ReadError::Stale);
+    }
+    let digest = operation_digest(&output);
+    Ok(ReadResult {
+        job: b.job,
+        nonce: dispatch.lease.nonce,
+        bytes: output,
+        digest,
+    })
+}
+
+#[cfg(test)]
+mod file_operation_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    #[test]
+    fn actual_directory_and_file_operations() {
+        let path = std::env::temp_dir().join(format!("arcum-file-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        let dir = root_dir(&path, true).unwrap();
+        let expires = unix_now().unwrap() + 30;
+        create_directory(&dir, "docs", expires).unwrap();
+        assert!(create_directory(&dir, "docs", expires).is_err());
+        let data = b"real filesystem fixture\n";
+        create_file(&dir, "docs/report.txt", data, expires).unwrap();
+        assert!(create_file(&dir, "docs/report.txt", b"replace", expires).is_err());
+        assert_eq!(
+            bounded_file(&dir, "docs/report.txt", 0, 1024).unwrap(),
+            data
+        );
+        // The root lock is shared by independently opened connector workers.
+        lock_write_root(&dir).unwrap();
+        let other_root = root_dir(&path, true).unwrap();
+        assert!(lock_write_root(&other_root).is_err());
+        let old = operation_digest(data);
+        let replacement = b"edited exact file";
+        assert!(publish_file(
+            &dir,
+            "docs/report.txt",
+            replacement,
+            Some(&operation_digest(b"stale")),
+            expires
+        )
+        .is_err());
+        assert!(publish_file(&dir, "docs/report.txt", replacement, Some(&old), 0).is_err());
+        assert_eq!(
+            bounded_file(&dir, "docs/report.txt", 0, 1024).unwrap(),
+            data
+        );
+        publish_file(&dir, "docs/report.txt", replacement, Some(&old), expires).unwrap();
+        assert_eq!(
+            bounded_file(&dir, "docs/report.txt", 0, 1024).unwrap(),
+            replacement
+        );
+        assert!(remove_file(&dir, "docs/report.txt", &old, None, expires).is_err());
+        let changed = operation_digest(replacement);
+        assert!(remove_file(&dir, "docs/report.txt", &changed, None, 0).is_err());
+        remove_file(&dir, "docs/report.txt", &changed, None, expires).unwrap();
+        assert!(bounded_file(&dir, "docs/report.txt", 0, 1024).is_err());
+        create_file(&dir, "docs/report.txt", data, expires).unwrap();
+        create_file(&dir, "docs/large", &vec![0; 2048], expires).unwrap();
+        std::fs::write(path.join("docs/large"), vec![0; 2049]).unwrap();
+        assert!(remove_file(
+            &dir,
+            "docs/large",
+            &operation_digest(&vec![0; 2049]),
+            None,
+            expires
+        )
+        .is_err());
+        std::fs::remove_file(path.join("docs/large")).unwrap();
+        let stat: serde_json::Value =
+            serde_json::from_slice(&file_stat(&dir, "docs/report.txt").unwrap()).unwrap();
+        assert_eq!(stat["size_bytes"], data.len());
+        let identity: [u8; 32] = serde_json::from_value(stat["identity"].clone()).unwrap();
+        std::fs::rename(path.join("docs/report.txt"), path.join("docs/original.txt")).unwrap();
+        create_file(&dir, "docs/report.txt", data, expires).unwrap();
+        assert!(matches!(
+            remove_file(&dir, "docs/report.txt", &old, Some(&identity), expires),
+            Err(ReadError::Stale)
+        ));
+        assert_eq!(
+            bounded_file(&dir, "docs/report.txt", 0, 1024).unwrap(),
+            data
+        );
+        assert_eq!(
+            bounded_file(&dir, "docs/report.txt", data.len() as u64, 32).unwrap(),
+            b""
+        );
+        assert_eq!(
+            bounded_file(&dir, "docs/report.txt", 1, 2).unwrap(),
+            &data[1..3]
+        );
+        assert!(bounded_file(&dir, "docs/report.txt", data.len() as u64 + 1, 1).is_err());
+        let before = std::fs::metadata(path.join("docs/report.txt")).unwrap();
+        assert!(same_file_snapshot(&before, &before));
+        std::fs::write(
+            path.join("docs/report.txt"),
+            b"different length for consistency",
+        )
+        .unwrap();
+        let after = std::fs::metadata(path.join("docs/report.txt")).unwrap();
+        assert!(!same_file_snapshot(&before, &after));
+        std::fs::write(path.join("docs/report.txt"), data).unwrap();
+        create_directory(&dir, "other", expires).unwrap();
+        create_file(&dir, "other/existing", b"keep", expires).unwrap();
+        assert!(move_file(&dir, "docs/report.txt", "other/existing", expires).is_err());
+        assert!(move_file(&dir, "docs/report.txt", "other/late", 0).is_err());
+        move_file(&dir, "docs/report.txt", "other/renamed", expires).unwrap();
+        assert_eq!(bounded_file(&dir, "other/renamed", 0, 1024).unwrap(), data);
+        assert!(bounded_file(&dir, "docs/report.txt", 0, 1024).is_err());
+        move_file(&dir, "other/renamed", "docs/report.txt", expires).unwrap();
+        std::fs::hard_link(path.join("docs/report.txt"), path.join("other/hard")).unwrap();
+        assert!(move_file(&dir, "other/hard", "other/nope", expires).is_err());
+        assert!(remove_file(&dir, "other/hard", &old, None, expires).is_err());
+        assert!(publish_file(&dir, "other/hard", replacement, Some(&old), expires).is_err());
+        std::fs::remove_file(path.join("other/hard")).unwrap();
+        std::fs::remove_file(path.join("other/existing")).unwrap();
+        std::fs::remove_dir(path.join("other")).unwrap();
+        symlink("docs/report.txt", path.join("link")).unwrap();
+        assert!(bounded_file(&dir, "link", 0, 10).is_err());
+        assert!(move_file(&dir, "link", "renamed-link", expires).is_err());
+        assert!(remove_file(&dir, "link", &old, None, expires).is_err());
+        assert!(publish_file(&dir, "link", replacement, Some(&old), expires).is_err());
+        assert!(remove_file(&dir, "docs", &old, None, expires).is_err());
+        assert!(move_file(&dir, "docs", "renamed-dir", expires).is_err());
+        assert!(create_directory(&dir, "link/child", expires).is_err());
+        assert!(create_directory(&dir, "late", 0).is_err());
+        let v: serde_json::Value =
+            serde_json::from_slice(&directory_list(&dir, None, 32).unwrap()).unwrap();
+        assert_eq!(
+            v["entries"],
+            serde_json::json!([{"name":"docs","kind":"directory"},{"name":"link","kind":"symlink"}])
+        );
+        assert_eq!(bounded_file(&dir, "docs/original.txt", 0, 1024).unwrap(), data);
+        let v: serde_json::Value =
+            serde_json::from_slice(&directory_list(&dir, Some("docs"), 32).unwrap()).unwrap();
+        assert_eq!(
+            v["entries"],
+            serde_json::json!([{"name":"original.txt","kind":"file"},{"name":"report.txt","kind":"file"}])
+        );
+    }
+}

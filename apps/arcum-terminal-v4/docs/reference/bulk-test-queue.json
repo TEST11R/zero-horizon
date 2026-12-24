@@ -1,0 +1,1217 @@
+{
+  "schema": 1,
+  "baseline": "1e9bc1e683ba9ab382af4148e03e5825ff118d9c",
+  "batch": "T4-BULK-ADMISSION",
+  "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
+  "pending": [
+    {
+      "id": "T4-B01",
+      "work": "workspace type check",
+      "command": [
+        "cargo",
+        "check",
+        "--workspace",
+        "--locked"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "T4-B02",
+      "work": "native signer refusal, exact admission, claim and cancellation",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-store",
+        "--features",
+        "live",
+        "--test",
+        "mapper_live",
+        "native_current_claimed_file_authority",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "status": "pending",
+      "requires": "ARCUM_SSDB_BIN and ARCUM_MAP_LAB set to an isolated native engine and disposable storage."
+    },
+    {
+      "id": "T4-B03",
+      "work": "native File Manager HTTP and browser flow (prior 403)",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--test",
+        "native_file_fast_browser_flow",
+        "native_disposable_file_flow",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "status": "pending",
+      "requires": "Run as non-root in a disposable lab. ARCUM_SSDB_BIN, ARCUM_MAP_LAB, ARCUM_FILE_HTTP_CONFIG and browser fixture variables set; absence of HTTP config does not qualify the HTTP path."
+    },
+    {
+      "id": "T4-B04",
+      "work": "full workspace unit and native suite",
+      "command": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "status": "pending",
+      "requires": "Isolated engine and full live-test environment per developer reference; explicitly run ignored non-root tests separately. Zero-test runs do not qualify a gate."
+    },
+    {
+      "id": "T4-B05",
+      "work": "server UI helpers",
+      "command": [
+        "npm",
+        "--prefix",
+        "ui/server-components",
+        "test"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "T4-B06",
+      "work": "disposable Chromium server components",
+      "command": [
+        "npm",
+        "--prefix",
+        "ui/server-components",
+        "run",
+        "test:browser"
+      ],
+      "status": "pending",
+      "requires": "Pinned dependencies and laboratory browser configuration."
+    },
+    {
+      "id": "T4-B07",
+      "work": "documentation guard",
+      "command": [
+        "sh",
+        "scripts/verify-docs.sh"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "T4-B08",
+      "work": "real remote File Manager, xterm and MCP handover",
+      "status": "blocked",
+      "requires": "Native HTTP admission and independent transport qualification, actual AMF/Auth/ANP/ZERO wiring, installer qualification; not completed in this candidate."
+    },
+    {
+      "id": "T4-E01",
+      "work": "Verify a File Manager request whose account or visibility expires during channel open returns before native admission or dispatch",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-control",
+        "file_authority_expiring_during_open_is_denied"
+      ],
+      "source_base": "d3e2b25a6dbe11a51ef3b2af130595f8ad350ad6",
+      "status": "pending",
+      "environment": "isolated Linux sandbox or authorized Server Lab",
+      "source_revision": "dcb06da8a3bc8e9d0ffa97050cb22d98e18f7c61"
+    },
+    {
+      "id": "T4-E02",
+      "work": "File Manager pending request deadline, no automatic replay, idle pause and fresh workspace reopen",
+      "command": [
+        "node",
+        "ui/server-components/test.mjs"
+      ],
+      "status": "pending",
+      "environment": "local sandbox, Node 22 or later",
+      "source_base": "d3e2b25a6dbe11a51ef3b2af130595f8ad350ad6",
+      "source_revision": "dcb06da8a3bc8e9d0ffa97050cb22d98e18f7c61"
+    },
+    {
+      "id": "T4-E03",
+      "work": "Native identity compatibility adapter accepts one exact nonzero 32-byte account credential; session and membership authorization remain separate",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-control",
+        "native_identity_uses_one_exact_nonzero_account_token"
+      ],
+      "status": "pending",
+      "environment": "isolated Linux sandbox or authorized Server Lab",
+      "source_base": "c557e0f9e40208309766cb5b0801ff43a45f4885",
+      "source_revision": "056fa4cfd52b4c3ceace7d3c2002b538c27de15a"
+    },
+    {
+      "id": "T4-F01",
+      "work": "Hold four authorized file workers open in a disposable Bridge fixture, expect HTTP 503 for a fifth without a native admission, disconnect a client and verify capacity stays held until the native worker finishes",
+      "requires": "Extend the isolated native File Manager integration fixture with a controllable provisioned runtime",
+      "source_base": "626d759287b035f61ac67c8484393388de67fc5c",
+      "status": "pending",
+      "environment": "isolated Linux sandbox",
+      "source_revision": "a52965cbc5e01489926bddba305078256613bd6c"
+    },
+    {
+      "id": "T4-G01",
+      "work": "Native copy between two enrolled resources. Verify exact grants, same-Ship context, destination generation change, the 2 KiB bound, create-only behavior, uncertain response handling and source retention.",
+      "status": "pending",
+      "source_base": "33d8db3273643995081c003460a2b4a471bedda5",
+      "environment": "isolated native Bridge fixture; extend fixture with two qualified resources",
+      "source_revision": "f3eda6f62fd21501f806583e4dbe99cf6d30879c"
+    },
+    {
+      "id": "T4-G02",
+      "work": "Qualify the browser copy picker by toolbar and context click, destination lookup failure, expired grant, cancellation, stale tab, confirmed byte count, and timeout without auto-replay",
+      "status": "pending",
+      "environment": "isolated Chromium Bridge fixture",
+      "requires": "Extend the browser fixture with two visible file-enabled resources and signed native read/create operations",
+      "source_revision": "5dde18479f29b305065db1c7fc42d82aa1f2de49"
+    },
+    {
+      "id": "T4-P01",
+      "work": "Reject observations that expire during native authority lookup; enforce the same age/skew at cache publication and projection; never compute CPU across Ships",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-control",
+        "native_observation::tests"
+      ],
+      "status": "pending",
+      "source_base": "3b1c30b96e0bcb7e16b361d1e9e32dd46e8b811b",
+      "environment": "isolated Linux native lab",
+      "requires": "Native delayed-verification end-to-end fixture remains separate"
+    },
+    {
+      "id": "T4-P02",
+      "work": "Verify a signed sample that completes after a newer sample cannot replace it. Cover same-generation timestamp regression and connector generation rotation.",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-control",
+        "native_observation::tests"
+      ],
+      "source_base": "1856439",
+      "status": "pending",
+      "environment": "isolated local Linux sandbox",
+      "source_revision": "0ce59f7a0de2bf9814692ac995dcda58650b5a44"
+    },
+    {
+      "id": "T4-G03",
+      "work": "Confirm private copy response correlates the authorized source and destination jobs with their entries in the scoped operation history",
+      "requires": "T4-G01 two-resource native fixture",
+      "status": "pending",
+      "environment": "isolated Linux sandbox",
+      "source_revision": "821fffc8046213cb8f6978b259de529dcb1ea03a"
+    },
+    {
+      "id": "T4-G04",
+      "work": "Conditional delete refuses a same-content replacement inode. The legacy delete encoding remains byte-compatible and the conditional identity is signed.",
+      "status": "pending",
+      "environment": "isolated native Linux sandbox",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "actual_directory_and_file_operations"
+      ],
+      "source_revision": "6a9bbaacaa91d92b61df6168ebfb04047aaa278c"
+    },
+    {
+      "id": "T4-G05",
+      "work": "Verify signed conditional file identity and backward-compatible legacy delete encoding",
+      "status": "pending",
+      "environment": "isolated Linux sandbox",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-domain",
+        "typed_read"
+      ],
+      "source_revision": "6a9bbaacaa91d92b61df6168ebfb04047aaa278c"
+    },
+    {
+      "id": "T4-G06",
+      "status": "pending",
+      "environment": "isolated native Bridge fixture",
+      "requires": "Two enrolled resources with exact stat/read/create/remove grants",
+      "work": "Qualify same-Ship cross-resource move: require signed source identity, retain source on failed or uncertain create, refuse replaced source, report partial success, verify returned native jobs, reject stale grants and manual replay without overwriting destination",
+      "source_revision": "b2550dbf22c2c420748b681bd0d6e377b2e33a86"
+    },
+    {
+      "id": "T4-W01",
+      "work": "Native claimed file-write authority: valid exact worker, read-path denial, wrong worker key, forged/substituted dispatch and cancellation",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-store",
+        "--features",
+        "live",
+        "--test",
+        "mapper_live",
+        "native_current_claimed_file_write_authority",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "status": "pending",
+      "requires": "Pinned disposable native engine and short non-production ARCUM_MAP_LAB."
+    },
+    {
+      "id": "T4-W02",
+      "work": "Independent read/write proof scopes and exact provisioned write pins",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--lib"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "T4-W03",
+      "work": "Provision and qualify separately authenticated write worker and write attestor for actual HTTP file writes and cross-resource transfer",
+      "status": "pending",
+      "requires": "Exact write grant, enrolled write ceiling, separate protected worker/attestor custody and disposable private file root. No production activation. Set ARCUM_SSDB_BIN, ARCUM_MAP_LAB and ARCUM_FILE_HTTP_WRITE_CONFIG to isolated paths and run under non-root UID. Cross-resource qualification is separate.",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--test",
+        "native_file_fast_browser_flow",
+        "native_disposable_file_write_http_flow",
+        "--",
+        "--exact",
+        "--nocapture"
+      ]
+    },
+    {
+      "id": "T4-TAT01",
+      "work": "Actual independent native terminal attestor process, successful AFP1 5/6 exchange, peer identity, repeated fresh proof and loss revocation through actual PTY; cross-host transport and browser separate",
+      "status": "pending",
+      "requires": "Qualified deployment composition and native proof service; no cached authority",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--",
+        "--include-ignored",
+        "--test-threads=1"
+      ]
+    },
+    {
+      "id": "T4-TAT02",
+      "work": "Mount qualified cross-host terminal carrier and independent closure, test browser session and expiry; no replay after uncertainty",
+      "status": "pending",
+      "requires": "Canonical ANP/ZERO and independently provisioned current terminal proof source",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--test",
+        "native_file_fast_browser_flow",
+        "native_terminal_claim_to_attested_pty",
+        "--",
+        "--exact",
+        "--nocapture"
+      ]
+    },
+    {
+      "id": "T4-CONSOLIDATED-01",
+      "work": "Compile consolidated main; qualify uncertain ordinary file mutation and cross-resource transfer after fresh listing, and refuse detached form submits.",
+      "status": "pending",
+      "requires": "Pinned source, existing SSDB client and isolated browser fixture",
+      "command": [
+        "node",
+        "ui/server-components/browser-test.mjs"
+      ]
+    },
+    {
+      "id": "T4-CONSOLIDATED-02",
+      "work": "Compile consolidated all-target Rust workspace; retain independent-host transport and native authority gates.",
+      "status": "pending",
+      "requires": "Pinned local SSDB engine source and locked dependencies",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets"
+      ]
+    },
+    {
+      "id": "T4-U01",
+      "source_revision": "8be498d1a942c0aa44614a9036ef32f3b99b644e",
+      "status": "pending",
+      "environment": "local sandbox and two provisioned VPSs",
+      "work": "Qualify the combined source with Bridge on srv22073 and destination on srv22075. Preserve canonical ANP and ZERO gates and verify the embedded runtime path before claiming remote execution."
+    },
+    {
+      "id": "T4-PACE-SHARED-01",
+      "status": "pending",
+      "work": "Qualify process-shared SSDB client pacing for Bridge and independent attestor, including shared caller limits, child restart, invalid ledger, time bounds and actual native HTTP write receipt.",
+      "requires": "Same host and trusted same-UID private local pacing directory supplied to both processes through ARCUM_SSDB_PACING_DIR; distinct-UID custody and cross-host budget coordination not provided by this candidate.",
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--test",
+        "native_file_fast_browser_flow",
+        "native_disposable_file_write_http_flow",
+        "--",
+        "--exact",
+        "--nocapture"
+      ]
+    },
+    {
+      "id": "T4-CONSOLE-HTTP-01",
+      "status": "pending",
+      "work": "Qualify real native browser console with separate worker and independent closure, exact credential scope, input/output, resize and cancellation; connect Mini Horizon cross-host carrier and verify live topology.",
+      "requires": "Qualified runtime provider, canonical ANP/ZERO, signed current terminal proof and full locked build",
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "arcum-control",
+        "--all-targets",
+        "--features",
+        "live"
+      ]
+    }
+  ],
+  "source_revision": "8ba7ead3ce36d34e84fbd26a02d6895939e95aa0",
+  "attempts": [
+    {
+      "ids": [
+        "T4-B01"
+      ],
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "--workspace"
+      ],
+      "scope": "Isolated VPS candidate with pinned local libssdb substituted for git fetch.",
+      "exit": 124,
+      "result": "Timed out compiling proc-macro2 after cache lock wait; canonical manifest and lock restored byte-for-byte.",
+      "log": "/data/arcum-lab/arcum-native-admission.IznUKv/bulk-check.log"
+    },
+    {
+      "ids": [
+        "T4-D01"
+      ],
+      "scope": "Exact embedded freshness helper only, local sandbox Node",
+      "command": [
+        "node",
+        "monitor-test.mjs"
+      ],
+      "exit": 0,
+      "result": "All 17 boundary/malformed-sample assertions passed; integrated Bridge VM and browser checks remain pending."
+    },
+    {
+      "ids": [
+        "T4-D01"
+      ],
+      "scope": "Exact committed Bridge JS, VM regression and inventory mapping blobs verified on disposable Server Lab",
+      "command": [
+        "node",
+        "ui/server-components/bridge-read-test.mjs"
+      ],
+      "exit": 0,
+      "result": "Six regression groups passed including stale sample display and selection/cancellation."
+    },
+    {
+      "ids": [
+        "T4-D02"
+      ],
+      "scope": "Real headless Chromium disposable Bridge fixture with clock advance and exact product assets, no live operations",
+      "command": [
+        "node",
+        "ui/server-components/inventory-browser-test.mjs"
+      ],
+      "exit": 0,
+      "result": "Versioned modules, filtering, expired signed observation and no additional authority read passed."
+    },
+    {
+      "ids": [
+        "T4-E01"
+      ],
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "--workspace"
+      ],
+      "scope": "Local Linux sandbox, pre-test compilation with Rust 1.89.0",
+      "exit": 101,
+      "result": "Cargo could not authenticate to fetch https://github.com/TEST11R/ssdb-grid at c2715349e4b3fdcfb517e6e86fd7510bdac91742. Compilation did not start. Regression test remains pending."
+    },
+    {
+      "ids": [
+        "T4-E01",
+        "T4-E02"
+      ],
+      "source_revision": "dcb06da8a3bc8e9d0ffa97050cb22d98e18f7c61",
+      "environment": "Local Linux sandbox, Rust 1.89.0",
+      "scope": "Locked workspace build validation. No regression or qualification suite executed.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "source_provenance": "GitHub connector blobs for TEST11R/ssdb-grid at c2715349e4b3fdcfb517e6e86fd7510bdac91742 validated with git hash-object against the recursive Git tree. Cargo directory replacement keeps the pinned Git source and lockfile. AMF workspace member manifests are normalized for the local directory source where applicable.",
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-bulk-check.log",
+      "log_sha256": "d2f766e4849a4d12766c91ffae9c23f194e5042e9323c30b0be28faa0c3188bd"
+    },
+    {
+      "ids": [
+        "T4-E01",
+        "T4-E02"
+      ],
+      "source_revision": "dcb06da8a3bc8e9d0ffa97050cb22d98e18f7c61",
+      "environment": "Local Linux sandbox, Rust 1.89.0",
+      "scope": "Locked workspace build validation. No regression or qualification suite executed.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "source_provenance": "GitHub connector blobs for TEST11R/ssdb-grid at c2715349e4b3fdcfb517e6e86fd7510bdac91742 validated with git hash-object against the recursive Git tree. Cargo directory replacement keeps the pinned Git source and lockfile. AMF workspace member manifests are normalized for the local directory source where applicable.",
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-bulk-build.log",
+      "log_sha256": "2ca93e727101129e59641951d5a023acacb2eeede2772b9bf00d00bc6ff62db4"
+    },
+    {
+      "ids": [
+        "T4-E03"
+      ],
+      "source_revision": "056fa4cfd52b4c3ceace7d3c2002b538c27de15a",
+      "environment": "Local Linux sandbox, Rust 1.89.0",
+      "scope": "Workspace build validation only. Qualification suites pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-identity-check.log",
+      "log_sha256": "7c3690d96b846ecff2394289ea76de6a8c2653a63570fc9a0e2ef5841c403403"
+    },
+    {
+      "ids": [
+        "T4-E03"
+      ],
+      "source_revision": "056fa4cfd52b4c3ceace7d3c2002b538c27de15a",
+      "environment": "Local Linux sandbox, Rust 1.89.0",
+      "scope": "Workspace build validation only. Qualification suites pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-identity-build.log",
+      "log_sha256": "0ddd46c2da207ed004b6f505b0b9b660b13767df6a0aa54f08d57b2066ed2319"
+    },
+    {
+      "ids": [
+        "T4-B02",
+        "T4-B03"
+      ],
+      "source_revision": "c2715349e4b3fdcfb517e6e86fd7510bdac91742",
+      "environment": "Local Linux sandbox, Rust 1.89.0",
+      "scope": "Disposable prerequisite binary from GitHub blobs checked against the pinned SSDB tree. No native service or test was run.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "build",
+        "--locked",
+        "--offline",
+        "--release",
+        "-p",
+        "ssdb-reception",
+        "--bin",
+        "ssdb"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/ssdb-grid-native-build-retry.log",
+      "log_sha256": "ec4bb4381f88590d40cfeb395fd57142fce41ba0b96fa31f4a60b3fdaa34570c",
+      "binary": "/workspace/scratch/ssdb-grid/target/release/ssdb",
+      "binary_sha256": "f29a7b59c281a2c131a9c494d6b61e2bc0901462f65c51cf17c7b484ffd58a36"
+    },
+    {
+      "ids": [
+        "T4-F01"
+      ],
+      "source_revision": "a52965cbc5e01489926bddba305078256613bd6c",
+      "scope": "Local Linux sandbox, Rust 1.89.0, previously blob-verified pinned Cargo directory source. Build validation only.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--offline",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-batch-f-check.log",
+      "log_sha256": "e3430d49ae7ded4e090293516059abfbf5438e3b346fd6a3729d9b2e75153062"
+    },
+    {
+      "ids": [
+        "T4-F01"
+      ],
+      "source_revision": "a52965cbc5e01489926bddba305078256613bd6c",
+      "scope": "Local Linux sandbox, Rust 1.89.0, previously blob-verified pinned Cargo directory source. Build validation only.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--offline",
+        "--locked",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-batch-f-build.log",
+      "log_sha256": "e938d8bba31a8c7da90f43b7bc0c8707572fa267bf6d5ba7d534c2624338b97a"
+    },
+    {
+      "ids": [
+        "T4-G01"
+      ],
+      "source_revision": "f3eda6f62fd21501f806583e4dbe99cf6d30879c",
+      "scope": "Locked build validation in the local Linux sandbox. Native copy qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-copy-check.log",
+      "log_sha256": "67ef8def54d21f0e6392bdb2d9a1f2fdd60f99262c7be9fc3961a6a548dc1dad"
+    },
+    {
+      "ids": [
+        "T4-G01"
+      ],
+      "source_revision": "f3eda6f62fd21501f806583e4dbe99cf6d30879c",
+      "scope": "Locked build validation in the local Linux sandbox. Native copy qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-copy-build.log",
+      "log_sha256": "aeb0156adc538f8c402a3483ac18aeb974cfb950bd597b9307a62c20fdb97c5a"
+    },
+    {
+      "ids": [
+        "T4-G02"
+      ],
+      "source_revision": "5dde18479f29b305065db1c7fc42d82aa1f2de49",
+      "scope": "Locked local build and static checks. Browser qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-copy-picker-build.log",
+      "log_sha256": "392916efb8311a56549840d7002bfbc1b0fb81ae4d2980132263f145f6b43fb6"
+    },
+    {
+      "ids": [
+        "T4-P02"
+      ],
+      "source_revision": "0ce59f7a0de2bf9814692ac995dcda58650b5a44",
+      "scope": "Linux sandbox compilation only. Qualification suites were not executed.",
+      "source_provenance": "The pinned libssdb source is unchanged and verified against the Git tree.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--workspace",
+        "--offline"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-dec08-build.log",
+      "log_sha256": "70ef4a0e4adb7cb5950a75e36991de9fced1f690a28ef3a133b78e1547052689"
+    },
+    {
+      "ids": [
+        "T4-P02"
+      ],
+      "source_revision": "0ce59f7a0de2bf9814692ac995dcda58650b5a44",
+      "scope": "Linux sandbox compilation only. Qualification suites were not executed.",
+      "source_provenance": "The pinned libssdb source is unchanged and verified against the Git tree.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--workspace",
+        "--offline",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-dec08-check.log",
+      "log_sha256": "14037312565dadcc4739e9bb37971c4659a79515278da5c566a15023b787a650"
+    },
+    {
+      "ids": [
+        "T4-G03"
+      ],
+      "source_revision": "821fffc8046213cb8f6978b259de529dcb1ea03a",
+      "scope": "Locked Linux sandbox compilation only. Qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-install-history-check.log",
+      "log_sha256": "324e5d220f114fbd1171e5fc63133479df492464af96935c35da404163bf9fee"
+    },
+    {
+      "ids": [
+        "T4-G03"
+      ],
+      "source_revision": "821fffc8046213cb8f6978b259de529dcb1ea03a",
+      "scope": "Locked Linux sandbox compilation only. Qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-install-history-build.log",
+      "log_sha256": "794142a4288b2ff44e9be4702202f7c961d0489691254555335093bc5afed348"
+    },
+    {
+      "ids": [
+        "T4-G04",
+        "T4-G05"
+      ],
+      "source_revision": "6a9bbaacaa91d92b61df6168ebfb04047aaa278c",
+      "scope": "Local workspace compilation. Qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-file-identity-check.log",
+      "log_sha256": "382ff97049db5ef4cec79f2f8e80aa9d5703978d5f35ca4dec62f8ca66dc18d9"
+    },
+    {
+      "ids": [
+        "T4-G04",
+        "T4-G05"
+      ],
+      "source_revision": "6a9bbaacaa91d92b61df6168ebfb04047aaa278c",
+      "scope": "Local workspace compilation. Qualification remains pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-file-identity-build.log",
+      "log_sha256": "fcbd6715b33941d71bce2e5b71c787a4bcf92224543b44f2af7023972c7ad373"
+    },
+    {
+      "ids": [
+        "T4-G06"
+      ],
+      "source_revision": "b2550dbf22c2c420748b681bd0d6e377b2e33a86",
+      "scope": "Locked local workspace compilation only",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "check",
+        "--locked",
+        "--offline",
+        "--workspace",
+        "--all-targets",
+        "--features",
+        "arcum-control/live,arcum-connector/live,arcum-store/live"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-move-check.log",
+      "log_sha256": "dc9cf8df654cdb9df53e38360735cb4dd815c55aafe24116b83be5a014fb3a11"
+    },
+    {
+      "ids": [
+        "T4-G06"
+      ],
+      "source_revision": "b2550dbf22c2c420748b681bd0d6e377b2e33a86",
+      "scope": "Locked local workspace compilation only",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-move-build.log",
+      "log_sha256": "beb71470de77fdf7384fbc83ca85de50a84906dc3ccb00cad60cde058aebf54e"
+    },
+    {
+      "ids": [
+        "T4-G07"
+      ],
+      "source_revision": "7737442072d6bff350594564daf462d004a6029d",
+      "scope": "Local workspace compilation and static checks. Browser and native qualification pending.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--offline",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-move-picker-build.log",
+      "log_sha256": "7f0bee261facc4063d85eeffa2a4b7e16bb0fd5baf9a134ef8439dcc8e5ee873"
+    },
+    {
+      "ids": [
+        "T4-G02",
+        "T4-G07"
+      ],
+      "source_revision": "4d13228b56801948c05f0288b86d407937e85ac9",
+      "scope": "Actual Chromium disposable UI with scripted HTTP responses on Shellway srv22075; no native operations. Copy and move, exact grants, context cancellation, preflight denial, malformed and failed receipt, submitted timeout without replay, confirmed and partial moves, missing move grants and one listing refresh passed. T4-G02 still needs stale-tab and native-flow qualification.",
+      "command": [
+        "node",
+        "ui/server-components/transfer-browser-test.mjs"
+      ],
+      "exit": 0,
+      "log": "/data/arcum-lab/shellway-transfer-q/transfer-expanded.log"
+    },
+    {
+      "ids": [
+        "T4-W01",
+        "T4-W02"
+      ],
+      "scope": "Shellway srv22075 staged source, locked offline all-targets type check only; no tests executed",
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "-p",
+        "arcum-store",
+        "-p",
+        "arcum-connector",
+        "-p",
+        "arcum-control",
+        "--all-targets",
+        "--features",
+        "arcum-store/live,arcum-connector/live",
+        "-j",
+        "2"
+      ],
+      "exit": 0,
+      "log": "/data/arcum-lab/independent-write-attestation-c805d396/check.log"
+    },
+    {
+      "ids": [
+        "T4-W03"
+      ],
+      "scope": "Separate-process HTTP FileCreate fixture compiled; no execution result",
+      "command": [
+        "cargo",
+        "check",
+        "--offline",
+        "--locked",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--test",
+        "native_file_fast_browser_flow",
+        "-j",
+        "2"
+      ],
+      "exit": 0,
+      "log": "/data/arcum-lab/independent-write-attestation-c805d396/write-http-check.log"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "8be498d1a942c0aa44614a9036ef32f3b99b644e",
+      "environment": "local Linux sandbox; Rust 1.89.0; previously verified pinned AMF, ANP and SSDB source inputs as applicable",
+      "scope": "Locked workspace compilation; upstream fixture evidence retained at its original revision",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "build",
+        "--locked",
+        "--workspace"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/arcum-terminal-v4-unified-baseline-build.log",
+      "log_sha256": "1c6a52fb7fbbb2dc7bcbb27fe66bc02b081ecc0cb6ebdf4d66423a990dd25dee"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "scope": "Disposable localhost native release bootstrap and restart only; no VPS or remote effect acceptance",
+      "source_revision": "8be498d1a942c0aa44614a9036ef32f3b99b644e",
+      "command": [
+        "python3",
+        "tests/native_release_smoke.py",
+        "--bundle",
+        "BUNDLE",
+        "--key",
+        "TRUSTED_PUBLIC_KEY",
+        "--version",
+        "4.2.0",
+        "--source-revision",
+        "8be498d1a942c0aa44614a9036ef32f3b99b644e",
+        "--fixture-parent",
+        "PROTECTED_PRIVATE_DIRECTORY"
+      ],
+      "exit": 0,
+      "result": "Real signed bundle staged, state binding verified, two healthy Bridge restarts, deliberate mismatches rejected. First attempt refused the /tmp directory chain and used a protected home directory on retry.",
+      "log": "/workspace/scratch/unified-native-release-smoke-retry.log",
+      "log_sha256": "7972c961526a58102b6596c0611faea8b3384afe20f0a39213c335e2d35b6174"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "f85f838b2baf87239b26a21c70ad437f5d6bb359",
+      "scope": "Chromium and Node disposable UI fixtures passed after fixing assertions that require an empty element collection. The PTY in this browser fixture is simulated. The live native path remains open.",
+      "commands": [
+        "npm test",
+        "npm run test:browser"
+      ],
+      "exit": 0,
+      "log": "/workspace/scratch/terminal-consolidated-ui-retry.log",
+      "log_sha256": "a21a6439b070fbf572544bba73923744ea6c27965755ee030ea1b75ca99d29b6"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "59a926d25eed0d59ce7f93da5054807fa9ff8cf4",
+      "scope": "Single-host native SSDB signed admission, independent fresh attestation, real non-root PTY and cancellation. No live browser, canonical ANP or two-host effect acceptance.",
+      "command": [
+        "cargo",
+        "+1.89.0",
+        "--config",
+        "/workspace/scratch/arcum-terminal-v4-verified-source.toml",
+        "test",
+        "--locked",
+        "--offline",
+        "-p",
+        "arcum-connector",
+        "--features",
+        "live",
+        "--test",
+        "native_file_fast_browser_flow",
+        "native_terminal_claim_to_attested_pty",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "environment": "ARCUM_SSDB_BIN pinned local release, ARCUM_MAP_LAB a protected disposable directory under the task user home",
+      "exit": 0,
+      "log": "/workspace/scratch/terminal-local-native-pty.log",
+      "log_sha256": "b8da033df15dcee38735472f22727d2126bc215e028c7fe9074d95e3fe617e0e"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "874af1732fd3bb3d5408b18a7ac13471263322c6",
+      "scope": "Disposable Linux file operations including identity-conditional removal passed.",
+      "baseline_instrumented": false,
+      "exit": 0,
+      "log": "/workspace/scratch/terminal-local-file-identity.log",
+      "log_sha256": "613670c15caa2aa3a32833fb21faa24c17539cd84de212d841aafafb1cbaf901"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "874af1732fd3bb3d5408b18a7ac13471263322c6",
+      "scope": "Chromium signed in over pinned loopback HTTPS, listed, previewed and downloaded exact native SSDB-backed bytes. Separate native write returned 503.",
+      "baseline_instrumented": false,
+      "exit": 101,
+      "log": "/workspace/scratch/terminal-local-native-file-http.log",
+      "log_sha256": "f7ba65e9f5d15859bcf31f20d03aa7b9943a58d763f9d23c4f388f12a911a6b7"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "874af1732fd3bb3d5408b18a7ac13471263322c6",
+      "scope": "Fresh isolated write retry also returned 503. The fixture destination file existed.",
+      "baseline_instrumented": false,
+      "exit": 101,
+      "log": "/workspace/scratch/terminal-local-native-file-write-retry.log",
+      "log_sha256": "e499912186de3d0f905ae8a25f8b4a0bc06375482f909038cee464a42d8fb510"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "874af1732fd3bb3d5408b18a7ac13471263322c6",
+      "scope": "Temporary diagnostic located SSDB rejection during post-execution receipt verification. The temporary code was restored. No write was replayed against the same fixture.",
+      "baseline_instrumented": true,
+      "exit": 101,
+      "log": "/workspace/scratch/terminal-native-write-phase-diagnostic.log",
+      "log_sha256": "28a4db156196e33e4b7c57f1b13b5761b567a286f97fb24fa0791527af448c2e"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "216d043",
+      "scope": "Unpublished and reverted diagnosis candidate; locally verify exact dispatch reply with its pinned connector key before unchanged durable SSDB confirmation.",
+      "exit": 101,
+      "result": "Fresh disposable native write still returned HTTP 503. The failed candidate did not identify the underlying native rejection, so original validation was restored.",
+      "log": "/workspace/scratch/terminal-native-write-pinned-reply.log",
+      "log_sha256": "fd2c68bb548676cd81a9a2b0190b667cf6482cb5990c19d018d739b5708b5507"
+    },
+    {
+      "ids": [
+        "T4-U01"
+      ],
+      "source_revision": "00bb235f8d266393d2710e7743679281d1383bc9",
+      "scope": "Disposable local native write rerun with a separately built pinned SSDB engine instrumented only to log typed local rejections. Stock engine bytes and source restored. Diagnostic binary not published or deployed.",
+      "exit": 101,
+      "result": "The engine reported Rate on the post-write path. Terminal returned 503. The case requires coordination of the caller proof budget across Bridge and independent attestor processes. No server limits or signed confirmation gates were changed.",
+      "log": "/workspace/scratch/terminal-engine-diagnostic-write.log",
+      "log_sha256": "61054e1e2554d7b9e0e6d653ae16a284116074889996a84870aa654b85043550",
+      "engine_log_sha256": "6c985cd198757665dff5f1939392c4b458c0e640ec957b580b1c3df3a37ae08b"
+    }
+  ],
+  "local_environment": {
+    "sandbox": "Python/Node available; Rust and GitHub DNS unavailable.",
+    "queue_validator": "Six local Python unit tests passed; not product qualification."
+  },
+  "completed_checks": [
+    {
+      "ids": [
+        "T4-D01",
+        "T4-D02"
+      ],
+      "status": "passed",
+      "scope": "UI only, not native qualification",
+      "product_revision": "6ef47b8fe16256820e20c1b37800decffe804a44"
+    },
+    {
+      "id": "T4-G07",
+      "status": "passed",
+      "environment": "isolated Chromium Bridge fixture",
+      "requires": "T4-G06 native move fixture or an isolated real browser UI fixture with explicit scripted HTTP response cases",
+      "work": "Verify move toolbar and file context actions require source scopes, explain the source removal, send exact grants, distinguish confirmed move and partial copy, refresh source listing once, and never replay a timeout",
+      "source_revision": "4d13228b56801948c05f0288b86d407937e85ac9",
+      "scope": "Disposable real Chromium scripted HTTP fixture only",
+      "log": "/data/arcum-lab/shellway-transfer-q/transfer-expanded.log"
+    }
+  ],
+  "executed_checks": [
+    {
+      "ids": [
+        "T4-TAT01"
+      ],
+      "scope": "Partial actual VPS direct build and local component regressions only: 13 connector tests passed, including actual PTY and independent signed fixture proof outage; native terminal claim 1 passed. Not a mounted independent-process or cross-host qualification.",
+      "exit": 0,
+      "log": "/data/arcum-lab/terminal-attested-runtime-20261208/connector.log"
+    },
+    {
+      "ids": [
+        "T4-TAT02"
+      ],
+      "scope": "Direct Rust compile and actual native SSDB same-host claim to ATO4 to signed native proof and real non-root PTY; cancellation leaves native job CancelRequested. Single process fixture with distinct keys, not browser or independent host.",
+      "exit": 0,
+      "log": "/data/arcum-lab/terminal-attested-runtime-20261208/e2e.log"
+    },
+    {
+      "ids": [
+        "T4-PACE-SHARED-01"
+      ],
+      "source_revision": "f209319c34d0a57a4bc9f06e3440ea39b66961b6",
+      "scope": "Same-host isolated stock SSDB, shared pacing, real authenticated native HTTP FileCreate; exact contents and receipt confirmed; RAM-backed fixture only. Remaining disk, reboot and cross-host checks open.",
+      "exit": 0,
+      "log": "/run/arcum-write.kdBxoF/result.log",
+      "elapsed_seconds": 16.53
+    },
+    {
+      "ids": [
+        "T4-PACE-SHARED-01"
+      ],
+      "source_revision": "f209319c34d0a57a4bc9f06e3440ea39b66961b6",
+      "scope": "Same binaries on disk-backed disposable fixture; HTTP 503; no confirmed write.",
+      "status": "failed",
+      "log": "/data/arcum-lab/pacing-correct.4Ea145/result.log",
+      "elapsed_seconds": 146.39
+    },
+    {
+      "ids": [
+        "T4-PACE-SHARED-01"
+      ],
+      "scope": "Same f209319 fixture binaries on durable root-disk ext4 private state under /var/lib, runtime pacing directory under /run, same-host non-root worker and attestor, authenticated HTTP write and exact contents passed. 21.90s. Separate /var/tmp attempt refused during startup; durable slow attached disk and cross-host qualification still pending.",
+      "exit": 0,
+      "log": "/var/lib/arcum-dw.AAU5CH/result.log"
+    },
+    {
+      "ids": [
+        "T4-PACE-SHARED-01"
+      ],
+      "scope": "Installer explicit private shared-pacing directory validation, opt-in and unsafe path refusal: 3 local Python unit tests passed.",
+      "exit": 0,
+      "log": "/data/arcum-lab/installer-pacing.Ddg2rq/tests/test_native_pacing.py"
+    },
+    {
+      "ids": [
+        "T4-TAT02"
+      ],
+      "scope": "New native_terminal_http_flow regression; real authenticated HTTP, same-host non-root PTY, fresh native proof, exact credential isolation; not browser or cross-host qualification",
+      "exit": 0,
+      "elapsed_seconds": 64.55,
+      "log": "/data/arcum-lab/console-frame-fix.RObVA0/fixture (points to durable fixture test.log)"
+    }
+  ]
+}
