@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 pub mod contract;
+pub mod cp167;
 pub mod error;
 pub mod host_detect;
 pub mod host_os;
@@ -22,6 +23,7 @@ pub use contract::{
     QueryRequest, ResourceCeilings, SecurityProfile, SecurityRequirement, SpawnRequest,
     SpawnResult, StopRequest, TaskIdentity, WorkloadBinding,
 };
+pub use cp167::{BoundZeroAuthority, Cp167Harness, Cp167UnixAuthority};
 pub use error::WorkloadError;
 pub use host_detect::{ControlState, HostControlReport, detect_host_controls};
 pub use host_os::HostOsBackend;

@@ -243,6 +243,27 @@ impl HostRuntime {
         Ok(runtime)
     }
 
+    /// Zero-native runtime bound to a CP167 broker `APP_*` Unix socket.
+    /// Missing or unready sockets fail closed; Host OS fallback is rejected.
+    pub fn create_zero_native_cp167(
+        data_dir: impl AsRef<Path>,
+        worker: impl AsRef<Path>,
+        auth_seed: [u8; 32],
+        socket: impl AsRef<Path>,
+        manifest_index: u32,
+        lease_expires_unix_ms: u64,
+    ) -> Result<Self, HostRuntimeError> {
+        let mut runtime = Self::create(data_dir, worker, auth_seed, OperatingMode::ZeroNative)?;
+        runtime.workloads = WorkloadOrchestrator::zero_native_cp167(
+            1,
+            socket,
+            manifest_index,
+            lease_expires_unix_ms,
+        )
+        .map_err(|_| HostRuntimeError::NotReady)?;
+        Ok(runtime)
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
@@ -632,9 +653,6 @@ impl HostRuntime {
         idempotency_key: u64,
         input: &[u8],
     ) -> Result<ReceiptSnapView, HostRuntimeError> {
-        if self.mode == OperatingMode::ZeroNative {
-            return Err(HostRuntimeError::Mode);
-        }
         let request = ActionInvokeRequest {
             action: ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
             version: version(1, 0, 0),
@@ -657,7 +675,7 @@ impl HostRuntime {
                 .revision,
             input: input.to_vec(),
             deadline: Duration::from_secs(5),
-            mode: OperatingMode::HostOs,
+            mode: self.mode,
         };
         let fingerprint = request_fingerprint(&request);
         if let Some(existing) = self.receipts.get(&(
@@ -946,6 +964,9 @@ impl HostRuntime {
                 .query(identity, &spawned)
                 .map_err(|_| HostRuntimeError::Denied)?;
             if status.exit != ExitState::Running {
+                return Ok(status);
+            }
+            if self.mode == OperatingMode::ZeroNative {
                 return Ok(status);
             }
             if std::time::Instant::now() >= deadline {

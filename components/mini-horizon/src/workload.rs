@@ -7,11 +7,13 @@ use crate::bindings::{AppContext, Binding, BindingError, BindingManager, Operati
 use crate::bootstrap::{ApplicationClients, Manifest, VerifiedApp};
 use crate::registry::Catalogues;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 use zero_workload::contract::{
     CONTRACT_VERSION, EffectClass, OperatingMode, QueryRequest, ResourceCeilings,
     SecurityRequirement, SpawnRequest, StopRequest, WorkloadBinding,
 };
+use zero_workload::cp167::{BoundZeroAuthority, Cp167UnixAuthority};
 use zero_workload::{SpawnResult, WorkloadError, WorkloadRuntime, WorkloadStatus};
 
 /// App-scoped secret held by the orchestrator. Never shared across apps.
@@ -41,7 +43,7 @@ struct AppScope {
 
 /// Shared-provider orchestration that keeps two apps isolated.
 pub struct WorkloadOrchestrator {
-    runtime: WorkloadRuntime,
+    runtime: WorkloadRuntime<BoundZeroAuthority>,
     apps: BTreeMap<(String, String), AppScope>,
     next_reservation: u64,
 }
@@ -65,7 +67,7 @@ impl From<WorkloadError> for OrchestrationError {
 impl WorkloadOrchestrator {
     pub fn host_os(policy_generation: u64) -> Self {
         Self {
-            runtime: WorkloadRuntime::host_os(policy_generation),
+            runtime: WorkloadRuntime::host_os_bound(policy_generation),
             apps: BTreeMap::new(),
             next_reservation: 1,
         }
@@ -73,13 +75,38 @@ impl WorkloadOrchestrator {
 
     pub fn zero_native_unready(policy_generation: u64) -> Self {
         Self {
-            runtime: WorkloadRuntime::zero_native_unready(policy_generation),
+            runtime: WorkloadRuntime::zero_native(
+                policy_generation,
+                BoundZeroAuthority::fail_closed(),
+            ),
             apps: BTreeMap::new(),
             next_reservation: 1,
         }
     }
 
-    pub fn runtime(&self) -> &WorkloadRuntime {
+    pub fn zero_native_cp167(
+        policy_generation: u64,
+        socket: impl AsRef<Path>,
+        manifest_index: u32,
+        lease_expires_unix_ms: u64,
+    ) -> Result<Self, WorkloadError> {
+        let authority = Cp167UnixAuthority::connect(
+            socket,
+            manifest_index,
+            policy_generation,
+            lease_expires_unix_ms,
+        )?;
+        Ok(Self {
+            runtime: WorkloadRuntime::zero_native(
+                policy_generation,
+                BoundZeroAuthority::cp167(authority),
+            ),
+            apps: BTreeMap::new(),
+            next_reservation: 1,
+        })
+    }
+
+    pub fn runtime(&self) -> &WorkloadRuntime<BoundZeroAuthority> {
         &self.runtime
     }
 

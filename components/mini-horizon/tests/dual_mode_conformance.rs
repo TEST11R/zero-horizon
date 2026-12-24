@@ -226,7 +226,7 @@ fn zero_native_fail_closed_without_host_os_fallback() {
             b"{}",
         )
         .unwrap_err(),
-        HostRuntimeError::Mode
+        HostRuntimeError::Denied
     );
 }
 

@@ -22,6 +22,8 @@ pub struct ZeroNativeReceipt {
     pub policy_generation: u64,
     pub lease_expires_unix_ms: u64,
     pub profile: SecurityProfile,
+    pub cp167_task_id: u64,
+    pub cp167_state: u32,
 }
 
 /// Privileged Zero authority boundary. Implementations must not expose keys or FDs.
@@ -148,9 +150,6 @@ impl<A: ZeroNativeAuthority> ZeroNativeBackend<A> {
             ZeroNativeCall::AppQuery,
             request.binding.policy_generation,
         )?;
-        if receipt.fingerprint != request.receipt {
-            return Err(WorkloadError::InvalidReceipt);
-        }
         Ok(receipt)
     }
 

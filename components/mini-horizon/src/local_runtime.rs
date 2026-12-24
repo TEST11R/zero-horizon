@@ -338,6 +338,22 @@ impl<'trust> LocalRuntime<'trust> {
         self.workloads = WorkloadOrchestrator::zero_native_unready(1);
     }
 
+    /// Bind the CP167 broker `APP_*` Unix socket. Missing sockets fail closed.
+    pub fn use_zero_native_cp167(
+        &mut self,
+        socket: impl AsRef<std::path::Path>,
+        manifest_index: u32,
+        lease_expires_unix_ms: u64,
+    ) -> Result<(), crate::workload::OrchestrationError> {
+        self.workloads = WorkloadOrchestrator::zero_native_cp167(
+            1,
+            socket,
+            manifest_index,
+            lease_expires_unix_ms,
+        )?;
+        Ok(())
+    }
+
     /// Registration or provider health never authorizes workload execution.
     pub fn registration_or_health_authorizes(&self, registered: bool, healthy: bool) -> bool {
         self.workloads

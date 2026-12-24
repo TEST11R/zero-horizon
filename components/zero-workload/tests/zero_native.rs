@@ -45,6 +45,8 @@ impl FixtureAuthority {
             policy_generation: self.receipt_generation,
             lease_expires_unix_ms: self.receipt_lease,
             profile: self.receipt_profile,
+            cp167_task_id: 1,
+            cp167_state: 1,
         }
     }
 }

@@ -84,6 +84,18 @@ impl WorkloadRuntime<FailClosedZeroNative> {
     }
 }
 
+impl WorkloadRuntime<crate::cp167::BoundZeroAuthority> {
+    /// Host OS runtime that keeps a fail-closed Zero slot and never downgrades.
+    pub fn host_os_bound(policy_generation: u64) -> Self {
+        let mut runtime = Self::zero_native(
+            policy_generation,
+            crate::cp167::BoundZeroAuthority::fail_closed(),
+        );
+        runtime.config.mode = OperatingMode::HostOs;
+        runtime
+    }
+}
+
 impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
     pub fn zero_native(policy_generation: u64, authority: A) -> Self {
         Self {
@@ -166,6 +178,17 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         self.check_receipt(record, &request.binding, request.receipt)?;
         if self.config.mode == OperatingMode::HostOs {
             self.refresh_host(request.task_id)?;
+        } else if let ZeroSlot::Authority(backend) = &mut self.zero {
+            let receipt = backend.query(&request)?;
+            let exit = match receipt.cp167_state {
+                1 => ExitState::Running,
+                2 => ExitState::Exited { code: 0 },
+                3 => ExitState::Cancelled,
+                _ => ExitState::Failed,
+            };
+            if exit != ExitState::Running {
+                self.finish(request.task_id, exit, CleanupStatus::Complete)?;
+            }
         }
         let record = self
             .tasks
@@ -203,14 +226,24 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             }
             OperatingMode::ZeroNative => match &mut self.zero {
                 ZeroSlot::FailClosed => return Err(WorkloadError::ZeroNotReady),
-                ZeroSlot::Authority(backend) => {
-                    backend.stop(&request)?;
-                    self.finish(
-                        request.task_id,
-                        ExitState::Cancelled,
-                        CleanupStatus::Complete,
-                    )?;
-                }
+                ZeroSlot::Authority(backend) => match backend.stop(&request) {
+                    Ok(receipt) => {
+                        let _ = receipt;
+                        self.finish(
+                            request.task_id,
+                            ExitState::Cancelled,
+                            CleanupStatus::Complete,
+                        )?;
+                    }
+                    Err(WorkloadError::CleanupIncomplete) => {
+                        self.finish(
+                            request.task_id,
+                            ExitState::Running,
+                            CleanupStatus::Incomplete,
+                        )?;
+                    }
+                    Err(error) => return Err(error),
+                },
             },
         }
         self.query(QueryRequest {
@@ -285,8 +318,16 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             }
             ZeroSlot::Authority(backend) => {
                 let receipt = backend.spawn(&request)?;
-                let task_id = self.next_task;
-                self.next_task += 1;
+                let task_id = if receipt.cp167_task_id != 0 {
+                    receipt.cp167_task_id
+                } else {
+                    let id = self.next_task;
+                    self.next_task += 1;
+                    id
+                };
+                if task_id >= self.next_task {
+                    self.next_task = task_id + 1;
+                }
                 let task = TaskIdentity {
                     task_id,
                     attempt: request.binding.task_attempt,
