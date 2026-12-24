@@ -32,3 +32,4 @@ pub mod provider_wire;
 pub mod recovery;
 pub mod registry;
 pub mod tasks;
+pub mod workload;

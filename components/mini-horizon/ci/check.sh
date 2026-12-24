@@ -2,10 +2,22 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-cd "$root"
+zw=$(CDPATH= cd -- "$root/../zero-workload" && pwd -P)
 
 . "$root/ci/core-toolchain.sh"
 check_core_toolchain
+
+# Zero Workload is a path dependency of Mini Horizon V2. Check it with the
+# same pinned toolchain before the Mini Horizon suite.
+(
+    cd "$zw"
+    cargo fmt --all -- --check
+    cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+    cargo test --locked --offline --all-targets --all-features
+    cargo build --locked --offline --release
+)
+
+cd "$root"
 cargo fmt --all -- --check
 cargo clippy --locked --offline --all-targets --all-features -- -D warnings
 cargo test --locked --offline --all-targets --all-features

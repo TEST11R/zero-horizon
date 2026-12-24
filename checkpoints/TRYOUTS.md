@@ -837,3 +837,30 @@ A test execution and a security result are different claims. A missing prerequis
 - Final AArch64 Oracle 7.0.0-1017 QEMU TCG matrix: full-seal-init 3/3, two-supervisor arm-success 3/3, lease-expiry/group teardown 3/3, signed-manifest broker/owner LOCK E2E 3/3. Native AArch64 build, portable suite, x86-64 compile-only build, BPF custody checker, runner shell syntax and git diff --check passed before final secret-wipe ordering hardening; final revalidation is run before publication.
 - Evidence: zero-core/tests/results/zh055-automatic-group-teardown-20261220/final/ (12 compressed serial logs, two input SHA-256 manifests and SHA256SUMS).
 - Limits: two whole-task-list scans, O(system task count); not a bounded group-size reaper. No atomic in-flight task_alloc drain barrier, so concurrent task admission can race revoke/kill. Generic production wait/reap, task_free/exit, PID/TID/namespace, high-fan-in and simultaneous revoke/admission races remain open. Fixed 24-hour lease has no renewal. QEMU TCG is not native x86/ARM hardware or outer-runtime/attestation/power-loss qualification. ZH-015 remains PARTIAL; ZH-004 blocked; ZH-008 blocked; ADR-0001 PROPOSED.
+
+## ZH-T071 — CP167 source availability check (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** cloud workspace `/workspace`; branch `work/project-status-sync` at `4d8341a94f4107afa41041f35003d537b5821a6b`; remote `origin` `TEST11R/zero-horizon`.
+- **Method:** `git fetch origin --prune`; `git cat-file -t 0fba671`; `git rev-parse origin/work/cp096-full-lock-receipt-prefix-e2e-20261222`; GitHub commit lookup for `0fba671`; search for `zero-core/tests/results/cp167-owner-mediated-workload-dispatch-20261223/`; search `zero-core` for `APP_SPAWN`.
+- **Observed:** `0fba671` is not a valid object in this checkout. GitHub returned no commit for that SHA. The named remote branch exists and tips at `0a7cf3660fe535688f121b5d6e2a5d1b522c7d5d` (`CP160: add FS-verity measured-source launch path`). The CP167 evidence folder is absent. Current `zero-core/` has no `APP_SPAWN` symbols.
+- **Verdict:** BLOCKED for CP167 reconciliation. The commit remains unavailable in this environment.
+- **Does not prove:** that the owner never created `0fba671` on another machine. It proves only that this repository and its remotes do not currently contain it.
+
+## ZH-T072 — Zero Workload contract, Host OS backend, fail-closed Zero-native interface, Mini Horizon orchestration (2026-12-24)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- **Target:** Linux 6.12.120+ x86_64; uid 1000; Rust/Cargo 1.85.0; Python 3.12.3; GCC 13.3.0.
+- **Method:**
+  - `cd components/mini-horizon && cargo fetch --locked && cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml && sh ci/check.sh`
+  - `make -C zero-core -j2 all`
+  - `make -C zero-core -j2 test-portable` (first attempt BLOCKED: missing `cpio`; after installing `cpio`, rerun)
+- **Observed:**
+  - Zero Workload: 27 Rust tests passed, 0 failed. Includes Zero-only rejection in Host OS mode, degraded/root denial, crash, timeout, cancellation, stale/invalid receipt, generation revoke, cleanup, Zero-not-ready, missing/invalid receipt, expired lease, revoked generation, and no Host OS fallback.
+  - Mini Horizon V2: 155 Rust tests passed, 1 ignored; 12 client-template tests; 8 SSDB restart-evidence verifier tests; fmt, clippy `-D warnings`, and release build passed.
+  - `make -C zero-core -j2 all`: PASS.
+  - `make -C zero-core -j2 test-portable`: PASS after `cpio` was installed. The first run failed with `BLOCKED T-104: missing cpio`.
+- **Verdict:** PASS for the implemented Host OS / fail-closed Zero-native / Mini Horizon orchestration slice on this host.
+- **Does not prove:** CP167 integration, Zero OS measured admission, production Auth/SSDB, namespace/cgroup/seccomp enforcement on every host, hardware isolation, or release readiness.
