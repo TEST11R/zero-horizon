@@ -552,7 +552,9 @@ impl ApplicationClients {
         let key = (identity.tenant.clone(), identity.client.clone());
 
         if let Some(existing_manifest) = self.manifests.get(&key) {
-            let Some(existing_client) = catalogues.client(&identity.tenant, &identity.client) else {
+            let Some(existing_client) = catalogues
+                .client(&identity.tenant, &identity.client)
+            else {
                 return Err(BootstrapError::Denied);
             };
             if existing_manifest != &manifest || existing_client.descriptor != manifest.client {
