@@ -231,7 +231,7 @@ else
   fi
 fi
 export CARGO_HOME RUSTUP_HOME
-for d in "$CARGO_HOME/bin" "$HOME/.cargo/bin" /opt/sentinelx-cloud-core/.cargo/bin; do
+for d in "$CARGO_HOME/bin" "$HOME/.cargo/bin"; do
   if [ -d "$d" ]; then
     case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
   fi
