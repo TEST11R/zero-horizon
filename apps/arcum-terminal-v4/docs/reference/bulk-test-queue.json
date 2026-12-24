@@ -5,6 +5,14 @@
   "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
   "pending": [
     {
+      "id": "ZH-PTY-LIFECYCLE",
+      "work": "Verify signed-in Console cycles through Zero Workload including supervisor receipts, slot recovery and persistent storage bounds",
+      "source_revision": "b8c500902307b8aeda2d1e4a455f8e2bf2c9188d (candidate base)",
+      "command": ["cargo", "test", "--release", "--locked", "--offline", "-p", "arcum-zh-host", "--", "--nocapture"],
+      "status": "pending",
+      "local_scope": "20 Linux PTY child sessions with fixed arithmetic and separate in-memory relay tests. No listener, database, browser or supervisor qualification."
+    },
+    {
       "id": "ZH-FILE-WORKSPACE",
       "work": "Verify signed-in File Manager CRUD, traversal refusal and independent Zero Workload receipts on the authorized Linux lab",
       "source_revision": "0c1ab3a33b8cffdda64237167fb9336beacbca27 (candidate base)",

@@ -415,38 +415,19 @@ fn pty_open(cwd: &Path, workspace: &Path, cols: u16, rows: u16) -> Result<Value,
     if cols == 0 || rows == 0 || cols > 500 || rows > 200 {
         return Err("invalid terminal size".into());
     }
-    let mut master = -1;
-    let mut slave = -1;
-    let size = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &size) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let master_file = unsafe { File::from_raw_fd(master) };
-    let slave_file = unsafe { File::from_raw_fd(slave) };
-    let mut cmd = Command::new("/bin/bash");
-    cmd.arg("-l")
-        .current_dir(workspace)
-        .stdin(Stdio::from(slave_file.try_clone().map_err(|e| e.to_string())?))
-        .stdout(Stdio::from(slave_file.try_clone().map_err(|e| e.to_string())?))
-        .stderr(Stdio::from(slave_file));
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::setsid();
-            libc::ioctl(0, libc::TIOCSCTTY, 0);
-            Ok(())
-        });
-    }
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
     let sock = cwd.join("pty.sock");
     let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).map_err(|e| e.to_string())?;
-    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).ok();
+    let start = || -> Result<_, String> {
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg("-l");
+        spawn_session(cmd, workspace, cols, rows)
+    };
+    let (master_file, child) = start().inspect_err(|_| {
+        let _ = fs::remove_file(&sock);
+    })?;
     // Stash handles in files the serve loop reopens via inherited process state.
     PTY.with(|slot| {
         *slot.borrow_mut() = Some(PtyState {
@@ -456,6 +437,67 @@ fn pty_open(cwd: &Path, workspace: &Path, cols: u16, rows: u16) -> Result<Value,
         });
     });
     Ok(json!({"ok": true, "stay": true, "socket": sock}))
+}
+
+fn spawn_session(
+    mut cmd: Command,
+    workspace: &Path,
+    cols: u16,
+    rows: u16,
+) -> Result<(File, std::process::Child), String> {
+    let mut master = -1;
+    let mut slave = -1;
+    let size = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &size,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let master_file = unsafe { File::from_raw_fd(master) };
+    let slave_file = unsafe { File::from_raw_fd(slave) };
+    cmd.current_dir(workspace)
+        .stdin(Stdio::from(
+            slave_file.try_clone().map_err(|e| e.to_string())?,
+        ))
+        .stdout(Stdio::from(
+            slave_file.try_clone().map_err(|e| e.to_string())?,
+        ))
+        .stderr(Stdio::from(slave_file));
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    set_nonblock(master).map_err(|e| e.to_string())?;
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    Ok((master_file, child))
+}
+
+fn reap_session(child: &mut std::process::Child) -> std::io::Result<()> {
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+        child.wait()?;
+    }
+    Ok(())
 }
 
 struct PtyState {
@@ -472,18 +514,19 @@ fn serve_pty(cwd: &Path) {
     let Some(mut state) = PTY.with(|slot| slot.borrow_mut().take()) else {
         return;
     };
-    let _ = state.listener.set_nonblocking(true);
-    let _ = set_nonblock(state.master.as_raw_fd());
+
     let deadline = Instant::now() + Duration::from_secs(120);
     let mut stream: Option<UnixStream> = None;
     let mut pending = Vec::new();
     let mut buf = [0u8; 4096];
-    let mut done = false;
-    while Instant::now() < deadline && !done {
+    let mut acknowledge = false;
+    'session: while Instant::now() < deadline {
         if stream.is_none() {
             match state.listener.accept() {
                 Ok((s, _)) => {
-                    let _ = s.set_nonblocking(true);
+                    if s.set_nonblocking(true).is_err() {
+                        break;
+                    }
                     stream = Some(s);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -500,6 +543,9 @@ fn serve_pty(cwd: &Path) {
             while pending.len() >= 5 {
                 let kind = pending[0];
                 let len = u32::from_be_bytes(pending[1..5].try_into().unwrap()) as usize;
+                if !matches!((kind, len), (1, 1..=8192) | (2, 4) | (3, 0)) {
+                    break 'session;
+                }
                 if pending.len() < 5 + len {
                     break;
                 }
@@ -507,7 +553,9 @@ fn serve_pty(cwd: &Path) {
                 pending.drain(..5 + len);
                 match kind {
                     1 => {
-                        let _ = state.master.write_all(&payload);
+                        if state.master.write_all(&payload).is_err() {
+                            break 'session;
+                        }
                     }
                     2 if payload.len() == 4 => {
                         let cols = u16::from_be_bytes([payload[0], payload[1]]);
@@ -523,39 +571,45 @@ fn serve_pty(cwd: &Path) {
                         }
                     }
                     3 => {
-                        let _ = write_pty_frame(s, 5, &[]);
-                        done = true;
-                        break;
+                        acknowledge = true;
+                        break 'session;
                     }
-                    _ => {
-                        done = true;
-                        break;
-                    }
+                    _ => break 'session,
                 }
             }
             match state.master.read(&mut buf) {
                 Ok(0) => {
-                    let _ = write_pty_frame(s, 5, &[]);
+                    acknowledge = true;
                     break;
                 }
                 Ok(n) => {
-                    let _ = write_pty_frame(s, 4, &buf[..n]);
+                    if write_pty_frame(s, 4, &buf[..n]).is_err() {
+                        break;
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                    acknowledge = true;
+                    break;
+                }
                 Err(_) => break,
             }
         }
         if let Ok(Some(_)) = state.child.try_wait() {
-            if let Some(s) = stream.as_mut() {
-                let _ = write_pty_frame(s, 5, &[]);
-            }
+            acknowledge = true;
             break;
         }
         thread::sleep(Duration::from_millis(15));
-        let _ = cwd;
     }
-    let _ = state.child.kill();
-    let _ = fs::remove_file(cwd.join("pty.sock"));
+    drop(state.listener);
+    drop(state.master);
+    let reaped = reap_session(&mut state.child);
+    let removed = fs::remove_file(cwd.join("pty.sock"));
+    if acknowledge && reaped.is_ok() && removed.is_ok() {
+        if let Some(mut s) = stream {
+            let _ = write_pty_frame(&mut s, 5, &[]);
+        }
+    }
 }
 
 fn write_pty_frame(stream: &mut UnixStream, kind: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -625,4 +679,74 @@ fn file_identity(m: &fs::Metadata) -> [u8; 32] {
 #[allow(dead_code)]
 fn _keep_open_options() {
     let _ = OpenOptions::new().write(true).mode(0o600);
+}
+
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+#[cfg(test)]
+mod lifecycle {
+    use super::*;
+
+    fn completed(bytes: &[u8], cycle: u32) -> bool {
+        let expected = format!("result-{}", 97000 + cycle);
+        bytes
+            .split(|b| *b == b'\n')
+            .any(|line| line.strip_suffix(b"\r").unwrap_or(line) == expected.as_bytes())
+    }
+
+    #[test]
+    fn twenty_owned_sessions() {
+        let workspace = std::env::temp_dir().join(format!("zh-pty-{}", rand::random::<u128>()));
+        fs::create_dir(&workspace).unwrap();
+        let mut slowest = Duration::ZERO;
+        for cycle in 1..=20 {
+            let mut command = Command::new("/bin/bash");
+            command
+                .env_clear()
+                .env("HOME", &workspace)
+                .env("HISTFILE", "/dev/null")
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    "read -r n && printf 'result-%d\\n' \"$((97000+n))\"; read -r end",
+                ]);
+            let (mut master, mut child) = spawn_session(command, &workspace, 80, 24).unwrap();
+            let pid = child.id() as i32;
+            let owned =
+                unsafe { libc::getsid(pid) == pid && libc::tcgetsid(master.as_raw_fd()) == pid };
+            let input = format!("{cycle}\n");
+            assert!(!completed(input.as_bytes(), cycle));
+            assert!(!completed(
+                format!("result-{}\r\n", 96999 + cycle).as_bytes(),
+                cycle
+            ));
+            let start = Instant::now();
+            let mut output = Vec::new();
+            let mut buf = [0; 512];
+            let wrote = master.write_all(input.as_bytes()).is_ok();
+            while wrote && start.elapsed() < Duration::from_secs(1) && output.len() < 4096 {
+                match master.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => output.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1))
+                    }
+                    Err(_) => break,
+                }
+                if completed(&output, cycle) {
+                    break;
+                }
+            }
+            let elapsed = start.elapsed();
+            drop(master);
+            reap_session(&mut child).unwrap();
+            assert!(owned && completed(&output, cycle), "cycle {cycle}");
+            assert!(elapsed < Duration::from_secs(1));
+            assert!(!Path::new(&format!("/proc/{pid}")).exists());
+            assert_eq!(fs::read_dir(&workspace).unwrap().count(), 0);
+            slowest = slowest.max(elapsed);
+        }
+        fs::remove_dir(workspace).unwrap();
+        eprintln!("20 cycles, slowest operation {slowest:?}");
+    }
 }

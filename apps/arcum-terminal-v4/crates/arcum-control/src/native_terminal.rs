@@ -271,7 +271,24 @@ impl Session {
                     .write(&mut c.stream, frame)
                     .map_err(|_| DeliveryError::Transport)?;
                 if matches!(frame, Frame::Close) {
-                    return Ok(Some(Frame::Closed));
+                    // Output already in flight may precede the worker acknowledgement.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                    loop {
+                        if std::time::Instant::now() >= deadline {
+                            return Err(DeliveryError::Transport);
+                        }
+                        c.stream
+                            .begin_frame()
+                            .map_err(|_| DeliveryError::Transport)?;
+                        let response = self
+                            .rx
+                            .read(&mut c.stream)
+                            .map_err(|_| DeliveryError::Transport)?;
+                        if matches!(response, Frame::Closed) {
+                            self.current(registry, catalog, user, account_expires)?;
+                            return Ok(Some(response));
+                        }
+                    }
                 }
             }
             if !c

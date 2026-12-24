@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Integrated Console now reaps the PTY child before acknowledging closure. Relay EOF and malformed worker replies fail closed. Browser disconnect remains local.
+
 - Integrated Linux File Manager now pins workspace directories, rejects linked targets and prevents workspace root mutation.
 
 - Integrated Zero Horizon only. Bind the documentation guard to the actual local libssdb package and source hashes. Add a trusted registry operation for the existing HostFacts profile with scoped approval, revision checks and rollback. No automatic migration or new grants.

@@ -354,6 +354,10 @@ impl TerminalRuntime for HostTerminalRuntime {
             return Err(DeliveryError::Transport);
         }
         let (left, right) = UnixStream::pair().map_err(|_| DeliveryError::Transport)?;
+        left.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .map_err(|_| DeliveryError::Transport)?;
+        left.set_write_timeout(Some(std::time::Duration::from_secs(1)))
+            .map_err(|_| DeliveryError::Transport)?;
         let cfg = self.cfg.clone();
         thread::spawn(move || {
             let _ = serve_terminal_worker(right, cfg);
@@ -466,83 +470,99 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
         .get("socket")
         .and_then(|v| v.as_str())
         .ok_or_else(|| io::Error::other("pty socket missing"))?;
-    let mut pty = UnixStream::connect(socket)?;
+    let pty = UnixStream::connect(socket)?;
     let nonce = *open.dispatch.lease.nonce.as_bytes();
+    stream.set_nonblocking(true)?;
+    pty.set_nonblocking(true)?;
+    relay(stream, pty, nonce)
+}
+
+fn relay(
+    mut stream: impl Read + Write,
+    mut pty: impl Read + Write,
+    nonce: [u8; 16],
+) -> io::Result<()> {
     let mut rx = Codec::new(Direction::ToConnector, nonce)?;
     let mut tx = Codec::new(Direction::ToBridge, nonce)?;
     let mut pty_pending = Vec::new();
-    stream.set_nonblocking(true)?;
-    pty.set_nonblocking(true)?;
     let mut buf = [0u8; 8192];
     let mut atv = Vec::new();
+    let mut closing = None;
     loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => atv.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
+        if let Some(deadline) = closing {
+            if std::time::Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        } else {
+            match stream.read(&mut buf) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => atv.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
         }
-        if atv.len() >= 33 {
+        while closing.is_none() && atv.len() >= 33 {
             let len = u32::from_be_bytes(atv[29..33].try_into().unwrap()) as usize;
-            if atv.len() >= 33 + len {
-                let frame_bytes = atv[..33 + len].to_vec();
-                atv.drain(..33 + len);
-                let mut cursor = std::io::Cursor::new(frame_bytes);
-                match rx.read(&mut cursor) {
-                    Ok(Frame::Input(bytes)) => {
-                        let _ = write_pty(&mut pty, 1, &bytes);
-                    }
-                    Ok(Frame::Resize { cols, rows }) => {
-                        let mut payload = Vec::from(cols.to_be_bytes());
-                        payload.extend_from_slice(&rows.to_be_bytes());
-                        let _ = write_pty(&mut pty, 2, &payload);
-                    }
-                    Ok(Frame::Close) => {
-                        let _ = write_pty(&mut pty, 3, &[]);
-                        let _ = tx.write(&mut stream, &Frame::Closed);
-                        break;
-                    }
-                    _ => break,
+            if len > arcum_domain::terminal_wire::MAX_INPUT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if atv.len() < 33 + len {
+                break;
+            }
+            let frame_bytes = atv[..33 + len].to_vec();
+            atv.drain(..33 + len);
+            let mut cursor = std::io::Cursor::new(frame_bytes);
+            match rx.read(&mut cursor) {
+                Ok(Frame::Input(bytes)) => {
+                    write_pty(&mut pty, 1, &bytes)?;
                 }
+                Ok(Frame::Resize { cols, rows }) => {
+                    let mut payload = Vec::from(cols.to_be_bytes());
+                    payload.extend_from_slice(&rows.to_be_bytes());
+                    write_pty(&mut pty, 2, &payload)?;
+                }
+                Ok(Frame::Close) => {
+                    write_pty(&mut pty, 3, &[])?;
+                    closing = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+                }
+                _ => return Err(io::ErrorKind::InvalidData.into()),
             }
         }
         match pty.read(&mut buf) {
-            Ok(0) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = tx.write(&mut stream, &Frame::Closed);
-                break;
-            }
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => pty_pending.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
+            Err(e) => return Err(e),
         }
         while pty_pending.len() >= 5 {
             let kind = pty_pending[0];
             let len = u32::from_be_bytes(pty_pending[1..5].try_into().unwrap()) as usize;
+            if !matches!((kind, len), (4, 1..=4096) | (5, 0)) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             if pty_pending.len() < 5 + len {
                 break;
             }
             let payload = pty_pending[5..5 + len].to_vec();
             pty_pending.drain(..5 + len);
-            let _ = stream.set_nonblocking(false);
             match kind {
                 4 if !payload.is_empty() => {
-                    let _ = tx.write(&mut stream, &Frame::Output(payload));
+                    if closing.is_none() {
+                        tx.write(&mut stream, &Frame::Output(payload))?;
+                    }
                 }
-                5 => {
-                    let _ = tx.write(&mut stream, &Frame::Closed);
+                5 if pty_pending.is_empty() => {
+                    tx.write(&mut stream, &Frame::Closed)?;
                     return Ok(());
                 }
-                _ => {}
+                _ => return Err(io::ErrorKind::InvalidData.into()),
             }
-            let _ = stream.set_nonblocking(true);
         }
         thread::sleep(std::time::Duration::from_millis(10));
     }
-    Ok(())
 }
 
-fn write_pty(stream: &mut UnixStream, kind: u8, payload: &[u8]) -> io::Result<()> {
+fn write_pty(stream: &mut impl Write, kind: u8, payload: &[u8]) -> io::Result<()> {
     let mut header = [0u8; 5];
     header[0] = kind;
     header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -556,4 +576,78 @@ fn write_pty(stream: &mut UnixStream, kind: u8, payload: &[u8]) -> io::Result<()
 fn _unused() {
     let _: Option<Arc<Mutex<()>>> = None;
     let _: Option<&Path> = None;
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Link {
+        input: io::Cursor<Vec<u8>>,
+        output: Vec<u8>,
+        idle: bool,
+    }
+    impl Read for Link {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.idle && self.input.position() == self.input.get_ref().len() as u64 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.input.read(buf)
+        }
+    }
+    impl Write for Link {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn disconnect_is_not_completion() {
+        let mut bridge = Link::default();
+        let mut worker = Link::default();
+        assert!(relay(&mut bridge, &mut worker, [7; 16]).is_err());
+        assert!(bridge.output.is_empty() && worker.output.is_empty());
+    }
+
+    #[test]
+    fn close_requires_worker_confirmation() {
+        for response in [
+            vec![],
+            vec![5, 0, 0],
+            vec![5, 0, 0, 0, 0, 5, 0, 0, 0, 0],
+            vec![4, 255, 255, 255, 255],
+            vec![5, 0, 0, 0, 1, 1],
+            vec![5, 0, 0, 0, 0],
+        ] {
+            let mut bridge = Link {
+                idle: true,
+                ..Link::default()
+            };
+            let mut worker = Link::default();
+            worker.input = io::Cursor::new(response.clone());
+            let nonce = [7; 16];
+            Codec::new(Direction::ToConnector, nonce)
+                .unwrap()
+                .write(bridge.input.get_mut(), &Frame::Close)
+                .unwrap();
+            let result = relay(&mut bridge, &mut worker, nonce);
+            assert_eq!(worker.output, [3, 0, 0, 0, 0]);
+            if response == [5, 0, 0, 0, 0] {
+                result.unwrap();
+                let mut decoder = Codec::new(Direction::ToBridge, nonce).unwrap();
+                assert_eq!(
+                    decoder.read(&mut bridge.output.as_slice()).unwrap(),
+                    Frame::Closed
+                );
+            } else {
+                assert!(bridge.output.is_empty(), "false closure on {response:?}");
+                assert!(result.is_err());
+            }
+        }
+    }
 }
