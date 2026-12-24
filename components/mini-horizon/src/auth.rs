@@ -251,11 +251,20 @@ impl AuthAuthority for LocalEd25519Authority {
             client: enrollment.app.clone(),
             publisher: enrollment.publisher.clone(),
         };
+        let app_key = (
+            enrollment.tenant.as_str().to_owned(),
+            enrollment.app.as_str().to_owned(),
+        );
+        if let Some(existing) = self.apps.get(&app_key) {
+            // Only an exact retry of the pinned identity and public key is a
+            // no-op. A conflicting signed enrollment cannot replace the key.
+            if existing.identity == identity && existing.public_key == enrollment.public_key {
+                return Ok(existing.identity.clone());
+            }
+            return Err(AuthError::Denied);
+        }
         self.apps.insert(
-            (
-                enrollment.tenant.as_str().to_owned(),
-                enrollment.app.as_str().to_owned(),
-            ),
+            app_key,
             EnrolledApp {
                 identity: identity.clone(),
                 public_key: enrollment.public_key,
@@ -534,5 +543,27 @@ fn hex_val(byte: u8) -> Result<u8, AuthError> {
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(AuthError::Tampered),
+    }
+}
+
+#[cfg(test)]
+mod idempotent_enrollment_tests {
+    use super::*;
+    #[test]
+    fn exact_retry_is_idempotent_but_app_key_replacement_is_denied() {
+        let mut authority = LocalEd25519Authority::from_seed([11; 32]);
+        let tenant = TenantId::new("tenant.install-test").unwrap();
+        let app = ClientId::new("app.install-test").unwrap();
+        let publisher = PublisherId::new("publisher.install-test").unwrap();
+        let enrollment = authority.sign_enrollment(&tenant, &app, &publisher, [21; 32]);
+        let first = AuthAuthority::enroll_app(&mut authority, &enrollment).unwrap();
+        let second = AuthAuthority::enroll_app(&mut authority, &enrollment).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(authority.app_public_key(&tenant, &app), Some([21; 32]));
+        assert_eq!(authority.apps.len(), 1);
+        let replacement = authority.sign_enrollment(&tenant, &app, &publisher, [22; 32]);
+        assert_eq!(AuthAuthority::enroll_app(&mut authority, &replacement), Err(AuthError::Denied));
+        assert_eq!(authority.app_public_key(&tenant, &app), Some([21; 32]));
+        assert_eq!(authority.apps.len(), 1);
     }
 }

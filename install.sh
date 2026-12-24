@@ -11,6 +11,7 @@
 # a CP167 broker socket is reachable, otherwise Host OS mode reported as NOT
 # fully Zero-activated. Socket reachability is not live Zero OS kernel
 # qualification.
+# AI work, NOT RELEASE, not independently reviewed by a human specialist.
 set -euo pipefail
 
 PREFIX=/usr/local
@@ -165,31 +166,70 @@ if [ -z "$REPO_DIR" ]; then
 fi
 [ -f "$REPO_DIR/components/mini-horizon/Cargo.toml" ] || die "$REPO_DIR is not a zero-horizon checkout"
 [ -f "$REPO_DIR/scripts/zero-horizon" ] || die "$REPO_DIR/scripts/zero-horizon is missing"
+[ -f "$REPO_DIR/scripts/zero-horizon-terminal-v4" ] || die "$REPO_DIR/scripts/zero-horizon-terminal-v4 is missing"
+[ -f "$REPO_DIR/scripts/zero-horizon-tls-proxy" ] || die "$REPO_DIR/scripts/zero-horizon-tls-proxy is missing"
 if [ "$WITH_PANEL" -eq 1 ]; then
   [ -f "$REPO_DIR/scripts/zero-horizon-panel" ] || die "$REPO_DIR/scripts/zero-horizon-panel is missing"
 fi
 log "Using source: $REPO_DIR"
 
 # 2. Rust toolchain.
-for d in /opt/sentinelx-cloud-core/.cargo/bin "$HOME/.cargo/bin"; do
-  if [ -d "$d" ]; then case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac; fi
+# Resolve CARGO_HOME and RUSTUP_HOME independently. A root invocation can
+# inherit missing /root defaults while rustup is installed for the service
+# account elsewhere; a nonexistent explicit default must not hide that install.
+cargo_home_ok=0
+if [ -n "${CARGO_HOME:-}" ] && { [ -x "$CARGO_HOME/bin/cargo" ] || [ -x "$CARGO_HOME/bin/rustup" ]; }; then
+  cargo_home_ok=1
+fi
+if [ "$cargo_home_ok" -eq 0 ]; then
+  detected_cargo_home=""
+  for candidate in "$HOME/.cargo" /opt/sentinelx-cloud-core/.cargo; do
+    if [ -x "$candidate/bin/cargo" ] || [ -x "$candidate/bin/rustup" ]; then
+      detected_cargo_home=$candidate
+      break
+    fi
+  done
+  if [ -z "$detected_cargo_home" ]; then
+    cargo_cmd=$(command -v cargo 2>/dev/null || true)
+    case "$cargo_cmd" in
+      */bin/cargo|*/bin/rustup) detected_cargo_home=${cargo_cmd%/bin/*} ;;
+    esac
+  fi
+  CARGO_HOME=${detected_cargo_home:-"$HOME/.cargo"}
+fi
+if [ -n "${RUSTUP_HOME:-}" ] && [ -d "$RUSTUP_HOME" ]; then
+  : # Preserve an explicitly configured existing rustup home.
+else
+  detected_rustup_home=""
+  for candidate in "$(dirname "$CARGO_HOME")/.rustup" "$HOME/.rustup" /opt/sentinelx-cloud-core/.rustup; do
+    if [ -d "$candidate/toolchains" ] || [ -f "$candidate/settings.toml" ]; then
+      detected_rustup_home=$candidate
+      break
+    fi
+  done
+  RUSTUP_HOME=${detected_rustup_home:-"$HOME/.rustup"}
+fi
+export CARGO_HOME RUSTUP_HOME
+for d in "$CARGO_HOME/bin" "$HOME/.cargo/bin" /opt/sentinelx-cloud-core/.cargo/bin; do
+  if [ -d "$d" ]; then
+    case ":$PATH:" in *":$d:"*) ;; *) PATH="$d:$PATH" ;; esac
+  fi
 done
 export PATH
-if ! command -v cargo >/dev/null 2>&1; then
-  log "cargo not found; installing the Rust toolchain via rustup"
+if ! command -v cargo >/dev/null 2>&1 || ! command -v rustup >/dev/null 2>&1; then
+  log "Installing Rustup into CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME"
   command -v curl >/dev/null 2>&1 || die "curl is required to install Rust"
+  mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --profile minimal --default-toolchain 1.85.0
-  PATH="$HOME/.cargo/bin:$PATH"
+    | sh -s -- -y --profile minimal --default-toolchain 1.85.0 --no-modify-path
+  PATH="$CARGO_HOME/bin:$PATH"
   export PATH
 fi
-command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup install"
-if command -v rustup >/dev/null 2>&1; then
-  rustup toolchain install 1.85.0 --profile minimal >/dev/null
-  rustup toolchain install 1.89.0 --profile minimal >/dev/null
-fi
-log "Using $(cargo --version)"
-
+command -v cargo >/dev/null 2>&1 || die "cargo is still not available after rustup setup"
+command -v rustup >/dev/null 2>&1 || die "rustup is still not available after rustup setup"
+rustup toolchain install 1.85.0 --profile minimal >/dev/null
+rustup toolchain install 1.89.0 --profile minimal >/dev/null
+log "Using $(cargo --version) (CARGO_HOME=$CARGO_HOME RUSTUP_HOME=$RUSTUP_HOME)"
 # 3. Build.
 MH="$REPO_DIR/components/mini-horizon"
 T4="$REPO_DIR/apps/arcum-terminal-v4"
@@ -440,10 +480,15 @@ EOF
   fi
   if [ -d "$PREFIX/share/zero-horizon/apps/terminal-v4" ] && [ -S "$RUN_DIR/mini-horizon.sock" ]; then
     log "Enrolling built-in Terminal V4 app client into Zero Horizon..."
-    if ZERO_HORIZON_CONFIG="$CONFIG" as_root "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" >/dev/null 2>&1; then
-      log "Enrolled Terminal V4 (arcum.terminal.v4) into Zero Horizon"
+    # The app seed must be readable by the service on the very first start.
+    enroll_as=()
+    if [ "$(id -u)" -eq 0 ]; then
+      enroll_as=(runuser -u "$RUN_USER" --)
+    fi
+    if "${enroll_as[@]}" env ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" --ensure-enrolled >/dev/null 2>&1; then
+      log "Verified enrollment of Terminal V4 (arcum.terminal.v4) into Zero Horizon"
     else
-      log "WARNING: Terminal V4 auto-enrollment returned non-zero; retry with: zero-horizon app install $PREFIX/share/zero-horizon/apps/terminal-v4"
+      die "Terminal V4 enrollment or identity verification failed. Inspect runtime state before retrying."
     fi
   fi
   tmp_t4=$(mktemp)

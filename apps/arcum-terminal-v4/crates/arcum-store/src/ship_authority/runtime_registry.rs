@@ -19,6 +19,12 @@ use arcum_domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+const MAX_RUNTIME_POLICIES_PER_BINDING: usize = 4;
+
+fn valid_runtime_policy_count(count: usize) -> bool {
+    (1..=MAX_RUNTIME_POLICIES_PER_BINDING).contains(&count)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Origin {
@@ -359,8 +365,7 @@ impl ShipRuntimeRegistry {
                 .count()
                 != 1
             || !catalog.issuers.contains(&binding.issuer)
-            || binding.policies.is_empty()
-            || binding.policies.len() > 3
+            || !valid_runtime_policy_count(binding.policies.len())
         {
             return Err(StoreError::Denied);
         }
@@ -1206,3 +1211,16 @@ impl ResolvedRead {
 
 pub type OperationQuery<'a> = ReadQuery<'a>;
 pub type ResolvedOperation = ResolvedRead;
+
+#[cfg(test)]
+mod runtime_policy_limit_tests {
+    use super::valid_runtime_policy_count;
+    #[test]
+    fn host_facts_server_policy_group_is_fourth_allowed_policy() {
+        assert!(!valid_runtime_policy_count(0));
+        assert!(valid_runtime_policy_count(1));
+        assert!(valid_runtime_policy_count(3));
+        assert!(valid_runtime_policy_count(4));
+        assert!(!valid_runtime_policy_count(5));
+    }
+}

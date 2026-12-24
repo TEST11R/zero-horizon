@@ -132,6 +132,20 @@ fn template_app_install_persists_across_restart_and_serves_over_stdio_mcp() {
     assert_eq!(report["mcp_enabled"], true);
     assert!(apps_dir.join("app.demo-app.seed").is_file());
 
+    // Re-running the same install against the same signed identity and manifest
+    // must succeed without re-enrollment denial or catalogue duplication.
+    let rerun = install_app_over_ipc(&InstallConfig {
+        app_dir: app_dir.clone(),
+        socket: socket.clone(),
+        seed_file: seed_file.clone(),
+        apps_dir: apps_dir.clone(),
+        tenant: TENANT.to_owned(),
+        grant_actions: true,
+    }).unwrap();
+    assert_eq!(rerun.app_id, "app.demo-app");
+    assert_eq!(rerun.registered_actions, vec!["example.action".to_owned()]);
+    assert_eq!(rerun.registered_modules, vec!["example.module".to_owned()]);
+
     // Talk to `mini-horizon-mcp` over stdio.
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_mini-horizon-mcp"))
         .args([

@@ -28,8 +28,8 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let state = PathBuf::from(env_or("ZH_T4_STATE", "/var/lib/zero-horizon/terminal-v4"));
-    let user_bind = env_or("ZH_T4_USER_BIND", "127.0.0.1:18790");
-    let admin_bind = env_or("ZH_T4_ADMIN_BIND", "127.0.0.1:18791");
+    let user_bind = env_or("ZH_T4_USER_BIND", "127.0.0.1:18792");
+    let admin_bind = env_or("ZH_T4_ADMIN_BIND", "127.0.0.1:18793");
     let user_origin = env_or("ZH_T4_USER_ORIGIN", "https://127.0.0.1:39444");
     let admin_origin = env_or("ZH_T4_ADMIN_ORIGIN", "https://127.0.0.1:39445");
     let socket = PathBuf::from(env_or(

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Launch real Arcum Terminal V4 plus TLS on existing ports 39444/39445.
 # Host OS mode remains host_managed_not_fully_activated.
+# The TLS proxy owns collision-safe selection and persistence of one of the two
+# pre-existing loopback backend pairs; this wrapper adds no public listeners.
 # AI work, NOT RELEASE, not independently reviewed by a human specialist.
 set -euo pipefail
 PREFIX="${ZH_PREFIX:-/usr/local}"
@@ -13,13 +15,9 @@ export ZH_T4_STATE="${ZH_T4_STATE:-$DATA_DIR/terminal-v4}"
 export ZH_T4_WORKSPACE="${ZH_T4_WORKSPACE:-$DATA_DIR/workspaces/default}"
 export ZH_T4_APP_SEED="${ZH_T4_APP_SEED:-$DATA_DIR/apps/arcum.terminal.v4.seed}"
 export ZH_T4_MH_SOCKET="${ZH_T4_MH_SOCKET:-$RUN_DIR/mini-horizon.sock}"
-export ZH_T4_USER_BIND="${ZH_T4_USER_BIND:-127.0.0.1:18790}"
-export ZH_T4_ADMIN_BIND="${ZH_T4_ADMIN_BIND:-127.0.0.1:18791}"
 export ZH_T4_USER_ORIGIN="${ZH_T4_USER_ORIGIN:-https://${HOST_IP}:39444}"
 export ZH_T4_ADMIN_ORIGIN="${ZH_T4_ADMIN_ORIGIN:-https://${HOST_IP}:39445}"
 mkdir -p "$ZH_T4_STATE" "$ZH_T4_WORKSPACE"
 chmod 0700 "$ZH_T4_STATE" "$ZH_T4_WORKSPACE" || true
-"$PREFIX/bin/zero-horizon-tls-proxy" --cert "$CERT" --key "$KEY" &
-TLS_PID=$!
-trap 'kill "$TLS_PID" 2>/dev/null || true' EXIT
-exec "$PREFIX/bin/arcum-zh-host"
+exec "$PREFIX/bin/zero-horizon-tls-proxy" --cert "$CERT" --key "$KEY" \
+  --launch-host "$PREFIX/bin/arcum-zh-host"

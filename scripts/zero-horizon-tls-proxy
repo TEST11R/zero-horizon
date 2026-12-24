@@ -3,6 +3,10 @@
 # Forwards to loopback native listeners. AI work, NOT RELEASE, not independently
 # reviewed by a human specialist.
 import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
 import select
 import socket
 import ssl
@@ -40,7 +44,7 @@ def pipe(a, b):
                 pass
 
 
-def serve(bind, port, cert, key, backend_host, backend_port):
+def serve(bind, port, cert, key, backend_host, backend_port, owner=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert, key)
@@ -74,27 +78,126 @@ def serve(bind, port, cert, key, backend_host, backend_port):
             except OSError:
                 pass
             continue
+        if owner and not owns_pair(owner, [backend_port]):
+            backend.close()
+            tls.close()
+            continue
         threading.Thread(target=pipe, args=(tls, backend), daemon=True).start()
+
+
+def listeners():
+    # Only inspect the local kernel tables. Wildcard binds collide too.
+    ports = {}
+    for table in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+        if table.name == "tcp6" and not table.exists():
+            continue
+        for line in table.read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == "0A":
+                addr, port = fields[1].split(":")
+                if addr in ("0100007F", "00000000", "0" * 32, "0000000000000000FFFF00000100007F"):
+                    ports.setdefault(int(port, 16), set()).add(fields[9])
+    return ports
+
+
+def choose_binds(state, environ, occupied):
+    saved = [state / "bridge.json", state / "admin.json"]
+    existing = (state / "ids.json").exists()
+    if any(path.exists() != existing for path in saved):
+        raise SystemExit("incomplete Terminal V4 state; refusing to overwrite")
+    # Reuse only the two known internal pairs. Never scan or allocate
+    # additional public or private ports.
+    if not existing and not any(environ.get("ZH_T4_" + role + "_BIND") for role in ("USER", "ADMIN")):
+        for pair in ([18792, 18793], [18790, 18791]):
+            if not any(port in occupied for port in pair):
+                return pair
+        raise SystemExit("both internal Terminal V4 pairs are occupied")
+    selected = []
+    for role, path, default in zip(("USER", "ADMIN"), saved, (18792, 18793)):
+        value = environ.get("ZH_T4_" + role + "_BIND")
+        if existing:
+            stored = json.loads(path.read_bytes())["bind"]
+            if value and value != stored:
+                raise SystemExit("Terminal V4 override conflicts with existing state")
+            value = stored
+        if not value and not existing:
+            value = "127.0.0.1:%d" % default
+        host, _, number = value.rpartition(":")
+        if host != "127.0.0.1" or not number.isascii() or not number.isdecimal():
+            raise SystemExit("Terminal V4 requires IPv4 loopback backends")
+        port = int(number)
+        if (not 1024 <= port <= 65535 or 39443 <= port <= 39446 or
+                port in occupied or port in selected):
+            raise SystemExit("Terminal V4 backend port unavailable; existing state left intact")
+        selected.append(port)
+    return selected
+
+
+def owns_pair(pid, ports):
+    active = listeners()
+    owned = set()
+    for fd in Path("/proc/%d/fd" % pid).iterdir():
+        try:
+            owned.add(os.readlink(fd))
+        except FileNotFoundError:
+            continue
+    return all(len(active.get(port, ())) == 1 and
+               "socket:[%s]" % next(iter(active[port])) in owned for port in ports)
+
+
+def launch(args):
+    ports = choose_binds(Path(os.environ["ZH_T4_STATE"]), os.environ, listeners())
+    user, admin = ["127.0.0.1:%d" % port for port in ports]
+    env = dict(os.environ, ZH_T4_USER_BIND=user, ZH_T4_ADMIN_BIND=admin)
+    host = subprocess.Popen([args.launch_host], env=env)
+    proxy = None
+    try:
+        deadline = time.monotonic() + 120
+        while host.poll() is None and time.monotonic() < deadline:
+            if owns_pair(host.pid, ports):
+                break
+            time.sleep(0.25)
+        else:
+            raise SystemExit("Terminal host did not acquire both loopback listeners")
+        proxy = subprocess.Popen([sys.executable, __file__, "--cert", args.cert,
+                                  "--key", args.key, "--user-backend", user,
+                                  "--admin-backend", admin, "--owner", str(host.pid)])
+        while host.poll() is None and proxy.poll() is None and owns_pair(host.pid, ports):
+            time.sleep(1)
+        raise SystemExit("Terminal host or proxy lost a required listener")
+    finally:
+        for child in (proxy, host):
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
 
 
 def main():
     p = argparse.ArgumentParser()
+    p.add_argument("--launch-host")
+    p.add_argument("--owner", type=int)
     p.add_argument("--bind", default="0.0.0.0")
     p.add_argument("--cert", required=True)
     p.add_argument("--key", required=True)
     p.add_argument("--user-port", type=int, default=39444)
     p.add_argument("--admin-port", type=int, default=39445)
-    p.add_argument("--user-backend", default="127.0.0.1:18790")
-    p.add_argument("--admin-backend", default="127.0.0.1:18791")
+    p.add_argument("--user-backend", default="127.0.0.1:18792")
+    p.add_argument("--admin-backend", default="127.0.0.1:18793")
     args = p.parse_args()
+    if args.launch_host:
+        return launch(args)
     uh, up = args.user_backend.rsplit(":", 1)
     ah, ap = args.admin_backend.rsplit(":", 1)
     threading.Thread(
         target=serve,
-        args=(args.bind, args.user_port, args.cert, args.key, uh, int(up)),
+        args=(args.bind, args.user_port, args.cert, args.key, uh, int(up), args.owner),
         daemon=True,
     ).start()
-    serve(args.bind, args.admin_port, args.cert, args.key, ah, int(ap))
+    serve(args.bind, args.admin_port, args.cert, args.key, ah, int(ap), args.owner)
 
 
 if __name__ == "__main__":

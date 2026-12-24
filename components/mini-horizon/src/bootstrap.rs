@@ -549,11 +549,30 @@ impl ApplicationClients {
         let identity = authenticate(verifier, evidence, &manifest)?;
         let manifest_version = manifest.client.manifest_version;
         let manifest_fingerprint = manifest.fingerprint()?;
+        let key = (identity.tenant.clone(), identity.client.clone());
+
+        if let Some(existing_manifest) = self.manifests.get(&key) {
+            let Some(existing_client) = catalogues.client(&identity.tenant, &identity.client) else {
+                return Err(BootstrapError::Denied);
+            };
+            if existing_manifest != &manifest || existing_client.descriptor != manifest.client {
+                return Err(BootstrapError::Denied);
+            }
+            return Ok(RegistrationView {
+                identity,
+                manifest_version,
+                manifest_fingerprint,
+                deployment_revision: INITIAL_CATALOGUE_REVISION,
+            });
+        }
+        // Half-restored metadata is not permission to overwrite or rebuild.
+        if catalogues.client(&identity.tenant, &identity.client).is_some() {
+            return Err(BootstrapError::Denied);
+        }
         catalogues
             .register_client(&identity.tenant, manifest.client.clone())
             .map_err(BootstrapError::Registry)?;
-        self.manifests
-            .insert((identity.tenant.clone(), identity.client.clone()), manifest);
+        self.manifests.insert(key, manifest);
         Ok(RegistrationView {
             identity,
             manifest_version,
