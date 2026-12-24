@@ -138,7 +138,9 @@ The project owner supplied the following Zero App / Zero Core report:
 - Reported evidence location: `zero-core/tests/results/cp167-owner-mediated-workload-dispatch-20261223/`, with 44 SHA256 entries and 26 evidence files.
 - The report says the commit is local and was not pushed or deployed.
 
-This is a planning input supplied to this session. The commit, branch, evidence folder and test outputs have **not** been independently fetched or reproduced in this Zero Horizon repository branch. Therefore CP167 is recorded as an external Zero App/Zero Core handoff, not as a Zero-Horizon checkpoint, not as a merged commit here, and not as proof that the native Zero Horizon adapter is complete. Keep the `CP` series from the Zero App work distinct from the repository's `ZH-CP` checkpoint history.
+This is a planning input supplied to this session. On 2026-12-24 the cloud workspace fetched this repository's remotes and confirmed that commit `0fba671` is not present. The named branch `work/cp096-full-lock-receipt-prefix-e2e-20261222` tips at CP160 (`0a7cf36`), and the reported evidence folder is absent. Therefore CP167 remains an external Zero App/Zero Core handoff, not a Zero-Horizon checkpoint, not a merged commit here, and not proof that the native Zero Horizon adapter is complete. Keep the `CP` series from the Zero App work distinct from the repository's `ZH-CP` checkpoint history.
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.** A Host OS backend, shared Zero Workload contract, fail-closed Zero-native interface and Mini Horizon orchestration path now exist in source. They do not close Zero OS mode or ADR-0001.
 
 The CP167 dispatcher is the intended native execution/admission foundation to reconcile into this architecture. The next source step is to pin and inspect its exact source ancestry, import or merge it with provenance into `zero-core/`, then rerun the relevant builds, portable checks, QEMU acceptance and evidence verification in the unified workspace. Do not copy a commit label or test summary into a new checkpoint without verifying the actual source and evidence.
 

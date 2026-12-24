@@ -19,6 +19,7 @@ use crate::tasks::{
     NativeSnapshotResult, RequestHistoryError, SnapshotRead, Start, TaskAttempt, TaskError,
     TaskEvent, TaskProgress, TaskSnapshot, TaskState, Ticket,
 };
+use crate::workload::{OrchestrationError, WorkloadOrchestrator};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -77,6 +78,7 @@ pub struct LocalRuntime<'trust> {
     verifier: &'trust dyn AppVerifier,
     authority: &'trust dyn OperationAuthority,
     task_journal: Option<&'trust dyn NativeTaskJournal>,
+    workloads: WorkloadOrchestrator,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,6 +235,7 @@ impl<'trust> LocalRuntime<'trust> {
             verifier,
             authority,
             task_journal: None,
+            workloads: WorkloadOrchestrator::host_os(1),
         }
     }
 
@@ -256,6 +259,7 @@ impl<'trust> LocalRuntime<'trust> {
             verifier,
             authority,
             task_journal: None,
+            workloads: WorkloadOrchestrator::host_os(1),
         })
     }
 
@@ -282,6 +286,105 @@ impl<'trust> LocalRuntime<'trust> {
     /// app or provider capability.
     pub fn configure(&mut self) -> (&mut Catalogues, &mut BindingManager) {
         (&mut self.catalogues, &mut self.bindings)
+    }
+
+    /// Registration or provider health never authorizes workload execution.
+    pub fn registration_or_health_authorizes(&self, registered: bool, healthy: bool) -> bool {
+        self.workloads
+            .registration_or_health_authorizes(registered, healthy)
+    }
+
+    pub fn record_app_grant(
+        &mut self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        grant: &str,
+    ) -> Result<(), BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        self.workloads.record_grant(&identity, grant);
+        Ok(())
+    }
+
+    pub fn put_app_secret(
+        &mut self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        name: &str,
+        secret: crate::workload::AppSecret,
+    ) -> Result<(), BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        self.workloads.put_secret(&identity, name, secret);
+        Ok(())
+    }
+
+    pub fn app_secret(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        name: &str,
+    ) -> Result<Option<String>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self
+            .workloads
+            .secret(&identity, name)
+            .map(|secret| secret.as_str().to_owned()))
+    }
+
+    pub fn app_events(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<Vec<String>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.events(&identity).to_vec())
+    }
+
+    pub fn app_result(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+        task_id: u64,
+    ) -> Result<Option<u64>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.result(&identity, task_id))
+    }
+
+    pub fn app_reservations(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<std::collections::BTreeSet<u64>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.reservations(&identity))
+    }
+
+    pub fn app_grants(
+        &self,
+        evidence: &[u8],
+        manifest: &Manifest,
+    ) -> Result<std::collections::BTreeSet<String>, BootstrapError> {
+        let identity = self.verifier.verify(evidence, manifest)?;
+        Ok(self.workloads.grants(&identity))
+    }
+
+    pub fn query_foreign_workload(
+        &self,
+        requester_evidence: &[u8],
+        requester: &Manifest,
+        owner_evidence: &[u8],
+        owner: &Manifest,
+        task_id: u64,
+    ) -> Result<(), OrchestrationError> {
+        let requester = self
+            .verifier
+            .verify(requester_evidence, requester)
+            .map_err(|_| OrchestrationError::Denied)?;
+        let owner = self
+            .verifier
+            .verify(owner_evidence, owner)
+            .map_err(|_| OrchestrationError::Denied)?;
+        self.workloads
+            .query_foreign_task(&requester, &owner, task_id)
     }
 
     /// Apply availability withdrawal only, after the trusted embedding
@@ -995,6 +1098,71 @@ impl LocalClient<'_, '_, '_> {
             request,
             Some(self.runtime.authority),
         )
+    }
+
+    /// Execute a host workload through Zero Workload. Binding and grant checks
+    /// happen first; this is not a private Mini Horizon process launcher.
+    pub fn spawn_workload(
+        &mut self,
+        binding: &Binding,
+        executable: &str,
+        args: &[&str],
+        deadline: std::time::Duration,
+    ) -> Result<zero_workload::SpawnResult, OrchestrationError> {
+        let manifest = self.manifest;
+        let evidence = self.evidence;
+        let verifier = match &self.installed {
+            Some(installed) => installed.verifier,
+            None => self.runtime.verifier,
+        };
+        let identity = verifier
+            .verify(evidence, manifest)
+            .map_err(|_| OrchestrationError::Denied)?;
+        let context = AppContext {
+            manifest,
+            evidence,
+            verifier: Some(verifier),
+        };
+        let runtime = &mut *self.runtime;
+        runtime.workloads.spawn(
+            &runtime.clients,
+            &runtime.catalogues,
+            &runtime.bindings,
+            context,
+            &identity,
+            manifest,
+            binding,
+            Some(runtime.authority),
+            executable,
+            args,
+            deadline,
+        )
+    }
+
+    pub fn query_workload(
+        &mut self,
+        spawned: &zero_workload::SpawnResult,
+    ) -> Result<zero_workload::WorkloadStatus, OrchestrationError> {
+        let identity = self.workload_identity()?;
+        self.runtime.workloads.query(&identity, spawned)
+    }
+
+    pub fn stop_workload(
+        &mut self,
+        spawned: &zero_workload::SpawnResult,
+    ) -> Result<zero_workload::WorkloadStatus, OrchestrationError> {
+        let identity = self.workload_identity()?;
+        self.runtime.workloads.stop(&identity, spawned)
+    }
+
+    fn workload_identity(&self) -> Result<VerifiedApp, OrchestrationError> {
+        let verifier = match &self.installed {
+            Some(installed) => installed.verifier,
+            None => self.runtime.verifier,
+        };
+        verifier
+            .verify(self.evidence, self.manifest)
+            .map_err(|_| OrchestrationError::Denied)
     }
 
     /// Resource-specific handles are opt-in and never stand for app-wide readiness.

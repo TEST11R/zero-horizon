@@ -7,14 +7,16 @@
 
 This guide separates the buildable code that exists today from planned Zero Workload integration. It does not claim that both operating modes, a standalone Zero Workload daemon, or a production deployment are already implemented.
 
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.** The 2026-12-24 Zero Workload crate notes below describe implemented source and tests, not a release.
+
 ## 1. Product and source layout
 
 Zero Horizon is one platform with two operating modes:
 
 | Component | Responsibility | Source location / present state |
 |---|---|---|
-| **Mini Horizon V2** | App, Action and Work Module registries (planned), capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. Only client/capability/provider catalogues and early template helpers are currently in source. |
-| **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | Logical component boundary in the current plan. Do not assume a separate crate, daemon or build target exists yet. |
+| **Mini Horizon V2** | App, Action and Work Module registries (planned), capability/provider catalogues, templates/SDK, scheduling and orchestration | `components/mini-horizon/`; Rust component with a documented build/check script. Client/capability/provider catalogues, template helpers, and Zero Workload orchestration are currently in source. Distinct Action and Work Module registries remain planned until implemented and tested. |
+| **Zero Workload** | Common workload execution/lifecycle contract: spawn, query, stop, process identity, receipts, deadlines and cleanup | `components/zero-workload/`; library crate, not a daemon. Mini Horizon V2 depends on it by path. |
 | **Zero Security Core** | Privileged security authority: policy, measured admission, key custody, sealing, revocation and protected lifecycle | Imported C source under `zero-core/`; builds through its Makefile |
 
 The two planned execution backends belong to Zero Workload:
@@ -164,7 +166,7 @@ This runner also builds the required guest tools, creates a disposable ext4 fs-v
 
 ## 7. Zero Workload build status
 
-Zero Workload is the planned, mode-neutral execution/lifecycle boundary between Mini Horizon V2 and the execution backend. The current repository plan assigns it:
+Zero Workload is the mode-neutral execution/lifecycle boundary between Mini Horizon V2 and the execution backend. The current source assigns it:
 
 - common typed spawn/query/stop semantics and receipts;
 - task/process identity and generation handling;
@@ -176,21 +178,32 @@ At the time this guide was added:
 
 - Mini Horizon V2 has a source tree and a documented Rust build/check path.
 - Zero Security Core has a source tree and a documented Makefile build/test path.
-- The separate Zero Workload abstraction/backend integration is not yet represented as a verified standalone crate/daemon/build target in this repository.
-- CP167 (`0fba671`) is an owner-supplied external source handoff. Its branch/commit/evidence must be recovered, pinned, inspected and verified before calling the Zero-native backend integrated.
-- Host OS mode still needs its own implementation, capability detection, least-privilege execution and mode-specific conformance tests.
+- Zero Workload now exists as the library crate `components/zero-workload/`. It is not a daemon.
+- `components/mini-horizon/ci/check.sh` checks Zero Workload and Mini Horizon V2 together.
+- CP167 (`0fba671`) remains an owner-supplied external source handoff. Until that commit and its evidence are recovered, the Zero-native backend stays fail-closed.
+- Host OS mode is implemented as a host-managed backend. It does not claim Zero-protected guarantees.
 
-Do not invent commands such as `cargo build -p zero-workload` or `make zero-workload` until those targets actually exist.
+Zero Workload check commands, from the repository root:
+
+```bash
+cd components/zero-workload
+cargo fetch --locked
+cargo fmt --all -- --check
+cargo clippy --locked --offline --all-targets --all-features -- -D warnings
+cargo test --locked --offline --all-targets --all-features
+cargo build --locked --offline --release
+```
 
 ## 8. Recommended full-repository verification sequence
 
 Run from the repository root, and record each result independently:
 
 ```bash
-# 1. Mini Horizon V2
+# 1. Mini Horizon V2 and Zero Workload
 (
   cd components/mini-horizon
   cargo fetch --locked
+  cargo fetch --locked --manifest-path ../zero-workload/Cargo.toml
   sh ci/check.sh
 )
 

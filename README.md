@@ -26,6 +26,7 @@ The dual-mode architecture is the current **proposed planning direction**. See [
 
 - `zero-core/` — imported Zero security-core source and history.
 - `components/mini-horizon/` — imported Mini Horizon V2 / Horizon Execution Core source.
+- `components/zero-workload/` — Zero Workload contract, Host OS backend, and fail-closed Zero-native interface.
 - `docs/` — architecture decisions, source inventory, acceptance plans and integration design.
 - `checkpoints/` — verified Zero-Horizon checkpoint history and evidence ledger.
 - `MILESTONES.md` — top-level Zero-Horizon milestone register.
