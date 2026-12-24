@@ -10,9 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 rev = (ROOT / "SSDB-GRID-REV").read_text().strip()
 if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
     sys.exit("SSDB-GRID-REV is not a 40-character hex revision")
-cargo = (ROOT / "Cargo.toml").read_text()
-if rev not in cargo:
-    sys.exit("Cargo.toml does not pin SSDB-GRID-REV")
+from check_integrated_source import check_source
+check_source(ROOT, json.loads((ROOT / "docs/reference/public-surface.json").read_bytes()))
 
 required = [
     ROOT / "AGENTS.md",
@@ -256,7 +255,7 @@ for n in range(12, 18):
     if f"SCP-{n:02}" not in scope_ids:
         sys.exit("missing marketplace integrity scope")
 print("mapping reference ok; stable IDs and target-only status")
-print("docs ok", rev[:12])
+print("docs ok: integrated libssdb hashes verified; canonical GRID inactive, reference", rev[:12])
 infrastructure = baseline.get("infrastructure_boundary", {})
 if (infrastructure.get("rust_crate") != "arcum-infra"
         or infrastructure.get("contract_version") != 1

@@ -128,6 +128,19 @@ pub struct Catalog<'a> {
     pub tools: &'a [ReadTool],
     pub issuers: &'a [Issuer],
 }
+/// Expected current state for a trusted HostFacts change. This is not authority.
+#[derive(Clone, Copy)]
+pub struct HostFactsChange {
+    pub request: Uuid,
+    pub resource: Uuid,
+    pub connector: Uuid,
+    pub generation: u64,
+    pub revision: u64,
+    pub fence: u64,
+    pub inventory_grant: Uuid,
+    pub enable: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegistryGrant {
     pub id: Uuid,
@@ -339,25 +352,20 @@ impl ShipRuntimeRegistry {
         }
         Ok(resource)
     }
-    /// Trusted qualified connector binding. All execution policies must be
-    /// declared by the exact type and adapter, and refer to this current resource.
-    pub fn put_binding(
+    fn validate_binding(
         &self,
         ctx: &ShipContext,
-        expected_fence: u64,
+        snap: &Snapshot,
         grant: &RegistryGrant,
         catalog: &Catalog<'_>,
-        request: Uuid,
-        binding: RuntimeBinding,
-        expected_revision: Option<u64>,
+        binding: &RuntimeBinding,
         now: u64,
     ) -> Result<(), StoreError> {
-        let snap = self.snapshot(expected_fence)?;
         let scope = self.reader().scope;
         snap.domain
             .require_master(ctx)
             .map_err(|_| StoreError::Denied)?;
-        let resources = self.resources(&snap, catalog)?;
+        let resources = self.resources(snap, catalog)?;
         let r = resources
             .iter()
             .find(|r| r.value.record.id == binding.resource)
@@ -384,7 +392,11 @@ impl ShipRuntimeRegistry {
                 != 1
             || !catalog.issuers.contains(&binding.issuer)
             || binding.policies.is_empty()
-            || !policy_count_allowed(&binding.policies, &r.value.record.resource_type, catalog.tools)
+            || !policy_count_allowed(
+                &binding.policies,
+                &r.value.record.resource_type,
+                catalog.tools,
+            )
         {
             return Err(StoreError::Denied);
         }
@@ -422,6 +434,139 @@ impl ShipRuntimeRegistry {
         {
             return Err(StoreError::Denied);
         }
+        Ok(())
+    }
+
+    /// Trusted custody only. The caller must independently authorize the
+    /// direction and supply a current, exact-resource registry grant.
+    /// No grant is loaded from client input, installer state or the host OS.
+    /// Returns whether a new revision was committed.
+    pub fn reconcile_host_facts(
+        &self,
+        ctx: &ShipContext,
+        grant: &RegistryGrant,
+        catalog: &Catalog<'_>,
+        change: HostFactsChange,
+    ) -> Result<bool, StoreError> {
+        use arcum_domain::execution_authority::Mode;
+        use Capability::{FilesRead, FilesWrite, InventoryRead, TerminalOpen};
+        let now = resolution_time()?;
+        let snap = self.snapshot(change.fence)?;
+        snap.domain
+            .require_master(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        if change.request.is_nil()
+            || change.resource.is_nil()
+            || grant.resource != Some(change.resource)
+            || !allowed(grant, ctx, change.resource, now)
+            || super::operating_policy::ShipPolicyStore(self.reader().clone()).mode_at(&snap)?
+                != Some(Mode::Ready)
+        {
+            return Err(StoreError::Denied);
+        }
+        let mut binding = self
+            .binding(&snap, change.resource)?
+            .ok_or(StoreError::Missing)?
+            .value;
+        if binding.revision != change.revision
+            || binding.connector != change.connector
+            || binding.generation != change.generation
+        {
+            return Err(StoreError::Conflict);
+        }
+        self.validate_binding(ctx, &snap, grant, catalog, &binding, now)?;
+        if !binding.active
+            || ![FilesRead, FilesWrite, TerminalOpen].iter().all(|cap| {
+                binding
+                    .policies
+                    .iter()
+                    .any(|p| p.capability == *cap && p.active)
+            })
+            || !self
+                .access_store()
+                .own_grants_at(&snap, ctx, now)?
+                .iter()
+                .any(|g| {
+                    g.id == change.inventory_grant
+                        && g.target == Target::Resource(change.resource)
+                        && g.capability == InventoryRead
+                })
+        {
+            return Err(StoreError::Denied);
+        }
+
+        let facts = ExecutionPolicy {
+            ship: binding.ship,
+            resource: binding.resource,
+            capability: InventoryRead,
+            revision: binding.revision,
+            policy_revision: ctx.policy_revision(),
+            max_lease_seconds: 120,
+            concurrency_limit: 8,
+            maintenance_allowed: false,
+            active: true,
+        };
+        let present = binding.policies.contains(&facts);
+        if binding.policies.len() != 3 + usize::from(present) {
+            // Never replace a customized, disabled or differently scoped policy.
+            return Err(StoreError::Denied);
+        }
+        if self
+            .rows()
+            .read::<Intent>(
+                &snap,
+                &format!("@registry-intent/{}", change.request),
+                &format!("@registry-intent/{}", binding.ship),
+                "REGISTRY_INTENT_V1",
+            )?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+        if present == change.enable {
+            self.rows().recheck(&snap)?;
+            return Ok(false);
+        }
+        if change.enable {
+            binding.policies.push(facts);
+        } else {
+            binding.policies.retain(|p| p != &facts);
+        }
+        binding.revision = binding
+            .revision
+            .checked_add(1)
+            .ok_or(StoreError::Conflict)?;
+        for policy in &mut binding.policies {
+            policy.revision = binding.revision;
+        }
+        self.put_binding(
+            ctx,
+            change.fence,
+            grant,
+            catalog,
+            change.request,
+            binding,
+            Some(change.revision),
+            resolution_time()?,
+        )?;
+        Ok(true)
+    }
+    /// Trusted qualified connector binding. All execution policies must be
+    /// declared by the exact type and adapter, and refer to this current resource.
+    pub fn put_binding(
+        &self,
+        ctx: &ShipContext,
+        expected_fence: u64,
+        grant: &RegistryGrant,
+        catalog: &Catalog<'_>,
+        request: Uuid,
+        binding: RuntimeBinding,
+        expected_revision: Option<u64>,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let snap = self.snapshot(expected_fence)?;
+        let scope = self.reader().scope;
+        self.validate_binding(ctx, &snap, grant, catalog, &binding, now)?;
         let old = self.binding(&snap, binding.resource)?;
         match (&old, expected_revision) {
             (None, None) if binding.revision == 1 => (),

@@ -563,8 +563,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn host_facts_requires_current_scoped_policy() {
+    fn with_provisioned_host(
+        check: impl FnOnce(
+            &HostIds,
+            &ShipRuntimeRegistry,
+            &arcum_store::ship_authority::runtime_registry::Catalog<'_>,
+            &Path,
+        ),
+    ) {
         let path = std::env::temp_dir().join(format!("zh-host-facts-{}", Uuid::new_v4()));
         fs::create_dir(&path).unwrap();
         let lab = Lab(path);
@@ -598,77 +604,222 @@ mod tests {
             tools: &tools,
             issuers: &issuers,
         };
-        let view = runtime
-            .workspace_for_member(ids.master, &cat, HOST_FACTS_GRANT, ids.resource, now())
-            .unwrap();
-        let facts = view
-            .tools
-            .iter()
-            .find(|t| t.operation == OperationKind::HostFacts)
-            .unwrap();
-        assert!(
-            matches!(facts.availability, Availability::Candidate),
-            "{:?}",
-            facts.availability
-        );
-        assert_eq!(facts.capability, Capability::InventoryRead);
-        assert_eq!(facts.grants, vec![HOST_FACTS_GRANT]);
-        use arcum_store::ship_authority::runtime_registry::{
-            observation_bytes, HostObservation, ReadQuery,
-        };
-        let at = now();
-        let observation = HostObservation {
-            id: Uuid::new_v4(),
-            ship: ids.ship,
-            resource: ids.resource,
-            connector: ids.connector,
-            generation: ids.generation,
-            host_identity: [0x5a; 32],
-            observed_at: at,
-            expires: at + 90,
-        };
-        let sig = load_keys(&lab.0)
-            .unwrap()
-            .device
-            .sign(&observation_bytes(&observation))
-            .to_bytes();
-        let mut query = ReadQuery {
-            resource: ids.resource,
-            tool: facts.id,
-            grant: HOST_FACTS_GRANT,
-            job: Uuid::new_v4(),
-            operation: &arcum_domain::typed_read::ReadRequest::HostFacts,
-            observation: &observation,
-            observation_signature: &sig,
-            independent_host_identity: [0x5a; 32],
-            allocation: None,
-            now: at,
-        };
-        let ctx = runtime.select_member(ids.master).unwrap();
-        let resolved = runtime.resolve_read(&ctx, &cat, &query).unwrap();
-        assert!(resolved.prepare_member(&ctx).is_ok());
-        // A later catalog change must not extend the fourth slot to metrics.
-        let mut expanded = tools.clone();
-        let mut metrics = tools.iter().find(|t| t.id == facts.id).unwrap().clone();
-        metrics.id = Uuid::new_v4();
-        metrics.kind = OperationKind::ServerMetrics;
-        expanded.push(metrics);
-        let wider = arcum_store::ship_authority::runtime_registry::Catalog {
-            tools: &expanded,
-            ..cat
-        };
-        assert!(runtime.resolve_read(&ctx, &wider, &query).is_err());
-        query.independent_host_identity = [0x33; 32];
-        assert!(runtime.resolve_read(&ctx, &cat, &query).is_err());
-        assert!(view
-            .tools
-            .iter()
-            .all(|tool| matches!(tool.availability, Availability::Candidate)));
-        assert!(runtime
-            .workspace_for_member(ids.master, &cat, ids.terminal_grant, ids.resource, now())
-            .is_err());
-        assert!(runtime
-            .workspace_for_member(Uuid::new_v4(), &cat, HOST_FACTS_GRANT, ids.resource, now())
-            .is_err());
+        check(&ids, &runtime, &cat, &lab.0);
+    }
+
+    #[test]
+    fn host_facts_requires_current_scoped_policy() {
+        with_provisioned_host(|ids, runtime, cat, state| {
+            let tools = cat.tools.to_vec();
+            let view = runtime
+                .workspace_for_member(ids.master, cat, HOST_FACTS_GRANT, ids.resource, now())
+                .unwrap();
+            let facts = view
+                .tools
+                .iter()
+                .find(|t| t.operation == OperationKind::HostFacts)
+                .unwrap();
+            assert!(
+                matches!(facts.availability, Availability::Candidate),
+                "{:?}",
+                facts.availability
+            );
+            assert_eq!(facts.capability, Capability::InventoryRead);
+            assert_eq!(facts.grants, vec![HOST_FACTS_GRANT]);
+            use arcum_store::ship_authority::runtime_registry::{
+                observation_bytes, HostObservation, ReadQuery,
+            };
+            let at = now();
+            let observation = HostObservation {
+                id: Uuid::new_v4(),
+                ship: ids.ship,
+                resource: ids.resource,
+                connector: ids.connector,
+                generation: ids.generation,
+                host_identity: [0x5a; 32],
+                observed_at: at,
+                expires: at + 90,
+            };
+            let sig = load_keys(state)
+                .unwrap()
+                .device
+                .sign(&observation_bytes(&observation))
+                .to_bytes();
+            let mut query = ReadQuery {
+                resource: ids.resource,
+                tool: facts.id,
+                grant: HOST_FACTS_GRANT,
+                job: Uuid::new_v4(),
+                operation: &arcum_domain::typed_read::ReadRequest::HostFacts,
+                observation: &observation,
+                observation_signature: &sig,
+                independent_host_identity: [0x5a; 32],
+                allocation: None,
+                now: at,
+            };
+            let ctx = runtime.select_member(ids.master).unwrap();
+            let resolved = runtime.resolve_read(&ctx, cat, &query).unwrap();
+            assert!(resolved.prepare_member(&ctx).is_ok());
+            // A later catalog change must not extend the fourth slot to metrics.
+            let mut expanded = tools.clone();
+            let mut metrics = tools.iter().find(|t| t.id == facts.id).unwrap().clone();
+            metrics.id = Uuid::new_v4();
+            metrics.kind = OperationKind::ServerMetrics;
+            expanded.push(metrics);
+            let wider = arcum_store::ship_authority::runtime_registry::Catalog {
+                tools: &expanded,
+                ..*cat
+            };
+            assert!(runtime.resolve_read(&ctx, &wider, &query).is_err());
+            query.independent_host_identity = [0x33; 32];
+            assert!(runtime.resolve_read(&ctx, cat, &query).is_err());
+            assert!(view
+                .tools
+                .iter()
+                .all(|tool| matches!(tool.availability, Availability::Candidate)));
+            assert!(runtime
+                .workspace_for_member(ids.master, cat, ids.terminal_grant, ids.resource, now())
+                .is_err());
+            assert!(runtime
+                .workspace_for_member(Uuid::new_v4(), cat, HOST_FACTS_GRANT, ids.resource, now())
+                .is_err());
+        });
+    }
+
+    #[test]
+    fn host_facts_upgrade_and_rollback_require_fresh_authority() {
+        use arcum_store::ship_authority::runtime_registry::HostFactsChange;
+        with_provisioned_host(|ids, runtime, cat, _| {
+            let ctx = runtime.select_member(ids.master).unwrap();
+            let view = || {
+                runtime
+                    .workspace_for_member(ids.master, cat, HOST_FACTS_GRANT, ids.resource, now())
+                    .unwrap()
+            };
+            let initial = view();
+            // Synthetic trusted grant exists only in this disposable test.
+            let grant = RegistryGrant {
+                id: Uuid::new_v4(),
+                ship: ids.ship,
+                membership: ctx.membership_id(),
+                membership_revision: ctx.membership_revision(),
+                policy_revision: ctx.policy_revision(),
+                resource: Some(ids.resource),
+                revision: 1,
+                expires: now() + 600,
+                active: true,
+            };
+            let apply = |g: &RegistryGrant, c| runtime.reconcile_host_facts(&ctx, g, cat, c);
+            let rollback = HostFactsChange {
+                request: Uuid::new_v4(),
+                resource: ids.resource,
+                connector: ids.connector,
+                generation: ids.generation,
+                revision: 1,
+                fence: initial.fence,
+                inventory_grant: HOST_FACTS_GRANT,
+                enable: false,
+            };
+            assert!(apply(&grant, rollback).unwrap());
+            let legacy = view();
+            assert!(legacy
+                .tools
+                .iter()
+                .any(|t| t.operation == OperationKind::HostFacts
+                    && matches!(t.availability, Availability::PolicyBlocked)));
+            let upgrade = HostFactsChange {
+                request: Uuid::new_v4(),
+                revision: 2,
+                fence: legacy.fence,
+                enable: true,
+                ..rollback
+            };
+            for denied in [
+                RegistryGrant {
+                    active: false,
+                    ..grant.clone()
+                },
+                RegistryGrant {
+                    expires: now(),
+                    ..grant.clone()
+                },
+                RegistryGrant {
+                    resource: None,
+                    ..grant.clone()
+                },
+                RegistryGrant {
+                    resource: Some(Uuid::new_v4()),
+                    ..grant.clone()
+                },
+                RegistryGrant {
+                    ship: Uuid::new_v4(),
+                    ..grant.clone()
+                },
+                RegistryGrant {
+                    membership: Uuid::new_v4(),
+                    ..grant.clone()
+                },
+                RegistryGrant {
+                    policy_revision: grant.policy_revision + 1,
+                    ..grant.clone()
+                },
+            ] {
+                assert!(apply(&denied, upgrade).is_err());
+            }
+            for denied in [
+                HostFactsChange {
+                    fence: initial.fence,
+                    ..upgrade
+                },
+                HostFactsChange {
+                    revision: 1,
+                    ..upgrade
+                },
+                HostFactsChange {
+                    generation: ids.generation + 1,
+                    ..upgrade
+                },
+                HostFactsChange {
+                    connector: Uuid::new_v4(),
+                    ..upgrade
+                },
+                HostFactsChange {
+                    inventory_grant: ids.terminal_grant,
+                    ..upgrade
+                },
+                HostFactsChange {
+                    request: rollback.request,
+                    ..upgrade
+                },
+            ] {
+                assert!(apply(&grant, denied).is_err());
+            }
+            assert_eq!(view().fence, legacy.fence);
+            assert!(apply(&grant, upgrade).unwrap());
+            let restored = view();
+            assert!(restored
+                .tools
+                .iter()
+                .all(|t| matches!(t.availability, Availability::Candidate)));
+            assert_eq!(
+                serde_json::to_value(&initial.tools).unwrap(),
+                serde_json::to_value(&restored.tools).unwrap()
+            );
+            let again = HostFactsChange {
+                revision: 3,
+                fence: restored.fence,
+                ..upgrade
+            };
+            assert!(apply(&grant, again).is_err());
+            assert!(!apply(
+                &grant,
+                HostFactsChange {
+                    request: Uuid::new_v4(),
+                    ..again
+                }
+            )
+            .unwrap());
+            assert_eq!(view().fence, restored.fence);
+        });
     }
 }

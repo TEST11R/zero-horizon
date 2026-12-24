@@ -2,7 +2,7 @@
 
 **Compatibility boundary:** Current commands, routes and schema names below describe the existing runtime. The canonical target product model is [Ship and Bridge](ARCHITECTURE.md): one account, multiple Ship memberships, Master/Pilot roles, custom groups and labels. Do not mistake legacy tenant roles for the new membership model. No runtime rename or migration is included in MAP-003/004. Use the [current handoff](CONTINUATION-HANDOFF.md) for new development; this reference records compatibility, not a competing design.
 
-Laboratory line 0.1.0. Not a production release. Pinned engine
+Laboratory line 0.1.0. The integrated build uses the local durable adapter in `crates/libssdb`. The canonical engine target is inactive. Its reference revision is
 `c2715349e4b3fdcfb517e6e86fd7510bdac91742`. Terms are in
 [GLOSSARY.md](GLOSSARY.md). Compatibility is
 [versions/0.1.0.md](versions/0.1.0.md).
@@ -492,3 +492,29 @@ Native development installer: explicit `--pacing-dir` passes an existing canonic
 Native Console frame processing: drain exactly one already-available bounded input frame, including header and payload, under the same fresh authority proof; immediately attempt the bounded output frame while that proof is current. Retain partial frames with their original timeout and fresh proof on subsequent steps. No widened timeouts, cache fallback, automatic replay or completion claim. A same-host HTTP integration fixture initially reproduced HTTP 503 with worker frame timeout, then passed authenticated open, input/output, resize, close and same-account different-credential rejection with stock SSDB, persistent disk, shared pacing and a non-root PTY (64.55s, exit 0). Test uses separately scoped fixture signing keys in one process and /bin/cat, not a live remote shell or browser. Canonical ANP/ZERO, independent closure and deployed runtime remain unqualified.
 
 Development deployment 4.2.1 on srv22073, 2026-12-08: all 109 runtime src blobs matched cdb24f94d7aa2296026b611c3fa41cd0b32d45dc. Direct local Rust 1.89 build of five executable entry points against the existing tested dependency graph completed, and the original pinned SSDB executable was verified by SHA-256. Existing laboratory signing key signed the six-binary bundle, verified independently on srv22073 with its existing trusted public key. New distinct private state /data/arcum-421/state created, systemd service arcum-v4-bridge-421 enabled, shared pacing directory /run/arcum-v4-421-pacing, loopback backend 18085. Clean restart and HTTPS health/login verified from srv22075 (200/200), unauthenticated Bridge refused (401). Nginx switched to 18085; previous srv22073 state /data/arcum-install/state, service unit and pre-421 proxy config preserved; old srv22075 Bridge and engine remain running. Transfer-specific firewall rule and listener removed. Fresh state has no registered execution tools, issuers or sessions. No old Ship migration, account credential, mounted remote carrier, qualified ANP/ZERO or full production acceptance. Signed bundle remains lab-only.
+
+### Integrated HostFacts binding changes
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+Use ShipRuntimeRegistry::reconcile_host_facts only inside the trusted
+registry boundary. The caller must obtain an independently authorized,
+current RegistryGrant for that resource and the intended direction. No
+production custody loader is provided. Do not accept grants from a client,
+an installer, a state file or root access. Startup does not apply this change.
+
+Supply the current Master context, trusted catalog and HostFactsChange with
+the exact resource, connector, generation, fence, binding revision and
+current resource InventoryRead grant. Use a fresh request UUID. READY must
+already be in effect. Enable adds only the supported HostFacts policy.
+A separately approved disable removes only the matching policy. Both use
+the existing atomic binding write and registry intent. Retained policies
+advance their binding revision together without changing limits or scope.
+An already matching state returns false without writing. Duplicate committed
+request IDs and stale state fail closed. After uncertainty, read current
+state under fresh authority before deciding whether any change is needed.
+
+The active local source inventory in docs/reference/public-surface.json
+tracks exact SHA-256 file bytes. SSDB-GRID-REV and ssdb_grid_rev retain
+the canonical target for compatibility. Passing the guard provides no
+evidence of canonical GRID execution or equivalence.

@@ -17,6 +17,15 @@
     "runtime_ingest": false,
     "posting": false
   },
+  "active_ssdb_source": {
+    "kind": "integrated-local-adapter",
+    "canonical_grid_active": false,
+    "files": {
+      "crates/libssdb/Cargo.toml": "d8bbc03bfc22beb9ae43b4f37fa9a265dd975377e89e06eda8b2d35daad789a2",
+      "crates/libssdb/src/client.rs": "918b453484e50f39b622bd6a2cbbbb07ef83d19fab14c7ac0d1d47f0b3015063",
+      "crates/libssdb/src/lib.rs": "ecde96f5116e77d496ef0c6c53e418ad878aa8e00c152c30a145add63b33748d"
+    }
+  },
   "ssdb_grid_rev": "c2715349e4b3fdcfb517e6e86fd7510bdac91742",
   "contract": {
     "minimum": 1,

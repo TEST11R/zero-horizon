@@ -1,8 +1,8 @@
 # Arcum Terminal V4
 
-Native Rust control plane. The behavioral reference is `TEST11R/arcum-terminal-build` at `45b3ef19a44a50637934ae91c4351a8bd1614df7` and is not modified. Persistence is SSDB-GRID through the official `libssdb` client pinned in `SSDB-GRID-REV` (`c2715349e4b3fdcfb517e6e86fd7510bdac91742`). PostgreSQL, SQLite, and SQL are not used. The engine crates are not dependencies.
+Native Rust control plane. The behavioral reference is `TEST11R/arcum-terminal-build` at `45b3ef19a44a50637934ae91c4351a8bd1614df7` and is not modified. The integrated Zero Horizon build uses the local `crates/libssdb` adapter. Canonical GRID is inactive. Its separate compatibility target is recorded in `SSDB-GRID-REV` (`c2715349e4b3fdcfb517e6e86fd7510bdac91742`). PostgreSQL, SQLite, and SQL are not used. The engine crates are not dependencies.
 
-**New builders: synchronize main and follow [AGENTS.md](AGENTS.md) → [LATEST](checkpoints/LATEST.md) → the canonical Ship/Bridge design.** Older checkpoints are not active instructions.
+**Integrated builders: follow the active Zero Horizon development branch and root handoff. Imported design references include [AGENTS.md](AGENTS.md) → [LATEST](checkpoints/LATEST.md) → the canonical Ship/Bridge design.** Older checkpoints are not active instructions.
 
 This tree is an incomplete development line, not a production release. The development policy is [AGENTS.md](AGENTS.md). Ubuntu qualification is [docs/QUALIFICATION-UBUNTU.md](docs/QUALIFICATION-UBUNTU.md) and is not claimed here.
 

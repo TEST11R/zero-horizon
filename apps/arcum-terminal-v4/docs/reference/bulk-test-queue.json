@@ -5,6 +5,14 @@
   "policy": "Implement first; compile candidate, then consolidate regression and qualification tests. Never claim a deferred test passed.",
   "pending": [
     {
+      "id": "ZH-HOST-FACTS-UPGRADE",
+      "work": "Verify current independently authorized resource registry grant and signed-in readback on an existing installation",
+      "source_revision": "2c3dd0ec4f1f352d4fca6286d646ca7dcffd8f2b (candidate base)",
+      "command": ["cargo", "test", "--release", "--locked", "--offline", "-p", "arcum-zh-host", "--bin", "arcum-zh-host", "host_facts"],
+      "status": "pending",
+      "local_scope": "Synthetic trusted grant only. No live authority loader or installation change."
+    },
+    {
       "id": "ZH-HOST-FACTS",
       "work": "Verify HostFacts on a signed-in Terminal with scoped InventoryRead and actual Zero Workload receipts",
       "source_revision": "e389855ac2bfe8e9b25adb80a57ca8b2c3656f96 (candidate base)",
