@@ -63,6 +63,7 @@ The dual-mode architecture is the current **proposed planning direction**. See [
 
 - [Build guide](BUILD-GUIDE.md) — pinned toolchains, Mini Horizon V2 checks, Zero Core build/portable tests, and guarded QEMU guest runners.
 - [Action and Work Module architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md) — why app templates exist, registry responsibilities, invocation path and implementation gaps.
+- [Remote Worker, Lease and Arcum Auth architecture](docs/REMOTE-WORKER-LEASE-AND-AUTH-ARCHITECTURE.md) — worker enrollment, placement, two-part authorization, lease lifecycle, remote routing, receipts and implementation gates.
 - [Continuation prompt](CONTINUATION-PROMPT.md) — canonical architecture, CP167 source-recovery instructions, implementation order, build sequence and builder discipline.
 
 ## Status and handoff
