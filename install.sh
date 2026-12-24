@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Zero Horizon 1-click installer.
-#   ./install.sh
-#   ./install.sh --no-systemd
-# Do not curl this installer from a branch that does not yet contain it.
-# Builds and installs mini-horizon-runtime, zh-module-worker, mini-horizon-host
-# and the zero-horizon CLI, creates persistent state, and (unless --no-systemd)
-# enables and starts zero-horizon.service. Startup mode defaults to "auto":
-# Zero-native mode when a CP167 broker socket is reachable, otherwise Host OS
-# mode reported as NOT fully Zero-activated. Socket reachability is not live
-# Zero OS kernel qualification.
+# Zero Horizon 1-click installer (fresh VPS or KVM ready).
+#   bash install.sh
+#   bash install.sh --no-systemd
+# Automatically installs missing OS build dependencies (git, curl, C toolchain,
+# pkg-config, ca-certificates, python3) and Rust 1.85.0 via rustup, builds and
+# installs mini-horizon-runtime, zh-module-worker, mini-horizon-host,
+# mini-horizon-app-install, mini-horizon-mcp, and the zero-horizon CLI,
+# creates persistent state, and (unless --no-systemd) enables and starts
+# zero-horizon.service. Startup mode defaults to "auto": Zero-native mode when
+# a CP167 broker socket is reachable, otherwise Host OS mode reported as NOT
+# fully Zero-activated. Socket reachability is not live Zero OS kernel
+# qualification.
 set -euo pipefail
 
 PREFIX=/usr/local
@@ -17,6 +19,7 @@ RUN_DIR=/run/zero-horizon
 MODE=auto
 CP167_SOCKET=/run/zero-core/supervisor.sock
 USE_SYSTEMD=1
+SKIP_DEPS=0
 REPO_DIR=""
 BRANCH=work/project-status-sync
 REPO_URL="${ZERO_HORIZON_REPO_URL:-https://github.com/TEST11R/zero-horizon.git}"
@@ -28,7 +31,7 @@ usage() {
   cat <<'EOF'
 usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
                   [--mode auto|zero-os|host-os] [--cp167-socket PATH]
-                  [--no-systemd] [--repo-dir DIR] [--branch BRANCH]
+                  [--no-systemd] [--skip-deps] [--repo-dir DIR] [--branch BRANCH]
 EOF
 }
 
@@ -47,6 +50,7 @@ while [ $# -gt 0 ]; do
     --cp167-socket) need_value "$@"; CP167_SOCKET=$2; shift 2 ;;
     --cp167-socket=*) CP167_SOCKET=${1#*=}; shift ;;
     --no-systemd) USE_SYSTEMD=0; shift ;;
+    --skip-deps) SKIP_DEPS=1; shift ;;
     --repo-dir) need_value "$@"; REPO_DIR=$2; shift 2 ;;
     --repo-dir=*) REPO_DIR=${1#*=}; shift ;;
     --branch) need_value "$@"; BRANCH=$2; shift 2 ;;
@@ -66,6 +70,33 @@ die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+install_os_deps() {
+  [ "$SKIP_DEPS" -eq 0 ] || return 0
+  local missing=()
+  for tool in git curl cc make pkg-config python3; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+  done
+  if [ "${#missing[@]}" -eq 0 ]; then
+    return 0
+  fi
+  log "Installing missing OS dependencies (${missing[*]})"
+  if command -v apt-get >/dev/null 2>&1; then
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      build-essential curl git pkg-config ca-certificates python3
+  elif command -v dnf >/dev/null 2>&1; then
+    as_root dnf install -y gcc gcc-c++ make curl git pkgconf-pkg-config ca-certificates python3
+  elif command -v yum >/dev/null 2>&1; then
+    as_root yum install -y gcc gcc-c++ make curl git pkgconfig ca-certificates python3
+  elif command -v apk >/dev/null 2>&1; then
+    as_root apk add --no-cache build-base curl git pkgconfig ca-certificates python3 bash
+  elif command -v pacman >/dev/null 2>&1; then
+    as_root pacman -Sy --noconfirm --needed base-devel curl git pkgconf ca-certificates python
+  else
+    die "missing dependencies (${missing[*]}) and no supported package manager (apt-get, dnf, yum, apk, pacman) found"
+  fi
 }
 
 # Use sudo only when the target directory is not writable by this user.
@@ -95,6 +126,9 @@ cleanup() {
   if [ -n "$CLONE_DIR" ] && [ -d "$CLONE_DIR" ]; then rm -rf "$CLONE_DIR"; fi
 }
 trap cleanup EXIT
+
+# 0. System build and runtime dependencies (for bare VPS / KVM installs).
+install_os_deps
 
 # 1. Locate the source tree.
 if [ -z "$REPO_DIR" ]; then
@@ -203,6 +237,8 @@ After=network.target
 
 [Service]
 Type=simple
+RuntimeDirectory=zero-horizon
+RuntimeDirectoryMode=0755
 Environment=ZERO_HORIZON_CONFIG=$CONFIG
 ExecStart=$PREFIX/bin/mini-horizon-runtime --mode $MODE --cp167-socket $CP167_SOCKET --data-dir $DATA_DIR --socket $RUN_DIR/mini-horizon.sock --status-file $RUN_DIR/status.json --seed-file $DATA_DIR/runtime.seed --worker $PREFIX/bin/zh-module-worker
 Restart=on-failure
