@@ -40,4 +40,8 @@ python3 "$root/tools/test_client_app_template.py"
 python3 -B "$root/ci/test-verify-ssdb-restart-checks.py"
 cargo build --locked --offline --bins
 python3 "$root/tools/test_python_ipc.py"
+(
+    cd "$repo_root"
+    python3 -m unittest integration.test_terminal_install integration.test_local_pair_panel
+)
 cargo build --locked --offline --release

@@ -128,6 +128,7 @@ class Panel:
         self.data_dir = os.environ.get("ZERO_HORIZON_DATA_DIR") or cfg.get("ZH_DATA_DIR") or "/var/lib/zero-horizon"
         self.run_dir = os.environ.get("ZERO_HORIZON_RUN_DIR") or cfg.get("ZH_RUN_DIR") or "/run/zero-horizon"
         self.cli = os.path.join(self.prefix, "bin", "zero-horizon")
+        self.local_pair_cli = os.path.join(self.prefix, "bin", "mini-horizon-local-pair")
         self.token_file = args.token_file or os.path.join(self.data_dir, "panel-admin.token")
         self.cert = args.cert or os.path.join(self.data_dir, "panel-cert.pem")
         self.key = args.key or os.path.join(self.data_dir, "panel-key.pem")
@@ -1182,6 +1183,135 @@ class ArchPanel(Panel):
                                                             "events": r.get("events"), "action": r.get("body")},
                                                 "error": None if r.get("ok") else "Mini Horizon denied: %s" % r.get("error")}
 
+
+    # ---- local topology pairing ----
+    def local_pair_command(self, args, timeout=20):
+        if not os.access(self.local_pair_cli, os.X_OK) or not os.access(self.cli, os.X_OK):
+            return 127, "zero-horizon or mini-horizon-local-pair is not installed"
+        return self.run([self.cli, "local-pair"] + list(args), timeout=timeout)
+
+    def local_pair_json(self, args):
+        rc, out = self.local_pair_command(args)
+        if rc != 0:
+            return rc, {"ok": False, "error": out or "local pairing command denied"}
+        try:
+            value = json.loads(out)
+        except ValueError:
+            return 500, {"ok": False, "error": "invalid local pairing response", "output": out}
+        return 200, value
+
+    def local_pair_view(self):
+        status_code, status = self.local_pair_json(["status"])
+        identity_code, identity = self.local_pair_json(["identity"])
+        return {
+            "ok": status_code == 200 and identity_code == 200,
+            "status": status,
+            "identity": identity,
+            "cli_present": os.access(self.local_pair_cli, os.X_OK),
+            "invitation_dir": os.path.join(self.data_dir, "local-pairing"),
+        }
+
+    def local_pair_invitation_path(self, kind, group_id, revision):
+        safe_group = re.sub(r"[^A-Za-z0-9._-]", "-", group_id)[:96] or "group"
+        directory = os.path.join(self.data_dir, "local-pairing")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        name = "%s-%s-r%d-%d.json" % (kind, safe_group, revision, time.time_ns())
+        return os.path.join(directory, name)
+
+    def local_pair_master_init(self, body):
+        group_id = str(body.get("group_id") or "").strip()
+        try:
+            revision = int(body.get("revision"))
+        except (TypeError, ValueError):
+            revision = 0
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", group_id) or revision <= 0:
+            return 400, {"ok": False, "error": "valid group id and nonzero revision are required"}
+        path = self.local_pair_invitation_path("master", group_id, revision)
+        rc, out = self.local_pair_command(["master-init", group_id, str(revision), path])
+        if rc != 0:
+            return 403, {"ok": False, "error": out or "master initialization denied"}
+        try:
+            status = json.loads(out)
+            with open(path, "r", encoding="utf-8") as fh:
+                invitation = fh.read(16 * 1024 + 1)
+        except (ValueError, OSError):
+            return 500, {"ok": False, "error": "cannot read the created master invitation"}
+        if len(invitation.encode("utf-8")) > 16 * 1024:
+            return 500, {"ok": False, "error": "created invitation exceeds the response limit"}
+        return 200, {"ok": True, "invitation_file": path, "invitation": invitation, "status": status}
+
+    def local_pair_issue_member(self, body):
+        group_id = str(body.get("group_id") or "").strip()
+        member_node_id = str(body.get("member_node_id") or "").strip()
+        try:
+            revision = int(body.get("revision"))
+        except (TypeError, ValueError):
+            revision = 0
+        if (not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", group_id)
+                or not re.fullmatch(r"node-[0-9a-f]{32}", member_node_id)
+                or revision <= 0):
+            return 400, {"ok": False, "error": "valid group, member node id and revision are required"}
+        path = self.local_pair_invitation_path("member", group_id, revision)
+        rc, out = self.local_pair_command(
+            ["issue-member", group_id, member_node_id, str(revision), path]
+        )
+        if rc != 0:
+            return 403, {"ok": False, "error": out or "member invitation denied"}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                invitation = fh.read(16 * 1024 + 1)
+        except OSError:
+            return 500, {"ok": False, "error": "cannot read the created member invitation"}
+        if len(invitation.encode("utf-8")) > 16 * 1024:
+            return 500, {"ok": False, "error": "created invitation exceeds the response limit"}
+        return 200, {"ok": True, "invitation_file": path, "invitation": invitation, "output": out}
+
+    def local_pair_apply(self, body):
+        invitation = body.get("invitation")
+        master_key = str(body.get("trusted_master_public_key") or "").strip()
+        if not isinstance(invitation, str) or not invitation or len(invitation.encode("utf-8")) > 16 * 1024:
+            return 400, {"ok": False, "error": "invitation JSON is required (maximum 16 KiB)"}
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", master_key):
+            return 400, {"ok": False, "error": "pinned master public key must be 32-byte hex"}
+        try:
+            json.loads(invitation)
+        except ValueError:
+            return 400, {"ok": False, "error": "invitation is not valid JSON"}
+        directory = os.path.join(self.data_dir, "local-pairing")
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        os.chmod(directory, 0o700)
+        fd, path = tempfile.mkstemp(prefix=".apply-", suffix=".json", dir=directory)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(invitation)
+                fh.flush()
+                os.fsync(fh.fileno())
+            rc, out = self.local_pair_command(["apply", path, master_key])
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        if rc != 0:
+            return 403, {"ok": False, "error": out or "pairing verification denied"}
+        try:
+            status = json.loads(out)
+        except ValueError:
+            return 500, {"ok": False, "error": "invalid status response", "output": out}
+        return 200, {"ok": True, "status": status}
+
+    def local_pair_unpair(self):
+        rc, out = self.local_pair_command(["unpair"])
+        if rc != 0:
+            return 403, {"ok": False, "error": out or "unpair denied"}
+        try:
+            status = json.loads(out)
+        except ValueError:
+            return 500, {"ok": False, "error": "invalid status response", "output": out}
+        return 200, {"ok": True, "status": status}
+
     # ---- views ----
     def overview(self):
         rt = self.runtime_status()
@@ -1576,6 +1706,8 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
     <a data-v="modules"><i>&#9881;</i>Work Modules &amp; Tasks</a>
     <a data-v="providers"><i>&#9670;</i>Provider Registry</a>
     <a data-v="mcp"><i>&#8644;</i>Native MCP Server</a>
+    <div class="grp">Local Topology</div>
+    <a data-v="local-pair"><i>&#9673;</i>Local Pairing</a>
     <div class="grp">Operations</div>
     <a data-v="backups"><i>&#8681;</i>Local Backups &amp; Restore</a>
     <a data-v="system"><i>&#9776;</i>System &amp; Access</a>
@@ -1639,6 +1771,42 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
       <div class="grid2"><div class="card"><h3>Capabilities</h3><div id="cap-table"></div></div>
       <div class="card"><h3>App Capability Bindings</h3><div id="bind-table"></div></div></div>
     </section>
+    <section class="view" id="v-local-pair">
+      <div class="card"><h3>Local Identity &amp; Pairing Status</h3>
+        <div class="role">Layer 2 is independent of Arcum Horizon. Local pairing never grants global authority or bypasses Zero Workload receipts.</div>
+        <div id="lp-summary"></div><div class="note" id="lp-identity"></div>
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>Initialize / Renew Local Master</h3>
+          <div class="role">A standalone node self-pairs as local master. A current master must advance the revision before issuing a new membership batch.</div>
+          <label>Group ID</label><input id="lp-master-group" placeholder="lab-east">
+          <label>Pairing revision</label><input id="lp-master-revision" type="number" min="1" value="1">
+          <div class="row" style="margin-top:12px"><button class="pri" id="lp-master-init">Initialize / renew master</button></div>
+          <div class="msg" id="lp-master-msg"></div>
+        </div>
+        <div class="card"><h3>Issue Member Invitation</h3>
+          <div class="role">Only an active local master can issue an invitation for its own group at its current revision.</div>
+          <label>Group ID</label><input id="lp-member-group" placeholder="lab-east">
+          <label>Member node ID</label><input id="lp-member-node" placeholder="node-...">
+          <label>Pairing revision</label><input id="lp-member-revision" type="number" min="1" value="1">
+          <div class="row" style="margin-top:12px"><button class="pri" id="lp-issue-member">Issue member invitation</button></div>
+          <div class="msg" id="lp-member-msg"></div>
+        </div>
+      </div>
+      <div class="card"><h3>Invitation Handoff</h3>
+        <div class="role">Copy the signed invitation to the member over a trusted channel. The master public key must be pinned separately; the key embedded in the invitation is not trusted automatically.</div>
+        <label>Load invitation JSON from file</label><input type="file" id="lp-invitation-file" accept="application/json,.json">
+        <label>Signed invitation JSON</label><textarea id="lp-invitation" rows="7" placeholder="Paste invitation JSON here, or issue one above"></textarea>
+        <label>Trusted master public key (64 hex characters)</label><input id="lp-master-key" placeholder="Paste the master's public key from its Identity panel">
+        <div class="row" style="margin-top:12px"><button id="lp-copy-invitation">Copy invitation</button><button id="lp-download-invitation">Download invitation</button><button class="pri" id="lp-apply">Verify &amp; apply invitation</button></div>
+        <div class="msg" id="lp-apply-msg"></div><pre id="lp-file-path" style="display:none"></pre>
+      </div>
+      <div class="card"><h3>Unpair Local Node</h3>
+        <div class="role">Unpairing returns this node to Standalone and advances its persisted group revision floor. Older invitations will be rejected.</div>
+        <button class="danger" id="lp-unpair">Unpair and return to Standalone</button>
+        <div class="msg" id="lp-unpair-msg"></div>
+      </div>
+    </section>
     <section class="view" id="v-mcp">
       <div class="card"><div class="row" style="justify-content:space-between"><div><h3>Native MCP Server</h3><div class="role" id="mcp-note"></div></div><div class="row"><span class="pill" id="mcp-pill"></span><button class="pri" id="mcp-toggle">Toggle</button></div></div><div class="msg" id="mcp-msg"></div>
         <h4>Invocation</h4><pre id="mcp-usage"></pre></div>
@@ -1666,7 +1834,7 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
 <script>
 (function(){
 "use strict";
-var VIEWS={overview:"Overview",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
+var VIEWS={overview:"Overview",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
 var current="overview";
 var cache={};
 function $(id){return document.getElementById(id);}
@@ -1763,6 +1931,35 @@ function renderProviders(p){$("prov-boundary").innerHTML=tag(p.isolation_boundar
  $("cap-table").innerHTML=table([["Capability",function(r){return r.id;}],["Version",function(r){return r.version;}],["Tenant",function(r){return r.tenant;}]],p.capabilities,"No capabilities registered yet.");
  $("bind-table").innerHTML=table([["App",function(r){return r.app;}],["Capability",function(r){return r.capability;}],["Operation",function(r){return r.operation;}],["Publisher",function(r){return r.publisher;}]],p.bindings,"No app capability bindings yet.");}
 
+
+function renderLocalPair(d){
+ var s=d.status||{},id=d.identity||{};
+ if(!d.ok){showErr((s.error||"local pairing status unavailable")+(id.error?"; "+id.error:""));}
+ $("lp-summary").innerHTML=dl([
+  ["Substrate",s.substrate],["Local role",s.local_role],["Group ID",s.local_group_id],
+  ["Master node ID",s.local_master_node_id],["Pairing revision",s.pairing_revision],
+  ["Pairing proof active",s.local_group_authority_active],["Arcum state",s.arcum],
+  ["Arcum role",s.arcum_management_role],["Global authorization",s.global_management_authorized],
+  ["Managed-master controls",s.arcum_managed_master_controls_enabled]
+ ]);
+ $("lp-identity").innerHTML='<b>Local node ID:</b> <span class="mono">'+esc(id.node_id)+'</span><br><b>Local public key:</b> <span class="mono">'+esc(id.public_key)+'</span><br><span class="muted">Share the public key separately with a trusted peer; it is not a secret.</span>';
+ if(s.local_group_id){
+  $("lp-master-group").value=s.local_group_id;
+  $("lp-member-group").value=s.local_group_id;
+ }
+ if(s.pairing_revision){
+  $("lp-member-revision").value=s.pairing_revision;
+  $("lp-master-revision").value=s.local_role==="local_master"?(Number(s.pairing_revision)+1):s.pairing_revision;
+ }
+ var active=s.local_group_authority_active===true;
+ $("lp-master-init").disabled=!(s.local_role==="standalone"||(s.local_role==="local_master"&&active));
+ $("lp-issue-member").disabled=!(s.local_role==="local_master"&&active);
+ $("lp-unpair").disabled=s.local_role==="standalone";
+ if(s.local_role==="local_master" && id.public_key && !$("lp-master-key").value){
+  $("lp-master-key").value=id.public_key;
+ }
+}
+
 function renderMcp(d){var on=!!d.enabled;var p=$("mcp-pill");p.className="pill "+(on?"native":"failed");p.textContent=on?"MCP enabled":"MCP disabled";
  cache.mcp=on;$("mcp-toggle").textContent=on?"Disable MCP":"Enable MCP";$("mcp-note").textContent=d.global_note||"";
  $("mcp-usage").textContent=(d.usage||[]).join("\n")+"\nCLI status: "+(d.cli_output||"");
@@ -1784,6 +1981,7 @@ function loadView(v){showErr("");
  if(v==="modules")return Promise.all([api("/api/modules"),api("/api/tasks")]).then(function(r){renderModules(r[0].body,r[1].body);});
  if(v==="providers")return api("/api/providers").then(function(r){renderProviders(r.body);});
  if(v==="mcp")return api("/api/mcp").then(function(r){renderMcp(r.body);});
+ if(v==="local-pair")return api("/api/local-pair").then(function(r){renderLocalPair(r.body);});
  if(v==="backups")return api("/api/backups").then(function(r){renderBackups(r.body);});
  if(v==="system")return Promise.all([api("/api/status"),api("/api/logs")]).then(function(r){setMode(r[0].body.runtime||{});renderSystem(r[0].body,r[1].body);});
  return Promise.resolve();}
@@ -1811,6 +2009,56 @@ $("inv-go").addEventListener("click",function(){var ap=$("inv-app").value,ac=$("
  if(!ap||!ac){$("inv-msg").textContent="No registered action available to invoke on this host.";return;}
  post("/api/actions/invoke",{app:ap,action:ac,input:$("inv-input").value}).then(function(r){$("inv-msg").textContent=r.body.ok?"Invoked.":(r.body.error||("HTTP "+r.status));showPre("inv-out",r.body);}).catch(function(e){showErr("invoke: "+e.message);});});
 $("mcp-toggle").addEventListener("click",function(){post("/api/mcp/toggle",{enabled:!cache.mcp}).then(function(r){$("mcp-msg").textContent=r.body.output||(r.ok?"updated":"failed");return api("/api/mcp");}).then(function(r){renderMcp(r.body);}).catch(function(e){showErr("mcp toggle: "+e.message);});});
+
+function localPairResult(r, msgId, successText){
+ if(!r.ok || !r.body || !r.body.ok) throw new Error((r.body&&r.body.error)||("HTTP "+r.status));
+ $(msgId).textContent=successText;
+ if(r.body.invitation) $("lp-invitation").value=r.body.invitation;
+ if(r.body.invitation_file){
+  $("lp-file-path").style.display="block";
+  $("lp-file-path").textContent="Private invitation file: "+r.body.invitation_file+" (mode 0600)";
+ }
+ return loadView("local-pair");
+}
+$("lp-master-init").addEventListener("click",function(){
+ var b=$("lp-master-init");b.disabled=true;$("lp-master-msg").textContent="Signing and applying master invitation...";
+ post("/api/local-pair/master-init",{group_id:$("lp-master-group").value,revision:Number($("lp-master-revision").value)}).then(function(r){return localPairResult(r,"lp-master-msg","Local master initialized; invitation saved.");}).catch(function(e){$("lp-master-msg").textContent=e.message;}).then(function(){b.disabled=false;});
+});
+$("lp-issue-member").addEventListener("click",function(){
+ var b=$("lp-issue-member");b.disabled=true;$("lp-member-msg").textContent="Signing member invitation...";
+ post("/api/local-pair/issue-member",{group_id:$("lp-member-group").value,member_node_id:$("lp-member-node").value,revision:Number($("lp-member-revision").value)}).then(function(r){return localPairResult(r,"lp-member-msg","Member invitation issued; transfer it over a trusted channel.");}).catch(function(e){$("lp-member-msg").textContent=e.message;}).then(function(){b.disabled=false;});
+});
+$("lp-apply").addEventListener("click",function(){
+ var b=$("lp-apply");b.disabled=true;$("lp-apply-msg").textContent="Verifying signed invitation...";
+ post("/api/local-pair/apply",{invitation:$("lp-invitation").value,trusted_master_public_key:$("lp-master-key").value}).then(function(r){return localPairResult(r,"lp-apply-msg","Invitation verified and local role activated for this boot.");}).catch(function(e){$("lp-apply-msg").textContent=e.message;}).then(function(){b.disabled=false;});
+});
+$("lp-unpair").addEventListener("click",function(){
+ if(!confirm("Unpair this node? Old invitations for this group will be rejected."))return;
+ var b=$("lp-unpair");b.disabled=true;$("lp-unpair-msg").textContent="Unpairing...";
+ post("/api/local-pair/unpair",{}).then(function(r){return localPairResult(r,"lp-unpair-msg","Node returned to Standalone; old pairing revision revoked locally.");}).catch(function(e){$("lp-unpair-msg").textContent=e.message;}).then(function(){b.disabled=false;});
+});
+$("lp-copy-invitation").addEventListener("click",function(){
+ var value=$("lp-invitation").value;
+ if(!value){$("lp-apply-msg").textContent="No invitation JSON to copy.";return;}
+ if(navigator.clipboard&&window.isSecureContext){
+  navigator.clipboard.writeText(value).then(function(){$("lp-apply-msg").textContent="Invitation copied.";}).catch(function(){$("lp-invitation").select();$("lp-apply-msg").textContent="Select the invitation text and copy it.";});
+ }else{$("lp-invitation").select();$("lp-apply-msg").textContent="Select the invitation text and copy it.";}
+});
+$("lp-download-invitation").addEventListener("click",function(){
+ var value=$("lp-invitation").value;
+ if(!value){$("lp-apply-msg").textContent="No invitation JSON to download.";return;}
+ var blob=new Blob([value+"\\n"],{type:"application/json"});
+ var url=URL.createObjectURL(blob),a=document.createElement("a");
+ a.href=url;a.download="zero-horizon-local-invitation.json";document.body.appendChild(a);a.click();a.remove();
+ setTimeout(function(){URL.revokeObjectURL(url);},1000);
+});
+$("lp-invitation-file").addEventListener("change",function(){
+ var file=this.files&&this.files[0];if(!file)return;
+ if(file.size>16*1024){$("lp-apply-msg").textContent="Invitation file exceeds 16 KiB.";this.value="";return;}
+ file.text().then(function(value){$("lp-invitation").value=value;$("lp-apply-msg").textContent="Invitation loaded; verify the pinned master key before applying.";})
+ .catch(function(){$("lp-apply-msg").textContent="Could not read invitation file.";});
+});
+
 function reloadBackups(){return api("/api/backups").then(function(r){renderBackups(r.body);});}
 $("bk-full").addEventListener("click",function(){post("/api/backups/create",{}).then(function(r){$("bk-msg").textContent=r.body.ok?"Created "+r.body.backup.file:(r.body.error||"backup failed");return reloadBackups();}).catch(function(e){showErr("backup: "+e.message);});});
 $("bk-slice-go").addEventListener("click",function(){var v=($("bk-slice").value||"").split("|");if(v.length!==2){$("bk-msg").textContent="No slice available.";return;}
@@ -1948,6 +2196,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.panel.catalogue())
             if path == "/api/backups":
                 return self._send(200, self.panel.list_backups_scoped())
+            if path == "/api/local-pair":
+                return self._send(200, self.panel.local_pair_view())
             return self._send(404, {"error": "not found"})
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
@@ -1994,6 +2244,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(code, resp)
         if path == "/api/actions/invoke":
             code, resp = self.panel.invoke_action(body)
+            return self._send(code, resp)
+        if path == "/api/local-pair/master-init":
+            code, resp = self.panel.local_pair_master_init(body)
+            return self._send(code, resp)
+        if path == "/api/local-pair/issue-member":
+            code, resp = self.panel.local_pair_issue_member(body)
+            return self._send(code, resp)
+        if path == "/api/local-pair/apply":
+            code, resp = self.panel.local_pair_apply(body)
+            return self._send(code, resp)
+        if path == "/api/local-pair/unpair":
+            code, resp = self.panel.local_pair_unpair()
             return self._send(code, resp)
         if path == "/api/backups/create":
             if body.get("slice"):

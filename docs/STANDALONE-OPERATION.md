@@ -1,6 +1,6 @@
 # Standalone Zero Horizon Qualification (ZH-052.02)
 
-**Status:** IN PROGRESS — local execution and integration independence verified; general backup/restore UX remains open.  
+**Status:** IN PROGRESS — local execution and integration independence verified; full-runtime encrypted backup/restore remains open.
 **Branch:** `work/zh052-three-axis-mode`  
 **Date:** 2026-12-26 IST
 
@@ -18,12 +18,12 @@ No Arcum service, credential, account, connection or remote authority is needed 
 - `tests/mcp_and_app_install.rs`: 4/4 tests passed. The template app installs, persists across runtime restart and serves MCP over stdio and HTTP while the runtime status explicitly reports Arcum not installed and its menu hidden. Negative grant, unknown tool, unreachable socket, per-app/global MCP disable and HTTP bearer-token enforcement also pass.
 - The full Mini Horizon CI `sh ci/check.sh` passed after these standalone assertions were added.
 
-## Remaining standalone gap
+## Remaining standalone backup gap
 
-- The runtime has durable snapshots and restore/recovery checks, but the `zero-horizon` CLI currently exposes no general standalone backup/restore command or UI for user-managed local backups.
-- Backup/restore policy, retention, encryption, restore verification and UI/CLI entrypoints need a separate implementation and test set.
+- The Layer 2 panel already exposes local backups: full single-box archives of the apps directory plus Zero Horizon config, and per-app config/identity-seed/source slices. Archives are created mode 0600 in a mode 0700 backup directory, SHA-256 is recorded, restore rejects path traversal and unsupported tar members, and panel credentials/certificates are excluded.
+- The backup UI is therefore present; the gap is scope and protection. These archives do **not** include the Mini Horizon durable snapshot/append log, operating-state and local-pairing revision floors, runtime seed/host identity, Zero OS boot/kernel state or external SSDB GRID state. Archives are local mode-0600 tar.gz files, not encrypted backups.
+- The `zero-horizon` CLI has no standalone backup/restore subcommand. A production-complete backup path still needs encrypted export/key management, runtime durable-state consistency, restore fencing and verification, retention/rotation and a tested operator restore workflow.
 
-No Arcum-managed functionality is required for the local tests above. This qualification does not claim a production backup workflow or a full live Terminal V4 browser pilot.
+No Arcum-managed functionality is required for the local tests above. This qualification does not claim complete Zero Horizon/runtime backup or a full live Terminal V4 browser pilot.
 
-
-The historical Build 6 backup/restore notes in `docs/build-log/` describe disposable encrypted-file and native SSDB fixture experiments. They explicitly do not qualify production SSDB custody, enrolled-client restore, current Terminal authority or a general user-managed backup workflow; they are not treated as completion evidence for this checkpoint.
+The historical Build 6 backup/restore notes in `docs/build-log/` describe disposable encrypted-file and native SSDB fixture experiments. They do not qualify production SSDB custody, enrolled-client restore or a complete runtime backup workflow; they are not treated as completion evidence for this checkpoint.

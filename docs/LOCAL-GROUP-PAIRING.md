@@ -1,6 +1,6 @@
 # Local Master / Non-Master Pairing (ZH-052.03)
 
-**Status:** IN PROGRESS — signed invitation verification, HostRuntime persistence, runtime-owner IPC and local pairing CLI are implemented; settings UI and operator trust-key UX remain open.  
+**Status:** IN PROGRESS — signed invitation verification, HostRuntime persistence, runtime-owner IPC, local pairing CLI and Layer 2 panel controls are implemented; browser E2E and two-node transport remain open.
 **Branch:** `work/zh052-three-axis-mode`
 
 ## Pairing protocol
@@ -43,11 +43,21 @@ zero-horizon local-pair unpair
 - Three unit tests pass: self-paired master activation; member invitation accepted only for its own identity and separately pinned master; expiry, signature mutation and group-scope tampering denied.
 - A HostRuntime integration test passes: standalone cannot issue a member invitation; master self-pairs then issues a member invitation; member applies it; non-master cannot issue invitations; wrong master key is rejected; restart retains the non-master configuration but clears active pairing; reapplying the same still-valid signed invitation reactivates it; unpair persists a revision floor across restart; the old invitation is rejected; master advances its own revision and issues a new invitation; the member rejoins at the higher revision.
 - IPC integration tests pass for runtime-owner access without app handshake, Terminal-peer denial, and the CLI workflow including private invitation-file permissions and stale-invitation rejection.
-- All-target/all-feature Clippy with `-D warnings` passed after the runtime-owner IPC and CLI changes. Full Mini Horizon CI `sh ci/check.sh` passed including IPC/CLI tests, installer binary inclusion, Bash syntax checks and Python script compilation.
+- Panel backend tests pass for status/identity aggregation, input validation, private invitation creation, private apply-file cleanup and unpair dispatch; the local-pairing view is wired into the always-available Layer 2 navigation.
+- All-target/all-feature Clippy with `-D warnings` passed after the runtime-owner IPC and CLI changes. Full Mini Horizon CI `sh ci/check.sh` passed including IPC/CLI tests, installer binary inclusion, Bash syntax checks, Python script compilation and 9 integration tests (Terminal install plus local-pair panel backend/view).
 
 ## Still open
 
-- Settings UI for Standalone / Local Master / Non-Master and group membership.
-- Operator trust-key pinning UX beyond the current explicit CLI argument; the CLI requires the master public key separately and never trusts the invitation's embedded key.
+- Browser-level visual/E2E qualification and UI polish for Standalone / Local Master / Non-Master settings.
+- Persisted trust-key pinning/rotation UI; the current panel and CLI require the master public key to be copied separately and never trust the invitation's embedded key.
 - Two-node LAN transport and scoped master/member operations; this document qualifies only the signed pairing record and local state transition.
 - Cross-node revocation propagation and coordinated group revision management beyond the local persisted floor.
+
+
+## Panel settings
+
+The always-available Layer 2 **Local Pairing** panel view displays node identity and all three operating axes, and provides master initialization/renewal, member invitation issuance, invitation file upload, pinned-key apply, copy/download and unpair controls. Its API is protected by the panel admin session and invokes the owner-only CLI through the `zero-horizon local-pair` wrapper, so the panel process does not bypass Unix peer-UID admission.
+
+Invitation files are stored below the configured data directory in a mode-0700 `local-pairing` folder and created with mode 0600. Applying an invitation uses a mode-0600 temporary file that is deleted after the CLI call. The browser receives only the signed invitation JSON and public identity data; no private key leaves the runtime.
+
+The panel backend has unit coverage for status/identity aggregation, input validation, private invitation creation, private apply-file cleanup and unpair dispatch. Browser-level visual/E2E qualification is still open.
