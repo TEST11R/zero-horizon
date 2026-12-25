@@ -37,10 +37,12 @@
 
 ## Verification on this branch
 
+- Layer 1 Zero OS/Host OS status view is present in the panel. It reads the runtime activation status, labels Host OS as host-managed/not fully activated, identifies CP167 reachability separately from kernel/hardware qualification, and displays runtime/IPC/storage state. It is read-only; mode changes remain in the administrator CLI.
+
 - Operating-state tests cover substrate re-derivation; verified local master/non-master pairing; invalid/cross-group and stale-revision rejection; Arcum install/config/connection/Auth transitions; authorization expiry; restart invalidation of connection/Auth proofs and local pairing verification; durable local-role configuration with boot-ephemeral pairing proof; forged authorization-label and invalid-persisted-role rejection; and authorized-member versus managed-master controls.
 - HostRuntime durable integration tests cover master/member invitation issue/apply, wrong-master rejection, restart revalidation, unpair revision-floor persistence and higher-revision rejoin, alongside registry/receipt durability and tamper/rollback rejection.
-- IPC/CLI tests cover runtime-owner access without app handshake, Terminal-peer denial, private 0600 invitation files, no-overwrite, unpair and stale-invitation rejection. Panel backend tests cover status/identity, validation, private file handling and cleanup; static view tests cover Local Pairing and Arcum navigation/routes.
-- All-target/all-feature Clippy with `-D warnings` and full Mini Horizon CI `sh ci/check.sh` passed after the local pairing panel, installer inclusion and dynamic Arcum menu changes; the CI run includes 10 integration tests.
+- IPC/CLI tests cover runtime-owner access without app handshake, Terminal-peer denial, private 0600 invitation files, a data-directory trust store with 0700/0600 permissions, symlink/permissive-mode rejection, no silent key rotation, explicit replace/unpin, apply-pinned fail-closed behavior, unpair and stale-invitation rejection. Panel backend tests cover status/identity, validation, private file handling, pin/replace/unpin and cleanup; static view tests cover Layer 1, Local Pairing and Arcum navigation/routes.
+- All-target/all-feature Clippy with `-D warnings` passed after the data-directory trust-store changes. Full Mini Horizon CI `sh ci/check.sh` passed after the local-pair backup/restore additions; Python integration suite reports 15 tests passed. Panel Python source compiles successfully.
 - Panel Python source compiles successfully. No live panel deployment or browser E2E was performed.
 
 ## Still open for ZH-052
@@ -48,7 +50,7 @@
 - Live two-node invitation transfer/acceptance; current implementation supports manual signed invitation exchange but no LAN transport.
 - Arcum Horizon installation/configuration detection adapter. The separate [Arcum Horizon repository](https://github.com/TEST11R/arcum-horizon) currently describes a source-only integration line with no production activation or host installation, so Zero Horizon does not guess an install path.
 - Authenticated Arcum connection adapter and canonical Arcum Auth receipt verification.
-- Layer 1 Zero OS settings UX, browser E2E, and direct API denial tests across every Arcum state. Layer 2 app/action/module/provider/MCP/backup/system/local-pairing views are present; Layer 3 visibility is state-gated but has no global action adapter.
-- Disconnect/uninstall fallback with live local workloads and app state preservation.
+- Layer 1 read-only Zero OS status/settings view is present. Browser E2E, hardware/kernel acceptance and direct API denial tests across every Arcum state remain open. Layer 2 app/action/module/provider/MCP/backup/system/local-pairing views are present; Layer 3 visibility is state-gated but has no global action adapter.
+- HostRuntime disconnect/uninstall tests prove local topology and subsequent local action receipts continue after Arcum removal. Live Terminal V4/SSDB workload continuity, state-diff and service-level no-interruption evidence remain open.
 
 This model is deliberately not a replacement authority. Arcum Horizon remains optional and global; Zero Horizon retains local enforcement. No federation, sharding, remote workforce, live Zero OS boot, or release is claimed.

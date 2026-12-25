@@ -542,7 +542,8 @@ class Panel:
     @staticmethod
     def _tar_filter(ti):
         base = os.path.basename(ti.name)
-        if base in BACKUP_EXCLUDE:
+        if (base in BACKUP_EXCLUDE or base.startswith(".apply-")
+                or base.startswith(".trusted-masters-") or base.endswith(".tmp")):
             return None
         if ti.issym() or ti.islnk() or ti.isdev():
             return None
@@ -567,6 +568,10 @@ class Panel:
                     if os.path.isfile(self.config_path):
                         tf.add(self.config_path, arcname="config/zero-horizon.conf", filter=self._tar_filter)
                         included.append(self.config_path)
+                    pairing_dir = os.path.join(self.data_dir, "local-pairing")
+                    if os.path.isdir(pairing_dir) and not os.path.islink(pairing_dir):
+                        tf.add(pairing_dir, arcname="local-pairing", filter=self._tar_filter)
+                        included.append(pairing_dir)
                 os.replace(tmp, final)
                 os.chmod(final, 0o600)
             except Exception:
@@ -595,9 +600,16 @@ class Panel:
                     members = []
                     for m in tf.getmembers():
                         n = m.name
-                        if n.startswith("/") or ".." in n.split("/") or not (n == "apps" or n.startswith("apps/") or n == "config/zero-horizon.conf"):
+                        allowed = (
+                            n == "apps" or n.startswith("apps/")
+                            or n == "config/zero-horizon.conf"
+                            or n == "local-pairing" or n.startswith("local-pairing/")
+                        )
+                        if n.startswith("/") or ".." in n.split("/") or not allowed:
                             return 2, "backup contains unexpected member: %s" % n
-                        if os.path.basename(n) in BACKUP_EXCLUDE:
+                        base = os.path.basename(n)
+                        if (base in BACKUP_EXCLUDE or base.startswith(".apply-")
+                                or base.startswith(".trusted-masters-") or base.endswith(".tmp")):
                             continue
                         if not (m.isfile() or m.isdir()):
                             return 2, "backup contains unsupported member type: %s" % n
@@ -606,6 +618,10 @@ class Panel:
                         tf.extractall(stage, members=members, filter="data")
                     except TypeError:
                         tf.extractall(stage, members=members)
+                dst_pairing = os.path.join(self.data_dir, "local-pairing")
+                if os.path.lexists(dst_pairing):
+                    if os.path.islink(dst_pairing) or not os.path.isdir(dst_pairing):
+                        return 2, "refusing restore: local-pairing destination is not a real directory"
                 src_apps = os.path.join(stage, "apps")
                 if os.path.isdir(src_apps):
                     os.makedirs(self.apps_dir, mode=0o700, exist_ok=True)
@@ -634,6 +650,37 @@ class Panel:
                     os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
                     shutil.copyfile(src_cfg, self.config_path)
                     msgs.append("restored config -> %s" % self.config_path)
+
+                src_pairing = os.path.join(stage, "local-pairing")
+                if os.path.isdir(src_pairing) and not os.path.islink(src_pairing):
+                    os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
+                    pre_pairing = None
+                    if os.path.isdir(dst_pairing) and os.listdir(dst_pairing):
+                        pre_pairing = os.path.join(
+                            self.backups_dir,
+                            ".pre-restore-local-pairing-%s" % time.strftime("%Y%m%d-%H%M%S"),
+                        )
+                        shutil.copytree(dst_pairing, pre_pairing, symlinks=False)
+                    if os.path.isdir(dst_pairing):
+                        shutil.rmtree(dst_pairing)
+                    try:
+                        shutil.copytree(src_pairing, dst_pairing, symlinks=False)
+                        for current, directories, files in os.walk(dst_pairing):
+                            os.chmod(current, 0o700)
+                            for filename in files:
+                                file_path = os.path.join(current, filename)
+                                if os.path.islink(file_path) or not os.path.isfile(file_path):
+                                    raise OSError("restored local pairing contains an unsupported file")
+                                os.chmod(file_path, 0o600)
+                    except Exception:
+                        if os.path.isdir(dst_pairing):
+                            shutil.rmtree(dst_pairing, ignore_errors=True)
+                        if pre_pairing and os.path.isdir(pre_pairing):
+                            shutil.copytree(pre_pairing, dst_pairing, symlinks=False)
+                        raise
+                    if pre_pairing:
+                        shutil.rmtree(pre_pairing, ignore_errors=True)
+                    msgs.append("restored local pairing trust and invitation state -> %s" % dst_pairing)
             except (tarfile.TarError, OSError) as e:
                 return 1, "restore failed: %s" % e
             finally:
@@ -1203,10 +1250,13 @@ class ArchPanel(Panel):
     def local_pair_view(self):
         status_code, status = self.local_pair_json(["status"])
         identity_code, identity = self.local_pair_json(["identity"])
+        pins_code, pins = self.local_pair_json(["list-pins"])
         return {
             "ok": status_code == 200 and identity_code == 200,
             "status": status,
             "identity": identity,
+            "trusted_masters": pins if pins_code == 200 and isinstance(pins, dict) else {},
+            "trust_store_available": pins_code == 200,
             "cli_present": os.access(self.local_pair_cli, os.X_OK),
             "invitation_dir": os.path.join(self.data_dir, "local-pairing"),
         }
@@ -1267,17 +1317,46 @@ class ArchPanel(Panel):
             return 500, {"ok": False, "error": "created invitation exceeds the response limit"}
         return 200, {"ok": True, "invitation_file": path, "invitation": invitation, "output": out}
 
+    def local_pair_pin_master(self, body, replace=False):
+        group_id = str(body.get("group_id") or "").strip()
+        master_key = str(body.get("trusted_master_public_key") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", group_id):
+            return 400, {"ok": False, "error": "valid group id is required"}
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", master_key):
+            return 400, {"ok": False, "error": "master public key must be 32-byte hex"}
+        command = "replace-master-pin" if replace else "pin-master"
+        rc, out = self.local_pair_command([command, group_id, master_key])
+        if rc != 0:
+            return 409, {"ok": False, "error": out or "master key pin was rejected"}
+        return 200, {"ok": True, "group_id": group_id, "message": out}
+
+    def local_pair_unpin_master(self, body):
+        group_id = str(body.get("group_id") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", group_id):
+            return 400, {"ok": False, "error": "valid group id is required"}
+        rc, out = self.local_pair_command(["unpin-master", group_id])
+        if rc != 0:
+            return 409, {"ok": False, "error": out or "master key unpin was rejected"}
+        return 200, {"ok": True, "group_id": group_id, "message": out}
+
     def local_pair_apply(self, body):
         invitation = body.get("invitation")
-        master_key = str(body.get("trusted_master_public_key") or "").strip()
+        supplied_key = str(body.get("trusted_master_public_key") or "").strip()
         if not isinstance(invitation, str) or not invitation or len(invitation.encode("utf-8")) > 16 * 1024:
             return 400, {"ok": False, "error": "invitation JSON is required (maximum 16 KiB)"}
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", master_key):
-            return 400, {"ok": False, "error": "pinned master public key must be 32-byte hex"}
         try:
-            json.loads(invitation)
+            parsed = json.loads(invitation)
         except ValueError:
             return 400, {"ok": False, "error": "invitation is not valid JSON"}
+        group_id = str(parsed.get("group_id") or "") if isinstance(parsed, dict) else ""
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,96}", group_id):
+            return 400, {"ok": False, "error": "invitation has an invalid group id"}
+        pin_code, pins = self.local_pair_json(["list-pins"])
+        if pin_code != 200 or not isinstance(pins, dict) or group_id not in pins:
+            return 409, {"ok": False, "error": "no trusted master is pinned for this group; pin a verified key before applying"}
+        pinned_key = str(pins[group_id]).lower()
+        if supplied_key and supplied_key.lower() != pinned_key:
+            return 409, {"ok": False, "error": "supplied key differs from the pinned master; use the explicit replace-key flow first"}
         directory = os.path.join(self.data_dir, "local-pairing")
         os.makedirs(directory, mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
@@ -1288,7 +1367,7 @@ class ArchPanel(Panel):
                 fh.write(invitation)
                 fh.flush()
                 os.fsync(fh.fileno())
-            rc, out = self.local_pair_command(["apply", path, master_key])
+            rc, out = self.local_pair_command(["apply-pinned", path])
         finally:
             try:
                 os.unlink(path)
@@ -1706,6 +1785,8 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
     <a data-v="modules"><i>&#9881;</i>Work Modules &amp; Tasks</a>
     <a data-v="providers"><i>&#9670;</i>Provider Registry</a>
     <a data-v="mcp"><i>&#8644;</i>Native MCP Server</a>
+    <div class="grp">Zero OS / Host Substrate</div>
+    <a data-v="zero-os"><i>&#9671;</i>Zero OS Status &amp; Settings</a>
     <div class="grp">Local Topology</div>
     <a data-v="local-pair"><i>&#9673;</i>Local Pairing</a>
     <div class="grp" id="arcum-nav-group" style="display:none">Arcum Horizon</div>
@@ -1785,6 +1866,30 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
         <div class="note">The integration state is verified, but global management actions are not enabled in this build until the canonical Arcum Horizon / Arcum Auth command adapter is qualified. No local control plane is substituted here.</div>
       </div>
     </section>
+    <section class="view" id="v-zero-os">
+      <div class="card"><h3>Layer 1 — Zero OS / Host Substrate</h3>
+        <div id="zero-os-summary"></div>
+        <div class="note" id="zero-os-boundary"></div>
+        <div class="role" id="zero-os-warning"></div>
+      </div>
+      <div class="grid2">
+        <div class="card"><h3>Kernel &amp; Isolation</h3>
+          <div class="role">Runtime status does not independently prove kernel LSM, BPF policy, TPM, hardware virtualization or host-root isolation.</div>
+          <div id="zero-os-kernel" class="note"></div>
+        </div>
+        <div class="card"><h3>Storage &amp; Network</h3>
+          <div class="role">Local runtime data location and IPC socket are shown below. SSDB GRID, ANP, AMF and remote federation require their own qualified service connections.</div>
+          <div id="zero-os-storage" class="note"></div>
+        </div>
+      </div>
+      <div class="card"><h3>Boot, Recovery &amp; Mode Selection</h3>
+        <div class="role">This panel is read-only for mode changes. Use the administrator CLI and review the activation warning before changing modes.</div>
+        <pre>zero-horizon mode auto
+zero-horizon mode host-os
+zero-horizon mode zero-os</pre>
+        <div class="note">Selecting zero-os fails closed if the Zero OS / CP167 broker is unavailable. Host OS mode is explicitly host-managed and must never be represented as native Zero OS enforcement. Hardware boot, TPM anti-rollback and power-loss qualification remain separate release gates.</div>
+      </div>
+    </section>
     <section class="view" id="v-local-pair">
       <div class="card"><h3>Local Identity &amp; Pairing Status</h3>
         <div class="role">Layer 2 is independent of Arcum Horizon. Local pairing never grants global authority or bypasses Zero Workload receipts.</div>
@@ -1812,7 +1917,8 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
         <label>Load invitation JSON from file</label><input type="file" id="lp-invitation-file" accept="application/json,.json">
         <label>Signed invitation JSON</label><textarea id="lp-invitation" rows="7" placeholder="Paste invitation JSON here, or issue one above"></textarea>
         <label>Trusted master public key (64 hex characters)</label><input id="lp-master-key" placeholder="Paste the master's public key from its Identity panel">
-        <div class="row" style="margin-top:12px"><button id="lp-copy-invitation">Copy invitation</button><button id="lp-download-invitation">Download invitation</button><button class="pri" id="lp-apply">Verify &amp; apply invitation</button></div>
+        <div class="row" style="margin-top:12px"><button id="lp-copy-invitation">Copy invitation</button><button id="lp-download-invitation">Download invitation</button><button id="lp-pin-master">Pin key for this group</button><button id="lp-replace-master-pin">Replace pinned key</button><button id="lp-unpin-master">Forget pinned key</button><button class="pri" id="lp-apply">Verify &amp; apply invitation</button></div>
+        <div class="note" id="lp-trust-pins"></div>
         <div class="msg" id="lp-apply-msg"></div><pre id="lp-file-path" style="display:none"></pre>
       </div>
       <div class="card"><h3>Unpair Local Node</h3>
@@ -1848,7 +1954,7 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
 <script>
 (function(){
 "use strict";
-var VIEWS={overview:"Overview",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
+var VIEWS={overview:"Overview","zero-os":"Zero OS Status & Settings",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
 var current="overview";
 var cache={};
 function $(id){return document.getElementById(id);}
@@ -1946,6 +2052,31 @@ function renderProviders(p){$("prov-boundary").innerHTML=tag(p.isolation_boundar
  $("bind-table").innerHTML=table([["App",function(r){return r.app;}],["Capability",function(r){return r.capability;}],["Operation",function(r){return r.operation;}],["Publisher",function(r){return r.publisher;}]],p.bindings,"No app capability bindings yet.");}
 
 
+function renderZeroOs(rt){
+ var level=rt.level||"failed";
+ var boundary=level==="native"?"Zero-native broker boundary (CP167 reachable)":level==="host"?"Host OS process boundary — NOT fully Zero-activated":"Failed closed / runtime unavailable";
+ var warning=rt.zero_native===true&&rt.fully_zero_activated===true
+  ?"Zero-native broker activation is reported by the runtime. This does not by itself qualify LSM enforcement, TPM, hardware isolation or production release."
+  :level==="host"
+   ?"HOST OS MODE — this is host-managed execution, not native Zero OS enforcement. Do not label this node Zero-native."
+   :"Zero-native activation is not established. No native Zero OS enforcement claim is made.";
+ $("zero-os-summary").innerHTML=dl([
+  ["Runtime label",rt.label],["Requested mode",rt.requested_mode],["Effective mode",rt.mode],
+  ["Activation state",rt.activation_state],["Zero OS detected",rt.zero_os_detected],
+  ["Fully Zero-activated",rt.fully_zero_activated],["CP167 broker reachable",rt.cp167_socket_present],
+  ["Runtime service",rt.systemd_active],["Runtime process alive",rt.runtime_pid_alive],
+  ["Runtime PID",rt.runtime_pid],["Host",rt.hostname]
+ ]);
+ $("zero-os-boundary").textContent=boundary;
+ $("zero-os-warning").textContent=warning;
+ $("zero-os-kernel").textContent=level==="native"
+  ?"CP167 broker is reachable. Kernel LSM/BPF enforcement, TPM-backed anti-rollback, hardware isolation and specialist security review are separate qualifications."
+  :level==="host"
+   ?"Host OS process isolation only. Zero-native kernel enforcement is not active or claimed."
+   :"Runtime/broker unavailable. Execution must remain fail-closed.";
+ $("zero-os-storage").textContent="Data directory: "+(rt.data_dir||"unknown")+"; IPC socket: "+(rt.ipc_socket||"unknown")+" ("+(rt.ipc_socket_present?"present":"not present")+"); CP167 socket: "+(rt.cp167_socket||"unknown")+" ("+(rt.cp167_socket_present?"present":"not present")+"). SSDB GRID, ANP, AMF and remote federation are not qualified by this runtime status.";
+}
+
 function renderArcum(s){
  var visibility=s.arcum_menu_visibility||"hidden";
  var installed=!!s.arcum&&s.arcum!=="not_installed"&&visibility!=="hidden";
@@ -1977,6 +2108,9 @@ function renderLocalPair(d){
   ["Managed-master controls",s.arcum_managed_master_controls_enabled]
  ]);
  $("lp-identity").innerHTML='<b>Local node ID:</b> <span class="mono">'+esc(id.node_id)+'</span><br><b>Local public key:</b> <span class="mono">'+esc(id.public_key)+'</span><br><span class="muted">Share the public key separately with a trusted peer; it is not a secret.</span>';
+ var pins=d.trusted_masters||{};
+ var pinRows=Object.keys(pins).sort().map(function(group){return group+": "+pins[group];});
+ $("lp-trust-pins").textContent=d.trust_store_available===false?"Local trust store unavailable.":(pinRows.length?"Pinned masters: "+pinRows.join(" | "):"No master keys pinned in this runtime user's local trust store.");
  if(s.local_group_id){
   $("lp-master-group").value=s.local_group_id;
   $("lp-member-group").value=s.local_group_id;
@@ -2011,6 +2145,7 @@ function renderSystem(st,lg){var a=st.access||{};
 
 function loadView(v){showErr("");
  if(v==="overview")return api("/api/overview").then(function(r){renderOverview(r.body);});
+ if(v==="zero-os")return api("/api/status").then(function(r){renderZeroOs(r.body.runtime||{});});
  if(v==="apps")return Promise.all([api("/api/apps"),api("/api/catalogue"),api("/api/status")]).then(function(r){setMode(r[2].body.runtime||{});renderApps(r[0].body,r[1].body,r[2].body);});
  if(v==="actions")return api("/api/actions").then(function(r){renderActions(r.body);});
  if(v==="modules")return Promise.all([api("/api/modules"),api("/api/tasks")]).then(function(r){renderModules(r[0].body,r[1].body);});
@@ -2064,9 +2199,37 @@ $("lp-issue-member").addEventListener("click",function(){
  var b=$("lp-issue-member");b.disabled=true;$("lp-member-msg").textContent="Signing member invitation...";
  post("/api/local-pair/issue-member",{group_id:$("lp-member-group").value,member_node_id:$("lp-member-node").value,revision:Number($("lp-member-revision").value)}).then(function(r){return localPairResult(r,"lp-member-msg","Member invitation issued; transfer it over a trusted channel.");}).catch(function(e){$("lp-member-msg").textContent=e.message;}).then(function(){b.disabled=false;});
 });
+function pinLocalMaster(replace){
+ var invitation;
+ try{invitation=JSON.parse($("lp-invitation").value);}catch(e){$("lp-apply-msg").textContent="Load a valid invitation before pinning a master key.";return;}
+ var groupId=invitation.group_id;
+ var key=$("lp-master-key").value;
+ var button=$(replace?"lp-replace-master-pin":"lp-pin-master");
+ button.disabled=true;
+ post(replace?"/api/local-pair/replace-master-pin":"/api/local-pair/pin-master",{group_id:groupId,trusted_master_public_key:key})
+  .then(function(r){if(!r.ok||!r.body||!r.body.ok)throw new Error((r.body&&r.body.error)||("HTTP "+r.status));$("lp-apply-msg").textContent=replace?"Pinned master key replaced explicitly.":"Master key pinned for this group.";return loadView("local-pair");})
+  .catch(function(e){$("lp-apply-msg").textContent=e.message;})
+  .then(function(){$(replace?"lp-replace-master-pin":"lp-pin-master").disabled=false;});
+}
+$("lp-pin-master").addEventListener("click",function(){pinLocalMaster(false);});
+$("lp-replace-master-pin").addEventListener("click",function(){
+ if(!confirm("Replace the pinned master key for this group? Only do this after a separately verified key-rotation procedure."))return;
+ pinLocalMaster(true);
+});
+$("lp-unpin-master").addEventListener("click",function(){
+ var invitation;
+ try{invitation=JSON.parse($("lp-invitation").value);}catch(e){$("lp-apply-msg").textContent="Load an invitation for the group whose pin should be removed.";return;}
+ var groupId=invitation.group_id;
+ if(!confirm("Forget the pinned master key for group "+groupId+"? apply-pinned will fail until a key is pinned again."))return;
+ var b=$("lp-unpin-master");b.disabled=true;
+ post("/api/local-pair/unpin-master",{group_id:groupId})
+  .then(function(r){if(!r.ok||!r.body||!r.body.ok)throw new Error((r.body&&r.body.error)||("HTTP "+r.status));$("lp-apply-msg").textContent="Pinned key forgotten for "+groupId+".";return loadView("local-pair");})
+  .catch(function(e){$("lp-apply-msg").textContent=e.message;})
+  .then(function(){$("lp-unpin-master").disabled=false;});
+});
 $("lp-apply").addEventListener("click",function(){
- var b=$("lp-apply");b.disabled=true;$("lp-apply-msg").textContent="Verifying signed invitation...";
- post("/api/local-pair/apply",{invitation:$("lp-invitation").value,trusted_master_public_key:$("lp-master-key").value}).then(function(r){return localPairResult(r,"lp-apply-msg","Invitation verified and local role activated for this boot.");}).catch(function(e){$("lp-apply-msg").textContent=e.message;}).then(function(){b.disabled=false;});
+ var b=$("lp-apply");b.disabled=true;$("lp-apply-msg").textContent="Verifying invitation against the pinned master key...";
+ post("/api/local-pair/apply",{invitation:$("lp-invitation").value,trusted_master_public_key:$("lp-master-key").value}).then(function(r){return localPairResult(r,"lp-apply-msg","Invitation verified against the pinned master key and activated for this boot.");}).catch(function(e){$("lp-apply-msg").textContent=e.message;}).then(function(){b.disabled=false;});
 });
 $("lp-unpair").addEventListener("click",function(){
  if(!confirm("Unpair this node? Old invitations for this group will be rejected."))return;
@@ -2287,6 +2450,15 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(code, resp)
         if path == "/api/local-pair/issue-member":
             code, resp = self.panel.local_pair_issue_member(body)
+            return self._send(code, resp)
+        if path == "/api/local-pair/pin-master":
+            code, resp = self.panel.local_pair_pin_master(body, replace=False)
+            return self._send(code, resp)
+        if path == "/api/local-pair/replace-master-pin":
+            code, resp = self.panel.local_pair_pin_master(body, replace=True)
+            return self._send(code, resp)
+        if path == "/api/local-pair/unpin-master":
+            code, resp = self.panel.local_pair_unpin_master(body)
             return self._send(code, resp)
         if path == "/api/local-pair/apply":
             code, resp = self.panel.local_pair_apply(body)

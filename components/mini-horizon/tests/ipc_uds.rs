@@ -220,7 +220,11 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
     wait_for_socket(&socket);
 
     let cli = env!("CARGO_BIN_EXE_mini-horizon-local-pair");
+    let cli_home = dir.join("cli-home");
+    std::fs::create_dir_all(&cli_home).unwrap();
     let identity_output = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([socket.to_str().unwrap(), "identity"])
         .output()
         .unwrap();
@@ -230,6 +234,8 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
 
     let master_invitation = dir.join("master.invitation.json");
     let master_init = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([
             socket.to_str().unwrap(),
             "master-init",
@@ -252,7 +258,114 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
             & 0o777,
         0o600
     );
+    let trust_dir = dir.join("local-pairing");
+    let trust_file = trust_dir.join("trusted-masters.json");
+    assert_eq!(
+        std::fs::metadata(&trust_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&trust_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let trust_store: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&trust_file).unwrap()).unwrap();
+    assert_eq!(trust_store["lab-cli"], public_key);
+
+    std::fs::set_permissions(&trust_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let insecure_store = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([socket.to_str().unwrap(), "list-pins"])
+        .output()
+        .unwrap();
+    assert!(
+        !insecure_store.status.success(),
+        "trust store must reject permissive file modes"
+    );
+    std::fs::set_permissions(&trust_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let bad_data = dir.join("bad-data");
+    let redirected_pairing = dir.join("redirected-pairing");
+    std::fs::create_dir_all(&bad_data).unwrap();
+    std::fs::create_dir_all(&redirected_pairing).unwrap();
+    std::os::unix::fs::symlink(&redirected_pairing, bad_data.join("local-pairing")).unwrap();
+    let symlink_store = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &bad_data)
+        .args([socket.to_str().unwrap(), "list-pins"])
+        .output()
+        .unwrap();
+    assert!(
+        !symlink_store.status.success(),
+        "trust store must reject a symlinked local-pairing directory"
+    );
+
+    let list_pins = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([socket.to_str().unwrap(), "list-pins"])
+        .output()
+        .unwrap();
+    assert!(list_pins.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&list_pins.stdout).unwrap();
+    assert_eq!(listed["lab-cli"], public_key);
+
+    let same_pin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "pin-master",
+            "lab-cli",
+            &public_key,
+        ])
+        .output()
+        .unwrap();
+    assert!(same_pin.status.success());
+    let changed_pin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "pin-master",
+            "lab-cli",
+            &"f".repeat(64),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !changed_pin.status.success(),
+        "pin-master must not rotate silently"
+    );
+    let replace_pin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "replace-master-pin",
+            "lab-cli",
+            &"f".repeat(64),
+        ])
+        .output()
+        .unwrap();
+    assert!(replace_pin.status.success());
+    let restore_pin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "replace-master-pin",
+            "lab-cli",
+            &public_key,
+        ])
+        .output()
+        .unwrap();
+    assert!(restore_pin.status.success());
+
     let overwrite = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([
             socket.to_str().unwrap(),
             "master-init",
@@ -268,6 +381,8 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
     );
 
     let status = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([socket.to_str().unwrap(), "status"])
         .output()
         .unwrap();
@@ -279,6 +394,8 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
     let member_invitation = dir.join("member.invitation.json");
     let fake_member = "node-11111111111111111111111111111111";
     let issue_member = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([
             socket.to_str().unwrap(),
             "issue-member",
@@ -304,16 +421,19 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
     );
 
     let unpair = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([socket.to_str().unwrap(), "unpair"])
         .output()
         .unwrap();
     assert!(unpair.status.success());
     let old_apply = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([
             socket.to_str().unwrap(),
-            "apply",
+            "apply-pinned",
             master_invitation.to_str().unwrap(),
-            &public_key,
         ])
         .output()
         .unwrap();
@@ -321,6 +441,8 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
 
     let renewed_master = dir.join("master-v2.invitation.json");
     let renewed = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([
             socket.to_str().unwrap(),
             "master-init",
@@ -335,9 +457,71 @@ fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor
         "{}",
         String::from_utf8_lossy(&renewed.stderr)
     );
+    let reapplied = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "apply-pinned",
+            renewed_master.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reapplied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reapplied.stderr)
+    );
+
+    let unpin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([socket.to_str().unwrap(), "unpin-master", "lab-cli"])
+        .output()
+        .unwrap();
+    assert!(unpin.status.success());
+    let apply_without_pin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "apply-pinned",
+            renewed_master.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !apply_without_pin.status.success(),
+        "apply-pinned must fail after unpin"
+    );
+    let repin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "pin-master",
+            "lab-cli",
+            &public_key,
+        ])
+        .output()
+        .unwrap();
+    assert!(repin.status.success());
+    let apply_after_repin = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
+        .args([
+            socket.to_str().unwrap(),
+            "apply-pinned",
+            renewed_master.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(apply_after_repin.status.success());
 
     let renewed_member = dir.join("member-v2.invitation.json");
     let issue_member_v2 = Command::new(cli)
+        .env("HOME", &cli_home)
+        .env("ZERO_HORIZON_DATA_DIR", &dir)
         .args([
             socket.to_str().unwrap(),
             "issue-member",

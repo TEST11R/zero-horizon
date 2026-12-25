@@ -942,6 +942,54 @@ mod additional_fail_closed_tests {
     }
 
     #[test]
+    fn arcum_disconnect_preserves_local_topology_and_never_grants_local_workload_authority() {
+        let mut state = OperatingState::default();
+        let local = LocalGroupBinding {
+            group_id: "group-east".into(),
+            local_node_id: "node-b".into(),
+            master_node_id: "node-a".into(),
+            pairing_revision: 1,
+            pairing_digest: [7; 32],
+        };
+        let proof = VerifiedLocalGroupPairing::from_verified(local.clone()).unwrap();
+        state
+            .set_local_role(LocalTopologyRole::NonMaster { binding: local }, Some(proof))
+            .unwrap();
+        assert!(state.local_group_authority_active());
+
+        state.mark_arcum_installed().unwrap();
+        state.mark_arcum_configured().unwrap();
+        state
+            .mark_arcum_connected(VerifiedArcumConnection::from_verified([3; 32], 9).unwrap())
+            .unwrap();
+        state
+            .mark_arcum_authorized(
+                VerifiedArcumAuthorization::from_verified(
+                    3,
+                    u64::MAX,
+                    [4; 32],
+                    9,
+                    ArcumManagementRole::ManagedMember,
+                )
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        assert!(state.global_management_authorized());
+
+        state.mark_arcum_disconnected().unwrap();
+        assert_eq!(state.arcum, ArcumIntegrationState::ConfiguredDisconnected);
+        assert!(!state.global_management_authorized());
+        assert_eq!(state.local_role.name(), "non_master");
+        assert!(state.local_group_authority_active());
+
+        state.mark_arcum_uninstalled();
+        assert_eq!(state.arcum, ArcumIntegrationState::NotInstalled);
+        assert_eq!(state.local_role.name(), "non_master");
+        assert!(state.local_group_authority_active());
+    }
+
+    #[test]
     fn authorized_arcum_member_does_not_receive_managed_master_controls() {
         let mut state = OperatingState::default();
         state.mark_arcum_installed().unwrap();

@@ -67,6 +67,30 @@ fn restart_preserves_registries_revisions_quarantine_and_receipts() {
             )
             .unwrap();
         assert_eq!(receipt.result, Some(0));
+
+        // Optional Arcum can be installed/configured/uninstalled without
+        // changing local app identity, local grants or Zero Workload receipts.
+        runtime.record_arcum_installation_detected().unwrap();
+        runtime.record_arcum_configuration_validated().unwrap();
+        runtime.record_arcum_uninstalled().unwrap();
+        assert_eq!(
+            runtime.operating_state().arcum,
+            mini_horizon_v2::operating_state::ArcumIntegrationState::NotInstalled
+        );
+        assert!(!runtime.operating_state().global_management_authorized());
+        let second = runtime
+            .invoke(
+                &identity,
+                ACTION,
+                CAPABILITY,
+                OPERATION,
+                Some(MODULE),
+                12,
+                b"{}",
+            )
+            .unwrap();
+        assert_eq!(second.result, Some(0));
+
         let revision = runtime.action_revision(&tenant, ACTION).unwrap();
         assert!(revision >= 1);
     }
@@ -80,8 +104,10 @@ fn restart_preserves_registries_revisions_quarantine_and_receipts() {
         .enrolled_identity(&tenant, &terminal)
         .unwrap();
     let receipts = runtime.receipts_for(&identity);
-    assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].result, Some(0));
+    assert_eq!(receipts.len(), 2);
+    assert!(receipts.iter().all(|receipt| receipt.result == Some(0)));
+    assert_eq!(runtime.operating_state().arcum.as_str(), "not_installed");
+    assert!(!runtime.operating_state().global_management_authorized());
 }
 
 #[test]

@@ -290,20 +290,25 @@ cmd_local_pair() {
     echo "Zero Horizon runtime socket not found at $IPC_SOCKET; start the runtime first" >&2
     return 1
   fi
-  local socket_owner current_user
+  local socket_owner current_user owner_home
   socket_owner=$(stat -c '%U' "$IPC_SOCKET" 2>/dev/null) || {
     echo "cannot determine runtime socket owner" >&2
     return 1
   }
   current_user=$(id -un)
+  owner_home=$(getent passwd "$socket_owner" | awk -F: 'NR==1 {print $6}')
+  if [ -z "$owner_home" ] || [ ! -d "$owner_home" ]; then
+    echo "cannot determine the home directory for runtime owner '$socket_owner'" >&2
+    return 1
+  fi
   if [ "$current_user" = "$socket_owner" ]; then
-    exec "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
+    exec env HOME="$owner_home" ZERO_HORIZON_DATA_DIR="$DATA_DIR" "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
   fi
   if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
-    exec runuser -u "$socket_owner" -- "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
+    exec runuser -u "$socket_owner" -- env HOME="$owner_home" ZERO_HORIZON_DATA_DIR="$DATA_DIR" "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
   fi
   if command -v sudo >/dev/null 2>&1; then
-    exec sudo -u "$socket_owner" -- "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
+    exec sudo -u "$socket_owner" -- env HOME="$owner_home" ZERO_HORIZON_DATA_DIR="$DATA_DIR" "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
   fi
   echo "run as runtime owner '$socket_owner' or install sudo/runuser" >&2
   return 1
