@@ -26,11 +26,12 @@ fn readiness_then_owned_exit() {
     fs::copy(worker_path(), &worker).unwrap();
     // Fixed local helper exercises the real wrapper's wait after readiness.
     let helper = dir.join("zh-t4-worker");
-    fs::write(
-        &helper,
-        b"#!/bin/sh\nset -e\necho fixture > result\necho ready > ready\n/bin/sleep 0.15\n",
-    )
-    .unwrap();
+    let release = dir.join("release-child");
+    let helper_script = format!(
+        "#!/bin/sh\nset -e\necho fixture > result\necho ready > ready\nwhile [ ! -e '{}' ]; do /bin/sleep 0.01; done\n",
+        release.display()
+    );
+    fs::write(&helper, helper_script).unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     let open = || HostRuntime::create(&dir, &worker, AUTH_SEED, OperatingMode::HostOs).unwrap();
     let mut runtime = open();
@@ -122,6 +123,7 @@ fn readiness_then_owned_exit() {
     use sha2::{Digest, Sha256};
     let pinned_key = mini_horizon_v2::auth::public_from_seed(&AUTH_SEED);
     for key in 1..=20 {
+        let _ = fs::remove_file(&release);
         let invoke = |r: &mut HostRuntime, input: &[u8]| {
             r.invoke(
                 &identity,
@@ -139,6 +141,7 @@ fn readiness_then_owned_exit() {
         previous = ready.task_id;
         assert_eq!(ready.result, None);
         assert!(runtime.observe_owned_exit(&identity, previous).is_err());
+        fs::write(&release, b"release child").unwrap();
         let admission = ready
             .events
             .iter()
@@ -248,6 +251,7 @@ fn readiness_then_owned_exit() {
         )
         .unwrap()
     };
+    let _ = fs::remove_file(&release);
     let interrupted = invoke(&mut runtime, 21);
     assert_eq!(interrupted.result, None);
     drop(runtime);
@@ -280,6 +284,9 @@ fn readiness_then_owned_exit() {
     assert!(stopped.events.iter().any(|e| e.ends_with(":Cancelled")));
     assert_eq!(runtime.owned_reservations(&identity).unwrap(), 1);
     assert_eq!(runtime.cancel(&identity, next.task_id).unwrap(), stopped);
+    // Release any fixture helper whose process handle was intentionally lost
+    // across the simulated runtime restart, so the test leaves no child behind.
+    fs::write(&release, b"release remaining fixture children").unwrap();
     runtime.revoke_grant(&grant).unwrap();
     assert!(
         runtime

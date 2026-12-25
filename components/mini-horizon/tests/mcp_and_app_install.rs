@@ -207,14 +207,14 @@ fn template_app_install_persists_across_restart_and_serves_over_stdio_mcp() {
         &mut stdin,
         &mut reader,
         json!({
-        "jsonrpc": "2.0",
-        "id": 4,
-        "method": "tools/call",
-        "params": {
-            "name": expected_tool,
-            "arguments": { "input": "hello", "idempotency_key": 101 }
-        }
-    }),
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": expected_tool,
+                "arguments": { "input": "hello", "idempotency_key": 101 }
+            }
+        }),
     );
     assert_eq!(call["result"]["isError"], false, "call={call}");
     let text = call["result"]["content"][0]["text"].as_str().unwrap();
@@ -268,7 +268,10 @@ fn template_app_install_persists_across_restart_and_serves_over_stdio_mcp() {
         .to_string(),
     )
     .unwrap();
-    assert_eq!(call_after["result"]["isError"], false, "call_after={call_after}");
+    assert_eq!(
+        call_after["result"]["isError"], false,
+        "call_after={call_after}"
+    );
 
     let _ = server2.kill();
     let _ = server2.wait();

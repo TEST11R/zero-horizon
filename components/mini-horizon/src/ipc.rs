@@ -119,11 +119,11 @@ enum PeerRole<'a> {
     Terminal(&'a TerminalPeer),
 }
 
-fn peer_role<'a>(
+fn peer_role(
     runtime_uid: u32,
     peer_uid: u32,
-    terminal: Option<&'a TerminalPeer>,
-) -> Option<PeerRole<'a>> {
+    terminal: Option<&TerminalPeer>,
+) -> Option<PeerRole<'_>> {
     if peer_uid == runtime_uid {
         Some(PeerRole::RuntimeOwner)
     } else if peer_uid != 0 {
@@ -735,6 +735,59 @@ fn peer_scope<'a>(stream: &UnixStream, terminal: Option<&'a TerminalPeer>) -> Op
     }
 }
 
+fn random_nonce() -> [u8; 16] {
+    let mut nonce = [0u8; 16];
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut nonce);
+    }
+    nonce
+}
+
+fn err(message: &str) -> IpcResponse {
+    IpcResponse {
+        ok: false,
+        error: message.to_owned(),
+        nonce: String::new(),
+        task_id: 0,
+        result: None,
+        events: Vec::new(),
+        revision: 0,
+        generation: 0,
+        body: String::new(),
+    }
+}
+
+fn ok_revision(revision: u64) -> IpcResponse {
+    IpcResponse {
+        ok: true,
+        error: String::new(),
+        nonce: String::new(),
+        task_id: 0,
+        result: None,
+        events: Vec::new(),
+        revision,
+        generation: 0,
+        body: String::new(),
+    }
+}
+
+fn nonempty(value: &str) -> Option<&str> {
+    if value.is_empty() { None } else { Some(value) }
+}
+
+fn decode32(text: &str) -> Option<[u8; 32]> {
+    let bytes = hex_decode(text).ok()?;
+    bytes.try_into().ok()
+}
+
+fn decode64(text: &str) -> Option<[u8; 64]> {
+    let bytes = hex_decode(text).ok()?;
+    bytes.try_into().ok()
+}
+
+#[allow(dead_code)]
+fn _auth_error(_: AuthError, _: BTreeMap<String, String>) {}
+
 #[cfg(test)]
 mod peer_tests {
     use super::*;
@@ -788,56 +841,3 @@ mod peer_tests {
         assert!(!restricted.permits(&request));
     }
 }
-
-fn random_nonce() -> [u8; 16] {
-    let mut nonce = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut nonce);
-    }
-    nonce
-}
-
-fn err(message: &str) -> IpcResponse {
-    IpcResponse {
-        ok: false,
-        error: message.to_owned(),
-        nonce: String::new(),
-        task_id: 0,
-        result: None,
-        events: Vec::new(),
-        revision: 0,
-        generation: 0,
-        body: String::new(),
-    }
-}
-
-fn ok_revision(revision: u64) -> IpcResponse {
-    IpcResponse {
-        ok: true,
-        error: String::new(),
-        nonce: String::new(),
-        task_id: 0,
-        result: None,
-        events: Vec::new(),
-        revision,
-        generation: 0,
-        body: String::new(),
-    }
-}
-
-fn nonempty(value: &str) -> Option<&str> {
-    if value.is_empty() { None } else { Some(value) }
-}
-
-fn decode32(text: &str) -> Option<[u8; 32]> {
-    let bytes = hex_decode(text).ok()?;
-    bytes.try_into().ok()
-}
-
-fn decode64(text: &str) -> Option<[u8; 64]> {
-    let bytes = hex_decode(text).ok()?;
-    bytes.try_into().ok()
-}
-
-#[allow(dead_code)]
-fn _auth_error(_: AuthError, _: BTreeMap<String, String>) {}

@@ -850,13 +850,15 @@ impl HostRuntime {
         };
         let grant_revision = self.auth.check_action_grant(&scope, None)?;
         let terminal_op = crate::terminal_route::helper_operation(
-            identity.client.as_str(),
-            identity.publisher.as_str(),
-            action,
-            capability,
-            operation,
-            module,
-            &self.terminal_workspace,
+            crate::terminal_route::HelperOperationContext {
+                app: identity.client.as_str(),
+                publisher: identity.publisher.as_str(),
+                action,
+                capability,
+                operation,
+                module,
+                workspace: &self.terminal_workspace,
+            },
             input,
         )
         .map_err(|_| HostRuntimeError::Denied)?;

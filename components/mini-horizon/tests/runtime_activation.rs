@@ -192,6 +192,10 @@ fn persistent_seed_file_is_created_0600_and_reloaded() {
     );
     wait_for_status(&dir);
     stop(child);
+    // The process is deliberately SIGKILLed by stop(); remove its stale test
+    // socket before the restart because runtime startup now refuses occupied
+    // IPC paths rather than unlinking them automatically.
+    std::fs::remove_file(dir.join("runtime.sock")).unwrap();
     let first = std::fs::read(&seed).unwrap();
     assert_eq!(first.len(), 32);
     assert_eq!(mode_of(&seed), 0o600);

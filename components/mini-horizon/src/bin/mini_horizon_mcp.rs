@@ -17,12 +17,12 @@ fn main() -> ExitCode {
             .unwrap_or_else(|_| "/run/zero-horizon/mini-horizon.sock".to_owned()),
     );
     let mut data_dir = PathBuf::from(
-        env::var("ZERO_HORIZON_DATA_DIR")
-            .unwrap_or_else(|_| "/var/lib/zero-horizon".to_owned()),
+        env::var("ZERO_HORIZON_DATA_DIR").unwrap_or_else(|_| "/var/lib/zero-horizon".to_owned()),
     );
     let mut seed_file: Option<PathBuf> = None;
     let mut apps_dir: Option<PathBuf> = None;
-    let mut tenant = env::var("ZERO_HORIZON_TENANT").unwrap_or_else(|_| "default.tenant".to_owned());
+    let mut tenant =
+        env::var("ZERO_HORIZON_TENANT").unwrap_or_else(|_| "default.tenant".to_owned());
     let mut app_filter: Option<String> = None;
     let mut publisher: Option<String> = None;
     let mut app_seed_file: Option<PathBuf> = None;

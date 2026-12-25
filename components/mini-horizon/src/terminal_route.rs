@@ -10,16 +10,30 @@ struct TerminalInput<'a> {
     workspace: &'a str,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct HelperOperationContext<'a> {
+    pub app: &'a str,
+    pub publisher: &'a str,
+    pub action: &'a str,
+    pub capability: &'a str,
+    pub operation: &'a str,
+    pub module: Option<&'a str>,
+    pub workspace: &'a Path,
+}
+
 pub(crate) fn helper_operation<'a>(
-    app: &str,
-    publisher: &str,
-    action: &str,
-    capability: &str,
-    operation: &str,
-    module: Option<&str>,
-    workspace: &Path,
+    context: HelperOperationContext<'_>,
     input: &'a [u8],
 ) -> Result<Option<&'a str>, ()> {
+    let HelperOperationContext {
+        app,
+        publisher,
+        action,
+        capability,
+        operation,
+        module,
+        workspace,
+    } = context;
     // Other applications retain their registered generic worker path. Merely
     // installing the Terminal helper cannot make it every app's provider.
     if app != "arcum.terminal.v4" {
@@ -98,16 +112,24 @@ pub(crate) fn valid_workspace(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn terminal_context() -> HelperOperationContext<'static> {
+        HelperOperationContext {
+            app: "arcum.terminal.v4",
+            publisher: "arcum.official",
+            action: "terminal.file.read",
+            capability: "arcum.workload.fs",
+            operation: "read",
+            module: Some("terminal.workload.fs"),
+            workspace: Path::new("/lab/workspace"),
+        }
+    }
+
     #[test]
     fn helper_route_is_exact_and_not_payload_authority() {
+        let context = terminal_context();
         let allowed = helper_operation(
-            "arcum.terminal.v4",
-            "arcum.official",
-            "terminal.file.read",
-            "arcum.workload.fs",
-            "read",
-            Some("terminal.workload.fs"),
-            Path::new("/lab/workspace"),
+            context,
             br#"{"zh_op":"file.stat","workspace":"/lab/workspace"}"#,
         );
         assert_eq!(allowed, Ok(Some("file.stat")));
@@ -120,43 +142,31 @@ mod tests {
             br#"{"zh_op":"file.read","workspace":"/lab/other/../workspace"}"#,
             br#"{"zh_op":"file.read","workspace":"/lab/workspace","workspace":"/lab/other"}"#,
         ] {
-            assert!(
-                helper_operation(
-                    "arcum.terminal.v4",
-                    "arcum.official",
-                    "terminal.file.read",
-                    "arcum.workload.fs",
-                    "read",
-                    Some("terminal.workload.fs"),
-                    Path::new("/lab/workspace"),
-                    denied
-                )
-                .is_err()
-            );
+            assert!(helper_operation(context, denied).is_err());
         }
+
         assert_eq!(
             helper_operation(
-                "other.app",
-                "other.publisher",
-                "sales.read",
-                "other.cap",
-                "read",
-                None,
-                Path::new("/lab/workspace"),
-                br#"{"zh_op":"pty.open","workspace":"/lab/workspace"}"#
+                HelperOperationContext {
+                    app: "other.app",
+                    publisher: "other.publisher",
+                    action: "sales.read",
+                    capability: "other.cap",
+                    operation: "read",
+                    module: None,
+                    workspace: Path::new("/lab/workspace"),
+                },
+                br#"{"zh_op":"pty.open","workspace":"/lab/workspace"}"#,
             ),
             Ok(None)
         );
         assert!(
             helper_operation(
-                "arcum.terminal.v4",
-                "other.publisher",
-                "terminal.file.read",
-                "arcum.workload.fs",
-                "read",
-                Some("terminal.workload.fs"),
-                Path::new("/lab/workspace"),
-                br#"{"zh_op":"file.read","workspace":"/lab/workspace"}"#
+                HelperOperationContext {
+                    publisher: "other.publisher",
+                    ..context
+                },
+                br#"{"zh_op":"file.read","workspace":"/lab/workspace"}"#,
             )
             .is_err()
         );

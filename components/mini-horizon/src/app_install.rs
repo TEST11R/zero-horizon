@@ -448,7 +448,10 @@ enum TomlVal {
 }
 
 type TomlTable = BTreeMap<String, TomlVal>;
-type ParsedToml = (BTreeMap<String, TomlTable>, BTreeMap<String, Vec<TomlTable>>);
+type ParsedToml = (
+    BTreeMap<String, TomlTable>,
+    BTreeMap<String, Vec<TomlTable>>,
+);
 
 fn parse_simple_toml(input: &str) -> Result<ParsedToml, AppInstallError> {
     let mut sections: BTreeMap<String, TomlTable> = BTreeMap::new();
@@ -463,7 +466,10 @@ fn parse_simple_toml(input: &str) -> Result<ParsedToml, AppInstallError> {
         }
         if line.starts_with("[[") && line.ends_with("]]") {
             let name = line[2..line.len() - 2].trim().to_owned();
-            arrays.entry(name.clone()).or_default().push(BTreeMap::new());
+            arrays
+                .entry(name.clone())
+                .or_default()
+                .push(BTreeMap::new());
             current_array = Some(name);
             current_section = None;
             continue;

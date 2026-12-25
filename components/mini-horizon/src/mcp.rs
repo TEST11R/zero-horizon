@@ -70,7 +70,8 @@ pub fn handle_jsonrpc(config: &McpConfig, line: &str) -> Option<Value> {
     let method = match req.get("method").and_then(Value::as_str) {
         Some(method) => method,
         None => {
-            return id.map(|req_id| jsonrpc_error(req_id, -32600, "invalid request: missing method"));
+            return id
+                .map(|req_id| jsonrpc_error(req_id, -32600, "invalid request: missing method"));
         }
     };
 
@@ -274,7 +275,10 @@ fn handle_http_connection(config: &McpConfig, mut stream: TcpStream) -> std::io:
     if let Some(expected_token) = &config.bearer_token {
         let provided = auth_header
             .as_deref()
-            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
             .unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
             return write_http_response(
@@ -356,27 +360,23 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn fetch_mcp_actions(config: &McpConfig) -> Result<Vec<ActionSummary>, String> {
-    let mut client = if let (Some(app), Some(app_seed_path)) =
-        (&config.app_filter, &config.app_seed_file)
-    {
-        let seed = load_seed_file(app_seed_path).map_err(|e| e.to_string())?;
-        let publisher = config
-            .publisher
-            .as_deref()
-            .unwrap_or(ADMIN_PUBLISHER_ID);
-        IpcClient::connect(&config.socket, seed, &config.tenant, app, publisher)
-            .map_err(|e| format!("runtime ipc connect failed: {e}"))?
-    } else {
-        let seed = load_seed_file(&config.seed_file).map_err(|e| e.to_string())?;
-        IpcClient::connect(
-            &config.socket,
-            seed,
-            &config.tenant,
-            ADMIN_CLIENT_ID,
-            ADMIN_PUBLISHER_ID,
-        )
-        .map_err(|e| format!("runtime ipc admin connect failed: {e}"))?
-    };
+    let mut client =
+        if let (Some(app), Some(app_seed_path)) = (&config.app_filter, &config.app_seed_file) {
+            let seed = load_seed_file(app_seed_path).map_err(|e| e.to_string())?;
+            let publisher = config.publisher.as_deref().unwrap_or(ADMIN_PUBLISHER_ID);
+            IpcClient::connect(&config.socket, seed, &config.tenant, app, publisher)
+                .map_err(|e| format!("runtime ipc connect failed: {e}"))?
+        } else {
+            let seed = load_seed_file(&config.seed_file).map_err(|e| e.to_string())?;
+            IpcClient::connect(
+                &config.socket,
+                seed,
+                &config.tenant,
+                ADMIN_CLIENT_ID,
+                ADMIN_PUBLISHER_ID,
+            )
+            .map_err(|e| format!("runtime ipc admin connect failed: {e}"))?
+        };
 
     let mut req = empty_request("list_actions");
     if let Some(app) = &config.app_filter {
@@ -457,10 +457,7 @@ fn call_mcp_tool(config: &McpConfig, tool_name: &str, arguments: &Value) -> Resu
         .call(req)
         .map_err(|e| format!("invoke ipc failed: {e}"))?;
     if !resp.ok {
-        return Err(format!(
-            "mini-horizon denied {}: {}",
-            tool_name, resp.error
-        ));
+        return Err(format!("mini-horizon denied {}: {}", tool_name, resp.error));
     }
 
     Ok(json!({
