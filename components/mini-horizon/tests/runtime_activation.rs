@@ -240,6 +240,26 @@ fn status_json_records_exact_activation_state_and_paths() {
     assert_eq!(value["cp167_socket"], missing.to_str().unwrap());
     assert_eq!(value["socket"], dir.join("runtime.sock").to_str().unwrap());
     assert_eq!(value["data_dir"], dir.join("data").to_str().unwrap());
+    assert_eq!(value["operating_state"]["substrate"], "host_os");
+    assert_eq!(
+        value["operating_state"]["activation_label"],
+        "host_managed_not_fully_activated"
+    );
+    assert_eq!(value["operating_state"]["local_role"], "standalone");
+    assert_eq!(value["operating_state"]["arcum"], "not_installed");
+    assert_eq!(
+        value["operating_state"]["arcum_management_role"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        value["operating_state"]["arcum_managed_master_controls_enabled"],
+        false
+    );
+    assert_eq!(value["operating_state"]["arcum_menu_visibility"], "hidden");
+    assert_eq!(
+        value["operating_state"]["global_management_authorized"],
+        false
+    );
     assert!(value["pid"].as_u64().unwrap() > 0);
     assert!(
         value["message"]

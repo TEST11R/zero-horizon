@@ -17,6 +17,10 @@ use crate::contracts::{
 use crate::durable::{DurableError, FileDurableStore, load_snapshot, persist_snapshot};
 use crate::invocation::{ActionGrantScope, ActionInvokeRequest};
 use crate::module_exec::{IsolatedLaunch, ModuleSupervisor};
+use crate::operating_state::{
+    LocalTopologyRole, OperatingState, VerifiedArcumAuthorization, VerifiedArcumConnection,
+    VerifiedLocalGroupPairing,
+};
 use crate::owned_exit::{
     OwnedExitBinding, OwnedExitScope, OwnedProcessExit, SignedOwnedProcessExit,
 };
@@ -76,6 +80,8 @@ struct RuntimeSnapshot {
     enrolled: Vec<EnrolledSnap>,
     #[serde(default)]
     mcp_disabled_apps: Vec<(String, String)>,
+    #[serde(default)]
+    operating_state: OperatingState,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,6 +230,7 @@ pub struct HostRuntime {
     mcp_disabled_apps: BTreeSet<(String, String)>,
     revision: u64,
     mode: OperatingMode,
+    operating_state: OperatingState,
 }
 
 impl HostRuntime {
@@ -262,6 +269,7 @@ impl HostRuntime {
             mcp_disabled_apps: BTreeSet::new(),
             revision: 0,
             mode,
+            operating_state: OperatingState::for_boot(mode, None),
         };
         runtime.restore_if_present()?;
         Ok(runtime)
@@ -311,6 +319,92 @@ impl HostRuntime {
 
     pub fn mode(&self) -> OperatingMode {
         self.mode
+    }
+
+    pub fn operating_state(&self) -> &OperatingState {
+        &self.operating_state
+    }
+
+    fn persist_operating_state_change(
+        &mut self,
+        change: impl FnOnce(
+            &mut OperatingState,
+        ) -> Result<(), crate::operating_state::OperatingStateError>,
+    ) -> Result<u64, HostRuntimeError> {
+        let previous = self.operating_state.clone();
+        let previous_revision = self.revision;
+        change(&mut self.operating_state).map_err(|_| HostRuntimeError::Denied)?;
+        match self.persist() {
+            Ok(revision) => Ok(revision),
+            Err(error) => {
+                // Persistence failure invalidates all boot-local pairing and
+                // Arcum proofs. Keep only the non-authoritative configuration.
+                self.operating_state = OperatingState::for_boot(self.mode, Some(previous));
+                self.revision = previous_revision;
+                Err(error)
+            }
+        }
+    }
+
+    /// Persist a local topology configuration only after a pairing adapter has
+    /// verified the exact local-group binding. The role itself grants no rights.
+    pub fn set_local_topology_role(
+        &mut self,
+        role: LocalTopologyRole,
+        pairing: Option<VerifiedLocalGroupPairing>,
+    ) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(|state| state.set_local_role(role, pairing))
+    }
+
+    /// Record local installation detection. This does not authorize global control.
+    pub fn record_arcum_installation_detected(&mut self) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(OperatingState::mark_arcum_installed)
+    }
+
+    /// Record validated Arcum configuration. Connection and Auth are still required.
+    pub fn record_arcum_configuration_validated(&mut self) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(OperatingState::mark_arcum_configured)
+    }
+
+    /// Record a peer-authenticated Arcum connection; it remains unauthorized.
+    pub fn record_arcum_connection_verified(
+        &mut self,
+        connection: VerifiedArcumConnection,
+    ) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(|state| state.mark_arcum_connected(connection))
+    }
+
+    /// Record a canonical Arcum Auth receipt bound to the current connection.
+    pub fn record_arcum_authorization_verified(
+        &mut self,
+        authorization: VerifiedArcumAuthorization,
+    ) -> Result<u64, HostRuntimeError> {
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        self.persist_operating_state_change(|state| {
+            state.mark_arcum_authorized(authorization, now_unix_ms)
+        })
+    }
+
+    pub fn record_arcum_authorization_revoked(&mut self) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(OperatingState::mark_arcum_unauthorized)
+    }
+
+    pub fn record_arcum_disconnected(&mut self) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(OperatingState::mark_arcum_disconnected)
+    }
+
+    pub fn record_arcum_configuration_removed(&mut self) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(OperatingState::mark_arcum_unconfigured)
+    }
+
+    pub fn record_arcum_uninstalled(&mut self) -> Result<u64, HostRuntimeError> {
+        self.persist_operating_state_change(|state| {
+            state.mark_arcum_uninstalled();
+            Ok(())
+        })
     }
 
     pub fn supervisor(&self) -> &ModuleSupervisor {
@@ -1627,11 +1721,13 @@ impl HostRuntime {
                 })
                 .collect(),
             mcp_disabled_apps: self.mcp_disabled_apps.iter().cloned().collect(),
+            operating_state: self.operating_state.clone(),
         }
     }
 
     fn apply_snapshot(&mut self, snapshot: RuntimeSnapshot) -> Result<(), HostRuntimeError> {
         use crate::registry::Record;
+        self.operating_state = OperatingState::for_boot(self.mode, Some(snapshot.operating_state));
         let mut clients = Vec::new();
         for item in snapshot.catalogues_clients {
             clients.push((
@@ -2046,4 +2142,46 @@ pub struct ActionSummary {
     pub module: Option<String>,
     pub revision: u64,
     pub mcp_enabled: bool,
+}
+
+#[cfg(test)]
+mod operating_state_durable_tests {
+    use super::*;
+    use crate::operating_state::LocalGroupBinding;
+
+    #[test]
+    fn local_role_configuration_is_durable_but_pairing_proof_is_boot_ephemeral() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!(
+            "zero-horizon-operating-state-{}-{nonce}",
+            std::process::id()
+        ));
+        let worker = std::env::current_exe().unwrap();
+        let binding = LocalGroupBinding {
+            group_id: "group-east".into(),
+            local_node_id: "node-master".into(),
+            master_node_id: "node-master".into(),
+            pairing_revision: 1,
+            pairing_digest: [8; 32],
+        };
+        {
+            let mut runtime =
+                HostRuntime::create(&data_dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+            let proof = VerifiedLocalGroupPairing::from_verified(binding.clone()).unwrap();
+            runtime
+                .set_local_topology_role(LocalTopologyRole::LocalMaster { binding }, Some(proof))
+                .unwrap();
+            assert!(runtime.operating_state().local_group_authority_active());
+        }
+
+        let restored =
+            HostRuntime::create(&data_dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+        assert_eq!(restored.operating_state().local_role.name(), "local_master");
+        assert!(!restored.operating_state().local_group_authority_active());
+        drop(restored);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
 }

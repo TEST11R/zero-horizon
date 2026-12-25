@@ -37,6 +37,7 @@ pub mod local_runtime;
 pub mod mcp;
 pub mod module_exec;
 pub mod native_host;
+pub mod operating_state;
 pub mod owned_exit;
 pub mod provider_package;
 pub mod provider_wire;

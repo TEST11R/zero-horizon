@@ -270,6 +270,7 @@ class Panel:
             "level": level,
             "zero_native": native,
             "activation_state": state,
+            "operating_state": st.get("operating_state"),
             "mode": st.get("mode"),
             "requested_mode": st.get("requested_mode"),
             "zero_os_detected": st.get("zero_os_detected"),
@@ -1587,6 +1588,7 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
   <div class="content">
     <section class="view" id="v-overview">
       <div id="ov-banner"></div>
+      <div class="card" id="ov-operating-state"></div>
       <div class="kpis" id="ov-kpis"></div>
       <div class="grid3" id="ov-comps"></div>
       <div class="card"><h3>External Infrastructure Readiness</h3><div class="role">Honest status of integrations outside this box's local runtime.</div><table id="ov-infra"></table></div>
@@ -1686,6 +1688,16 @@ function setMode(rt){var p=$("modepill");p.className="pill "+(rt.level||"failed"
 function renderOverview(d){var rt=d.runtime||{},k=d.kpis||{},c=d.components||{};setMode(rt);
  var lvl=rt.level||"failed";
  $("ov-banner").innerHTML='<div class="banner '+lvl+'"><div><h3>'+esc(rt.label)+'</h3><p>'+esc(rt.message)+'</p></div><div class="mono muted">host '+esc(rt.hostname)+'<br>mode '+esc(rt.mode)+'</div></div>';
+ var os=rt.operating_state||{};
+ var arcumState=os.arcum||"not_installed";
+ var arcumRole=os.arcum_management_role||"none";
+ var arcumMaster=os.arcum_managed_master_controls_enabled===true;
+ var arcumDetail=arcumState==="not_installed"?"Not installed — Arcum settings menu hidden.":arcumState==="installed_unconfigured"?"Installed — setup required.":arcumState==="configured_disconnected"?"Configured — currently disconnected.":arcumState==="connected_unauthorized"?"Connected — global authority not granted.":arcumRole==="managed_master"?"Connected and authorized as managed master.":arcumRole==="managed_member"?"Connected and authorized as managed member; master controls remain locked.":"Connected — canonical authorization role not verified.";
+ $("ov-operating-state").innerHTML='<h3>Three independent operating layers</h3><div class="role">Substrate mode, local topology and optional global management are separate axes. A setting on one axis does not grant authority on another.</div><div class="cards">'
+ +'<div class="mini"><b>Layer 1 · Zero OS substrate</b>'+tag(os.substrate||"unknown",os.substrate==="zero_os"?"ok":"warn")+'<div class="note">'+esc(os.activation_label||"Activation not reported")+'</div></div>'
+ +'<div class="mini"><b>Layer 2 · Zero Horizon local role</b>'+tag(os.local_role||"standalone","info")+'<div class="note">Local group authority active: '+esc(os.local_group_authority_active===true?"yes":"no")+'. Role configuration alone never grants execution authority.</div></div>'
+ +'<div class="mini"><b>Layer 3 · Arcum Horizon</b>'+tag(arcumState,arcumMaster?"ok":"warn")+'<div class="note">'+esc(arcumDetail)+' Managed-master controls: '+esc(arcumMaster?"unlocked":"locked")+'.</div></div>'
+ +'</div>';
  var cards=[["Enrolled Apps",k.enrolled_apps],["Registered Actions",k.registered_actions],["Work Modules",k.work_modules],["Providers",k.providers],["Tasks / Receipts",k.tasks_receipts],["Native MCP",k.mcp_enabled?"Enabled":"Disabled"]];
  $("ov-kpis").innerHTML=cards.map(function(x){return '<div class="kpi"><div class="l">'+esc(x[0])+'</div><div class="v">'+esc(x[1])+'</div></div>';}).join("");
  var m=c.mini_horizon_v2||{},w=c.zero_workload||{},s=c.zero_security_core||{};

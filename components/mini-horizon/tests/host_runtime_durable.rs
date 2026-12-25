@@ -133,3 +133,32 @@ fn invalid_module_signature_quarantines_and_denies_enablement() {
     assert!(err.is_err());
     assert!(runtime.module_quarantined(&tenant, MODULE));
 }
+
+#[test]
+fn operating_state_persists_configuration_but_rechecks_substrate_and_arcum_connection() {
+    use mini_horizon_v2::operating_state::{ArcumIntegrationState, SubstrateMode};
+
+    let dir = temp_dir("operating-state");
+    {
+        let mut runtime = open_runtime(&dir, OperatingMode::HostOs);
+        assert_eq!(runtime.operating_state().substrate, SubstrateMode::HostOs);
+        assert_eq!(
+            runtime.operating_state().arcum,
+            ArcumIntegrationState::NotInstalled
+        );
+        runtime.record_arcum_installation_detected().unwrap();
+        runtime.record_arcum_configuration_validated().unwrap();
+        assert_eq!(
+            runtime.operating_state().arcum,
+            ArcumIntegrationState::ConfiguredDisconnected
+        );
+    }
+
+    let restored = open_runtime(&dir, OperatingMode::ZeroNative);
+    assert_eq!(restored.operating_state().substrate, SubstrateMode::ZeroOs);
+    assert_eq!(
+        restored.operating_state().arcum,
+        ArcumIntegrationState::ConfiguredDisconnected
+    );
+    assert!(!restored.operating_state().global_management_authorized());
+}

@@ -9,6 +9,7 @@ use mini_horizon_v2::auth::{LocalEd25519Authority, public_from_seed};
 use mini_horizon_v2::contracts::{ClientId, PublisherId, TenantId};
 use mini_horizon_v2::host_runtime::{HostRuntime, HostRuntimeError};
 use mini_horizon_v2::ipc::IpcServer;
+use mini_horizon_v2::operating_state::OperatingState;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -225,6 +226,7 @@ struct StatusReport<'a> {
     socket: &'a Path,
     data_dir: &'a Path,
     message: &'a str,
+    operating_state: Option<&'a OperatingState>,
 }
 
 fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
@@ -234,6 +236,26 @@ fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
                 .map_err(|e| format!("cannot create status directory: {e}"))?;
         }
     }
+    let operating_state = match report.operating_state {
+        Some(state) => serde_json::json!({
+            "substrate": state.substrate.as_str(),
+            "activation_label": state.substrate.activation_label(),
+            "local_role": state.local_role.name(),
+            "local_group_id": state.local_role.binding().map(|binding| binding.group_id.as_str()),
+            "local_pairing_verified_this_boot": state.local_pairing_verified_this_boot(),
+            "local_group_authority_active": state.local_group_authority_active(),
+            "arcum": state.effective_arcum_state().as_str(),
+            "arcum_connection_verified_this_boot": state.arcum_connection_verified_this_boot(),
+            "arcum_management_role": state.arcum_management_role().map(|role| role.as_str()),
+            "global_management_authorized": state.global_management_authorized(),
+            "arcum_managed_master_controls_enabled": state.arcum_managed_master_controls_enabled(),
+            "arcum_menu_visibility": state.arcum_menu_visibility().as_str(),
+            "revision": state.revision,
+        }),
+        None => serde_json::Value::Null,
+    };
+    let operating_state = serde_json::to_string(&operating_state)
+        .map_err(|_| "cannot serialize operating state".to_owned())?;
     let json = format!(
         concat!(
             "{{\n",
@@ -247,7 +269,8 @@ fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
             "  \"socket\": \"{}\",\n",
             "  \"data_dir\": \"{}\",\n",
             "  \"pid\": {},\n",
-            "  \"message\": \"{}\"\n",
+            "  \"message\": \"{}\",\n",
+            "  \"operating_state\": {}\n",
             "}}\n"
         ),
         report.requested.as_str(),
@@ -260,6 +283,7 @@ fn write_status(path: &Path, report: &StatusReport<'_>) -> Result<(), String> {
         json_escape(&report.data_dir.display().to_string()),
         std::process::id(),
         json_escape(report.message),
+        operating_state,
     );
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json)
@@ -319,6 +343,7 @@ fn main() -> ExitCode {
                             socket: &options.socket,
                             data_dir: &options.data,
                             message: &message,
+                            operating_state: None,
                         },
                     );
                 }
@@ -373,6 +398,7 @@ fn main() -> ExitCode {
             return fail(&format!("fixture setup failed: {error:?}"));
         }
     }
+    let operating_state = runtime.operating_state().clone();
     let server = IpcServer::new(runtime);
     let server = match (
         options.terminal_peer_uid,
@@ -398,6 +424,7 @@ fn main() -> ExitCode {
                     socket: &options.socket,
                     data_dir: &options.data,
                     message: &banner,
+                    operating_state: Some(&operating_state),
                 },
             )
             .map_err(std::io::Error::other)?;
