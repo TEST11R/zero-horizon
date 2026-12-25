@@ -8,8 +8,8 @@ import {join, resolve, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import chromium from '@sparticuz/chromium';
 import puppeteer from 'puppeteer-core';
+import {launchTestBrowser} from './browser-launch.mjs';
 
 const here=dirname(fileURLToPath(import.meta.url));
 const repo=resolve(here,'../..');
@@ -80,7 +80,7 @@ const server=createServer(async(req,res)=>{
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 let browser;
 try{
- browser=await puppeteer.launch({executablePath:await chromium.executablePath(),args:chromium.args,headless:true,defaultViewport:{width:1200,height:900}});
+ browser=await launchTestBrowser(puppeteer,{defaultViewport:{width:1200,height:900}});
  const page=await browser.newPage();const errors=[];page.on('pageerror',e=>{errors.push(e.message);console.error('Browser error:',e.message);});page.on('console',m=>{if(m.type()==='error')console.error('Browser console:',m.text());});
  const clickText=async(selector,text)=>{await page.waitForFunction((s,t)=>Array.from(document.querySelectorAll(s)).some(b=>b.textContent.includes(t)&&!b.disabled),{},selector,text);await page.evaluate((s,t)=>Array.from(document.querySelectorAll(s)).find(b=>b.textContent.includes(t)&&!b.disabled).click(),selector,text);};
  await page.goto('http://127.0.0.1:'+server.address().port+'/',{waitUntil:'networkidle0'});

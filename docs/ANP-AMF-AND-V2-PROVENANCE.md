@@ -132,3 +132,37 @@ Additional real Linux connector tests were run as the unprivileged `arcum-execut
 - Arcum Terminal V4 `crates/arcum-zh-host/tests/files.rs` was included in the full workspace test run and passed both `bounded_workspace` and `workspace_crud`: traversal/symlink/hard-link denial, bounded operations, create/read/replace/move/delete and directory listing.
 
 These tests strengthen the connector/runtime evidence but do not replace signed-in browser E2E, repeated real UI PTY open/close, live DB-growth measurements, or live UI mutation tests. Those remain open. The Panel/Admin HTTPS 200 checks are unauthenticated availability checks only.
+
+
+## 8. Upstream source re-audit and browser fixture verification (2026-12-25 IST)
+
+This section refreshes upstream observations without changing any dependency pin or claiming a runtime integration.
+
+### Canonical upstream heads
+
+- **ANP:** `TEST11R/arcum-protocol-build`, default branch `main`, latest inspected commit `55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7` (2026-12-09). This adds an opt-in `DraftPinnedEndpoint` / `DraftIdentity` control-session implementation over the existing hybrid QUIC transport. Its source explicitly says that it returns no application stream, execution or release permit, and that the exporter construction remains unreviewed. The upstream README still says `ReleaseGate::ANP_READY` is false and G0–G6 remain open. This is newer than the Zero Horizon ANP pin above, but is **not** the dependency revision compiled into this checkout and is not an application data plane.
+- **AMF:** `TEST11R/arcum-amf`, branch `amf-local-dev-20261202`, latest inspected commit `a71d5aa57d01c752aba6074050e9cb1c13415643` (2026-12-07). Its README describes a standalone library with local dispatch and workflow capabilities, but no live canonical ANP session/data-stream adapter, relay or distributed data plane, Zero runtime integration, or production Arcum Auth service-client/credential-issuer wiring. SSDB adapter constructors exist; live engine qualification and legacy import remain open.
+- **Arcum Auth:** `TEST11R/arcum-auth`, branch `main`, latest inspected commit `53c4c02fe4728c4f08ee721618b5a9ddc42cd5bb` (2026-12-24). The latest slice hardens isolated and recovery posture: isolated decisions remain local while new credentials are refused; recovery stops serving and is not treated as failover. The upstream still reports `qualified`, `cmvp_validated`, and measured recovery time as false. This does not provide Zero Horizon with a qualified central Auth client or prove Arcum Horizon integration.
+- **SSDB-GRID:** `TEST11R/ssdb-grid`, branch `build/canonical-grid`, latest inspected commit `64f88a68bbcb7e0bab2aea554db7c74f8fea8e82` (2026-12-24). Recent work continues hardening partial/challenged merge behavior; the commit notes I-024 and D4 remain open. This does not qualify multi-host federation or replace the exact engine pin recorded by the Terminal V4 app.
+- **Arcum Horizon:** `TEST11R/arcum-horizon`, branch `main`, latest inspected commit `a52d325211641b9d985e1da2a1a40f6f4b5d1d94` (2026-12-21). Its current README still describes a source-native integration line without production activation or qualification. Arcum Horizon remains the optional global control plane; it must not be copied as a competing authority into each Zero Box.
+
+The latest ANP control-session work is a useful future adapter input, not permission to change the existing pin or enable transport. The host Cargo Git client still lacks authenticated access to the pinned private dependency in this workspace. No credentials were added, no source was vendored, no lockfile/pin was changed, and no adapter was compiled or enabled. Reconcile a reviewed source revision, compatible Rust toolchain and explicit release status before adapter work proceeds.
+
+### Reproducible Terminal V4 local browser verification
+
+The imported Terminal V4 developer test harness now supports `ZH_CHROMIUM_EXECUTABLE` for a host-managed headless browser, while retaining the pinned bundled Chromium default. This is necessary on the current ARM64 lab host because the bundled serverless Chromium fails during ANGLE/Vulkan initialization. With the host-managed Chromium and Puppeteer's pipe transport, all three disposable loopback browser fixtures passed:
+
+- Inventory Bridge DOM, exact type/version filtering, missing-module denial, and no execution requests.
+- File Manager navigation, preview, create/read/replace/move/delete behavior, traversal/symlink/hard-link boundaries and real xterm render/input/resize/disconnect.
+- Cross-resource copy/move with exact grants, destination denial, uncertain outcomes, malformed receipts, deadline handling and no automatic replay.
+
+The exact `npm test` and `npm run test:browser` package scripts passed. Terminal V4's documentation guard, 61 Python tests, three installer integration tests, offline locked Rust workspace tests and offline locked optimized release build also passed. Existing compiler warnings remain; three connector tests were ignored by the workspace suite because they require an unprivileged Linux connector account and disposable private runtime state. Separate prior evidence for selected unprivileged PTY/dispatch tests is recorded above.
+
+These are local fixture and build results. They do **not** constitute signed-in browser testing against the live Panel/User/Admin services, repeated production UI PTY sessions, signed Zero Workload receipt verification, live SSDB/Auth/ANP/AMF integration, hardware Zero OS boot, or independent security review.
+
+
+### Strict Clippy / formatting status
+
+A strict Terminal V4 workspace run using `cargo clippy --offline --locked --all-targets --all-features -- -D warnings` is **not green**. The source-custody guard requires the integrated `libssdb` files to remain byte-for-byte pinned, so two findings in that source remain: an unread private `Session.connection` field and an `OpenOptions::create(true)` call without an explicit truncate policy. Once those were temporarily addressed for diagnosis, Clippy reported 13 additional existing `arcum-domain` lint errors: a needless lifetime, nine `too_many_arguments` findings, a large enum variant, and two cloned-reference-to-slice findings. The temporary `libssdb` edits were reverted to preserve the verified integrated-source hash; no public domain API was reshaped and no lint was suppressed.
+
+A full Terminal V4 `cargo fmt --all -- --check` is also **not green**: it reports pre-existing formatting drift across multiple crates. The workspace was not wholesale reformatted because that would create unrelated changes. The application documentation guard passes. These format and strict-Clippy limitations are separate from the passing all-target test suite and optimized release build.

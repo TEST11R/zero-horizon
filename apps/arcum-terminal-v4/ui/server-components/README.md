@@ -37,3 +37,6 @@ loopback fixture. It checks quick options, exact Server v1 module mapping,
 unsupported resource versions, missing File Manager authorization and the
 Servers filter. The fixture accepts only GET requests and does not qualify
 the native File Manager HTTP path or remote xterm.
+
+
+For hosts where the bundled serverless Chromium is incompatible, the fixtures also accept a host-managed browser executable. Run `ZH_CHROMIUM_EXECUTABLE=/absolute/path/to/chromium npm run test:browser`. This uses Puppeteer's pipe transport and keeps the tests on disposable loopback fixtures; it does not connect to the live Bridge.

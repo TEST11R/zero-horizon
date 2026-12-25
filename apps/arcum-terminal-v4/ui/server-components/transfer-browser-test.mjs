@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {once} from 'node:events';
-import chromium from '@sparticuz/chromium';
 import puppeteer from 'puppeteer-core';
+import {launchTestBrowser} from './browser-launch.mjs';
 
 const asset=await readFile(new URL('../../crates/arcum-control/src/native_bridge_assets/server-files.js',import.meta.url));
 const source={resource:{id:'source'},tools:['DirectoryList','FileRead','FileStat','FileRemove'].map(operation=>({id:'s-'+operation,operation,availability:'candidate',grants:['g-'+operation]}))};
@@ -45,7 +45,7 @@ const server=createServer(async(req,res)=>{
 let browser;
 try{
  server.listen(0,'127.0.0.1');await once(server,'listening');
- browser=await puppeteer.launch({executablePath:await chromium.executablePath(),args:chromium.args,headless:true});
+ browser=await launchTestBrowser(puppeteer);
  const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
  const click=async(selector,label)=>{
   await page.waitForFunction((s,t)=>[...document.querySelectorAll(s)].some(b=>b.textContent===t&&!b.disabled),{},selector,label);

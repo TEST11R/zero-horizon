@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {once} from 'node:events';
-import chromium from '@sparticuz/chromium';
 import puppeteer from 'puppeteer-core';
+import {launchTestBrowser} from './browser-launch.mjs';
 
 const assets=new URL('../../crates/arcum-control/src/native_bridge_assets/',import.meta.url);
 const ship='11111111-1111-4111-8111-111111111111';
@@ -47,7 +47,7 @@ const server=createServer(async(req,res)=>{
 let browser;
 try{
  server.listen(0,'127.0.0.1');await once(server,'listening');
- browser=await puppeteer.launch({executablePath:await chromium.executablePath(),args:chromium.args,headless:true,defaultViewport:{width:1200,height:900}});
+ browser=await launchTestBrowser(puppeteer,{defaultViewport:{width:1200,height:900}});
  const page=await browser.newPage();
  const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.goto('http://127.0.0.1:'+server.address().port+'/',{waitUntil:'networkidle0'});
