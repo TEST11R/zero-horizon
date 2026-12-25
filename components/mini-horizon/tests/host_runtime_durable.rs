@@ -13,6 +13,12 @@ fn restart_preserves_registries_revisions_quarantine_and_receipts() {
     let terminal = ClientId::new("app.terminal").unwrap();
     {
         let mut runtime = open_runtime(&dir, OperatingMode::HostOs);
+        assert_eq!(
+            runtime.operating_state().arcum,
+            mini_horizon_v2::operating_state::ArcumIntegrationState::NotInstalled
+        );
+        assert_eq!(runtime.operating_state().local_role.name(), "standalone");
+        assert!(!runtime.operating_state().global_management_authorized());
         enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
         runtime
             .register_capability_provider(&tenant, CAPABILITY, "arcum.host.native", OPERATION)

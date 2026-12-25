@@ -20,6 +20,7 @@ fn write_seed(path: &Path, byte: u8) {
 }
 
 fn start_server_with_seed(dir: &Path, socket: &Path, seed_file: &Path) -> Child {
+    let status_file = dir.join("status.json");
     Command::new(env!("CARGO_BIN_EXE_mini-horizon-runtime"))
         .args([
             "--data-dir",
@@ -30,6 +31,8 @@ fn start_server_with_seed(dir: &Path, socket: &Path, seed_file: &Path) -> Child 
             worker_path().to_str().unwrap(),
             "--seed-file",
             seed_file.to_str().unwrap(),
+            "--status-file",
+            status_file.to_str().unwrap(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -103,6 +106,18 @@ fn template_app_install_persists_across_restart_and_serves_over_stdio_mcp() {
 
     let mut server = start_server_with_seed(&data_dir, &socket, &seed_file);
     wait_for_socket(&socket);
+
+    // The runtime is fully usable with Arcum absent: the local topology is
+    // standalone, the Arcum menu is hidden, and no global authority exists.
+    let status: Value =
+        serde_json::from_slice(&fs::read(data_dir.join("status.json")).unwrap()).unwrap();
+    assert_eq!(status["operating_state"]["local_role"], "standalone");
+    assert_eq!(status["operating_state"]["arcum"], "not_installed");
+    assert_eq!(status["operating_state"]["arcum_menu_visibility"], "hidden");
+    assert_eq!(
+        status["operating_state"]["global_management_authorized"],
+        false
+    );
 
     // Install via CLI binary `mini-horizon-app-install`.
     let install_out = Command::new(env!("CARGO_BIN_EXE_mini-horizon-app-install"))
