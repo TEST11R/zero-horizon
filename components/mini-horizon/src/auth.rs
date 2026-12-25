@@ -209,6 +209,12 @@ impl LocalEd25519Authority {
         Ok(())
     }
 
+    /// Sign the canonical local pairing transcript. This remains crate-internal:
+    /// only the local pairing adapter may request signatures for this domain.
+    pub(crate) fn sign_local_group_pairing(&self, message: &[u8]) -> [u8; 64] {
+        self.sign(message)
+    }
+
     pub(crate) fn sign_owned_exit(
         &self,
         observation: crate::owned_exit::OwnedProcessExit,

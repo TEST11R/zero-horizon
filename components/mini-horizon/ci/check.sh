@@ -7,6 +7,21 @@ zw=$(CDPATH= cd -- "$root/../zero-workload" && pwd -P)
 . "$root/ci/core-toolchain.sh"
 check_core_toolchain
 
+repo_root=$(CDPATH= cd -- "$root/../.." && pwd -P)
+for script in \
+    "$repo_root/install.sh" \
+    "$repo_root/scripts/zero-horizon" \
+    "$repo_root/scripts/zero-horizon-terminal-v4"; do
+    bash -n "$script"
+done
+python3 - "$repo_root/scripts/zero-horizon-panel" "$repo_root/scripts/zero-horizon-tls-proxy" <<'PY'
+from pathlib import Path
+import sys
+for name in sys.argv[1:]:
+    path = Path(name)
+    compile(path.read_text(), str(path), "exec")
+PY
+
 # Zero Workload is a path dependency of Mini Horizon V2. Check it with the
 # same pinned toolchain before the Mini Horizon suite.
 (

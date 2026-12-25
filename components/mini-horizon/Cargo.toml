@@ -37,3 +37,8 @@ path = "src/bin/mini_horizon_app_install.rs"
 [[bin]]
 name = "mini-horizon-mcp"
 path = "src/bin/mini_horizon_mcp.rs"
+
+
+[[bin]]
+name = "mini-horizon-local-pair"
+path = "src/bin/mini_horizon_local_pair.rs"

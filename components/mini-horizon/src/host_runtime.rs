@@ -16,6 +16,7 @@ use crate::contracts::{
 };
 use crate::durable::{DurableError, FileDurableStore, load_snapshot, persist_snapshot};
 use crate::invocation::{ActionGrantScope, ActionInvokeRequest};
+use crate::local_pairing::{LocalGroupInvitation, node_id_from_public_key};
 use crate::module_exec::{IsolatedLaunch, ModuleSupervisor};
 use crate::operating_state::{
     LocalTopologyRole, OperatingState, VerifiedArcumAuthorization, VerifiedArcumConnection,
@@ -323,6 +324,88 @@ impl HostRuntime {
 
     pub fn operating_state(&self) -> &OperatingState {
         &self.operating_state
+    }
+
+    pub fn local_node_public_key(&self) -> [u8; 32] {
+        self.auth.public_key_bytes()
+    }
+
+    pub fn local_node_id(&self) -> String {
+        node_id_from_public_key(&self.local_node_public_key())
+    }
+
+    /// Issue a signed local-group invitation with a cryptographically random
+    /// nonce and a short, bounded expiry.
+    pub fn issue_local_group_invitation(
+        &self,
+        group_id: &str,
+        member_node_id: &str,
+        pairing_revision: u64,
+        expires_unix_ms: u64,
+    ) -> Result<LocalGroupInvitation, HostRuntimeError> {
+        let local_node_id = self.local_node_id();
+        if pairing_revision < self.operating_state.local_pairing_revision_floor(group_id) {
+            return Err(HostRuntimeError::Denied);
+        }
+        match (
+            &self.operating_state.local_role,
+            member_node_id == local_node_id,
+        ) {
+            (LocalTopologyRole::Standalone, true) => {}
+            (LocalTopologyRole::LocalMaster { binding }, true)
+                if self.operating_state.local_group_authority_active()
+                    && binding.group_id == group_id
+                    && pairing_revision > binding.pairing_revision => {}
+            (LocalTopologyRole::LocalMaster { binding }, false)
+                if self.operating_state.local_group_authority_active()
+                    && binding.group_id == group_id
+                    && pairing_revision == binding.pairing_revision => {}
+            _ => return Err(HostRuntimeError::Denied),
+        }
+
+        use std::io::Read as _;
+        let mut nonce = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut nonce))
+            .map_err(|_| HostRuntimeError::Denied)?;
+        if nonce == [0; 16] {
+            return Err(HostRuntimeError::Denied);
+        }
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        crate::local_pairing::issue_invitation(
+            &self.auth,
+            group_id,
+            member_node_id,
+            pairing_revision,
+            expires_unix_ms,
+            nonce,
+            now_unix_ms,
+        )
+        .map_err(|_| HostRuntimeError::Denied)
+    }
+
+    /// Apply a local-group invitation only after verifying the separately
+    /// pinned master key and this node's own identity.
+    pub fn apply_local_group_invitation(
+        &mut self,
+        invitation: &LocalGroupInvitation,
+        trusted_master_public_key: [u8; 32],
+    ) -> Result<u64, HostRuntimeError> {
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(u64::MAX);
+        let verified = crate::local_pairing::verify_invitation(
+            invitation,
+            &trusted_master_public_key,
+            &self.auth.public_key_bytes(),
+            now_unix_ms,
+        )
+        .map_err(|_| HostRuntimeError::Denied)?;
+        self.set_local_topology_role(verified.role, Some(verified.proof))
     }
 
     fn persist_operating_state_change(

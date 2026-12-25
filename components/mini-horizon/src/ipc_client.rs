@@ -54,6 +54,10 @@ impl IpcClient {
             patch: 0,
             digest: String::new(),
             package_signature: String::new(),
+            group_id: String::new(),
+            member_node_id: String::new(),
+            pairing_revision: 0,
+            expires_unix_ms: 0,
         })?;
         if !response.ok {
             return Err(std::io::Error::other(response.error));
@@ -137,5 +141,47 @@ pub fn empty_request(op: &str) -> IpcRequest {
         patch: 0,
         digest: String::new(),
         package_signature: String::new(),
+        group_id: String::new(),
+        member_node_id: String::new(),
+        pairing_revision: 0,
+        expires_unix_ms: 0,
+    }
+}
+
+/// Runtime-owner client for local identity and pairing administration.
+/// The server admits these operations by Unix peer UID; this client does not
+/// impersonate an enrolled application or grant Terminal a management path.
+pub struct OwnerIpcClient {
+    stream: UnixStream,
+}
+
+impl OwnerIpcClient {
+    pub fn connect(socket: impl AsRef<Path>) -> std::io::Result<Self> {
+        let mut stream = UnixStream::connect(socket)?;
+        let challenge: IpcResponse = serde_json::from_slice(&read_frame(&mut stream)?)
+            .map_err(|_| std::io::Error::other("bad owner challenge"))?;
+        if !challenge.ok || challenge.body != "challenge" {
+            return Err(std::io::Error::other("runtime owner denied"));
+        }
+        Ok(Self { stream })
+    }
+
+    pub fn call(&mut self, request: IpcRequest) -> std::io::Result<IpcResponse> {
+        if !matches!(
+            request.op.as_str(),
+            "local_identity"
+                | "local_pair_status"
+                | "local_pair_issue"
+                | "local_pair_apply"
+                | "local_pair_unpair"
+        ) {
+            return Err(std::io::Error::other("owner client operation denied"));
+        }
+        write_frame(
+            &mut self.stream,
+            &serde_json::to_vec(&request).map_err(|_| std::io::Error::other("encode"))?,
+        )?;
+        serde_json::from_slice(&read_frame(&mut self.stream)?)
+            .map_err(|_| std::io::Error::other("decode"))
     }
 }

@@ -3,8 +3,25 @@ mod common;
 use common::*;
 use mini_horizon_v2::auth::hex_encode;
 use mini_horizon_v2::contracts::TenantId;
+use mini_horizon_v2::ipc::{IpcRequest, IpcResponse, read_frame, write_frame};
 use mini_horizon_v2::ipc_client::{IpcClient, empty_request};
-use std::process::Stdio;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn owner_connect(socket: &std::path::Path) -> UnixStream {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    let challenge: IpcResponse = serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+    assert!(challenge.ok);
+    assert_eq!(challenge.body, "challenge");
+    stream
+}
+
+fn owner_call(stream: &mut UnixStream, request: IpcRequest) -> IpcResponse {
+    write_frame(stream, &serde_json::to_vec(&request).unwrap()).unwrap();
+    serde_json::from_slice(&read_frame(stream).unwrap()).unwrap()
+}
 use zero_workload::contract::OperatingMode;
 
 #[test]
@@ -104,6 +121,239 @@ fn unauthenticated_or_forged_handshake_is_denied() {
     wait_for_socket(&socket);
     let forged = IpcClient::connect(&socket, [3; 32], TENANT, "app.terminal", PUBLISHER);
     assert!(forged.is_err());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn runtime_owner_can_manage_local_pairing_without_app_handshake() {
+    let dir = temp_dir("ipc-local-pairing");
+    let socket = dir.join("runtime.sock");
+    {
+        let _runtime = open_runtime(&dir, OperatingMode::HostOs);
+    }
+    let mut child = start_server(&dir, &socket);
+    wait_for_socket(&socket);
+    let mut stream = owner_connect(&socket);
+
+    let identity = owner_call(&mut stream, empty_request("local_identity"));
+    assert!(identity.ok, "{identity:?}");
+    let identity: serde_json::Value = serde_json::from_str(&identity.body).unwrap();
+    let node_id = identity["node_id"].as_str().unwrap().to_owned();
+    let public_key = identity["public_key"].as_str().unwrap().to_owned();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut issue = empty_request("local_pair_issue");
+    issue.group_id = "lab-ipc".into();
+    issue.member_node_id = node_id;
+    issue.pairing_revision = 1;
+    issue.expires_unix_ms = now + 60_000;
+    let invitation = owner_call(&mut stream, issue);
+    assert!(invitation.ok, "{invitation:?}");
+
+    let mut apply = empty_request("local_pair_apply");
+    apply.input = invitation.body.clone();
+    apply.public_key = public_key.clone();
+    let applied = owner_call(&mut stream, apply);
+    assert!(applied.ok, "{applied:?}");
+    let status: serde_json::Value = serde_json::from_str(&applied.body).unwrap();
+    assert_eq!(status["local_role"], "local_master");
+    assert_eq!(status["local_group_authority_active"], true);
+
+    let status_response = owner_call(&mut stream, empty_request("local_pair_status"));
+    assert!(status_response.ok);
+    let status: serde_json::Value = serde_json::from_str(&status_response.body).unwrap();
+    assert_eq!(status["arcum"], "not_installed");
+    assert_eq!(status["arcum_menu_visibility"], "hidden");
+    assert_eq!(status["global_management_authorized"], false);
+
+    let unpaired = owner_call(&mut stream, empty_request("local_pair_unpair"));
+    assert!(unpaired.ok, "{unpaired:?}");
+    let status: serde_json::Value = serde_json::from_str(&unpaired.body).unwrap();
+    assert_eq!(status["local_role"], "standalone");
+    assert_eq!(status["local_group_authority_active"], false);
+
+    let mut stale_apply = empty_request("local_pair_apply");
+    stale_apply.input = invitation.body;
+    stale_apply.public_key = public_key.clone();
+    assert!(!owner_call(&mut stream, stale_apply).ok);
+
+    let mut stale_issue = empty_request("local_pair_issue");
+    stale_issue.group_id = "lab-ipc".into();
+    stale_issue.member_node_id = identity["node_id"].as_str().unwrap().to_owned();
+    stale_issue.pairing_revision = 1;
+    stale_issue.expires_unix_ms = now + 60_000;
+    assert!(!owner_call(&mut stream, stale_issue).ok);
+
+    let mut renewed_issue = empty_request("local_pair_issue");
+    renewed_issue.group_id = "lab-ipc".into();
+    renewed_issue.member_node_id = identity["node_id"].as_str().unwrap().to_owned();
+    renewed_issue.pairing_revision = 2;
+    renewed_issue.expires_unix_ms = now + 60_000;
+    let renewed = owner_call(&mut stream, renewed_issue);
+    assert!(renewed.ok, "{renewed:?}");
+
+    let mut renewed_apply = empty_request("local_pair_apply");
+    renewed_apply.input = renewed.body;
+    renewed_apply.public_key = public_key;
+    let rejoined = owner_call(&mut stream, renewed_apply);
+    assert!(rejoined.ok, "{rejoined:?}");
+    let status: serde_json::Value = serde_json::from_str(&rejoined.body).unwrap();
+    assert_eq!(status["local_role"], "local_master");
+    assert_eq!(status["local_group_authority_active"], true);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn local_pair_cli_creates_private_invitations_and_enforces_unpair_revision_floor() {
+    let dir = temp_dir("local-pair-cli");
+    let socket = dir.join("runtime.sock");
+    {
+        let _runtime = open_runtime(&dir, OperatingMode::HostOs);
+    }
+    let mut child = start_server(&dir, &socket);
+    wait_for_socket(&socket);
+
+    let cli = env!("CARGO_BIN_EXE_mini-horizon-local-pair");
+    let identity_output = Command::new(cli)
+        .args([socket.to_str().unwrap(), "identity"])
+        .output()
+        .unwrap();
+    assert!(identity_output.status.success());
+    let identity: serde_json::Value = serde_json::from_slice(&identity_output.stdout).unwrap();
+    let public_key = identity["public_key"].as_str().unwrap().to_owned();
+
+    let master_invitation = dir.join("master.invitation.json");
+    let master_init = Command::new(cli)
+        .args([
+            socket.to_str().unwrap(),
+            "master-init",
+            "lab-cli",
+            "1",
+            master_invitation.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        master_init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&master_init.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&master_invitation)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let overwrite = Command::new(cli)
+        .args([
+            socket.to_str().unwrap(),
+            "master-init",
+            "lab-cli",
+            "2",
+            master_invitation.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !overwrite.status.success(),
+        "invitation file must not be overwritten"
+    );
+
+    let status = Command::new(cli)
+        .args([socket.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["local_role"], "local_master");
+    assert_eq!(status["local_group_authority_active"], true);
+
+    let member_invitation = dir.join("member.invitation.json");
+    let fake_member = "node-11111111111111111111111111111111";
+    let issue_member = Command::new(cli)
+        .args([
+            socket.to_str().unwrap(),
+            "issue-member",
+            "lab-cli",
+            fake_member,
+            "1",
+            member_invitation.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        issue_member.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issue_member.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&member_invitation)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let unpair = Command::new(cli)
+        .args([socket.to_str().unwrap(), "unpair"])
+        .output()
+        .unwrap();
+    assert!(unpair.status.success());
+    let old_apply = Command::new(cli)
+        .args([
+            socket.to_str().unwrap(),
+            "apply",
+            master_invitation.to_str().unwrap(),
+            &public_key,
+        ])
+        .output()
+        .unwrap();
+    assert!(!old_apply.status.success());
+
+    let renewed_master = dir.join("master-v2.invitation.json");
+    let renewed = Command::new(cli)
+        .args([
+            socket.to_str().unwrap(),
+            "master-init",
+            "lab-cli",
+            "2",
+            renewed_master.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        renewed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&renewed.stderr)
+    );
+
+    let renewed_member = dir.join("member-v2.invitation.json");
+    let issue_member_v2 = Command::new(cli)
+        .args([
+            socket.to_str().unwrap(),
+            "issue-member",
+            "lab-cli",
+            fake_member,
+            "2",
+            renewed_member.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        issue_member_v2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&issue_member_v2.stderr)
+    );
+
     let _ = child.kill();
     let _ = child.wait();
 }

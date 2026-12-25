@@ -33,6 +33,7 @@ pub mod install_approval;
 pub mod invocation;
 pub mod ipc;
 pub mod ipc_client;
+pub mod local_pairing;
 pub mod local_runtime;
 pub mod mcp;
 pub mod module_exec;

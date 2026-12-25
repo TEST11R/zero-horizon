@@ -3,6 +3,7 @@ mod common;
 use common::*;
 use mini_horizon_v2::contracts::{ClientId, TenantId};
 use mini_horizon_v2::durable::{DurableError, FileDurableStore};
+use mini_horizon_v2::host_runtime::HostRuntime;
 use std::fs;
 use zero_workload::contract::OperatingMode;
 
@@ -167,4 +168,119 @@ fn operating_state_persists_configuration_but_rechecks_substrate_and_arcum_conne
         ArcumIntegrationState::ConfiguredDisconnected
     );
     assert!(!restored.operating_state().global_management_authorized());
+}
+
+#[test]
+fn signed_local_group_pairing_binds_master_member_and_revalidates_after_restart() {
+    use mini_horizon_v2::operating_state::LocalTopologyRole;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let master_dir = temp_dir("local-pair-master");
+    let member_dir = temp_dir("local-pair-member");
+    let worker = worker_path();
+    let mut master =
+        HostRuntime::create(&master_dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+    let mut member =
+        HostRuntime::create(&member_dir, &worker, [12; 32], OperatingMode::HostOs).unwrap();
+
+    let master_public = master.local_node_public_key();
+    let master_id = master.local_node_id();
+    let member_id = member.local_node_id();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        master
+            .issue_local_group_invitation("lab-east", &member_id, 1, now + 60_000)
+            .is_err(),
+        "standalone nodes cannot issue invitations to other members"
+    );
+    let master_invitation = master
+        .issue_local_group_invitation("lab-east", &master_id, 1, now + 60_000)
+        .unwrap();
+    master
+        .apply_local_group_invitation(&master_invitation, master_public)
+        .unwrap();
+    assert!(master.operating_state().local_group_authority_active());
+    let invitation = master
+        .issue_local_group_invitation("lab-east", &member_id, 1, now + 60_000)
+        .unwrap();
+
+    member
+        .apply_local_group_invitation(&invitation, master_public)
+        .unwrap();
+    assert_eq!(member.operating_state().local_role.name(), "non_master");
+    assert!(member.operating_state().local_group_authority_active());
+    assert!(
+        member
+            .issue_local_group_invitation(
+                "lab-east",
+                "node-00000000000000000000000000000000",
+                1,
+                now + 60_000
+            )
+            .is_err(),
+        "non-master nodes cannot issue invitations"
+    );
+    assert!(
+        member
+            .apply_local_group_invitation(&invitation, [99; 32])
+            .is_err()
+    );
+
+    drop(member);
+    let mut restored =
+        HostRuntime::create(&member_dir, &worker, [12; 32], OperatingMode::HostOs).unwrap();
+    assert_eq!(restored.operating_state().local_role.name(), "non_master");
+    assert!(!restored.operating_state().local_group_authority_active());
+    restored
+        .apply_local_group_invitation(&invitation, master_public)
+        .unwrap();
+    assert!(restored.operating_state().local_group_authority_active());
+    restored
+        .set_local_topology_role(LocalTopologyRole::Standalone, None)
+        .unwrap();
+    drop(restored);
+
+    // The revocation floor survives restart: the old signed invitation cannot
+    // rejoin the group; a new higher-revision invitation is required.
+    let mut after_unpair =
+        HostRuntime::create(&member_dir, &worker, [12; 32], OperatingMode::HostOs).unwrap();
+    assert_eq!(
+        after_unpair.operating_state().local_role.name(),
+        "standalone"
+    );
+    assert!(
+        after_unpair
+            .apply_local_group_invitation(&invitation, master_public)
+            .is_err()
+    );
+    let renewed_master_invitation = master
+        .issue_local_group_invitation("lab-east", &master_id, 2, now + 60_000)
+        .unwrap();
+    master
+        .apply_local_group_invitation(&renewed_master_invitation, master_public)
+        .unwrap();
+    let renewed_invitation = master
+        .issue_local_group_invitation("lab-east", &member_id, 2, now + 60_000)
+        .unwrap();
+    after_unpair
+        .apply_local_group_invitation(&renewed_invitation, master_public)
+        .unwrap();
+    assert!(
+        after_unpair
+            .operating_state()
+            .local_group_authority_active()
+    );
+    assert!(matches!(
+        &master.operating_state().local_role,
+        LocalTopologyRole::LocalMaster { .. }
+    ));
+    assert!(master.operating_state().local_group_authority_active());
+
+    drop(after_unpair);
+    drop(master);
+    std::fs::remove_dir_all(master_dir).unwrap();
+    std::fs::remove_dir_all(member_dir).unwrap();
 }

@@ -6,6 +6,7 @@
 //! Connection and authorization evidence is deliberately boot-ephemeral.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use zero_workload::contract::OperatingMode;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -204,6 +205,7 @@ impl ArcumMenuVisibility {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OperatingStateError {
     InvalidLocalBinding,
+    StaleLocalPairing,
     MissingVerifiedPairing,
     PairingMismatch,
     InvalidArcumTransition,
@@ -280,6 +282,9 @@ pub struct OperatingState {
     pub arcum: ArcumIntegrationState,
     /// Incremented on each durable configuration transition.
     pub revision: u64,
+    /// Per-group monotonic pairing revision floors survive unpair and restart.
+    #[serde(default)]
+    local_pairing_floors: BTreeMap<String, u64>,
     /// Connection/authorization proofs are never persisted across a restart.
     #[serde(skip)]
     local_pairing_verified_this_boot: bool,
@@ -302,6 +307,14 @@ impl OperatingState {
         if state.local_role.validate().is_err() {
             state.local_role = LocalTopologyRole::Standalone;
         }
+        state.local_pairing_floors.retain(|group, revision| {
+            !group.is_empty()
+                && group.len() <= 96
+                && *revision > 0
+                && group
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        });
         // A previous process's socket and authorization lease are stale.
         if matches!(
             state.arcum,
@@ -401,12 +414,40 @@ impl OperatingState {
             && self.local_pairing_verified_this_boot
     }
 
+    pub fn local_pairing_revision_floor(&self, group_id: &str) -> u64 {
+        self.local_pairing_floors
+            .get(group_id)
+            .copied()
+            .unwrap_or(1)
+    }
+
     pub fn set_local_role(
         &mut self,
         role: LocalTopologyRole,
         pairing: Option<VerifiedLocalGroupPairing>,
     ) -> Result<(), OperatingStateError> {
         role.validate()?;
+        let previous_binding = self.local_role.binding().cloned();
+        if let Some(next_binding) = role.binding() {
+            let floor = self
+                .local_pairing_floors
+                .get(&next_binding.group_id)
+                .copied()
+                .unwrap_or(1);
+            if next_binding.pairing_revision < floor {
+                return Err(OperatingStateError::StaleLocalPairing);
+            }
+            if let Some(previous) = previous_binding.as_ref() {
+                if previous.group_id != next_binding.group_id
+                    || previous.master_node_id != next_binding.master_node_id
+                    || next_binding.pairing_revision < previous.pairing_revision
+                    || (next_binding.pairing_revision == previous.pairing_revision
+                        && next_binding.pairing_digest != previous.pairing_digest)
+                {
+                    return Err(OperatingStateError::StaleLocalPairing);
+                }
+            }
+        }
         match (&role, pairing) {
             (LocalTopologyRole::Standalone, None) => {
                 self.local_pairing_verified_this_boot = false;
@@ -428,6 +469,15 @@ impl OperatingState {
                 return Err(OperatingStateError::MissingVerifiedPairing);
             }
             _ => return Err(OperatingStateError::PairingMismatch),
+        }
+        if matches!(&role, LocalTopologyRole::Standalone) {
+            if let Some(previous) = previous_binding {
+                let floor = previous.pairing_revision.saturating_add(1);
+                self.local_pairing_floors
+                    .entry(previous.group_id)
+                    .and_modify(|current| *current = (*current).max(floor))
+                    .or_insert(floor);
+            }
         }
         self.local_role = role;
         self.revision = self.revision.saturating_add(1);
@@ -807,6 +857,88 @@ mod additional_fail_closed_tests {
         let restored = OperatingState::for_boot(OperatingMode::HostOs, Some(invalid));
         assert_eq!(restored.local_role, LocalTopologyRole::Standalone);
         assert!(!restored.local_group_authority_active());
+    }
+
+    #[test]
+    fn unpair_advances_revision_floor_and_rejects_old_group_invitation() {
+        let mut state = OperatingState::default();
+        let first = LocalGroupBinding {
+            group_id: "group-east".into(),
+            local_node_id: "node-member".into(),
+            master_node_id: "node-master".into(),
+            pairing_revision: 1,
+            pairing_digest: [7; 32],
+        };
+        let first_proof = VerifiedLocalGroupPairing::from_verified(first.clone()).unwrap();
+        state
+            .set_local_role(
+                LocalTopologyRole::NonMaster {
+                    binding: first.clone(),
+                },
+                Some(first_proof),
+            )
+            .unwrap();
+
+        let conflicting_revision = LocalGroupBinding {
+            pairing_digest: [9; 32],
+            ..first.clone()
+        };
+        let conflicting_proof =
+            VerifiedLocalGroupPairing::from_verified(conflicting_revision.clone()).unwrap();
+        assert_eq!(
+            state.set_local_role(
+                LocalTopologyRole::NonMaster {
+                    binding: conflicting_revision,
+                },
+                Some(conflicting_proof)
+            ),
+            Err(OperatingStateError::StaleLocalPairing)
+        );
+
+        let other_group = LocalGroupBinding {
+            group_id: "group-west".into(),
+            ..first.clone()
+        };
+        let other_group_proof =
+            VerifiedLocalGroupPairing::from_verified(other_group.clone()).unwrap();
+        assert_eq!(
+            state.set_local_role(
+                LocalTopologyRole::NonMaster {
+                    binding: other_group,
+                },
+                Some(other_group_proof)
+            ),
+            Err(OperatingStateError::StaleLocalPairing)
+        );
+
+        state
+            .set_local_role(LocalTopologyRole::Standalone, None)
+            .unwrap();
+
+        let stale_proof = VerifiedLocalGroupPairing::from_verified(first.clone()).unwrap();
+        assert_eq!(
+            state.set_local_role(
+                LocalTopologyRole::NonMaster { binding: first },
+                Some(stale_proof)
+            ),
+            Err(OperatingStateError::StaleLocalPairing)
+        );
+
+        let renewed = LocalGroupBinding {
+            group_id: "group-east".into(),
+            local_node_id: "node-member".into(),
+            master_node_id: "node-master".into(),
+            pairing_revision: 2,
+            pairing_digest: [8; 32],
+        };
+        let renewed_proof = VerifiedLocalGroupPairing::from_verified(renewed.clone()).unwrap();
+        state
+            .set_local_role(
+                LocalTopologyRole::NonMaster { binding: renewed },
+                Some(renewed_proof),
+            )
+            .unwrap();
+        assert!(state.local_group_authority_active());
     }
 
     #[test]

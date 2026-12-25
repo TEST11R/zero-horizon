@@ -303,6 +303,10 @@ pub fn install_app_over_ipc(config: &InstallConfig) -> Result<InstallReport, App
             patch: 0,
             digest: String::new(),
             package_signature: String::new(),
+            group_id: String::new(),
+            member_node_id: String::new(),
+            pairing_revision: 0,
+            expires_unix_ms: 0,
         };
         let encoded =
             serde_json::to_vec(&enroll_req).map_err(|e| AppInstallError::Ipc(e.to_string()))?;

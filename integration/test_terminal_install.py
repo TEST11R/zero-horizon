@@ -63,7 +63,7 @@ test "$1" = run && test "$3" = cargo
 if [ "$4" = --version ]; then exit 0; fi
 test "$4" = build && test "$5" = --release && test "$6" = --locked
 case "$2:$8" in
-  1.85.0:*/mini-horizon/Cargo.toml) bins="mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp" ;;
+  1.85.0:*/mini-horizon/Cargo.toml) bins="mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp mini-horizon-local-pair" ;;
   1.89.0:*/arcum-terminal-v4/Cargo.toml) bins="arcum-zh-host zh-t4-worker arcum-operations arcum-admin arcum-schema" ;;
   *) exit 77 ;;
 esac

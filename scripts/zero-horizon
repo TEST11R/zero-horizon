@@ -33,6 +33,7 @@ IPC_SOCKET="$RUN_DIR/mini-horizon.sock"
 RUNTIME_BIN="$PREFIX/bin/mini-horizon-runtime"
 APP_INSTALL_BIN="$PREFIX/bin/mini-horizon-app-install"
 MCP_BIN="$PREFIX/bin/mini-horizon-mcp"
+LOCAL_PAIR_BIN="$PREFIX/bin/mini-horizon-local-pair"
 
 have_systemd_unit() {
   command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] \
@@ -279,8 +280,37 @@ cmd_mcp() {
   exec "$MCP_BIN" --socket "$IPC_SOCKET" --data-dir "$DATA_DIR" --seed-file "$DATA_DIR/runtime.seed" --apps-dir "$DATA_DIR/apps" "$@"
 }
 
+
+cmd_local_pair() {
+  if [ ! -x "$LOCAL_PAIR_BIN" ]; then
+    echo "mini-horizon-local-pair not found at $LOCAL_PAIR_BIN" >&2
+    return 1
+  fi
+  if [ ! -S "$IPC_SOCKET" ]; then
+    echo "Zero Horizon runtime socket not found at $IPC_SOCKET; start the runtime first" >&2
+    return 1
+  fi
+  local socket_owner current_user
+  socket_owner=$(stat -c '%U' "$IPC_SOCKET" 2>/dev/null) || {
+    echo "cannot determine runtime socket owner" >&2
+    return 1
+  }
+  current_user=$(id -un)
+  if [ "$current_user" = "$socket_owner" ]; then
+    exec "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
+  fi
+  if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then
+    exec runuser -u "$socket_owner" -- "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
+  fi
+  if command -v sudo >/dev/null 2>&1; then
+    exec sudo -u "$socket_owner" -- "$LOCAL_PAIR_BIN" "$IPC_SOCKET" "$@"
+  fi
+  echo "run as runtime owner '$socket_owner' or install sudo/runuser" >&2
+  return 1
+}
+
 usage() {
-  echo "usage: zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]|app install <dir>|mcp [enable|disable|status|serve|--http HOST:PORT]}"
+  echo "usage: zero-horizon {status|start|stop|restart|logs [N]|mode [auto|zero-os|host-os]|app install <dir>|mcp [enable|disable|status|serve|--http HOST:PORT]|local-pair <identity|status|master-init|issue-member|apply|unpair> ...}"
 }
 
 case "${1:-status}" in
@@ -292,6 +322,7 @@ case "${1:-status}" in
   mode) shift; cmd_mode "$@" ;;
   app) shift; cmd_app "$@" ;;
   mcp) shift; cmd_mcp "$@" ;;
+  local-pair) shift; cmd_local_pair "$@" ;;
   -h|--help|help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

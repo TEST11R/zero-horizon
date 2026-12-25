@@ -15,7 +15,7 @@
    - `standalone`, `local_master`, or `non_master`.
    - Master/non-master role records include a bounded local group binding (group ID, local node ID, master node ID, pairing revision and digest).
    - A non-standalone role can only be set with an internal `VerifiedLocalGroupPairing` produced after the local pairing adapter verifies the signed binding.
-   - The role configuration is persisted, but the verification bit is boot-ephemeral. After restart, a persisted local role is visible as configuration but is not active until pairing is reverified. Invalid persisted role bindings are downgraded to standalone.
+   - The role configuration and per-group monotonic pairing revision floors are persisted, but the verification bit is boot-ephemeral. After restart, a persisted local role is visible as configuration but is not active until pairing is reverified. Old/revoked invitations remain blocked by the persisted revision floor. Invalid persisted role bindings are downgraded to standalone.
    - Role configuration is not a workload grant. Local operations continue to require the existing exact Zero Workload authority/receipt path.
 
 3. **Optional global Arcum integration**

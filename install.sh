@@ -5,7 +5,7 @@
 # Automatically installs missing OS build dependencies (git, curl, C toolchain,
 # pkg-config, ca-certificates, python3) and Rust via rustup, builds and
 # installs mini-horizon-runtime, zh-module-worker, mini-horizon-host,
-# mini-horizon-app-install, mini-horizon-mcp, real Arcum Terminal V4, and the zero-horizon CLI,
+# mini-horizon-app-install, mini-horizon-mcp, mini-horizon-local-pair, real Arcum Terminal V4, and the zero-horizon CLI,
 # creates persistent state, and (unless --no-systemd) enables and starts
 # zero-horizon.service. Startup mode defaults to "auto": Zero-native mode when
 # a CP167 broker socket is reachable, otherwise Host OS mode reported as NOT
@@ -274,7 +274,7 @@ else
   "${MH_CARGO[@]}" build --release --manifest-path "$MH/Cargo.toml" --bins
 fi
 TARGET_DIR="${CARGO_TARGET_DIR:-$MH/target}"
-for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp; do
+for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp mini-horizon-local-pair; do
   [ -x "$TARGET_DIR/release/$b" ] || die "build did not produce $b"
 done
 [ -f "$T4/Cargo.toml" ] || die "real Arcum Terminal V4 source is missing at $T4"
@@ -291,7 +291,7 @@ done
 
 # 4. Install binaries and CLI.
 install_dir 0755 "$PREFIX/bin"
-for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp; do
+for b in mini-horizon-runtime zh-module-worker mini-horizon-host mini-horizon-app-install mini-horizon-mcp mini-horizon-local-pair; do
   install_file 0755 "$TARGET_DIR/release/$b" "$PREFIX/bin/$b"
 done
 for b in arcum-zh-host zh-t4-worker arcum-operations arcum-admin arcum-schema; do
@@ -615,7 +615,7 @@ echo
 if [ "$USE_SYSTEMD" -eq 0 ]; then
   echo "Zero Horizon staged (--no-systemd)."
 fi
-  echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,mini-horizon-app-install,mini-horizon-mcp,arcum-zh-host,zh-t4-worker,zero-horizon}"
+  echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,mini-horizon-app-install,mini-horizon-mcp,mini-horizon-local-pair,arcum-zh-host,zh-t4-worker,zero-horizon}"
 echo "  data dir:  $DATA_DIR"
 echo "  run dir:   $RUN_DIR"
 echo "  mode:      $MODE"

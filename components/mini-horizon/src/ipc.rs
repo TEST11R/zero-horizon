@@ -54,6 +54,14 @@ pub struct IpcRequest {
     pub digest: String,
     #[serde(default)]
     pub package_signature: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub member_node_id: String,
+    #[serde(default)]
+    pub pairing_revision: u64,
+    #[serde(default)]
+    pub expires_unix_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -331,12 +339,118 @@ fn handle_client(
     }
 }
 
+fn local_status_body(runtime: &HostRuntime) -> Result<String, ()> {
+    let state = runtime.operating_state();
+    serde_json::to_string(&serde_json::json!({
+        "substrate": state.substrate.as_str(),
+        "activation_label": state.substrate.activation_label(),
+        "local_role": state.local_role.name(),
+        "local_group_id": state.local_role.binding().map(|binding| binding.group_id.as_str()),
+        "local_master_node_id": state.local_role.binding().map(|binding| binding.master_node_id.as_str()),
+        "pairing_revision": state.local_role.binding().map(|binding| binding.pairing_revision),
+        "local_group_authority_active": state.local_group_authority_active(),
+        "arcum": state.effective_arcum_state().as_str(),
+        "arcum_management_role": state.arcum_management_role().map(|role| role.as_str()),
+        "global_management_authorized": state.global_management_authorized(),
+        "arcum_managed_master_controls_enabled": state.arcum_managed_master_controls_enabled(),
+        "arcum_menu_visibility": state.arcum_menu_visibility().as_str(),
+    }))
+    .map_err(|_| ())
+}
+
+fn local_ok(body: String) -> IpcResponse {
+    IpcResponse {
+        ok: true,
+        error: String::new(),
+        nonce: String::new(),
+        task_id: 0,
+        result: None,
+        events: Vec::new(),
+        revision: 0,
+        generation: 0,
+        body,
+    }
+}
+
+/// Runtime-owner-only control plane for local identity and signed pairing.
+/// TerminalPeer is rejected by PeerRole::permits before this function.
+fn dispatch_local_management(
+    shared: &Arc<Mutex<HostRuntime>>,
+    request: &IpcRequest,
+) -> IpcResponse {
+    let mut runtime = match shared.lock() {
+        Ok(runtime) => runtime,
+        Err(_) => return err("busy"),
+    };
+    match request.op.as_str() {
+        "local_identity" => {
+            let body = serde_json::json!({
+                "node_id": runtime.local_node_id(),
+                "public_key": hex_encode(&runtime.local_node_public_key()),
+            });
+            match serde_json::to_string(&body) {
+                Ok(body) => local_ok(body),
+                Err(_) => err("encode failed"),
+            }
+        }
+        "local_pair_status" => match local_status_body(&runtime) {
+            Ok(body) => local_ok(body),
+            Err(_) => err("encode failed"),
+        },
+        "local_pair_issue" => match runtime.issue_local_group_invitation(
+            &request.group_id,
+            &request.member_node_id,
+            request.pairing_revision,
+            request.expires_unix_ms,
+        ) {
+            Ok(invitation) => match serde_json::to_string(&invitation) {
+                Ok(body) => local_ok(body),
+                Err(_) => err("encode failed"),
+            },
+            Err(_) => err("denied"),
+        },
+        "local_pair_apply" => {
+            let invitation = match serde_json::from_str(&request.input) {
+                Ok(invitation) => invitation,
+                Err(_) => return err("invalid invitation"),
+            };
+            let trusted_master = match decode32(&request.public_key) {
+                Some(key) => key,
+                None => return err("invalid pinned master key"),
+            };
+            match runtime.apply_local_group_invitation(&invitation, trusted_master) {
+                Ok(_) => match local_status_body(&runtime) {
+                    Ok(body) => local_ok(body),
+                    Err(_) => err("encode failed"),
+                },
+                Err(_) => err("pairing denied"),
+            }
+        }
+        "local_pair_unpair" => {
+            match runtime.set_local_topology_role(
+                crate::operating_state::LocalTopologyRole::Standalone,
+                None,
+            ) {
+                Ok(_) => match local_status_body(&runtime) {
+                    Ok(body) => local_ok(body),
+                    Err(_) => err("encode failed"),
+                },
+                Err(_) => err("unpair denied"),
+            }
+        }
+        _ => err("unknown local management operation"),
+    }
+}
+
 fn dispatch(
     runtime: &Arc<Mutex<HostRuntime>>,
     nonce: &[u8],
     session: &mut Option<VerifiedApp>,
     request: IpcRequest,
 ) -> IpcResponse {
+    if request.op.starts_with("local_") {
+        return dispatch_local_management(runtime, &request);
+    }
     if request.op == "handshake" {
         return handshake(runtime, nonce, session, &request);
     }
@@ -839,5 +953,35 @@ mod peer_tests {
         request.tenant = "lab.tenant".into();
         request.publisher = "another.publisher".into();
         assert!(!restricted.permits(&request));
+    }
+}
+
+#[cfg(test)]
+mod local_management_peer_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_peer_cannot_use_runtime_owner_local_pairing_operations() {
+        let peer = TerminalPeer {
+            uid: 2001,
+            tenant: "tenant.local".into(),
+        };
+        for op in [
+            "local_identity",
+            "local_pair_status",
+            "local_pair_issue",
+            "local_pair_apply",
+            "local_pair_unpair",
+        ] {
+            let request: IpcRequest = serde_json::from_value(serde_json::json!({
+                "op": op,
+                "tenant": "tenant.local",
+                "app": "arcum.terminal.v4",
+                "publisher": "arcum.official"
+            }))
+            .unwrap();
+            assert!(!PeerRole::Terminal(&peer).permits(&request));
+            assert!(PeerRole::RuntimeOwner.permits(&request));
+        }
     }
 }
