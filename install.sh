@@ -430,6 +430,62 @@ if [ "$WITH_PANEL" -eq 1 ]; then
   fi
 fi
 
+# A Type=simple service restart is not runtime readiness. Correlate the
+# post-bind status to the current managed process and exact install paths.
+# Presence of a stale socket/status alone must never permit enrollment.
+runtime_is_ready() {
+  [ -s "$RUN_DIR/status.json" ] && [ -S "$RUN_DIR/mini-horizon.sock" ] || return 1
+  systemctl is-active --quiet zero-horizon.service || return 1
+  local pid
+  pid=$(systemctl show --property=MainPID --value zero-horizon.service) || return 1
+  case "$pid" in ''|0|*[!0-9]*) return 1 ;; esac
+  python3 - "$RUN_DIR/status.json" "$pid" "$MODE" "$RUN_DIR/mini-horizon.sock" "$DATA_DIR" "$CP167_SOCKET" <<'PY_STATUS'
+import json
+import sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as src:
+        status = json.load(src)
+    pid, requested, socket, data, cp167 = sys.argv[2:]
+    expected = {
+        "pid": int(pid),
+        "requested_mode": requested,
+        "socket": socket,
+        "data_dir": data,
+        "cp167_socket": cp167,
+        "fully_zero_activated": False,
+        "live_zero_os_kernel_qualified": False,
+    }
+    if not isinstance(status, dict) or any(
+        type(status.get(key)) is not type(value) or status.get(key) != value
+        for key, value in expected.items()
+    ):
+        sys.exit(1)
+    host = (status.get("mode") == "host-os"
+            and status.get("activation_state") == "host_managed_not_fully_activated"
+            and (status.get("zero_os_detected") is False
+                 or (requested == "host-os" and status.get("zero_os_detected") is True)))
+    zero = (status.get("mode") == "zero-os"
+            and status.get("activation_state") == "zero_native_broker_reachable"
+            and status.get("zero_os_detected") is True)
+    sys.exit(0 if ((requested in ("auto", "host-os") and host)
+                   or (requested in ("auto", "zero-os") and zero)) else 1)
+except (OSError, ValueError, TypeError):
+    sys.exit(1)
+PY_STATUS
+}
+
+require_managed_runtime_ready() {
+  for _ in $(seq 1 40); do
+    runtime_is_ready && return 0
+    sleep 0.5
+  done
+  if [ "$MODE" = zero-os ]; then
+    printf '%s\n' "install.sh: --mode zero-os failed closed; no ready Zero-native runtime. Check journalctl -u zero-horizon.service. No Host OS fallback." >&2
+    exit 3
+  fi
+  die "managed Zero Horizon runtime did not become ready; Terminal startup not completed. Check journalctl -u zero-horizon.service."
+}
+
 # 7. systemd service or foreground hint.
 RUN_USER="$(id -un)"
 RUN_GROUP="$(id -gn)"
@@ -470,6 +526,7 @@ EOF
   as_root systemctl daemon-reload
   as_root systemctl enable zero-horizon.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon.service
   as_root systemctl restart zero-horizon.service
+  require_managed_runtime_ready
   if [ "$WITH_PANEL" -eq 1 ]; then
     tmp_panel=$(mktemp)
     cat >"$tmp_panel" <<EOF
@@ -496,29 +553,26 @@ EOF
     as_root systemctl enable zero-horizon-panel.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon-panel.service
     as_root systemctl restart zero-horizon-panel.service
   fi
-  for _ in $(seq 1 40); do
-    [ -s "$RUN_DIR/status.json" ] && [ -S "$RUN_DIR/mini-horizon.sock" ] && break
-    sleep 0.5
-  done
   install_dir 0700 "$DATA_DIR/workspaces"
   install_dir 0700 "$DATA_DIR/workspaces/default"
   install_dir 0700 "$DATA_DIR/terminal-v4"
   if [ "$(id -u)" -eq 0 ]; then
     as_root chown -R "$RUN_USER:$RUN_GROUP" "$DATA_DIR" || true
   fi
-  if [ -d "$PREFIX/share/zero-horizon/apps/terminal-v4" ] && [ -S "$RUN_DIR/mini-horizon.sock" ]; then
-    log "Enrolling built-in Terminal V4 app client into Zero Horizon..."
-    # The app seed must be readable by the service on the very first start.
-    enroll_as=()
-    if [ "$(id -u)" -eq 0 ]; then
-      enroll_as=(runuser -u "$RUN_USER" --)
-    fi
-    if "${enroll_as[@]}" env ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" --ensure-enrolled >/dev/null 2>&1; then
-      log "Verified enrollment of Terminal V4 (arcum.terminal.v4) into Zero Horizon"
-    else
-      die "Terminal V4 enrollment or identity verification failed. Inspect runtime state before retrying."
-    fi
+  [ -d "$PREFIX/share/zero-horizon/apps/terminal-v4" ] || die "built-in Terminal V4 app catalogue missing"
+  runtime_is_ready || die "managed Zero Horizon runtime lost readiness before Terminal enrollment"
+  log "Enrolling built-in Terminal V4 app client into Zero Horizon..."
+  # The app seed must be readable by the service on the very first start.
+  enroll_as=()
+  if [ "$(id -u)" -eq 0 ]; then
+    enroll_as=(runuser -u "$RUN_USER" --)
   fi
+  if "${enroll_as[@]}" env ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" app install "$PREFIX/share/zero-horizon/apps/terminal-v4" --ensure-enrolled >/dev/null 2>&1; then
+    log "Verified enrollment of Terminal V4 (arcum.terminal.v4) into Zero Horizon"
+  else
+    die "Terminal V4 enrollment or identity verification failed. Inspect runtime state before retrying."
+  fi
+  runtime_is_ready || die "managed Zero Horizon runtime lost readiness before Terminal startup"
   tmp_t4=$(mktemp)
   cat >"$tmp_t4" <<EOF
 [Unit]
@@ -548,6 +602,7 @@ EOF
   as_root systemctl daemon-reload
   as_root systemctl enable zero-horizon-terminal-v4.service >/dev/null 2>&1 || as_root systemctl enable zero-horizon-terminal-v4.service
   as_root systemctl restart zero-horizon-terminal-v4.service
+  runtime_is_ready || die "managed Zero Horizon runtime lost readiness during Terminal startup"
 else
   log "Skipping systemd (--no-systemd)."
   if ! { [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 \
@@ -557,7 +612,9 @@ else
 fi
 
 echo
-echo "Zero Horizon installed."
+if [ "$USE_SYSTEMD" -eq 0 ]; then
+  echo "Zero Horizon staged (--no-systemd)."
+fi
   echo "  binaries:  $PREFIX/bin/{mini-horizon-runtime,zh-module-worker,mini-horizon-host,mini-horizon-app-install,mini-horizon-mcp,arcum-zh-host,zh-t4-worker,zero-horizon}"
 echo "  data dir:  $DATA_DIR"
 echo "  run dir:   $RUN_DIR"
@@ -569,12 +626,12 @@ if [ "$WITH_PANEL" -eq 1 ]; then
   echo "  terminal v4 tokens: $DATA_DIR/terminal-v4/user.token and admin.token"
   echo "  panel admin token file: $PANEL_TOKEN"
 fi
-if [ -s "$RUN_DIR/status.json" ]; then
+if [ "$USE_SYSTEMD" -eq 1 ]; then
+  runtime_is_ready || die "managed Zero Horizon runtime lost readiness before status reporting"
+  ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" status
+  echo "Zero Horizon installed."
+elif [ -s "$RUN_DIR/status.json" ]; then
   ZERO_HORIZON_CONFIG="$CONFIG" "$PREFIX/bin/zero-horizon" status || true
-elif [ "$USE_SYSTEMD" -eq 1 ] && [ "$MODE" = zero-os ]; then
-  echo "  activation: NOT RUNNING - --mode zero-os failed closed (Zero OS / CP167 broker unavailable)."
-  echo "  check: journalctl -u zero-horizon.service"
-  exit 3
 else
   echo "  activation: pending (runtime not started yet). Check with: $PREFIX/bin/zero-horizon status"
 fi

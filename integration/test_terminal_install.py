@@ -42,7 +42,7 @@ class Installer(unittest.TestCase):
         with self.assertRaises(SystemExit):
             choose(state, {}, {18791})
 
-    def test_install_twice(self):
+    def installer_fixture(self):
         base = self.base
         tools = base / "alternate/.cargo/bin"
         tools.mkdir(parents=True)
@@ -82,8 +82,16 @@ for b in $bins; do cp /bin/true "$CARGO_TARGET_DIR/release/$b"; done
         prefix = base / "prefix"
         data = base / "data"
         cmd = ["bash", ROOT / "install.sh", "--prefix", prefix, "--data-dir", data,
-               "--run-dir", base / "run", "--skip-deps", "--no-systemd", "--no-panel"]
-        subprocess.run(cmd, env=env, check=True, capture_output=True)
+               "--run-dir", base / "run", "--skip-deps", "--no-panel"]
+        return tool, tools, rust, env, prefix, data, cmd
+
+    def test_install_twice(self):
+        tool, tools, rust, env, prefix, data, cmd = self.installer_fixture()
+        cmd += ["--no-systemd"]
+        staged = subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
+        self.assertIn("Zero Horizon staged (--no-systemd).", staged.stdout)
+        self.assertIn("activation: pending", staged.stdout)
+        self.assertNotIn("Zero Horizon installed.", staged.stdout)
         seed = (data / "runtime.seed").read_bytes()
         env.update(CARGO_HOME=str(tools.parent), RUSTUP_HOME=str(rust))
         subprocess.run(cmd, env=env, check=True, capture_output=True)
@@ -97,6 +105,119 @@ for b in $bins; do cp /bin/true "$CARGO_TARGET_DIR/release/$b"; done
                                 capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("incomplete Terminal", result.stderr)
+
+
+    def test_managed_readiness_gate(self):
+        # Stub only system-management and the socket-stat observation. This is
+        # a control-flow fixture, not a socket or actual systemd qualification.
+        tool, tools, rust, env, prefix, data, cmd = self.installer_fixture()
+        base = self.base
+        calls = base / "calls"
+        run = base / "run"
+        services = base / "units"
+        tool("id", 'case "${1:-}" in -u) echo 1000;; -un|-gn) echo fixture;; *) exit 99;; esac')
+        tool("sudo", 'test "$1" = systemctl; exec "$@"')
+        tool("sleep", "exit 0")
+        tool("systemctl", """
+printf '%s\n' "$*" >> "$CALLS"
+case "$1:${2:-}" in
+  restart:zero-horizon.service)
+    if [ "$FIXTURE_CASE" != missing ]; then cp "$STATUS_FIXTURE" "$FIXTURE_RUN/status.json"; fi
+    ;;
+  show:*)
+    if [ "$FIXTURE_CASE" = post-enroll-loss ] && grep -q '^enroll ' "$CALLS"; then echo 4243
+    else echo 4242; fi ;;
+  is-active:*) test "$FIXTURE_CASE" != inactive ;;
+  *) ;;
+esac
+""")
+        # Simulate an enrolled app CLI (including recording the exact passed
+        # ensure-enrolled switch), using the fixture's existing build stub.
+        with (tools / "rustup").open("a") as f:
+            f.write("""
+case "$8" in
+  */mini-horizon/Cargo.toml)
+    cat > "$CARGO_TARGET_DIR/release/mini-horizon-app-install" <<'SCRIPT'
+#!/bin/sh
+printf 'enroll %s\n' "$*" >> "$CALLS"
+test "$2" = --ensure-enrolled && test "$FIXTURE_CASE" != enrollment-denied
+SCRIPT
+    chmod +x "$CARGO_TARGET_DIR/release/mini-horizon-app-install"
+    ;;
+esac
+""")
+        # Hook is confined to this harness, not a production environment
+        # variable or bypass in install.sh.
+        bash_env = base / "fixture.bash"
+        bash_env.write_text("""
+function [ {
+  if test "$#" = 3 && test "$1" = -S && test "$2" = "$FIXTURE_RUN/mini-horizon.sock"; then
+    test "$FIXTURE_CASE" != missing && test "$FIXTURE_CASE" != status-only
+  else
+    builtin [ "$@"
+  fi
+}
+""")
+        status = base / "status-fixture.json"
+        env.update(BASH_ENV=str(bash_env), CALLS=str(calls),
+                   FIXTURE_RUN=str(run), STATUS_FIXTURE=str(status),
+                   ZERO_HORIZON_SYSTEMD_DIR=str(services))
+        def invoke(case, requested="host-os", **override):
+            calls.write_text("")
+            report = dict(requested_mode=requested, mode="host-os",
+                          activation_state="host_managed_not_fully_activated",
+                          zero_os_detected=False, fully_zero_activated=False,
+                          live_zero_os_kernel_qualified=False,
+                          socket=str(run / "mini-horizon.sock"), data_dir=str(data),
+                          cp167_socket="/run/zero-core/supervisor.sock", pid=4242)
+            report.update(override)
+            status.write_text(json.dumps(report, indent=2))
+            result = subprocess.run(cmd + ["--mode", requested],
+                                    env=dict(env, FIXTURE_CASE=case),
+                                    capture_output=True, text=True)
+            return result, calls.read_text()
+        for case, mode, override in (
+            ("missing", "host-os", {}),
+            ("status-only", "host-os", {}),
+            ("wrong-pid", "host-os", {"pid": 4243}),
+            ("wrong-path", "host-os", {"socket": "/wrong.sock"}),
+            ("wrong-data", "host-os", {"data_dir": "/wrong"}),
+            ("inactive", "host-os", {}),
+            ("bad-mode", "auto", {"zero_os_detected": True}),
+            ("zero-downgrade", "zero-os", {}),
+            ("zero-unavailable", "zero-os", {"mode": "none", "activation_state": "failed_closed_zero_os_unavailable"}),
+        ):
+            with self.subTest(case=case):
+                result, log = invoke(case, mode, **override)
+                self.assertEqual(result.returncode, 3 if mode == "zero-os" else 1, result.stdout)
+                self.assertIn("failed closed" if mode == "zero-os" else "did not become ready", result.stderr)
+                self.assertNotIn("Zero Horizon installed.", result.stdout)
+                self.assertNotIn("enroll ", log)
+                self.assertNotIn("zero-horizon-terminal-v4.service", log)
+                self.assertFalse((services / "zero-horizon-terminal-v4.service").exists())
+        for case, diagnostic in (("enrollment-denied", "enrollment or identity verification failed"),
+                                 ("post-enroll-loss", "lost readiness before Terminal startup")):
+            with self.subTest(case=case):
+                result, log = invoke(case)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertIn("enroll ", log)
+                self.assertNotIn("zero-horizon-terminal-v4.service", log)
+                self.assertNotIn("Zero Horizon installed.", result.stdout)
+        zero = {"mode": "zero-os", "activation_state": "zero_native_broker_reachable",
+                "zero_os_detected": True}
+        for mode, override in (("host-os", {}), ("host-os", {}),
+                               ("host-os", {"zero_os_detected": True}),
+                               ("auto", {}), ("auto", zero), ("zero-os", zero)):
+            with self.subTest(ready=mode, status=override):
+                result, log = invoke("ready", mode, **override)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Verified enrollment", result.stdout)
+                self.assertIn("enroll ", log)
+                self.assertIn("--ensure-enrolled", log)
+                self.assertIn("restart zero-horizon-terminal-v4.service", log)
+                self.assertLess(log.index("enroll "), log.index("restart zero-horizon-terminal-v4.service"))
+                self.assertIn("Zero Horizon installed.", result.stdout)
 
 
 if __name__ == "__main__":

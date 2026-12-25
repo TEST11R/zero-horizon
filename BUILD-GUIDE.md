@@ -425,3 +425,18 @@ stale socket remains, have its owner verify the prior service is stopped
 before clearing the stale entry. Never remove an unrelated or live socket
 as a startup workaround. This guard does not provide a general duplicate
 state-directory lock or establish cross-UID custody.
+
+### Managed installer readiness
+
+The managed installer now waits for the Mini Horizon runtime's post-bind
+status, an actual socket entry, an active service and the matching systemd
+MainPID. Status must describe the current requested activation mode and
+exact configured IPC/state/CP167 paths. A forced Zero OS installation
+cannot accept a Host OS status; failed readiness exits nonzero (3 for a
+forced Zero OS timeout) before downstream panel or Terminal startup.
+Terminal enrollment must succeed with the existing exact identity check,
+and runtime readiness is checked again before Terminal startup and before
+reporting installation success. The `--no-systemd` path only stages
+binaries/configuration and reports pending activation for a fresh state.
+This gate is not a signed-in browser check, native kernel qualification,
+independent key custody or a guarantee of future service availability.
