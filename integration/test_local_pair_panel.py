@@ -147,5 +147,19 @@ class LocalPairPanelTests(unittest.TestCase):
             self.assertIn(route, source)
 
 
+    def test_arcum_navigation_and_master_controls_are_state_gated(self):
+        page = PANEL_MODULE.APP_PAGE
+        for marker in (
+            'id="arcum-nav-group" style="display:none"',
+            'id="arcum-nav" style="display:none"',
+            'id="v-arcum"',
+            'id="arcum-master-controls" style="display:none"',
+        ):
+            self.assertIn(marker, page)
+        self.assertIn('visibility!=="hidden"', page)
+        self.assertIn('s.arcum_managed_master_controls_enabled===true', page)
+        self.assertIn('s.arcum==="installed_unconfigured"', page)
+        self.assertIn('s.arcum==="connected_unauthorized"', page)
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@
    - Authorization is checked against the current time. Expiry reduces the effective state to `connected_unauthorized` and locks global controls.
    - Connection, authorization, expiry proof and the Arcum global role are never serialized. On restart, any persisted connected state is reduced to `configured_disconnected`; the service must reconnect and reauthorize.
    - The Arcum state enum alone can never expose managed controls. A connected authorized member remains a member and receives no managed-master controls. Menu visibility is hidden when not installed, setup/status while unconfigured/disconnected/unauthorized or a managed member, and managed status only when OperatingState confirms a current, connection-bound, unexpired Auth proof with the `managed_master` role.
+- The panel mirrors this visibility rule: the Arcum Horizon navigation group is hidden by default and appears only when `arcum_menu_visibility` is not `hidden`; the Managed Master controls panel appears only when `arcum_managed_master_controls_enabled` is true. It contains no global action buttons until the canonical Arcum Horizon/Arcum Auth adapter is qualified.
 
 ## Persistence and status
 
@@ -36,19 +37,18 @@
 
 ## Verification on this branch
 
-- Nine focused operating-state unit tests plus one HostRuntime unit test pass: substrate re-derivation; verified local master/non-master pairing; invalid/cross-group pairing rejection; Arcum install/config/connection/Auth sequence; authorization expiry; restart invalidation of connection/Auth proofs and local pairing verification; durable local-role configuration with boot-ephemeral pairing proof; forged authorization-label and invalid-persisted-role rejection; authorized-member versus managed-master controls.
-- All four HostRuntime durable integration tests pass: installation/configuration state survives restart, substrate is re-derived from the new runtime mode, existing registry/receipt durability remains intact, and tamper/rollback still fail closed.
-- Runtime status JSON test passes and asserts the three-axis projection.
-- All-target/all-feature Clippy with `-D warnings` passed. Final full Mini Horizon CI `sh ci/check.sh` passed after the managed-master/member role and fail-closed status/menu checks.
-- Panel Python source compiles successfully. No live panel deployment or restart was performed.
+- Operating-state tests cover substrate re-derivation; verified local master/non-master pairing; invalid/cross-group and stale-revision rejection; Arcum install/config/connection/Auth transitions; authorization expiry; restart invalidation of connection/Auth proofs and local pairing verification; durable local-role configuration with boot-ephemeral pairing proof; forged authorization-label and invalid-persisted-role rejection; and authorized-member versus managed-master controls.
+- HostRuntime durable integration tests cover master/member invitation issue/apply, wrong-master rejection, restart revalidation, unpair revision-floor persistence and higher-revision rejoin, alongside registry/receipt durability and tamper/rollback rejection.
+- IPC/CLI tests cover runtime-owner access without app handshake, Terminal-peer denial, private 0600 invitation files, no-overwrite, unpair and stale-invitation rejection. Panel backend tests cover status/identity, validation, private file handling and cleanup; static view tests cover Local Pairing and Arcum navigation/routes.
+- All-target/all-feature Clippy with `-D warnings` and full Mini Horizon CI `sh ci/check.sh` passed after the local pairing panel, installer inclusion and dynamic Arcum menu changes; the CI run includes 10 integration tests.
+- Panel Python source compiles successfully. No live panel deployment or browser E2E was performed.
 
 ## Still open for ZH-052
 
-- Real local pairing invitation/acceptance and signed binding exchange between two Zero Horizon nodes.
-- Public/IPC API and UI controls for standalone/local-master/non-master role changes, including negative cross-group tests.
-- Arcum Horizon installation/configuration detection adapter.
+- Live two-node invitation transfer/acceptance; current implementation supports manual signed invitation exchange but no LAN transport.
+- Arcum Horizon installation/configuration detection adapter. The separate [Arcum Horizon repository](https://github.com/TEST11R/arcum-horizon) currently describes a source-only integration line with no production activation or host installation, so Zero Horizon does not guess an install path.
 - Authenticated Arcum connection adapter and canonical Arcum Auth receipt verification.
-- Three-layer settings UX and direct API denial tests for every unauthorized state.
+- Layer 1 Zero OS settings UX, browser E2E, and direct API denial tests across every Arcum state. Layer 2 app/action/module/provider/MCP/backup/system/local-pairing views are present; Layer 3 visibility is state-gated but has no global action adapter.
 - Disconnect/uninstall fallback with live local workloads and app state preservation.
 
 This model is deliberately not a replacement authority. Arcum Horizon remains optional and global; Zero Horizon retains local enforcement. No federation, sharding, remote workforce, live Zero OS boot, or release is claimed.

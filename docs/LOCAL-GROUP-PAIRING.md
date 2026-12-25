@@ -44,7 +44,7 @@ zero-horizon local-pair unpair
 - A HostRuntime integration test passes: standalone cannot issue a member invitation; master self-pairs then issues a member invitation; member applies it; non-master cannot issue invitations; wrong master key is rejected; restart retains the non-master configuration but clears active pairing; reapplying the same still-valid signed invitation reactivates it; unpair persists a revision floor across restart; the old invitation is rejected; master advances its own revision and issues a new invitation; the member rejoins at the higher revision.
 - IPC integration tests pass for runtime-owner access without app handshake, Terminal-peer denial, and the CLI workflow including private invitation-file permissions and stale-invitation rejection.
 - Panel backend tests pass for status/identity aggregation, input validation, private invitation creation, private apply-file cleanup and unpair dispatch; the local-pairing view is wired into the always-available Layer 2 navigation.
-- All-target/all-feature Clippy with `-D warnings` passed after the runtime-owner IPC and CLI changes. Full Mini Horizon CI `sh ci/check.sh` passed including IPC/CLI tests, installer binary inclusion, Bash syntax checks, Python script compilation and 9 integration tests (Terminal install plus local-pair panel backend/view).
+- All-target/all-feature Clippy with `-D warnings` passed after the runtime-owner IPC and CLI changes. Full Mini Horizon CI `sh ci/check.sh` passed including IPC/CLI tests, installer binary inclusion, Bash syntax checks, Python script compilation and 10 integration tests (Terminal install plus local-pair/Arcum panel backend and view gating).
 
 ## Still open
 

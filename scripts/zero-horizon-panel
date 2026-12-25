@@ -1708,6 +1708,8 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
     <a data-v="mcp"><i>&#8644;</i>Native MCP Server</a>
     <div class="grp">Local Topology</div>
     <a data-v="local-pair"><i>&#9673;</i>Local Pairing</a>
+    <div class="grp" id="arcum-nav-group" style="display:none">Arcum Horizon</div>
+    <a data-v="arcum" id="arcum-nav" style="display:none"><i>&#9678;</i>Arcum Horizon</a>
     <div class="grp">Operations</div>
     <a data-v="backups"><i>&#8681;</i>Local Backups &amp; Restore</a>
     <a data-v="system"><i>&#9776;</i>System &amp; Access</a>
@@ -1770,6 +1772,18 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
       <div class="card"><h3>Registered Providers</h3><div id="prov-table"></div></div>
       <div class="grid2"><div class="card"><h3>Capabilities</h3><div id="cap-table"></div></div>
       <div class="card"><h3>App Capability Bindings</h3><div id="bind-table"></div></div></div>
+    </section>
+    <section class="view" id="v-arcum">
+      <div class="card"><h3>Arcum Horizon Integration</h3>
+        <div class="role">Layer 3 is optional and remains separate from Zero Horizon's local runtime and Layer 2 authority.</div>
+        <div id="arcum-summary"></div>
+        <div id="arcum-stage" class="note"></div>
+      </div>
+      <div class="card" id="arcum-master-controls" style="display:none">
+        <h3>Managed Master Controls</h3>
+        <div class="role">Visible only while the current Arcum Auth authorization is connected, valid and explicitly grants the Managed Master role.</div>
+        <div class="note">The integration state is verified, but global management actions are not enabled in this build until the canonical Arcum Horizon / Arcum Auth command adapter is qualified. No local control plane is substituted here.</div>
+      </div>
     </section>
     <section class="view" id="v-local-pair">
       <div class="card"><h3>Local Identity &amp; Pairing Status</h3>
@@ -1834,7 +1848,7 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
 <script>
 (function(){
 "use strict";
-var VIEWS={overview:"Overview",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
+var VIEWS={overview:"Overview",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
 var current="overview";
 var cache={};
 function $(id){return document.getElementById(id);}
@@ -1932,6 +1946,26 @@ function renderProviders(p){$("prov-boundary").innerHTML=tag(p.isolation_boundar
  $("bind-table").innerHTML=table([["App",function(r){return r.app;}],["Capability",function(r){return r.capability;}],["Operation",function(r){return r.operation;}],["Publisher",function(r){return r.publisher;}]],p.bindings,"No app capability bindings yet.");}
 
 
+function renderArcum(s){
+ var visibility=s.arcum_menu_visibility||"hidden";
+ var installed=!!s.arcum&&s.arcum!=="not_installed"&&visibility!=="hidden";
+ $("arcum-nav-group").style.display=installed?"":"none";
+ $("arcum-nav").style.display=installed?"flex":"none";
+ $("arcum-summary").innerHTML=dl([
+  ["Integration state",s.arcum],["Menu visibility",visibility],
+  ["Global authorization",s.global_management_authorized],
+  ["Management role",s.arcum_management_role],
+  ["Managed master controls",s.arcum_managed_master_controls_enabled]
+ ]);
+ var stage="Arcum Horizon is not installed. Layer 3 remains hidden; Zero Horizon local operation is unaffected.";
+ if(s.arcum==="installed_unconfigured")stage="Arcum Horizon is installed but not configured. Complete setup through the canonical Arcum Horizon / Arcum Auth workflow; Zero Horizon does not create a duplicate authority.";
+ else if(s.arcum==="configured_disconnected")stage="Arcum Horizon is configured but disconnected. No global management controls are available.";
+ else if(s.arcum==="connected_unauthorized")stage="Arcum Horizon is connected, but current Arcum Auth authorization is absent, expired or not verified. No global management controls are available.";
+ else if(s.arcum==="connected_authorized")stage=s.arcum_managed_master_controls_enabled?"Arcum Horizon connection and authorization are current; the local role is Managed Master.":"Arcum Horizon connection and authorization are current, but this node is not a Managed Master. Global master controls remain hidden.";
+ $("arcum-stage").textContent=stage;
+ $("arcum-master-controls").style.display=s.arcum_managed_master_controls_enabled===true?"":"none";
+}
+
 function renderLocalPair(d){
  var s=d.status||{},id=d.identity||{};
  if(!d.ok){showErr((s.error||"local pairing status unavailable")+(id.error?"; "+id.error:""));}
@@ -1958,6 +1992,7 @@ function renderLocalPair(d){
  if(s.local_role==="local_master" && id.public_key && !$("lp-master-key").value){
   $("lp-master-key").value=id.public_key;
  }
+ renderArcum(s);
 }
 
 function renderMcp(d){var on=!!d.enabled;var p=$("mcp-pill");p.className="pill "+(on?"native":"failed");p.textContent=on?"MCP enabled":"MCP disabled";
@@ -1982,6 +2017,7 @@ function loadView(v){showErr("");
  if(v==="providers")return api("/api/providers").then(function(r){renderProviders(r.body);});
  if(v==="mcp")return api("/api/mcp").then(function(r){renderMcp(r.body);});
  if(v==="local-pair")return api("/api/local-pair").then(function(r){renderLocalPair(r.body);});
+ if(v==="arcum")return api("/api/local-pair").then(function(r){renderArcum(r.body.status||{});});
  if(v==="backups")return api("/api/backups").then(function(r){renderBackups(r.body);});
  if(v==="system")return Promise.all([api("/api/status"),api("/api/logs")]).then(function(r){setMode(r[0].body.runtime||{});renderSystem(r[0].body,r[1].body);});
  return Promise.resolve();}
@@ -2071,6 +2107,7 @@ $("logs-refresh").addEventListener("click",function(){api("/api/logs").then(func
 window.addEventListener("error",function(e){showErr("JavaScript error: "+(e.message||e.type));});
 window.addEventListener("unhandledrejection",function(e){showErr("Unhandled promise rejection: "+((e.reason&&e.reason.message)||e.reason));});
 api("/api/status").then(function(r){setMode(r.body.runtime||{});}).catch(function(e){showErr("status: "+e.message);});
+api("/api/local-pair").then(function(r){renderArcum(r.body.status||{});}).catch(function(){});
 show((location.hash||"").replace("#",""));
 })();
 </script></body></html>"""
