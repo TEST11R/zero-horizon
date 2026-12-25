@@ -115,3 +115,20 @@ Non-fatal existing Rust warnings remain in `libssdb` and `arcum-store`; Python I
 - No live Arcum Horizon, Arcum Auth, AMF, ANP, SSDB GRID service integration, Zero OS hardware boot, release, or main-branch merge is claimed.
 
 This document records provenance and observed evidence only; it is not an enablement or release authorization.
+
+## 7. Additional era live preflight and unprivileged connector qualification
+
+Read-only preflight on host `era` (2026-12-26 IST):
+- `zero-horizon-panel.service`, `zero-horizon-terminal-v4.service`, `zero-horizon.service`, and `zero-ssdb.service` were active/running with exit status 0.
+- HTTPS root requests to loopback ports 39443 (Panel), 39444 (Terminal User), and 39445 (Terminal Admin) returned HTTP 200.
+- Terminal User `/health` returned `native-bridge process alive`.
+- No service was restarted, no firewall/port changed, and no application data was mutated.
+- `/home/ubuntu/zh-live` was absent; no scratch cleanup was needed.
+
+Additional real Linux connector tests were run as the unprivileged `arcum-executor` account (UID 995), using the already-built test binary:
+- `native_pty::tests::actual_pty_io_resize_and_revocation`: passed. Exercises real PTY I/O, resize, output and authority revocation.
+- `read_worker::signed_file_fixture::lists_actual_private_directory_with_exact_signed_dispatch`: passed. Exercises a private disposable directory and exact signed read dispatch.
+- `terminal_stream::tests::claimed_terminal_open_runs_real_pty_once_and_refuses_wrong_peer`: passed. Exercises signed TerminalOpen, exact operation pin, peer PID binding, durable replay refusal, PTY and lock revocation.
+- Arcum Terminal V4 `crates/arcum-zh-host/tests/files.rs` was included in the full workspace test run and passed both `bounded_workspace` and `workspace_crud`: traversal/symlink/hard-link denial, bounded operations, create/read/replace/move/delete and directory listing.
+
+These tests strengthen the connector/runtime evidence but do not replace signed-in browser E2E, repeated real UI PTY open/close, live DB-growth measurements, or live UI mutation tests. Those remain open. The Panel/Admin HTTPS 200 checks are unauthenticated availability checks only.
