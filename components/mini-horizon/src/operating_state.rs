@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 use zero_workload::contract::OperatingMode;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -296,6 +297,9 @@ pub struct OperatingState {
     arcum_connection_generation: Option<u64>,
     #[serde(skip)]
     arcum_authorization_expires_unix_ms: Option<u64>,
+    /// Monotonic, boot-local lease deadline; never serialized or restored.
+    #[serde(skip)]
+    arcum_authorization_deadline: Option<Instant>,
     #[serde(skip)]
     arcum_management_role: Option<ArcumManagementRole>,
 }
@@ -328,6 +332,7 @@ impl OperatingState {
         state.arcum_authorization_verified_this_boot = false;
         state.arcum_connection_generation = None;
         state.arcum_authorization_expires_unix_ms = None;
+        state.arcum_authorization_deadline = None;
         state.arcum_management_role = None;
         state
     }
@@ -345,13 +350,15 @@ impl OperatingState {
     }
 
     pub fn global_management_authorized(&self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(u64::MAX);
-        self.global_management_authorized_at(now)
+        self.arcum == ArcumIntegrationState::ConnectedAuthorized
+            && self.arcum_connection_verified_this_boot
+            && self.arcum_authorization_verified_this_boot
+            && self
+                .arcum_authorization_deadline
+                .is_some_and(|deadline| Instant::now() < deadline)
     }
 
+    #[cfg(test)]
     fn global_management_authorized_at(&self, now_unix_ms: u64) -> bool {
         self.arcum == ArcumIntegrationState::ConnectedAuthorized
             && self.arcum_connection_verified_this_boot
@@ -362,26 +369,27 @@ impl OperatingState {
     }
 
     pub fn arcum_managed_master_controls_enabled(&self) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(u64::MAX);
-        self.arcum_managed_master_controls_enabled_at(now)
+        self.global_management_authorized()
+            && self.arcum_management_role == Some(ArcumManagementRole::ManagedMaster)
     }
 
+    #[cfg(test)]
     fn arcum_managed_master_controls_enabled_at(&self, now_unix_ms: u64) -> bool {
         self.global_management_authorized_at(now_unix_ms)
             && self.arcum_management_role == Some(ArcumManagementRole::ManagedMaster)
     }
 
     pub fn effective_arcum_state(&self) -> ArcumIntegrationState {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(u64::MAX);
-        self.effective_arcum_state_at(now)
+        if self.arcum == ArcumIntegrationState::ConnectedAuthorized
+            && !self.global_management_authorized()
+        {
+            ArcumIntegrationState::ConnectedUnauthorized
+        } else {
+            self.arcum
+        }
     }
 
+    #[cfg(test)]
     fn effective_arcum_state_at(&self, now_unix_ms: u64) -> ArcumIntegrationState {
         if self.arcum == ArcumIntegrationState::ConnectedAuthorized
             && !self.global_management_authorized_at(now_unix_ms)
@@ -393,14 +401,14 @@ impl OperatingState {
     }
 
     pub fn arcum_menu_visibility(&self) -> ArcumMenuVisibility {
-        self.arcum_menu_visibility_at(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(u64::MAX),
-        )
+        if self.arcum_managed_master_controls_enabled() {
+            ArcumMenuVisibility::ManagedStatus
+        } else {
+            self.effective_arcum_state().menu_visibility()
+        }
     }
 
+    #[cfg(test)]
     fn arcum_menu_visibility_at(&self, now_unix_ms: u64) -> ArcumMenuVisibility {
         if self.arcum_managed_master_controls_enabled_at(now_unix_ms) {
             ArcumMenuVisibility::ManagedStatus
@@ -517,6 +525,7 @@ impl OperatingState {
         self.arcum_connection_verified_this_boot = true;
         self.arcum_authorization_verified_this_boot = false;
         self.arcum_authorization_expires_unix_ms = None;
+        self.arcum_authorization_deadline = None;
         self.arcum_management_role = None;
         self.bump();
         Ok(())
@@ -539,9 +548,14 @@ impl OperatingState {
         if authorization.expires_unix_ms <= now_unix_ms {
             return Err(OperatingStateError::ExpiredAuthorization);
         }
+        let lease_duration = Duration::from_millis(authorization.expires_unix_ms - now_unix_ms);
+        let lease_deadline = Instant::now()
+            .checked_add(lease_duration)
+            .ok_or(OperatingStateError::ExpiredAuthorization)?;
         self.arcum = ArcumIntegrationState::ConnectedAuthorized;
         self.arcum_authorization_verified_this_boot = true;
         self.arcum_authorization_expires_unix_ms = Some(authorization.expires_unix_ms);
+        self.arcum_authorization_deadline = Some(lease_deadline);
         self.arcum_management_role = Some(authorization.management_role);
         self.bump();
         Ok(())
@@ -554,6 +568,7 @@ impl OperatingState {
         self.arcum = ArcumIntegrationState::ConnectedUnauthorized;
         self.arcum_authorization_verified_this_boot = false;
         self.arcum_authorization_expires_unix_ms = None;
+        self.arcum_authorization_deadline = None;
         self.arcum_management_role = None;
         self.bump();
         Ok(())
@@ -572,6 +587,7 @@ impl OperatingState {
         self.arcum_authorization_verified_this_boot = false;
         self.arcum_connection_generation = None;
         self.arcum_authorization_expires_unix_ms = None;
+        self.arcum_authorization_deadline = None;
         self.arcum_management_role = None;
         self.bump();
         Ok(())
@@ -591,6 +607,7 @@ impl OperatingState {
         self.arcum_authorization_verified_this_boot = false;
         self.arcum_connection_generation = None;
         self.arcum_authorization_expires_unix_ms = None;
+        self.arcum_authorization_deadline = None;
         self.arcum_management_role = None;
         self.bump();
         Ok(())
@@ -602,6 +619,7 @@ impl OperatingState {
         self.arcum_authorization_verified_this_boot = false;
         self.arcum_connection_generation = None;
         self.arcum_authorization_expires_unix_ms = None;
+        self.arcum_authorization_deadline = None;
         self.arcum_management_role = None;
         self.bump();
     }
@@ -966,7 +984,7 @@ mod additional_fail_closed_tests {
             .mark_arcum_authorized(
                 VerifiedArcumAuthorization::from_verified(
                     3,
-                    u64::MAX,
+                    100_000,
                     [4; 32],
                     9,
                     ArcumManagementRole::ManagedMember,
@@ -987,6 +1005,44 @@ mod additional_fail_closed_tests {
         assert_eq!(state.arcum, ArcumIntegrationState::NotInstalled);
         assert_eq!(state.local_role.name(), "non_master");
         assert!(state.local_group_authority_active());
+    }
+
+    #[test]
+    fn wall_clock_rollback_cannot_extend_arcum_authorization_lease() {
+        let mut state = OperatingState::default();
+        state.mark_arcum_installed().unwrap();
+        state.mark_arcum_configured().unwrap();
+        state
+            .mark_arcum_connected(VerifiedArcumConnection::from_verified([3; 32], 11).unwrap())
+            .unwrap();
+        state
+            .mark_arcum_authorized(
+                VerifiedArcumAuthorization::from_verified(
+                    4,
+                    120_000,
+                    [5; 32],
+                    11,
+                    ArcumManagementRole::ManagedMaster,
+                )
+                .unwrap(),
+                100_000,
+            )
+            .unwrap();
+
+        // The signed wall-clock expiry still appears valid, but the local
+        // monotonic lease deadline has elapsed. A backwards clock adjustment
+        // must not revive this authorization.
+        assert!(state.global_management_authorized_at(100_001));
+        state.arcum_authorization_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert!(!state.global_management_authorized());
+        assert_eq!(
+            state.effective_arcum_state(),
+            ArcumIntegrationState::ConnectedUnauthorized
+        );
+        assert_eq!(
+            state.arcum_menu_visibility(),
+            ArcumMenuVisibility::SetupAndStatus
+        );
     }
 
     #[test]
