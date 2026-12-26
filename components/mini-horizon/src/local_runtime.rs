@@ -1671,4 +1671,34 @@ impl LocalClient<'_, '_, '_> {
 
     pub fn snapshot_for_resource(
         &mut self,
-        resou
+        resource: &ResourceScope,
+        ticket: &Ticket,
+    ) -> Result<TaskSnapshot, TaskError> {
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.snapshot(access, ticket)
+        })
+    }
+
+    pub fn progress_since_for_resource(
+        &mut self,
+        resource: &ResourceScope,
+        ticket: &Ticket,
+        after_revision: u64,
+    ) -> Result<TaskProgress, TaskError> {
+        self.with_queue_for(Some(resource), |queue, access| {
+            queue.progress_since(access, ticket, after_revision)
+        })
+    }
+
+    pub fn cancel_for_resource(
+        &mut self,
+        resource: &ResourceScope,
+        ticket: &Ticket,
+    ) -> Result<(), TaskError> {
+        self.with_queue_for(Some(resource), |queue, access| queue.cancel(access, ticket))
+    }
+
+    pub fn cancel(&mut self, ticket: &Ticket) -> Result<(), TaskError> {
+        self.with_queue(|queue, access| queue.cancel(access, ticket))
+    }
+}
