@@ -30,3 +30,8 @@ Inline `admin_origin_tests` cover exact Origin, Origin-null + same-origin Fetch 
 ## Boundaries
 
 This change does not mint, broaden or alter operator permissions and does not create an Admin token. No token was read or copied into chat. No live Admin service binary was rebuilt, installed or restarted. The browser acceptance check still requires the account owner to use a valid short-lived Admin operator token in the browser and complete the signed-in E2E. Do not mark ZH-051.08 DONE from unit tests alone.
+
+
+## Live binary staging (ZH-T088, 2026-12-27 IST)
+
+The Rust 1.89 release `arcum-zh-host` binary built successfully and was installed at `/usr/local/bin/arcum-zh-host` with rollback copy `/usr/local/bin/arcum-zh-host.pre-zh-t084-admin-origin-20261226T202231Z`. The live `zero-horizon-terminal-v4.service` was not restarted, so the running host process still maps the prior binary; the updated Admin origin handler takes effect on the next service start. Ports 39444 and 39445 remained HTTP 200. Signed-in Admin browser E2E and owner-issued short-lived operator credentials are still required; ZH-051.08 remains IN PROGRESS.

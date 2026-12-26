@@ -87,3 +87,8 @@ The generated runtime systemd unit runs the local recovery CLI (`zero-horizon-pa
 ## ZH-T087 live deployment (2026-12-27 IST)
 
 The T086 recovery pre-start is now present in the live `zero-horizon.service` on `era`. T086's runtime release binary, Panel recovery helper and rendered CLI were installed with timestamped rollback copies; systemd was daemon-reloaded. The `--recover-only` command exited successfully under the service user using the real config, without TLS/listener startup. All three HTTPS endpoints returned 200. No service was restarted: existing runtime/Panel processes continue with their prior in-memory code, and a real systemd start/reboot has not yet exercised `ExecStartPre`. A controlled interrupted-restore restart/reboot rehearsal, physical power-loss/provider rollback, off-host/full-platform recovery and independent crypto review remain required. See `checkpoints/ZH-T087-2026-12-27.md`.
+
+
+## ZH-T088 actual pre-start execution (2026-12-27 IST)
+
+A controlled restart of `zero-horizon.service` subsequently executed the installed `ExecStartPre` for real. systemd journal records `zero-horizon-panel: local runtime restore recovery complete`, helper exit status 0, then Mini Horizon startup with Host OS mode because `/run/zero-core/supervisor.sock` was absent. The runtime PID changed from 2170279 to 2291863. This proves the systemd ordering/command executes, but no interrupted restore marker was present during the restart; recovery from a real journal is still evidenced by the subprocess fault-injection tests, not a live reboot cutpoint. The Panel was restarted separately to load updated status handling.

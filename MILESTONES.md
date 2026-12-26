@@ -2,10 +2,10 @@
 
 **Project:** Zero Horizon — unified Zero Security Core + Horizon Execution Core, with Host OS and Zero OS modes
 **Tracker revision:** ZH-MILESTONES-001
-**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T087, 2026-12-27)
+**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T088, 2026-12-27)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last planning review:** 2026-12-27 (ZH-T087 installs the T086 recovery pre-start helper/unit, runtime release binary and rendered CLI on era with rollback copies. systemd daemon-reload and manual recovery probe pass; three HTTPS endpoints return 200; runtime, Panel and Terminal service PIDs are unchanged. T086 full Mini Horizon CI: 269/0/1 ignored across 47 Rust harnesses, strict Clippy/build checks, Python groups 12/8/2/33, focused Panel 28/28 and integration 33/33. Real service restart/reboot recovery, power-loss/provider rollback, off-host/full-platform restore and independent review remain open; CP and ZH-CP namespaces remain distinct.)
+**Last planning review:** 2026-12-27 (ZH-T088 actually exercised the T086 runtime `ExecStartPre --recover-only`: systemd journal confirms status 0 before Mini Horizon starts; runtime comes up Host OS because authenticated CP167 owner proxy is absent. Panel was restarted to load T086 code. T084 Terminal V4 Admin-hardened `arcum-zh-host` release binary built and installed with rollback copy; Terminal service intentionally not restarted. Ports 39443/39444/39445 return 200. T086 Mini Horizon CI 269/0/1 ignored across 47 Rust harnesses, strict Clippy, builds and Python suites pass; T084 Terminal workspace tests 180/0/5 ignored across 27 harnesses. Actual interrupted-restore recovery, power-loss/provider rollback, off-host/full-platform backup, independent crypto/security review, browser E2E, production owner proxy/signed D4, canonical services and hardware remain open.)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace. Zero Horizon has one shared application/execution ecosystem with two responsibilities: Zero Security Core and Horizon Execution Core. It is planned to support Host OS mode (without Zero OS) and Zero OS mode (with Zero OS). The component-level `components/mini-horizon/ROADMAP.md` remains a detailed source roadmap, not a separate product plan.
 

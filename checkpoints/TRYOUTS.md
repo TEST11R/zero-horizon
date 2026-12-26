@@ -1187,3 +1187,12 @@ ZH-T078 final software validation (2026-12-26 IST)
 - Effective `ExecStartPre` verified; `zero-horizon.service` MainPID 2170279 unchanged; Panel MainPID 2277248 and Terminal MainPID 2277249 unchanged; all services active.
 - HTTPS 39443/39444/39445 each returned 200. Rendered `zero-horizon status` reports Host OS mode, detected=false and correct paths/PID. No restore guard present.
 - No service restart/reboot was performed. The runtime/Panel processes still use their old in-memory code; the new binaries/scripts and pre-start unit are active on disk for the next start. Live ExecStartPre on a real restart, restore reboot rehearsal, power-loss/provider rollback and off-host/full-platform recovery remain open.
+
+
+## ZH-T088 — actual runtime recovery pre-start and Admin binary staging (2026-12-27 IST)
+
+- `zero-horizon.service` controlled restart: old PID 2170279 -> new PID 2291863. `ExecStartPre` PID 2291860 exited status 0, and journal logged `local runtime restore recovery complete` before Mini Horizon started. Runtime reports Host OS, `zero_os_detected=false`, and no CP167 socket.
+- `zero-horizon-panel.service` restarted to load T086 code, old PID 2277248 -> 2291984. Terminal service PID 2277249 unchanged. HTTPS 39443/39444/39445 all HTTP 200.
+- T084 Terminal release `cargo build --locked --offline --release -p arcum-zh-host --bin arcum-zh-host` under Rust 1.89 exited 0; binary SHA `c4e3f86bf5d14207bee2ae7b05166bc4ef15d430efc3521a696d159b3bbe6d15` installed with rollback copy. Terminal process not restarted; live Admin browser E2E remains open.
+- Seven exact project-created `/tmp/zh-*` target folders removed after verifying no compiler referenced them; freed root space from ~1 MB to ~19 GB. No project/runtime/data/evidence/credential files removed.
+- Actual restart used no pending restore marker; real interrupted-restore reboot rehearsal and power-loss/provider/off-host qualification remain open.
