@@ -1084,3 +1084,12 @@ A test execution and a security result are different claims. A missing prerequis
 - Source audit confirmed production startup validates/prepares the recovery journal before opening the broker listener; interrupted recovery requires fresh owner proof; generation equality is checked before Guardian pair startup; the pair registers both Guardian pidfd identities before BPF ARM.
 - Corrected `docs/REMAINING-WORK-PLAN.md`: local owner-generation persistence/restart replay protection is implemented and tested. Still open is a full production broker restart with surviving old Guardian processes/map/link FDs, fresh owner proof and fresh Guardian-pair registration, plus host-root/provider snapshot anti-rollback and physical power-loss.
 - Full portable test output also verifies CP056–CP150 production BPF custody invariants, CP125/126 restart floors, CP137 rollback denial and CP150 concurrent recovery completion. No live service was restarted.
+
+
+### ZH-T078 — 21C x86_64 network candidate (2026-12-26 IST)
+
+- Built a separate x86_64 21C kernel candidate with `CONFIG_INET=y`, `CONFIG_NETDEVICES=y`, `CONFIG_VIRTIO_NET=y`, `CONFIG_VIRTIO_PCI=y`. Source commit `4c7fe8a6e42d1f4d25ef3f551c3cbc76c70131fb`, clean source tree. Candidate bzImage SHA-256 `f93d285dedb731fb7b1b1dc420815c403318e18dd0ccc1eec881ba0f34bea810`.
+- Fresh disposable QEMU TCG q35 boots with virtio-net-pci passed 3/3: DHCP lease `10.0.2.15`, gateway ping `10.0.2.2`, DNS via `10.0.2.3`, and clean guest power-down. Evidence: `checkpoints/evidence/ZH-T078-X86-NETWORK-20261226/`.
+- Corrected the original four-disk image's `IMG.sha256` manifest; it now verifies against raw image SHA-256 `c41061d5bd55c3c9611d049ab427732e390ae49a5225122b98a9ca7075bc9d64`. The original image and original kernel were not replaced.
+- Original 21C config lacks BPF LSM and BTF; separate BPF-LSM+BTF build is in progress. The static x86_64 CP167 broker build is not runtime-usable because it dlopens OpenSSL 3 from a static binary; no broker was staged. Network smoke used `lsm=capability` and is not measured UEFI/D4, Zeromium policy or app-stack qualification.
+- See `checkpoints/ZH-T078-2026-12-26.md` and the updated immediate next engineering batch in `docs/REMAINING-WORK-PLAN.md`.

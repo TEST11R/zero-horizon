@@ -1,7 +1,7 @@
 # Latest Zero Horizon checkpoint
 
-**ZH-T077 — 2026-12-26**
+**ZH-T078 — 2026-12-26**
 
-[Open checkpoint](ZH-T077-2026-12-26.md)
+[Open checkpoint](ZH-T078-2026-12-26.md)
 
-Status: PARTIAL / NOT RELEASE. Fresh CP166/CP167 measured-dispatch and Guardian recovery QEMU TCG matrices passed; the separate 21C x86_64 lab image booted through UEFI. Production integrations, native hardware/TPM, durable Guardian restart/re-enrollment, independent security review and release gates remain open.
+Status: PARTIAL / NOT RELEASE. The separate x86_64 21C network-enabled kernel candidate passed 3/3 disposable QEMU TCG DHCP/gateway/DNS boots; the original four-disk lab image was not changed. A separate BPF-LSM+BTF candidate is being qualified. Zero-native CP167 broker runtime, full authenticated UEFI/D4 image integration, production app/SSDB dependencies, native hardware/TPM, independent security review and release gates remain open.

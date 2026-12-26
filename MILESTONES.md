@@ -2,10 +2,10 @@
 
 **Project:** Zero Horizon — unified Zero Security Core + Horizon Execution Core, with Host OS and Zero OS modes
 **Tracker revision:** ZH-MILESTONES-001
-**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T077, 2026-12-26)
+**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T078, 2026-12-26)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last planning review:** 2026-12-26 (ZH-T077 records restored CP161–CP167 evidence, fresh 3/3 CP166/CP167 measured-dispatch boots, five Guardian recovery modes 3/3 each, and a fresh UEFI boot of the separate 21C x86_64 lab image; release gates and external CP/ZH-CP namespaces remain distinct)
+**Last planning review:** 2026-12-26 (ZH-T078 adds 3/3 x86_64 21C network-kernel QEMU TCG boots, corrects the original image digest manifest, and records the BPF-LSM+BTF and x86 broker runtime gates; CP and ZH-CP namespaces remain distinct)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace. Zero Horizon has one shared application/execution ecosystem with two responsibilities: Zero Security Core and Horizon Execution Core. It is planned to support Host OS mode (without Zero OS) and Zero OS mode (with Zero OS). The component-level `components/mini-horizon/ROADMAP.md` remains a detailed source roadmap, not a separate product plan.
 
@@ -31,7 +31,7 @@ Zero Horizon is one unified core and product, not two independent products. The 
 
 The adapters must satisfy a shared app/task/capability conformance contract while producing distinct, auditable mode and security-profile receipts. This is the current proposed direction; ADR-0001 remains PROPOSED.
 
-**CP167 is a separate Zero App / Zero Core checkpoint input, not a ZH-CP checkpoint.** The text/source/test/doc/script files from era commit `0fba671e14747031b436fa2363e62b7634a305f7` are now reconciled from `origin/grok/cp167-source-import-20261224` (`c579f0b8a1842f7c38dbdefb58b0436822920194`). The 16 binary `.gz` historical QEMU serial logs were omitted from that text-only GitHub export and remain intact on `era`. Local Linux/unit/protocol verification is recorded here; live QEMU/Zero OS kernel boot on the 21C OS image is still open. See [the dual-mode architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md).
+**CP167 is a separate Zero App / Zero Core checkpoint input, not a ZH-CP checkpoint.** The text/source/test/doc/script files from era commit `0fba671e14747031b436fa2363e62b7634a305f7` are now reconciled from `origin/grok/cp167-source-import-20261224` (`c579f0b8a1842f7c38dbdefb58b0436822920194`). The 16 binary `.gz` historical QEMU serial logs were omitted from that text-only GitHub export and remain intact on `era`. Local Linux/unit/protocol verification is recorded here. A separate network-enabled x86_64 kernel candidate now passes 3/3 direct-kernel QEMU TCG network boots (DHCP/gateway/DNS); this is not the authenticated UEFI/D4 image boot or Zero Workload app path. The original 21C kernel config still lacks BPF LSM and BTF, so CP167 Zero-native integration remains open. See [the dual-mode architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md).
 
 ## Status vocabulary
 

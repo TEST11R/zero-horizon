@@ -1,0 +1,1 @@
+c41061d5bd55c3c9611d049ab427732e390ae49a5225122b98a9ca7075bc9d64  /data/zeromium-build/21c-os-image-grok/out/zeromium-21c-zero-os-x86_64.img
