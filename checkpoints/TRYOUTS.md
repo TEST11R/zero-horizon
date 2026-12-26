@@ -1116,6 +1116,7 @@ ZH-T078 final software validation (2026-12-26 IST)
 - Mini Horizon V2 / Zero Workload pinned Rust 1.85.0 full CI passed: formatting, strict Clippy, all-target/all-feature tests, client templates, SSDB restart guard, Python IPC, debug/release builds, and 19/19 Terminal installer/Panel/TLS-proxy integration tests. One recovered-client cross-process test remains intentionally ignored pending pinned SDK fixture.
 - Existing static broker/OpenSSL dlopen warning remains; no broker was staged in the 21C image. No claim of production broker qualification.
 
+
 ## ZH-T081 — Durable receipt headroom and live Host OS Terminal V4 verification (2026-12-26 IST)
 
 **AI implementation and targeted live Host OS deployments; NOT RELEASE; not independently reviewed by a human security specialist.**
@@ -1131,3 +1132,11 @@ ZH-T078 final software validation (2026-12-26 IST)
 - Local Pairing API reports standalone, no group/pairing revision, no local group authority, Arcum not installed, global authority false and zero trusted masters. No pairing/master/pin/invitation mutation occurred.
 - Runtime remains Host OS (`host_managed_not_fully_activated`); the receipts above are not signed Zero-native CP167 receipts. Browser UI E2E and User/Admin session are not verified. T080 current-tuple LAB signature/positive D4 boot is still absent. Canonical Auth, SSDB GRID, AMF/ANP, owner-side production CP167 proxy, hardware, anti-rollback and independent security review remain open.
 - No main merge, release, firewall change, Terminal V4 service restart, canonical database mutation, or private-key use.
+
+
+## ZH-T082 — crash-recoverable full-runtime restore (2026-12-27 IST)
+
+- Panel syntax + focused integration: `python3 -m py_compile scripts/zero-horizon-panel integration/test_local_pair_panel.py` PASS; `python3 -m unittest integration.test_local_pair_panel` **21/21 PASS**. Durable test receipt: `/data/zeromium-build/live-apps-grok/ZH-051-053-EXECUTION-EVIDENCE-20261226/T082-PANEL-RESTORE-CRASH-TESTS.RECEIPT.txt`.
+- Runtime regression: `runtime_startup_fails_closed_while_a_restore_transaction_is_marked_active`; Mini Horizon full Rust 1.85 offline release all-target/all-feature test suite passed under non-root `sentinelx`. `cargo fmt --all -- --check` PASS. Strict Clippy + `ci/check.sh` result is recorded in ZH-T082 after this run.
+- Crash tests kill a child after prior data-directory rename, after replacement directory install, and after config replacement; restart recovery restores exact prior state. No live data, panel/runtime service, or production bundle was changed.
+- Limitations: process-kill only; no physical power-loss, storage/controller, provider snapshot, off-host restore or independent crypto audit.

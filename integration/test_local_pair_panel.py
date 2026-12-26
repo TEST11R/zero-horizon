@@ -2,6 +2,8 @@ import importlib.util
 import io
 from importlib.machinery import SourceFileLoader
 import json
+import os
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -338,7 +340,9 @@ class LocalPairPanelTests(unittest.TestCase):
 
         data_dir = Path(self.panel.data_dir)
         self.panel.config_path = str(self.root / "etc" / "zero-horizon.conf")
+        self.panel.backups_dir = str(data_dir / "backups")
         data_dir.mkdir(mode=0o700, parents=True)
+        Path(self.panel.backups_dir).mkdir(mode=0o700)
         Path(self.panel.config_path).parent.mkdir(mode=0o700, parents=True)
 
         # Existing destination state must survive a failure after the new
@@ -350,9 +354,8 @@ class LocalPairPanelTests(unittest.TestCase):
         (data_dir / "old-only.txt").write_text("preserve-old-entry", encoding="utf-8")
         Path(self.panel.config_path).write_text("OLD_CONFIG=1\n", encoding="utf-8")
 
-        with tempfile.TemporaryDirectory(prefix="zh-restore-rollback-") as td:
-            stage = Path(td) / "stage"
-            stage.mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(prefix=".restore-txn-", dir=self.panel.backups_dir) as td:
+            stage = Path(td)
             src_data = stage / "data"
             src_data.mkdir(mode=0o700)
             (src_data / "runtime.seed").write_bytes(b"new-runtime-seed")
@@ -384,6 +387,80 @@ class LocalPairPanelTests(unittest.TestCase):
         self.assertEqual(Path(self.panel.config_path).read_text(encoding="utf-8"), "OLD_CONFIG=1\n")
         self.assertFalse((data_dir / "new-only.txt").exists())
 
+
+    def test_full_runtime_restore_recovers_after_process_kill_at_cutpoints(self):
+        if not hasattr(os, "fork"):
+            self.skipTest("process-kill recovery requires POSIX fork")
+        passphrase = "crash recovery fixture passphrase with entropy"
+        cutpoints = ("after-old-data-move", "after-new-data-install", "after-config-install")
+        for cutpoint in cutpoints:
+            with self.subTest(cutpoint=cutpoint):
+                root = self.root / cutpoint
+                data_dir = root / "data"
+                backups_dir = data_dir / "backups"
+                config_path = root / "etc" / "zero-horizon.conf"
+                run_dir = root / "run"
+                args = SimpleNamespace(
+                    config=str(config_path), token_file=None, cert=None, key=None,
+                    bind="127.0.0.1",
+                )
+                panel = PANEL_MODULE.ArchPanel(args)
+                panel.data_dir = str(data_dir)
+                panel.backups_dir = str(backups_dir)
+                panel.apps_dir = str(data_dir / "apps")
+                panel.run_dir = str(run_dir)
+                panel.config_path = str(config_path)
+                data_dir.mkdir(mode=0o700, parents=True)
+                backups_dir.mkdir(mode=0o700)
+                config_path.parent.mkdir(mode=0o700, parents=True)
+                (data_dir / "runtime.seed").write_bytes(b"backup-seed")
+                (data_dir / "durable").mkdir(mode=0o700)
+                (data_dir / "durable" / "snapshot").write_bytes(b"backup-snapshot")
+                config_path.write_text("BACKUP_CONFIG=1\n", encoding="utf-8")
+                backup = panel.create_backup(passphrase)
+
+                # These are the live pre-restore values that must be recovered
+                # after a killed restore, not the older contents in the bundle.
+                (data_dir / "runtime.seed").write_bytes(b"live-seed")
+                (data_dir / "durable" / "snapshot").write_bytes(b"live-snapshot")
+                (data_dir / "live-only.txt").write_text("preserve-live", encoding="utf-8")
+                config_path.write_text("LIVE_CONFIG=1\n", encoding="utf-8")
+
+                child = os.fork()
+                if child == 0:
+                    real_replace = PANEL_MODULE.os.replace
+
+                    def kill_at_cutpoint(source, destination):
+                        result = real_replace(source, destination)
+                        destination = os.fspath(destination)
+                        hit = False
+                        if cutpoint == "after-old-data-move":
+                            hit = (os.path.basename(os.path.dirname(destination)) == ".previous-runtime-data"
+                                   and os.path.basename(destination) == "durable")
+                        elif cutpoint == "after-new-data-install":
+                            hit = destination == str(data_dir / "durable")
+                        elif cutpoint == "after-config-install":
+                            hit = destination == str(config_path)
+                        if hit:
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        return result
+
+                    PANEL_MODULE.os.replace = kill_at_cutpoint
+                    panel.restore_backup(backup["file"], passphrase)
+                    os._exit(97)
+                _, status = os.waitpid(child, 0)
+                self.assertTrue(os.WIFSIGNALED(status), "restore subprocess exited without SIGKILL")
+                self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+                self.assertTrue((data_dir / ".restore-in-progress").is_file())
+
+                recovered = panel.recover_interrupted_runtime_restore()
+                self.assertTrue(recovered)
+                self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"live-seed")
+                self.assertEqual((data_dir / "durable" / "snapshot").read_bytes(), b"live-snapshot")
+                self.assertEqual((data_dir / "live-only.txt").read_text(encoding="utf-8"), "preserve-live")
+                self.assertEqual(config_path.read_text(encoding="utf-8"), "LIVE_CONFIG=1\n")
+                self.assertFalse((data_dir / ".restore-in-progress").exists())
+                self.assertFalse(any(name.startswith(".restore-txn-") for name in os.listdir(backups_dir)))
 
     def test_encrypted_identity_slice_backup_and_restore(self):
         data_dir = Path(self.panel.data_dir)

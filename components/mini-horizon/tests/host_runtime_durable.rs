@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use mini_horizon_v2::contracts::{ClientId, TenantId};
 use mini_horizon_v2::durable::{DurableError, FileDurableStore};
-use mini_horizon_v2::host_runtime::HostRuntime;
+use mini_horizon_v2::host_runtime::{HostRuntime, HostRuntimeError};
 use std::fs;
 use zero_workload::contract::OperatingMode;
 
@@ -309,4 +309,19 @@ fn signed_local_group_pairing_binds_master_member_and_revalidates_after_restart(
     drop(master);
     std::fs::remove_dir_all(master_dir).unwrap();
     std::fs::remove_dir_all(member_dir).unwrap();
+}
+
+#[test]
+fn runtime_startup_fails_closed_while_a_restore_transaction_is_marked_active() {
+    let dir = temp_dir("restore-guard");
+    fs::write(
+        dir.join(".restore-in-progress"),
+        b"{\"version\":1,\"stage\":\".restore-txn-fixture\"}\n",
+    )
+    .unwrap();
+    let result = HostRuntime::create(&dir, "/bin/true", [17; 32], OperatingMode::HostOs);
+    assert!(matches!(result, Err(HostRuntimeError::RecoveryInProgress)));
+    fs::remove_file(dir.join(".restore-in-progress")).unwrap();
+    assert!(HostRuntime::create(&dir, "/bin/true", [17; 32], OperatingMode::HostOs).is_ok());
+    fs::remove_dir_all(dir).unwrap();
 }

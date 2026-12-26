@@ -30,7 +30,7 @@ SESSION_TTL = 24 * 3600
 COOKIE = "zh_panel_session"
 MAX_BODY = 64 * 1024
 BACKUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}(?:\.tar\.gz|\.zhbak)$")
-BACKUP_EXCLUDE = {"panel-admin.token", "panel-key.pem", "panel-cert.pem"}
+BACKUP_EXCLUDE = {"panel-admin.token", "panel-key.pem", "panel-cert.pem", ".restore-in-progress"}
 BACKUP_MAGIC = b"ZHENC001"
 BACKUP_TAG_BYTES = 32
 BACKUP_KDF_ITERATIONS = 600_000
@@ -266,6 +266,30 @@ def fsync_directory(path):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def write_private_json(path, value):
+    """Durably replace a private JSON record using a same-directory rename."""
+    directory = os.path.dirname(path) or "."
+    fd, temporary = tempfile.mkstemp(prefix=".zh-json-", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            fd = -1
+            json.dump(value, output, sort_keys=True, separators=(",", ":"))
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+        fsync_directory(directory)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 def parse_toml_light(path):
@@ -774,11 +798,161 @@ class Panel:
             return True
         return b"mini-horizon-runtime" in command or b"mini-horizon-host" in command
 
+    def _restore_guard_path(self):
+        return os.path.join(self.data_dir, ".restore-in-progress")
+
+    def _restore_transaction_is_active(self, stage):
+        del stage
+        marker = self._restore_guard_path()
+        # Preserve every transaction directory while any guard exists. If the
+        # guard is malformed or names another stage, deleting this journal
+        # would still risk destroying the only recovery copy.
+        return os.path.lexists(marker)
+
+    @staticmethod
+    def _remove_restore_entry(path):
+        if os.path.islink(path):
+            raise BackupError("restore recovery encountered a symbolic link: " + path)
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            if not os.path.isfile(path):
+                raise BackupError("restore recovery encountered an unsupported entry: " + path)
+            os.unlink(path)
+
+    def recover_interrupted_runtime_restore(self):
+        """Roll back an interrupted restore before the Panel or runtime is served."""
+        marker = self._restore_guard_path()
+        if not os.path.lexists(marker):
+            if os.path.isdir(self.backups_dir) and not os.path.islink(self.backups_dir):
+                # A transaction directory created before its durable guard was
+                # published cannot have changed the runtime tree.
+                for name in os.listdir(self.backups_dir):
+                    if not name.startswith(".restore-txn-"):
+                        continue
+                    orphan = os.path.join(self.backups_dir, name)
+                    if os.path.islink(orphan):
+                        raise BackupError("refusing to clean a symbolic-link restore transaction")
+                    if os.path.isdir(orphan):
+                        shutil.rmtree(orphan)
+                    elif os.path.lexists(orphan):
+                        os.unlink(orphan)
+                fsync_directory(self.backups_dir)
+            return []
+        if os.path.islink(marker) or not os.path.isfile(marker):
+            raise BackupError("restore guard is not a regular file; runtime startup is blocked")
+        if os.path.islink(self.data_dir) or not os.path.isdir(self.data_dir):
+            raise BackupError("restore recovery requires a real runtime data directory")
+        if os.path.islink(self.backups_dir) or not os.path.isdir(self.backups_dir):
+            raise BackupError("restore recovery requires the original backups directory")
+        try:
+            with open(marker, "r", encoding="utf-8") as source:
+                guard = json.load(source)
+        except (OSError, ValueError) as error:
+            raise BackupError("restore guard is unreadable; runtime startup is blocked: %s" % error)
+        stage_name = guard.get("stage") if isinstance(guard, dict) else None
+        if not isinstance(stage_name, str) or not re.fullmatch(r"\.restore-txn-[A-Za-z0-9_-]{1,80}", stage_name):
+            raise BackupError("restore guard contains an invalid transaction reference")
+        stage = os.path.join(self.backups_dir, stage_name)
+        if os.path.islink(stage) or not os.path.isdir(stage):
+            raise BackupError("restore transaction directory is missing or unsafe; runtime startup is blocked")
+        if os.path.realpath(os.path.dirname(stage)) != os.path.realpath(self.backups_dir):
+            raise BackupError("restore transaction escaped the backups directory")
+        journal_path = os.path.join(stage, "restore-journal.json")
+        if os.path.islink(journal_path) or not os.path.isfile(journal_path):
+            raise BackupError("restore journal is missing or unsafe; runtime startup is blocked")
+        try:
+            with open(journal_path, "r", encoding="utf-8") as source:
+                journal = json.load(source)
+        except (OSError, ValueError) as error:
+            raise BackupError("restore journal is unreadable; runtime startup is blocked: %s" % error)
+        if (not isinstance(journal, dict) or journal.get("version") != 1
+                or journal.get("stage") != stage_name
+                or journal.get("data_dir") != os.path.abspath(self.data_dir)
+                or journal.get("config_path") != os.path.abspath(self.config_path)):
+            raise BackupError("restore journal identity mismatch; runtime startup is blocked")
+        phase = journal.get("phase")
+        if phase == "committed":
+            # The new tree and config were fully installed and fsynced. Clearing
+            # the guard is now safe; leftover transaction data is disposable.
+            os.unlink(marker)
+            fsync_directory(self.data_dir)
+            shutil.rmtree(stage, ignore_errors=True)
+            fsync_directory(self.backups_dir)
+            return ["completed cleanup of a committed runtime restore"]
+        if phase != "prepared":
+            raise BackupError("restore journal has an unknown phase; runtime startup is blocked")
+        children = journal.get("children")
+        old_entries = journal.get("old_entries")
+        if (not isinstance(children, list) or not isinstance(old_entries, list)
+                or not all(isinstance(item, str) for item in children + old_entries)):
+            raise BackupError("restore journal entry list is invalid; runtime startup is blocked")
+        protected = set(BACKUP_EXCLUDE) | {os.path.basename(os.path.realpath(self.backups_dir))}
+        def valid_entry(item):
+            return item not in ("", ".", "..") and "/" not in item and "\\" not in item and item not in protected
+        if (len(set(children)) != len(children) or len(set(old_entries)) != len(old_entries)
+                or not all(valid_entry(item) for item in children)
+                or not set(old_entries).issubset(set(children))):
+            raise BackupError("restore journal contains unsafe runtime paths")
+        previous = os.path.join(stage, ".previous-runtime-data")
+        if os.path.islink(previous) or not os.path.isdir(previous):
+            raise BackupError("restore rollback data is missing or unsafe; runtime startup is blocked")
+        for child in reversed(children):
+            destination = os.path.join(self.data_dir, child)
+            old = os.path.join(previous, child)
+            if child in old_entries:
+                if os.path.lexists(old):
+                    self._remove_restore_entry(destination)
+                    os.replace(old, destination)
+                    fsync_directory(self.data_dir)
+                    fsync_directory(previous)
+                elif not os.path.lexists(destination):
+                    raise BackupError("prior runtime entry is missing during recovery: " + child)
+            else:
+                self._remove_restore_entry(destination)
+        fsync_directory(self.data_dir)
+        config_existed = journal.get("config_existed")
+        config_previous = os.path.join(stage, ".previous-config")
+        if os.path.lexists(self.config_path) and os.path.islink(self.config_path):
+            raise BackupError("config path became a symbolic link during restore recovery")
+        config_directory = os.path.dirname(self.config_path) or "."
+        os.makedirs(config_directory, exist_ok=True)
+        if config_existed is True:
+            if os.path.islink(config_previous) or not os.path.isfile(config_previous):
+                raise BackupError("previous config is missing; runtime startup is blocked")
+            fd, temporary = tempfile.mkstemp(prefix=".zh-restore-recover-", dir=config_directory)
+            os.close(fd)
+            try:
+                shutil.copy2(config_previous, temporary)
+                with open(temporary, "rb") as recovered:
+                    os.fsync(recovered.fileno())
+                os.replace(temporary, self.config_path)
+                fsync_directory(config_directory)
+            finally:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+        elif config_existed is False:
+            if os.path.lexists(self.config_path):
+                if not os.path.isfile(self.config_path):
+                    raise BackupError("config path is not a regular file during restore recovery")
+                os.unlink(self.config_path)
+                fsync_directory(config_directory)
+        else:
+            raise BackupError("restore journal config state is invalid; runtime startup is blocked")
+        os.unlink(marker)
+        fsync_directory(self.data_dir)
+        shutil.rmtree(stage, ignore_errors=True)
+        fsync_directory(self.backups_dir)
+        return ["rolled back an interrupted runtime restore to its pre-restore state"]
+
     def create_backup(self, passphrase):
         password = _backup_password(passphrase)
         if self._runtime_is_running():
             raise BackupError("stop zero-horizon.service before creating a consistent full backup")
         with self.action_lock:
+            self.recover_interrupted_runtime_restore()
             if os.path.islink(self.backups_dir):
                 raise BackupError("refusing backup: backups directory is a symbolic link")
             self.ensure_backups_dir()
@@ -852,6 +1026,8 @@ class Panel:
         os.makedirs(data_dir, mode=0o700, exist_ok=True)
         if os.path.islink(data_dir):
             raise BackupError("refusing restore: runtime data directory is a symbolic link")
+        if os.path.lexists(self._restore_guard_path()):
+            raise BackupError("another restore transaction is active; recover it before continuing")
         backup_name = os.path.basename(os.path.realpath(self.backups_dir))
         protected = set(BACKUP_EXCLUDE) | {backup_name}
         incoming = set(os.listdir(src_data))
@@ -867,28 +1043,47 @@ class Panel:
                 raise BackupError("backup contains a symbolic link: data/" + child)
             if os.path.lexists(destination) and os.path.islink(destination):
                 raise BackupError("refusing restore over a symbolic link: " + destination)
+        stage_name = os.path.basename(stage)
+        if not re.fullmatch(r"\.restore-txn-[A-Za-z0-9_-]{1,80}", stage_name):
+            raise BackupError("invalid restore transaction staging directory")
         previous = os.path.join(stage, ".previous-runtime-data")
         os.mkdir(previous, 0o700)
-        moved = []
-        installed = []
+        children = sorted((incoming | current) - protected)
+        old_entries = sorted(current - protected)
         config_previous = os.path.join(stage, ".previous-config")
         config_existed = os.path.isfile(self.config_path) and not os.path.islink(self.config_path)
-        config_changed = False
         if os.path.lexists(self.config_path) and os.path.islink(self.config_path):
             raise BackupError("refusing restore: config destination is a symbolic link")
         if config_existed:
             shutil.copy2(self.config_path, config_previous)
+            with open(config_previous, "rb") as saved_config:
+                os.fsync(saved_config.fileno())
+            fsync_directory(stage)
+        journal_path = os.path.join(stage, "restore-journal.json")
+        journal = {
+            "version": 1,
+            "phase": "prepared",
+            "stage": stage_name,
+            "data_dir": os.path.abspath(data_dir),
+            "config_path": os.path.abspath(self.config_path),
+            "children": children,
+            "old_entries": old_entries,
+            "config_existed": config_existed,
+        }
+        write_private_json(journal_path, journal)
+        write_private_json(self._restore_guard_path(), {"version": 1, "stage": stage_name})
         try:
-            for child in sorted((incoming | current) - protected):
+            for child in children:
                 source = os.path.join(src_data, child)
                 destination = os.path.join(data_dir, child)
                 old = os.path.join(previous, child)
                 if os.path.lexists(destination):
                     os.replace(destination, old)
-                    moved.append(child)
+                    fsync_directory(previous)
+                    fsync_directory(data_dir)
                 if os.path.lexists(source):
                     os.replace(source, destination)
-                    installed.append(child)
+                    fsync_directory(data_dir)
             if os.path.isfile(src_cfg):
                 config_dir = os.path.dirname(self.config_path) or "."
                 os.makedirs(config_dir, exist_ok=True)
@@ -900,7 +1095,7 @@ class Panel:
                         os.fsync(output.fileno())
                     os.chmod(staged_config, 0o600)
                     os.replace(staged_config, self.config_path)
-                    config_changed = True
+                    fsync_directory(config_dir)
                 finally:
                     try:
                         os.unlink(staged_config)
@@ -928,35 +1123,24 @@ class Panel:
                     mode = os.stat(top, follow_symlinks=False).st_mode
                     os.chmod(top, 0o600 | (mode & 0o100))
             os.chmod(data_dir, 0o700)
+            fsync_directory(data_dir)
+            journal["phase"] = "committed"
+            write_private_json(journal_path, journal)
+            # The runtime may start only after this guard is removed. The
+            # committed new tree and config are durable at this point.
+            os.unlink(self._restore_guard_path())
+            fsync_directory(data_dir)
+            shutil.rmtree(previous, ignore_errors=True)
+            return [
+                "restored complete local runtime data (durable state, runtime seed, apps, work, workspaces, pairing and Terminal V4 state)",
+                "restored config -> %s" % self.config_path if os.path.isfile(src_cfg) else None,
+                "boot-local Arcum and pairing proofs must be revalidated after restart",
+            ]
         except Exception:
-            if config_changed:
-                if config_existed:
-                    shutil.copy2(config_previous, self.config_path)
-                else:
-                    try:
-                        os.unlink(self.config_path)
-                    except FileNotFoundError:
-                        pass
-            for child in reversed(installed):
-                destination = os.path.join(data_dir, child)
-                if os.path.isdir(destination) and not os.path.islink(destination):
-                    shutil.rmtree(destination, ignore_errors=True)
-                else:
-                    try:
-                        os.unlink(destination)
-                    except FileNotFoundError:
-                        pass
-            for child in reversed(moved):
-                old = os.path.join(previous, child)
-                if os.path.lexists(old):
-                    os.replace(old, os.path.join(data_dir, child))
+            # This is intentionally idempotent. If rollback itself is cut short
+            # by process death, the prepared journal and guard remain for startup.
+            self.recover_interrupted_runtime_restore()
             raise
-        shutil.rmtree(previous, ignore_errors=True)
-        return [
-            "restored complete local runtime data (durable state, runtime seed, apps, work, workspaces, pairing and Terminal V4 state)",
-            "restored config -> %s" % self.config_path if os.path.isfile(src_cfg) else None,
-            "boot-local Arcum and pairing proofs must be revalidated after restart",
-        ]
 
     def restore_backup(self, name, passphrase=None):
         if not isinstance(name, str) or not BACKUP_RE.match(name) or ".." in name or "/" in name or "\\" in name:
@@ -978,7 +1162,11 @@ class Panel:
             if os.path.islink(self.backups_dir):
                 return 2, "refusing restore: backups directory is a symbolic link"
             self.ensure_backups_dir()
-            stage = tempfile.mkdtemp(prefix=".restore-", dir=self.backups_dir)
+            try:
+                self.recover_interrupted_runtime_restore()
+            except BackupError as error:
+                return 2, "restore recovery required: %s" % error
+            stage = tempfile.mkdtemp(prefix=".restore-txn-", dir=self.backups_dir)
             msgs = []
             try:
                 archive_path = decrypt_backup_archive(full, stage, passphrase) if encrypted else full
@@ -1091,7 +1279,8 @@ class Panel:
             except (tarfile.TarError, OSError, ValueError) as error:
                 return 1, "restore failed: %s" % error
             finally:
-                shutil.rmtree(stage, ignore_errors=True)
+                if not self._restore_transaction_is_active(stage):
+                    shutil.rmtree(stage, ignore_errors=True)
         return 0, "restored %s: %s" % (name, "; ".join(msgs) or "nothing to restore")
 
 # ---------------------------------------------------------------------------
@@ -1881,6 +2070,190 @@ class ArchPanel(Panel):
         return {"receipts": dv["receipts"], "durable": dv["durable"],
                 "note": "Task receipts are read from the Mini Horizon V2 durable runtime snapshot (receipts). Tasks are recorded when an enrolled app invokes a registered action."}
 
+    def executors_view(self):
+        rt = self.runtime_status()
+        raw = {}
+        try:
+            with open(os.path.join(self.run_dir, "status.json"), "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        op = raw.get("operating_state")
+        if not isinstance(op, dict):
+            op = {}
+        runtime_alive = rt.get("runtime_pid_alive") is True
+        runtime_active = runtime_alive and (
+            rt.get("systemd_active") == "active"
+            or (rt.get("systemd_active") == "unavailable" and rt.get("ipc_socket_present")))
+        terminal_state = self.systemd_state("zero-horizon-terminal-v4.service")
+
+        specs = [
+            ("mini-horizon-runtime", "Local Zero Workload runtime and dispatcher", "zero-horizon.service", rt.get("systemd_active")),
+            ("zh-module-worker", "Local Work Module executor", "zero-horizon.service", rt.get("systemd_active")),
+            ("zh-t4-worker", "Local Terminal V4 task worker, invoked by zh-module-worker", "zero-horizon-terminal-v4.service", terminal_state),
+        ]
+        names = {item[0] for item in specs}
+        processes = {name: [] for name in names}
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            matched = set()
+            try:
+                exe = os.readlink("/proc/%s/exe" % entry)
+                if exe.endswith(" (deleted)"):
+                    exe = exe[:-len(" (deleted)")]
+                matched.add(os.path.basename(exe))
+            except OSError:
+                pass
+            try:
+                with open("/proc/%s/cmdline" % entry, "rb") as fh:
+                    first = fh.read(4096).split(b"\0", 1)[0]
+                matched.add(os.path.basename(first.decode("utf-8", "replace")))
+            except OSError:
+                pass
+            for name in names.intersection(matched):
+                processes[name].append(int(entry))
+
+        workers = []
+        for name, role, service, service_state in specs:
+            path = os.path.join(self.prefix, "bin", name)
+            installed = os.path.isfile(path)
+            executable = installed and os.access(path, os.X_OK)
+            pids = sorted(processes[name])
+            if not installed:
+                state = "not_installed"
+            elif not executable:
+                state = "not_executable"
+            elif pids:
+                state = "running"
+            elif name != "mini-horizon-runtime" and service_state == "active" and runtime_active:
+                state = "installed_on_demand"
+            else:
+                state = "inactive"
+            workers.append({
+                "name": name, "role": role, "path": path,
+                "installed": installed, "executable": executable,
+                "service": service, "service_state": service_state,
+                "running_pids": pids, "status": state,
+            })
+
+        try:
+            dv = self.durable_view()
+            info = dv.get("durable") or {}
+            if info.get("present") and info.get("verified") and not info.get("error"):
+                receipts = dv.get("receipts") or []
+                recent = []
+                for receipt in receipts[:10]:
+                    item = {}
+                    for key in ("task_id", "app", "action", "module", "result"):
+                        value = receipt.get(key)
+                        item[key] = value if value is None or isinstance(value, (str, int, float, bool)) else None
+                    recent.append(item)
+                workload = {
+                    "available": True, "source": "verified durable runtime snapshot",
+                    "revision": info.get("revision"),
+                    "registered_actions": len(dv.get("actions") or []),
+                    "work_modules": len(dv.get("modules") or []),
+                    "receipts": len(receipts), "recent_receipts": recent, "error": None,
+                }
+            else:
+                workload = {"available": False, "registered_actions": None, "work_modules": None,
+                            "receipts": None, "recent_receipts": [],
+                            "error": info.get("error") or "No verified durable runtime state available."}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            workload = {"available": False, "registered_actions": None, "work_modules": None,
+                        "receipts": None, "recent_receipts": [],
+                        "error": "Durable runtime state could not be read: %s" % type(error).__name__}
+
+        substrate = op.get("substrate")
+        if not substrate:
+            substrate = {"zero-os": "zero_os", "host-os": "host_os"}.get(rt.get("mode"))
+        native_available = bool(runtime_active and rt.get("ipc_socket_present")
+                                and rt.get("level") in ("native", "host")
+                                and all(w["executable"] for w in workers[:2]))
+        native = {
+            "id": "native",
+            "label": "Group 1 — Native Executors · Current Device · Default",
+            "description": "Default worker group on this device, always active in standalone mode.",
+            "default": True,
+            "requires_arcum_horizon": False,
+            "available": native_available,
+            "hostname": rt.get("hostname"),
+            "substrate": substrate,
+            "mode": rt.get("mode"),
+            "requested_mode": rt.get("requested_mode"),
+            "activation_state": rt.get("activation_state"),
+            "fully_zero_activated": rt.get("fully_zero_activated"),
+            "local_role": op.get("local_role"),
+            "execution_boundary": self.components(rt)["zero_workload"]["execution_boundary"],
+            "runtime": {
+                "service": "zero-horizon.service",
+                "service_state": rt.get("systemd_active"),
+                "pid": rt.get("runtime_pid"),
+                "pid_alive": rt.get("runtime_pid_alive"),
+                "ipc_socket_present": rt.get("ipc_socket_present"),
+            },
+            "workers": workers,
+            "workload": workload,
+        }
+
+        messages = {
+            "not_installed": "Arcum Horizon is not installed.",
+            "installed_unconfigured": "Arcum Horizon is installed but not configured.",
+            "configured_disconnected": "Arcum Horizon is configured but disconnected.",
+            "connected_unauthorized": "Arcum Horizon is connected, but Arcum Auth authorization is absent, expired or not verified.",
+            "connected_authorized": "Arcum Horizon is connected and authorized by Arcum Auth.",
+        }
+        reported = op.get("arcum")
+        arcum = reported if isinstance(reported, str) and reported in messages else "unknown"
+        if not runtime_alive:
+            arcum = "unknown"
+        elif arcum == "connected_authorized" and not (
+                op.get("arcum_connection_verified_this_boot") is True
+                and op.get("global_management_authorized") is True):
+            arcum = "connected_unauthorized"
+        remote_available = arcum == "connected_authorized"
+
+        # The current runtime does not publish a remote catalogue lease inventory.
+        leases = []
+        lease_source = None
+
+        if not remote_available:
+            reason = messages.get(arcum, "Verified Arcum Horizon runtime status is unavailable.")
+            message = reason + " Remote leased executors are locked. Local workloads use native device executors."
+        elif lease_source is None:
+            message = "Arcum Horizon is connected and authorized. This runtime does not publish a remote worker lease inventory."
+        elif not leases:
+            message = "Arcum Horizon is connected and authorized. No active verified remote worker leases are reported."
+        else:
+            message = "Active verified remote worker leases reported by the runtime."
+        remote = {
+            "id": "remote_leased",
+            "label": "Group 2 — Remote Leased Executors · Arcum Horizon Catalogue · Optional Layer 3",
+            "optional": True,
+            "layer": 3,
+            "available": remote_available,
+            "arcum": arcum,
+            "reported_arcum": reported if isinstance(reported, str) else None,
+            "arcum_management_role": op.get("arcum_management_role") if runtime_alive else None,
+            "arcum_connection_verified_this_boot": bool(runtime_alive and op.get("arcum_connection_verified_this_boot") is True),
+            "global_management_authorized": bool(runtime_alive and op.get("global_management_authorized") is True),
+            "provenance": "Arcum Horizon catalogue",
+            "authorization_boundary": "Remote workers are leased from Arcum Horizon's catalogue under Arcum Auth and bounded worker leases. Each lease is limited to its authorized worker, workload and expiry. Local pairing does not grant remote execution authority.",
+            "lease_inventory_available": lease_source is not None,
+            "lease_source": lease_source,
+            "leases": leases,
+            "message": message,
+        }
+        return {"native_group": native, "remote_leased_group": remote,
+                "panel_time": fmt_time(time.time())}
+
     def providers_view(self):
         dv = self.durable_view()
         rt = self.runtime_status()
@@ -2280,6 +2653,7 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
     <div class="grp">Execution Architecture</div>
     <a data-v="actions"><i>&#9889;</i>Action Registry</a>
     <a data-v="modules"><i>&#9881;</i>Work Modules &amp; Tasks</a>
+    <a data-v="executors"><i>&#9654;</i>Executors</a>
     <a data-v="providers"><i>&#9670;</i>Provider Registry</a>
     <a data-v="mcp"><i>&#8644;</i>Native MCP Server</a>
     <div class="grp">Zero OS / Host Substrate</div>
@@ -2344,6 +2718,16 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
       <div class="card"><h3>Registered Work Modules</h3><div class="role">From the Mini Horizon V2 durable runtime snapshot.</div><div id="mod-table"></div></div>
       <div class="card"><h3>Declared Work Modules in App Manifests</h3><div class="role">From <span class="mono">work-modules/module-catalog.toml</span> of known app sources.</div><div id="mod-declared"></div></div>
       <div class="card"><h3>Tasks &amp; Receipts</h3><div class="role" id="task-note"></div><div id="task-table"></div></div>
+    </section>
+    <section class="view" id="v-executors">
+      <div class="card" style="margin-bottom:18px"><h3>Group 1 — Native Device Executors (Default)</h3><div class="role">Group 1 — Native Executors · Current Device · Default</div>
+        <div id="exec-native-status"></div><div id="exec-native-summary" style="margin:12px 0"></div>
+        <div id="exec-native-workers"></div>
+        <div class="note">Standalone Zero Horizon always runs workloads on this device and does not require Arcum Horizon.</div>
+        <h3 style="margin-top:18px">Local Workload &amp; Recent Receipts</h3><div id="exec-native-workload"></div></div>
+      <div class="card"><h3>Group 2 — Remote Leased Executors (Arcum Horizon Catalogue)</h3><div class="role">Group 2 — Remote Leased Executors · Arcum Horizon Catalogue · Optional Layer 3</div>
+        <div id="exec-remote-status"></div><div id="exec-remote-summary" style="margin:12px 0"></div>
+        <div id="exec-remote-leases"></div><div class="note" id="exec-remote-boundary"></div></div>
     </section>
     <section class="view" id="v-providers">
       <div class="card"><h3>Isolation Boundary</h3><div id="prov-boundary"></div></div>
@@ -2456,7 +2840,7 @@ zero-horizon mode zero-os</pre>
 <script>
 (function(){
 "use strict";
-var VIEWS={overview:"Overview","zero-os":"Zero OS Status & Settings",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
+var VIEWS={overview:"Overview","zero-os":"Zero OS Status & Settings",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks","executors":"Workload Executors & Worker Groups",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
 var current="overview";
 var cache={};
 function $(id){return document.getElementById(id);}
@@ -2547,6 +2931,49 @@ function renderModules(m,t){
  $("mod-declared").innerHTML=table([["App",function(r){return r.app;}],["Module ID",function(r){return r.id;}],["Version",function(r){return r.version;}],["Exported actions",function(r){return r.exported_actions;}],["Required capabilities",function(r){return r.required_capabilities;}],["Isolation",function(r){return r.isolation;}]],m.declared,"No app manifests with declared Work Modules found on this host.");
  $("task-note").textContent=(t.note||"")+" Work dir "+(m.work_dir||"")+": "+((m.work_entries||[]).length?(m.work_entries||[]).length+" entries":"empty")+".";
  $("task-table").innerHTML=table([["Task ID",function(r){return r.task_id;}],["App",function(r){return r.app;}],["Action",function(r){return r.action;}],["Module",function(r){return r.module;}],["Result",function(r){return r.result;}],["Events",function(r){return r.events;}]],t.receipts,"No task receipts recorded yet.");}
+
+function renderExecutors(d){
+ var n=d.native_group||{},r=d.remote_leased_group||{},rt=n.runtime||{},w=n.workload||{};
+ $("exec-native-status").innerHTML=tag("Default worker group","info")+" "+tag(n.available?"Runtime active":"Runtime unavailable",n.available?"ok":"bad")+" "+tag(n.substrate||"unknown substrate","info");
+ $("exec-native-summary").innerHTML=dl([
+  ["Device",n.hostname],["Substrate",n.substrate],["Effective mode",n.mode],
+  ["Activation state",n.activation_state],["Fully Zero-activated",n.fully_zero_activated],
+  ["Local role",n.local_role],["Execution boundary",n.execution_boundary],
+  ["Runtime service",rt.service_state],["Runtime process alive",rt.pid_alive]
+ ]);
+ $("exec-native-workers").innerHTML=table([
+  ["Executor",function(x){return x.name;}],["Role",function(x){return x.role;}],
+  ["Path",function(x){return x.path;}],["Installed",function(x){return x.installed;}],
+  ["Executable",function(x){return x.executable;}],
+  ["Service",function(x){return txt(x.service)+": "+txt(x.service_state);}],
+  ["Status",function(x){var labels={running:"Running",installed_on_demand:"Installed · on demand",not_installed:"Not installed",not_executable:"Not executable",inactive:"Inactive"};
+   return tag(labels[x.status]||x.status,x.status==="running"?"ok":x.status==="installed_on_demand"?"info":"warn");},true],
+  ["Running PIDs",function(x){return x.running_pids&&x.running_pids.length?x.running_pids.join(", "):null;}]
+ ],n.workers,"No local executor information available.");
+ if(w.available){
+  $("exec-native-workload").innerHTML=dl([["Registered actions",w.registered_actions],["Work Modules",w.work_modules],["Recorded receipts",w.receipts]])+
+   '<div style="margin-top:12px">'+table([
+    ["Task ID",function(x){return x.task_id;}],["App",function(x){return x.app;}],
+    ["Action",function(x){return x.action;}],["Module",function(x){return x.module;}],
+    ["Result",function(x){return x.result;}]
+   ],w.recent_receipts,"No task receipts recorded yet.")+'</div>';
+ }else{
+  $("exec-native-workload").innerHTML='<div class="empty">'+esc(w.error||"No verified workload state available.")+'</div>';
+ }
+ $("exec-remote-status").innerHTML=tag(r.available?"Layer 3 authorized":"Layer 3 locked",r.available?"ok":"warn")+" "+tag(r.arcum||"unknown",r.available?"ok":"info");
+ $("exec-remote-summary").innerHTML=dl([
+  ["Arcum Horizon state",r.arcum],["Management role",r.arcum_management_role],
+  ["Connection verified this boot",r.arcum_connection_verified_this_boot],
+  ["Arcum Auth authorization",r.global_management_authorized],
+  ["Lease provenance",r.provenance]
+ ]);
+ $("exec-remote-leases").innerHTML=table([
+  ["Lease ID",function(x){return x.lease_id;}],["Worker",function(x){return x.worker_id;}],
+  ["Source",function(x){return x.source;}],["Status",function(x){return x.status;}],
+  ["Expires",function(x){return x.expires_unix_ms?new Date(x.expires_unix_ms).toLocaleString():null;}]
+ ],r.available?r.leases:[],r.message||"Remote leased executors are unavailable.");
+ $("exec-remote-boundary").textContent=r.authorization_boundary||"";
+}
 
 function renderProviders(p){$("prov-boundary").innerHTML=tag(p.isolation_boundary,"info");
  $("prov-table").innerHTML=table([["Provider ID",function(r){return r.id;}],["Tenant",function(r){return r.tenant;}],["Capability",function(r){return r.capability;}],["Version",function(r){return r.version;}],["Revision",function(r){return r.revision;}]],p.providers,"No providers registered yet.");
@@ -2651,6 +3078,7 @@ function loadView(v){showErr("");
  if(v==="apps")return Promise.all([api("/api/apps"),api("/api/catalogue"),api("/api/status")]).then(function(r){setMode(r[2].body.runtime||{});renderApps(r[0].body,r[1].body,r[2].body);});
  if(v==="actions")return api("/api/actions").then(function(r){renderActions(r.body);});
  if(v==="modules")return Promise.all([api("/api/modules"),api("/api/tasks")]).then(function(r){renderModules(r[0].body,r[1].body);});
+ if(v==="executors")return api("/api/executors").then(function(r){if(!r.ok)throw new Error(r.body.error||("HTTP "+r.status));renderExecutors(r.body);});
  if(v==="providers")return api("/api/providers").then(function(r){renderProviders(r.body);});
  if(v==="mcp")return api("/api/mcp").then(function(r){renderMcp(r.body);});
  if(v==="local-pair")return api("/api/local-pair").then(function(r){renderLocalPair(r.body);});
@@ -2906,6 +3334,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, self.panel.modules_view())
             if path == "/api/tasks":
                 return self._send(200, self.panel.tasks_view())
+            if path == "/api/executors":
+                return self._send(200, self.panel.executors_view())
             if path == "/api/providers":
                 return self._send(200, self.panel.providers_view())
             if path == "/api/mcp":
@@ -3058,6 +3488,11 @@ def main():
     ap.add_argument("--token-file")
     args = ap.parse_args()
     panel = ArchPanel(args)
+    try:
+        panel.recover_interrupted_runtime_restore()
+    except BackupError as error:
+        sys.stderr.write("zero-horizon-panel: runtime restore recovery failed; startup blocked: %s\n" % error)
+        return 1
     cfg = load_config(args.config)
     port = args.port or int(os.environ.get("ZH_PANEL_PORT") or cfg.get("ZH_PANEL_PORT") or 39443)
     panel.port = port

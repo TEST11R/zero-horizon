@@ -50,6 +50,7 @@ pub enum HostRuntimeError {
     CrossApp,
     UnknownTask,
     Io,
+    RecoveryInProgress,
     Mode,
 }
 
@@ -242,6 +243,12 @@ impl HostRuntime {
         mode: OperatingMode,
     ) -> Result<Self, HostRuntimeError> {
         let data_dir = data_dir.as_ref().to_path_buf();
+        let restore_guard = data_dir.join(".restore-in-progress");
+        match std::fs::symlink_metadata(&restore_guard) {
+            Ok(_) => return Err(HostRuntimeError::RecoveryInProgress),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(HostRuntimeError::Io),
+        }
         std::fs::create_dir_all(&data_dir).map_err(|_| HostRuntimeError::Io)?;
         let store = FileDurableStore::open(data_dir.join("durable"))?;
         let supervisor = ModuleSupervisor::new(data_dir.join("work"), worker)

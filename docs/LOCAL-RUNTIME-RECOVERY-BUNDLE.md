@@ -45,10 +45,12 @@ The bundle is deliberately not described as a complete platform or cluster backu
 - Stop `zero-horizon.service` before creating or restoring a full runtime or single-slice backup. The panel may remain available to submit the operation, but the runtime process must be stopped.
 - The bundle's HMAC is verified before decryption. Wrong passphrases and modified ciphertext are rejected before any restore mutation.
 - Archive members are checked for traversal, links, unsupported types, excessive member count and excessive expanded size before extraction.
-- Local data entries are staged and replaced with rollback on a handled restore error. Config restoration uses a staged file and atomic rename.
+- Restore publishes a mode-0600 transaction journal and `.restore-in-progress` guard before the first mutation. Each entry rename and its parent directories are fsynced. The journal records the exact prior entry set and config state.
+- If the Panel is killed before the commit record, startup recovery idempotently rolls back from the journal; if the commit record is durable, startup only cleans stale transaction data. The runtime itself refuses to open its durable store while the guard exists, so it cannot consume a partially replaced tree.
+- Config restoration uses a staged file and atomic rename. Journal/guard corruption fails closed and blocks Panel/runtime startup pending operator recovery.
 - The local runtime seed and durable state are restored together. After restart, boot-local Arcum authorization and pairing proofs must be revalidated; old connection or authorization proofs must not be trusted across restart.
 - The destination host retains its panel access token and TLS certificate/key. If moving a box to new hardware, review machine identity, local trust pins, certificates and provider enrollment separately.
-- This code has not yet been subjected to process-kill or power-loss injection at every restore transition. The handled-error rollback test is not a claim of power-loss atomicity.
+- The integration regression forks a child and delivers SIGKILL after an old-data rename, after a new-data install, and after config replacement; each restart-recovery path restores the exact pre-restore tree. These are process-kill cutpoints on the test filesystem, not physical power-loss, storage-controller cache, provider-snapshot rollback or cross-volume guarantees.
 
 New single-slice backups are also written as encrypted `.zhbak` files. Legacy `.tar.gz` backups remain readable for backward compatibility and are unencrypted; they should not be used for new sensitive backups.
 
@@ -66,4 +68,4 @@ The local integration suite exercises:
 - encrypted identity slice backup/restore and index labeling;
 - legacy tar traversal rejection.
 
-Latest focused result: 15 `integration.test_local_pair_panel` tests passed; the complete Python integration set passed 20/20. The full Python integration set passed 20/20 after the new rollback regression. The injected exception verifies handled-error rollback only; SIGKILL/process-crash/power-loss cutpoint testing, full repository CI, live service/UI acceptance and independent review remain separate gates.
+The suite now includes handled-error rollback and SIGKILL crash recovery at three restore cutpoints. Run `python3 -m unittest integration.test_local_pair_panel` and the full `sh components/mini-horizon/ci/check.sh` on the current branch before treating the code as qualified. Physical power-loss/provider snapshot rollback, full repository CI, live service/UI acceptance and independent cryptographic/security review remain separate gates.

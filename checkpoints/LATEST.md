@@ -1,7 +1,7 @@
 # Latest Zero Horizon checkpoint
 
-**ZH-T081 — 2026-12-26**
+**ZH-T082 — 2026-12-27**
 
-[Open checkpoint](ZH-T081-2026-12-26.md)
+[Open checkpoint](ZH-T082-2026-12-27.md)
 
-Status: PARTIAL / NOT RELEASE. Fixed the durable frame ceiling that had denied receipt persistence near the old 8 MiB bound; a 9 MiB checkpoint/reopen regression passes, the full Mini Horizon release suite is 229 passed / 0 failed / 1 intentionally ignored, and strict Clippy passes. The authenticated Panel now maps Terminal helper operations to exact capability grants; live Host OS system-status/list/read, path traversal rejection and two PTY echo/detach/reopen sessions return verified results. Panel Local Pairing accurately reports standalone/no authority. Browser xterm/User/Admin E2E, expired File Manager mutation grants, signed Zero-native CP167 receipts, positive T080 signed D4 boot, canonical services and hardware/security review remain open. QEMU TCG is not hardware qualification.
+Status: PARTIAL / NOT RELEASE. Full-runtime `.zhbak` restore now uses a durable transaction journal and startup guard. The Panel recovers prepared transactions after process death or fails closed on invalid recovery state; Mini Horizon refuses to open its durable store while the guard is active. Panel recovery tests pass 21/21, including real subprocess SIGKILL at three restore cutpoints; Rust runtime startup guard test and full release suite pass under non-root Rust 1.85 (230 passed, 0 failed, 1 ignored across 41 harnesses); strict Clippy with `-D warnings` and full component `ci/check.sh` pass. This is process-crash qualification only, not physical power-loss/provider snapshot rollback, off-host backup, or independent cryptographic review. No live service was restarted or live bundle restored. ZH-051/052/053 acceptance gates remain open.
