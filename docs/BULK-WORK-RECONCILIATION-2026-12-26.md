@@ -2,7 +2,7 @@
 
 **Working branch:** `work/zh052-three-axis-mode`
 **Base commit before this batch:** `9d4f5e2e8f45fc8ede60f35c24b165398e4c3075`
-**Release state:** NOT RELEASE; no main merge, deployment, service restart or owner release sign-off in this batch.
+**Release state:** NOT RELEASE; the ZH-T076 Terminal V4 TLS proxy correction was deployed with a dated rollback copy and only its owning systemd service was restarted. No Zero Horizon runtime restart, main merge or owner release sign-off.
 
 ## Completed in this batch
 
@@ -25,7 +25,7 @@ python3 -m unittest integration.test_local_pair_panel -v
 
 Result: **14 tests passed**. The test set includes complete local runtime backup/restore, durable state, app/work module data, workspace, Terminal V4 and pairing state, config restoration, credential exclusion, permission restoration, wrong-passphrase/tamper rejection before mutation, refusal while runtime is running, encrypted identity-slice restore, and legacy archive traversal rejection.
 
-The first full CI attempt stopped before compilation because the login-shell default selected Cargo 1.88. The project check script requires Rust/Cargo 1.85. The expanded rerun passed with the installed pinned `1.85.0-aarch64-unknown-linux-gnu` toolchain and `CARGO_TARGET_DIR=/tmp/zero-horizon-bulk-ci-20261226-target`. It ran the complete Zero Workload and Mini Horizon format/strict-Clippy/all-target/all-feature test/release checks, client-template and SSDB restart guards, Python IPC, and all 18 Terminal installer/Panel/proxy-supervision integration tests. The full command exited 0. One recovered-client cross-process test remains intentionally ignored by its existing fixture contract; Python IPC emitted non-fatal ResourceWarnings.
+The first full CI attempt stopped before compilation because the login-shell default selected Cargo 1.88. The project check script requires Rust/Cargo 1.85. The expanded rerun passed with the installed pinned `1.85.0-aarch64-unknown-linux-gnu` toolchain and `CARGO_TARGET_DIR=/tmp/zero-horizon-bulk-ci-20261226-target`. It ran the complete Zero Workload and Mini Horizon format/strict-Clippy/all-target/all-feature test/release checks, client-template and SSDB restart guards, Python IPC, and all 19 Terminal installer/Panel/proxy-supervision integration tests. The full command exited 0. One recovered-client cross-process test remains intentionally ignored by its existing fixture contract; Python IPC emitted non-fatal ResourceWarnings.
 
 The custom `.zhbak` AES-256-CTR + HMAC-SHA-256 envelope is not an independently reviewed cryptographic format. Do not mark it release-ready without a specialist review and interrupted-restore/power-loss tests.
 
@@ -33,8 +33,8 @@ The custom `.zhbak` AES-256-CTR + HMAC-SHA-256 envelope is not an independently 
 
 - The live checkout was initially clean on `work/zh052-three-axis-mode` at the base commit above.
 - Panel loopback HTTPS on port 39443 returned 200.
-- Terminal V4 Admin on port 39445 returned 200. The Terminal V4 User proxy port 39444 was not listening, even though its internal backend on 127.0.0.1:18792 returned 200. Admin backend 127.0.0.1:18793 also returned 200.
-- The installed Terminal TLS proxy executable differs from the repository's current proxy script, and its defaults still name 18790/18791. The active process is explicitly passed 18792/18793 by the systemd drop-in, so that stale default is not yet proven to cause the 39444 failure. The User listener thread/startup failure remains unresolved; the service was not restarted and no live executable was replaced.
+- ZH-T076 diagnosed the User listener crash: an abortive/reset client during TLS negotiation raised OSError ENOTCONN/ECONNRESET outside the installed proxy's ssl.SSLError-only handler. The repository proxy now catches SSL/TLS and socket OSErrors per connection, closes only the failed client and continues accepting. The two-listener supervisor still exits the whole proxy if a listener actually dies.
+- The corrected proxy was deployed atomically to `/usr/local/bin/zero-horizon-tls-proxy`; previous SHA-256 `6ee02330605e6e03dd956abec09a93a3c746ccc7f1f9f8c61197f4c19b203567`; deployed SHA-256 `f51d23c719e873c9be7e3519081c421e0cc2224913eb964d2a069061ae8e9001`; rollback copy `/usr/local/bin/zero-horizon-tls-proxy.bak.20261226-014336`. Persisted binds and host process ownership of 18792/18793 were checked before deployment. Only `zero-horizon-terminal-v4.service` was restarted; it returned active with `NRestarts=0`.
 - `zero-horizon.service`, `zero-horizon-panel.service`, `zero-horizon-terminal-v4.service` and `zero-ssdb.service` appeared active. `zero-ssdb.service` is described as the Arcum Zero encrypted SSDB engine; it is not proof of the separately canonical SSDB GRID service or its data being integrated.
 - No Arcum Auth, Arcum AMF or canonical SSDB GRID systemd service was visible in the filtered systemd service inventory, and no matching canonical Auth/AMF/GRID TCP listener was observed.
 - `/data` had approximately 1.4 GB free while `/` had approximately 24 GB free. Build output for the CI attempt was directed to `/tmp`. No project data or caches were deleted.
@@ -45,7 +45,7 @@ The custom `.zhbak` AES-256-CTR + HMAC-SHA-256 envelope is not an independently 
 ### ZH-051
 - Signed-in browser E2E against the live Panel, Terminal User/Admin, PTY and File Manager, plus live signed workload receipt evidence.
 - Browser connector access is currently blocked until the Gateway account accepts the updated Terms and Privacy Policy in its own session. Disposable local browser fixtures are not live authenticated E2E.
-- Reconcile the missing Terminal User proxy listener and verify it with authenticated browser navigation and PTY/file operations.
+- User/Admin TLS transport availability is now restored and survived five abortive TLS-reset cycles across both ports. Signed-in browser navigation and PTY/File Manager operations remain unverified until Gateway legal acceptance is completed by the account owner.
 
 ### ZH-052
 - Real two-node LAN pairing, key rotation and cross-node revocation/rejoin tests.
@@ -62,3 +62,10 @@ The custom `.zhbak` AES-256-CTR + HMAC-SHA-256 envelope is not an independently 
 ## Release rule
 
 The batch only advances local source/test coverage. It does not change checkpoint acceptance for real browser, multi-node, external service, hardware, independent-review or release gates. Record those as open until their specific evidence exists.
+
+
+### Additional Zero Core portable verification (2026-12-26 IST)
+
+- Built the full Zero Core target set with build output isolated at /tmp/zero-core-zh-t076/bin: `make -C zero-core BIN=/tmp/zero-core-zh-t076/bin -j2 all` passed, including the production BPF custody source verifier.
+- `make -C zero-core BIN=/tmp/zero-core-zh-t076/bin -j2 test-portable` passed with exit 0. This exercised the recorded CP056–CP150 policy/custody and Guardian/nonce-journal cases, portable crypto/channel/owner/seal/lease/recovery/manifest tests, Unix transport and evidence verifiers. The legacy exec-manifest shell test expects the owner binary at zero-core/bin/arcum-owner even when BIN is overridden; the first redirected run stopped at that path lookup. The unchanged binary was staged only at that expected path for the rerun, and removed after the successful suite.
+- These are local portable/native tests and source-verifier results, not live Zero OS boot, KVM/Firecracker/jailer or physical power-loss qualification. The later CP150 tests do not close the remaining CP151+ / host-root / physical hardware / independent-review gates.

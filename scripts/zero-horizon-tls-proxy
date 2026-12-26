@@ -45,6 +45,19 @@ def pipe(a, b):
                 pass
 
 
+def wrap_tls_client(ctx, client):
+    try:
+        return ctx.wrap_socket(client, server_side=True)
+    except (ssl.SSLError, OSError):
+        # A client reset during TLS negotiation is connection-local. Keep the
+        # listening socket alive instead of losing the entire User/Admin path.
+        try:
+            client.close()
+        except OSError:
+            pass
+        return None
+
+
 def serve(bind, port, cert, key, backend_host, backend_port, owner=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -57,10 +70,8 @@ def serve(bind, port, cert, key, backend_host, backend_port, owner=None):
     sys.stderr.flush()
     while True:
         client, _ = sock.accept()
-        try:
-            tls = ctx.wrap_socket(client, server_side=True)
-        except ssl.SSLError:
-            client.close()
+        tls = wrap_tls_client(ctx, client)
+        if tls is None:
             continue
         backend = None
         last_err = None

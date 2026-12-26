@@ -1,6 +1,6 @@
 # Zero-Horizon — Remaining Work and Acceptance Plan
 
-**Original baseline:** 2026-12-20  
+**Original baseline:** 2026-12-20
 **Planning addendum:** 2026-12-24
 **Repository:** TEST11R/zero-horizon
 **Baseline landing branch:** integration/mini-horizon-v2-import
@@ -24,6 +24,14 @@ Host OS mode is portable and uses only controls verified on the selected host. I
 
 **Planning source of truth:** keep Zero Horizon decisions, architecture, dependency order, milestones and acceptance plans in this repository. Keep Arcum Horizon separate in its own repository. Keep external CP and local ZH-CP namespaces distinct.
 
+
+## 2026-12-26 Terminal V4 transport correction
+
+ZH-T076 follows the local recovery/proxy-supervision source batch and records a live availability correction on `era`. The installed TLS proxy previously caught only `ssl.SSLError` during `SSLContext.wrap_socket`. Retained Terminal V4 journald output showed client disconnect/reset errors (`ENOTCONN` and `ECONNRESET`) escaping the User listener thread. The repository proxy now handles those errors as per-client failures, closes only the affected socket, continues accepting clients, and retains the two-listener fail-closed supervisor for actual listener failure.
+
+The correction was installed as `/usr/local/bin/zero-horizon-tls-proxy` with a timestamped rollback copy; only `zero-horizon-terminal-v4.service` was restarted. The User and Admin listeners both returned HTTP 200 after restart and after five repeated abortive-reset cycles across both ports. Full pinned Rust 1.85 CI then passed with 19/19 combined Terminal installer/Panel/proxy tests. Exact checks, source/installed SHA-256 values, rollback path and scope are in `checkpoints/ZH-T076-2026-12-26.md`.
+
+This closes only the observed Terminal User/Admin TLS listener availability defect on era. It does not close ZH-010: authenticated browser E2E, actual Terminal app enrollment/OAuth/publisher/release/grants, canonical SSDB/Auth/provider qualification and an independently closed harmless read remain required. Gateway browser use still requires account-owner legal acceptance. ZH-008, ZH-009, ZH-015, ADR-0001, Zero OS/hardware, multi-node and release gates remain partial/blocked as previously recorded. Do not promote any ZH-CP or external CP167 state from this transport fix.
 
 ## 1. Executive reality
 
