@@ -559,3 +559,70 @@ class LocalPairPanelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TerminalActionOperationMappingTests(unittest.TestCase):
+    def test_terminal_read_only_routes_use_exact_capability_operations(self):
+        cases = (
+            ("file.list", "terminal.file.list", "arcum.workload.fs", "list", "terminal.workload.fs"),
+            ("file.stat", "terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs"),
+            ("file.read", "terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs"),
+            ("system.status", "terminal.system.status", "arcum.workload.sys", "read", "terminal.workload.sys"),
+        )
+        for helper, action, capability, operation, module in cases:
+            with self.subTest(helper=helper):
+                target = {"publisher": "arcum.official", "capability": capability, "module": module,
+                          "operation": "invoke"}
+                payload = json.dumps({"zh_op": helper, "workspace": "/lab/workspace"})
+                self.assertEqual(
+                    PANEL_MODULE.action_operation_for_invocation(
+                        "arcum.terminal.v4", action, target, payload), operation
+                )
+
+    def test_terminal_mutating_and_pty_routes_keep_declared_operations(self):
+        cases = (
+            ("file.write", "terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs"),
+            ("file.mkdir", "terminal.file.mkdir", "arcum.workload.fs", "mkdir", "terminal.workload.fs"),
+            ("file.delete", "terminal.file.delete", "arcum.workload.fs", "delete", "terminal.workload.fs"),
+            ("pty.open", "terminal.shell.exec", "arcum.workload.pty", "exec", "terminal.workload.pty"),
+        )
+        for helper, action, capability, operation, module in cases:
+            with self.subTest(helper=helper):
+                target = {"publisher": "arcum.official", "capability": capability, "module": module}
+                payload = json.dumps({"zh_op": helper, "workspace": "/lab/workspace"})
+                self.assertEqual(
+                    PANEL_MODULE.action_operation_for_invocation(
+                        "arcum.terminal.v4", action, target, payload), operation
+                )
+
+    def test_terminal_route_rejects_mismatched_action_capability_module_and_publisher(self):
+        payload = json.dumps({"zh_op": "file.list", "workspace": "/lab/workspace"})
+        good = {"publisher": "arcum.official", "capability": "arcum.workload.fs",
+                "module": "terminal.workload.fs", "operation": "invoke"}
+        cases = (
+            ("wrong action", "terminal.file.write", good),
+            ("wrong capability", "terminal.file.list", {**good, "capability": "arcum.workload.sys"}),
+            ("wrong module", "terminal.file.list", {**good, "module": "terminal.workload.sys"}),
+            ("wrong publisher", "terminal.file.list", {**good, "publisher": "untrusted.publisher"}),
+        )
+        for name, action, target in cases:
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    PANEL_MODULE.action_operation_for_invocation(
+                        "arcum.terminal.v4", action, target, payload)
+
+    def test_terminal_route_rejects_unknown_or_missing_helper_payload(self):
+        target = {"publisher": "arcum.official", "capability": "arcum.workload.fs",
+                  "module": "terminal.workload.fs"}
+        for payload in ("not-json", "{}", json.dumps({"zh_op": "shell.exec"})):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    PANEL_MODULE.action_operation_for_invocation(
+                        "arcum.terminal.v4", "terminal.file.list", target, payload)
+
+    def test_non_terminal_actions_keep_their_registered_operation(self):
+        target = {"operation": "invoke"}
+        self.assertEqual(
+            PANEL_MODULE.action_operation_for_invocation("other.app", "other.action", target, "{}"),
+            "invoke",
+        )

@@ -11,7 +11,12 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"ZHDUR001";
-const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
+/// Hard bound for one serialized durable frame (including JSON's expansion of
+/// byte vectors). The runtime snapshot contains a binary payload represented
+/// as a JSON number array inside `DurableRecord`, so its on-disk frame can be
+/// roughly 3.3x the inner snapshot size. Keep this bounded, but above the
+/// previous 8 MiB ceiling so normal receipt growth cannot wedge persistence.
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const SNAPSHOT_KEY: &str = "runtime.snapshot";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -143,7 +148,7 @@ impl DurableStore for MemoryDurableStore {
         revision: u64,
         payload: &[u8],
     ) -> Result<DurableRecord, DurableError> {
-        if payload.len() > MAX_PAYLOAD {
+        if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(DurableError::LimitReached);
         }
         if let Some(existing) = self.records.get(key) {
@@ -272,7 +277,7 @@ impl DurableStore for FileDurableStore {
         revision: u64,
         payload: &[u8],
     ) -> Result<DurableRecord, DurableError> {
-        if payload.len() > MAX_PAYLOAD || key.is_empty() || key.len() > 256 {
+        if payload.len() > MAX_PAYLOAD_BYTES || key.is_empty() || key.len() > 256 {
             return Err(DurableError::LimitReached);
         }
         if let Some(existing) = self.records.get(key) {
@@ -370,7 +375,7 @@ fn verify_records(records: &BTreeMap<String, DurableRecord>) -> Result<(), Durab
 }
 
 fn encode_frame(sequence: u64, payload: &[u8]) -> Result<Vec<u8>, DurableError> {
-    if payload.len() > MAX_PAYLOAD {
+    if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(DurableError::LimitReached);
     }
     let mut hasher = Sha256::new();
@@ -413,7 +418,7 @@ fn decode_frame_at(bytes: &[u8]) -> Result<(u64, Vec<u8>, usize), DurableError> 
             .try_into()
             .map_err(|_| DurableError::Tampered)?,
     ) as usize;
-    if len > MAX_PAYLOAD {
+    if len > MAX_PAYLOAD_BYTES {
         return Err(DurableError::LimitReached);
     }
     let end = 24 + len;

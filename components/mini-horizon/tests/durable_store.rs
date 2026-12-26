@@ -1,6 +1,7 @@
 use mini_horizon_v2::durable::{
-    DurableError, DurableStore, FileDurableStore, LocalInsertOnlyWitness, MemoryDurableStore,
-    PublisherBoundWitness, SsdbDurableAdapter, SsdbWitnessPublisher, persist_snapshot,
+    DurableError, DurableStore, FileDurableStore, LocalInsertOnlyWitness, MAX_PAYLOAD_BYTES,
+    MemoryDurableStore, PublisherBoundWitness, SsdbDurableAdapter, SsdbWitnessPublisher,
+    persist_snapshot,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -67,6 +68,41 @@ fn file_store_survives_reopen_and_detects_tamper_and_rollback() {
     assert_eq!(
         FileDurableStore::open(&dir).unwrap_err(),
         DurableError::RolledBack
+    );
+}
+
+#[test]
+fn file_store_checkpoints_and_reopens_payloads_larger_than_legacy_eight_mib() {
+    let dir = temp_dir("large-frame");
+    let payload = vec![0x5a; 9 * 1024 * 1024];
+    assert!(payload.len() > 8 * 1024 * 1024);
+    assert!(payload.len() < MAX_PAYLOAD_BYTES);
+
+    {
+        let mut store = FileDurableStore::open(&dir).unwrap();
+        persist_snapshot(&mut store, 1, &payload).unwrap();
+    }
+
+    {
+        let store = FileDurableStore::open(&dir).unwrap();
+        assert_eq!(
+            store.get("runtime.snapshot").unwrap().unwrap().payload,
+            payload
+        );
+        assert!(store.sequence() >= store.floor());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn memory_store_keeps_the_durable_frame_limit_bounded() {
+    let mut store = MemoryDurableStore::default();
+    let payload = vec![0xa5; 9 * 1024 * 1024];
+    store.put("large-but-bounded", 1, &payload).unwrap();
+    let excessive = vec![0; MAX_PAYLOAD_BYTES + 1];
+    assert_eq!(
+        store.put("over-limit", 1, &excessive).unwrap_err(),
+        DurableError::LimitReached
     );
 }
 

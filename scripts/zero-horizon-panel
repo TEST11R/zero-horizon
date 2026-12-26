@@ -41,6 +41,46 @@ class BackupError(ValueError):
     pass
 
 
+# Terminal V4 action descriptors use the generic registry permission `invoke`;
+# the actual capability grant must receive the operation frozen by the helper
+# route. Never forward the generic descriptor permission as a workload grant.
+_TERMINAL_HELPER_OPERATIONS = {
+    "file.list": ("terminal.file.list", "arcum.workload.fs", "list", "terminal.workload.fs"),
+    "file.stat": ("terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs"),
+    "file.read": ("terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs"),
+    "file.write": ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs"),
+    "file.replace": ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs"),
+    "file.move": ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs"),
+    "file.mkdir": ("terminal.file.mkdir", "arcum.workload.fs", "mkdir", "terminal.workload.fs"),
+    "file.delete": ("terminal.file.delete", "arcum.workload.fs", "delete", "terminal.workload.fs"),
+    "system.status": ("terminal.system.status", "arcum.workload.sys", "read", "terminal.workload.sys"),
+    "pty.open": ("terminal.shell.exec", "arcum.workload.pty", "exec", "terminal.workload.pty"),
+}
+
+
+def action_operation_for_invocation(app, action, target, input_text):
+    """Resolve the exact capability operation without widening a client grant."""
+    if app != "arcum.terminal.v4":
+        return target.get("operation") or "invoke"
+    if target.get("publisher") != "arcum.official":
+        raise ValueError("Terminal V4 publisher mismatch")
+    try:
+        payload = json.loads(input_text)
+    except (TypeError, ValueError):
+        raise ValueError("Terminal V4 helper input must be JSON")
+    if not isinstance(payload, dict) or not isinstance(payload.get("zh_op"), str):
+        raise ValueError("Terminal V4 helper operation is required")
+    route = _TERMINAL_HELPER_OPERATIONS.get(payload["zh_op"])
+    if route is None:
+        raise ValueError("Terminal V4 helper operation is not registered")
+    expected_action, expected_capability, operation, expected_module = route
+    if (action != expected_action
+            or target.get("capability") != expected_capability
+            or target.get("module") != expected_module):
+        raise ValueError("Terminal V4 action/capability/module does not match helper operation")
+    return operation
+
+
 def _backup_password(passphrase):
     if not isinstance(passphrase, str):
         raise BackupError("enter a backup passphrase of at least 16 characters")
@@ -1583,8 +1623,12 @@ class ArchPanel(Panel):
             c = ZhipClient(self.ipc_path(), seed, target.get("tenant") or self.tenant, app,
                            target.get("publisher") or "")
             key = int(time.time() * 1000000)
+            try:
+                operation = action_operation_for_invocation(app, action, target, inp)
+            except ValueError as error:
+                return 403, {"ok": False, "error": str(error)}
             r = c.call("invoke", action=action, capability=target.get("capability") or "",
-                       operation=target.get("operation") or "invoke", module=target.get("module") or "",
+                       operation=operation, module=target.get("module") or "",
                        idempotency_key=key, input=inp)
         except (IpcError, OSError, RuntimeError) as e:
             return 502, {"ok": False, "error": "IPC invoke failed: %s" % e}

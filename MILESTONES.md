@@ -2,10 +2,10 @@
 
 **Project:** Zero Horizon — unified Zero Security Core + Horizon Execution Core, with Host OS and Zero OS modes
 **Tracker revision:** ZH-MILESTONES-001
-**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T078, 2026-12-26)
+**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T081, 2026-12-26)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last planning review:** 2026-12-26 (ZH-T078 adds 3/3 x86_64 21C network-kernel QEMU TCG boots; combined Zeromium+BPF LSM CP167/Guardian matrices 21/21 on both x86_64 and AArch64; procfs owner/non-owner policy E2E on both; and records missing zcored measured identity, tracefs/debugfs hardening and hardware/review gates; CP and ZH-CP namespaces remain distinct)
+**Last planning review:** 2026-12-26 (ZH-T081 fixes bounded durable receipt frame headroom; full Mini Horizon release suite 229 passed / 0 failed / 1 intentionally ignored and strict Clippy pass; Terminal operation mapping tests 20/20; live Host OS status/list/read, traversal rejection and PTY backend lifecycle verified. Browser UI, File Manager mutation grants, signed Zero-native receipts and positive T080 D4 boot remain open; CP and ZH-CP namespaces remain distinct)
 
 This is the top-level milestone tracker for the unified `zero-horizon` workspace. Zero Horizon has one shared application/execution ecosystem with two responsibilities: Zero Security Core and Horizon Execution Core. It is planned to support Host OS mode (without Zero OS) and Zero OS mode (with Zero OS). The component-level `components/mini-horizon/ROADMAP.md` remains a detailed source roadmap, not a separate product plan.
 
@@ -73,7 +73,7 @@ A milestone may be closed only with a checkpoint that records commit SHA, source
 | ZH-022 | Action Registry | **PARTIAL — durable local persistence exists; canonical Auth governance remains open** | Action descriptors, CAS revisions and lifecycle survive local crash-safe restart. Registry membership is not authorization. Canonical Auth remains open. |
 | ZH-023 | Work Module Registry and package lifecycle | **PARTIAL — durable custody, signed verification and isolated execution exist** | Signed package verification quarantines invalid modules. Isolated subprocess execution, health, upgrade and rollback work without rebuilding core. Canonical durable SSDB custody remains open. |
 | ZH-024 | App Template action/module scaffolding and SDK | **PARTIAL — generated Rust/Python apps include authenticated UDS clients** | Generated apps preserve stable identity and do not self-publish, self-enable or self-authorize. Production Auth enrollment remains open. |
-| ZH-025 | End-to-end action-to-workload execution | **PARTIAL — Host OS runtime plus local CP167 Zero-native harness path exist** | App action → Work Module → grant re-check → Zero Workload is proven in Host OS mode, including restart and revocation. The same Mini Horizon path now reaches Zero Workload `ZeroNative` over the CP167 Unix protocol when a valid local harness receipt is present, and fails closed with zero Host OS fallback on missing broker, expired lease or revoked grant. Live Zero OS kernel `APP_SPAWN` on the 21C OS image is not yet qualified. |
+| ZH-025 | End-to-end action-to-workload execution | **PARTIAL — Host OS live actions now produce durable receipts; Zero-native live APP_SPAWN remains open** | ZH-T081 fixed durable receipt persistence headroom and exact Terminal helper operation grants. Live Host OS system.status, file.list, file.read and PTY backend paths produce durable task receipts; traversal negative and PTY detach/reopen checks pass. This is Host OS evidence, not signed Zero-native receipts or browser xterm E2E. The same Mini Horizon path reaches Zero Workload `ZeroNative` over the CP167 Unix protocol only with the test harness; live 21C kernel `APP_SPAWN` remains unqualified. |
 
 
 ## CP-050–CP-066 focused engineering batch
