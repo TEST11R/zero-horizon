@@ -270,3 +270,6 @@ ZH-T083 adds a second crash boundary to local restore qualification: recovery it
 
 
 ZH-T084 adds strict same-origin evidence fallback to the Terminal V4 Administration login and sign-out CSRF gate. It accepts a single exact Origin or constrained browser Fetch Metadata/Referer proof, rejects duplicate/non-text/mismatched/cross-site evidence, and sets a same-origin Referrer-Policy for the Admin UI. Unit + crate tests pass (68/0/2 ignored); non-strict Clippy has no Admin-file warning. Signed-in Admin browser E2E and production deployment remain open; no operator token was provisioned and no service was restarted. See `checkpoints/ZH-T084-2026-12-27.md`.
+
+
+ZH-T085 (2026-12-27) requalified the published fail-closed CP167 activation guard with full Mini Horizon CI: 269 Rust passed / 0 failed / 1 ignored across 47 harnesses, formatting, strict Clippy, builds and Python groups all pass. Raw CP167 socket reachability does not activate Zero-native and forced Zero OS fails closed; plaintext APP_* remains a test harness. This is not a real authenticated owner proxy, signed D4 boot, live APP_SPAWN receipt or hardware qualification. See `checkpoints/ZH-T085-2026-12-27.md`.

@@ -1158,3 +1158,11 @@ ZH-T078 final software validation (2026-12-26 IST)
 - `cargo test --locked --offline --workspace`: **180 passed / 0 failed / 5 ignored across 27 harnesses**.
 - Non-strict `cargo clippy --locked --offline -p arcum-control --all-targets --all-features`: exit 0; no warning in changed `native_admin.rs`; existing warnings remain in domain/store/other control code. Strict `-D warnings` remains red on 11 pre-existing `arcum-domain` warnings.
 - T084 does not deploy/restart the live Admin service or close browser E2E. Owner must use their own short-lived Admin token inside the browser. Evidence receipt: `/data/zeromium-build/live-apps-grok/ZH-051-053-EXECUTION-EVIDENCE-20261226/T084-ADMIN-ORIGIN-VERIFICATION.RECEIPT.txt`.
+
+
+## ZH-T085 — published CP167 activation boundary requalification (2026-12-27 IST)
+
+- Full `sh components/mini-horizon/ci/check.sh` on published feature-branch source: PASS, exit 0 under Rust/Cargo 1.85.0, non-root `sentinelx`. Format and strict Clippy pass; 269 Rust passed / 0 failed / 1 ignored across 47 harnesses; debug/release builds pass; Python groups 12/12, 8/8, 2/2 and 29/29 all OK.
+- Specific fail-closed tests pass: raw live CP167 listener does not activate Zero-native; runtime stays Host OS without connecting; forced Zero OS fails closed; plaintext test transport rejects non-harness paths. Contract test success via `Cp167Harness` is not signed production evidence.
+- Evidence receipt: `/data/zeromium-build/live-apps-grok/ZH-051-053-EXECUTION-EVIDENCE-20261226/T085-CP167-FAIL-CLOSED-REQUALIFICATION.RECEIPT.txt`.
+- No live service, runtime, image, data, key, grant or firewall was changed. ZH-053.03 and ZH-051.09 remain NOT VERIFIED.
