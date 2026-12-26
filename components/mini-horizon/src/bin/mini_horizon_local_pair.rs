@@ -355,7 +355,7 @@ fn run() -> Result<(), String> {
             request.expires_unix_ms = now_unix_ms()?.saturating_add(INVITATION_TTL_MS);
             let invitation = call(&mut client, request)?;
             write_invitation(Path::new(&output), &invitation)?;
-            println!("signed invitation written to {}", output);
+            println!("signed invitation written to {output}");
         }
         "pin-master" | "replace-master-pin" => {
             let group_id = args.next().ok_or_else(|| "missing group id".to_owned())?;
@@ -366,7 +366,7 @@ fn run() -> Result<(), String> {
                 return Err("unexpected arguments".into());
             }
             pin_master(&group_id, &key, command == "replace-master-pin")?;
-            println!("pinned master key for group '{}'", group_id);
+            println!("pinned master key for group '{group_id}'");
         }
         "list-pins" if args.next().is_none() => {
             let store = read_trust_store()?;
@@ -379,10 +379,10 @@ fn run() -> Result<(), String> {
             }
             let mut store = read_trust_store()?;
             if store.remove(&group_id).is_none() {
-                return Err(format!("no master key is pinned for group '{}'", group_id));
+                return Err(format!("no master key is pinned for group '{group_id}'"));
             }
             write_trust_store(&store)?;
-            println!("removed pinned master key for group '{}'", group_id);
+            println!("removed pinned master key for group '{group_id}'");
         }
         "apply-pinned" => {
             let invitation_path = args

@@ -84,13 +84,14 @@ impl WorkloadOrchestrator {
         }
     }
 
-    pub fn zero_native_cp167(
+    /// Test-only adapter for the local CP167 harness; never use for production.
+    pub fn zero_native_cp167_test_harness(
         policy_generation: u64,
         socket: impl AsRef<Path>,
         manifest_index: u32,
         lease_expires_unix_ms: u64,
     ) -> Result<Self, WorkloadError> {
-        let authority = Cp167UnixAuthority::connect(
+        let authority = Cp167UnixAuthority::connect_test_harness(
             socket,
             manifest_index,
             policy_generation,
@@ -99,7 +100,7 @@ impl WorkloadOrchestrator {
         Ok(Self {
             runtime: WorkloadRuntime::zero_native(
                 policy_generation,
-                BoundZeroAuthority::cp167(authority),
+                BoundZeroAuthority::cp167_test_harness(authority),
             ),
             apps: BTreeMap::new(),
             next_reservation: 1,

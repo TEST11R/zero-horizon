@@ -1,15 +1,15 @@
 //! Zero OS startup auto-detection and activation state.
 //!
-//! `Auto` starts in Zero-native mode only when a live CP167 broker Unix
-//! socket is reachable. Otherwise it starts in Host OS mode and reports
-//! `HostManagedNotFullyActivated`. A forced `zero-os` request fails closed
-//! when the broker is missing; it never falls back to Host OS mode.
+//! A raw CP167 Unix socket is not an authenticated owner channel. Until a
+//! mutually authenticated owner-side proxy is implemented and qualified,
+//! socket reachability alone never activates Zero-native mode. `Auto` stays
+//! on Host OS, while a forced `zero-os` request fails closed.
 
 use crate::contract::OperatingMode;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Default CP167 broker `APP_*` Unix socket used when nothing overrides it.
+/// Default legacy CP167 socket path; reachability is not activation evidence.
 pub const DEFAULT_CP167_SOCKET: &str = "/run/zero-core/supervisor.sock";
 /// Environment variable that overrides the default CP167 broker socket path.
 pub const CP167_SOCKET_ENV: &str = "ZERO_HORIZON_CP167_SOCKET";
@@ -51,8 +51,8 @@ impl RequestedMode {
 /// A reachable CP167 socket is not live Zero OS kernel qualification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActivationState {
-    /// CP167 broker socket accepted a connection and the runtime bound Zero-native mode.
-    /// This is not a claim that Zero OS kernel boot or measured admission is qualified.
+    /// Reserved for a future mutually authenticated owner-proxy connection.
+    /// Raw CP167 socket reachability never produces this state.
     ZeroNativeBrokerReachable,
     /// Running on the Host OS backend. Zero protections are NOT claimed.
     HostManagedNotFullyActivated,
@@ -71,7 +71,7 @@ impl ActivationState {
     pub fn banner(self) -> &'static str {
         match self {
             Self::ZeroNativeBrokerReachable => {
-                "ZERO-NATIVE MODE (CP167 broker socket reachable; live Zero OS kernel boot not claimed)"
+                "ZERO-NATIVE MODE (authenticated owner proxy verified; live Zero OS kernel boot not claimed)"
             }
             Self::HostManagedNotFullyActivated => {
                 "HOST OS MODE (Zero OS not found - NOT fully Zero-activated)"
@@ -80,7 +80,7 @@ impl ActivationState {
     }
 }
 
-/// Result of probing for a live Zero OS CP167 broker socket.
+/// Result of inspecting the configured endpoint; a raw socket is never trusted as proof of Zero OS activation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ZeroOsDetection {
     pub socket: PathBuf,
@@ -102,7 +102,7 @@ impl ActivationDecision {
     pub fn message(&self) -> String {
         match self.state {
             ActivationState::ZeroNativeBrokerReachable => format!(
-                "ZERO-NATIVE MODE (CP167 broker socket reachable at {}; live Zero OS kernel boot not claimed)",
+                "ZERO-NATIVE MODE (authenticated Zero Core owner proxy verified for {}; live Zero OS kernel boot not claimed)",
                 self.detection.socket.display()
             ),
             ActivationState::HostManagedNotFullyActivated => {
@@ -160,14 +160,15 @@ pub fn resolve_cp167_socket(socket_override: Option<&Path>) -> PathBuf {
     }
 }
 
-/// Probe for a live Zero OS CP167 broker. Detected only when the path is a
-/// Unix socket that accepts a connection right now.
+/// Inspect the configured endpoint without treating raw socket reachability as
+/// authenticated Zero OS activation. No connection is opened: the plaintext
+/// APP_* transport is test-only until an owner-side proxy is qualified.
 pub fn detect_zero_os(socket_override: Option<&Path>) -> ZeroOsDetection {
     let socket = resolve_cp167_socket(socket_override);
-    let (detected, reason) = probe_socket(&socket);
+    let (_, reason) = probe_socket(&socket);
     ZeroOsDetection {
         socket,
-        detected,
+        detected: false,
         reason,
     }
 }
@@ -175,16 +176,14 @@ pub fn detect_zero_os(socket_override: Option<&Path>) -> ZeroOsDetection {
 #[cfg(unix)]
 fn probe_socket(socket: &Path) -> (bool, String) {
     use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixStream;
     let display = socket.display();
     match std::fs::metadata(socket) {
-        Ok(meta) if meta.file_type().is_socket() => match UnixStream::connect(socket) {
-            Ok(_stream) => (true, format!("Zero OS CP167 broker reachable at {display}")),
-            Err(error) => (
-                false,
-                format!("CP167 socket {display} exists but is not reachable: {error}"),
+        Ok(meta) if meta.file_type().is_socket() => (
+            false,
+            format!(
+                "CP167 socket {display} exists, but it is not an authenticated owner proxy; plaintext APP_* transport is test-only"
             ),
-        },
+        ),
         Ok(_) => (false, format!("{display} exists but is not a Unix socket")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             (false, format!("CP167 broker socket {display} not found"))
@@ -286,21 +285,25 @@ mod tests {
     }
 
     #[test]
-    fn auto_with_live_cp167_socket_binds_zero_native_without_kernel_claim() {
+    fn raw_live_cp167_socket_does_not_activate_zero_native() {
         let dir = temp_dir("live");
         let socket = dir.join("supervisor.sock");
         let _listener = UnixListener::bind(&socket).unwrap();
         let decision = select_activation(RequestedMode::Auto, Some(&socket)).unwrap();
-        assert_eq!(decision.mode, OperatingMode::ZeroNative);
-        assert_eq!(decision.state, ActivationState::ZeroNativeBrokerReachable);
-        assert!(decision.detection.detected);
+        assert_eq!(decision.mode, OperatingMode::HostOs);
+        assert_eq!(
+            decision.state,
+            ActivationState::HostManagedNotFullyActivated
+        );
+        assert!(!decision.detection.detected);
         assert!(
             decision
-                .message()
-                .contains("live Zero OS kernel boot not claimed")
+                .detection
+                .reason
+                .contains("not an authenticated owner proxy")
         );
-        let forced = select_activation(RequestedMode::ZeroOs, Some(&socket)).unwrap();
-        assert_eq!(forced.state, ActivationState::ZeroNativeBrokerReachable);
+        assert!(decision.message().contains("NOT fully Zero-activated"));
+        assert!(select_activation(RequestedMode::ZeroOs, Some(&socket)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

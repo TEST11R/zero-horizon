@@ -335,7 +335,15 @@ fn fingerprint(
     ReceiptFingerprint(hasher.finalize().into())
 }
 
-/// Unix-socket client for the CP167 broker `APP_*` command protocol.
+/// Plaintext Unix-socket client for the CP167 APP_* line protocol.
+///
+/// SECURITY BOUNDARY: this is a test/contract transport for Cp167Harness
+/// and compatible test brokers only. It does NOT implement the production
+/// Zero Core owner/broker Ed25519 + X25519 handshake or AEAD channel and
+/// MUST NOT be pointed at the production broker socket. Production use
+/// requires a separate trusted owner-side proxy; owner keys never belong
+/// in Mini Horizon or this crate. Until that proxy is qualified, activation
+/// must remain fail-closed.
 #[derive(Debug)]
 pub struct Cp167UnixAuthority {
     socket_path: PathBuf,
@@ -348,7 +356,9 @@ pub struct Cp167UnixAuthority {
 }
 
 impl Cp167UnixAuthority {
-    pub fn connect(
+    /// Connect only to a local disposable Cp167Harness endpoint. This is not
+    /// a production owner-channel constructor.
+    pub fn connect_test_harness(
         socket_path: impl AsRef<Path>,
         manifest_index: u32,
         policy_generation: u64,
@@ -357,6 +367,22 @@ impl Cp167UnixAuthority {
         let socket_path = socket_path.as_ref().to_path_buf();
         if !socket_path.exists() {
             return Err(WorkloadError::ZeroNotReady);
+        }
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .map_err(|_| WorkloadError::ZeroNotReady)?;
+        let parent = socket_path
+            .parent()
+            .and_then(|path| path.canonicalize().ok())
+            .ok_or(WorkloadError::PolicyDenied)?;
+        let relative = parent
+            .strip_prefix(&temp)
+            .map_err(|_| WorkloadError::PolicyDenied)?;
+        if !relative
+            .components()
+            .any(|component| component.as_os_str().to_string_lossy().contains("cp167"))
+        {
+            return Err(WorkloadError::PolicyDenied);
         }
         UnixStream::connect(&socket_path).map_err(|_| WorkloadError::ZeroNotReady)?;
         Ok(Self {
@@ -497,7 +523,7 @@ impl BoundZeroAuthority {
         Self::FailClosed(crate::zero_native::FailClosedZeroNative)
     }
 
-    pub fn cp167(authority: Cp167UnixAuthority) -> Self {
+    pub fn cp167_test_harness(authority: Cp167UnixAuthority) -> Self {
         Self::Cp167(authority)
     }
 }

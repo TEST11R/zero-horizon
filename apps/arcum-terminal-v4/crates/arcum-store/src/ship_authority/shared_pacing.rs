@@ -8,7 +8,7 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
-    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -214,6 +214,7 @@ pub(super) fn admit(path: &Path) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn private_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("arcum-pace-{}", uuid::Uuid::new_v4()));

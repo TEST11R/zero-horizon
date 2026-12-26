@@ -16,9 +16,15 @@ fn lease() -> u64 {
 }
 
 fn prepare_zero(dir: &std::path::Path, socket: &std::path::Path) -> HostRuntime {
-    let mut runtime =
-        HostRuntime::create_zero_native_cp167(dir, worker_path(), AUTH_SEED, socket, 1, lease())
-            .unwrap();
+    let mut runtime = HostRuntime::create_zero_native_cp167_test_harness(
+        dir,
+        worker_path(),
+        AUTH_SEED,
+        socket,
+        1,
+        lease(),
+    )
+    .unwrap();
     enroll_app(&mut runtime, "app.terminal", TERMINAL_SEED);
     let tenant = TenantId::new(TENANT).unwrap();
     runtime
@@ -138,7 +144,7 @@ fn mini_horizon_zero_native_fail_closed_on_missing_broker_and_never_falls_back()
 fn mini_horizon_zero_native_denies_revoked_generation_and_expired_lease() {
     let dir = temp_dir("mh-cp167-deny");
     let harness = Cp167Harness::start(&dir.join("zero"), false).unwrap();
-    let expired = HostRuntime::create_zero_native_cp167(
+    let expired = HostRuntime::create_zero_native_cp167_test_harness(
         dir.join("expired"),
         worker_path(),
         AUTH_SEED,

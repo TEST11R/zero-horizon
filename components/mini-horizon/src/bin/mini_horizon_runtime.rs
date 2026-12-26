@@ -297,21 +297,6 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
-/// Local adapter lease. This is not a Zero OS kernel lease.
-/// Override with `ZERO_HORIZON_LEASE_MS` (milliseconds from now). Default 5 minutes.
-fn adapter_lease_expires_unix_ms() -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let ttl = env::var("ZERO_HORIZON_LEASE_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(5 * 60 * 1000);
-    now.saturating_add(ttl)
-}
-
 fn main() -> ExitCode {
     let options = match parse_options() {
         Ok(options) => options,
@@ -367,15 +352,9 @@ fn main() -> ExitCode {
             HostRuntime::create(&options.data, &options.worker, seed, OperatingMode::HostOs)
         }
         OperatingMode::ZeroNative => {
-            let lease = adapter_lease_expires_unix_ms();
-            HostRuntime::create_zero_native_cp167(
-                &options.data,
-                &options.worker,
-                seed,
-                &decision.detection.socket,
-                1,
-                lease,
-            )
+            return fail(
+                "Zero-native startup is disabled: the authenticated owner-side CP167 proxy is not implemented; the plaintext harness transport is test-only",
+            );
         }
     };
     let mut runtime = match runtime {

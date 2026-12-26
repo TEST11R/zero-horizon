@@ -85,7 +85,8 @@ fn broker_command_grammar_matches_cp167() {
 fn cp167_unix_spawn_query_stop_and_retryable_cleanup() {
     let dir = temp_dir("wire");
     let harness = Cp167Harness::start(&dir, true).unwrap();
-    let authority = Cp167UnixAuthority::connect(&harness.broker_socket, 1, 1, lease()).unwrap();
+    let authority =
+        Cp167UnixAuthority::connect_test_harness(&harness.broker_socket, 1, 1, lease()).unwrap();
     let mut runtime = WorkloadRuntime::zero_native(1, authority);
     let spawned = runtime.spawn(zero_spawn("app.one")).expect("APP_SPAWN");
     assert_eq!(spawned.admission.mode, OperatingMode::ZeroNative);
@@ -126,7 +127,7 @@ fn missing_broker_invalid_receipt_expired_lease_and_revocation_fail_closed() {
     let missing = std::env::temp_dir().join("zw-cp167-missing.sock");
     let _ = std::fs::remove_file(&missing);
     assert_eq!(
-        Cp167UnixAuthority::connect(&missing, 1, 1, lease()).unwrap_err(),
+        Cp167UnixAuthority::connect_test_harness(&missing, 1, 1, lease()).unwrap_err(),
         WorkloadError::ZeroNotReady
     );
 
@@ -135,7 +136,7 @@ fn missing_broker_invalid_receipt_expired_lease_and_revocation_fail_closed() {
 
     let mut runtime = WorkloadRuntime::zero_native(
         1,
-        Cp167UnixAuthority::connect(&harness.broker_socket, 0, 1, lease()).unwrap(),
+        Cp167UnixAuthority::connect_test_harness(&harness.broker_socket, 0, 1, lease()).unwrap(),
     );
     assert_eq!(
         runtime.spawn(zero_spawn("app.one")).unwrap_err(),
@@ -144,7 +145,7 @@ fn missing_broker_invalid_receipt_expired_lease_and_revocation_fail_closed() {
 
     let mut expired = WorkloadRuntime::zero_native(
         1,
-        Cp167UnixAuthority::connect(&harness.broker_socket, 1, 1, 1).unwrap(),
+        Cp167UnixAuthority::connect_test_harness(&harness.broker_socket, 1, 1, 1).unwrap(),
     );
     assert_eq!(
         expired.spawn(zero_spawn("app.one")).unwrap_err(),
@@ -153,7 +154,7 @@ fn missing_broker_invalid_receipt_expired_lease_and_revocation_fail_closed() {
 
     let mut revoked = WorkloadRuntime::zero_native(
         1,
-        Cp167UnixAuthority::connect(&harness.broker_socket, 1, 1, lease()).unwrap(),
+        Cp167UnixAuthority::connect_test_harness(&harness.broker_socket, 1, 1, lease()).unwrap(),
     );
     revoked.revoke_generation();
     let mut request = zero_spawn("app.one");
@@ -165,7 +166,7 @@ fn missing_broker_invalid_receipt_expired_lease_and_revocation_fail_closed() {
 
     let mut host_on_zero = WorkloadRuntime::zero_native(
         1,
-        Cp167UnixAuthority::connect(&harness.broker_socket, 1, 1, lease()).unwrap(),
+        Cp167UnixAuthority::connect_test_harness(&harness.broker_socket, 1, 1, lease()).unwrap(),
     );
     let mut host = zero_spawn("app.one");
     host.mode = OperatingMode::HostOs;
@@ -174,6 +175,27 @@ fn missing_broker_invalid_receipt_expired_lease_and_revocation_fail_closed() {
         host_on_zero.spawn(host).unwrap_err(),
         WorkloadError::SilentDowngradeRejected
     );
+}
+
+#[test]
+fn plaintext_cp167_test_transport_refuses_non_harness_socket_paths() {
+    let dir = std::env::temp_dir().join(format!(
+        "zw-production-socket-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("supervisor.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert_eq!(
+        Cp167UnixAuthority::connect_test_harness(&socket, 1, 1, lease()).unwrap_err(),
+        WorkloadError::PolicyDenied
+    );
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

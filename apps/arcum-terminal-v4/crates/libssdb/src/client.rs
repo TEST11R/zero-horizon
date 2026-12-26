@@ -239,7 +239,6 @@ struct TableFile {
 
 #[derive(Clone)]
 pub struct Session {
-    connection: PathBuf,
     endpoint: Endpoint,
     data_dir: PathBuf,
     bound: Option<String>,
@@ -254,7 +253,6 @@ impl Session {
         let conn: ConnectionFile = serde_json::from_str(&raw).map_err(|_| Error::Contract)?;
         fs::create_dir_all(conn.data_dir.join("tables"))?;
         Ok(Self {
-            connection,
             endpoint,
             data_dir: conn.data_dir,
             bound: None,
@@ -323,11 +321,15 @@ impl Session {
         Ok(())
     }
 
-    fn with_table<T>(&self, f: impl FnOnce(&mut TableFile) -> Result<T, Error>) -> Result<T, Error> {
+    fn with_table<T>(
+        &self,
+        f: impl FnOnce(&mut TableFile) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let lock_path = self.data_dir.join("engine.lock");
         let lock_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)?;
@@ -385,7 +387,11 @@ impl Session {
             if stored.version != version {
                 return Err(Error::Rejected);
             }
-            stored.values = values.iter().copied().map(ScalarRef::to_owned_scalar).collect();
+            stored.values = values
+                .iter()
+                .copied()
+                .map(ScalarRef::to_owned_scalar)
+                .collect();
             stored.version = stored.version.saturating_add(1);
             Ok(Outcome::Committed(stored.version))
         })
@@ -569,7 +575,12 @@ impl Session {
 fn project(values: &[Scalar], columns: &[u8]) -> Vec<Scalar> {
     columns
         .iter()
-        .map(|column| values.get(*column as usize).cloned().unwrap_or(Scalar::Null))
+        .map(|column| {
+            values
+                .get(*column as usize)
+                .cloned()
+                .unwrap_or(Scalar::Null)
+        })
         .collect()
 }
 

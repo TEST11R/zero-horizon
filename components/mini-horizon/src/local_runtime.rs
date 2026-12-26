@@ -338,14 +338,14 @@ impl<'trust> LocalRuntime<'trust> {
         self.workloads = WorkloadOrchestrator::zero_native_unready(1);
     }
 
-    /// Bind the CP167 broker `APP_*` Unix socket. Missing sockets fail closed.
-    pub fn use_zero_native_cp167(
+    /// Bind a local Cp167Harness socket for integration tests only.
+    pub fn use_zero_native_cp167_test_harness(
         &mut self,
         socket: impl AsRef<std::path::Path>,
         manifest_index: u32,
         lease_expires_unix_ms: u64,
     ) -> Result<(), crate::workload::OrchestrationError> {
-        self.workloads = WorkloadOrchestrator::zero_native_cp167(
+        self.workloads = WorkloadOrchestrator::zero_native_cp167_test_harness(
             1,
             socket,
             manifest_index,
@@ -1671,34 +1671,4 @@ impl LocalClient<'_, '_, '_> {
 
     pub fn snapshot_for_resource(
         &mut self,
-        resource: &ResourceScope,
-        ticket: &Ticket,
-    ) -> Result<TaskSnapshot, TaskError> {
-        self.with_queue_for(Some(resource), |queue, access| {
-            queue.snapshot(access, ticket)
-        })
-    }
-
-    pub fn progress_since_for_resource(
-        &mut self,
-        resource: &ResourceScope,
-        ticket: &Ticket,
-        after_revision: u64,
-    ) -> Result<TaskProgress, TaskError> {
-        self.with_queue_for(Some(resource), |queue, access| {
-            queue.progress_since(access, ticket, after_revision)
-        })
-    }
-
-    pub fn cancel_for_resource(
-        &mut self,
-        resource: &ResourceScope,
-        ticket: &Ticket,
-    ) -> Result<(), TaskError> {
-        self.with_queue_for(Some(resource), |queue, access| queue.cancel(access, ticket))
-    }
-
-    pub fn cancel(&mut self, ticket: &Ticket) -> Result<(), TaskError> {
-        self.with_queue(|queue, access| queue.cancel(access, ticket))
-    }
-}
+        resou

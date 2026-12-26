@@ -96,7 +96,7 @@ fn default_mode_is_auto_and_reports_host_os_without_zero() {
 }
 
 #[test]
-fn auto_with_live_cp167_socket_binds_zero_native_without_kernel_claim() {
+fn auto_with_live_raw_cp167_socket_stays_host_os_and_does_not_connect() {
     let dir = temp_dir("auto-zero");
     let socket = dir.join("supervisor.sock");
     let _listener = UnixListener::bind(&socket).unwrap();
@@ -106,24 +106,12 @@ fn auto_with_live_cp167_socket_binds_zero_native_without_kernel_claim() {
     );
     let status = wait_for_status(&dir);
     stop(child);
-    assert!(status.contains("\"mode\": \"zero-os\""), "{status}");
-    assert!(
-        status.contains("\"activation_state\": \"zero_native_broker_reachable\""),
-        "{status}"
-    );
-    assert!(status.contains("\"zero_os_detected\": true"), "{status}");
-    assert!(
-        status.contains("\"fully_zero_activated\": false"),
-        "{status}"
-    );
-    assert!(
-        status.contains("\"live_zero_os_kernel_qualified\": false"),
-        "{status}"
-    );
-    assert!(
-        status.contains("live Zero OS kernel boot not claimed"),
-        "{status}"
-    );
+    assert!(status.contains("\"mode\": \"host-os\""), "{status}");
+    assert!(status.contains("\"activation_state\": \"host_managed_not_fully_activated\""), "{status}");
+    assert!(status.contains("\"zero_os_detected\": false"), "{status}");
+    assert!(status.contains("\"fully_zero_activated\": false"), "{status}");
+    assert!(status.contains("\"live_zero_os_kernel_qualified\": false"), "{status}");
+    assert!(status.contains("not an authenticated owner proxy"), "{status}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

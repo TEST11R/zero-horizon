@@ -106,6 +106,12 @@ fn template_app_install_persists_across_restart_and_serves_over_stdio_mcp() {
 
     let mut server = start_server_with_seed(&data_dir, &socket, &seed_file);
     wait_for_socket(&socket);
+    let status_path = data_dir.join("status.json");
+    let status_deadline = Instant::now() + Duration::from_secs(5);
+    while !status_path.is_file() && Instant::now() < status_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(status_path.is_file(), "runtime did not publish status.json");
 
     // The runtime is fully usable with Arcum absent: the local topology is
     // standalone, the Arcum menu is hidden, and no global authority exists.
