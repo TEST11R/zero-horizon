@@ -1140,3 +1140,11 @@ ZH-T078 final software validation (2026-12-26 IST)
 - Runtime regression: `runtime_startup_fails_closed_while_a_restore_transaction_is_marked_active`; Mini Horizon full Rust 1.85 offline release all-target/all-feature test suite passed under non-root `sentinelx`. `cargo fmt --all -- --check` PASS. Strict Clippy + `ci/check.sh` result is recorded in ZH-T082 after this run.
 - Crash tests kill a child after prior data-directory rename, after replacement directory install, and after config replacement; restart recovery restores exact prior state. No live data, panel/runtime service, or production bundle was changed.
 - Limitations: process-kill only; no physical power-loss, storage/controller, provider snapshot, off-host restore or independent crypto audit.
+
+
+## ZH-T083 — recovery-phase crash resumption and commit finalization (2026-12-27 IST)
+
+- `python3 -m py_compile scripts/zero-horizon-panel integration/test_local_pair_panel.py`: PASS.
+- `python3 -m unittest integration.test_local_pair_panel`: **24/24 PASS**. New tests cover SIGKILL during rollback and a second successful recovery pass, committed-journal crash/finalization without rollback, and fail-closed rejection of a mismatched journal binding without mutation.
+- Broader `python3 -m unittest discover -s integration -v` and `sh components/mini-horizon/ci/check.sh` are rerun in the same verification job; append exact totals and status after completion.
+- No live services, installed binaries, live data or production backup/restore were changed. Process-kill only; physical power-loss/provider snapshot/off-host and cryptographic review remain open.

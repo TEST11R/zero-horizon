@@ -462,6 +462,157 @@ class LocalPairPanelTests(unittest.TestCase):
                 self.assertFalse((data_dir / ".restore-in-progress").exists())
                 self.assertFalse(any(name.startswith(".restore-txn-") for name in os.listdir(backups_dir)))
 
+    def test_restore_recovery_itself_can_be_killed_and_resumed(self):
+        if not hasattr(os, "fork"):
+            self.skipTest("process-kill recovery requires POSIX fork")
+        root = self.root / "recovery-kill-resume"
+        data_dir = root / "data"
+        backups_dir = data_dir / "backups"
+        config_path = root / "etc" / "zero-horizon.conf"
+        args = SimpleNamespace(config=str(config_path), token_file=None,
+                               cert=None, key=None, bind="127.0.0.1")
+        panel = PANEL_MODULE.ArchPanel(args)
+        panel.data_dir = str(data_dir)
+        panel.backups_dir = str(backups_dir)
+        panel.apps_dir = str(data_dir / "apps")
+        panel.config_path = str(config_path)
+        panel.run_dir = str(root / "run")
+        data_dir.mkdir(mode=0o700, parents=True)
+        backups_dir.mkdir(mode=0o700)
+        config_path.parent.mkdir(mode=0o700, parents=True)
+        (data_dir / "runtime.seed").write_bytes(b"backup-seed")
+        (data_dir / "durable").mkdir(mode=0o700)
+        (data_dir / "durable" / "snapshot").write_bytes(b"backup-snapshot")
+        config_path.write_text("BACKUP_CONFIG=1\n", encoding="utf-8")
+        backup = panel.create_backup("recovery restart crash fixture passphrase")
+
+        (data_dir / "runtime.seed").write_bytes(b"live-seed")
+        (data_dir / "durable" / "snapshot").write_bytes(b"live-snapshot")
+        (data_dir / "live-only.txt").write_text("preserve-live", encoding="utf-8")
+        config_path.write_text("LIVE_CONFIG=1\n", encoding="utf-8")
+
+        # First kill the restore after it has installed replacement data.
+        child = os.fork()
+        if child == 0:
+            real_replace = PANEL_MODULE.os.replace
+            def kill_after_new_durable(source, destination):
+                result = real_replace(source, destination)
+                if os.fspath(destination) == str(data_dir / "durable"):
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return result
+            PANEL_MODULE.os.replace = kill_after_new_durable
+            panel.restore_backup(backup["file"], "recovery restart crash fixture passphrase")
+            os._exit(97)
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFSIGNALED(status))
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        self.assertTrue((data_dir / ".restore-in-progress").exists())
+
+        # Kill recovery after it has restored one prior entry. A second recovery
+        # must recognize that entry as already restored and finish the journal.
+        child = os.fork()
+        if child == 0:
+            real_replace = PANEL_MODULE.os.replace
+            def kill_during_rollback(source, destination):
+                result = real_replace(source, destination)
+                source = os.fspath(source)
+                destination = os.fspath(destination)
+                if destination == str(data_dir / "durable"):
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return result
+            PANEL_MODULE.os.replace = kill_during_rollback
+            panel.recover_interrupted_runtime_restore()
+            os._exit(98)
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFSIGNALED(status), "recovery child did not reach the restore cutpoint; exit=%s" % os.waitstatus_to_exitcode(status))
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        self.assertTrue((data_dir / ".restore-in-progress").exists())
+
+        result = panel.recover_interrupted_runtime_restore()
+        self.assertTrue(result)
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"live-seed")
+        self.assertEqual((data_dir / "durable" / "snapshot").read_bytes(), b"live-snapshot")
+        self.assertEqual((data_dir / "live-only.txt").read_text(encoding="utf-8"), "preserve-live")
+        self.assertEqual(config_path.read_text(encoding="utf-8"), "LIVE_CONFIG=1\n")
+        self.assertFalse((data_dir / ".restore-in-progress").exists())
+        self.assertFalse(any(name.startswith(".restore-txn-") for name in os.listdir(backups_dir)))
+
+
+    def test_committed_restore_crash_is_finalized_without_rollback(self):
+        if not hasattr(os, "fork"):
+            self.skipTest("process-kill recovery requires POSIX fork")
+        root = self.root / "committed-restore-crash"
+        data_dir = root / "data"
+        backups_dir = data_dir / "backups"
+        config_path = root / "etc" / "zero-horizon.conf"
+        args = SimpleNamespace(config=str(config_path), token_file=None,
+                               cert=None, key=None, bind="127.0.0.1")
+        panel = PANEL_MODULE.ArchPanel(args)
+        panel.data_dir = str(data_dir)
+        panel.backups_dir = str(backups_dir)
+        panel.apps_dir = str(data_dir / "apps")
+        panel.config_path = str(config_path)
+        panel.run_dir = str(root / "run")
+        data_dir.mkdir(mode=0o700, parents=True)
+        backups_dir.mkdir(mode=0o700)
+        config_path.parent.mkdir(mode=0o700, parents=True)
+        (data_dir / "runtime.seed").write_bytes(b"old-seed")
+        (data_dir / "durable").mkdir(mode=0o700)
+        (data_dir / "durable" / "snapshot").write_bytes(b"old-snapshot")
+        config_path.write_text("OLD_CONFIG=1\n", encoding="utf-8")
+        backup = panel.create_backup("committed recovery fixture passphrase")
+        (data_dir / "runtime.seed").write_bytes(b"live-seed-must-not-return")
+        (data_dir / "durable" / "snapshot").write_bytes(b"live-snapshot-must-not-return")
+        config_path.write_text("LIVE_CONFIG=1\n", encoding="utf-8")
+
+        child = os.fork()
+        if child == 0:
+            real_unlink = PANEL_MODULE.os.unlink
+            def kill_before_guard_unlink(path, *args, **kwargs):
+                if os.fspath(path) == str(data_dir / ".restore-in-progress"):
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return real_unlink(path, *args, **kwargs)
+            PANEL_MODULE.os.unlink = kill_before_guard_unlink
+            panel.restore_backup(backup["file"], "committed recovery fixture passphrase")
+            os._exit(97)
+        _, status = os.waitpid(child, 0)
+        self.assertTrue(os.WIFSIGNALED(status))
+        self.assertEqual(os.WTERMSIG(status), signal.SIGKILL)
+        self.assertTrue((data_dir / ".restore-in-progress").is_file())
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"old-seed")
+        self.assertEqual((data_dir / "durable" / "snapshot").read_bytes(), b"old-snapshot")
+        self.assertEqual(config_path.read_text(encoding="utf-8"), "OLD_CONFIG=1\n")
+        # Committed journal finalization must retain archived state, not roll back.
+        result = panel.recover_interrupted_runtime_restore()
+        self.assertTrue(any("committed runtime restore" in item for item in result))
+        self.assertFalse((data_dir / ".restore-in-progress").exists())
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"old-seed")
+        self.assertEqual((data_dir / "durable" / "snapshot").read_bytes(), b"old-snapshot")
+        self.assertEqual(config_path.read_text(encoding="utf-8"), "OLD_CONFIG=1\n")
+        self.assertFalse(any(name.startswith(".restore-txn-") for name in os.listdir(backups_dir)))
+
+
+    def test_malformed_restore_journal_fails_closed_without_mutation(self):
+        data_dir = Path(self.panel.data_dir)
+        self.panel.backups_dir = str(data_dir / "backups")
+        data_dir.mkdir(mode=0o700, parents=True)
+        Path(self.panel.backups_dir).mkdir(mode=0o700)
+        (data_dir / "runtime.seed").write_bytes(b"preserve-seed")
+        stage = Path(tempfile.mkdtemp(prefix=".restore-txn-", dir=self.panel.backups_dir))
+        (stage / "restore-journal.json").write_text(
+            json.dumps({"version": 1, "phase": "prepared", "stage": stage.name,
+                        "data_dir": str(data_dir / "attacker"),
+                        "config_path": str(self.panel.config_path),
+                        "children": ["runtime.seed"], "old_entries": ["runtime.seed"],
+                        "config_existed": False}), encoding="utf-8")
+        (data_dir / ".restore-in-progress").write_text(
+            json.dumps({"version": 1, "stage": stage.name}), encoding="utf-8")
+        with self.assertRaisesRegex(PANEL_MODULE.BackupError, "identity mismatch"):
+            self.panel.recover_interrupted_runtime_restore()
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"preserve-seed")
+        self.assertTrue((data_dir / ".restore-in-progress").exists())
+        self.assertTrue(stage.is_dir())
+
     def test_encrypted_identity_slice_backup_and_restore(self):
         data_dir = Path(self.panel.data_dir)
         self.panel.apps_dir = str(data_dir / "apps")

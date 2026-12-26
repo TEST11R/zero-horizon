@@ -69,3 +69,8 @@ The local integration suite exercises:
 - legacy tar traversal rejection.
 
 The suite now includes handled-error rollback and SIGKILL crash recovery at three restore cutpoints. Run `python3 -m unittest integration.test_local_pair_panel` and the full `sh components/mini-horizon/ci/check.sh` on the current branch before treating the code as qualified. Physical power-loss/provider snapshot rollback, full repository CI, live service/UI acceptance and independent cryptographic/security review remain separate gates.
+
+
+## ZH-T083 — recovery protocol crash-resumption qualification (2026-12-27 IST)
+
+The integration suite now kills recovery itself after one prior data entry has been moved back, then invokes recovery again and asserts the exact pre-restore state is reconstructed. A separate test kills the restore after the durable `committed` journal transition but before guard removal and proves startup finalizes the committed archive state rather than rolling back. A malformed journal bound to a different runtime data directory fails closed without changing the runtime seed or deleting its guard/staging evidence. Focused Panel tests now pass 24/24. These tests add process-kill evidence only; physical power-loss, provider snapshot, off-host recovery, canonical SSDB/Zero Core/TPM state and independent cryptographic review remain open.
