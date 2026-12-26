@@ -1,0 +1,68 @@
+# Zero Horizon Local Runtime Recovery Bundle
+
+**Status:** implementation added to `work/zh052-three-axis-mode`; regression-tested in disposable fixtures; not deployed, not release-qualified, and not independently security-reviewed.
+**Date:** 2026-12-26
+
+## Scope
+
+The new `.zhbak` format is the encrypted, single-box recovery path for the Zero Horizon local runtime. It is intended to preserve the contents of the configured local runtime data directory, including:
+
+- the Mini Horizon durable store (snapshot, append log and rollback floor);
+- the runtime seed;
+- app identity seeds and local app metadata;
+- work/module state and workspaces;
+- local pairing trust pins and invitations;
+- Terminal V4 local state and receipts.
+
+The bundle also carries the configured `zero-horizon.conf`.
+
+The implementation requires both `runtime.seed` and `durable/` to exist before it calls the result a full runtime backup. It refuses full backup while the Mini Horizon runtime is running. Stop `zero-horizon.service` in a controlled maintenance window first. It does not stop the runtime itself.
+
+## Encrypted file format
+
+New backup files use the `.zhbak` suffix and begin with the eight-byte `ZHENC001` format marker.
+
+1. The archive is produced in a private temporary file.
+2. OpenSSL 3 encrypts it with AES-256-CTR and PBKDF2-HMAC-SHA-256 (600,000 iterations), using an OpenSSL-salted envelope.
+3. A separately derived HMAC-SHA-256 key authenticates the format marker, salt header and complete ciphertext. Authentication is checked before decryption.
+4. The passphrase is supplied only in the authenticated HTTPS request and passed to OpenSSL through an inherited pipe descriptor. It is not put in a command argument or saved in Zero Horizon configuration.
+5. The final backup is mode `0600`; its temporary archive and ciphertext files are removed after finalization.
+
+The passphrase must be 16–1024 UTF-8 bytes and cannot contain NUL or line breaks. Keep it in a separate password manager or other protected location. Zero Horizon does not retain a recovery copy; a lost passphrase means the bundle cannot be decrypted.
+
+This is a custom encrypt-then-MAC envelope over OpenSSL primitives, not a standard externally reviewed backup format. Independent cryptographic review is required before release.
+
+## Included and excluded state
+
+The full local bundle walks the configured Zero Horizon data directory and excludes the backup directory itself, panel login token, TLS private key and TLS certificate. Symbolic links and non-regular special files are excluded. The config file is stored separately in the archive.
+
+The target host's panel token and TLS material are retained during restore; they are not overwritten by the bundle. The backup directory is also retained. Restore replaces the other local runtime data entries from the archive and restores the config file.
+
+The bundle is deliberately not described as a complete platform or cluster backup. It does not include canonical SSDB GRID service data, other external service databases, Zero Core state outside the local runtime root, TPM-backed anti-rollback state, firmware or hypervisor state, provider snapshots, or other hosts. Those need their own service-aware and hardware-aware backup/restore contracts.
+
+## Restore behavior and constraints
+
+- Stop `zero-horizon.service` before creating or restoring a full runtime or single-slice backup. The panel may remain available to submit the operation, but the runtime process must be stopped.
+- The bundle's HMAC is verified before decryption. Wrong passphrases and modified ciphertext are rejected before any restore mutation.
+- Archive members are checked for traversal, links, unsupported types, excessive member count and excessive expanded size before extraction.
+- Local data entries are staged and replaced with rollback on a handled restore error. Config restoration uses a staged file and atomic rename.
+- The local runtime seed and durable state are restored together. After restart, boot-local Arcum authorization and pairing proofs must be revalidated; old connection or authorization proofs must not be trusted across restart.
+- The destination host retains its panel access token and TLS certificate/key. If moving a box to new hardware, review machine identity, local trust pins, certificates and provider enrollment separately.
+- This code has not yet been subjected to process-kill or power-loss injection at every restore transition. The handled-error rollback test is not a claim of power-loss atomicity.
+
+New single-slice backups are also written as encrypted `.zhbak` files. Legacy `.tar.gz` backups remain readable for backward compatibility and are unencrypted; they should not be used for new sensitive backups.
+
+## Verification recorded
+
+The local integration suite exercises:
+
+- complete local-state backup and restore across runtime seed, durable files, apps, executable work module, workspace, Terminal V4 state/receipts, pairing trust and config;
+- exclusion of panel credentials, backup directory and transient pairing files;
+- encrypted file header and absence of fixture plaintext markers;
+- wrong-passphrase rejection and ciphertext tampering rejection before mutation;
+- mode restoration for runtime seed, pairing state and executable work module;
+- refusal to create a full bundle while the runtime is running;
+- encrypted identity slice backup/restore and index labeling;
+- legacy tar traversal rejection.
+
+Latest focused result before commit: 14 `integration.test_local_pair_panel` tests passed. Full repository CI, live service/UI acceptance, interrupted-restore testing and independent review remain separate gates.

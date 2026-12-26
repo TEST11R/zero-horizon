@@ -42,6 +42,6 @@ cargo build --locked --offline --bins
 python3 "$root/tools/test_python_ipc.py"
 (
     cd "$repo_root"
-    python3 -m unittest integration.test_terminal_install integration.test_local_pair_panel
+    python3 -m unittest integration.test_terminal_install integration.test_local_pair_panel integration.test_terminal_tls_proxy_supervision
 )
 cargo build --locked --offline --release

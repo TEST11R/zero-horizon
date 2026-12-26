@@ -5,6 +5,7 @@
 import argparse
 import json
 import os
+import queue
 from pathlib import Path
 import subprocess
 import select
@@ -83,6 +84,37 @@ def serve(bind, port, cert, key, backend_host, backend_port, owner=None):
             tls.close()
             continue
         threading.Thread(target=pipe, args=(tls, backend), daemon=True).start()
+
+
+def supervise_listeners(specifications, serve_function=serve):
+    failures = queue.Queue()
+
+    def guarded(role, arguments):
+        try:
+            serve_function(*arguments)
+            error = RuntimeError("listener returned unexpectedly")
+        except BaseException as exc:
+            error = exc
+        failures.put((role, error))
+
+    threads = []
+    for role, arguments in specifications:
+        thread = threading.Thread(
+            target=guarded,
+            args=(role, arguments),
+            daemon=True,
+            name="zero-horizon-tls-" + role,
+        )
+        thread.start()
+        threads.append(thread)
+
+    # Both HTTPS listeners are one availability/security unit. A partial
+    # User/Admin surface is not acceptable: fail the process so systemd can
+    # restart the pair rather than leaving one listener silently unavailable.
+    role, error = failures.get()
+    raise SystemExit(
+        "zero-horizon-tls-proxy: %s listener failed: %s" % (role, error)
+    )
 
 
 def listeners():
@@ -192,12 +224,11 @@ def main():
         return launch(args)
     uh, up = args.user_backend.rsplit(":", 1)
     ah, ap = args.admin_backend.rsplit(":", 1)
-    threading.Thread(
-        target=serve,
-        args=(args.bind, args.user_port, args.cert, args.key, uh, int(up), args.owner),
-        daemon=True,
-    ).start()
-    serve(args.bind, args.admin_port, args.cert, args.key, ah, int(ap), args.owner)
+    specifications = [
+        ("user", (args.bind, args.user_port, args.cert, args.key, uh, int(up), args.owner)),
+        ("admin", (args.bind, args.admin_port, args.cert, args.key, ah, int(ap), args.owner)),
+    ]
+    supervise_listeners(specifications)
 
 
 if __name__ == "__main__":

@@ -29,8 +29,160 @@ DEFAULT_CONFIG = "/etc/zero-horizon/zero-horizon.conf"
 SESSION_TTL = 24 * 3600
 COOKIE = "zh_panel_session"
 MAX_BODY = 64 * 1024
-BACKUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.tar\.gz$")
+BACKUP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}(?:\.tar\.gz|\.zhbak)$")
 BACKUP_EXCLUDE = {"panel-admin.token", "panel-key.pem", "panel-cert.pem"}
+BACKUP_MAGIC = b"ZHENC001"
+BACKUP_TAG_BYTES = 32
+BACKUP_KDF_ITERATIONS = 600_000
+BACKUP_MAX_BYTES = 32 * 1024 * 1024 * 1024
+
+
+class BackupError(ValueError):
+    pass
+
+
+def _backup_password(passphrase):
+    if not isinstance(passphrase, str):
+        raise BackupError("enter a backup passphrase of at least 16 characters")
+    raw = passphrase.encode("utf-8")
+    if len(raw) < 16 or len(raw) > 1024 or any(c in raw for c in (b"\0", b"\n", b"\r")):
+        raise BackupError("backup passphrase must be 16-1024 UTF-8 bytes and contain no line breaks")
+    return raw
+
+
+def _backup_mac_key(password, salt):
+    context = b"ZeroHorizon-backup-HMAC-v1\0" + password
+    return hashlib.pbkdf2_hmac("sha256", context, salt, BACKUP_KDF_ITERATIONS, dklen=32)
+
+
+def _openssl_backup_crypt(action, source, destination, password):
+    read_fd, write_fd = os.pipe()
+    command = [
+        "openssl", "enc", "-aes-256-ctr", action, "-pbkdf2",
+        "-iter", str(BACKUP_KDF_ITERATIONS), "-md", "sha256",
+        "-pass", "fd:%d" % read_fd, "-in", source, "-out", destination,
+    ]
+    if action == "-e":
+        command.insert(4, "-salt")
+    process = None
+    try:
+        process = subprocess.Popen(command, pass_fds=(read_fd,), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE)
+        os.close(read_fd)
+        read_fd = -1
+        with os.fdopen(write_fd, "wb") as secret_pipe:
+            write_fd = -1
+            secret_pipe.write(password + b"\n")
+        _, stderr = process.communicate(timeout=900)
+        if process.returncode != 0:
+            detail = stderr.decode("utf-8", "replace").strip()
+            raise BackupError("OpenSSL backup encryption/decryption failed" + (": " + detail if detail else ""))
+    except subprocess.TimeoutExpired:
+        if process is not None:
+            process.kill()
+            process.communicate()
+        raise BackupError("OpenSSL backup operation timed out")
+    except OSError as error:
+        raise BackupError("OpenSSL is required for encrypted backups: %s" % error)
+    finally:
+        for fd in (read_fd, write_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def encrypt_backup_archive(source, destination, passphrase):
+    password = _backup_password(passphrase)
+    directory = os.path.dirname(destination) or "."
+    fd, cipher_path = tempfile.mkstemp(prefix=".zh-cipher-", suffix=".tmp", dir=directory)
+    os.close(fd)
+    fd, sealed_path = tempfile.mkstemp(prefix=".zh-sealed-", suffix=".tmp", dir=directory)
+    try:
+        os.chmod(cipher_path, 0o600)
+        os.chmod(sealed_path, 0o600)
+        _openssl_backup_crypt("-e", source, cipher_path, password)
+        with open(cipher_path, "rb") as encrypted:
+            header = encrypted.read(16)
+            if len(header) != 16 or header[:8] != b"Salted__":
+                raise BackupError("OpenSSL returned an unexpected encrypted archive format")
+            mac = hmac.new(_backup_mac_key(password, header[8:16]), BACKUP_MAGIC, hashlib.sha256)
+            with os.fdopen(fd, "wb") as output:
+                fd = -1
+                output.write(BACKUP_MAGIC)
+                output.write(header)
+                mac.update(header)
+                while True:
+                    chunk = encrypted.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+                    mac.update(chunk)
+                output.write(mac.digest())
+                output.flush()
+                os.fsync(output.fileno())
+        os.chmod(sealed_path, 0o600)
+        os.replace(sealed_path, destination)
+        return {"encrypted": True, "encryption": "AES-256-CTR + HMAC-SHA-256",
+                "kdf": "PBKDF2-HMAC-SHA-256", "kdf_iterations": BACKUP_KDF_ITERATIONS}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        for path in (cipher_path, sealed_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+def decrypt_backup_archive(source, destination_dir, passphrase):
+    password = _backup_password(passphrase)
+    size = os.path.getsize(source)
+    if size > BACKUP_MAX_BYTES or size < len(BACKUP_MAGIC) + 16 + BACKUP_TAG_BYTES + 1:
+        raise BackupError("encrypted backup has an invalid or unsupported size")
+    with open(source, "rb") as encrypted:
+        if encrypted.read(len(BACKUP_MAGIC)) != BACKUP_MAGIC:
+            raise BackupError("encrypted backup format is not recognized")
+        header = encrypted.read(16)
+        if len(header) != 16 or header[:8] != b"Salted__":
+            raise BackupError("encrypted backup header is invalid")
+        cipher_size = size - len(BACKUP_MAGIC) - BACKUP_TAG_BYTES
+        mac = hmac.new(_backup_mac_key(password, header[8:16]), BACKUP_MAGIC, hashlib.sha256)
+        mac.update(header)
+        remaining = cipher_size - 16
+        while remaining:
+            chunk = encrypted.read(min(1024 * 1024, remaining))
+            if not chunk:
+                raise BackupError("encrypted backup is truncated")
+            mac.update(chunk)
+            remaining -= len(chunk)
+        tag = encrypted.read(BACKUP_TAG_BYTES)
+        if len(tag) != BACKUP_TAG_BYTES or not hmac.compare_digest(mac.digest(), tag):
+            raise BackupError("backup authentication failed (wrong passphrase or damaged file)")
+        encrypted.seek(len(BACKUP_MAGIC))
+        fd, cipher_path = tempfile.mkstemp(prefix=".zh-restore-cipher-", suffix=".tmp", dir=destination_dir)
+        try:
+            os.chmod(cipher_path, 0o600)
+            with os.fdopen(fd, "wb") as cipher:
+                fd = -1
+                remaining = cipher_size
+                while remaining:
+                    chunk = encrypted.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise BackupError("encrypted backup is truncated")
+                    cipher.write(chunk)
+                    remaining -= len(chunk)
+            fd, archive_path = tempfile.mkstemp(prefix=".zh-restore-archive-", suffix=".tar.gz", dir=destination_dir)
+            os.close(fd)
+            os.chmod(archive_path, 0o600)
+            _openssl_backup_crypt("-d", cipher_path, archive_path, password)
+            return archive_path
+        finally:
+            try:
+                os.unlink(cipher_path)
+            except FileNotFoundError:
+                pass
 
 
 def load_config(path):
@@ -66,6 +218,14 @@ def tcp_listening(port, host="127.0.0.1", timeout=0.6):
             return True
     except OSError:
         return False
+
+
+def fsync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def parse_toml_light(path):
@@ -525,19 +685,21 @@ class Panel:
 
     def list_backups(self):
         items = []
-        if os.path.isdir(self.backups_dir):
+        if os.path.isdir(self.backups_dir) and not os.path.islink(self.backups_dir):
             for name in sorted(os.listdir(self.backups_dir)):
-                if not name.endswith(".tar.gz") or not BACKUP_RE.match(name):
+                if not (name.endswith(".tar.gz") or name.endswith(".zhbak")) or not BACKUP_RE.match(name):
                     continue
                 full = os.path.join(self.backups_dir, name)
                 if os.path.isfile(full) and not os.path.islink(full):
                     try:
-                        items.append(self.backup_entry(name))
+                        entry = self.backup_entry(name)
+                        entry["encrypted"] = name.endswith(".zhbak")
+                        items.append(entry)
                     except OSError:
                         pass
         items.sort(key=lambda x: x["file"], reverse=True)
         return {"backups_dir": self.backups_dir, "backups": items,
-                "boundary": "Zero Horizon owns single-box local backups and single-slice restore (<zero-name>-<app-name>-<slice>). Multi-box cluster backup and full shard restore belong to Arcum Horizon."}
+                "boundary": "New .zhbak bundles are passphrase-encrypted and contain the local runtime data tree. Stop zero-horizon.service for a consistent full backup/restore. Legacy .tar.gz files are unencrypted. Canonical SSDB GRID data and Zero Core/TPM hardware anti-rollback state are external and are not included; multi-box recovery belongs to Arcum Horizon."}
 
     @staticmethod
     def _tar_filter(ti):
@@ -545,45 +707,218 @@ class Panel:
         if (base in BACKUP_EXCLUDE or base.startswith(".apply-")
                 or base.startswith(".trusted-masters-") or base.endswith(".tmp")):
             return None
-        if ti.issym() or ti.islnk() or ti.isdev():
+        if ti.issym() or ti.islnk() or ti.isdev() or not (ti.isfile() or ti.isdir()):
             return None
         return ti
 
-    def create_backup(self):
+    def _runtime_is_running(self):
+        status_path = os.path.join(self.run_dir, "status.json")
+        try:
+            with open(status_path, "r", encoding="utf-8") as fh:
+                status = json.load(fh)
+            pid = int(status.get("pid", 0))
+        except (OSError, ValueError, TypeError):
+            return False
+        if pid <= 1:
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                command = fh.read(8192)
+        except OSError:
+            return True
+        return b"mini-horizon-runtime" in command or b"mini-horizon-host" in command
+
+    def create_backup(self, passphrase):
+        password = _backup_password(passphrase)
+        if self._runtime_is_running():
+            raise BackupError("stop zero-horizon.service before creating a consistent full backup")
         with self.action_lock:
+            if os.path.islink(self.backups_dir):
+                raise BackupError("refusing backup: backups directory is a symbolic link")
             self.ensure_backups_dir()
+            runtime_seed = os.path.join(self.data_dir, "runtime.seed")
+            durable_dir = os.path.join(self.data_dir, "durable")
+            if not os.path.isfile(runtime_seed) or not os.path.isdir(durable_dir):
+                raise BackupError("runtime.seed and durable/ are required for a full runtime backup")
             host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "host"
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            name = "%s-zero-horizon-%s.tar.gz" % (host, stamp)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + "-%03d" % ((time.time_ns() // 1_000_000) % 1000)
+            name = "%s-zero-horizon-%s.zhbak" % (host, stamp)
             final = os.path.join(self.backups_dir, name)
-            fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".tar.gz", dir=self.backups_dir)
+            if os.path.lexists(final):
+                raise BackupError("a backup with this timestamp already exists")
+            fd, tmp_archive = tempfile.mkstemp(prefix=".tmp-archive-", suffix=".tar.gz", dir=self.backups_dir)
+            os.close(fd)
+            fd, tmp_sealed = tempfile.mkstemp(prefix=".tmp-sealed-", suffix=".zhbak", dir=self.backups_dir)
             os.close(fd)
             included = []
             try:
-                os.chmod(tmp, 0o600)
-                with tarfile.open(tmp, "w:gz") as tf:
-                    if os.path.isdir(self.apps_dir):
-                        tf.add(self.apps_dir, arcname="apps", filter=self._tar_filter)
-                        included.append(self.apps_dir)
-                    if os.path.isfile(self.config_path):
+                os.chmod(tmp_archive, 0o600)
+                os.chmod(tmp_sealed, 0o600)
+                with tarfile.open(tmp_archive, "w:gz") as tf:
+                    if os.path.isdir(self.data_dir) and not os.path.islink(self.data_dir):
+                        backup_dir_name = os.path.basename(os.path.realpath(self.backups_dir))
+                        for child in sorted(os.listdir(self.data_dir)):
+                            if child == backup_dir_name or child in BACKUP_EXCLUDE:
+                                continue
+                            source = os.path.join(self.data_dir, child)
+                            if os.path.islink(source):
+                                continue
+                            tf.add(source, arcname="data/" + child, filter=self._tar_filter)
+                            included.append(source)
+                    if os.path.isfile(self.config_path) and not os.path.islink(self.config_path):
                         tf.add(self.config_path, arcname="config/zero-horizon.conf", filter=self._tar_filter)
                         included.append(self.config_path)
-                    pairing_dir = os.path.join(self.data_dir, "local-pairing")
-                    if os.path.isdir(pairing_dir) and not os.path.islink(pairing_dir):
-                        tf.add(pairing_dir, arcname="local-pairing", filter=self._tar_filter)
-                        included.append(pairing_dir)
-                os.replace(tmp, final)
+                sealed = encrypt_backup_archive(tmp_archive, tmp_sealed, password.decode("utf-8"))
+                os.replace(tmp_sealed, final)
                 os.chmod(final, 0o600)
+                fsync_directory(self.backups_dir)
             except Exception:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
+                for path in (tmp_archive, tmp_sealed, final):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
                 raise
+            finally:
+                try:
+                    os.unlink(tmp_archive)
+                except FileNotFoundError:
+                    pass
+                try:
+                    os.unlink(tmp_sealed)
+                except FileNotFoundError:
+                    pass
         entry = self.backup_entry(name)
+        entry.update(sealed)
+        entry["scope"] = "encrypted full single-box local runtime"
         entry["included"] = included
-        entry["excluded"] = sorted(BACKUP_EXCLUDE)
+        entry["excluded"] = sorted(BACKUP_EXCLUDE | {os.path.basename(self.backups_dir)})
+        entry["restore_requires_runtime_stopped"] = True
+        entry["not_included"] = [
+            "canonical SSDB GRID service data (external authority)",
+            "Zero Core/TPM hardware anti-rollback state",
+            "panel login token and TLS private key/certificate (regenerated or retained locally)",
+        ]
         return entry
 
-    def restore_backup(self, name):
+    def _restore_runtime_data_tree(self, src_data, src_cfg, stage):
+        data_dir = self.data_dir
+        os.makedirs(data_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(data_dir):
+            raise BackupError("refusing restore: runtime data directory is a symbolic link")
+        backup_name = os.path.basename(os.path.realpath(self.backups_dir))
+        protected = set(BACKUP_EXCLUDE) | {backup_name}
+        incoming = set(os.listdir(src_data))
+        current = set(os.listdir(data_dir))
+        for child in incoming | current:
+            if child in protected:
+                continue
+            if child in ("", ".", "..") or "/" in child or "\\" in child:
+                raise BackupError("backup contains an invalid runtime data entry")
+            source = os.path.join(src_data, child)
+            destination = os.path.join(data_dir, child)
+            if os.path.lexists(source) and os.path.islink(source):
+                raise BackupError("backup contains a symbolic link: data/" + child)
+            if os.path.lexists(destination) and os.path.islink(destination):
+                raise BackupError("refusing restore over a symbolic link: " + destination)
+        previous = os.path.join(stage, ".previous-runtime-data")
+        os.mkdir(previous, 0o700)
+        moved = []
+        installed = []
+        config_previous = os.path.join(stage, ".previous-config")
+        config_existed = os.path.isfile(self.config_path) and not os.path.islink(self.config_path)
+        config_changed = False
+        if os.path.lexists(self.config_path) and os.path.islink(self.config_path):
+            raise BackupError("refusing restore: config destination is a symbolic link")
+        if config_existed:
+            shutil.copy2(self.config_path, config_previous)
+        try:
+            for child in sorted((incoming | current) - protected):
+                source = os.path.join(src_data, child)
+                destination = os.path.join(data_dir, child)
+                old = os.path.join(previous, child)
+                if os.path.lexists(destination):
+                    os.replace(destination, old)
+                    moved.append(child)
+                if os.path.lexists(source):
+                    os.replace(source, destination)
+                    installed.append(child)
+            if os.path.isfile(src_cfg):
+                config_dir = os.path.dirname(self.config_path) or "."
+                os.makedirs(config_dir, exist_ok=True)
+                fd, staged_config = tempfile.mkstemp(prefix=".zero-horizon-config-", dir=config_dir)
+                try:
+                    with os.fdopen(fd, "wb") as output, open(src_cfg, "rb") as source:
+                        shutil.copyfileobj(source, output)
+                        output.flush()
+                        os.fsync(output.fileno())
+                    os.chmod(staged_config, 0o600)
+                    os.replace(staged_config, self.config_path)
+                    config_changed = True
+                finally:
+                    try:
+                        os.unlink(staged_config)
+                    except FileNotFoundError:
+                        pass
+            # Tighten restored runtime state to owner-only access. Preserve
+            # owner execute bits for installed work modules and executables.
+            for child in sorted(incoming - protected):
+                top = os.path.join(data_dir, child)
+                if os.path.isdir(top) and not os.path.islink(top):
+                    for current_dir, directories, files in os.walk(top, followlinks=False):
+                        for directory in list(directories):
+                            full = os.path.join(current_dir, directory)
+                            if os.path.islink(full):
+                                raise BackupError("restored runtime data contains a symbolic link")
+                            os.chmod(full, 0o700)
+                        for filename in files:
+                            full = os.path.join(current_dir, filename)
+                            if os.path.islink(full) or not os.path.isfile(full):
+                                raise BackupError("restored runtime data contains an unsupported file")
+                            mode = os.stat(full, follow_symlinks=False).st_mode
+                            os.chmod(full, 0o600 | (mode & 0o100))
+                    os.chmod(top, 0o700)
+                elif os.path.isfile(top) and not os.path.islink(top):
+                    mode = os.stat(top, follow_symlinks=False).st_mode
+                    os.chmod(top, 0o600 | (mode & 0o100))
+            os.chmod(data_dir, 0o700)
+        except Exception:
+            if config_changed:
+                if config_existed:
+                    shutil.copy2(config_previous, self.config_path)
+                else:
+                    try:
+                        os.unlink(self.config_path)
+                    except FileNotFoundError:
+                        pass
+            for child in reversed(installed):
+                destination = os.path.join(data_dir, child)
+                if os.path.isdir(destination) and not os.path.islink(destination):
+                    shutil.rmtree(destination, ignore_errors=True)
+                else:
+                    try:
+                        os.unlink(destination)
+                    except FileNotFoundError:
+                        pass
+            for child in reversed(moved):
+                old = os.path.join(previous, child)
+                if os.path.lexists(old):
+                    os.replace(old, os.path.join(data_dir, child))
+            raise
+        shutil.rmtree(previous, ignore_errors=True)
+        return [
+            "restored complete local runtime data (durable state, runtime seed, apps, work, workspaces, pairing and Terminal V4 state)",
+            "restored config -> %s" % self.config_path if os.path.isfile(src_cfg) else None,
+            "boot-local Arcum and pairing proofs must be revalidated after restart",
+        ]
+
+    def restore_backup(self, name, passphrase=None):
         if not isinstance(name, str) or not BACKUP_RE.match(name) or ".." in name or "/" in name or "\\" in name:
             return 2, "invalid backup filename"
         full = os.path.join(self.backups_dir, name)
@@ -591,102 +926,133 @@ class Panel:
             return 2, "invalid backup path"
         if not os.path.isfile(full) or os.path.islink(full):
             return 2, "backup not found: %s" % name
+        encrypted = name.endswith(".zhbak")
+        if self._runtime_is_running():
+            return 2, "stop zero-horizon.service before restoring any full or legacy backup"
+        try:
+            if encrypted:
+                _backup_password(passphrase)
+        except BackupError as error:
+            return 2, str(error)
         with self.action_lock:
+            if os.path.islink(self.backups_dir):
+                return 2, "refusing restore: backups directory is a symbolic link"
             self.ensure_backups_dir()
             stage = tempfile.mkdtemp(prefix=".restore-", dir=self.backups_dir)
             msgs = []
             try:
-                with tarfile.open(full, "r:gz") as tf:
+                archive_path = decrypt_backup_archive(full, stage, passphrase) if encrypted else full
+                with tarfile.open(archive_path, "r:gz") as tf:
                     members = []
-                    for m in tf.getmembers():
+                    total_size = 0
+                    all_members = tf.getmembers()
+                    if len(all_members) > 100000:
+                        return 2, "backup contains too many archive members"
+                    for m in all_members:
                         n = m.name
+                        parts = n.rstrip("/").split("/")
                         allowed = (
-                            n == "apps" or n.startswith("apps/")
+                            n == "data" or n.startswith("data/")
                             or n == "config/zero-horizon.conf"
+                            or n == "apps" or n.startswith("apps/")
                             or n == "local-pairing" or n.startswith("local-pairing/")
                         )
-                        if n.startswith("/") or ".." in n.split("/") or not allowed:
+                        if (n.startswith("/") or any(part in ("", ".", "..") for part in parts)
+                                or not allowed):
                             return 2, "backup contains unexpected member: %s" % n
+                        if n.startswith("data/"):
+                            top = parts[1] if len(parts) > 1 else ""
+                            if top in BACKUP_EXCLUDE or top == os.path.basename(self.backups_dir):
+                                return 2, "backup contains an excluded runtime path: %s" % n
                         base = os.path.basename(n)
                         if (base in BACKUP_EXCLUDE or base.startswith(".apply-")
                                 or base.startswith(".trusted-masters-") or base.endswith(".tmp")):
                             continue
                         if not (m.isfile() or m.isdir()):
                             return 2, "backup contains unsupported member type: %s" % n
+                        if m.isfile():
+                            total_size += m.size
+                            if m.size < 0 or total_size > BACKUP_MAX_BYTES:
+                                return 2, "backup expands beyond the supported size limit"
                         members.append(m)
                     try:
                         tf.extractall(stage, members=members, filter="data")
                     except TypeError:
                         tf.extractall(stage, members=members)
-                dst_pairing = os.path.join(self.data_dir, "local-pairing")
-                if os.path.lexists(dst_pairing):
-                    if os.path.islink(dst_pairing) or not os.path.isdir(dst_pairing):
-                        return 2, "refusing restore: local-pairing destination is not a real directory"
-                src_apps = os.path.join(stage, "apps")
-                if os.path.isdir(src_apps):
-                    os.makedirs(self.apps_dir, mode=0o700, exist_ok=True)
-                    pre = None
-                    if os.listdir(self.apps_dir):
-                        pre = os.path.join(self.backups_dir, ".pre-restore-apps-%s" % time.strftime("%Y%m%d-%H%M%S"))
-                        shutil.copytree(self.apps_dir, pre, symlinks=True)
-                    for child in os.listdir(self.apps_dir):
-                        p = os.path.join(self.apps_dir, child)
-                        if os.path.isdir(p) and not os.path.islink(p):
-                            shutil.rmtree(p)
-                        else:
-                            os.unlink(p)
-                    for child in os.listdir(src_apps):
-                        s = os.path.join(src_apps, child)
-                        d = os.path.join(self.apps_dir, child)
-                        if os.path.isdir(s):
-                            shutil.copytree(s, d, symlinks=False)
-                        else:
-                            shutil.copy2(s, d)
-                    if pre:
-                        shutil.rmtree(pre, ignore_errors=True)
-                    msgs.append("restored apps -> %s" % self.apps_dir)
+                src_data = os.path.join(stage, "data")
                 src_cfg = os.path.join(stage, "config", "zero-horizon.conf")
-                if os.path.isfile(src_cfg):
-                    os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-                    shutil.copyfile(src_cfg, self.config_path)
-                    msgs.append("restored config -> %s" % self.config_path)
-
-                src_pairing = os.path.join(stage, "local-pairing")
-                if os.path.isdir(src_pairing) and not os.path.islink(src_pairing):
-                    os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
-                    pre_pairing = None
-                    if os.path.isdir(dst_pairing) and os.listdir(dst_pairing):
-                        pre_pairing = os.path.join(
-                            self.backups_dir,
-                            ".pre-restore-local-pairing-%s" % time.strftime("%Y%m%d-%H%M%S"),
-                        )
-                        shutil.copytree(dst_pairing, pre_pairing, symlinks=False)
-                    if os.path.isdir(dst_pairing):
-                        shutil.rmtree(dst_pairing)
-                    try:
-                        shutil.copytree(src_pairing, dst_pairing, symlinks=False)
-                        for current, directories, files in os.walk(dst_pairing):
-                            os.chmod(current, 0o700)
-                            for filename in files:
-                                file_path = os.path.join(current, filename)
-                                if os.path.islink(file_path) or not os.path.isfile(file_path):
-                                    raise OSError("restored local pairing contains an unsupported file")
-                                os.chmod(file_path, 0o600)
-                    except Exception:
+                if os.path.isdir(src_data):
+                    if self._runtime_is_running():
+                        return 2, "stop zero-horizon.service before restoring a full runtime backup"
+                    msgs.extend(item for item in self._restore_runtime_data_tree(src_data, src_cfg, stage) if item)
+                else:
+                    # Backward-compatible restore for pre-encryption .tar.gz
+                    # backups. These contain apps/config/pairing only.
+                    dst_pairing = os.path.join(self.data_dir, "local-pairing")
+                    if os.path.lexists(dst_pairing):
+                        if os.path.islink(dst_pairing) or not os.path.isdir(dst_pairing):
+                            return 2, "refusing restore: local-pairing destination is not a real directory"
+                    src_apps = os.path.join(stage, "apps")
+                    if os.path.isdir(src_apps):
+                        os.makedirs(self.apps_dir, mode=0o700, exist_ok=True)
+                        pre = None
+                        if os.listdir(self.apps_dir):
+                            pre = os.path.join(self.backups_dir, ".pre-restore-apps-%s" % time.strftime("%Y%m%d-%H%M%S"))
+                            shutil.copytree(self.apps_dir, pre, symlinks=True)
+                        for child in os.listdir(self.apps_dir):
+                            p = os.path.join(self.apps_dir, child)
+                            if os.path.isdir(p) and not os.path.islink(p):
+                                shutil.rmtree(p)
+                            else:
+                                os.unlink(p)
+                        for child in os.listdir(src_apps):
+                            s = os.path.join(src_apps, child)
+                            d = os.path.join(self.apps_dir, child)
+                            if os.path.isdir(s):
+                                shutil.copytree(s, d, symlinks=False)
+                            else:
+                                shutil.copy2(s, d)
+                        if pre:
+                            shutil.rmtree(pre, ignore_errors=True)
+                        msgs.append("restored apps -> %s" % self.apps_dir)
+                    if os.path.isfile(src_cfg):
+                        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+                        shutil.copyfile(src_cfg, self.config_path)
+                        msgs.append("restored config -> %s" % self.config_path)
+                    src_pairing = os.path.join(stage, "local-pairing")
+                    if os.path.isdir(src_pairing) and not os.path.islink(src_pairing):
+                        os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
+                        pre_pairing = None
+                        if os.path.isdir(dst_pairing) and os.listdir(dst_pairing):
+                            pre_pairing = os.path.join(self.backups_dir, ".pre-restore-local-pairing-%s" % time.strftime("%Y%m%d-%H%M%S"))
+                            shutil.copytree(dst_pairing, pre_pairing, symlinks=False)
                         if os.path.isdir(dst_pairing):
-                            shutil.rmtree(dst_pairing, ignore_errors=True)
-                        if pre_pairing and os.path.isdir(pre_pairing):
-                            shutil.copytree(pre_pairing, dst_pairing, symlinks=False)
-                        raise
-                    if pre_pairing:
-                        shutil.rmtree(pre_pairing, ignore_errors=True)
-                    msgs.append("restored local pairing trust and invitation state -> %s" % dst_pairing)
-            except (tarfile.TarError, OSError) as e:
-                return 1, "restore failed: %s" % e
+                            shutil.rmtree(dst_pairing)
+                        try:
+                            shutil.copytree(src_pairing, dst_pairing, symlinks=False)
+                            for current, directories, files in os.walk(dst_pairing):
+                                os.chmod(current, 0o700)
+                                for filename in files:
+                                    file_path = os.path.join(current, filename)
+                                    if os.path.islink(file_path) or not os.path.isfile(file_path):
+                                        raise OSError("restored local pairing contains an unsupported file")
+                                    os.chmod(file_path, 0o600)
+                        except Exception:
+                            if os.path.isdir(dst_pairing):
+                                shutil.rmtree(dst_pairing, ignore_errors=True)
+                            if pre_pairing and os.path.isdir(pre_pairing):
+                                shutil.copytree(pre_pairing, dst_pairing, symlinks=False)
+                            raise
+                        if pre_pairing:
+                            shutil.rmtree(pre_pairing, ignore_errors=True)
+                        msgs.append("restored local pairing trust and invitation state -> %s" % dst_pairing)
+            except BackupError as error:
+                return 2, str(error)
+            except (tarfile.TarError, OSError, ValueError) as error:
+                return 1, "restore failed: %s" % error
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
         return 0, "restored %s: %s" % (name, "; ".join(msgs) or "nothing to restore")
-
 
 # ---------------------------------------------------------------------------
 # Architecture data layer (GRO-81): reads Mini Horizon V2 durable state and
@@ -1520,61 +1886,88 @@ class ArchPanel(Panel):
             if n.startswith(host + "-zero-horizon-") and ".slice-" not in n:
                 b["scope"] = "full single-box"
             elif ".slice-" in n:
-                mid = n.split(".slice-", 1)[1][:-len(".tar.gz")]
+                mid = n.split(".slice-", 1)[1]
+                suffix = ".zhbak" if mid.endswith(".zhbak") else ".tar.gz"
+                mid = mid[:-len(suffix)]
                 b["scope"] = "single-slice: " + " / ".join(mid.rsplit("_", 2)[:2])
             else:
                 b["scope"] = "archive"
         d["slices"] = self.slice_options()
         return d
 
-    def create_slice_backup(self, app_id, sl):
+    def create_slice_backup(self, app_id, sl, passphrase):
+        try:
+            password = _backup_password(passphrase)
+        except BackupError as error:
+            return 400, {"ok": False, "error": str(error)}
         app_id = str(app_id or "").strip()
         sl = str(sl or "").strip()
         if not APP_ID_OK.match(app_id) or not SLICE_RE.match(sl):
             return 400, {"ok": False, "error": "invalid app id or slice"}
+        if self._runtime_is_running():
+            return 409, {"ok": False, "error": "stop zero-horizon.service before creating a consistent slice backup"}
         valid = {(o["app_id"], o["slice"]) for o in self.slice_options()}
         if (app_id, sl) not in valid:
             return 400, {"ok": False, "error": "unknown slice %s/%s on this host" % (app_id, sl)}
         with self.action_lock:
+            if os.path.islink(self.backups_dir):
+                return 400, {"ok": False, "error": "refusing backup: backups directory is a symbolic link"}
             self.ensure_backups_dir()
             host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname()) or "host"
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            name = "%s-%s-%s.slice-%s_%s_%s.tar.gz" % (host, app_id, sl, app_id, sl, stamp)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + "-%03d" % ((time.time_ns() // 1_000_000) % 1000)
+            name = "%s-%s-%s.slice-%s_%s_%s.zhbak" % (host, app_id, sl, app_id, sl, stamp)
             final = os.path.join(self.backups_dir, name)
-            fd, tmp = tempfile.mkstemp(prefix=".tmp-", suffix=".tar.gz", dir=self.backups_dir)
+            if os.path.lexists(final):
+                raise BackupError("a backup with this timestamp already exists")
+            fd, tmp_archive = tempfile.mkstemp(prefix=".tmp-slice-", suffix=".tar.gz", dir=self.backups_dir)
+            os.close(fd)
+            fd, tmp_sealed = tempfile.mkstemp(prefix=".tmp-slice-sealed-", suffix=".zhbak", dir=self.backups_dir)
             os.close(fd)
             included = []
             try:
-                os.chmod(tmp, 0o600)
-                with tarfile.open(tmp, "w:gz") as tf:
+                os.chmod(tmp_archive, 0o600)
+                os.chmod(tmp_sealed, 0o600)
+                with tarfile.open(tmp_archive, "w:gz") as tf:
                     if sl == "config":
                         tf.add(self.config_path, arcname="slice/config/zero-horizon.conf", filter=self._tar_filter)
                         included.append(self.config_path)
                     elif sl == "identity":
-                        p = os.path.join(self.apps_dir, app_id + ".seed")
-                        tf.add(p, arcname="slice/apps/" + app_id + ".seed", filter=self._tar_filter)
-                        included.append(p)
+                        source = os.path.join(self.apps_dir, app_id + ".seed")
+                        tf.add(source, arcname="slice/apps/" + app_id + ".seed", filter=self._tar_filter)
+                        included.append(source)
                     elif sl == "source":
-                        p = self.app_sources().get(app_id)
-                        tf.add(p, arcname="slice/source", filter=self._tar_filter)
-                        included.append(p)
-                os.replace(tmp, final)
+                        source = self.app_sources().get(app_id)
+                        tf.add(source, arcname="slice/source", filter=self._tar_filter)
+                        included.append(source)
+                sealed = encrypt_backup_archive(tmp_archive, tmp_sealed, password.decode("utf-8"))
+                os.replace(tmp_sealed, final)
                 os.chmod(final, 0o600)
+                fsync_directory(self.backups_dir)
             except Exception:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
+                for path in (tmp_archive, tmp_sealed, final):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
                 raise
+            finally:
+                for path in (tmp_archive, tmp_sealed):
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
         entry = self.backup_entry(name)
+        entry.update(sealed)
         entry["included"] = included
-        entry["scope"] = "single-slice: %s / %s" % (app_id, sl)
+        entry["scope"] = "encrypted single-slice: %s / %s" % (app_id, sl)
         return 200, {"ok": True, "backup": entry}
 
-    def restore_backup_any(self, name):
+    def restore_backup_any(self, name, passphrase=None):
         if isinstance(name, str) and ".slice-" in name:
-            return self.restore_slice(name)
-        return self.restore_backup(name)
+            return self.restore_slice(name, passphrase)
+        return self.restore_backup(name, passphrase)
 
-    def restore_slice(self, name):
+    def restore_slice(self, name, passphrase=None):
         if not isinstance(name, str) or not BACKUP_RE.match(name) or ".." in name or "/" in name or "\\" in name:
             return 2, "invalid backup filename"
         full = os.path.join(self.backups_dir, name)
@@ -1582,7 +1975,17 @@ class ArchPanel(Panel):
             return 2, "invalid backup path"
         if not os.path.isfile(full) or os.path.islink(full):
             return 2, "backup not found: %s" % name
-        mid = name.split(".slice-", 1)[1][:-len(".tar.gz")]
+        encrypted = name.endswith(".zhbak")
+        if self._runtime_is_running():
+            return 2, "stop zero-horizon.service before restoring a slice backup"
+        try:
+            if encrypted:
+                _backup_password(passphrase)
+        except BackupError as error:
+            return 2, str(error)
+        mid = name.split(".slice-", 1)[1]
+        suffix = ".zhbak" if mid.endswith(".zhbak") else ".tar.gz"
+        mid = mid[:-len(suffix)]
         parts = mid.rsplit("_", 2)
         if len(parts) != 3:
             return 2, "cannot parse slice from filename"
@@ -1591,52 +1994,102 @@ class ArchPanel(Panel):
             return 2, "invalid slice selector in filename"
         msgs = []
         with self.action_lock:
-            stage = tempfile.mkdtemp(prefix=".restore-", dir=self.backups_dir)
+            if os.path.islink(self.backups_dir):
+                return 2, "refusing restore: backups directory is a symbolic link"
+            stage = tempfile.mkdtemp(prefix=".restore-slice-", dir=self.backups_dir)
             try:
-                with tarfile.open(full, "r:gz") as tf:
+                archive_path = decrypt_backup_archive(full, stage, passphrase) if encrypted else full
+                with tarfile.open(archive_path, "r:gz") as tf:
                     members = []
-                    for m in tf.getmembers():
-                        n = m.name
-                        if n.startswith("/") or ".." in n.split("/") or not (n == "slice" or n.startswith("slice/")):
-                            return 2, "slice backup contains unexpected member: %s" % n
-                        if os.path.basename(n) in BACKUP_EXCLUDE:
+                    all_members = tf.getmembers()
+                    if len(all_members) > 100000:
+                        return 2, "slice backup contains too many archive members"
+                    for member in all_members:
+                        name_part = member.name
+                        parts_path = name_part.rstrip("/").split("/")
+                        if (name_part.startswith("/") or any(part in ("", ".", "..") for part in parts_path)
+                                or not (name_part == "slice" or name_part.startswith("slice/"))):
+                            return 2, "slice backup contains unexpected member: %s" % name_part
+                        if os.path.basename(name_part) in BACKUP_EXCLUDE:
                             continue
-                        if not (m.isfile() or m.isdir()):
-                            return 2, "slice backup contains unsupported member type: %s" % n
-                        members.append(m)
+                        if not (member.isfile() or member.isdir()):
+                            return 2, "slice backup contains unsupported member type: %s" % name_part
+                        members.append(member)
                     try:
                         tf.extractall(stage, members=members, filter="data")
                     except TypeError:
                         tf.extractall(stage, members=members)
                 if sl == "config":
-                    src = os.path.join(stage, "slice", "config", "zero-horizon.conf")
-                    if not os.path.isfile(src):
+                    source = os.path.join(stage, "slice", "config", "zero-horizon.conf")
+                    if not os.path.isfile(source):
                         return 2, "slice backup has no config"
-                    shutil.copyfile(src, self.config_path)
+                    config_dir = os.path.dirname(self.config_path) or "."
+                    os.makedirs(config_dir, exist_ok=True)
+                    fd, staged = tempfile.mkstemp(prefix=".zero-horizon-config-", dir=config_dir)
+                    try:
+                        with os.fdopen(fd, "wb") as output, open(source, "rb") as input_file:
+                            shutil.copyfileobj(input_file, output)
+                            output.flush()
+                            os.fsync(output.fileno())
+                        os.chmod(staged, 0o600)
+                        os.replace(staged, self.config_path)
+                    finally:
+                        try:
+                            os.unlink(staged)
+                        except FileNotFoundError:
+                            pass
                     msgs.append("restored config -> %s" % self.config_path)
                 elif sl == "identity":
-                    src = os.path.join(stage, "slice", "apps", app_id + ".seed")
-                    if not os.path.isfile(src):
-                        return 2, "slice backup has no identity seed"
+                    source = os.path.join(stage, "slice", "apps", app_id + ".seed")
+                    if not os.path.isfile(source) or os.path.islink(source):
+                        return 2, "slice backup has no valid identity seed"
                     os.makedirs(self.apps_dir, mode=0o700, exist_ok=True)
-                    dst = os.path.join(self.apps_dir, app_id + ".seed")
-                    shutil.copyfile(src, dst)
-                    os.chmod(dst, 0o600)
-                    msgs.append("restored identity -> %s" % dst)
+                    if os.path.islink(self.apps_dir):
+                        return 2, "refusing restore: apps directory is a symbolic link"
+                    destination = os.path.join(self.apps_dir, app_id + ".seed")
+                    fd, staged = tempfile.mkstemp(prefix=".identity-", dir=self.apps_dir)
+                    try:
+                        with os.fdopen(fd, "wb") as output, open(source, "rb") as input_file:
+                            shutil.copyfileobj(input_file, output)
+                            output.flush()
+                            os.fsync(output.fileno())
+                        os.chmod(staged, 0o600)
+                        os.replace(staged, destination)
+                    finally:
+                        try:
+                            os.unlink(staged)
+                        except FileNotFoundError:
+                            pass
+                    msgs.append("restored identity -> %s" % destination)
                 elif sl == "source":
-                    src = os.path.join(stage, "slice", "source")
-                    dst = self.app_sources().get(app_id) or (self.load_index().get(app_id) or {}).get("source_dir")
-                    if not os.path.isdir(src):
-                        return 2, "slice backup has no source"
-                    if not dst:
-                        dst = os.path.join(self.workspaces_dir, app_id)
-                    if os.path.isdir(dst):
-                        shutil.rmtree(dst)
-                    os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
-                    shutil.copytree(src, dst, symlinks=False)
-                    msgs.append("restored source -> %s" % dst)
-            except (tarfile.TarError, OSError) as e:
-                return 1, "restore failed: %s" % e
+                    source = os.path.join(stage, "slice", "source")
+                    destination = self.app_sources().get(app_id) or (self.load_index().get(app_id) or {}).get("source_dir")
+                    if not os.path.isdir(source) or os.path.islink(source):
+                        return 2, "slice backup has no valid source"
+                    if not destination:
+                        destination = os.path.join(self.workspaces_dir, app_id)
+                    if os.path.islink(destination):
+                        return 2, "refusing restore over a symbolic link"
+                    previous = destination + ".pre-restore"
+                    if os.path.lexists(previous):
+                        return 2, "a prior source restore staging path exists"
+                    if os.path.isdir(destination):
+                        os.replace(destination, previous)
+                    try:
+                        shutil.copytree(source, destination, symlinks=False)
+                    except Exception:
+                        if os.path.isdir(destination):
+                            shutil.rmtree(destination, ignore_errors=True)
+                        if os.path.isdir(previous):
+                            os.replace(previous, destination)
+                        raise
+                    if os.path.isdir(previous):
+                        shutil.rmtree(previous, ignore_errors=True)
+                    msgs.append("restored source -> %s" % destination)
+            except BackupError as error:
+                return 2, str(error)
+            except (tarfile.TarError, OSError, ValueError) as error:
+                return 1, "restore failed: %s" % error
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
         return 0, "restored %s: %s" % (name, "; ".join(msgs))
@@ -1933,9 +2386,14 @@ zero-horizon mode zero-os</pre>
       <div class="card"><h3>App MCP Grant Matrix</h3><div class="role">Enrolled apps, their MCP flag, and declared / registered actions and modules.</div><div id="mcp-matrix"></div></div>
     </section>
     <section class="view" id="v-backups">
+      <div class="card">
+        <h3>Encrypted Backup Passphrase</h3>
+        <div class="role">Use a unique passphrase of at least 16 UTF-8 bytes. It is sent only for this backup/restore request and is never stored by Zero Horizon. Keep it separately: losing it makes the backup unrecoverable. Stop <span class="mono">zero-horizon.service</span> before creating or restoring any full or single-slice backup.</div>
+        <div class="row"><input type="password" id="bk-passphrase" autocomplete="new-password" placeholder="Backup passphrase (16+ bytes)" style="flex:1" /><span class="pill">AES-256-CTR + HMAC-SHA-256</span></div>
+      </div>
       <div class="grid2">
-        <div class="card"><h3>Full Single-Box Backup</h3><div class="role"><span class="mono">&lt;host&gt;-zero-horizon-&lt;timestamp&gt;.tar.gz</span> of app identities and config (panel token and TLS key excluded).</div><button class="pri" id="bk-full">Create full backup</button></div>
-        <div class="card"><h3>Single-Slice Backup</h3><div class="role"><span class="mono">&lt;host&gt;-&lt;app-id&gt;-&lt;slice&gt;-&lt;timestamp&gt;.tar.gz</span></div>
+        <div class="card"><h3>Full Single-Box Backup</h3><div class="role"><span class="mono">&lt;host&gt;-zero-horizon-&lt;timestamp&gt;.zhbak</span> — encrypted local runtime state, durable data, runtime seed, app state, workspaces, local pairing and Terminal V4 state. Stop <span class="mono">zero-horizon.service</span> first for a consistent snapshot.</div><button class="pri" id="bk-full">Create full backup</button></div>
+        <div class="card"><h3>Single-Slice Backup</h3><div class="role"><span class="mono">&lt;host&gt;-&lt;app-id&gt;-&lt;slice&gt;-&lt;timestamp&gt;.zhbak</span></div>
           <div class="row"><select id="bk-slice" style="flex:1"></select><button class="pri" id="bk-slice-go">Create slice backup</button></div></div>
       </div>
       <div class="msg" id="bk-msg"></div>
@@ -2259,11 +2717,27 @@ $("lp-invitation-file").addEventListener("change",function(){
 });
 
 function reloadBackups(){return api("/api/backups").then(function(r){renderBackups(r.body);});}
-$("bk-full").addEventListener("click",function(){post("/api/backups/create",{}).then(function(r){$("bk-msg").textContent=r.body.ok?"Created "+r.body.backup.file:(r.body.error||"backup failed");return reloadBackups();}).catch(function(e){showErr("backup: "+e.message);});});
-$("bk-slice-go").addEventListener("click",function(){var v=($("bk-slice").value||"").split("|");if(v.length!==2){$("bk-msg").textContent="No slice available.";return;}
- post("/api/backups/create",{app_id:v[0],slice:v[1]}).then(function(r){$("bk-msg").textContent=r.body.ok?"Created "+r.body.backup.file:(r.body.error||"slice backup failed");return reloadBackups();}).catch(function(e){showErr("slice backup: "+e.message);});});
-$("bk-table").addEventListener("click",function(ev){var f=ev.target&&ev.target.getAttribute("data-restore");if(!f)return;if(!confirm("Restore backup "+f+"?"))return;
- post("/api/backups/restore",{file:f}).then(function(r){$("bk-msg").textContent=r.body.output||r.body.error||("HTTP "+r.status);return reloadBackups();}).catch(function(e){showErr("restore: "+e.message);});});
+function backupPassphrase(){return $("bk-passphrase").value||"";}
+function clearBackupPassphrase(){$("bk-passphrase").value="";}
+$("bk-full").addEventListener("click",function(){
+ var passphrase=backupPassphrase();
+ if(passphrase.length<16){$("bk-msg").textContent="Enter a backup passphrase of at least 16 UTF-8 bytes.";return;}
+ post("/api/backups/create",{passphrase:passphrase}).then(function(r){$("bk-msg").textContent=r.body.ok?"Created encrypted backup "+r.body.backup.file:(r.body.error||"backup failed");return reloadBackups();}).catch(function(e){showErr("backup: "+e.message);}).finally(clearBackupPassphrase);
+});
+$("bk-slice-go").addEventListener("click",function(){
+ var v=($("bk-slice").value||"").split("|");
+ if(v.length!==2){$("bk-msg").textContent="No slice available.";return;}
+ var passphrase=backupPassphrase();
+ if(passphrase.length<16){$("bk-msg").textContent="Enter a backup passphrase of at least 16 UTF-8 bytes.";return;}
+ post("/api/backups/create",{app_id:v[0],slice:v[1],passphrase:passphrase}).then(function(r){$("bk-msg").textContent=r.body.ok?"Created encrypted backup "+r.body.backup.file:(r.body.error||"slice backup failed");return reloadBackups();}).catch(function(e){showErr("slice backup: "+e.message);}).finally(clearBackupPassphrase);
+});
+$("bk-table").addEventListener("click",function(ev){
+ var f=ev.target&&ev.target.getAttribute("data-restore");if(!f)return;
+ if(!confirm("Restore backup "+f+"? Stop zero-horizon.service first for full runtime restores."))return;
+ var passphrase=backupPassphrase();
+ if(f.endsWith(".zhbak")&&passphrase.length<16){$("bk-msg").textContent="Enter the backup passphrase (16+ bytes) before restoring this encrypted backup.";return;}
+ post("/api/backups/restore",{file:f,passphrase:passphrase}).then(function(r){$("bk-msg").textContent=r.body.output||r.body.error||("HTTP "+r.status);return reloadBackups();}).catch(function(e){showErr("restore: "+e.message);}).finally(clearBackupPassphrase);
+});
 $("rt-restart").addEventListener("click",function(){if(!confirm("Restart zero-horizon.service?"))return;post("/api/runtime/restart",{}).then(function(r){$("rt-msg").textContent=(r.ok?"restart ok":"restart failed (exit "+r.body.exit_code+")")+(r.body.output?": "+r.body.output:"");}).catch(function(e){showErr("restart: "+e.message);});});
 $("revoke").addEventListener("click",function(){post("/api/sessions/revoke",{}).then(function(r){$("revoke-msg").textContent="Revoked "+txt(r.body.revoked)+" other session(s). Active: "+txt(r.body.active_sessions);}).catch(function(e){showErr("revoke: "+e.message);});});
 $("logs-refresh").addEventListener("click",function(){api("/api/logs").then(function(r){$("logs").textContent=r.body.logs||"(no logs)";}).catch(function(e){showErr("logs: "+e.message);});});
@@ -2469,17 +2943,23 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/backups/create":
             if body.get("slice"):
                 try:
-                    code, resp = self.panel.create_slice_backup(body.get("app_id"), body.get("slice"))
-                except (OSError, tarfile.TarError) as e:
-                    return self._send(500, {"ok": False, "error": "slice backup failed: %s" % e})
+                    code, resp = self.panel.create_slice_backup(
+                        body.get("app_id"), body.get("slice"), body.get("passphrase")
+                    )
+                except BackupError as error:
+                    return self._send(400, {"ok": False, "error": str(error)})
+                except (OSError, tarfile.TarError) as error:
+                    return self._send(500, {"ok": False, "error": "slice backup failed: %s" % error})
                 return self._send(code, resp)
             try:
-                entry = self.panel.create_backup()
-            except (OSError, tarfile.TarError) as e:
-                return self._send(500, {"ok": False, "error": "backup failed: %s" % e})
+                entry = self.panel.create_backup(body.get("passphrase"))
+            except BackupError as error:
+                return self._send(400, {"ok": False, "error": str(error)})
+            except (OSError, tarfile.TarError) as error:
+                return self._send(500, {"ok": False, "error": "backup failed: %s" % error})
             return self._send(200, {"ok": True, "backup": entry})
         if path == "/api/backups/restore":
-            rc, out = self.panel.restore_backup_any(body.get("file"))
+            rc, out = self.panel.restore_backup_any(body.get("file"), body.get("passphrase"))
             code = 200 if rc == 0 else (400 if rc == 2 else 500)
             return self._send(code, {"ok": rc == 0, "output": out, "backups": self.panel.list_backups_scoped()})
         if path == "/api/sessions/revoke":
