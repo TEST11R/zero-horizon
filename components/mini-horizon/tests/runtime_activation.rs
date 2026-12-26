@@ -107,11 +107,23 @@ fn auto_with_live_raw_cp167_socket_stays_host_os_and_does_not_connect() {
     let status = wait_for_status(&dir);
     stop(child);
     assert!(status.contains("\"mode\": \"host-os\""), "{status}");
-    assert!(status.contains("\"activation_state\": \"host_managed_not_fully_activated\""), "{status}");
+    assert!(
+        status.contains("\"activation_state\": \"host_managed_not_fully_activated\""),
+        "{status}"
+    );
     assert!(status.contains("\"zero_os_detected\": false"), "{status}");
-    assert!(status.contains("\"fully_zero_activated\": false"), "{status}");
-    assert!(status.contains("\"live_zero_os_kernel_qualified\": false"), "{status}");
-    assert!(status.contains("not an authenticated owner proxy"), "{status}");
+    assert!(
+        status.contains("\"fully_zero_activated\": false"),
+        "{status}"
+    );
+    assert!(
+        status.contains("\"live_zero_os_kernel_qualified\": false"),
+        "{status}"
+    );
+    assert!(
+        status.contains("not an authenticated owner proxy"),
+        "{status}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
