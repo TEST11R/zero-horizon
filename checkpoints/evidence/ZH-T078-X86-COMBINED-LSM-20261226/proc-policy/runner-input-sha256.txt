@@ -1,0 +1,6 @@
+35abf642809462d6834ac690e726710e21eca644b29127bf812b5834b298d47a  /tmp/zh078-bpf-obj/arch/x86/boot/bzImage
+4efaa0fac42fa5e5832247faac8f24fd65ad37212a64a01666341e20e6bf9c22  /data/zero-horizon/zero-core/bin-x86/arcum-bpf-command-policy-guest
+34698a36117f9de6aba3b76818e809c299907da8ab943302eb8b85b587dec66f  /tmp/zh078-x86-combined-proc-file-policy/.x86-qemu.TocHOJ/root/init
+4ce311758fd7f695399b30520c1eae4bef3f3af05ecc420326b4d000b51b0fda  /tmp/zh078-x86-combined-proc-file-policy/.x86-qemu.TocHOJ/initramfs.cpio.gz
+d28ac2f9da912ca0334241e4ebd4092011b8f26eb213206a5436f6fc48a5f385  /tmp/zh078-x86-combined-proc-file-policy/full-seal-init-run-1.serial.log
+092553a874d648d3debeb599d842baa5ad65246b177668466aa084b712750bb0  /tmp/zh078-x86-combined-proc-file-policy/full-seal-init-run-1.serial.log.gz

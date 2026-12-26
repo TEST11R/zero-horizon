@@ -18,6 +18,8 @@ runs=3
 # followed by CP081/082 task-free identity cleanup.
 modes="full-seal-init guardian-owner-death task-free-cleanup"
 if printenv X86_QEMU_MODES >/dev/null 2>&1; then modes=$(printenv X86_QEMU_MODES); fi
+lsm_list="lockdown,capability,landlock,yama,apparmor,bpf,ima,evm,zeromium"
+if printenv X86_LSM_LIST >/dev/null 2>&1; then lsm_list=$(printenv X86_LSM_LIST); fi
 if printenv QEMU_SYSTEM_X86_64 >/dev/null 2>&1; then qemu=$(printenv QEMU_SYSTEM_X86_64); fi
 if printenv X86_CC >/dev/null 2>&1; then cc=$(printenv X86_CC); fi
 if printenv E2E_RUNS >/dev/null 2>&1; then runs=$(printenv E2E_RUNS); fi
@@ -52,6 +54,9 @@ for mode in $modes; do
     case "$mode" in
         full-seal-init) marker=ZH044_X86_64_FULL_SEAL_INIT_PASS; init_arg=--full-seal-init ;;
         guardian-owner-death) marker=ZH065_GUARDIAN_OWNER_DEATH_REAPER_PASS; init_arg=--guardian-owner-death ;;
+        guardian-primary-crash-partial-progress) marker=ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS; init_arg=--guardian-primary-crash-partial-progress ;;
+        guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS; init_arg=--guardian-primary-crash-inflight-progress ;;
+        guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS; init_arg=--guardian-primary-crash-inflight-exiting-progress ;;
         arm-success)
             echo "arm-success is obsolete: current production ARM requires an active Guardian; use guardian-owner-death" >&2
             exit 2
@@ -67,7 +72,7 @@ for mode in $modes; do
         timeout 240 "$qemu" -machine q35 -cpu max -smp 2 -m 2048 \
             -accel tcg,thread=multi -nographic -monitor none -no-reboot \
             -kernel "$kernel" -initrd "$tmp/initramfs.cpio.gz" \
-            -append "console=ttyS0 earlyprintk=serial,ttyS0 loglevel=7 panic=-1 lsm=lockdown,capability,landlock,yama,apparmor,bpf,ima,evm rdinit=/init -- $init_arg" \
+            -append "console=ttyS0 earlyprintk=serial,ttyS0 loglevel=7 panic=-1 lsm=$lsm_list rdinit=/init -- $init_arg" \
             > "$log" 2>&1 || {
                 echo "FAIL x86 $mode run $run; see $log" >&2
                 tail -160 "$log" >&2
@@ -100,18 +105,46 @@ for mode in $modes; do
                 exit 1
             }
         fi
-        if [ "$mode" = "task-free-capacity-primary-crash-after-signal" ]; then
-            grep -q 'bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1' "$log" || {
-                echo "FAIL x86 CP102 primary did not prove exact accepted-signal interruption run $run" >&2; tail -160 "$log" >&2; exit 1;
+        if [ "$mode" = "guardian-primary-crash-partial-progress" ]; then
+            grep -q 'PASS CP067 pre-seeded progress state=2 slot=' "$log" || {
+                echo "FAIL x86 CP067 accepted-progress slot was not seeded run $run" >&2; tail -120 "$log" >&2; exit 1;
             }
+            grep -q 'ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS' "$log" || {
+                echo "FAIL x86 CP067 standby did not skip accepted progress run $run" >&2; tail -120 "$log" >&2; exit 1;
+            }
+        fi
+        if [ "$mode" = "guardian-primary-crash-inflight-progress" ]; then
+            grep -q 'PASS CP067 pre-seeded progress state=1 slot=.*target_exiting=0' "$log" || {
+                echo "FAIL x86 CP067 live INFLIGHT slot was not seeded run $run" >&2; tail -120 "$log" >&2; exit 1;
+            }
+            grep -q 'ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS' "$log" || {
+                echo "FAIL x86 CP067 standby did not resume live INFLIGHT slot run $run" >&2; tail -120 "$log" >&2; exit 1;
+            }
+        fi
+        if [ "$mode" = "guardian-primary-crash-inflight-exiting-progress" ]; then
+            grep -q 'PASS CP067 pre-seeded progress state=1 slot=.*target_exiting=1' "$log" || {
+                echo "FAIL x86 CP067 exiting INFLIGHT slot was not seeded run $run" >&2; tail -120 "$log" >&2; exit 1;
+            }
+            grep -q 'PASS CP067 task_free removed exiting workload identity and procfs entry before Guardian takeover' "$log" || {
+                echo "FAIL x86 CP067 exiting workload was not auto-reaped before takeover run $run" >&2; tail -120 "$log" >&2; exit 1;
+            }
+            grep -q 'ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS' "$log" || {
+                echo "FAIL x86 CP067 standby did not skip reaped INFLIGHT slot run $run" >&2; tail -120 "$log" >&2; exit 1;
+            }
+        fi
+        if [ "$mode" = "task-free-capacity-primary-crash-after-signal" ]; then
+            # The guest itself checks exact INFLIGHT and ACCEPTED progress,
+            # full-capacity inventory retirement, and primary/standby exits.
+            # Do not grep interleavable printk/user-console counter lines:
+            # printk can split those diagnostics without changing test state.
             grep -q 'PASS CP102 primary returned after SIGKILL acceptance with selected full-capacity workload progress still INFLIGHT' "$log" || {
                 echo "FAIL x86 CP102 primary never returned with INFLIGHT progress run $run" >&2; tail -160 "$log" >&2; exit 1;
             }
             grep -q 'PASS CP102 standby resumed interrupted full-capacity INFLIGHT slot and persisted ACCEPTED' "$log" || {
                 echo "FAIL x86 CP102 standby did not resume INFLIGHT progress run $run" >&2; tail -160 "$log" >&2; exit 1;
             }
-            grep -q 'arcum-guardian-standby: failover revoke complete matched=66 signaled=66 failed=0' "$log" || {
-                echo "FAIL x86 CP102 standby did not reap all 66 members run $run" >&2; tail -160 "$log" >&2; exit 1;
+            grep -q 'ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS' "$log" || {
+                echo "FAIL x86 CP102 full-capacity failover guest assertions missing run $run" >&2; tail -160 "$log" >&2; exit 1;
             }
         fi
         if grep -aEq 'Kernel panic|BUG:|WARNING:.*workqueue' "$log"; then

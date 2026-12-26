@@ -787,6 +787,49 @@ static int test_owner_command_disposition(void) {
     return 0;
 }
 
+static int read_one_byte_path(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char byte;
+    ssize_t n;
+    do { n = read(fd, &byte, sizeof byte); } while (n < 0 && errno == EINTR);
+    int saved = errno;
+    close(fd);
+    if (n != 1) {
+        errno = n < 0 ? saved : EIO;
+        return -1;
+    }
+    return 0;
+}
+
+/* The sealed file_permission hook keeps /proc/cmdline readable by inode
+ * identity, but restricts other procfs files to the exact seal owner. */
+static int test_proc_file_revoke_policy(void) {
+    if (read_one_byte_path("/proc/cmdline") != 0 ||
+        read_one_byte_path("/proc/self/status") != 0) {
+        fprintf(stderr, "FAIL seal owner cannot read proc cmdline/status errno=%d\\n", errno);
+        return -1;
+    }
+    pid_t child = fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        errno = 0;
+        if (read_one_byte_path("/proc/self/status") == 0 || errno != EPERM)
+            _exit(2);
+        if (read_one_byte_path("/proc/cmdline") != 0)
+            _exit(3);
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL proc file revoke child status=%d errno=%d\\n", status, errno);
+        return -1;
+    }
+    puts("PASS Zeromium-locked proc file policy: exact /proc/cmdline inode remains readable; non-owner /proc/self/status is EPERM");
+    return 0;
+}
+
 static int test_nonowner_all_commands(int seeded_map) {
     pid_t child = fork();
     if (child < 0) return -1;
@@ -5475,19 +5518,52 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
                     goto fail;
                 }
                 if (progress_seed_state == 1U) {
+                    uint32_t stale_slot = UINT32_MAX;
+                    int inventory_gone = 0;
+                    for (int attempt = 0; attempt < 300; attempt++) {
+                        errno = 0;
+                        int slot_rc = arcum_seal_test_find_inventory_slot(
+                            (uint32_t)workload, &stale_slot);
+                        if (slot_rc != 0 && errno == ENOENT) {
+                            inventory_gone = 1;
+                            break;
+                        }
+                        if (slot_rc != 0) {
+                            perror("CP067 task_free inventory cleanup verification");
+                            goto fail;
+                        }
+                        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+                        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+                    }
+                    if (!inventory_gone) {
+                        fprintf(stderr,
+                                "FAIL CP067 task_free retained exiting workload inventory identity slot=%u after bounded wait\\n",
+                                stale_slot);
+                        goto fail;
+                    }
                     char stat_path[64];
                     snprintf(stat_path, sizeof stat_path, "/proc/%d/stat", workload);
-                    int stat_fd = open(stat_path, O_RDONLY | O_CLOEXEC);
-                    if (stat_fd >= 0) {
-                        close(stat_fd);
-                        fprintf(stderr, "FAIL CP067 exiting workload was not auto-reaped before takeover\n");
+                    int procfs_gone = 0;
+                    for (int attempt = 0; attempt < 300; attempt++) {
+                        int stat_fd = open(stat_path, O_RDONLY | O_CLOEXEC);
+                        if (stat_fd < 0 && errno == ENOENT) {
+                            procfs_gone = 1;
+                            break;
+                        }
+                        if (stat_fd >= 0) {
+                            close(stat_fd);
+                        } else if (errno != EINTR) {
+                            perror("CP067 procfs auto-reap verification");
+                            goto fail;
+                        }
+                        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
+                        while (nanosleep(&pause, &pause) != 0 && errno == EINTR) {}
+                    }
+                    if (!procfs_gone) {
+                        fprintf(stderr, "FAIL CP067 exiting workload procfs entry remained after bounded wait\\n");
                         goto fail;
                     }
-                    if (errno != ENOENT) {
-                        perror("CP067 auto-reap verification");
-                        goto fail;
-                    }
-                    puts("PASS CP067 exiting workload auto-reaped before Guardian takeover");
+                    puts("PASS CP067 task_free removed exiting workload identity and procfs entry before Guardian takeover");
                 }
             }
             if (arcum_seal_test_set_reaper_progress(
@@ -7108,6 +7184,7 @@ int main(int argc, char **argv) {
         perror("test-only command-guard activation"); return 1;
     }
     puts("PASS production command guard activated with frozen exact pid_tgid owner map");
+    if (full_init && test_proc_file_revoke_policy() != 0) return 1;
 
     if (test_owner_positive_controls(map_fd) != 0) return 1;
     for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {

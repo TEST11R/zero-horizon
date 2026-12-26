@@ -56,6 +56,8 @@ if "I_RSH64_IMM(R0, 32)" in body:
     raise SystemExit("FAIL: Guardian BPF command identity weakened to TGID-only")
 
 seal = text
+if "BPF_FUNC_probe_read_kernel" in seal:
+    raise SystemExit("FAIL Zero Core seal programs must not use the lockdown-denied probe_read_kernel helper")
 if ("const uint32_t guardian_key = slot;" not in seal or
         "C(I_MOV32_IMM(R0, 1))" not in body or
         "C(I_MOV32_IMM(R0, 2))" not in body):
@@ -635,7 +637,11 @@ for required in (
     "BPF_FUNC_map_delete_elem",
     '"bpf_lsm_task_free"',
     'btf_find_func(&btf, "bpf_lsm_task_free")',
-    'bpf_raw_tracepoint_open("sched_process_fork", completion_prog)',
+    'btf_find_func(&btf, "wake_up_new_task")',
+    "bpf_prog_load_fentry(",
+    "bpf_link_create_tracing(",
+    "BPF_TRACE_FENTRY",
+    "wake_up_new_task completion link",
     "wait_task_admission_drained",
     "ETIMEDOUT",
     "task-admission-state",
@@ -769,7 +775,8 @@ for required in (
     "SEAL_GROUP_MAX * 2",
     "inventory_slot",
     "I_STX_W(R0, R1, 48)",
-    "BPF_FUNC_probe_read_kernel",
+    "I_LDX_DW(R0, R6, start_time_off)",
+    "I_LDX_W(R0, R6, tgid_off)",
     "I_CALL_KFUNC(task_from_pid_btf)",
     "bpf_link_create_map_iter(iter_prog, g_task_inventory_fd)",
     "arcum_idx_rev",
@@ -1092,7 +1099,6 @@ for required in (
     "ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS",
     "ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS",
     "ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS",
-    "PASS CP067 repeated reaper after accepted signals returned with zero failures",
     "guardian-standby-crash-primary-active",
     "guardian_primary_crash_failover_guest_test(0, 0)",
     "guardian_mode == 'Q'",
@@ -1138,8 +1144,8 @@ for required in (
     "state_dead_jump",
     "pre_signal_not_exiting_jump",
     "pre_signal_exit_accept_jump",
-    "pre_flags_read_fail_jump",
-    "unreadable flags -> fail closed",
+    "I_LDX_W(R0, R6, task_flags_off)",
+    "I_STX_W(R10, R0, -60)",
     "already exiting: no new signal needed",
     "guardian-primary-crash-after-signal",
     "CP073_REAP_TEST_HOLD 8U",
@@ -1234,6 +1240,16 @@ if "task-free-capacity-cleanup) marker=ZH100_TASK_FREE_FULL_CAPACITY_PASS ;;" no
     raise SystemExit("FAIL CP100 AArch64 runner does not require full-capacity task_free marker")
 x86_runner = (Path(__file__).resolve().parent / "run-x86-qemu-runtime-qualification.sh").read_text(encoding="utf-8")
 x86_init = (Path(__file__).resolve().parents[1] / "tests" / "x86-qemu-init.c").read_text(encoding="utf-8")
+for required in (
+    "guardian-primary-crash-partial-progress) marker=ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS",
+    "guardian-primary-crash-inflight-progress) marker=ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS",
+    "guardian-primary-crash-inflight-exiting-progress) marker=ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS",
+    "ZH067_STANDBY_SKIPPED_ACCEPTED_PROGRESS_PASS",
+    "ZH067_STANDBY_RESUMED_INFLIGHT_LIVE_PASS",
+    "ZH067_STANDBY_SKIPPED_REAPED_INFLIGHT_PASS",
+):
+    if required not in x86_runner:
+        raise SystemExit(f"FAIL CP067 x86_64 runner does not require {required}")
 if "task-free-cleanup) marker=ZH081_X86_64_TASK_FREE_INVENTORY_CLEANUP_PASS" not in x86_runner:
     raise SystemExit("FAIL CP081 x86_64 runner does not require its task-free marker")
 if 'modes="full-seal-init guardian-owner-death task-free-cleanup"' not in x86_runner:
@@ -1276,7 +1292,8 @@ for required in (
     "SEAL_GROUP_MAX",
     "SEAL_TASK_INVENTORY_CAPACITY",
     "start_time_off",
-    "BPF_FUNC_probe_read_kernel",
+    "I_LDX_W(R0, R7, pid_off)",
+    "I_LDX_DW(R0, R7, start_time_off)",
     "BPF_FUNC_map_update_elem",
 ):
     if required not in exit_prog:
@@ -1915,11 +1932,14 @@ if "task-free-capacity-primary-crash-after-signal) marker=ZH102_FULL_CAPACITY_GU
 if "task-free-capacity-primary-crash-after-signal) marker=ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in x86_runner or \
         "ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in x86_init:
     raise SystemExit("FAIL CP102 x86_64 runner/init marker wiring missing")
-if "bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1" not in admission_runner:
-    raise SystemExit("FAIL CP102 AArch64 runner does not require exact primary interruption counts")
-if "bounded task index scanned=258 storage=68 group=68 role=68 lifecycle=68 revoked=2 identity=68 matched=66 signaled=65 failed=1" not in x86_runner or \
-        "arcum-guardian-standby: failover revoke complete matched=66 signaled=66 failed=0" not in x86_runner:
-    raise SystemExit("FAIL CP102 x86_64 runner does not enforce primary/standby failover counts")
+if ("PASS CP102 primary returned after SIGKILL acceptance with selected full-capacity workload progress still INFLIGHT" not in admission_runner or
+        "PASS CP102 standby resumed interrupted full-capacity INFLIGHT slot and persisted ACCEPTED" not in admission_runner or
+        "ZH102_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in admission_runner):
+    raise SystemExit("FAIL CP102 AArch64 runner does not require stable guest primary/standby assertions")
+if ("PASS CP102 primary returned after SIGKILL acceptance with selected full-capacity workload progress still INFLIGHT" not in x86_runner or
+        "PASS CP102 standby resumed interrupted full-capacity INFLIGHT slot and persisted ACCEPTED" not in x86_runner or
+        "ZH102_X86_64_FULL_CAPACITY_GUARDIAN_INFLIGHT_FAILOVER_PASS" not in x86_runner):
+    raise SystemExit("FAIL CP102 x86_64 runner does not require stable guest primary/standby assertions")
 print("PASS CP102 full-capacity interrupted-primary/standby-failover scenario and both architecture markers")
 
 

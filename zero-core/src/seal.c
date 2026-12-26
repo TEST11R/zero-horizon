@@ -67,6 +67,9 @@
 #ifndef BPF_PROG_TYPE_RAW_TRACEPOINT
 #define BPF_PROG_TYPE_RAW_TRACEPOINT 17
 #endif
+#ifndef BPF_TRACE_FENTRY
+#define BPF_TRACE_FENTRY 24
+#endif
 #ifndef BPF_TRACE_ITER
 #define BPF_TRACE_ITER 28
 #endif
@@ -165,10 +168,6 @@
 #ifndef BPF_FUNC_get_current_pid_tgid
 #define BPF_FUNC_get_current_pid_tgid 14
 #endif
-#ifndef BPF_FUNC_probe_read_kernel
-#define BPF_FUNC_probe_read_kernel 113
-#endif
-
 /* BTF constants. */
 #define BTF_MAGIC  0xEB9F
 #define BTF_KIND_STRUCT 4
@@ -1198,6 +1197,71 @@ static int bpf_link_create_map_iter(int prog_fd, int map_fd) {
     return (int)sys_bpf(BPF_LINK_CREATE, &attr, sizeof attr);
 }
 
+static int bpf_prog_load_fentry(struct bpf_raw_insn *insns, int insn_cnt,
+                                 int btf_id, const char *name) {
+    char license[] = "GPL";
+    char log[65536];
+    memset(log, 0, sizeof log);
+    struct {
+        uint32_t prog_type;
+        uint32_t insn_cnt;
+        uint64_t insns;
+        uint64_t license;
+        uint32_t log_level;
+        uint32_t log_size;
+        uint64_t log_buf;
+        uint32_t kern_version;
+        uint32_t prog_flags;
+        char prog_name[16];
+        uint32_t prog_ifindex;
+        uint32_t expected_attach_type;
+        uint32_t prog_btf_fd;
+        uint32_t func_info_rec_size;
+        uint64_t func_info;
+        uint32_t func_info_cnt;
+        uint32_t line_info_rec_size;
+        uint64_t line_info;
+        uint32_t line_info_cnt;
+        uint32_t attach_btf_id;
+    } attr;
+    memset(&attr, 0, sizeof attr);
+    attr.prog_type = BPF_PROG_TYPE_TRACING;
+    attr.insn_cnt = (uint32_t)insn_cnt;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)license;
+    attr.log_level = 1;
+    attr.log_size = sizeof log;
+    attr.log_buf = (uint64_t)(uintptr_t)log;
+    attr.expected_attach_type = BPF_TRACE_FENTRY;
+    attr.attach_btf_id = (uint32_t)btf_id;
+    if (name) {
+        size_t nl = strlen(name);
+        if (nl > 15) nl = 15;
+        memcpy(attr.prog_name, name, nl);
+    }
+    int fd = (int)sys_bpf(BPF_PROG_LOAD, &attr, sizeof attr);
+    if (fd < 0)
+        fprintf(stderr, "arcum-seal: fentry prog_load %s failed: %s\\nverifier: %s\\n",
+                name ? name : "?", strerror(errno), log);
+    return fd;
+}
+
+static int bpf_link_create_tracing(int prog_fd, int attach_type) {
+    struct {
+        uint32_t prog_fd;
+        uint32_t target_fd;
+        uint32_t attach_type;
+        uint32_t flags;
+        uint32_t target_btf_id;
+    } attr;
+    /* Kernel-function BTF ID is bound at BPF_PROG_LOAD. BPF_LINK_CREATE
+     * uses target_fd=0 and target_btf_id=0 for a vmlinux fentry link. */
+    memset(&attr, 0, sizeof attr);
+    attr.prog_fd = (uint32_t)prog_fd;
+    attr.attach_type = (uint32_t)attach_type;
+    return (int)sys_bpf(BPF_LINK_CREATE, &attr, sizeof attr);
+}
+
 static int bpf_prog_load_raw_tracepoint(struct bpf_raw_insn *insns,
                                         int insn_cnt, const char *name) {
     char license[] = "GPL";
@@ -2028,29 +2092,16 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
     E(I_LDX_DW(R9, R10, -24));                /* expected start_time */
     start_zero_jump = n;
     E(I_JEQ_IMM(R9, 0, 0));                   /* supervisor relies on TASK_STORAGE */
-    E(I_MOV64_REG(R1, R10));
-    E(I_ADD64_IMM(R1, -40));
-    E(I_MOV64_IMM(R2, 8));
-    E(I_MOV64_REG(R3, R6));
-    E(I_ADD64_IMM(R3, start_time_off));
-    E(I_CALL(BPF_FUNC_probe_read_kernel));
-    start_read_fail_jump = n;
-    E(I_JNE_IMM(R0, 0, 0));
-    E(I_LDX_DW(R0, R10, -40));
+    E(I_LDX_DW(R0, R6, start_time_off));
+    E(I_STX_DW(R10, R0, -40));
     start_mismatch_jump = n;
     E(I_JNE_REG(R0, R9, 0));
     after_start_time_label = n;
 
     if (!revoke_only) {
         /* Do not signal the broker even when it is a protected supervisor. */
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -44));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R6));
-        E(I_ADD64_IMM(R3, tgid_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        owner_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_W(R0, R6, tgid_off));
+        E(I_STX_W(R10, R0, -44));
         E(I_MOV32_IMM(R0, 0));
         E(I_ST_W(R10, -4, 0));
         E(I_LD_MAP_FD_LO(R1, owner_tid_fd));
@@ -2145,18 +2196,9 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
 
         /* Snapshot target flags immediately before helper entry. The helper
          * itself rejects PF_KTHREAD/PF_EXITING before it attempts delivery. */
-        E(I_MOV32_IMM(R0, -1));
-        E(I_ST_W(R10, -56, -1));
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -56));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R6));
-        E(I_ADD64_IMM(R3, task_flags_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        pre_flags_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));               /* unreadable flags -> fail closed */
-        E(I_LDX_W(R0, R10, -56));
-        E(I_STX_W(R10, R0, -60));             /* preserve pre-helper flags */
+        E(I_LDX_W(R0, R6, task_flags_off));
+        E(I_STX_W(R10, R0, -56));
+        E(I_STX_W(R10, R0, -60));             /* preserve pre-signal flags */
         E(I_AND64_IMM(R0, SEAL_PF_EXITING));
         pre_signal_not_exiting_jump = n;
         E(I_JEQ_IMM(R0, 0, 0));
@@ -2194,15 +2236,8 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         signal_eagain_to_flags_jump = n;
         E(I_JA(0));
         flags_probe_label = n;
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -56));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R6));
-        E(I_ADD64_IMM(R3, task_flags_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        flags_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));
-        E(I_LDX_W(R0, R10, -56));
+        E(I_LDX_W(R0, R6, task_flags_off));
+        E(I_STX_W(R10, R0, -56));
         E(I_AND64_IMM(R0, SEAL_PF_EXITING));
         flags_not_exiting_jump = n;
         E(I_JNE_IMM(R0, 0, 0));               /* post-call PF_EXITING -> accepted */
@@ -2210,29 +2245,15 @@ static int build_task_reap_map_iter_prog(struct bpf_raw_insn *out, int max,
         /* Some kernels clear PF_EXITING before the zombie/dead task is
          * finally removed. exit_state independently covers that terminal
          * state; neither error code alone is enough to mark a slot accepted. */
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -56));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R6));
-        E(I_ADD64_IMM(R3, task_exit_state_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        exit_state_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));
-        E(I_LDX_W(R0, R10, -56));
+        E(I_LDX_W(R0, R6, task_exit_state_off));
+        E(I_STX_W(R10, R0, -56));
         exit_state_nonzero_jump = n;
         E(I_JNE_IMM(R0, 0, 0));
 
         /* A final TASK_DEAD check covers kernels where exit_state and
          * PF_EXITING are cleared/transitioned before the task is unlinked. */
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -56));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R6));
-        E(I_ADD64_IMM(R3, task_state_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        state_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));
-        E(I_LDX_W(R0, R10, -56));
+        E(I_LDX_W(R0, R6, task_state_off));
+        E(I_STX_W(R10, R0, -56));
         E(I_AND64_IMM(R0, SEAL_TASK_DEAD));
         state_not_dead_jump = n;
         E(I_JEQ_IMM(R0, 0, 0));
@@ -2506,20 +2527,10 @@ static int build_task_exit_identity_prog(struct bpf_raw_insn *out, int max,
     SKIP(I_JGE_REG(R0, R1, 0));                /* outside 64..127 */
 
     /* Capture exact kernel identity before any further helper call. */
-    E(I_MOV64_REG(R1, R10));
-    E(I_ADD64_IMM(R1, -16));
-    E(I_MOV64_IMM(R2, 4));
-    E(I_MOV64_REG(R3, R7));
-    E(I_ADD64_IMM(R3, pid_off));
-    E(I_CALL(BPF_FUNC_probe_read_kernel));
-    SKIP(I_JNE_IMM(R0, 0, 0));
-    E(I_MOV64_REG(R1, R10));
-    E(I_ADD64_IMM(R1, -24));
-    E(I_MOV64_IMM(R2, 8));
-    E(I_MOV64_REG(R3, R7));
-    E(I_ADD64_IMM(R3, start_time_off));
-    E(I_CALL(BPF_FUNC_probe_read_kernel));
-    SKIP(I_JNE_IMM(R0, 0, 0));
+    E(I_LDX_W(R0, R7, pid_off));
+    E(I_STX_W(R10, R0, -16));
+    E(I_LDX_DW(R0, R7, start_time_off));
+    E(I_STX_DW(R10, R0, -24));
 
     /* Revalidate that the fixed slot still belongs to this supervisor. */
     E(I_MOV32_IMM(R0, 0));
@@ -2588,18 +2599,17 @@ static int build_task_exit_identity_prog(struct bpf_raw_insn *out, int max,
 }
 
 /* Complete one pending task admission, publish a stable task identity for
- * task_free, and retire only the exact inventory record on final task exit.
- * The successful-fork tracepoint receives { parent, child }; task_free
- * receives { task }. Task pointers remain opaque pending-map keys only. */
+ * the fentry on wake_up_new_task, and retire only the exact inventory record
+ * on final task exit. Both fentry and task_free receive a verifier-typed
+ * task_struct pointer; pending-map keys remain opaque identities only. */
 static int build_task_admission_complete_prog(struct bpf_raw_insn *out, int max,
                                               int pending_fd, int admission_state_fd,
                                               int inventory_fd, int identity_fd,
                                               int progress_fd, int pid_off,
-                                              int start_time_off, int task_arg_off) {
+                                              int start_time_off, int task_arg_off,
+                                              int task_free_mode) {
     int n = 0, skip[24], skip_n = 0;
     int cleanup_skip[32], cleanup_skip_n = 0;
-    int identity_read_fail_jump = -1;
-    int start_read_fail_jump = -1;
     int identity_missing_jump = -1;
     int progress_untouched_jump = -1;
     int cleanup_done_label = -1;
@@ -2613,28 +2623,19 @@ static int build_task_admission_complete_prog(struct bpf_raw_insn *out, int max,
     SKIP(I_JEQ_IMM(R7, 0, 0));
     E(I_STX_DW(R10, R7, -8));                   /* opaque pending-map key */
 
-    if (task_arg_off == 0) {
-        /* task_free first resolves the exact (PID,start_time) identity. */
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -16));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R7));
-        E(I_ADD64_IMM(R3, pid_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        identity_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));                 /* failed identity read -> failed-fork path */
+    if (task_free_mode) {
+        /* BPF LSM programs cannot call probe_read_kernel. task_free's
+         * argument is a verifier-typed task_struct pointer, so read the
+         * BTF-resolved fields directly. The offsets are validated before
+         * this program is built; a bad offset aborts seal initialization. */
+        E(I_LDX_W(R0, R7, pid_off));
+        E(I_STX_W(R10, R0, -16));
         E(I_LDX_W(R0, R10, -16));
         E(I_STX_W(R10, R0, -40));               /* key.pid */
         E(I_ST_W(R10, -36, 0));                 /* key.reserved */
         E(I_LDX_DW(R7, R10, -8));
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -24));
-        E(I_MOV64_IMM(R2, 8));
-        E(I_MOV64_REG(R3, R7));
-        E(I_ADD64_IMM(R3, start_time_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        start_read_fail_jump = n;
-        E(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_DW(R0, R7, start_time_off));
+        E(I_STX_DW(R10, R0, -24));
         E(I_LDX_DW(R0, R10, -24));
         E(I_STX_DW(R10, R0, -32));              /* key.start_time */
         E(I_LD_MAP_FD_LO(R1, identity_fd));
@@ -2726,10 +2727,6 @@ static int build_task_admission_complete_prog(struct bpf_raw_insn *out, int max,
         E(I_EXIT());
 
         pending_label = n;
-        out[identity_read_fail_jump].off =
-            (int16_t)(pending_label - identity_read_fail_jump - 1);
-        out[start_read_fail_jump].off =
-            (int16_t)(pending_label - start_read_fail_jump - 1);
         out[identity_missing_jump].off =
             (int16_t)(pending_label - identity_missing_jump - 1);
         out[progress_untouched_jump].off =
@@ -2758,27 +2755,18 @@ static int build_task_admission_complete_prog(struct bpf_raw_insn *out, int max,
     E(I_CALL(BPF_FUNC_map_delete_elem));
     SKIP(I_JNE_IMM(R0, 0, 0));                 /* only one completion wins */
 
-    if (task_arg_off == 8) {
-        /* Successful sched_process_fork publication: array record first. */
+    if (!task_free_mode) {
+        /* wake_up_new_task fentry provides a verifier-typed task_struct
+         * argument. Publish exact identity before the child is enqueued. */
         E(I_LDX_DW(R7, R10, -8));
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -16));
-        E(I_MOV64_IMM(R2, 4));
-        E(I_MOV64_REG(R3, R7));
-        E(I_ADD64_IMM(R3, pid_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        SKIP(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_W(R0, R7, pid_off));
+        E(I_STX_W(R10, R0, -16));
         E(I_LDX_W(R0, R10, -16));
         E(I_STX_W(R10, R0, -56));
         E(I_ST_W(R10, -52, SEAL_TASK_ROLE_WORKLOAD));
         E(I_LDX_DW(R7, R10, -8));
-        E(I_MOV64_REG(R1, R10));
-        E(I_ADD64_IMM(R1, -24));
-        E(I_MOV64_IMM(R2, 8));
-        E(I_MOV64_REG(R3, R7));
-        E(I_ADD64_IMM(R3, start_time_off));
-        E(I_CALL(BPF_FUNC_probe_read_kernel));
-        SKIP(I_JNE_IMM(R0, 0, 0));
+        E(I_LDX_DW(R0, R7, start_time_off));
+        E(I_STX_DW(R10, R0, -24));
         E(I_LDX_DW(R0, R10, -24));
         E(I_STX_DW(R10, R0, -48));
         E(I_LDX_W(R0, R10, -12));
@@ -3407,54 +3395,53 @@ static int build_bpffs_hide(struct bpf_raw_insn *out, int max,
 static int build_file_revoke(struct bpf_raw_insn *out, int max,
                              int sealed_fd, int owner_fd,
                              int inode_off, int sb_off, int magic_off,
-                             int dentry_off, int name_off) {
+                             int inode_ino_off, uint64_t proc_cmdline_ino) {
     int n = 0;
-    if (max < 48) return -1;
-    out[n++] = I_LDX_DW(R6, R1, 0);                   /* 0 file */
-    out[n++] = I_MOV32_IMM(R0, 0);                    /* 1 */
-    out[n++] = I_STX_W(R10, R0, -4);                  /* 2 */
-    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);         /* 3 */
-    out[n++] = I_LD_MAP_FD_HI();                      /* 4 */
-    out[n++] = I_MOV64_REG(R2, R10);                  /* 5 */
-    out[n++] = I_ADD64_IMM(R2, -4);                   /* 6 */
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);      /* 7 */
-    out[n++] = I_JEQ_IMM(R0, 0, 34);                  /* 8 → 43 */
-    out[n++] = I_LDX_W(R0, R0, 0);                    /* 9 */
-    out[n++] = I_JNE_IMM(R0, 1, 32);                  /* 10 → 43 */
-    out[n++] = I_LDX_DW(R7, R6, (int16_t)inode_off);  /* 11 */
-    out[n++] = I_LDX_DW(R7, R7, (int16_t)sb_off);     /* 12 */
-    out[n++] = I_LDX_W(R7, R7, (int16_t)magic_off);   /* 13 */
-    out[n++] = I_JEQ32_IMM(R7, 0x9fa0, 1);            /* 14 proc → 16 */
-    out[n++] = I_JNE32_IMM(R7, BPF_FS_MAGIC, 27);     /* 15 other → 43 */
-    out[n++] = I_LDX_DW(R8, R6, (int16_t)dentry_off); /* 16 dentry */
-    out[n++] = I_LDX_DW(R8, R8, (int16_t)name_off);   /* 17 name */
-    out[n++] = I_MOV64_REG(R1, R10);                  /* 18 */
-    out[n++] = I_ADD64_IMM(R1, -16);                  /* 19 */
-    out[n++] = I_MOV64_IMM(R2, 8);                    /* 20 */
-    out[n++] = I_MOV64_REG(R3, R8);                   /* 21 */
-    out[n++] = I_CALL(BPF_FUNC_probe_read_kernel);    /* 22 */
-    out[n++] = I_LDX_W(R0, R10, -16);                 /* 23 "cmdl" */
-    out[n++] = I_JNE32_IMM(R0, 0x6c646d63, 3);        /* 24 → 28 */
-    out[n++] = I_LDX_W(R0, R10, -12);                 /* 25 "ine\0" */
-    out[n++] = I_JNE32_IMM(R0, 0x00656e69, 1);        /* 26 → 28 */
-    out[n++] = I_JA(15);                              /* 27 → 43 */
-    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid); /* 28 */
-    out[n++] = I_RSH64_IMM(R0, 32);                   /* 29 */
-    out[n++] = I_MOV64_REG(R6, R0);                   /* 30 */
-    out[n++] = I_MOV32_IMM(R0, 0);                    /* 31 */
-    out[n++] = I_STX_W(R10, R0, -4);                  /* 32 */
-    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);          /* 33 */
-    out[n++] = I_LD_MAP_FD_HI();                      /* 34 */
-    out[n++] = I_MOV64_REG(R2, R10);                  /* 35 */
-    out[n++] = I_ADD64_IMM(R2, -4);                   /* 36 */
-    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);      /* 37 */
-    out[n++] = I_JEQ_IMM(R0, 0, 2);                   /* 38 → 41 */
-    out[n++] = I_LDX_W(R0, R0, 0);                    /* 39 */
-    out[n++] = I_JEQ_REG(R0, R6, 2);                  /* 40 → 43 */
-    out[n++] = I_MOV64_IMM(R0, -1);                   /* 41 */
-    out[n++] = I_EXIT();                              /* 42 */
-    out[n++] = I_MOV64_IMM(R0, 0);                    /* 43 */
-    out[n++] = I_EXIT();                              /* 44 */
+    if (max < 44 || inode_off < 0 || sb_off < 0 || magic_off < 0 ||
+        inode_ino_off < 0 || inode_off > 32767 || sb_off > 32767 ||
+        magic_off > 32767 || inode_ino_off > 32767 || proc_cmdline_ino == 0)
+        return -1;
+    out[n++] = I_LDX_DW(R6, R1, 0);                     /* 0 file */
+    out[n++] = I_MOV32_IMM(R0, 0);                      /* 1 */
+    out[n++] = I_STX_W(R10, R0, -4);                    /* 2 */
+    out[n++] = I_LD_MAP_FD_LO(R1, sealed_fd);           /* 3 */
+    out[n++] = I_LD_MAP_FD_HI();                        /* 4 */
+    out[n++] = I_MOV64_REG(R2, R10);                    /* 5 */
+    out[n++] = I_ADD64_IMM(R2, -4);                     /* 6 */
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);        /* 7 */
+    out[n++] = I_JEQ_IMM(R0, 0, 30);                    /* 8 -> allow 39 */
+    out[n++] = I_LDX_W(R0, R0, 0);                      /* 9 */
+    out[n++] = I_JNE_IMM(R0, 1, 28);                    /* 10 -> allow 39 */
+    out[n++] = I_LDX_DW(R7, R6, (int16_t)inode_off);    /* 11 inode */
+    out[n++] = I_MOV64_REG(R9, R7);                     /* 12 retain trusted inode */
+    out[n++] = I_LDX_DW(R7, R7, (int16_t)sb_off);       /* 13 superblock */
+    out[n++] = I_LDX_W(R7, R7, (int16_t)magic_off);     /* 14 magic */
+    out[n++] = I_JEQ32_IMM(R7, 0x9fa0, 2);              /* 15 proc -> 18 */
+    out[n++] = I_JEQ32_IMM(R7, BPF_FS_MAGIC, 7);        /* 16 bpffs -> 24 */
+    out[n++] = I_JA(21);                                /* 17 other fs -> allow 39 */
+    out[n++] = I_LDX_DW(R0, R9, (int16_t)inode_ino_off);/* 18 proc inode */
+    out[n++] = I_MOV32_IMM(R1, (int32_t)(uint32_t)proc_cmdline_ino); /* 19 low */
+    out[n++] = I_MOV32_IMM(R2, (int32_t)(uint32_t)(proc_cmdline_ino >> 32)); /* 20 high */
+    out[n++] = I_LSH64_IMM(R2, 32);                     /* 21 */
+    out[n++] = I_OR64_REG(R1, R2);                      /* 22 */
+    out[n++] = I_JEQ_REG(R0, R1, 15);                   /* 23 cmdline -> allow 39 */
+    out[n++] = I_CALL(BPF_FUNC_get_current_pid_tgid);   /* 24 */
+    out[n++] = I_RSH64_IMM(R0, 32);                     /* 25 */
+    out[n++] = I_MOV64_REG(R6, R0);                     /* 26 */
+    out[n++] = I_MOV32_IMM(R0, 0);                      /* 27 */
+    out[n++] = I_STX_W(R10, R0, -4);                    /* 28 */
+    out[n++] = I_LD_MAP_FD_LO(R1, owner_fd);            /* 29 */
+    out[n++] = I_LD_MAP_FD_HI();                        /* 30 */
+    out[n++] = I_MOV64_REG(R2, R10);                    /* 31 */
+    out[n++] = I_ADD64_IMM(R2, -4);                     /* 32 */
+    out[n++] = I_CALL(BPF_FUNC_map_lookup_elem);        /* 33 */
+    out[n++] = I_JEQ_IMM(R0, 0, 2);                     /* 34 -> deny 37 */
+    out[n++] = I_LDX_W(R0, R0, 0);                      /* 35 */
+    out[n++] = I_JEQ_REG(R0, R6, 2);                    /* 36 -> allow 39 */
+    out[n++] = I_MOV64_IMM(R0, -1);                     /* 37 */
+    out[n++] = I_EXIT();                                /* 38 */
+    out[n++] = I_MOV64_IMM(R0, 0);                      /* 39 */
+    out[n++] = I_EXIT();                                /* 40 */
     return n;
 }
 
@@ -3727,6 +3714,7 @@ int arcum_seal_init(void) {
     int kill_btf = btf_find_func(&btf, "bpf_lsm_task_kill");
     int task_alloc_btf = btf_find_func(&btf, "bpf_lsm_task_alloc");
     int task_free_btf = btf_find_func(&btf, "bpf_lsm_task_free");
+    int wake_up_new_task_btf = btf_find_func(&btf, "wake_up_new_task");
     int map_iter_btf = btf_find_func(&btf, "bpf_iter_bpf_map_elem");
     int task_from_pid_btf = btf_find_func(&btf, "bpf_task_from_pid");
     int send_signal_task_btf = btf_find_func(&btf, "bpf_send_signal_task");
@@ -3778,35 +3766,29 @@ int arcum_seal_init(void) {
     int sb_off = btf_struct_member_offset(&btf, "inode", "i_sb");
     int magic_off = btf_struct_member_offset(&btf, "super_block", "s_magic");
     int file_inode_off = btf_struct_member_offset(&btf, "file", "f_inode");
-    int path_off = btf_struct_member_offset(&btf, "file", "f_path");
     int path_dentry_off = btf_struct_member_offset(&btf, "path", "dentry");
     int dentry_inode_off = btf_struct_member_offset(&btf, "dentry", "d_inode");
-    int dname_off = btf_struct_member_offset(&btf, "dentry", "d_name");
-    int qstr_name_off = btf_struct_member_offset(&btf, "qstr", "name");
-    int dentry_off = path_off >= 0 && path_dentry_off >= 0 ? path_off + path_dentry_off : -1;
-    int name_off = dname_off >= 0 && qstr_name_off >= 0 ? dname_off + qstr_name_off : -1;
-    if (task_alloc_btf < 0 || task_free_btf < 0 || map_iter_btf < 0 ||
+    if (task_alloc_btf < 0 || task_free_btf < 0 || wake_up_new_task_btf < 0 ||
+        map_iter_btf < 0 ||
         task_from_pid_btf < 0 || send_signal_task_btf < 0 || task_release_btf < 0 ||
         inode_btf < 0 || file_btf < 0 || getattr_btf < 0 || getpgid_btf < 0 ||
         getsched_btf < 0 || bprm_btf < 0 || bprm_file_off < 0 ||
         inode_flags_off < 0 || inode_ino_off < 0 || inode_size_off < 0 ||
         inode_mode_off < 0 || inode_uid_off < 0 || sb_dev_off < 0 ||
         sb_off < 0 || magic_off < 0 || file_inode_off < 0 ||
-        dentry_off < 0 || name_off < 0 || dentry_inode_off < 0 ||
-        dentry_off > 32767 || name_off > 32767 || dentry_inode_off > 32767 ||
+        path_dentry_off < 0 || dentry_inode_off < 0 ||
+        path_dentry_off > 32767 || dentry_inode_off > 32767 ||
         bprm_file_off > 32767 || inode_flags_off > 32767 || inode_ino_off > 32767 ||
         inode_size_off > 32767 || inode_mode_off > 32767 || inode_uid_off > 32767 ||
         sb_dev_off > 32767) {
         fprintf(stderr,
                 "arcum-seal: required BTF inventory missing: inode_permission=%d file_permission=%d "
                 "inode_getattr=%d task_getpgid=%d task_getscheduler=%d inode.i_sb=%d "
-                "super_block.s_magic=%d file.f_inode=%d file.f_path=%d path.dentry=%d "
-                "dentry.d_name=%d qstr.name=%d bprm=%d bprm.file=%d "
-                "inode.flags=%d ino=%d size=%d mode=%d uid=%d sb.dev=%d\n",
+                "super_block.s_magic=%d file.f_inode=%d path.dentry=%d dentry.d_inode=%d "
+                "bprm=%d bprm.file=%d inode.flags=%d ino=%d size=%d mode=%d uid=%d sb.dev=%d\n",
                 inode_btf, file_btf, getattr_btf, getpgid_btf, getsched_btf,
-                sb_off, magic_off, file_inode_off, path_off, path_dentry_off,
-                dname_off, qstr_name_off, bprm_btf, bprm_file_off,
-                inode_flags_off, inode_ino_off, inode_size_off,
+                sb_off, magic_off, file_inode_off, path_dentry_off, dentry_inode_off,
+                bprm_btf, bprm_file_off, inode_flags_off, inode_ino_off, inode_size_off,
                 inode_mode_off, inode_uid_off, sb_dev_off);
         btf_free(&btf);
         errno = ENOENT;
@@ -3929,7 +3911,7 @@ int arcum_seal_init(void) {
             completion_insns, 256, g_task_admission_pending_fd,
             g_task_admission_state_fd, g_task_inventory_fd,
             g_task_inventory_identity_fd, g_task_reap_progress_fd,
-            g_pid_offset, g_start_time_offset, 0);
+            g_pid_offset, g_start_time_offset, 0, 1);
         if (completion_n < 0) return -1;
         int completion_prog = bpf_prog_load_lsm(
             completion_insns, completion_n, task_free_btf, "arcum_tfree", 1);
@@ -3946,25 +3928,28 @@ int arcum_seal_init(void) {
             return -1;
     }
 
-    /* Successful fork completion runs after the child is attached to the
-     * task list and before wake_up_new_task(). This is the publication fence. */
+    /* Publish the child identity at wake_up_new_task entry. This is after
+     * PID assignment and before the child is enqueued or allowed to run. The
+     * fentry BTF argument is a trusted task_struct pointer, so no unrestricted
+     * probe_read_kernel helper is needed under Zeromium lockdown. */
     {
         struct bpf_raw_insn completion_insns[256];
         int completion_n = build_task_admission_complete_prog(
             completion_insns, 256, g_task_admission_pending_fd,
             g_task_admission_state_fd, g_task_inventory_fd,
             g_task_inventory_identity_fd, g_task_reap_progress_fd,
-            g_pid_offset, g_start_time_offset, 8); /* raw_tp args[1] is child */
+            g_pid_offset, g_start_time_offset, 0, 0);
         if (completion_n < 0) return -1;
-        int completion_prog = bpf_prog_load_raw_tracepoint(
-            completion_insns, completion_n, "arcum_forkdone");
+        int completion_prog = bpf_prog_load_fentry(
+            completion_insns, completion_n, wake_up_new_task_btf, "arcum_forkdone");
         if (completion_prog < 0) return -1;
-        g_task_fork_link = bpf_raw_tracepoint_open("sched_process_fork", completion_prog);
+        g_task_fork_link = bpf_link_create_tracing(
+            completion_prog, BPF_TRACE_FENTRY);
         int completion_errno = errno;
         close(completion_prog);
         if (g_task_fork_link < 0) {
             errno = completion_errno;
-            fprintf(stderr, "arcum-seal: sched_process_fork completion link: %s\n",
+            fprintf(stderr, "arcum-seal: wake_up_new_task completion link: %s\n",
                     strerror(errno));
             return -1;
         }
@@ -4114,10 +4099,25 @@ int arcum_seal_init(void) {
         }
     }
     {
+        struct stat proc_cmdline_stat;
+        struct statfs proc_fs;
+        if (statfs("/proc", &proc_fs) != 0)
+            return -1;
+        if ((unsigned long)proc_fs.f_type != 0x9fa0UL) {
+            errno = ENODEV;
+            return -1;
+        }
+        if (stat("/proc/cmdline", &proc_cmdline_stat) != 0)
+            return -1;
+        if (proc_cmdline_stat.st_ino == 0) {
+            errno = ERANGE;
+            return -1;
+        }
+        uint64_t proc_cmdline_ino = (uint64_t)proc_cmdline_stat.st_ino;
         struct bpf_raw_insn ins[48];
         int n = build_file_revoke(ins, 48, g_sealed_fd, g_owner_fd,
                                   file_inode_off, sb_off, magic_off,
-                                  dentry_off, name_off);
+                                  inode_ino_off, proc_cmdline_ino);
         if (n < 0) return -1;
         int prog = bpf_prog_load_lsm(ins, n, file_btf, "arcum_file", 1);
         if (prog < 0) return -1;
@@ -7201,9 +7201,9 @@ int arcum_seal_selfcheck(void) {
     int task_alloc_ok = task_alloc_n > 0;
     struct bpf_raw_insn completion_ins[256];
     int task_free_n = build_task_admission_complete_prog(
-        completion_ins, 256, 11, 12, 13, 14, 15, 1872, 2216, 0);
+        completion_ins, 256, 11, 12, 13, 14, 15, 1872, 2216, 0, 1);
     int task_fork_n = build_task_admission_complete_prog(
-        completion_ins, 256, 11, 12, 13, 14, 15, 1872, 2216, 8);
+        completion_ins, 256, 11, 12, 13, 14, 15, 1872, 2216, 0, 0);
     int admission_completion_ok = task_free_n > 0 && task_fork_n > 0;
     int nk = build_kill_prog(ins, 96, 3, 4, 5, 7, 6, 64);
     int jumps_kill = nk > 0 && kill_jumps_valid(ins, nk) == 0;

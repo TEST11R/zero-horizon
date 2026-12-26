@@ -1093,3 +1093,25 @@ A test execution and a security result are different claims. A missing prerequis
 - Corrected the original four-disk image's `IMG.sha256` manifest; it now verifies against raw image SHA-256 `c41061d5bd55c3c9611d049ab427732e390ae49a5225122b98a9ca7075bc9d64`. The original image and original kernel were not replaced.
 - Original 21C config lacks BPF LSM and BTF; separate BPF-LSM+BTF build is in progress. The static x86_64 CP167 broker build is not runtime-usable because it dlopens OpenSSL 3 from a static binary; no broker was staged. Network smoke used `lsm=capability` and is not measured UEFI/D4, Zeromium policy or app-stack qualification.
 - See `checkpoints/ZH-T078-2026-12-26.md` and the updated immediate next engineering batch in `docs/REMAINING-WORK-PLAN.md`.
+
+
+ZH-T078 — Combined Zeromium + BPF LSM CP167 x86_64 qualification (2026-12-26 IST)
+- Removed BPF probe-read helper use from Zero Core seal programs; replaced with BTF-typed direct field loads, a `wake_up_new_task` fentry publication hook, and a procfs `/proc/cmdline` inode-identity exception.
+- x86_64 runner now defaults to the combined Zeromium+BPF LSM stack. QEMU TCG matrix passed 21/21: seven modes × three fresh runs (full seal init, Guardian owner death, task-free cleanup, capacity cleanup, concurrent reaper, full-capacity primary crash-after-signal failover, supervisor-exit cleanup).
+- Separate procfs policy E2E passed: owner can read cmdline/status; non-owner gets EPERM for status but can still read cmdline.
+- Evidence: `checkpoints/evidence/ZH-T078-X86-COMBINED-LSM-20261226/` (21 compressed serial logs, runner input hashes, separate proc-policy log, source runner and SHA256SUMS).
+- Limitation: disposable initramfs has no readable zcored measurement; policy binding remains disabled/no protected identity. This is not measured production boot. DEBUG_FS/KPROBE_EVENTS/UPROBE_EVENTS and tracefs/debugfs mediation remain independent security gates. AArch64 parity is now complete: the same seven-mode combined LSM matrix passed 21/21 on AArch64; see the following AArch64 evidence section.
+
+
+ZH-T078 — AArch64 combined Zeromium + BPF LSM CP167/Guardian qualification (2026-12-26 IST)
+- Built AArch64 kernel from clean 21C source with BPF_LSM, BTF, FUNCTION_TRACER and DYNAMIC_FTRACE_WITH_ARGS. Image SHA-256: `61aaa2d5e031d656e287a4c2b0e9357566a487ac5901badfb9aeeb961f840588`; task_struct BTF parsed successfully.
+- QEMU virt/Cortex-A72 TCG with `lsm=capability,bpf,zeromium` passed 21/21 (seven modes × three runs): full seal init, Guardian owner death, task-free cleanup, capacity cleanup, concurrent reaper, CP102 full-capacity primary-crash-after-signal failover, supervisor-exit cleanup.
+- Full-seal-init/procfs policy passed 3/3; all 21 logs show 18 BPF links loaded/pinned; CP102 primary/standby failover passed 3/3.
+- Evidence: `checkpoints/evidence/ZH-T078-ARM64-COMBINED-LSM-20261226/` (21 compressed serial logs, input digests, BTF task_struct output, runner versions and SHA256SUMS).
+- Limitation: test rootfs has no readable zcored measurement; Zeromium policy binding disabled/no protected identity. Not a measured production boot or authenticated D4 image. DEBUG_FS/KPROBE_EVENTS/UPROBE_EVENTS and tracefs/debugfs mediation remain security review gates.
+
+
+ZH-T078 final software validation (2026-12-26 IST)
+- Zero Core full build and portable suite passed; production BPF custody verifier passed CP056–CP150, including updated CP081/082 and CP101/102 invariants. No production binary installed.
+- Mini Horizon V2 / Zero Workload pinned Rust 1.85.0 full CI passed: formatting, strict Clippy, all-target/all-feature tests, client templates, SSDB restart guard, Python IPC, debug/release builds, and 19/19 Terminal installer/Panel/TLS-proxy integration tests. One recovered-client cross-process test remains intentionally ignored pending pinned SDK fixture.
+- Existing static broker/OpenSSL dlopen warning remains; no broker was staged in the 21C image. No claim of production broker qualification.
