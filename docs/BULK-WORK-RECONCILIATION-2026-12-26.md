@@ -69,3 +69,11 @@ The batch only advances local source/test coverage. It does not change checkpoin
 - Built the full Zero Core target set with build output isolated at /tmp/zero-core-zh-t076/bin: `make -C zero-core BIN=/tmp/zero-core-zh-t076/bin -j2 all` passed, including the production BPF custody source verifier.
 - `make -C zero-core BIN=/tmp/zero-core-zh-t076/bin -j2 test-portable` passed with exit 0. This exercised the recorded CP056–CP150 policy/custody and Guardian/nonce-journal cases, portable crypto/channel/owner/seal/lease/recovery/manifest tests, Unix transport and evidence verifiers. The legacy exec-manifest shell test expects the owner binary at zero-core/bin/arcum-owner even when BIN is overridden; the first redirected run stopped at that path lookup. The unchanged binary was staged only at that expected path for the rerun, and removed after the successful suite.
 - These are local portable/native tests and source-verifier results, not live Zero OS boot, KVM/Firecracker/jailer or physical power-loss qualification. The later CP150 tests do not close the remaining CP151+ / host-root / physical hardware / independent-review gates.
+
+
+## Proxy source-fix commit publication
+
+- Local proxy source/test commit: 812b2416438a58a94e4836090eb2412fc6142d67.
+- Published GitHub proxy source/test commit: 74478250c80ee4c1a4cd99724af8d44c15cc45dc.
+- Local tree and GitHub branch tree are identical: ee454e0e10f4011c6c5c19bb96eff98b62723d90. The remote commit advances the pre-existing remote feature branch using its expected-head lease; publication remains on work/zh052-three-axis-mode only.
+- Host working tree is clean. No merge into main or PR/production release was performed.

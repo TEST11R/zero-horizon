@@ -3,8 +3,9 @@
 **Date:** 2026-12-26 IST
 **Repository:** TEST11R/zero-horizon
 **Engineering branch:** `work/zh052-three-axis-mode`
-**Local base:** `b41416489362aa29fdf6cfb8358eb6dece96014d`
-**Published remote base:** `7ac47302270ea11a1f60a52e019aec896bab96fd` (same source tree before this checkpoint)
+**Local proxy source/test commit:** `812b2416438a58a94e4836090eb2412fc6142d67`
+**Published GitHub proxy source/test commit:** `74478250c80ee4c1a4cd99724af8d44c15cc45dc`
+**Verified proxy source/test tree:** `ee454e0e10f4011c6c5c19bb96eff98b62723d90` (local and remote identical at source-fix publication)
 **Checkpoint detail:** [ZH-T076 Terminal TLS proxy reset resilience](ZH-T076-2026-12-26.md)
 **Previous checkpoint:** [ZH-T075 (2026-12-24)](history/ZH-T075-2026-12-24.md)
 
