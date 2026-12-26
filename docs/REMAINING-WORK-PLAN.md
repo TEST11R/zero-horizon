@@ -267,3 +267,6 @@ The local encrypted `.zhbak` restore path now has a durable prepared/committed j
 
 
 ZH-T083 adds a second crash boundary to local restore qualification: recovery itself can be SIGKILLed after one rollback rename and a subsequent invocation resumes; committed journals are finalized without undoing new state; invalid data-dir journal bindings fail closed without mutation. Panel integration suite now 24/24, broader Python integration discovery 29/29, and full Mini Horizon CI passes strict Clippy plus 269/0/1 ignored across 47 Rust harnesses and all build/Python checks. This remains process-kill evidence only, not physical power-loss/provider snapshot/off-host qualification. See `checkpoints/ZH-T083-2026-12-27.md`.
+
+
+ZH-T084 adds strict same-origin evidence fallback to the Terminal V4 Administration login and sign-out CSRF gate. It accepts a single exact Origin or constrained browser Fetch Metadata/Referer proof, rejects duplicate/non-text/mismatched/cross-site evidence, and sets a same-origin Referrer-Policy for the Admin UI. Unit + crate tests pass (68/0/2 ignored); non-strict Clippy has no Admin-file warning. Signed-in Admin browser E2E and production deployment remain open; no operator token was provisioned and no service was restarted. See `checkpoints/ZH-T084-2026-12-27.md`.

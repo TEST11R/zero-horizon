@@ -167,12 +167,50 @@ fn current_session(
     Ok(())
 }
 fn origin(headers: &HeaderMap, state: &Admin) -> bool {
-    let mut values = headers.get_all(header::ORIGIN).iter();
-    values
-        .next()
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|got| crate::native_runtime::origin_allowed(got, &state.origin))
-        && values.next().is_none()
+    origin_headers_allowed(headers, &state.origin)
+}
+fn origin_headers_allowed(headers: &HeaderMap, expected: &str) -> bool {
+    // Reject duplicate or non-text values rather than choosing one of them.
+    fn single(headers: &HeaderMap, name: header::HeaderName) -> Result<Option<&str>, ()> {
+        let mut values = headers.get_all(name).iter();
+        let first = match values.next() {
+            Some(v) => Some(v.to_str().map_err(|_| ())?),
+            None => None,
+        };
+        if values.next().is_some() {
+            return Err(());
+        }
+        Ok(first)
+    }
+    let Ok(got) = single(headers, header::ORIGIN) else {
+        return false;
+    };
+    match got {
+        None | Some("null") => (),
+        Some(got) => return crate::native_runtime::origin_allowed(got, expected),
+    }
+    let Ok(site) = single(headers, header::HeaderName::from_static("sec-fetch-site")) else {
+        return false;
+    };
+    let Ok(referer) = single(headers, header::REFERER) else {
+        return false;
+    };
+    let referer_matches = |r: &str| {
+        r == expected
+            || r.strip_prefix(expected)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if let Some(site) = site {
+        if site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site") {
+            return false;
+        }
+        if site.eq_ignore_ascii_case("same-origin") {
+            // Fetch Metadata can stand alone when Referrer-Policy suppresses
+            // Referer, but a present Referer must not contradict it.
+            return referer.is_none_or(referer_matches);
+        }
+    }
+    referer.is_some_and(referer_matches)
 }
 fn private<T: Serialize>(value: T) -> Response {
     ([(header::CACHE_CONTROL, "private, no-store")], Json(value)).into_response()
@@ -180,7 +218,7 @@ fn private<T: Serialize>(value: T) -> Response {
 fn asset(mime: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE,mime),(header::CACHE_CONTROL,"private, no-store"),
         (header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"),
-        (header::REFERRER_POLICY,"no-referrer"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],body).into_response()
+        (header::REFERRER_POLICY,"same-origin"),(header::X_CONTENT_TYPE_OPTIONS,"nosniff")],body).into_response()
 }
 async fn login_page() -> Response {
     asset(
@@ -504,4 +542,78 @@ pub async fn serve_native_admin(path: &Path) -> io::Result<()> {
         .route("/v4/admin/record", get(record))
         .with_state(state);
     axum::serve(tokio::net::TcpListener::bind(cfg.bind).await?, app).await
+}
+
+#[cfg(test)]
+mod admin_origin_tests {
+    use super::*;
+
+    const EXPECTED: &str = "https://163.192.119.64:39445";
+
+    fn check(values: &[(&str, &str)]) -> bool {
+        let mut headers = HeaderMap::new();
+        for (name, value) in values {
+            headers.append(
+                header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        origin_headers_allowed(&headers, EXPECTED)
+    }
+
+    #[test]
+    fn accepts_same_origin_and_verified_fallbacks() {
+        assert!(check(&[("origin", EXPECTED)]));
+        assert!(check(&[
+            ("origin", "null"),
+            ("sec-fetch-site", "same-origin")
+        ]));
+        assert!(check(&[("sec-fetch-site", "Same-Origin")]));
+        assert!(!check(&[
+            ("origin", "null"),
+            ("sec-fetch-site", "same-origin"),
+            ("referer", "https://evil.example/")
+        ]));
+        assert!(check(&[("origin", "null"), ("referer", EXPECTED)]));
+        assert!(check(&[("referer", "https://163.192.119.64:39445/")]));
+    }
+
+    #[test]
+    fn rejects_cross_origin_and_missing_evidence() {
+        assert!(!check(&[]));
+        assert!(!check(&[("origin", "null")]));
+        assert!(!check(&[("origin", "")]));
+        for other in ["https://163.192.119.64:39443", "https://evil.example"] {
+            assert!(!check(&[
+                ("origin", other),
+                ("sec-fetch-site", "same-origin"),
+                ("referer", "https://163.192.119.64:39445/")
+            ]));
+        }
+        for site in ["cross-site", "same-site", "CROSS-SITE"] {
+            assert!(!check(&[("origin", "null"), ("sec-fetch-site", site)]));
+            assert!(!check(&[
+                ("sec-fetch-site", site),
+                ("referer", "https://163.192.119.64:39445/")
+            ]));
+        }
+        for referer in [
+            "https://163.192.119.64:39445.evil.example/",
+            "https://163.192.119.64:394450/",
+            "https://163.192.119.64:39443/",
+        ] {
+            assert!(!check(&[("referer", referer)]));
+        }
+        assert!(!check(&[("origin", EXPECTED), ("origin", EXPECTED)]));
+        assert!(!check(&[
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-site", "same-origin")
+        ]));
+    }
+
+    #[tokio::test]
+    async fn login_page_uses_same_origin_referrer_policy() {
+        let response = login_page().await;
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "same-origin");
+    }
 }

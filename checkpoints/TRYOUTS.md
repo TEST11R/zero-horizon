@@ -1148,3 +1148,13 @@ ZH-T078 final software validation (2026-12-26 IST)
 - `python3 -m unittest integration.test_local_pair_panel`: **24/24 PASS**. New tests cover SIGKILL during rollback and a second successful recovery pass, committed-journal crash/finalization without rollback, and fail-closed rejection of a mismatched journal binding without mutation.
 - Broader `python3 -m unittest discover -s integration -v` and `sh components/mini-horizon/ci/check.sh` are rerun in the same verification job; append exact totals and status after completion.
 - No live services, installed binaries, live data or production backup/restore were changed. Process-kill only; physical power-loss/provider snapshot/off-host and cryptographic review remain open.
+
+
+## ZH-T084 — Terminal V4 Admin same-origin login hardening (2026-12-27 IST)
+
+- `rustfmt --edition 2021 --check crates/arcum-control/src/native_admin.rs`: PASS (Rust 1.89).
+- `cargo test --locked --offline -p arcum-control admin_origin_tests`: **3/3 PASS**.
+- `cargo test --locked --offline -p arcum-control`: **68 passed / 0 failed / 2 ignored**.
+- `cargo test --locked --offline --workspace`: **180 passed / 0 failed / 5 ignored across 27 harnesses**.
+- Non-strict `cargo clippy --locked --offline -p arcum-control --all-targets --all-features`: exit 0; no warning in changed `native_admin.rs`; existing warnings remain in domain/store/other control code. Strict `-D warnings` remains red on 11 pre-existing `arcum-domain` warnings.
+- T084 does not deploy/restart the live Admin service or close browser E2E. Owner must use their own short-lived Admin token inside the browser. Evidence receipt: `/data/zeromium-build/live-apps-grok/ZH-051-053-EXECUTION-EVIDENCE-20261226/T084-ADMIN-ORIGIN-VERIFICATION.RECEIPT.txt`.
