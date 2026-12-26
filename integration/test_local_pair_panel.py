@@ -333,6 +333,58 @@ class LocalPairPanelTests(unittest.TestCase):
         self.assertIn("ZH_TEST_CONFIG=restored", Path(self.panel.config_path).read_text(encoding="utf-8"))
 
 
+    def test_full_runtime_restore_rolls_back_after_mid_restore_failure(self):
+        from unittest.mock import patch
+
+        data_dir = Path(self.panel.data_dir)
+        self.panel.config_path = str(self.root / "etc" / "zero-horizon.conf")
+        data_dir.mkdir(mode=0o700, parents=True)
+        Path(self.panel.config_path).parent.mkdir(mode=0o700, parents=True)
+
+        # Existing destination state must survive a failure after the new
+        # tree and config have both been installed.
+        (data_dir / "runtime.seed").write_bytes(b"old-runtime-seed")
+        durable = data_dir / "durable"
+        durable.mkdir(mode=0o700)
+        (durable / "snapshot").write_bytes(b"old-snapshot")
+        (data_dir / "old-only.txt").write_text("preserve-old-entry", encoding="utf-8")
+        Path(self.panel.config_path).write_text("OLD_CONFIG=1\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory(prefix="zh-restore-rollback-") as td:
+            stage = Path(td) / "stage"
+            stage.mkdir(mode=0o700)
+            src_data = stage / "data"
+            src_data.mkdir(mode=0o700)
+            (src_data / "runtime.seed").write_bytes(b"new-runtime-seed")
+            new_durable = src_data / "durable"
+            new_durable.mkdir(mode=0o700)
+            (new_durable / "snapshot").write_bytes(b"new-snapshot")
+            src_cfg = stage / "zero-horizon.conf"
+            src_cfg.write_text("NEW_CONFIG=1\n", encoding="utf-8")
+
+            real_chmod = PANEL_MODULE.os.chmod
+            failed = False
+            fail_target = str(data_dir / "durable")
+
+            def fail_once_after_config_install(path, mode, *args, **kwargs):
+                nonlocal failed
+                if PANEL_MODULE.os.fspath(path) == fail_target and not failed:
+                    failed = True
+                    raise OSError("injected post-config restore failure")
+                return real_chmod(path, mode, *args, **kwargs)
+
+            with patch.object(PANEL_MODULE.os, "chmod", side_effect=fail_once_after_config_install):
+                with self.assertRaisesRegex(OSError, "injected post-config restore failure"):
+                    self.panel._restore_runtime_data_tree(str(src_data), str(src_cfg), str(stage))
+
+        self.assertTrue(failed, "fault injection did not reach the post-install permission phase")
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"old-runtime-seed")
+        self.assertEqual((durable / "snapshot").read_bytes(), b"old-snapshot")
+        self.assertEqual((data_dir / "old-only.txt").read_text(encoding="utf-8"), "preserve-old-entry")
+        self.assertEqual(Path(self.panel.config_path).read_text(encoding="utf-8"), "OLD_CONFIG=1\n")
+        self.assertFalse((data_dir / "new-only.txt").exists())
+
+
     def test_encrypted_identity_slice_backup_and_restore(self):
         data_dir = Path(self.panel.data_dir)
         self.panel.apps_dir = str(data_dir / "apps")

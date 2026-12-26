@@ -62,7 +62,8 @@ The local integration suite exercises:
 - wrong-passphrase rejection and ciphertext tampering rejection before mutation;
 - mode restoration for runtime seed, pairing state and executable work module;
 - refusal to create a full bundle while the runtime is running;
+- handled-error rollback after fault injection once the restored runtime tree and new config had been installed; the prior runtime seed, durable snapshot, removed entries and config were all restored;
 - encrypted identity slice backup/restore and index labeling;
 - legacy tar traversal rejection.
 
-Latest focused result before commit: 14 `integration.test_local_pair_panel` tests passed. Full repository CI, live service/UI acceptance, interrupted-restore testing and independent review remain separate gates.
+Latest focused result: 15 `integration.test_local_pair_panel` tests passed; the complete Python integration set passed 20/20. The full Python integration set passed 20/20 after the new rollback regression. The injected exception verifies handled-error rollback only; SIGKILL/process-crash/power-loss cutpoint testing, full repository CI, live service/UI acceptance and independent review remain separate gates.

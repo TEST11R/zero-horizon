@@ -77,3 +77,12 @@ The batch only advances local source/test coverage. It does not change checkpoin
 - Published GitHub proxy source/test commit: 74478250c80ee4c1a4cd99724af8d44c15cc45dc.
 - Local tree and GitHub branch tree are identical: ee454e0e10f4011c6c5c19bb96eff98b62723d90. The remote commit advances the pre-existing remote feature branch using its expected-head lease; publication remains on work/zh052-three-axis-mode only.
 - Host working tree is clean. No merge into main or PR/production release was performed.
+
+
+## Recovery rollback fault-injection follow-up
+
+- Added `test_full_runtime_restore_rolls_back_after_mid_restore_failure` to `integration/test_local_pair_panel.py`. The fixture injects an `OSError` during restored-tree permission finalization after the data tree and replacement config have been installed. It verifies rollback restores the prior runtime seed, durable snapshot, pre-existing entry removed by the attempted restore, and old config.
+- Focused Panel suite: 15/15 passed.
+- Full Python integration discovery: 20/20 passed, including installer and TLS proxy supervision regressions. Python compilation of the Panel and changed test module passed.
+- Raw test output: `/data/zeromium-build/live-apps-grok/ZH-051-053-EXECUTION-EVIDENCE-20261226/zh-python-integration-after-restore-rollback.log`.
+- This is handled-exception rollback evidence only. It does not prove recovery after SIGKILL, kernel crash, power loss or storage-controller failure; those tests and independent review remain mandatory. No live runtime was stopped/restarted and no real backup was created or restored.
