@@ -127,22 +127,21 @@ The Client App Template exists so every product app receives a consistent identi
 
 ## 4. Relationship to the current implementation
 
-### CP167 handoff — external source input, not yet integrated here
+### CP167 source reconciliation — imported and locally revalidated
 
-The project owner supplied the following Zero App / Zero Core report:
+The owner-mediated measured workload dispatcher is now reconciled into this Zero Horizon workspace from the Zero App / Zero Core source handoff:
 
-- CP167: `0fba671`, “CP167 add owner-mediated measured workload dispatcher”.
-- Reported branch: `work/cp096-full-lock-receipt-prefix-e2e-20261222`.
-- Reported implementation: authenticated `APP_SPAWN`, `APP_QUERY` and `APP_STOP`; manifest-index-bound workload selection; supervisor non-dispatchability; measured `clone3(CLONE_PIDFD)` launch and gated release; original seal-owner-mediated TERM/KILL after receipt verification; retryable cleanup retaining pidfd authority after failed group destruction.
-- Reported validation: 3/3 standard-order AArch64 QEMU acceptance; 1/1 supervisor-first manifest acceptance; owner RPC and dispatcher protocol repeats 10/10 each; GCC `-fanalyzer -Werror` on nine translation units; lifecycle/RPC/manifest/protocol tests; production broker build.
-- Reported evidence location: `zero-core/tests/results/cp167-owner-mediated-workload-dispatch-20261223/`, with 44 SHA256 entries and 26 evidence files.
-- The report says the commit is local and was not pushed or deployed.
+- Source commit: `0fba671e14747031b436fa2363e62b7634a305f7`, branch `work/cp096-full-lock-receipt-prefix-e2e-20261222`.
+- Import branch: `origin/grok/cp167-source-import-20261224`, HEAD `c579f0b8a1842f7c38dbdefb58b0436822920194`.
+- The 80 text/source/test/doc/script files are reconciled into `zero-core/` and `integration/zero-process-lifecycle/`; the imported source is not a second runtime or an Arcum Horizon dependency.
+- CP167's 44-entry SHA256 ledger now verifies 44/44 source and evidence entries. The three standard-order AArch64 QEMU logs and one supervisor-first log contain the expected APP_SPAWN, APP_QUERY, owner-mediated APP_STOP and supervisor-nondispatchability markers.
+- The related CP161–CP166 evidence ledger verifies all 23 entries. Its retained CP162, CP164, CP165 and CP166 serial logs include the pidfd verifier, measured-exec/Guardian, production broker and LOCK-channel markers.
+- Sixteen compressed serial logs that had been omitted from the text-only source export were recovered from the preserved era evidence checkout into this workspace and checked against their original SHA256 manifests. The source/evidence mirror was read only.
+- On 2026-12-26, the Zero Core full build and portable suite passed again. The zero-process-lifecycle and kernel-admission-RPC suites were rebuilt with strict warnings and passed. The positive FS-verity lifecycle fixture and live QEMU capture were not rerun in this batch; historical QEMU evidence was hash-checked and marker-inspected.
 
-This is a planning input supplied to this session. On 2026-12-24 the cloud workspace fetched this repository's remotes and confirmed that commit `0fba671` is not present. The named branch `work/cp096-full-lock-receipt-prefix-e2e-20261222` tips at CP160 (`0a7cf36`), and the reported evidence folder is absent. Therefore CP167 remains an external Zero App/Zero Core handoff, not a Zero-Horizon checkpoint, not a merged commit here, and not proof that the native Zero Horizon adapter is complete. Keep the `CP` series from the Zero App work distinct from the repository's `ZH-CP` checkpoint history.
+The external `CP` sequence remains distinct from this repository's `ZH-CP` and `ZH-T` checkpoint namespaces. Source reconciliation and historical QEMU evidence do not mean the live Zero OS 21C image, production Mini Horizon provider path or protected application pilot is complete.
 
-**AI work, NOT RELEASE, not independently reviewed by a human specialist.** A Host OS backend, shared Zero Workload contract, fail-closed Zero-native interface and Mini Horizon orchestration path now exist in source. They do not close Zero OS mode or ADR-0001.
-
-The CP167 dispatcher is the intended native execution/admission foundation to reconcile into this architecture. The next source step is to pin and inspect its exact source ancestry, import or merge it with provenance into `zero-core/`, then rerun the relevant builds, portable checks, QEMU acceptance and evidence verification in the unified workspace. Do not copy a commit label or test summary into a new checkpoint without verifying the actual source and evidence.
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.** The Host OS backend, shared Zero Workload contract, fail-closed Zero-native interface and CP167 owner-mediated dispatch source exist in this workspace. They do not close Zero OS mode or ADR-0001.
 
 ## 5. Remaining implementation plan and dependency order
 

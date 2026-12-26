@@ -1,0 +1,12 @@
+c41061d5bd55c3c9611d049ab427732e390ae49a5225122b98a9ca7075bc9d64  raw-os-disk  /data/zeromium-build/21c-os-image-grok/out/zeromium-21c-zero-os-x86_64.img  bytes=377487360
+28e0556e1dd1fc9795270539dd6a9f55d1289cdf6d71b7444b9120e0842c9012  qcow2-os-disk  /data/zeromium-build/21c-os-image-grok/out/zeromium-21c-zero-os-x86_64.qcow2  bytes=49412096
+1dd633e458cafe03dbed743c0221e38bb5ea627918d81cae664a9d7f3a180fe9  runner-disk  /data/zeromium-build/21c-os-image-grok/out/zeromium-runner-vdb.img  bytes=16777216
+79e641c2417e78b60d301166b53e81a17b3d062b1c51fbec8c49174a5ef4e570  protected-root-disk  /data/zeromium-build/21c-os-image-grok/out/zeromium-protected-root-vdc.img  bytes=134217728
+0d0724eef38d1f9f7e7f36c9482ae6cfa6664c9f0e116e3781950aef65430e2c  protected-zc-disk  /data/zeromium-build/21c-os-image-grok/out/zeromium-protected-zc-vdd.img  bytes=52428800
+c6d4d5a58c36954cd869892effb5a36d5578d86e63d98dd971c9bb695cc5832a  boot-command  /data/zeromium-build/21c-os-image-grok/out/BOOT-CMD.sh  bytes=1084
+de97977baa3f42ff2faf2d23d3e4276aa5d43adb8bc5b14187bf37f59039a867  image-readme  /data/zeromium-build/21c-os-image-grok/out/README.md  bytes=3819
+ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083  ovmf-code  /usr/share/OVMF/OVMF_CODE_4M.fd  bytes=3653632
+5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e  ovmf-vars-template  /usr/share/OVMF/OVMF_VARS_4M.fd  bytes=540672
+QEMU_VERSION: QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+ACTUAL_RAW_OS_DISK_SHA256: c41061d5bd55c3c9611d049ab427732e390ae49a5225122b98a9ca7075bc9d64
+STALE_IMG_SHA256_CLAIM: a4ff369288320ee774a8817f530633d3a4ddc6377dfad18be601f2316af08684

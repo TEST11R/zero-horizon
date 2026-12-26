@@ -1053,3 +1053,34 @@ A test execution and a security result are different claims. A missing prerequis
 - Published GitHub proxy source/test commit: 74478250c80ee4c1a4cd99724af8d44c15cc45dc.
 - Local tree and GitHub branch tree are identical: ee454e0e10f4011c6c5c19bb96eff98b62723d90. The remote commit advances the pre-existing remote feature branch using its expected-head lease; publication remains on work/zh052-three-axis-mode only.
 - Host working tree is clean. No merge into main or PR/production release was performed.
+
+
+## ZH-T077 — CP161–CP167 evidence recovery and fresh kernel-first dispatch matrix (2026-12-26 IST)
+
+**AI work, NOT RELEASE, not independently reviewed by a human specialist.**
+
+- Recovered 16 compressed historical serial logs (12 CP161–CP166 and 4 CP167) from the preserved `/data/gpt-zero/zero-horizon-cp087/` evidence checkout into the active Zero Horizon workspace. The source mirror was read-only; 137,478 bytes were copied. CP161–CP166 `SHA256SUMS`: all 23 entries pass. CP167 source/evidence ledger: 44/44 entries pass.
+- Inspected the retained serial markers: CP162 includes CP159/CP162 pidfd-verifier checks and Guardian failover; CP164/165 measured-exec/Guardian; CP166 production broker and LOCK-channel markers; CP167 standard manifest order 3/3 and supervisor-first order 1/1 all include APP_SPAWN, APP_QUERY, owner-mediated pidfd APP_STOP and supervisor non-dispatchability.
+- Fresh AArch64 QEMU TCG production broker + measured-dispatch matrix on the current unified checkout: **3/3 passed** using the Oracle 7.0.0-1017 kernel (SHA256 in `zero-core/tests/results/zh-t077-cp166-cp167-fresh-qemu-20261226/input-sha256.txt`). Each run passed the signed-manifest production broker/supervisor E2E, LOCK channel negative matrix, same-channel post-LOCK denial, measured APP_SPAWN, live APP_QUERY, owner-mediated pidfd APP_STOP, stopped APP_QUERY and supervisor non-dispatchability. No kernel panic/BUG/workqueue warning signature was found. Compressed serial logs are retained in that result directory.
+- Zero Core full build and portable suite rerun passed. The portable suite needed the unchanged owner binary staged temporarily at its legacy hard-coded path; the temporary path was removed after the successful run. Zero process-lifecycle and kernel-admission-RPC suites were rebuilt with `-Wall -Wextra -Werror` and passed. The optional positive FS-verity fixture and kernel-first lifecycle fixture were skipped in that local test invocation because no fixture was supplied; the fresh QEMU production manifest path above independently exercised measured launch/dispatch.
+- QEMU TCG is emulated guest evidence, not native KVM, Firecracker/jailer, physical hardware or Zero OS 21C image qualification. Live Mini Horizon provider composition, canonical SSDB GRID/Auth/AMF/ANP, Terminal V4 pilot, host-root/TPM anti-rollback, physical power-loss and independent kernel/LSM/BPF/Guardian review remain open.
+- No live service was restarted, no public port/firewall changed, no main merge or release occurred. `/data` remained at approximately 1.3 GB available; heavy build output stayed under `/tmp` except the normal ignored Zero Core `bin/` build outputs.
+
+
+### ZH-T077 follow-up — Guardian matrix and 21C lab image boot (2026-12-26 IST)
+
+- Guardian QEMU TCG matrix: 5 modes x 3 boots = 15/15. Markers: ZH073 primary signal-helper interruption; ZH067 live in-flight progress takeover; ZH067 already auto-reaped target skip; ZH068 primary survives standby crash; ZH069 dual-Guardian loss fails closed at lease expiry. All logs retained under `zero-core/tests/results/zh-t077-guardian-recovery-qemu-20261226/` and SHA256SUMS passes.
+- The exiting-target test initially failed because the harness looked up an inventory slot after task_free had removed the target identity. The harness now captures the slot while the workload is live and seeds the fixed progress array using that captured slot after exit. Recompiled and reran the corrected scenario 3/3. No production enforcement source was changed.
+- Fresh direct UEFI boot of the separate x86_64 21C Milestone-2 lab image on QEMU TCG passed 1/1; OVMF boot, signed policy acceptance, persistent store, boot-confirm, query/lockdown and Tier-1 smoke markers passed. Evidence: `checkpoints/evidence/ZH-T077-21C-LAB-UEFI-BOOT-20261226/`.
+- The same boot reports overall=degraded; SSDB/Mini Horizon/zero-ai are absent and `zero-app ai evaluate` returns 422 unknown field actor. Image is four-disk, networking disabled, lab-key only. Actual raw image SHA256 matches `SHA256SUMS` but the separate `IMG.sha256` is stale/mismatched. Do not call this a one-disk or release image.
+
+
+### ZH-T077 follow-up — full Zero Core portable suite and restart-floor audit (2026-12-26 IST)
+
+- Full Zero Core build passed with outputs under `/tmp/zh077-zero-core-bin`.
+- Full `make -C zero-core BIN=/tmp/zh077-zero-core-bin -j2 test-portable` passed after fixing a test-runner path assumption: `tests/exec-manifest-cli-test.sh` now accepts `ARCUM_OWNER_BIN`, and the Makefile passes the selected `$(BIN)/arcum-owner`. This removes the prior hard-coded `zero-core/bin/arcum-owner` path and permits isolated/out-of-tree build directories.
+- Fixed the CP081 guest test's partial struct initializer by explicitly setting unused `ready_fd` and `release_fd` to -1. The guest binary rebuilds without the previous missing-field initializer warning. This is test-harness hygiene, not a production policy change.
+- Independently reran `test-supervisor-lease-handshake`, `test-seal-recovery` and `test-seal-recovery-faults`: all passed. The handshake tests prove ARMED and RECOVERED broker-restart cases restore the durable lease generation floor, reject stale generation 1 and accept fresh owner-signed generation 2. Recovery concurrency, partial append, fsync failure and crash-cut tests also pass.
+- Source audit confirmed production startup validates/prepares the recovery journal before opening the broker listener; interrupted recovery requires fresh owner proof; generation equality is checked before Guardian pair startup; the pair registers both Guardian pidfd identities before BPF ARM.
+- Corrected `docs/REMAINING-WORK-PLAN.md`: local owner-generation persistence/restart replay protection is implemented and tested. Still open is a full production broker restart with surviving old Guardian processes/map/link FDs, fresh owner proof and fresh Guardian-pair registration, plus host-root/provider snapshot anti-rollback and physical power-loss.
+- Full portable test output also verifies CP056–CP150 production BPF custody invariants, CP125/126 restart floors, CP137 rollback denial and CP150 concurrent recovery completion. No live service was restarted.

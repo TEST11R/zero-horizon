@@ -383,7 +383,7 @@ all: $(BIN)/arcum-exec-manifest-test
 test-portable: test-exec-manifest
 test-exec-manifest: $(BIN)/arcum-exec-manifest-test $(BIN)/arcum-owner
 	$(BIN)/arcum-exec-manifest-test
-	sh tests/exec-manifest-cli-test.sh
+	ARCUM_OWNER_BIN="$(abspath $(BIN)/arcum-owner)" sh tests/exec-manifest-cli-test.sh
 
 
 $(BIN)/arcum-measured-exec-manifest-guest: tests/guest-measured-exec-manifest.c src/seal.c src/measured_exec.c src/exec_manifest.c src/crypto.c src/aead.c src/util.c | $(BIN)

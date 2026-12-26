@@ -1196,7 +1196,12 @@ static int task_free_inventory_cleanup_guest_test(int capacity_mode) {
         if (!capacity_mode) {
             /* A pthread owns a distinct TID and TASK_STORAGE record. Its nested
              * fork must be denied before the thread exits and task_free runs. */
-            struct cp081_exit_thread_context thread_context = {0, 0};
+            struct cp081_exit_thread_context thread_context = {
+                .nested_fork_denied = 0,
+                .tid = 0,
+                .ready_fd = -1,
+                .release_fd = -1,
+            };
             pthread_t thread;
             int thread_rc = pthread_create(&thread, NULL, cp081_exit_thread_entry,
                                            &thread_context);
@@ -5443,6 +5448,15 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
             puts("PASS CP091 new workload publication reset the pre-seeded ACCEPTED slot to UNTOUCHED");
         }
         if (progress_seed_state != 0) {
+            /* Capture the kernel-published slot while the workload is still
+             * present. The target-exiting case verifies task_free removes its
+             * inventory identity before Guardian takeover; the fixed progress
+             * array remains addressable by this captured slot. */
+            if (arcum_seal_test_find_inventory_slot((uint32_t)workload,
+                                                     &workload_slot) != 0) {
+                perror("CP067 find workload inventory slot before exit");
+                goto fail;
+            }
             if (target_exiting) {
                 int workload_pidfd = (int)syscall(SYS_pidfd_open, workload, 0);
                 if (workload_pidfd < 0 || kill(workload, SIGKILL) != 0) {
@@ -5476,17 +5490,14 @@ static int guardian_primary_crash_failover_guest_test(uint32_t seed_progress_sta
                     puts("PASS CP067 exiting workload auto-reaped before Guardian takeover");
                 }
             }
-            if (arcum_seal_test_find_inventory_slot((uint32_t)workload,
-                                                     &workload_slot) != 0 ||
-                arcum_seal_test_set_reaper_progress(
+            if (arcum_seal_test_set_reaper_progress(
                     workload_slot, progress_seed_state) != 0) {
-                perror("CP067 seed inventory progress slot");
+                perror("CP067 seed captured workload progress slot");
                 goto fail;
             }
             printf("PASS CP067 pre-seeded progress state=%u slot=%u target_exiting=%d\n",
                    progress_seed_state, workload_slot, target_exiting);
         }
-
         uint64_t primary_identity = 0, standby_identity = 0;
         if (guardian_launch(&primary, &primary_socket, &primary_identity) != 0 ||
             guardian_launch(&standby, &standby_socket, &standby_identity) != 0) {

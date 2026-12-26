@@ -179,7 +179,7 @@ A future narrow remote-coordination adapter is optional and must wait for actual
 
 ## Next implementation slice
 
-1. Reconcile the reported CP167 source branch/commit and evidence into the `zero-core/` lineage with provenance; independently rerun its relevant validation in this workspace.
+1. **Completed as a source-import slice (2026-12-24/26):** reconcile CP167 into `zero-core/` and `integration/zero-process-lifecycle/`, verify its source/evidence hashes and rerun local build, portable, lifecycle and RPC tests. Remaining: fresh live Zero OS 21C QEMU boot of the integrated path and production Mini Horizon provider composition.
 2. Review this dual-mode amendment and decide the common identity/task/capability contracts, mode receipts and no-downgrade rules.
 3. Define the Host OS adapter and its explicitly reduced host-managed security profile.
 4. Define the Zero OS adapter around Zero-owned measured admission and the protected process group; retain the broker/key boundary.
@@ -204,7 +204,7 @@ This section records the implemented Host OS runtime boundary on top of PR #17. 
 
 ### Remaining external gates
 
-- CP167 source `0fba671` is still unavailable; live Zero-native kernel execution is not active.
+- CP167 source `0fba671` is now reconciled into this workspace with its evidence ledger verified; live Zero-native kernel execution on the 21C Zero OS image is still not active.
 - Canonical SSDB GRID service custody, production host qualification, Terminal V4 pilot and release operations remain open.
 
 

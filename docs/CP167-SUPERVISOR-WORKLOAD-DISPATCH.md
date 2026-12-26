@@ -4,7 +4,7 @@ Date: 2026-12-23/24
 Branch: work/cp096-full-lock-receipt-prefix-e2e-20261222
 Prerequisites: CP161–CP166 kernel-first dedicated supervisor bridge.
 
-**Import note (2026-12-24, AI work, NOT RELEASE):** this document and the CP161–CP167 text source were reconciled from `origin/grok/cp167-source-import-20261224` (HEAD `c579f0b8a1842f7c38dbdefb58b0436822920194`), whose 80 text files match era commit `0fba671e14747031b436fa2363e62b7634a305f7`. The 16 binary `.gz` historical QEMU serial logs listed in the CP167 `SHA256SUMS` ledger were omitted from the text-only GitHub export and remain intact on `era`. This workspace re-ran local build, portable, dispatch-protocol, lease-handshake and lifecycle/RPC tests. It did not re-run live QEMU serial capture.
+**Import/revalidation note (2026-12-26, AI work, NOT RELEASE):** this document and the CP161–CP167 text source were reconciled from `origin/grok/cp167-source-import-20261224` (HEAD `c579f0b8a1842f7c38dbdefb58b0436822920194`), whose 80 text files match era commit `0fba671e14747031b436fa2363e62b7634a305f7`. The 16 compressed historical QEMU serial logs omitted from the text-only GitHub export were recovered from the preserved era evidence checkout into this workspace. The CP161–CP166 ledger verifies 23/23 entries; the CP167 ledger verifies 44/44 source/evidence entries. Local Zero Core build/portable, dispatch-protocol, lease-handshake and lifecycle/RPC tests were rerun and passed. Historical QEMU logs were hash-checked and marker-inspected, not freshly recaptured in this batch.
 
 ## Scope closed
 
