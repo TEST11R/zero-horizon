@@ -1,4 +1,4 @@
 c898b8822f5353e6da8ccc342779b1faeedcf97261eb62264670870aac77feff  kernel-used-for-qemu  /tmp/zh077-vmlinuz-7.0.0-1017-oracle
-0f4cdc082258a1f54b3af78876a2b569ead1bea2a5e0b2289f8c02c5a75aee90  guest-binary-used-for-15-run-matrix  /data/zero-horizon/zero-core/bin/arcum-bpf-command-policy-guest
-dc5995a35427b0c39794365f5476cfc7076d681fac005527223374c198c91880  current-guest-test-source  /data/zero-horizon/zero-core/tests/guest-bpf-command-policy.c
+a1534709ba0f8182ac839415713a6059685b8934689d5218c1061efb8b91aecf  guest-binary-final-source-matrix  /data/zero-horizon/zero-core/bin/arcum-bpf-command-policy-guest
+441268b5887c5b3f821a3095358840b98f17618e49f7dee0f61b33e27113f46c  guest-test-source-final  /data/zero-horizon/zero-core/tests/guest-bpf-command-policy.c
 9709acdca31eb4f3d28c48676086f2d03a266676a6e481c5e1a0fd49870e96c8  qemu-runner  /data/zero-horizon/zero-core/scripts/run-production-bpf-guest.sh

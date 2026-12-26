@@ -2,7 +2,7 @@ ZH-T077 Guardian recovery qualification — AArch64 QEMU TCG
 Date: 2026-12-26 IST
 Kernel: Oracle 7.0.0-1017 AArch64; kernel SHA256 recorded in input-sha256.txt.
 Runner: zero-core/scripts/run-production-bpf-guest.sh
-Runs: 5 Guardian recovery modes x 3 fresh disposable QEMU boots = 15/15, rerun as one matrix after the test-harness slot-capture fix.
+Runs: 5 Guardian recovery modes x 3 fresh disposable QEMU boots = 15/15. The full matrix was rerun after both the slot-capture fix and CP081 explicit-unused-FD initializer cleanup; final source and binary hashes are in input-sha256.txt.
 
 Modes and required markers:
 - primary-crash-after-signal: ZH073_SIGNAL_ACCEPTED_PROGRESS_INFLIGHT_PASS (3/3)
