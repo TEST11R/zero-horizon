@@ -1166,3 +1166,14 @@ ZH-T078 final software validation (2026-12-26 IST)
 - Specific fail-closed tests pass: raw live CP167 listener does not activate Zero-native; runtime stays Host OS without connecting; forced Zero OS fails closed; plaintext test transport rejects non-harness paths. Contract test success via `Cp167Harness` is not signed production evidence.
 - Evidence receipt: `/data/zeromium-build/live-apps-grok/ZH-051-053-EXECUTION-EVIDENCE-20261226/T085-CP167-FAIL-CLOSED-REQUALIFICATION.RECEIPT.txt`.
 - No live service, runtime, image, data, key, grant or firewall was changed. ZH-053.03 and ZH-051.09 remain NOT VERIFIED.
+
+
+## ZH-T086 — restore pre-start ordering and truthful activation token (2026-12-27 IST)
+
+- `bash -n install.sh scripts/zero-horizon`, `py_compile` for Panel + integration scripts: PASS.
+- `python3 -m unittest integration.test_local_pair_panel`: **28/28 PASS**. `python3 -m unittest discover -s integration -v`: **33/33 PASS**.
+- Full `sh components/mini-horizon/ci/check.sh`: **PASS, exit 0** using Rust 1.85 / non-root `sentinelx`; formatting, strict Clippy (`-D warnings`), 269 passed / 0 failed / 1 ignored across 47 Rust harnesses, debug/release builds, Python groups 12/12, 8/8, 2/2, 33/33 all pass. Four non-fatal ResourceWarning cleanup messages printed.
+- New tests verify `--recover-only` repairs a prepared restore using config-derived data paths and without TLS/listener setup, fails closed on an invalid journal, and is ordered before Mini Horizon's runtime `ExecStart`; helper installation is unconditional even when Panel UI is disabled. Legacy `zero_native_broker_reachable` is not rendered as native.
+- No live unit or service was modified/restarted; install/update and controlled interrupted-restore reboot rehearsal remain open.
+
+- Source file modes verified: `install.sh`, `scripts/zero-horizon` and `scripts/zero-horizon-panel` are 0755; both `./install.sh --help` and `./scripts/zero-horizon-panel --help` execute without mutation.

@@ -53,7 +53,7 @@ impl RequestedMode {
 pub enum ActivationState {
     /// Reserved for a future mutually authenticated owner-proxy connection.
     /// Raw CP167 socket reachability never produces this state.
-    ZeroNativeBrokerReachable,
+    ZeroNativeOwnerProxyVerified,
     /// Running on the Host OS backend. Zero protections are NOT claimed.
     HostManagedNotFullyActivated,
 }
@@ -62,7 +62,7 @@ impl ActivationState {
     /// Stable snake_case name used in status JSON.
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::ZeroNativeBrokerReachable => "zero_native_broker_reachable",
+            Self::ZeroNativeOwnerProxyVerified => "zero_native_owner_proxy_verified",
             Self::HostManagedNotFullyActivated => "host_managed_not_fully_activated",
         }
     }
@@ -70,7 +70,7 @@ impl ActivationState {
     /// Human-readable banner text.
     pub fn banner(self) -> &'static str {
         match self {
-            Self::ZeroNativeBrokerReachable => {
+            Self::ZeroNativeOwnerProxyVerified => {
                 "ZERO-NATIVE MODE (authenticated owner proxy verified; live Zero OS kernel boot not claimed)"
             }
             Self::HostManagedNotFullyActivated => {
@@ -101,7 +101,7 @@ impl ActivationDecision {
     /// One-line human-readable activation message.
     pub fn message(&self) -> String {
         match self.state {
-            ActivationState::ZeroNativeBrokerReachable => format!(
+            ActivationState::ZeroNativeOwnerProxyVerified => format!(
                 "ZERO-NATIVE MODE (authenticated Zero Core owner proxy verified for {}; live Zero OS kernel boot not claimed)",
                 self.detection.socket.display()
             ),
@@ -218,7 +218,7 @@ pub fn decide_activation(
         ),
         (_, true) => (
             OperatingMode::ZeroNative,
-            ActivationState::ZeroNativeBrokerReachable,
+            ActivationState::ZeroNativeOwnerProxyVerified,
         ),
         (RequestedMode::Auto, false) => (
             OperatingMode::HostOs,

@@ -204,7 +204,7 @@ function [ {
                 self.assertIn("enroll ", log)
                 self.assertNotIn("zero-horizon-terminal-v4.service", log)
                 self.assertNotIn("Zero Horizon installed.", result.stdout)
-        zero = {"mode": "zero-os", "activation_state": "zero_native_broker_reachable",
+        zero = {"mode": "zero-os", "activation_state": "zero_native_owner_proxy_verified",
                 "zero_os_detected": True}
         for mode, override in (("host-os", {}), ("host-os", {}),
                                ("host-os", {"zero_os_detected": True}),

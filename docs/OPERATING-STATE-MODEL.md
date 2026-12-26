@@ -8,7 +8,7 @@
 
 1. **Substrate**
    - `host_os` maps to `host_managed_not_fully_activated`.
-   - `zero_os` maps to `zero_native_broker_reachable`; this is not a live kernel qualification claim.
+   - `zero_os` maps to `zero_native_mode` in the nested substrate projection. The top-level runtime activation token is `zero_native_owner_proxy_verified` and may only be emitted after a mutually authenticated owner proxy is verified; it is not a live kernel qualification claim.
    - The value is re-derived from the actual runtime activation decision on every boot. A persisted snapshot cannot make a Host OS process claim Zero OS mode.
 
 2. **Local topology role**

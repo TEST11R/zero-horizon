@@ -36,7 +36,7 @@ impl SubstrateMode {
     pub fn activation_label(self) -> &'static str {
         match self {
             Self::HostOs => "host_managed_not_fully_activated",
-            Self::ZeroOs => "zero_native_broker_reachable",
+            Self::ZeroOs => "zero_native_mode",
         }
     }
 }

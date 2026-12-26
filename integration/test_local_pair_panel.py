@@ -4,6 +4,8 @@ from importlib.machinery import SourceFileLoader
 import json
 import os
 import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -591,6 +593,131 @@ class LocalPairPanelTests(unittest.TestCase):
         self.assertEqual(config_path.read_text(encoding="utf-8"), "OLD_CONFIG=1\n")
         self.assertFalse(any(name.startswith(".restore-txn-") for name in os.listdir(backups_dir)))
 
+
+    def test_recover_only_cli_repairs_prepared_restore_without_tls_or_listener(self):
+        root = self.root / "recover-only-cli"
+        data_dir = root / "data"
+        backups_dir = data_dir / "backups"
+        config_path = root / "etc" / "zero-horizon.conf"
+        run_dir = root / "run"
+        data_dir.mkdir(mode=0o700, parents=True)
+        backups_dir.mkdir(mode=0o700)
+        config_path.parent.mkdir(mode=0o700, parents=True)
+        run_dir.mkdir(mode=0o700)
+        config_path.write_text(
+            'ZH_DATA_DIR="%s"\nZH_RUN_DIR="%s"\n' % (data_dir, run_dir),
+            encoding="utf-8",
+        )
+        (data_dir / "runtime.seed").write_bytes(b"new-partial-state")
+        stage_name = ".restore-txn-recover-cli"
+        stage = backups_dir / stage_name
+        stage.mkdir(mode=0o700)
+        previous = stage / ".previous-runtime-data"
+        previous.mkdir(mode=0o700)
+        (previous / "runtime.seed").write_bytes(b"original-state")
+        journal = {
+            "version": 1,
+            "phase": "prepared",
+            "stage": stage_name,
+            "data_dir": str(data_dir.resolve()),
+            "config_path": str(config_path.resolve()),
+            "children": ["runtime.seed"],
+            "old_entries": ["runtime.seed"],
+            "config_existed": False,
+        }
+        (stage / "restore-journal.json").write_text(json.dumps(journal), encoding="utf-8")
+        (data_dir / ".restore-in-progress").write_text(
+            json.dumps({"version": 1, "stage": stage_name}), encoding="utf-8"
+        )
+
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("ZERO_HORIZON_DATA_DIR", "ZERO_HORIZON_RUN_DIR")}
+        result = subprocess.run(
+            [sys.executable, str(PANEL_PATH), "--recover-only", "--config", str(config_path)],
+            text=True, capture_output=True, check=False, env=clean_env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("recovery complete", result.stderr)
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"original-state")
+        self.assertFalse((data_dir / ".restore-in-progress").exists())
+        self.assertFalse(stage.exists())
+        self.assertFalse((run_dir / "status.json").exists())
+
+
+    def test_recover_only_cli_fails_closed_on_invalid_journal_before_runtime_start(self):
+        root = self.root / "recover-only-invalid"
+        data_dir = root / "data"
+        backups_dir = data_dir / "backups"
+        config_path = root / "etc" / "zero-horizon.conf"
+        data_dir.mkdir(mode=0o700, parents=True)
+        backups_dir.mkdir(mode=0o700)
+        config_path.parent.mkdir(mode=0o700, parents=True)
+        config_path.write_text('ZH_DATA_DIR="%s"\n' % data_dir, encoding="utf-8")
+        (data_dir / "runtime.seed").write_bytes(b"preserve-state")
+        stage_name = ".restore-txn-invalid-cli"
+        stage = backups_dir / stage_name
+        stage.mkdir(mode=0o700)
+        (stage / "restore-journal.json").write_text(
+            json.dumps({"version": 1, "phase": "prepared", "stage": stage_name,
+                        "data_dir": str(data_dir / "wrong"), "config_path": str(config_path),
+                        "children": ["runtime.seed"], "old_entries": ["runtime.seed"],
+                        "config_existed": False}), encoding="utf-8")
+        (data_dir / ".restore-in-progress").write_text(
+            json.dumps({"version": 1, "stage": stage_name}), encoding="utf-8"
+        )
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ("ZERO_HORIZON_DATA_DIR", "ZERO_HORIZON_RUN_DIR")}
+        result = subprocess.run(
+            [sys.executable, str(PANEL_PATH), "--recover-only", "--config", str(config_path)],
+            text=True, capture_output=True, check=False, env=clean_env,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("runtime restore recovery failed", result.stderr)
+        self.assertEqual((data_dir / "runtime.seed").read_bytes(), b"preserve-state")
+        self.assertTrue((data_dir / ".restore-in-progress").exists())
+        self.assertTrue(stage.exists())
+
+
+    def test_panel_legacy_raw_cp167_status_is_not_rendered_as_native(self):
+        run_dir = Path(self.panel.run_dir)
+        run_dir.mkdir(mode=0o700, parents=True)
+        status_path = run_dir / "status.json"
+        legacy = {
+            "pid": 999999,
+            "mode": "zero-os",
+            "activation_state": "zero_native_broker_reachable",
+            "zero_os_detected": True,
+            "fully_zero_activated": False,
+        }
+        status_path.write_text(json.dumps(legacy), encoding="utf-8")
+        old = self.panel.runtime_status()
+        self.assertEqual(old["level"], "failed")
+        self.assertFalse(old["zero_native"])
+        self.assertEqual(old["label"], "UNKNOWN — runtime not running or no status file")
+
+        verified = dict(legacy)
+        verified["activation_state"] = "zero_native_owner_proxy_verified"
+        status_path.write_text(json.dumps(verified), encoding="utf-8")
+        current = self.panel.runtime_status()
+        self.assertEqual(current["level"], "native")
+        self.assertTrue(current["zero_native"])
+
+    def test_runtime_unit_runs_recovery_before_runtime_and_without_panel_service_ordering(self):
+        installer = (PANEL_PATH.parents[1] / "install.sh").read_text(encoding="utf-8")
+        runtime_unit = installer.index("ExecStartPre=$PREFIX/bin/zero-horizon-panel --recover-only --config $CONFIG")
+        runtime_start = installer.index("ExecStart=$PREFIX/bin/mini-horizon-runtime")
+        self.assertLess(runtime_unit, runtime_start)
+        install_panel_helper = installer.index(
+            'install_file 0755 "$REPO_DIR/scripts/zero-horizon-panel" "$PREFIX/bin/zero-horizon-panel"'
+        )
+        self.assertLess(install_panel_helper, runtime_unit)
+
+        readme = (PANEL_PATH.parents[1] / "README.md").read_text(encoding="utf-8")
+        cli = (PANEL_PATH.parents[1] / "scripts" / "zero-horizon").read_text(encoding="utf-8")
+        self.assertIn("A raw listening socket", readme)
+        self.assertIn("currently fails closed", readme)
+        self.assertIn("authenticated Zero Core owner proxy verified", cli)
+        self.assertNotIn("CP167 broker socket reachable; live Zero OS kernel boot not claimed", cli)
 
     def test_malformed_restore_journal_fails_closed_without_mutation(self):
         data_dir = Path(self.panel.data_dir)

@@ -6,7 +6,7 @@
 Zero Horizon has two primary runtime components, supported by a protected security foundation:
 
 - **Mini Horizon V2 — orchestration/control component:** Application, Action and Work Module registries; capability/provider catalogues; app templates and SDK; compatibility, binding, scheduling, resource allocation, task coordination, events and recovery.
-- **Zero Workload — workload execution/lifecycle component:** the common workload execution interface and lifecycle (spawn, query, stop, process identity, admission receipts and cleanup). It has a Host OS backend for Host OS mode and a Zero-native measured backend for Zero OS mode. This is a logical component boundary; it does not claim a separate daemon or repository already exists.
+- **Zero Workload — workload execution/lifecycle component:** the common workload execution interface and lifecycle (spawn, query, stop, process identity, admission receipts and cleanup). It has a Host OS backend for Host OS mode and a Zero-native adapter boundary that remains fail-closed until the authenticated owner-side CP167 proxy and measured boot path are qualified. The plaintext `APP_*` Unix-socket transport is test-harness-only. This is a logical component boundary; it does not claim a separate production daemon or repository already exists.
 - **Zero Security Core — security foundation/authority:** identity admission, policy enforcement, measured workload admission, sealing, key custody, revocation and protected lifecycle in Zero OS mode. It is the authority Zero Workload relies on; it is not a third app/workforce orchestration product.
 
 Mini Horizon V2 chooses and coordinates work. Zero Workload executes and manages workload lifecycle through the selected backend. Zero Security Core supplies the privileged security decisions in Zero OS mode. The components share identity references, task/capability models and lifecycle contracts, while privileged cryptographic and kernel authority remains compartmentalized.
@@ -26,8 +26,8 @@ zero-horizon status
 
 Startup mode (`--mode`, default `auto`):
 
-- **auto**: if a CP167 broker socket (`/run/zero-core/supervisor.sock`, or `ZERO_HORIZON_CP167_SOCKET` / `--cp167-socket`) accepts a connection, Zero Horizon starts in **ZERO-NATIVE MODE**. That reports broker-socket reachability only. It does **not** claim live Zero OS kernel boot or measured-admission qualification. If the socket is absent, it starts in **HOST OS MODE (Zero OS not found - NOT fully Zero-activated)** and never claims Zero protections.
-- **zero-os**: requires Zero OS. If the CP167 broker is missing or unreachable, the runtime fails closed with a non-zero exit and never falls back to Host OS mode.
+- **auto**: always starts in **HOST OS MODE (Zero OS not found - NOT fully Zero-activated)** until an authenticated owner-side CP167 proxy is implemented and qualified. A raw listening socket at `/run/zero-core/supervisor.sock` (or `ZERO_HORIZON_CP167_SOCKET` / `--cp167-socket`) is not activation evidence; the runtime does not connect to the plaintext production socket.
+- **zero-os**: currently fails closed with a non-zero exit because the authenticated owner-side CP167 proxy and measured boot path are not yet implemented/qualified. It never falls back to Host OS mode. The plaintext `APP_*` protocol and `Cp167UnixAuthority::connect_test_harness` are for disposable tests only.
 - **host-os**: always Host OS mode, reported as not fully Zero-activated.
 
 Once running in Zero OS mode, the runtime stays fail-closed and never silently downgrades to Host OS mode. `zero-horizon status` prints the activation state from `/run/zero-horizon/status.json`; `zero-horizon mode auto|zero-os|host-os` changes the configured mode and restarts.
@@ -39,7 +39,7 @@ Once running in Zero OS mode, the runtime stays fail-closed and never silently d
 
 These are modes of the same Zero Horizon core and application ecosystem, not separate products. Mode selection is explicit. Zero OS mode never silently downgrades to Host OS mode, and Zero-only workloads are rejected when Zero OS is unavailable.
 
-Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. Action/Work Module registries, Host OS invocation, and a local CP167 Zero-native Unix adapter are in source. Live Zero OS kernel boot on the 21C OS image remains open. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
+Every app generated from the Client App Template is expected to register its identity and actions, declare/package Work Modules, request shared capabilities and invoke work through common Mini Horizon APIs. Action/Work Module registries and Host OS invocation are implemented. The local CP167 Unix transport is test-harness-only; the authenticated owner-side production proxy and live measured Zero-native APP_SPAWN path remain open. Live Zero OS kernel boot on the 21C OS image remains open. See [Action and Work Module Architecture](docs/ACTION-AND-WORK-MODULE-ARCHITECTURE.md).
 
 The dual-mode architecture is the current **proposed planning direction**. See [the architecture and integration plan](docs/DUAL-MODE-ARCHITECTURE-AND-PLAN.md) and [ADR-0001](docs/ADR-0001-ZERO-MINI-HORIZON-INTEGRATION.md). ADR-0001 remains PROPOSED pending architecture/security review.
 

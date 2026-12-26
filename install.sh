@@ -7,10 +7,10 @@
 # installs mini-horizon-runtime, zh-module-worker, mini-horizon-host,
 # mini-horizon-app-install, mini-horizon-mcp, mini-horizon-local-pair, real Arcum Terminal V4, and the zero-horizon CLI,
 # creates persistent state, and (unless --no-systemd) enables and starts
-# zero-horizon.service. Startup mode defaults to "auto": Zero-native mode when
-# a CP167 broker socket is reachable, otherwise Host OS mode reported as NOT
-# fully Zero-activated. Socket reachability is not live Zero OS kernel
-# qualification.
+# zero-horizon.service. Startup mode defaults to "auto": Host OS mode until
+# an authenticated owner-side CP167 proxy and measured Zero OS boot path are
+# qualified. Raw CP167 socket reachability never activates Zero-native mode;
+# forced --mode zero-os currently fails closed with no Host OS fallback.
 # AI work, NOT RELEASE, not independently reviewed by a human specialist.
 set -euo pipefail
 
@@ -166,9 +166,7 @@ if [ -z "$REPO_DIR" ]; then
 fi
 [ -f "$REPO_DIR/components/mini-horizon/Cargo.toml" ] || die "$REPO_DIR is not a zero-horizon checkout"
 [ -f "$REPO_DIR/scripts/zero-horizon" ] || die "$REPO_DIR/scripts/zero-horizon is missing"
-if [ "$WITH_PANEL" -eq 1 ]; then
-  [ -f "$REPO_DIR/scripts/zero-horizon-panel" ] || die "$REPO_DIR/scripts/zero-horizon-panel is missing"
-fi
+[ -f "$REPO_DIR/scripts/zero-horizon-panel" ] || die "$REPO_DIR/scripts/zero-horizon-panel is missing (required for pre-start recovery)"
 log "Using source: $REPO_DIR"
 
 # 2. Rust toolchain.
@@ -338,9 +336,9 @@ sed -e "s|@@CONFIG@@|$CONFIG|g" -e "s|@@PREFIX@@|$PREFIX|g" -e "s|@@DATA_DIR@@|$
     "$REPO_DIR/scripts/zero-horizon" >"$tmp_cli"
 install_file 0755 "$tmp_cli" "$PREFIX/bin/zero-horizon"
 rm -f "$tmp_cli"
-if [ "$WITH_PANEL" -eq 1 ]; then
-  install_file 0755 "$REPO_DIR/scripts/zero-horizon-panel" "$PREFIX/bin/zero-horizon-panel"
-fi
+# Installed as a local recovery utility even with the HTTPS UI disabled. The
+# runtime's ExecStartPre invokes only --recover-only; it never opens a listener.
+install_file 0755 "$REPO_DIR/scripts/zero-horizon-panel" "$PREFIX/bin/zero-horizon-panel"
 
 # 4b. App template engine assets (used by the web panel's 1-click "Create from template").
 MH_SRC="$REPO_DIR/components/mini-horizon"
@@ -465,7 +463,7 @@ try:
             and (status.get("zero_os_detected") is False
                  or (requested == "host-os" and status.get("zero_os_detected") is True)))
     zero = (status.get("mode") == "zero-os"
-            and status.get("activation_state") == "zero_native_broker_reachable"
+            and status.get("activation_state") == "zero_native_owner_proxy_verified"
             and status.get("zero_os_detected") is True)
     sys.exit(0 if ((requested in ("auto", "host-os") and host)
                    or (requested in ("auto", "zero-os") and zero)) else 1)
@@ -502,7 +500,7 @@ if [ "$USE_SYSTEMD" -eq 1 ]; then
   tmp_unit=$(mktemp)
   cat >"$tmp_unit" <<EOF
 [Unit]
-Description=Zero Horizon runtime (CP167 socket probe; Host OS mode is not fully Zero-activated)
+Description=Zero Horizon runtime (authenticated Zero Core owner proxy required for Zero-native mode; Host OS mode is not fully Zero-activated)
 After=network.target
 
 [Service]
@@ -512,6 +510,7 @@ Group=$RUN_GROUP
 RuntimeDirectory=zero-horizon
 RuntimeDirectoryMode=0755
 Environment=ZERO_HORIZON_CONFIG=$CONFIG
+ExecStartPre=$PREFIX/bin/zero-horizon-panel --recover-only --config $CONFIG
 ExecStart=$PREFIX/bin/mini-horizon-runtime --mode $MODE --cp167-socket $CP167_SOCKET --data-dir $DATA_DIR --socket $RUN_DIR/mini-horizon.sock --status-file $RUN_DIR/status.json --seed-file $DATA_DIR/runtime.seed --worker $PREFIX/bin/zh-module-worker
 Restart=on-failure
 RestartSec=3
