@@ -82,3 +82,8 @@ The runtime systemd unit now runs `zero-horizon-panel --recover-only --config <z
 
 
 The generated runtime systemd unit runs the local recovery CLI (`zero-horizon-panel --recover-only --config ...`) as an `ExecStartPre` before Mini Horizon. The helper is installed even for `WITH_PANEL=0` and exits without TLS setup or opening a listener. An invalid recovery journal fails this pre-start command. This fixes the earlier live unit ordering in which the Panel service started after the runtime. The live `era` unit has not yet been updated or restarted; an approved install/boot rehearsal remains required.
+
+
+## ZH-T087 live deployment (2026-12-27 IST)
+
+The T086 recovery pre-start is now present in the live `zero-horizon.service` on `era`. T086's runtime release binary, Panel recovery helper and rendered CLI were installed with timestamped rollback copies; systemd was daemon-reloaded. The `--recover-only` command exited successfully under the service user using the real config, without TLS/listener startup. All three HTTPS endpoints returned 200. No service was restarted: existing runtime/Panel processes continue with their prior in-memory code, and a real systemd start/reboot has not yet exercised `ExecStartPre`. A controlled interrupted-restore restart/reboot rehearsal, physical power-loss/provider rollback, off-host/full-platform recovery and independent crypto review remain required. See `checkpoints/ZH-T087-2026-12-27.md`.

@@ -1177,3 +1177,13 @@ ZH-T078 final software validation (2026-12-26 IST)
 - No live unit or service was modified/restarted; install/update and controlled interrupted-restore reboot rehearsal remain open.
 
 - Source file modes verified: `install.sh`, `scripts/zero-horizon` and `scripts/zero-horizon-panel` are 0755; both `./install.sh --help` and `./scripts/zero-horizon-panel --help` execute without mutation.
+
+
+## ZH-T087 — live pre-start recovery deployment (2026-12-27 IST)
+
+- Installed T086 release runtime binary, Panel `--recover-only` helper, correctly rendered CLI and updated `/etc/systemd/system/zero-horizon.service`; timestamped rollback backups retained.
+- `systemctl daemon-reload`: PASS; `systemd-analyze verify`: exit 0 (warnings were for unrelated monitoring-agent unit executable bits).
+- Manual `--recover-only` run as `zero-horizon` with production config: exit 0, `local runtime restore recovery complete`, no TLS/listener.
+- Effective `ExecStartPre` verified; `zero-horizon.service` MainPID 2170279 unchanged; Panel MainPID 2277248 and Terminal MainPID 2277249 unchanged; all services active.
+- HTTPS 39443/39444/39445 each returned 200. Rendered `zero-horizon status` reports Host OS mode, detected=false and correct paths/PID. No restore guard present.
+- No service restart/reboot was performed. The runtime/Panel processes still use their old in-memory code; the new binaries/scripts and pre-start unit are active on disk for the next start. Live ExecStartPre on a real restart, restore reboot rehearsal, power-loss/provider rollback and off-host/full-platform recovery remain open.
