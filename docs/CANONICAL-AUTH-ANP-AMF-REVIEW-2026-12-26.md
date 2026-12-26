@@ -54,3 +54,18 @@ Therefore the pinned revision may be compiled and tested in an isolated adapter 
 - The current Zero Horizon tree does not contain the original pinned canonical dependencies as fetched Cargo sources.
 
 Next safe step is an isolated, credential-enabled adapter build against the exact pins, followed by API compatibility and security review. Until then the 051.11/051.12 and 053.01/053.02 gates remain open. The standalone Mini Horizon runtime must continue to work without Arcum; Arcum Horizon remains optional and owns global authority/control-plane decisions.
+
+
+## SSDB GRID: client/engine and release boundary
+
+Canonical repository: TEST11R/ssdb-grid, branch build/canonical-grid, revision 64f88a68bbcb7e0bab2aea554db7c74f8fea8e82 (inspected 2026-12-26 IST).
+
+The upstream docs/LIBSSDB.md and libssdb source make a strict split:
+- Applications link libssdb; the SSDB engine is a separate server. There is no middleware process between the application client and the engine.
+- The default libssdb build does not open sockets, hold keys, or execute queries. It provides contract/offer/selection/release-stamp planning only.
+- The optional client feature submits the frozen v1 reads/mutations and the negotiated v2 integer-index/projection pages. It signs with the application's enrolled key and does not receive a Rack key. The client feature requires Rust 1.85 and brings ed25519-dalek 3.0.0, getrandom 0.3.4, rustix 1.1.6, sha2 0.10.9 and zeroize 1.8.2. The default build intentionally excludes it.
+- A consuming application is expected to pin a commit or a future libssdb-vX.Y.Z tag. No such Zero Horizon Cargo pin or authenticated Cargo fetch is currently present.
+
+The canonical SSDB checkpoint LATEST.md says the current tree remains version 0.1.0, not a production release or v1.0; no listener is running and ssdb grid enable remains refused. Q-02 remains open: the recorded slices are SELECTED_SLICES_PASSED then Q02_OPEN, with seven harness rows marked not covered. The Ubuntu 26.04 suite is absent because srv-23447 is offline. Q-01 is not re-certified for the current lockfile. I-014, I-024 and I-034 remain open; the latest implementation/security counts remain 117/122 and 0/6 in the cited checkpoint. In particular, remote GRID and CDC require real authenticated session/transport integration, multi-host topology, subscriptions, durable backpressure, revocation and failover; a local process test is not that qualification.
+
+Zero Horizon must therefore not claim SSDB GRID production storage or enable federation/remote sharding. The safe integration sequence is: (1) obtain authenticated Cargo access to the pinned canonical repository, (2) add the exact canonical libssdb revision as a dependency without vendoring, (3) run its consumer-compatibility check and the client-feature wire/negotiation tests, (4) keep the storage adapter behind a standalone/offline fallback, and (5) wait for the canonical Q-01/Q-02/I-024 release gates before any production enablement. The current Terminal V4 libssdb client code is not by itself proof of canonical SSDB GRID integration.
