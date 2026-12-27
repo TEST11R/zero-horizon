@@ -216,10 +216,18 @@ fn verify_sessions_for_ship(
     raw: &[u8; 32],
     now: u64,
 ) -> io::Result<Option<VerifiedAccount>> {
-    if file.sessions.len() > 1024 {
+    verify_session_pin(file, ship, &token_hash(raw), now)
+}
+
+fn verify_session_pin(
+    file: &SessionFile,
+    ship: Uuid,
+    hash: &[u8; 32],
+    now: u64,
+) -> io::Result<Option<VerifiedAccount>> {
+    if file.sessions.len() > 1024 || *hash == [0; 32] {
         return Err(bad());
     }
-    let hash = token_hash(raw);
     let mut found = None;
     let mut hashes = HashSet::new();
     for s in &file.sessions {
@@ -233,9 +241,9 @@ fn verify_sessions_for_ship(
         {
             return Err(bad());
         }
-        if same_hash(&s.hash, &hash) && s.active && now < s.expires && ships.contains(&ship) {
+        if same_hash(&s.hash, hash) && s.active && now < s.expires && ships.contains(&ship) {
             found = VerifiedAccount::from_authenticated_account(s.user, s.expires)
-                .map(|account| account.with_session_pin(hash).with_ships(ship, ships));
+                .map(|account| account.with_session_pin(*hash).with_ships(ship, ships));
         }
     }
     Ok(found)
@@ -484,7 +492,7 @@ async fn liveness() -> Response {
         .into_response()
 }
 pub async fn serve_native(path: &Path) -> io::Result<()> {
-    serve_native_inner(path, None, None).await
+    serve_native_inner(path, None, None, None).await
 }
 
 /// Entry point for a trusted deployment composition to mount a previously
@@ -494,7 +502,7 @@ pub async fn serve_native_with_file_runtime(
     path: &Path,
     runtime: Arc<dyn crate::native_files::FileRuntime>,
 ) -> io::Result<()> {
-    serve_native_inner(path, Some(runtime), None).await
+    serve_native_inner(path, Some(runtime), None, None).await
 }
 
 pub async fn serve_native_with_runtimes(
@@ -502,13 +510,50 @@ pub async fn serve_native_with_runtimes(
     files: Arc<dyn crate::native_files::FileRuntime>,
     terminals: Arc<dyn crate::native_terminal::TerminalRuntime>,
 ) -> io::Result<()> {
-    serve_native_inner(path, Some(files), Some(terminals)).await
+    serve_native_inner(path, Some(files), Some(terminals), None).await
+}
+
+/// Resolve only current authenticated host sessions and current registry members.
+/// The callback is confined to trusted host composition, never an HTTP parameter.
+pub type AmfSessionResolver =
+    Arc<dyn Fn(&[u8; 32]) -> Option<(String, String, u64)> + Send + Sync>;
+pub type AmfFactory =
+    Box<dyn FnOnce(AmfSessionResolver) -> crate::native_bridge::AmfUpstream + Send>;
+
+pub async fn serve_native_with_amf(
+    path: &Path,
+    files: Option<Arc<dyn crate::native_files::FileRuntime>>,
+    terminals: Option<Arc<dyn crate::native_terminal::TerminalRuntime>>,
+    factory: AmfFactory,
+) -> io::Result<()> {
+    serve_native_inner(path, files, terminals, Some(factory)).await
+}
+
+fn session_resolver(auth: Arc<Auth>) -> AmfSessionResolver {
+    Arc::new(move |pin| {
+        let file: SessionFile = read_private(&auth.path, 262144).ok()?;
+        let account = verify_session_pin(&file, auth.ship, pin, now()?).ok()??;
+        // A multi-Ship session can sign in to the bridge, but a different
+        // active Ship must never authorize this upstream.
+        let entry = file.sessions.iter().find(|s| same_hash(&s.hash, pin))?;
+        if entry.active_ship_id.unwrap_or(entry.ship) != auth.ship {
+            return None;
+        }
+        let member = auth.registry.select_member(account.user()).ok()?;
+        if member.ship_id() != auth.ship || member.user_id() != account.user()
+            || now()? >= account.expires()
+        {
+            return None;
+        }
+        Some((auth.ship.to_string(), member.user_id().to_string(), account.expires()))
+    })
 }
 
 async fn serve_native_inner(
     path: &Path,
     file_runtime: Option<Arc<dyn crate::native_files::FileRuntime>>,
     terminal_runtime: Option<Arc<dyn crate::native_terminal::TerminalRuntime>>,
+    amf_factory: Option<AmfFactory>,
 ) -> io::Result<()> {
     let cfg: Config = read_private(path, 262144)?;
     eprintln!("native bridge: config loaded");
@@ -700,6 +745,10 @@ async fn serve_native_inner(
         None => bridge,
     };
     let bridge = bridge.with_connectors(connectors);
+    let bridge = match amf_factory {
+        Some(factory) => bridge.with_amf_upstream(factory(session_resolver(auth.clone()))),
+        None => bridge,
+    };
     let bridge = match file_runtime {
         Some(runtime) => bridge.with_file_runtime(runtime, install_origin.clone())?,
         None => bridge,
