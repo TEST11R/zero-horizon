@@ -25,3 +25,36 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Rust 1.89 passed three tests and strict Clippy with local Cargo source replacement for pinned private GitHub sources. Tests use the canonical in-memory Guard, durable registry and catalogue fixtures. Only a private test path uses Host OS mode. Both provider slots ran a harmless sleep process through the actual Zero Workload backend and verified matching receipt fingerprints and completed cleanup. Tests rejected substituted arguments, stale metadata, a wrong pilot, missing and replayed grants, destination denial before and after Guard, Host OS fallback and missing Zero authority. No live SSDB, CP167 owner channel, local LLM model or R2D2 process was qualified.
+
+## Exact R2D2 ARM64 CLI acceptance on ERA
+
+R2D2 commit 981fe34a3fe81630c48b5fa1f619e8ec7d84eb46, tree
+396abaa9b05c9848f49e344f2b98fb7a6b9a1c34, was recovered from the authorized
+repository and all 37 Git blobs verified; its exact tree was reconstructed
+in the private ERA lab. Rust 1.89 locked offline workspace tests passed
+(26 tests), strict Clippy passed and optimized standalone binary built
+(SHA-256 0dcf58fec7039cec27413f45899e315d0c0a205d44477e48286339ab24641448).
+All four actual CLI synthetic commands returned their pass marker:
+demo-cycle, embedded-check, governance-check and offline-check; unknown
+command refused. The pinned CLI has no generic production service
+listener, inference API, model transport, or qualified remote ANP route.
+
+A new ignored, opt-in integration test exercises that exact executable
+through the existing AMF Guard + receipt-bound Zero Workload Host OS test
+adapter, with each of the four fixed CLI commands bound to a separate
+synthetic grant. The exact artifact digest is checked, every observed task
+exited 0 with matching admission and execution receipt and complete
+cleanup, and grant replay was refused. Run with R2D2_LAB_BIN and
+R2D2_LAB_SHA256 pointing to a separately built exact private fixture:
+
+```sh
+cargo test --locked --offline --lib tests::r2d2_exact_cli_through_receipt_bound_host_fixture -- --ignored --exact
+```
+
+Three ordinary AI workload tests and strict Clippy also passed on ERA.
+This is actual R2D2 synthetic execution, not proof of protected
+Zero-native mode, production inference, a model, a live R2D2 daemon or
+deployed provider qualification. The slot stays unqualified until the
+trusted runtime has real deployment evidence and authority. The R2D2
+source itself is not included in this public integration repository.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.

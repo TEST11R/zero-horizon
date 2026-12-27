@@ -360,6 +360,22 @@ mod tests {
     }
     impl Lab {
         fn new(slot: IntelligenceProvider, mode: OperatingMode) -> Self {
+            Self::new_with_command(
+                slot,
+                mode,
+                "/usr/bin/sleep".into(),
+                vec!["10".into()],
+                "a".repeat(64),
+            )
+        }
+
+        fn new_with_command(
+            slot: IntelligenceProvider,
+            mode: OperatingMode,
+            executable: String,
+            args: Vec<String>,
+            digest: String,
+        ) -> Self {
             let tenant = TenantId::new("tenant-a").unwrap();
             let mut catalogue = Catalogues::default();
             let provider = catalogue
@@ -371,7 +387,7 @@ mod tests {
             };
             let deployment = Deployment {
                 router: "router-a".into(),
-                metadata_digest: "a".repeat(64),
+                metadata_digest: digest,
                 request: SpawnRequest {
                     contract_version: CONTRACT_VERSION,
                     mode,
@@ -391,8 +407,8 @@ mod tests {
                         policy_generation: 7,
                         task_attempt: 1,
                     },
-                    executable: "/usr/bin/sleep".into(),
-                    args: vec!["10".into()],
+                    executable,
+                    args,
                     env: Default::default(),
                     deadline: Duration::from_secs(15),
                     resources: Default::default(),
@@ -546,6 +562,62 @@ mod tests {
                 supervisor.status(),
                 Err(WorkloadError::UnknownTask)
             ));
+        }
+    }
+
+    /// Executes the exact reviewed R2D2 demo CLI under the existing
+    /// receipt-bound Host OS test adapter. Never claims protected mode,
+    /// model inference, production governance or a provider listener.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires the exact independently built R2D2 lab CLI"]
+    fn r2d2_exact_cli_through_receipt_bound_host_fixture() {
+        let binary = std::path::PathBuf::from(std::env::var_os("R2D2_LAB_BIN").unwrap());
+        assert!(binary.is_absolute());
+        assert_eq!(binary.canonicalize().unwrap(), binary);
+        let meta = binary.metadata().unwrap();
+        assert!(meta.is_file() && meta.len() <= 64 * 1024 * 1024);
+        let digest = amf_contracts::sha256_digest(&std::fs::read(&binary).unwrap());
+        assert_eq!(digest, std::env::var("R2D2_LAB_SHA256").unwrap());
+        for command in [
+            "demo-cycle",
+            "embedded-check",
+            "governance-check",
+            "offline-check",
+        ] {
+            let lab = Lab::new_with_command(
+                IntelligenceProvider::R2d2,
+                OperatingMode::HostOs,
+                binary.to_str().unwrap().into(),
+                vec![command.into(), "--json".into()],
+                digest.clone(),
+            );
+            let expires = lab.expires;
+            let mut supervisor = lab.host(0);
+            supervisor.start(&session(), [2; 16], expires).unwrap();
+            let status = (0..150)
+                .find_map(|_| {
+                    let status = supervisor.status().unwrap();
+                    if status.exit == ExitState::Running {
+                        std::thread::sleep(Duration::from_millis(20));
+                        None
+                    } else {
+                        Some(status)
+                    }
+                })
+                .expect("R2D2 fixture did not exit");
+            assert_eq!(status.profile, SecurityProfile::HostManaged);
+            assert_eq!(status.exit, ExitState::Exited { code: 0 });
+            assert_eq!(status.cleanup, CleanupStatus::Complete);
+            let receipt = status.execution.as_ref().unwrap();
+            assert_eq!(receipt.admission, status.admission.fingerprint);
+            assert_eq!(
+                supervisor.start(&session(), [2; 16], expires),
+                Err(Denial::Adapter(AmfAdapterError::GuardDenied))
+            );
+            let stopped = supervisor.stop().unwrap();
+            assert_eq!(stopped.admission.fingerprint, status.admission.fingerprint);
+            assert_eq!(stopped.cleanup, CleanupStatus::Complete);
         }
     }
 
