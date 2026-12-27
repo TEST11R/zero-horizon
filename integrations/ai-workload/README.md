@@ -58,3 +58,52 @@ deployed provider qualification. The slot stays unqualified until the
 trusted runtime has real deployment evidence and authority. The R2D2
 source itself is not included in this public integration repository.
 AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+## Actual local llama.cpp CPU inference fixture on ERA
+
+The local-LLM Host OS test now executes independently verified,
+real ARM64 CPU inference, not a sleep process. Only a tiny public
+synthetic test model and fixed synthetic prompt are used. No model,
+binary or generated output is distributed in this repository.
+
+- llama.cpp official [b13735 Ubuntu ARM64 release](https://github.com/ggml-org/llama.cpp/releases/tag/b13735),
+  archive SHA-256 1dc76c337e1f57d57fcd62eb429d339a52b83dc3e7acdbc32569e47b4e468261;
+  verified executable llama-completion SHA-256
+  aa5666db4c6d913a4394a1451c632aa77cfa19df773189bc6935872fba07d1aa.
+- Public test artifact from [ggml-org/test-model-stories260K](https://huggingface.co/ggml-org/test-model-stories260K),
+  pinned revision 479896ec924af6d40fd419ab8f4d1eb2101de00d,
+  stories260K-f32.gguf, 1,185,376 bytes, SHA-256
+  270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d.
+  This is a synthetic CPU smoke-test fixture derived from the MIT-licensed
+  [TinyLlamas series](https://huggingface.co/karpathy/tinyllamas); no
+  production-model suitability or converted artifact release is claimed.
+
+The standalone CPU executable ran as the unprivileged test user with
+an empty environment and isolated network, fixed prompt, 12 prediction
+tokens, context 128, one thread, no GPU and deterministic seed. It
+generated nonempty output (43 bytes, SHA-256
+2e2a44f376902c3ae7b06c0817cf6658e4878a05b1ce51a0180c179fb2601ab5;
+11 measured evaluation runs). No prompt or output content was published.
+
+The ignored opt-in integration test verifies both artifact digests and
+binds their pair to a synthetic canonical provider metadata digest and
+fixed exact invocation grant. Substituting the model path after grant
+issuance is refused before spawn. The same real CPU invocation through
+the AMF Guard and Zero Workload Host OS fixture exits successfully,
+returns a matching execution receipt, has complete cleanup and refuses
+grant replay. This is an actual inference process proof, not a model
+service, protected runtime, production policy qualification or live
+panel activation.
+
+Run only in a disposable test namespace with the exact verified artifacts
+already present; supply absolute LLM_LAB_BIN, LLM_LAB_MODEL and their
+LLM_LAB_BIN_SHA256, LLM_LAB_MODEL_SHA256:
+
+```sh
+cargo test --locked --offline --lib tests::local_llm_exact_fixture_through_receipt_bound_host -- --ignored --exact
+```
+
+ERA ARM64 Rust 1.89: ordinary AI tests and strict Clippy passed; the
+actual receipt-bound CPU fixture passed, exit 0 (0.14s). The new slot
+remains unqualified for deployed use. AI work, NOT RELEASE, not
+independently reviewed by a human specialist.

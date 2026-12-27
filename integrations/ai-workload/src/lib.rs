@@ -621,6 +621,108 @@ mod tests {
         }
     }
 
+    /// Runs only the independently checksum-verified tiny public test
+    /// model and real llama.cpp CPU binary. No model serving or protected
+    /// execution is inferred from this Host OS fixture.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires exact separately qualified llama.cpp and tiny GGUF fixture"]
+    fn local_llm_exact_fixture_through_receipt_bound_host() {
+        fn verified_file(path_var: &str, digest_var: &str, max_bytes: u64) -> (String, String) {
+            let path = std::path::PathBuf::from(std::env::var_os(path_var).unwrap());
+            assert!(path.is_absolute());
+            assert_eq!(path.canonicalize().unwrap(), path);
+            let meta = path.metadata().unwrap();
+            assert!(meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes);
+            let digest = amf_contracts::sha256_digest(&std::fs::read(&path).unwrap());
+            assert_eq!(digest, std::env::var(digest_var).unwrap());
+            (path.to_str().unwrap().into(), digest)
+        }
+        let (binary, binary_digest) =
+            verified_file("LLM_LAB_BIN", "LLM_LAB_BIN_SHA256", 64 * 1024 * 1024);
+        let (model, model_digest) =
+            verified_file("LLM_LAB_MODEL", "LLM_LAB_MODEL_SHA256", 8 * 1024 * 1024);
+        // Bind both artifact identities to the canonical metadata of this
+        // synthetic provider. This is not a production installation receipt.
+        let mut artifact_pair = b"zh.local-llm.lab-artifacts.v1".to_vec();
+        for digest in [&binary_digest, &model_digest] {
+            artifact_pair.extend_from_slice(&(digest.len() as u64).to_be_bytes());
+            artifact_pair.extend_from_slice(digest.as_bytes());
+        }
+        let metadata_digest = amf_contracts::sha256_digest(&artifact_pair);
+        let args = vec![
+            "-m".into(),
+            model,
+            "-p".into(),
+            "Once upon a time".into(),
+            "-n".into(),
+            "12".into(),
+            "-c".into(),
+            "128".into(),
+            "-t".into(),
+            "1".into(),
+            "--seed".into(),
+            "42".into(),
+            "--temp".into(),
+            "0".into(),
+            "--no-display-prompt".into(),
+            "--no-conversation".into(),
+            "-ngl".into(),
+            "0".into(),
+        ];
+        let mut altered = Lab::new_with_command(
+            IntelligenceProvider::LocalLlm,
+            OperatingMode::HostOs,
+            binary.clone(),
+            args.clone(),
+            metadata_digest.clone(),
+        );
+        let expires = altered.expires;
+        altered.deployment.request.args[1] = "/missing-synthetic-model.gguf".into();
+        let mut denied = altered.host(0);
+        assert_eq!(
+            denied.start(&session(), [2; 16], expires),
+            Err(Denial::Adapter(AmfAdapterError::GuardDenied))
+        );
+        assert!(matches!(denied.status(), Err(WorkloadError::UnknownTask)));
+
+        let lab = Lab::new_with_command(
+            IntelligenceProvider::LocalLlm,
+            OperatingMode::HostOs,
+            binary,
+            args,
+            metadata_digest,
+        );
+        let expires = lab.expires;
+        let mut supervisor = lab.host(0);
+        supervisor.start(&session(), [2; 16], expires).unwrap();
+        let status = (0..150)
+            .find_map(|_| {
+                let status = supervisor.status().unwrap();
+                if status.exit == ExitState::Running {
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                } else {
+                    Some(status)
+                }
+            })
+            .expect("local inference fixture did not exit");
+        assert_eq!(status.profile, SecurityProfile::HostManaged);
+        assert_eq!(status.exit, ExitState::Exited { code: 0 });
+        assert_eq!(status.cleanup, CleanupStatus::Complete);
+        assert_eq!(
+            status.execution.as_ref().unwrap().admission,
+            status.admission.fingerprint
+        );
+        assert_eq!(
+            supervisor.start(&session(), [2; 16], expires),
+            Err(Denial::Adapter(AmfAdapterError::GuardDenied))
+        );
+        let stopped = supervisor.stop().unwrap();
+        assert_eq!(stopped.admission.fingerprint, status.admission.fingerprint);
+        assert_eq!(stopped.cleanup, CleanupStatus::Complete);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn host_fixture_exercises_real_receipt_bound_cleanup() {
