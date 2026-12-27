@@ -20,6 +20,61 @@ struct Request {
     expires: u64,
 }
 
+pub type SessionResolver = Arc<dyn Fn(&[u8; 32]) -> Option<(String, String, u64)> + Send + Sync>;
+
+/// Bind a trusted deployment mapping to exactly one Ship. The host resolver
+/// rereads protected sessions and selects a current registry member on each use.
+pub struct TerminalIdentity {
+    pub tenant: String,
+    pub router: String,
+    pub ship: String,
+    pub resolve_session: SessionResolver,
+}
+
+impl mini_horizon_canonical_runtime::gateway::Identity for TerminalIdentity {
+    fn resolve(
+        &self,
+        pin: &[u8; 32],
+        now: u64,
+    ) -> Option<mini_horizon_canonical_runtime::gateway::Principal> {
+        let (ship, pilot, expires) = (self.resolve_session)(pin)?;
+        if ship != self.ship || expires <= now || pilot.is_empty() || ship.is_empty() {
+            return None;
+        }
+        Some(mini_horizon_canonical_runtime::gateway::Principal {
+            tenant: self.tenant.clone(),
+            router: self.router.clone(),
+            ship,
+            pilot,
+            expires,
+        })
+    }
+}
+
+pub fn terminal_factory(
+    port: Arc<mini_horizon_canonical_runtime::SsdbCanonicalAmfPort>,
+    tenant: String,
+    router: String,
+    ship: String,
+    destination: Option<Arc<dyn mini_horizon_canonical_runtime::gateway::Destination>>,
+) -> Box<dyn FnOnce(SessionResolver) -> Upstream + Send> {
+    Box::new(move |resolve_session| {
+        let identity = TerminalIdentity {
+            tenant: tenant.clone(),
+            router: router.clone(),
+            ship,
+            resolve_session,
+        };
+        upstream(Node::new(
+            port,
+            tenant,
+            router,
+            Some(Arc::new(identity)),
+            destination,
+        ))
+    })
+}
+
 pub fn upstream(node: Node) -> Upstream {
     let service = Mutex::new(node);
     Arc::new(move |pin, ship, pilot, expires, method, params| {
@@ -39,7 +94,7 @@ pub fn upstream(node: Node) -> Upstream {
                     })
                     .collect();
                 Some(json!({"revision":observed.pin.policy_revision,
-                    "digest":observed.pin.digest,"expires":observed.pin.expires_at_unix,
+                    "digest":observed.pin.digest,"expires":observed.pin.expires_at_unix.min(expires),
                     "services":services,"guard":"required_per_call","anp_ready":false}))
             }
             "amf/call" => {
