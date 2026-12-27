@@ -115,3 +115,58 @@ fn upstream_to_pinned_guard_and_back() {
     );
     assert!(run("a", "amf/call", call).is_none());
 }
+
+#[test]
+fn reopened_host_factory_does_not_reissue_authority() {
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 45;
+    let principal = Host.resolve(&[1; 32], 0).unwrap();
+    let grant = InvocationScope {
+        tenant: id("tenant-a"),
+        caller: id(&principal.caller().unwrap()),
+        service: id("inventory"),
+        operation: Identifier::parse_operation("tools/call:lookup").unwrap(),
+        argument_digest: amf_contracts::sha256_digest(b"{}"),
+        expires_at_unix: expires,
+        nonce: [11; 16],
+        policy_revision: 7,
+    };
+    // Keep the same canonical store. Rebuilding the host factory must not
+    // manufacture another Guard grant or revive a consumed nonce.
+    let port = Arc::new(fixture(7, grant));
+    let resolver: zero_horizon_amf_upstream::SessionResolver =
+        Arc::new(move |pin| (*pin == [1; 32]).then(|| ("a".into(), "b".into(), expires)));
+    let factory = |destination: Option<Arc<dyn Destination>>| {
+        zero_horizon_amf_upstream::terminal_factory(
+            port.clone(),
+            "tenant-a".into(),
+            "router-a".into(),
+            "a".into(),
+            destination,
+        )(resolver.clone())
+    };
+    let hook = factory(Some(Arc::new(Host)));
+    let status = hook(&[1; 32], "a", "b", expires, "amf/status", json!({})).unwrap();
+    let call = json!({"service":"inventory","operation":"tools/call:lookup",
+        "payload":[123,125], "revision":7, "digest":status["digest"],
+        "nonce":vec![11u8;16],"expires":expires});
+    assert_eq!(
+        hook(&[1; 32], "a", "b", expires, "amf/call", call.clone()).unwrap()["payload"],
+        json!([123, 125])
+    );
+    drop(hook);
+    let reopened = factory(Some(Arc::new(Host)));
+    assert_eq!(
+        reopened(&[1; 32], "a", "b", expires, "amf/status", json!({})).unwrap()["digest"],
+        status["digest"]
+    );
+    assert!(reopened(&[1; 32], "a", "b", expires, "amf/call", call.clone()).is_none());
+    drop(reopened);
+    let discovery_only = factory(None);
+    assert!(discovery_only(&[1; 32], "a", "b", expires, "amf/status", json!({})).is_some());
+    assert!(discovery_only(&[1; 32], "a", "b", expires, "amf/call", call).is_none());
+    assert!(discovery_only(&[2; 32], "a", "b", expires, "amf/status", json!({})).is_none());
+}

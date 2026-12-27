@@ -357,7 +357,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "mh-amf"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=fc233b1694bd8093802473a895d412a05be5fe9b#fc233b1694bd8093802473a895d412a05be5fe9b"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=c296b5dc87684bd14bf000923942dccf0661e3c6#c296b5dc87684bd14bf000923942dccf0661e3c6"
 dependencies = [
  "amf-contracts",
  "amf-core",
@@ -368,7 +368,7 @@ dependencies = [
 [[package]]
 name = "mini-horizon-canonical-runtime"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=fc233b1694bd8093802473a895d412a05be5fe9b#fc233b1694bd8093802473a895d412a05be5fe9b"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=c296b5dc87684bd14bf000923942dccf0661e3c6#c296b5dc87684bd14bf000923942dccf0661e3c6"
 dependencies = [
  "amf-contracts",
  "amf-core",
@@ -381,7 +381,7 @@ dependencies = [
 [[package]]
 name = "mini-horizon-v2"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=fc233b1694bd8093802473a895d412a05be5fe9b#fc233b1694bd8093802473a895d412a05be5fe9b"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=c296b5dc87684bd14bf000923942dccf0661e3c6#c296b5dc87684bd14bf000923942dccf0661e3c6"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "rustix",

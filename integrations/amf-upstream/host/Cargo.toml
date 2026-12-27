@@ -1,0 +1,31 @@
+[package]
+name = "zero-horizon-amf-terminal-host"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+
+# Optional build of the existing host executable. The default Terminal
+# workspace never resolves private canonical AMF dependencies.
+[[bin]]
+name = "arcum-zh-host"
+path = "src/main.rs"
+
+[dependencies]
+zero-horizon-amf-upstream = { path = ".." }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c296b5dc87684bd14bf000923942dccf0661e3c6" }
+arcum-control = { path = "../../../apps/arcum-terminal-v4/crates/arcum-control" }
+arcum-domain = { path = "../../../apps/arcum-terminal-v4/crates/arcum-domain" }
+arcum-store = { path = "../../../apps/arcum-terminal-v4/crates/arcum-store" }
+libssdb = { path = "../../../apps/arcum-terminal-v4/crates/libssdb" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+uuid = { version = "1", features = ["serde","v4"] }
+rand = "0.8"
