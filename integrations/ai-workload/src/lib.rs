@@ -1,0 +1,577 @@
+//! One-shot AI provider admission for trusted Zero Horizon host composition.
+//! Only lifecycle operations are supported here. A started task is not a
+//! qualified inference endpoint. Do not expose the supervisor as an app API.
+#![forbid(unsafe_code)]
+use mini_horizon_canonical_runtime::{
+    SsdbCanonicalAmfPort,
+    gateway::{Call, Denial, Destination, Identity, Node, Principal, Session},
+};
+use mini_horizon_v2::{
+    amf_adapter::{
+        AmfCataloguePin, AmfEffect, AmfEffectBoundary, AmfEffectDenial, CanonicalInvocationScope,
+    },
+    contracts::{CapabilityId, TenantId},
+    registry::Catalogues,
+};
+use std::sync::{Arc, Mutex};
+use zero_workload::{
+    AdmissionReceipt, CONTRACT_VERSION, EffectClass, OperatingMode, QueryRequest,
+    SecurityRequirement, SpawnRequest, StopRequest, WorkloadError, WorkloadRuntime, WorkloadStatus,
+    ZeroNativeAuthority,
+};
+
+const START: &str = "provider/start";
+
+/// Provisioned by the host from the reviewed deployment manifest. Never
+/// deserialize this from an RPC. The destination must independently verify
+/// the deployment digest, publisher, generation and executable admission.
+pub struct Deployment {
+    pub router: String,
+    pub metadata_digest: String,
+    pub request: SpawnRequest,
+}
+
+impl Deployment {
+    /// Exact bytes for the canonical invocation argument digest. No secrets or
+    /// free-form RPC arguments. Environment and effect are fixed by assemble.
+    pub fn grant_payload(&self) -> Vec<u8> {
+        let r = &self.request;
+        let b = &r.binding;
+        let mut bytes = b"zh.ai.provider.start.v1".to_vec();
+        bytes.extend_from_slice(&r.contract_version.to_be_bytes());
+        bytes.push(match r.mode {
+            OperatingMode::HostOs => 1,
+            OperatingMode::ZeroNative => 2,
+        });
+        bytes.push(match r.required_profile {
+            SecurityRequirement::HostManaged => 1,
+            SecurityRequirement::ZeroProtected => 2,
+        });
+        for field in [
+            &self.router,
+            &self.metadata_digest,
+            &b.tenant,
+            &b.app,
+            &b.publisher,
+            &b.manifest_id,
+            &b.manifest_version,
+            &b.provider,
+            &b.capability,
+            &r.executable,
+        ]
+        .into_iter()
+        .chain(&r.args)
+        {
+            bytes.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        for n in [
+            b.policy_generation,
+            b.task_attempt,
+            r.resources.cpu_seconds,
+            r.resources.memory_bytes,
+            r.resources.open_files,
+            r.resources.processes,
+        ] {
+            bytes.extend_from_slice(&n.to_be_bytes());
+        }
+        bytes.extend_from_slice(&r.deadline.as_nanos().to_be_bytes());
+        bytes
+    }
+}
+
+struct State<A: ZeroNativeAuthority> {
+    runtime: WorkloadRuntime<A>,
+    admission: Option<AdmissionReceipt>,
+    attempted: bool,
+}
+
+struct Launch<A: ZeroNativeAuthority> {
+    state: Mutex<State<A>>,
+    deployment: Deployment,
+    authority: Arc<dyn AmfEffectBoundary>,
+}
+
+impl<A: ZeroNativeAuthority + Send> AmfEffectBoundary for Launch<A> {
+    fn authorize_effect(
+        &self,
+        pin: &AmfCataloguePin,
+        scope: &CanonicalInvocationScope,
+        effect: AmfEffect,
+        now: u64,
+    ) -> Result<(), AmfEffectDenial> {
+        let binding = &self.deployment.request.binding;
+        if scope.tenant != binding.tenant
+            || pin.app_router != self.deployment.router
+            || scope.service != binding.provider
+            || scope.operation != START
+            || effect != AmfEffect::Write
+        {
+            return Err(AmfEffectDenial::Denied);
+        }
+        self.authority.authorize_effect(pin, scope, effect, now)
+    }
+}
+
+impl<A: ZeroNativeAuthority + Send> Destination for Launch<A> {
+    fn execute(&self, principal: &Principal, call: &Call<'_>) -> Result<Vec<u8>, Denial> {
+        let request = &self.deployment.request;
+        if principal.tenant != request.binding.tenant
+            || principal.router != self.deployment.router
+            || call.service != request.binding.provider
+            || call.operation != START
+            || call.payload != self.deployment.grant_payload()
+        {
+            return Err(Denial::Destination);
+        }
+        let mut state = self.state.lock().map_err(|_| Denial::Offline)?;
+        if state.attempted {
+            return Err(Denial::Destination);
+        }
+        // Never retry an ambiguous launch or silently fall back to a host process.
+        state.attempted = true;
+        let spawned = state
+            .runtime
+            .spawn(request.clone())
+            .map_err(|_| Denial::Destination)?;
+        state.admission = Some(spawned.admission);
+        Ok(Vec::new())
+    }
+}
+
+/// One owner, one configured provider, at most one spawn attempt. Retain
+/// until cleanup is confirmed. There is no raw PID, shell or storage API.
+pub struct Supervisor<A: ZeroNativeAuthority> {
+    node: Node,
+    launch: Arc<Launch<A>>,
+}
+
+impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
+    pub fn protected(
+        port: Arc<SsdbCanonicalAmfPort>,
+        identity: Arc<dyn Identity>,
+        authority: Arc<dyn AmfEffectBoundary>,
+        registry: &Catalogues,
+        deployment: Deployment,
+        runtime: WorkloadRuntime<A>,
+    ) -> Result<Self, Denial> {
+        if runtime.mode() != OperatingMode::ZeroNative
+            || deployment.request.required_profile != SecurityRequirement::ZeroProtected
+        {
+            return Err(Denial::Destination);
+        }
+        Self::assemble(port, identity, authority, registry, deployment, runtime)
+    }
+
+    fn assemble(
+        port: Arc<SsdbCanonicalAmfPort>,
+        identity: Arc<dyn Identity>,
+        authority: Arc<dyn AmfEffectBoundary>,
+        registry: &Catalogues,
+        deployment: Deployment,
+        runtime: WorkloadRuntime<A>,
+    ) -> Result<Self, Denial> {
+        let request = &deployment.request;
+        request.validate().map_err(|_| Denial::Destination)?;
+        let b = &request.binding;
+        let tenant = TenantId::new(&b.tenant).map_err(|_| Denial::Identity)?;
+        let capability = CapabilityId::new(&b.capability).map_err(|_| Denial::Destination)?;
+        if !matches!(
+            (b.provider.as_str(), b.capability.as_str()),
+            ("ai.local-llm", "ai.local-inference") | ("ai.r2d2", "ai.distributed-intelligence")
+        ) || !registry
+            .providers_for(&tenant, &capability)
+            .any(|p| p.descriptor.id.as_str() == b.provider)
+            || request.mode != runtime.mode()
+            || b.policy_generation != runtime.policy_generation()
+            || !request.env.is_empty()
+            || request.effect != EffectClass::NonIdempotent
+            || deployment.metadata_digest.len() != 64
+            || !deployment
+                .metadata_digest
+                .bytes()
+                .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+        {
+            return Err(Denial::Destination);
+        }
+        let router = deployment.router.clone();
+        let launch = Arc::new(Launch {
+            state: Mutex::new(State {
+                runtime,
+                admission: None,
+                attempted: false,
+            }),
+            deployment,
+            authority,
+        });
+        let node = Node::new(
+            port,
+            tenant.as_str().into(),
+            router,
+            Some(identity),
+            Some(launch.clone()),
+        );
+        Ok(Self { node, launch })
+    }
+
+    /// Guard checks the exact deployment payload. The canonical
+    /// catalogue must still bind it to the selected service and provider.
+    pub fn start(
+        &mut self,
+        session: &Session<'_>,
+        nonce: [u8; 16],
+        expires: u64,
+    ) -> Result<(), Denial> {
+        let observed = self.node.observe(session)?;
+        let deployment = &self.launch.deployment;
+        let provider = &deployment.request.binding.provider;
+        if !observed.services.iter().any(|s| {
+            s.service_id == *provider
+                && s.provider_id == *provider
+                && s.metadata_digest == deployment.metadata_digest
+        }) {
+            return Err(Denial::Stale);
+        }
+        self.node.dispatch(
+            session,
+            &Call {
+                pin: &observed.pin,
+                service: provider,
+                operation: START,
+                payload: &deployment.grant_payload(),
+                nonce,
+                expires,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Host supervision and cleanup remain possible after caller revocation.
+    /// Only the internally captured receipt can select a task.
+    pub fn status(&self) -> Result<WorkloadStatus, WorkloadError> {
+        let mut state = self
+            .launch
+            .state
+            .lock()
+            .map_err(|_| WorkloadError::PolicyDenied)?;
+        let r = state.admission.clone().ok_or(WorkloadError::UnknownTask)?;
+        state.runtime.query(QueryRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: r.mode,
+            binding: r.binding,
+            task_id: r.task.task_id,
+            receipt: r.fingerprint,
+        })
+    }
+
+    pub fn stop(&mut self) -> Result<WorkloadStatus, WorkloadError> {
+        self.node.stop();
+        let mut state = self
+            .launch
+            .state
+            .lock()
+            .map_err(|_| WorkloadError::PolicyDenied)?;
+        let r = state.admission.clone().ok_or(WorkloadError::UnknownTask)?;
+        state.runtime.stop(StopRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: r.mode,
+            binding: r.binding,
+            task_id: r.task.task_id,
+            receipt: r.fingerprint,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amf_contracts::{Identifier, InvocationScope};
+    use amf_core::{
+        ServiceRecord,
+        durable::DurableCatalogue,
+        durable_services::DurableServiceRegistry,
+        services::{ServiceKind, ServiceSpec},
+    };
+    use amf_storage::MemoryKvStore;
+    use mh_amf::LaboratoryGuard;
+    use mini_horizon_v2::{
+        amf_adapter::AmfAdapterError, bindings::BindingManager, registry::IntelligenceProvider,
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use zero_workload::{
+        CleanupStatus, ExitState, FailClosedZeroNative, SecurityProfile, WorkloadBinding,
+    };
+
+    struct Account;
+    fn principal() -> Principal {
+        Principal {
+            tenant: "tenant-a".into(),
+            router: "router-a".into(),
+            ship: "ship-a".into(),
+            pilot: "pilot-a".into(),
+            expires: 4_000_000_000,
+        }
+    }
+    impl Identity for Account {
+        fn resolve(&self, pin: &[u8; 32], _: u64) -> Option<Principal> {
+            (*pin == [1; 32]).then(principal)
+        }
+    }
+    fn session() -> Session<'static> {
+        Session {
+            pin: &[1; 32],
+            ship: "ship-a",
+            pilot: "pilot-a",
+        }
+    }
+    struct Policy {
+        deny_at: usize,
+        checks: AtomicUsize,
+    }
+    impl AmfEffectBoundary for Policy {
+        fn authorize_effect(
+            &self,
+            _: &AmfCataloguePin,
+            scope: &CanonicalInvocationScope,
+            effect: AmfEffect,
+            _: u64,
+        ) -> Result<(), AmfEffectDenial> {
+            assert_eq!(scope.caller, principal().caller().unwrap());
+            assert_eq!(effect, AmfEffect::Write);
+            if self.checks.fetch_add(1, Ordering::SeqCst) + 1 == self.deny_at {
+                Err(AmfEffectDenial::Denied)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    fn id(s: &str) -> Identifier {
+        Identifier::parse(s).unwrap()
+    }
+
+    struct Lab {
+        catalogue: Catalogues,
+        deployment: Deployment,
+        port: Arc<SsdbCanonicalAmfPort>,
+        expires: u64,
+    }
+    impl Lab {
+        fn new(slot: IntelligenceProvider, mode: OperatingMode) -> Self {
+            let tenant = TenantId::new("tenant-a").unwrap();
+            let mut catalogue = Catalogues::default();
+            let provider = catalogue
+                .stage_intelligence_provider(&mut BindingManager::default(), &tenant, slot)
+                .unwrap();
+            let cap = match slot {
+                IntelligenceProvider::R2d2 => "ai.distributed-intelligence",
+                IntelligenceProvider::LocalLlm => "ai.local-inference",
+            };
+            let deployment = Deployment {
+                router: "router-a".into(),
+                metadata_digest: "a".repeat(64),
+                request: SpawnRequest {
+                    contract_version: CONTRACT_VERSION,
+                    mode,
+                    required_profile: if mode == OperatingMode::HostOs {
+                        SecurityRequirement::HostManaged
+                    } else {
+                        SecurityRequirement::ZeroProtected
+                    },
+                    binding: WorkloadBinding {
+                        tenant: tenant.as_str().into(),
+                        app: "terminal-v4".into(),
+                        publisher: "lab".into(),
+                        manifest_id: "lab.provider".into(),
+                        manifest_version: "1.0.0".into(),
+                        provider: provider.as_str().into(),
+                        capability: cap.into(),
+                        policy_generation: 7,
+                        task_attempt: 1,
+                    },
+                    executable: "/usr/bin/sleep".into(),
+                    args: vec!["10".into()],
+                    env: Default::default(),
+                    deadline: Duration::from_secs(15),
+                    resources: Default::default(),
+                    effect: EffectClass::NonIdempotent,
+                },
+            };
+            let store: Arc<dyn amf_storage::KvStore> = Arc::new(MemoryKvStore::default());
+            let services = DurableServiceRegistry::from_store(store.clone());
+            let records = DurableCatalogue::from_store(store);
+            let service = id(provider.as_str());
+            services
+                .register(
+                    &ServiceSpec {
+                        service_id: service.clone(),
+                        kind: ServiceKind::Custom,
+                        tenant_id: id("tenant-a"),
+                        app_router_id: id("router-a"),
+                        operations: vec![START.into()],
+                        write_operations: vec![START.into()],
+                        max_payload_bytes: 4096,
+                        max_result_bytes: 128,
+                    },
+                    7,
+                )
+                .unwrap();
+            records
+                .publish_metadata(&ServiceRecord {
+                    tenant: id("tenant-a"),
+                    service: service.clone(),
+                    provider: service.clone(),
+                    revision: 7,
+                    metadata_digest: deployment.metadata_digest.clone(),
+                })
+                .unwrap();
+            let guard = LaboratoryGuard::memory();
+            let expires = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 45;
+            guard
+                .insert(&mh_amf::grant_for(InvocationScope {
+                    tenant: id("tenant-a"),
+                    caller: id(&principal().caller().unwrap()),
+                    service,
+                    operation: Identifier::parse_operation(START).unwrap(),
+                    argument_digest: amf_contracts::sha256_digest(&deployment.grant_payload()),
+                    expires_at_unix: expires,
+                    nonce: [2; 16],
+                    policy_revision: 7,
+                }))
+                .unwrap();
+            Self {
+                catalogue,
+                deployment,
+                port: Arc::new(SsdbCanonicalAmfPort::from_parts(guard, services, records)),
+                expires,
+            }
+        }
+        fn host(self, deny_at: usize) -> Supervisor<FailClosedZeroNative> {
+            Supervisor::assemble(
+                self.port,
+                Arc::new(Account),
+                Arc::new(Policy {
+                    deny_at,
+                    checks: AtomicUsize::new(0),
+                }),
+                &self.catalogue,
+                self.deployment,
+                WorkloadRuntime::host_os(7),
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn protected_requires_real_zero_authority() {
+        for mode in [OperatingMode::ZeroNative, OperatingMode::HostOs] {
+            let lab = Lab::new(IntelligenceProvider::LocalLlm, mode);
+            let runtime = if mode == OperatingMode::ZeroNative {
+                WorkloadRuntime::zero_native_unready(7)
+            } else {
+                WorkloadRuntime::host_os(7)
+            };
+            let supervisor = Supervisor::protected(
+                lab.port,
+                Arc::new(Account),
+                Arc::new(Policy {
+                    deny_at: 0,
+                    checks: AtomicUsize::new(0),
+                }),
+                &lab.catalogue,
+                lab.deployment,
+                runtime,
+            );
+            if mode == OperatingMode::HostOs {
+                assert!(matches!(supervisor, Err(Denial::Destination)));
+                continue;
+            }
+            let mut supervisor = supervisor.unwrap();
+            assert_eq!(
+                supervisor.start(&session(), [2; 16], lab.expires),
+                Err(Denial::Destination)
+            );
+            assert!(matches!(
+                supervisor.status(),
+                Err(WorkloadError::UnknownTask)
+            ));
+        }
+    }
+
+    #[test]
+    fn substitution_and_effect_denials_never_spawn() {
+        for scenario in ["args", "digest", "missing", "before", "after", "identity"] {
+            let mut lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::HostOs);
+            let expires = lab.expires;
+            if scenario == "args" {
+                lab.deployment.request.args[0] = "11".into();
+            }
+            if scenario == "digest" {
+                lab.deployment.metadata_digest = "b".repeat(64);
+            }
+            let mut supervisor = lab.host(match scenario {
+                "before" => 1,
+                "after" => 2,
+                _ => 0,
+            });
+            let mut s = session();
+            if scenario == "identity" {
+                s.pilot = "other";
+            }
+            let result = supervisor.start(
+                &s,
+                if scenario == "missing" {
+                    [7; 16]
+                } else {
+                    [2; 16]
+                },
+                expires,
+            );
+            assert_eq!(
+                result,
+                Err(match scenario {
+                    "identity" => Denial::Identity,
+                    "digest" => Denial::Stale,
+                    "before" | "after" => Denial::Adapter(AmfAdapterError::EffectDenied),
+                    _ => Denial::Adapter(AmfAdapterError::GuardDenied),
+                })
+            );
+            assert!(matches!(
+                supervisor.status(),
+                Err(WorkloadError::UnknownTask)
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_fixture_exercises_real_receipt_bound_cleanup() {
+        for slot in [IntelligenceProvider::LocalLlm, IntelligenceProvider::R2d2] {
+            let lab = Lab::new(slot, OperatingMode::HostOs);
+            let expires = lab.expires;
+            let mut supervisor = lab.host(0);
+            supervisor.start(&session(), [2; 16], expires).unwrap();
+            let status = supervisor.status().unwrap();
+            assert_eq!(status.profile, SecurityProfile::HostManaged);
+            assert_eq!(status.exit, ExitState::Running);
+            assert_eq!(
+                supervisor.start(&session(), [2; 16], expires),
+                Err(Denial::Adapter(AmfAdapterError::GuardDenied))
+            );
+            let stopped = supervisor.stop().unwrap();
+            assert_eq!(status.admission.fingerprint, stopped.admission.fingerprint);
+            assert_eq!(stopped.cleanup, CleanupStatus::Complete);
+            assert_ne!(stopped.exit, ExitState::Running);
+            assert_eq!(
+                supervisor.start(&session(), [2; 16], expires),
+                Err(Denial::Offline)
+            );
+        }
+    }
+}
