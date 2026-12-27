@@ -27,7 +27,7 @@ use crate::StoreError;
 const ALLOC_ID: &str = "allocator";
 const ALLOC_TENANT: &str = "#alloc";
 const TEXT_MAX: usize = 4_000;
-const ROW_LIMIT: u64 = 1_000_000;
+const ROW_LIMIT: u64 = i64::MAX as u64;
 
 const _: () = {
     assert!(WAKE_WINDOW_MS == 60_000);
@@ -305,11 +305,56 @@ impl Directory {
         } else {
             tenant.to_string()
         };
-        self.matched(class, Compare::Equal, &text, LIST_LIMIT)
+        self.matched(class, Compare::Equal, &text, None)
     }
 
     pub fn list_unscoped(&self, class: i64) -> Result<Vec<Record>, StoreError> {
-        self.matched(class, Compare::NotEqual, ALLOC_TENANT, LIST_LIMIT)
+        self.matched(class, Compare::NotEqual, ALLOC_TENANT, None)
+    }
+
+    /// Tenant-filtered cursor page. Foreign tenants are never returned.
+    pub fn list_page(
+        &self,
+        tenant: Uuid,
+        class: i64,
+        after: Option<u64>,
+        limit: u8,
+    ) -> Result<RowPage, StoreError> {
+        if limit == 0 {
+            return Err(StoreError::Limit);
+        }
+        let text = if tenant == Uuid::nil() {
+            String::new()
+        } else {
+            tenant.to_string()
+        };
+        let session = self.bind(class)?;
+        let width = table_for(class).ok_or(StoreError::Decode)?.columns.len();
+        let columns: Vec<u8> = (0..width as u8).collect();
+        self.pace();
+        let page = session
+            .match_page(
+                request_id(),
+                &columns,
+                Filter {
+                    column: 1,
+                    compare: Compare::Equal,
+                    value: ScalarRef::Text(&text),
+                },
+                after,
+                limit,
+            )
+            .map_err(engine)?;
+        let mut records = Vec::new();
+        for row in page.rows {
+            if let Some(record) = decode(class, &row.values)? {
+                records.push(record);
+            }
+        }
+        Ok(RowPage {
+            records,
+            next_after: page.next_after,
+        })
     }
 
     /// Like [`Self::list`], but with an explicit match limit. The engine rejects
@@ -328,7 +373,7 @@ impl Directory {
         } else {
             tenant.to_string()
         };
-        self.matched(class, Compare::Equal, &text, limit)
+        self.matched(class, Compare::Equal, &text, Some(limit))
     }
 
     /// Row-order page from the native projection. Not a tenant filter and not a match.
@@ -572,25 +617,26 @@ impl Directory {
         class: i64,
         compare: Compare,
         value: &str,
-        limit: u16,
+        limit: Option<u16>,
     ) -> Result<Vec<Record>, StoreError> {
         let session = self.bind(class)?;
         let width = table_for(class).ok_or(StoreError::Decode)?.columns.len();
         let columns: Vec<u8> = (0..width as u8).collect();
         self.pace();
-        let outcome = session
-            .submit(
-                request_id(),
-                &Operation::Match {
-                    columns: &columns,
-                    filter: Filter {
-                        column: 1,
-                        compare,
-                        value: ScalarRef::Text(value),
-                    },
-                    limit,
-                },
-            )
+        let operation = Operation::Match {
+            columns: &columns,
+            filter: Filter {
+                column: 1,
+                compare,
+                value: ScalarRef::Text(value),
+            },
+            limit: limit.unwrap_or(LIST_LIMIT),
+        };
+        let outcome = match limit {
+            Some(_) => session.submit(request_id(), &operation),
+            None => session.submit_paginated(request_id(), &operation),
+        };
+        let outcome = outcome
             .map_err(|error| match error {
                 libssdb::client::Error::Rejected => StoreError::Limit,
                 other => engine(other),
@@ -919,4 +965,126 @@ fn engine(error: impl ToString) -> StoreError {
     } else {
         StoreError::Engine(text)
     }
+}
+
+#[cfg(test)]
+mod phase7_tests {
+    use super::*;
+
+    #[test]
+    fn directory_lists_and_pages_more_than_300_records() {
+        let base = std::env::temp_dir().join(format!("arcum-phase7-{}", Uuid::new_v4()));
+        let tables: Vec<(&str, u16)> = crate::schema::TABLES
+            .iter()
+            .map(|t| (t.name, t.columns.len() as u16))
+            .collect();
+        let connection = libssdb::client::provision_local(&base, "test", &tables).unwrap();
+        // The default records table has two columns; widen it if the catalog uses it.
+        let mut config: Value =
+            serde_json::from_slice(&std::fs::read(&connection).unwrap()).unwrap();
+        for binding in config["tables"].as_array_mut().unwrap() {
+            if let Some((_, width)) = tables.iter().find(|(name, _)| binding["name"] == *name) {
+                binding["columns"] = serde_json::json!(width);
+            }
+        }
+        std::fs::write(&connection, serde_json::to_vec(&config).unwrap()).unwrap();
+        let directory = Directory::open_read_only(&connection).unwrap();
+        let tenant = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+
+        // Seed through the encoder in one durable write to keep the test fast.
+        let session = directory.bind(CLASS_SERVER).unwrap();
+        let mut encoded = Vec::new();
+        for i in 0..321 {
+            let owner = if i < 311 { tenant } else { foreign };
+            let record = Record::new(
+                CLASS_SERVER,
+                Uuid::new_v4(),
+                Some(owner),
+                serde_json::json!({"name": format!("server-{i}"), "revoked": false}),
+            );
+            encoded.push(encode(&record).unwrap());
+        }
+        let first = refs_of(&encoded[0]);
+        let mut first = first;
+        pad_refs(&session, &mut first).unwrap();
+        let counter = counter_row(CLASS_SERVER, 323).unwrap();
+        let mut counter = refs_of(&counter);
+        pad_refs(&session, &mut counter).unwrap();
+        session
+            .commit(
+                request_id(),
+                &[
+                    Change::Insert {
+                        row: 1,
+                        values: &counter,
+                    },
+                    Change::Insert {
+                        row: 2,
+                        values: &first,
+                    },
+                ],
+            )
+            .unwrap();
+        let table_name = table_for(CLASS_SERVER).unwrap().name;
+        let path = session
+            .endpoint()
+            .socket
+            .parent()
+            .unwrap()
+            .join("tables")
+            .join(format!("{table_name}.json"));
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for (i, row) in encoded.iter().enumerate().skip(1) {
+            let mut refs = refs_of(row);
+            pad_refs(&session, &mut refs).unwrap();
+            let values: Vec<Scalar> = refs
+                .into_iter()
+                .map(|v| match v {
+                    ScalarRef::Null => Scalar::Null,
+                    ScalarRef::Text(t) => Scalar::Text(t.to_owned()),
+                    ScalarRef::Integer(n) => Scalar::Integer(n),
+                })
+                .collect();
+            file["rows"][(i + 2).to_string()] =
+                serde_json::json!({"version": 1, "values": values});
+        }
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let all = directory.list(tenant, CLASS_SERVER).unwrap();
+        assert_eq!(all.len(), 311);
+        assert!(all.iter().all(|r| r.tenant_id == Some(tenant)));
+        assert_eq!(directory.list_unscoped(CLASS_SERVER).unwrap().len(), 321);
+        assert!(matches!(
+            directory.list_capped(tenant, CLASS_SERVER, 10),
+            Err(StoreError::Limit)
+        ));
+
+        let mut after = None;
+        let mut ids = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = directory.list_page(tenant, CLASS_SERVER, after, 100).unwrap();
+            assert!(page.records.len() <= 100);
+            ids.extend(page.records.iter().map(|r| r.id));
+            pages += 1;
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, 4);
+        assert_eq!(ids, all.iter().map(|r| r.id).collect::<Vec<_>>());
+
+        let extra = Record::new(
+            CLASS_SERVER,
+            Uuid::new_v4(),
+            Some(tenant),
+            serde_json::json!({"name": "extra", "revoked": false}),
+        );
+        directory.put(&extra).unwrap();
+        assert_eq!(directory.list(tenant, CLASS_SERVER).unwrap().len(), 312);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
 }

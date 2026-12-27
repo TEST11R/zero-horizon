@@ -62,8 +62,35 @@ async function get(path,{controller=new AbortController(),timeout=READ_TIMEOUT_M
  try{
   const r=await fetch(path,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{Accept:'application/json'}});
   if(!r.ok)throw Error(r.status===401?'Session expired or invalid; sign in again':r.status===403?'Access denied':r.status===409?'Authority changed; refresh':r.status===504?'Bridge read timed out; refresh to retry':r.status===503?'Native authority temporarily unavailable; refresh to retry':'Native service unavailable');
-  return await r.json();
+  const first=await r.json();
+  return await collectPages(path,first,async next=>{
+   const response=await fetch(next,{credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,headers:{Accept:'application/json'}});
+   if(!response.ok)throw Error('Unable to load the next page ('+response.status+')');
+   return await response.json();
+  });
  }finally{clearTimeout(timer);}
+}
+async function collectPages(path,first,load){
+ if(!first||first.has_more!==true||!Array.isArray(first.paginated_fields))return first;
+ const fields=first.paginated_fields;
+ let current=first;
+ const seen=new Set();
+ while(current.has_more===true){
+  const cursor=current.next_cursor;
+  if(typeof cursor!=='string'||seen.has(cursor))throw Error('Invalid pagination cursor');
+  seen.add(cursor);
+  const url=new URL(path,location.origin);
+  url.searchParams.delete('after');
+  url.searchParams.set('cursor',cursor);
+  url.searchParams.set('limit','256');
+  current=await load(url.pathname+url.search);
+  if(first.ship&&current.ship&&first.ship!==current.ship)throw Error('Ship changed; refresh to retry');
+  for(const field of fields){
+   if(Array.isArray(first[field])&&Array.isArray(current[field]))first[field].push(...current[field]);
+  }
+ }
+ first.has_more=false;first.next_cursor=null;
+ return first;
 }
 function field(target,label,value){el(target).append(node('dt',label),node('dd',value));}
 function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
@@ -148,6 +175,7 @@ async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshReque
  if(seq!==gen)return;try{await refreshConnectors(controller);}catch(_){}
  if(seq!==gen)return;try{await refreshMcp(controller);}catch(_){}
  if(seq!==gen)return;try{await refreshRadio(controller);}catch(_){}
+ if(seq!==gen)return;window.dispatchEvent(new Event('arcum-ship-refreshed'));
  if(seq!==gen)return;try{const o=await get('/v4/terminal/orders',{controller});if(seq!==gen)return;if(o.ship!==shipId)throw Error('Ship changed; refresh');showOrders(o);}catch(e){if(seq===gen)el('orders-state').textContent='Commercial scope unavailable: '+e.message;}
  }catch(e){if(seq===gen){clear();status(e.message,true);}}finally{if(refreshRequest===controller)refreshRequest=null;if(seq===gen)el('reload').disabled=false;}}
 document.addEventListener('visibilitychange',()=>{if(workspaceData)renderObservation(tab);});
@@ -597,3 +625,161 @@ el('radio-blob-form')?.addEventListener('submit',async e=>{
   await refreshShipBlobs();
  }catch(err){st.textContent=err.message;}
 });
+
+// Phase 6: Gateway webhooks and approvals, server transfers, Activity event bus.
+(()=>{
+ let master=false, identityShip=null, servers=[], busy=false;
+ const when=t=>t?new Date(t*1000).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})+' IST':'—';
+ const short=id=>id?String(id).slice(0,8):'—';
+ const modeName=m=>m==='level3_backend_executor'?'Level 3 Backend Executor':'Local Direct (IP 1 → IP 2)';
+ async function api(path,method='GET',body){
+  const opts={method,credentials:'same-origin',cache:'no-store',redirect:'error',headers:{Accept:'application/json'}};
+  if(body!==undefined){opts.headers['Content-Type']='application/json';opts.body=JSON.stringify(body);}
+  const r=await fetch(path,opts);
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Request failed ('+r.status+')'));
+  if(method==='GET')return await collectPages(path,j,async next=>{
+   const response=await fetch(next,opts);
+   const page=await response.json().catch(()=>({}));
+   if(!response.ok)throw Error(page.message||page.error||('Request failed ('+response.status+')'));
+   return page;
+  });
+  return j;
+ }
+ function button(text,fn){const b=node('button',text);b.type='button';b.addEventListener('click',fn);return b;}
+ function rows(id,data,cols,empty='No records yet.'){
+  const body=el(id);body.replaceChildren();
+  if(!data.length){const tr=node('tr'),td=node('td',empty);td.colSpan=cols;tr.append(td);body.append(tr);return;}
+  for(const values of data){const tr=node('tr');for(const v of values){const td=node('td');if(v instanceof Node)td.append(v);else td.textContent=v===null||v===undefined?'—':String(v);tr.append(td);}body.append(tr);}
+ }
+ async function guarded(stateId,fn){
+  try{await fn();}catch(e){el(stateId).textContent=e.message;}
+ }
+ async function identity(){
+  const s=await api('/v4/ship');
+  master=s.role==='Master'&&s.pilot_kind==='Human';identityShip=s.ship;
+  el('p6-ap-submit').textContent=master?'Test AI Guardrail':'Request Approval';
+  el('p6-tr-ai').parentElement.hidden=!master;
+ }
+ async function loadWebhooks(){
+  const [w,d]=await Promise.all([api('/v4/webhooks'),api('/v4/webhooks/deliveries')]);
+  const ref=el('p6-wh-ref'),prev=ref.value;ref.replaceChildren();
+  for(const s of w.webhook_secrets||[]){const o=node('option',s.label);o.value=s.secret_id;ref.append(o);}
+  if([...ref.options].some(o=>o.value===prev))ref.value=prev;
+  const names=new Map(w.webhooks.map(x=>[x.id,x.name]));
+  rows('p6-webhooks',w.webhooks.map(x=>{
+   const actions=node('div',undefined,'p6-actions');
+   actions.append(button(x.enabled?'Disable':'Enable',()=>guarded('p6-webhooks-state',async()=>{await api('/v4/webhooks/'+x.id+'/toggle','POST',{});await loadWebhooks();})));
+   if(x.enabled)actions.append(button('Send test',()=>guarded('p6-webhooks-state',async()=>{el('p6-webhooks-state').textContent='Sending test event…';const r=await api('/v4/webhooks/'+x.id+'/test','POST',{});await loadWebhooks();el('p6-webhooks-state').textContent='Test delivery: '+r.status+(r.last_error?' — '+r.last_error:'');})));
+   actions.append(button('Delete',()=>guarded('p6-webhooks-state',async()=>{if(!window.confirm('Delete webhook '+x.name+'?'))return;await api('/v4/webhooks/'+x.id,'DELETE');await loadWebhooks();})));
+   return [x.name,x.url,x.topics.join(', '),x.secret_ref?'Vault '+short(x.secret_ref):'Unsigned',x.enabled?'Enabled':'Disabled',actions];
+  }),6,'No webhook subscriptions yet.');
+  rows('p6-deliveries',d.deliveries.map(x=>[when(x.created_at),names.get(x.subscription_id)||short(x.subscription_id),x.status,x.http_status,x.attempts,x.last_error]),6,'No webhook deliveries yet.');
+ }
+ async function loadApprovals(){
+  const a=await api('/v4/approvals');
+  rows('p6-approvals',a.approvals.map(x=>{
+   let decision=x.decided_by_master_id?short(x.decided_by_master_id):'—';
+   if(x.status==='Pending'&&a.can_decide){
+    decision=node('div',undefined,'p6-actions');
+    for(const [label,verb] of [['Approve','approve'],['Deny','deny']])decision.append(button(label,()=>guarded('p6-approvals-state',async()=>{
+     try{await api('/v4/approvals/'+x.id+'/'+verb,'POST',{});el('p6-approvals-state').textContent=verb==='approve'?'Request approved.':'Request denied.';}
+     finally{await loadApprovals();}
+    })));
+   }
+   return [when(x.created_at),x.action_kind,x.target_summary,short(x.requested_by_pilot_id)+' ('+x.requested_by_kind+')',x.status,decision];
+  }),6,'No approval requests yet.');
+ }
+ async function loadTransfers(){
+  const t=await api('/v4/transfers');
+  servers=t.servers||[];
+  el('p6-tr-current').textContent=modeName(t.executor_mode_allowed);
+  el('p6-tr-plan').textContent=({base_local:'Base / Local',standard_10g:'Standard (10 GB)',level3_pro_50g:'Level 3 Pro (50 GB)'})[t.plan_tier]||t.plan_tier;
+  for(const [i,id] of ['p6-tr-source','p6-tr-dest'].entries()){
+   const sel=el(id),prev=sel.value;sel.replaceChildren();
+   for(const s of servers){const o=node('option',s.name+(s.address?' ('+s.address+')':''));o.value=s.id;sel.append(o);}
+   if(servers.some(s=>s.id===prev))sel.value=prev;else if(servers.length)sel.value=servers[Math.min(i,servers.length-1)].id;
+  }
+  const name=id=>(servers.find(s=>s.id===id)||{}).name||short(id);
+  rows('p6-transfers',t.transfers.map(x=>{
+   let action='—';
+   if(t.can_execute&&x.status==='Queued'&&x.executor_mode==='level3_backend_executor'){
+    action=button('Execute',()=>guarded('p6-transfers-state',async()=>{
+     el('p6-transfers-state').textContent='Executing transfer…';
+     try{const r=await api('/v4/transfers/'+x.id+'/execute','POST',{});el('p6-transfers-state').textContent='Transfer '+r.transfer.status+'.';}
+     finally{await loadTransfers();}
+    }));
+   }
+   return [when(x.created_at),name(x.source_server_id)+':'+x.source_path,name(x.dest_server_id)+':'+x.dest_path,modeName(x.executor_mode),x.status,x.bytes_transferred,x.note,action];
+  }),8,'No server transfers yet.');
+ }
+ async function loadActivity(){
+  const [e,a]=await Promise.all([api('/v4/events'),api('/v4/approvals')]);
+  rows('p6-events',e.events.map(x=>[when(x.created_at),x.topic,x.summary,short(x.actor_pilot_id)+' ('+x.actor_kind+')',short(x.authorized_by_master_id)]),5,'No Ship events yet.');
+  rows('p6-approval-history',a.approvals.map(x=>[when(x.created_at),x.action_kind,x.target_summary,short(x.acted_by_pilot_id||x.requested_by_pilot_id),x.status,short(x.decided_by_master_id),x.decision_note]),7,'No approval history yet.');
+ }
+ async function loadPage(){
+  const p=document.body.dataset.page;
+  if(!['gateway','servers','inventory','activity'].includes(p))return;
+  try{if(!identityShip||identityShip!==shipId)await identity();}catch(_){return;}
+  if(p==='gateway'){
+   await Promise.all([
+    guarded('p6-webhooks-state',async()=>{el('p6-webhooks-state').textContent='';await loadWebhooks();}),
+    guarded('p6-approvals-state',async()=>{await loadApprovals();})
+   ]);
+  }else if(p==='servers'||p==='inventory')await guarded('p6-transfers-state',loadTransfers);
+  else if(p==='activity')await guarded('p6-events-state',async()=>{await loadActivity();el('p6-events-state').textContent='';});
+ }
+ function signing(){
+  const v=el('p6-wh-signing').value;
+  el('p6-wh-secret-label').hidden=v!=='custom';
+  el('p6-wh-ref-label').hidden=v!=='existing';
+  el('p6-wh-secret').required=v==='custom';
+  el('p6-wh-ref').required=v==='existing';
+ }
+ el('p6-wh-signing').addEventListener('change',signing);
+ el('p6-webhook-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  guarded('p6-webhooks-state',async()=>{
+   const v=el('p6-wh-signing').value;
+   const body={name:el('p6-wh-name').value.trim(),url:el('p6-wh-url').value.trim(),topics:el('p6-wh-topics').value.split(',').map(x=>x.trim()).filter(Boolean),enabled:true};
+   if(v==='generate')body.generate_secret=true;
+   if(v==='custom')body.secret_value=el('p6-wh-secret').value;
+   if(v==='existing')body.secret_ref=el('p6-wh-ref').value;
+   const r=await api('/v4/webhooks','POST',body);
+   el('p6-webhook-form').reset();signing();
+   const box=el('p6-wh-generated');box.replaceChildren();box.hidden=!r.generated_secret;
+   if(r.generated_secret)box.append(node('p','Save this signing secret now. It will not be shown again.'),node('code',r.generated_secret),button('Dismiss',()=>{box.replaceChildren();box.hidden=true;}));
+   await loadWebhooks();el('p6-webhooks-state').textContent='Webhook saved.';
+  });
+ });
+ el('p6-approval-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  guarded('p6-approvals-state',async()=>{
+   await api('/v4/approvals','POST',{action_kind:el('p6-ap-action').value,target_summary:el('p6-ap-target').value.trim(),payload_json:{},simulate_ai:master});
+   el('p6-ap-target').value='';await loadApprovals();
+   el('p6-approvals-state').textContent='Approval requested; the Master was notified in Radio Inbox.';
+  });
+ });
+ el('p6-transfer-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  guarded('p6-transfers-state',async()=>{
+   try{
+    const r=await api('/v4/transfers','POST',{source_server_id:el('p6-tr-source').value,dest_server_id:el('p6-tr-dest').value,source_path:el('p6-tr-source-path').value.trim(),dest_path:el('p6-tr-dest-path').value.trim(),executor_mode:el('p6-tr-mode').value,simulate_ai:master&&el('p6-tr-ai').checked});
+    el('p6-transfers-state').textContent='Transfer '+r.transfer.status+'.';
+   }finally{await loadTransfers();}
+  });
+ });
+ el('p6-webhooks-refresh').addEventListener('click',()=>guarded('p6-webhooks-state',loadWebhooks));
+ el('p6-approvals-refresh').addEventListener('click',()=>guarded('p6-approvals-state',loadApprovals));
+ el('p6-transfers-refresh').addEventListener('click',()=>guarded('p6-transfers-state',loadTransfers));
+ el('p6-events-refresh').addEventListener('click',()=>guarded('p6-events-state',loadActivity));
+ const observer=new MutationObserver(()=>{loadPage();});
+ observer.observe(document.body,{attributes:true,attributeFilter:['data-page']});
+ window.addEventListener('arcum-ship-refreshed',()=>{identityShip=null;el('p6-wh-generated').replaceChildren();el('p6-wh-generated').hidden=true;loadPage();});
+ setInterval(async()=>{
+  if(busy||document.hidden||document.body.dataset.page!=='activity')return;
+  busy=true;try{await guarded('p6-events-state',loadActivity);}finally{busy=false;}
+ },10000);
+ signing();
+})();

@@ -586,7 +586,7 @@ impl VaultStore {
         let owner = Self::owner_for(ship_id);
         self.rack.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],

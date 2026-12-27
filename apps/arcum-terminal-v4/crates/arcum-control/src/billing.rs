@@ -12,7 +12,6 @@ use uuid::Uuid;
 use crate::api::{block, forbidden, load_actor, store_status, unauthorized, unavailable, Reply};
 use crate::AppState;
 
-const MAX_INVOICES: u16 = 64;
 
 pub(crate) async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let mut response = list_inner(state, headers).await.into_response();
@@ -50,7 +49,7 @@ async fn list_inner(state: Arc<AppState>, headers: HeaderMap) -> Reply {
     let store = store.clone();
     block(move || {
         let rows = store
-            .list_capped(tenant, CLASS_INVOICE, MAX_INVOICES)
+            .list(tenant, CLASS_INVOICE)
             .map_err(store_status)?;
         let invoices: Vec<Value> = rows
             .iter()

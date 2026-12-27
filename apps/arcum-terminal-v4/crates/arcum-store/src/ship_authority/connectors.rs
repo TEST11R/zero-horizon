@@ -192,7 +192,7 @@ impl ShipConnectorStore {
         let owner = Self::connector_owner(ship);
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -352,7 +352,7 @@ impl ShipConnectorStore {
         let owner = Self::tool_owner(ctx.ship_id(), connector_id);
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -599,7 +599,7 @@ impl ShipConnectorStore {
         let owner = Self::grant_owner(ctx.ship_id());
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -715,7 +715,7 @@ impl ShipConnectorStore {
         let owner = Self::log_owner(ctx.ship_id());
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],

@@ -12,7 +12,7 @@ pub struct Hold { pub id: u128, pub start: u64, pub end: u64, pub units: u64 }
 /// Half-open intervals; end before start at the same timestamp. Caller must serialize
 /// admission durably. This function alone cannot prevent races or cross-host double rentals.
 pub fn check_capacity(capacity: u64, holds: &[Hold], candidate: Hold) -> Result<(), EconomyError> {
-    if capacity == 0 || holds.len() > 4096 { return Err(EconomyError::Limit); }
+    if capacity == 0 { return Err(EconomyError::Limit); }
     let mut ids = HashSet::new();
     let mut events = Vec::with_capacity((holds.len()+1)*2);
     for h in holds.iter().chain(std::iter::once(&candidate)) {
@@ -54,8 +54,7 @@ pub fn reservation_charge(start: u64, end: u64, rate: Rate, intervals: &[Interva
     if start >= end || rate.period_seconds == 0 || [rate.downtime_credit_bps,rate.degraded_credit_bps,rate.maintenance_credit_bps].iter().any(|v| *v > 10000) {
         return Err(EconomyError::Invalid);
     }
-    if intervals.len() > 4096 { return Err(EconomyError::Limit); }
-    let mut cursor = start;
+        let mut cursor = start;
     let mut delivered = 0u64;
     let mut weighted_credit = 0u128;
     for i in intervals {

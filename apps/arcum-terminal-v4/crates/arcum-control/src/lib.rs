@@ -10,6 +10,7 @@ mod mcp;
 pub mod mcp_stdio;
 #[cfg(test)]
 mod oidc_transaction;
+mod pagination;
 mod user_jobs;
 mod user_server;
 mod work;
@@ -180,6 +181,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/stages/restore", post(work::restore_stage))
         .route("/v1/upgrades", post(work::upgrade))
         .route("/v1/upgrades/rollback", post(work::rollback))
+        .route_layer(axum::middleware::from_fn(crate::pagination::paginate_lists))
         .with_state(Arc::new(state))
 }
 

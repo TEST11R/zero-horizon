@@ -420,3 +420,5 @@ pub mod server;
 pub mod terminal_wire;
 
 pub mod radio;
+
+pub mod automation;

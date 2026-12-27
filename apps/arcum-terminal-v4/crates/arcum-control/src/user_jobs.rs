@@ -19,7 +19,6 @@ use crate::{
     AppState,
 };
 
-const MAX_JOBS: u16 = 32;
 
 pub async fn history(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let mut response = history_inner(state, headers).await.into_response();
@@ -65,7 +64,7 @@ fn read_history(store: &Directory, tenant: Uuid) -> Result<Value, Reply> {
     // Native typed tenant match fails when the limit would be exceeded; no
     // cross-tenant scan and no silent partial success on an overfull tenant.
     let rows = store
-        .list_capped(tenant, CLASS_JOB, MAX_JOBS)
+        .list(tenant, CLASS_JOB)
         .map_err(store_status)?;
     let mut servers = BTreeMap::new();
     let mut jobs = Vec::new();

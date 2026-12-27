@@ -220,7 +220,7 @@ impl ShipEnrollmentStore {
             .map_err(|_| StoreError::Contract)?;
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -240,9 +240,6 @@ impl ShipEnrollmentStore {
             }
             _ => return Err(StoreError::Decode),
         };
-        if rows.len() >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         let mut ids = HashSet::new();
         let mut generations = Vec::new();
         for row in rows {
@@ -310,7 +307,7 @@ impl ShipEnrollmentStore {
         next: u64,
         mut rows: Vec<(u64, Option<u64>, Row)>,
     ) -> Result<(), StoreError> {
-        if next > u64::from(crate::schema::RECORD_BUDGET) + 1 {
+        if next > crate::schema::MAX_STORED_ROWS + 1 {
             return Err(StoreError::Limit);
         }
         rows.push((

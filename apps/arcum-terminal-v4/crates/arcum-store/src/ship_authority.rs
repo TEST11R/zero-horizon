@@ -266,7 +266,7 @@ impl ShipAuthorityReader {
         let ship = scope.tenant.to_string();
         self.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -286,9 +286,6 @@ impl ShipAuthorityReader {
             Outcome::Missing => return Err(StoreError::Denied),
             _ => return Err(StoreError::Decode),
         };
-        if rows.len() >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         let mut fence = None;
         let mut members = Vec::new();
         for row in rows {
@@ -373,7 +370,7 @@ fn decode_fence(values: &[Scalar], scope: ScopeKey) -> Result<u64, StoreError> {
         return Err(StoreError::Denied);
     }
     let n = next.parse::<u64>().map_err(|_| StoreError::Decode)?;
-    if n.to_string() != *next || n < 2 || n > u64::from(crate::schema::RECORD_BUDGET) + 1 {
+    if n.to_string() != *next || n < 2 || n > crate::schema::MAX_STORED_ROWS + 1 {
         return Err(StoreError::Decode);
     }
     Ok(n)
@@ -512,9 +509,6 @@ impl ShipAuthorityWriter {
             .map(|r| r.member.clone())
             .collect();
         proposed.push(member.clone());
-        if proposed.len() + 1 >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         ShipMemberships::validate(scope.tenant, revision, proposed)
             .map_err(|_| StoreError::Denied)?;
         let intent_row = snap
@@ -522,7 +516,7 @@ impl ShipAuthorityWriter {
             .checked_add(if added { 1 } else { 0 })
             .ok_or(StoreError::Limit)?;
         let next = intent_row.checked_add(1).ok_or(StoreError::Limit)?;
-        if intent_row > u64::from(crate::schema::RECORD_BUDGET) {
+        if intent_row > crate::schema::MAX_STORED_ROWS {
             return Err(StoreError::Limit);
         }
         let ship = scope.tenant.to_string();
@@ -787,3 +781,28 @@ pub mod bootstrap;
 pub mod server;
 
 pub mod connectors;
+pub mod automation;
+
+#[cfg(test)]
+mod phase7_tests {
+    use super::*;
+
+    #[test]
+    fn membership_fence_accepts_allocators_beyond_legacy_budget() {
+        let scope = ScopeKey {
+            tenant: Uuid::new_v4(),
+            purpose: Purpose::TenantAuthority,
+            policy_revision: 1,
+        };
+        let tenant = scope.tenant.to_string();
+        let values = vec![
+            Scalar::Text(FENCE_ID.into()),
+            Scalar::Text(tenant),
+            Scalar::Text("10000".into()),
+            Scalar::Text("FENCE".into()),
+            Scalar::Text("ACTIVE".into()),
+            Scalar::Integer(1),
+        ];
+        assert_eq!(decode_fence(&values, scope).unwrap(), 10000);
+    }
+}

@@ -173,7 +173,7 @@ impl CapacityWriter {
             self.0.check(&f)?;
             return Ok(old.value.clone());
         }
-        if now >= want.starts || prior.len() + 1 >= usize::from(LIST_LIMIT) {
+        if now >= want.starts {
             return Err(StoreError::Limit);
         }
         // An overdue but unresolved hold must be independently reconciled

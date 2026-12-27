@@ -285,7 +285,7 @@ impl RadioRack {
         let table = self.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
         self.admit()?;
         let bytes = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],

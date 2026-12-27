@@ -96,3 +96,18 @@ body[data-page=radio] #radio-panel{display:block}
 .radio-item-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:11px;color:#abc2ed;margin-bottom:4px}
 .radio-item-body{color:#e1f8ff;white-space:pre-wrap;word-break:break-word}
 .radio-unread{border-color:#4af2df!important;background:#0d1e3e!important}
+
+/* Phase 6 panels: preserve top-level tab separation. */
+.p6-panel{display:none;grid-column:1/-1;min-width:0;margin-top:14px}
+body[data-page=gateway] #webhooks-panel,
+body[data-page=gateway] #approvals-panel,
+body[data-page=servers] #transfers-panel,
+body[data-page=inventory] #transfers-panel,
+body[data-page=activity] #events-panel,
+body[data-page=activity] #approval-history-panel{display:block}
+.p6-scroll{overflow-x:auto;max-width:100%}
+.p6-panel table{width:100%;border-collapse:collapse;font-size:13px}
+.p6-panel th,.p6-panel td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top;overflow-wrap:anywhere}
+.p6-actions{display:flex;flex-wrap:wrap;gap:6px}
+.p6-secret{padding:10px;border:1px solid var(--gold);border-radius:8px;margin:10px 0;overflow-wrap:anywhere}
+.p6-secret code{display:block;margin:8px 0}

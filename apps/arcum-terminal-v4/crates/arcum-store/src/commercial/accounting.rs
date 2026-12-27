@@ -109,7 +109,6 @@ impl Ledger {
                 transaction: t,
             } => {
                 if expected_revision != f.version
-                    || snapshot.transactions.len() + 1 >= usize::from(LIST_LIMIT)
                 {
                     return Err(StoreError::Limit);
                 }

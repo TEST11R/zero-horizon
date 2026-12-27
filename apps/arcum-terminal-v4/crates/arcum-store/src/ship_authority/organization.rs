@@ -199,7 +199,7 @@ impl ShipOrganizationStore {
         let discriminator = format!("@org/{}", scope.tenant);
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -219,9 +219,6 @@ impl ShipOrganizationStore {
             }
             _ => return Err(StoreError::Decode),
         };
-        if rows.len() >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         let mut stored = Vec::new();
         let mut collections = Vec::new();
         let mut assignments = Vec::new();
@@ -356,9 +353,6 @@ impl ShipOrganizationStore {
                     .map(OrgRecord::Assignment),
             )
             .collect();
-        if proposed.len() >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         let mut allocator = snap.authority.next_row;
         let mut updates: Vec<(u64, Option<u64>, NativeValues)> = Vec::new();
         for old in &snap.rows {
@@ -393,7 +387,7 @@ impl ShipOrganizationStore {
             policy_revision,
             ..scope
         };
-        if allocator > u64::from(crate::schema::RECORD_BUDGET) {
+        if allocator > crate::schema::MAX_STORED_ROWS {
             return Err(StoreError::Limit);
         }
         let intent_row = allocator;

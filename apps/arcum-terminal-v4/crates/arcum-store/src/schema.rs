@@ -12,7 +12,11 @@ use crate::record::{
 
 pub const WAKE_WINDOW_MS: u32 = 60_000;
 pub const WAKE_MAXIMUM: u32 = 1_000;
+/// Connection-file metadata retained for compatibility with existing stores.
 pub const RECORD_BUDGET: u32 = 4_096;
+/// Local durable stores allocate row identifiers without the legacy 4,096-row cap.
+/// The final identifier is reserved so an allocator can always advance once more.
+pub const MAX_STORED_ROWS: u64 = u64::MAX - 1;
 pub const REQUEST_BYTES: u32 = 16_384;
 pub const OUTPUT_BYTES: u32 = 65_536;
 /// Engine match limit. A filter that would return more than this is rejected.

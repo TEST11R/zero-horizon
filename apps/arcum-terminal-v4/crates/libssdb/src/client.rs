@@ -127,6 +127,32 @@ pub enum Scalar {
     Null,
     Text(String),
     Integer(i64),
+    /// Exact local row version. Building and flat are the enrolled Rack.
+    Reference(Reference),
+}
+
+/// One local reference. Other Racks are not addressable from this client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Reference {
+    pub building: [u8; 16],
+    pub flat: [u8; 16],
+    pub epoch: u64,
+    pub table: u64,
+    pub row: u64,
+    pub version: u64,
+}
+
+/// One read in a traversal. Intermediate hops project one column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TraversalHop<'a> {
+    pub row: u64,
+    pub columns: &'a [u8],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchPage {
+    pub rows: Vec<MatchRow>,
+    pub next_after: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -518,23 +544,7 @@ impl Session {
     ) -> Result<ProjectionPage, Error> {
         let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let table = self.load_table()?;
-        let mut rows = Vec::new();
-        for (row, stored) in table.rows.range((after.unwrap_or(0) + 1)..) {
-            rows.push(ProjectionRow {
-                row: *row,
-                version: stored.version,
-                values: project(&stored.values, columns),
-            });
-            if rows.len() == max_rows as usize {
-                break;
-            }
-        }
-        let next_after = if rows.len() == max_rows as usize {
-            rows.last().map(|r| r.row)
-        } else {
-            None
-        };
-        Ok(ProjectionPage { rows, next_after })
+        Ok(projection_from(&table, columns, after, max_rows))
     }
 
     pub fn integer_range_page(
@@ -571,6 +581,408 @@ impl Session {
         hits.truncate(limit as usize);
         Ok(IntegerPage { hits, more })
     }
+}
+
+
+impl Session {
+    /// One filtered page. The cursor is the last scanned row, exclusive.
+    pub fn match_page(
+        &self,
+        _request: [u8; 16],
+        columns: &[u8],
+        filter: Filter<'_>,
+        after: Option<u64>,
+        max_rows: u8,
+    ) -> Result<MatchPage, Error> {
+        if max_rows == 0 {
+            return Err(Error::Rejected);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let table = self.load_table()?;
+        let mut rows = Vec::new();
+        let mut last = None;
+        let mut iter = rows_after(&table, after).peekable();
+        while let Some((row, stored)) = iter.next() {
+            last = Some(*row);
+            if matches_filter(&stored.values, filter) {
+                rows.push(MatchRow {
+                    row: *row,
+                    version: stored.version,
+                    values: project(&stored.values, columns),
+                });
+                if rows.len() == max_rows as usize {
+                    break;
+                }
+            }
+        }
+        let next_after = if iter.peek().is_some() { last } else { None };
+        Ok(MatchPage { rows, next_after })
+    }
+
+    /// Traverse every page of one consistent snapshot without a total row cap.
+    pub fn select_all(
+        &self,
+        _request: [u8; 16],
+        columns: &[u8],
+        filter: Filter<'_>,
+    ) -> Result<Vec<MatchRow>, Error> {
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let table = self.load_table()?;
+        let mut projected = columns.to_vec();
+        let filter_index = projected.len();
+        projected.push(filter.column);
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = projection_from(&table, &projected, after, u8::MAX);
+            for row in page.rows {
+                let current = row.values.get(filter_index).cloned().unwrap_or(Scalar::Null);
+                if compare_scalar(&current, filter) {
+                    let mut values = row.values;
+                    values.truncate(columns.len());
+                    rows.push(MatchRow {
+                        row: row.row,
+                        version: row.version,
+                        values,
+                    });
+                }
+            }
+            match page.next_after {
+                Some(next) => {
+                    if after.is_some_and(|previous| next <= previous) {
+                        return Err(Error::Decode);
+                    }
+                    after = Some(next);
+                }
+                None => break,
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Drop-in replacement for a full Match scan. Commits retain their original behavior.
+    pub fn submit_paginated(
+        &self,
+        request: [u8; 16],
+        operation: &Operation<'_>,
+    ) -> Result<Outcome, Error> {
+        match operation {
+            Operation::Match {
+                columns, filter, ..
+            } => {
+                let rows = self.select_all(request, columns, *filter)?;
+                Ok(Outcome::Data {
+                    version: 1,
+                    bytes: encode_matches(&rows)?,
+                })
+            }
+            Operation::Commit { .. } => self.submit(request, operation),
+        }
+    }
+
+    /// Point one nullable reference column at an exact local row version.
+    /// Signature and reference representation follow canonical SSDB GRID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn relate(
+        &self,
+        _id: [u8; 16],
+        row: u64,
+        version: u64,
+        column: u8,
+        target_table: u64,
+        target_row: u64,
+        target_version: u64,
+    ) -> Result<u64, Error> {
+        if !self.endpoint.profile.allows_ordinary() {
+            return Err(Error::Contract);
+        }
+        let source = self.current_binding()?;
+        if column as usize >= 32
+            || u16::from(column) >= source.columns
+            || row == 0
+            || version == 0
+            || target_table == 0
+            || target_row == 0
+            || target_version == 0
+            || self.endpoint.epoch == 0
+            || (target_table == u64::from(source.id) && target_row == row)
+        {
+            return Err(Error::Rejected);
+        }
+        let target_binding = self
+            .endpoint
+            .tables
+            .iter()
+            .find(|t| u64::from(t.id) == target_table)
+            .ok_or(Error::Rejected)?;
+        let target_session = self.bind(&target_binding.name)?;
+        let reference = Reference {
+            building: self.endpoint.building,
+            flat: self.endpoint.flat,
+            epoch: self.endpoint.epoch,
+            table: target_table,
+            row: target_row,
+            version: target_version,
+        };
+        self.with_table(|table| {
+            if target_table == u64::from(source.id) {
+                let target = table.rows.get(&target_row).ok_or(Error::Rejected)?;
+                if target.version != target_version {
+                    return Err(Error::Rejected);
+                }
+            } else {
+                let targets = target_session.load_table()?;
+                let target = targets.rows.get(&target_row).ok_or(Error::Rejected)?;
+                if target.version != target_version {
+                    return Err(Error::Rejected);
+                }
+            }
+            let stored = table.rows.get_mut(&row).ok_or(Error::Rejected)?;
+            if stored.version != version {
+                return Err(Error::Rejected);
+            }
+            let index = column as usize;
+            if stored.values.len() <= index {
+                stored.values.resize(index + 1, Scalar::Null);
+            }
+            match stored.values[index] {
+                Scalar::Null | Scalar::Reference(_) => {}
+                _ => return Err(Error::Rejected),
+            }
+            let next = stored.version.checked_add(1).ok_or(Error::Rejected)?;
+            stored.values[index] = Scalar::Reference(reference);
+            stored.version = next;
+            Ok(next)
+        })
+    }
+
+    /// Clear a nullable reference column.
+    pub fn unrelate(
+        &self,
+        _id: [u8; 16],
+        row: u64,
+        version: u64,
+        column: u8,
+    ) -> Result<u64, Error> {
+        if !self.endpoint.profile.allows_ordinary() {
+            return Err(Error::Contract);
+        }
+        let source = self.current_binding()?;
+        if column as usize >= 32 || u16::from(column) >= source.columns || row == 0 {
+            return Err(Error::Rejected);
+        }
+        self.with_table(|table| {
+            let stored = table.rows.get_mut(&row).ok_or(Error::Rejected)?;
+            if stored.version != version {
+                return Err(Error::Rejected);
+            }
+            let index = column as usize;
+            if stored.values.len() <= index {
+                stored.values.resize(index + 1, Scalar::Null);
+            }
+            match stored.values[index] {
+                Scalar::Null | Scalar::Reference(_) => {}
+                _ => return Err(Error::Rejected),
+            }
+            let next = stored.version.checked_add(1).ok_or(Error::Rejected)?;
+            stored.values[index] = Scalar::Null;
+            stored.version = next;
+            Ok(next)
+        })
+    }
+
+    /// Follow two to eight hops. Each intermediate hop projects one reference.
+    /// An unset link or a missing row returns Missing; a stale or mismatched
+    /// reference is rejected without releasing target data.
+    pub fn traverse(&self, _id: [u8; 16], hops: &[TraversalHop<'_>]) -> Result<Outcome, Error> {
+        if !self.endpoint.profile.allows_ordinary() {
+            return Err(Error::Contract);
+        }
+        if !(2..=8).contains(&hops.len()) {
+            return Err(Error::Rejected);
+        }
+        for (index, hop) in hops.iter().enumerate() {
+            if hop.row == 0
+                || hop.columns.is_empty()
+                || (index + 1 < hops.len() && hop.columns.len() != 1)
+            {
+                return Err(Error::Rejected);
+            }
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let lock_file = self.relation_read_lock()?;
+        let result = (|| {
+            let mut current = self.clone();
+            let mut expected: Option<u64> = None;
+            let mut seen = std::collections::HashSet::new();
+            for (index, hop) in hops.iter().enumerate() {
+                if !seen.insert((current.endpoint.table, hop.row)) {
+                    return Err(Error::Rejected);
+                }
+                let table = current.load_table()?;
+                let Some(stored) = table.rows.get(&hop.row) else {
+                    return Ok(Outcome::Missing);
+                };
+                if expected.is_some_and(|v| v != stored.version) {
+                    return Err(Error::Rejected);
+                }
+                let values = project(&stored.values, hop.columns);
+                let Some(next) = hops.get(index + 1) else {
+                    return Ok(Outcome::Data {
+                        version: stored.version,
+                        bytes: encode_scalars(&values)?,
+                    });
+                };
+                match values.first() {
+                    Some(Scalar::Null) | None => return Ok(Outcome::Missing),
+                    Some(Scalar::Reference(link)) => {
+                        if link.row != next.row {
+                            return Err(Error::Rejected);
+                        }
+                        current = self.reference_session(link)?;
+                        expected = Some(link.version);
+                    }
+                    _ => return Err(Error::Rejected),
+                }
+            }
+            Ok(Outcome::Missing)
+        })();
+        let _ = lock_file.unlock();
+        result
+    }
+
+    /// Follow one reference without requiring the caller to know the target row.
+    pub fn traverse_link(
+        &self,
+        _id: [u8; 16],
+        row: u64,
+        column: u8,
+        columns: &[u8],
+    ) -> Result<Outcome, Error> {
+        if !self.endpoint.profile.allows_ordinary() {
+            return Err(Error::Contract);
+        }
+        if row == 0 || columns.is_empty() {
+            return Err(Error::Rejected);
+        }
+        let _guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let lock_file = self.relation_read_lock()?;
+        let result = (|| {
+            let table = self.load_table()?;
+            let Some(stored) = table.rows.get(&row) else {
+                return Ok(Outcome::Missing);
+            };
+            match stored.values.get(column as usize) {
+                Some(Scalar::Null) | None => Ok(Outcome::Missing),
+                Some(Scalar::Reference(link)) => {
+                    let target = self.reference_session(link)?.load_table()?;
+                    let Some(target) = target.rows.get(&link.row) else {
+                        return Ok(Outcome::Missing);
+                    };
+                    if target.version != link.version {
+                        return Err(Error::Rejected);
+                    }
+                    Ok(Outcome::Data {
+                        version: target.version,
+                        bytes: encode_scalars(&project(&target.values, columns))?,
+                    })
+                }
+                _ => Err(Error::Rejected),
+            }
+        })();
+        let _ = lock_file.unlock();
+        result
+    }
+
+    fn current_binding(&self) -> Result<&TableBinding, Error> {
+        let name = self.table_name()?;
+        self.endpoint
+            .tables
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or(Error::Contract)
+    }
+
+    fn reference_session(&self, link: &Reference) -> Result<Self, Error> {
+        if link.building != self.endpoint.building
+            || link.flat != self.endpoint.flat
+            || link.epoch != self.endpoint.epoch
+        {
+            return Err(Error::Rejected);
+        }
+        let binding = self
+            .endpoint
+            .tables
+            .iter()
+            .find(|t| u64::from(t.id) == link.table)
+            .ok_or(Error::Rejected)?;
+        self.bind(&binding.name)
+    }
+
+    fn relation_read_lock(&self) -> Result<File, Error> {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.data_dir.join("engine.lock"))?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+}
+
+fn rows_after(
+    table: &TableFile,
+    after: Option<u64>,
+) -> std::collections::btree_map::Range<'_, u64, StoredRow> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    match after {
+        Some(after) => table.rows.range((Excluded(after), Unbounded)),
+        None => table.rows.range(..),
+    }
+}
+
+fn projection_from(
+    table: &TableFile,
+    columns: &[u8],
+    after: Option<u64>,
+    max_rows: u8,
+) -> ProjectionPage {
+    let mut rows = Vec::new();
+    let mut iter = rows_after(table, after).peekable();
+    while rows.len() < max_rows as usize {
+        let Some((row, stored)) = iter.next() else {
+            break;
+        };
+        rows.push(ProjectionRow {
+            row: *row,
+            version: stored.version,
+            values: project(&stored.values, columns),
+        });
+    }
+    // Preserve the existing convention: a full page returns a cursor.
+    let next_after = if !rows.is_empty() && rows.len() == max_rows as usize {
+        rows.last().map(|r| r.row)
+    } else {
+        None
+    };
+    ProjectionPage { rows, next_after }
+}
+
+fn compare_scalar(current: &Scalar, filter: Filter<'_>) -> bool {
+    let wanted = filter.value.to_owned_scalar();
+    match filter.compare {
+        Compare::Equal => *current == wanted,
+        Compare::NotEqual => *current != wanted,
+    }
+}
+
+fn matches_filter(values: &[Scalar], filter: Filter<'_>) -> bool {
+    let current = values
+        .get(filter.column as usize)
+        .cloned()
+        .unwrap_or(Scalar::Null);
+    compare_scalar(&current, filter)
 }
 
 fn project(values: &[Scalar], columns: &[u8]) -> Vec<Scalar> {
@@ -881,5 +1293,284 @@ mod local_identity_tests {
         assert_ne!(fs::read(&ep.key).unwrap().as_slice(), &[7u8; 32]);
         assert!(!migrate_legacy_local_identity(&engine, "ship").unwrap());
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod phase7_tests {
+    use super::*;
+
+    struct Fixture {
+        base: PathBuf,
+        connection: PathBuf,
+        session: Session,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let base = std::env::temp_dir().join(format!(
+                "libssdb-phase7-{}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let connection = provision_local(
+                &base,
+                "test",
+                &[("notes", 3), ("other", 2)],
+            )
+            .unwrap();
+            let session = Session::open(&connection).unwrap().bind("notes").unwrap();
+            let f = Self {
+                base,
+                connection,
+                session,
+            };
+            f.insert(1, "first");
+            f.insert(2, "second");
+            f.insert(3, "third");
+            f
+        }
+        fn insert(&self, row: u64, text: &str) {
+            self.session
+                .commit(
+                    [1; 16],
+                    &[Change::Insert {
+                        row,
+                        values: &[ScalarRef::Text(text), ScalarRef::Null, ScalarRef::Null],
+                    }],
+                )
+                .unwrap();
+        }
+        fn table(&self) -> u64 {
+            u64::from(self.session.endpoint().table)
+        }
+        fn data(outcome: Outcome) -> (u64, Vec<Scalar>) {
+            match outcome {
+                Outcome::Data { version, bytes } => (version, decode_scalars(&bytes).unwrap()),
+                other => panic!("expected data, got {other:?}"),
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn relate_and_traverse_valid_target_persist_after_reopen() {
+        let f = Fixture::new();
+        let version = f
+            .session
+            .relate([2; 16], 1, 1, 1, f.table(), 2, 1)
+            .unwrap();
+        assert_eq!(version, 2);
+        let reopened = Session::open(&f.connection).unwrap().bind("notes").unwrap();
+        let (_, values) = Fixture::data(reopened.read([3; 16], 1, &[1]).unwrap());
+        assert_eq!(
+            values,
+            vec![Scalar::Reference(Reference {
+                building: reopened.endpoint().building,
+                flat: reopened.endpoint().flat,
+                epoch: reopened.endpoint().epoch,
+                table: f.table(),
+                row: 2,
+                version: 1,
+            })]
+        );
+        let result = reopened
+            .traverse(
+                [4; 16],
+                &[
+                    TraversalHop {
+                        row: 1,
+                        columns: &[1],
+                    },
+                    TraversalHop {
+                        row: 2,
+                        columns: &[0],
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            Fixture::data(result),
+            (1, vec![Scalar::Text("second".into())])
+        );
+        assert_eq!(
+            Fixture::data(reopened.traverse_link([4; 16], 1, 1, &[0]).unwrap()),
+            (1, vec![Scalar::Text("second".into())])
+        );
+    }
+
+    #[test]
+    fn relate_rejects_missing_stale_and_self_targets() {
+        let f = Fixture::new();
+        let t = f.table();
+        for (source_version, column, table, target, target_version) in [
+            (1, 1, t, 99, 1),
+            (1, 1, t, 2, 9),
+            (9, 1, t, 2, 1),
+            (1, 1, 99, 2, 1),
+            (1, 1, t, 1, 1),
+            (1, 3, t, 2, 1),
+            (1, 0, t, 2, 1),
+        ] {
+            assert!(f
+                .session
+                .relate(
+                    [2; 16],
+                    1,
+                    source_version,
+                    column,
+                    table,
+                    target,
+                    target_version
+                )
+                .is_err());
+        }
+        let (version, values) = Fixture::data(f.session.read([3; 16], 1, &[1]).unwrap());
+        assert_eq!(version, 1);
+        assert_eq!(values, vec![Scalar::Null]);
+    }
+
+    #[test]
+    fn unlinked_and_cleared_references_return_missing() {
+        let f = Fixture::new();
+        let hops = [
+            TraversalHop {
+                row: 1,
+                columns: &[1],
+            },
+            TraversalHop {
+                row: 2,
+                columns: &[0],
+            },
+        ];
+        assert_eq!(f.session.traverse([2; 16], &hops).unwrap(), Outcome::Missing);
+        assert_eq!(
+            f.session.traverse_link([2; 16], 1, 1, &[0]).unwrap(),
+            Outcome::Missing
+        );
+        let v = f
+            .session
+            .relate([3; 16], 1, 1, 1, f.table(), 2, 1)
+            .unwrap();
+        assert!(f.session.unrelate([4; 16], 1, 1, 1).is_err());
+        assert_eq!(f.session.unrelate([4; 16], 1, v, 1).unwrap(), 3);
+        assert_eq!(
+            Fixture::data(f.session.read([5; 16], 1, &[1]).unwrap()).1,
+            vec![Scalar::Null]
+        );
+        assert_eq!(f.session.traverse([6; 16], &hops).unwrap(), Outcome::Missing);
+        assert_eq!(
+            f.session.traverse_link([6; 16], 1, 1, &[0]).unwrap(),
+            Outcome::Missing
+        );
+    }
+
+    #[test]
+    fn traversal_checks_target_versions_and_supports_cross_table_links() {
+        let f = Fixture::new();
+        let other = f.session.bind("other").unwrap();
+        other
+            .commit(
+                [1; 16],
+                &[Change::Insert {
+                    row: 2,
+                    values: &[ScalarRef::Text("other"), ScalarRef::Null],
+                }],
+            )
+            .unwrap();
+        f.session
+            .relate(
+                [2; 16],
+                1,
+                1,
+                1,
+                u64::from(other.endpoint().table),
+                2,
+                1,
+            )
+            .unwrap();
+        let hops = [
+            TraversalHop {
+                row: 1,
+                columns: &[1],
+            },
+            TraversalHop {
+                row: 2,
+                columns: &[0],
+            },
+        ];
+        assert_eq!(
+            Fixture::data(f.session.traverse([3; 16], &hops).unwrap()).1,
+            vec![Scalar::Text("other".into())]
+        );
+        other
+            .update(
+                [4; 16],
+                2,
+                1,
+                &[ScalarRef::Text("changed"), ScalarRef::Null],
+            )
+            .unwrap();
+        assert!(matches!(
+            f.session.traverse([5; 16], &hops),
+            Err(Error::Rejected)
+        ));
+        assert!(f.session.traverse([5; 16], &hops[..1]).is_err());
+    }
+
+    #[test]
+    fn paginated_scans_return_more_than_4096_rows() {
+        let f = Fixture::new();
+        let mut rows = BTreeMap::new();
+        for row in 1..=4200u64 {
+            rows.insert(
+                row,
+                StoredRow {
+                    version: 1,
+                    values: vec![
+                        Scalar::Text(if row % 10 == 0 { "other" } else { "ship" }.into()),
+                        Scalar::Null,
+                        Scalar::Null,
+                    ],
+                },
+            );
+        }
+        f.session.save_table(&TableFile { rows }).unwrap();
+        let filter = Filter {
+            column: 0,
+            compare: Compare::Equal,
+            value: ScalarRef::Text("ship"),
+        };
+        let all = f.session.select_all([1; 16], &[0], filter).unwrap();
+        assert_eq!(all.len(), 3780);
+        let mut after = None;
+        let mut seen = Vec::new();
+        loop {
+            let page = f
+                .session
+                .match_page([1; 16], &[0], filter, after, 255)
+                .unwrap();
+            assert!(page.rows.len() <= 255);
+            seen.extend(page.rows.iter().map(|r| r.row));
+            match page.next_after {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen, all.iter().map(|r| r.row).collect::<Vec<_>>());
+        assert!(f
+            .session
+            .projection_page([1; 16], &[0], Some(u64::MAX), 10)
+            .unwrap()
+            .rows
+            .is_empty());
     }
 }

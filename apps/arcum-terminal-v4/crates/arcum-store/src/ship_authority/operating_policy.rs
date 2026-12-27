@@ -246,7 +246,7 @@ impl ShipPolicyStore {
             .next_row
             .checked_add(u64::from(current.is_none()))
             .ok_or(StoreError::Limit)?;
-        if intent_row > u64::from(crate::schema::RECORD_BUDGET) {
+        if intent_row > crate::schema::MAX_STORED_ROWS {
             return Err(StoreError::Limit);
         }
         let next = intent_row.checked_add(1).ok_or(StoreError::Limit)?;

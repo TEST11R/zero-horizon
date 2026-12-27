@@ -237,7 +237,7 @@ impl NativeRows {
             .map_err(|_| StoreError::Contract)?;
         self.0.admit()?;
         let rows = match table
-            .submit(
+            .submit_paginated(
                 *Uuid::new_v4().as_bytes(),
                 &Operation::Match {
                     columns: &[0, 1, 2, 3, 4, 5],
@@ -257,9 +257,6 @@ impl NativeRows {
             }
             _ => return Err(StoreError::Decode),
         };
-        if rows.len() >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         rows.into_iter()
             .map(|r| {
                 validate_intent_row(r.row, snap.next_row)?;
@@ -328,7 +325,7 @@ impl NativeRows {
             rows.push((next, None, value));
             next = next.checked_add(1).ok_or(StoreError::Limit)?;
         }
-        if next > u64::from(crate::schema::RECORD_BUDGET) + 1 {
+        if next > crate::schema::MAX_STORED_ROWS + 1 {
             return Err(StoreError::Limit);
         }
         let scope = self.0.scope;

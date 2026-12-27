@@ -32,6 +32,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "native_bridge_automation.rs"]
+mod automation;
+
 /// Construct only after independent account identity verification. The
 /// legacy tenant bearer must not be converted into this extension.
 #[derive(Clone)]
@@ -205,7 +208,7 @@ impl NativeBridge {
     }
     /// No legacy fallback. Missing verified account extension fails closed.
     pub fn router(self) -> Router {
-        Router::new()
+        let router = Router::new()
             .route("/v4/bridge", get(bridge_page))
             .route("/v4/console-assets/{name}", get(terminal_asset))
             .route(
@@ -298,8 +301,16 @@ impl NativeBridge {
                     .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
             )
             .route("/v4/ship/blobs/{id}", get(get_ship_blob))
-            .route("/v4/terminal/orders", get(orders))
-            .with_state(Arc::new(self))
+            .route("/v4/connectors", get(list_connectors))
+            .route("/v4/terminal/orders", get(orders));
+        let state = Arc::new(self);
+        automation::routes(router)
+            .route_layer(axum::middleware::from_fn(crate::pagination::paginate_lists))
+            .route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                automation::record_existing_mutations,
+            ))
+            .with_state(state)
     }
 }
 #[derive(Serialize)]
@@ -1431,6 +1442,60 @@ async fn mcp_rpc(
                     }
                 }
 
+                // Phase 6: AI Pilot destructive or mutating connector tools require Master approval.
+                let mut ai_authorized_by = None;
+                if ctx.pilot_kind() == PilotKind::AiAgent {
+                    let lower = tool.name.to_ascii_lowercase();
+                    let risky = [
+                        "delete", "remove", "destroy", "drop", "write", "update", "create",
+                        "deploy", "mutate", "disable", "revoke", "terminate", "restart",
+                        "stop", "exec", "transfer", "purge", "kill",
+                    ]
+                    .iter()
+                    .any(|word| lower.contains(word));
+                    if risky {
+                        let approval_id = match req.params.get("approval_id") {
+                            None | Some(serde_json::Value::Null) => None,
+                            Some(v) => match v.as_str().and_then(|x| Uuid::parse_str(x).ok()) {
+                                Some(id) => Some(id),
+                                None => {
+                                    return Ok(jsonrpc_err(
+                                        req.id,
+                                        -32602,
+                                        "Invalid approval_id",
+                                        None,
+                                    ))
+                                }
+                            },
+                        };
+                        let payload = serde_json::json!({
+                            "connector_id": conn.id,
+                            "tool_id": tool.id,
+                            "tool_name": tool.name,
+                            "arguments": arguments,
+                        });
+                        match automation::gate_ai(
+                            &state,
+                            &ctx,
+                            "connector.mutate",
+                            &format!("{}/{}", conn.name, tool.name),
+                            payload,
+                            approval_id,
+                            n,
+                        ) {
+                            Ok(master) => ai_authorized_by = master,
+                            Err(data) => {
+                                return Ok(jsonrpc_err(
+                                    req.id,
+                                    -32003,
+                                    "Master approval required",
+                                    Some(data),
+                                ))
+                            }
+                        }
+                    }
+                }
+
                 // Resolve vaulted secret inside runtime ONLY; never echo or log secret bytes.
                 let mut vault_secret_resolved = false;
                 if let Some(secret_id) = conn.secret_ref_id {
@@ -1510,6 +1575,8 @@ async fn mcp_rpc(
 
                 let structured = serde_json::json!({
                     "dispatched": true,
+                    "acted_by_pilot_id": ctx.user_id(),
+                    "authorized_by_master_id": ai_authorized_by,
                     "connector_id": conn.id,
                     "connector_name": conn.name,
                     "provider": conn.provider,
@@ -1648,7 +1715,7 @@ async fn list_mcp_logs(
             .as_ref()
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let logs = store.list_invocation_logs(&ctx, 100).map_err(status)?;
+        let logs = store.list_invocation_logs(&ctx, 0).map_err(status)?;
         if now().is_none_or(|n| n >= a.expires) {
             return Err(StatusCode::UNAUTHORIZED);
         }

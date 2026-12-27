@@ -321,9 +321,6 @@ impl ShipRuntimeRegistry {
             .map(|r| r.value.record.clone())
             .collect();
         candidate.push(resource.record.clone());
-        if candidate.len() >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         validate_inventory(
             scope.tenant,
             catalog.types,

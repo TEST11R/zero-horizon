@@ -171,9 +171,6 @@ impl ShipRuntimeRegistry {
             }
             _ => return Err(StoreError::Conflict),
         }
-        if old.is_none() && relations.len() + 1 >= usize::from(LIST_LIMIT) {
-            return Err(StoreError::Limit);
-        }
         let vertices: Vec<_> = resources.iter().map(|r| r.value.record.clone()).collect();
         let mut edges: Vec<_> = relations
             .iter()

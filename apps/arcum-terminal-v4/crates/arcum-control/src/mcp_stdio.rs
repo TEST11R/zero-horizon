@@ -12,7 +12,6 @@ use crate::api::{session_principal, SessionFault};
 const VERSION: &str = "2025-11-25";
 const MAX_FRAME: usize = 16 * 1024;
 const MAX_ID_LEN: usize = 256;
-const MAX_SERVERS: u16 = 64;
 
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
@@ -271,7 +270,7 @@ fn tool_call(
         return Ok(tool_error("Unauthorized"));
     }
     Ok(match query {
-        Query::List => match store.list_capped(tenant, CLASS_SERVER, MAX_SERVERS) {
+        Query::List => match store.list(tenant, CLASS_SERVER) {
             Ok(rows) => {
                 tool_result(json!({"servers": rows.iter().map(server).collect::<Vec<_>>()}))
             }
