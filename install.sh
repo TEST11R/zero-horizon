@@ -29,6 +29,9 @@ MCP_ENABLED="${ZERO_HORIZON_MCP_ENABLED:-true}"
 CONFIG_DIR="${ZERO_HORIZON_CONFIG_DIR:-/etc/zero-horizon}"
 PANEL_PORT="${ZH_PANEL_PORT:-39443}"
 WITH_PANEL=1
+TERMINAL_HOST_VARIANT=default
+STAGE_TERMINAL_HOST=""
+TERMINAL_BUILD_TARGET=""
 
 usage() {
   cat <<'EOF'
@@ -36,6 +39,10 @@ usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
                   [--mode auto|zero-os|host-os] [--cp167-socket PATH]
                   [--no-systemd] [--skip-deps] [--repo-dir DIR] [--branch BRANCH]
                   [--panel-port PORT] [--no-panel]
+Build-only staging (no install, enrollment, signing or service start):
+  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf
+             --stage-terminal-host NEW_DIR --terminal-build-target TARGET_DIR
+AMF variant is only available through explicit build-only staging.
 The HTTPS web panel listens on port 39443 by default (existing Zero panel port).
 Its admin token is stored in DATA_DIR/panel-admin.token (never printed).
 EOF
@@ -64,10 +71,35 @@ while [ $# -gt 0 ]; do
     --panel-port) need_value "$@"; PANEL_PORT=$2; shift 2 ;;
     --panel-port=*) PANEL_PORT=${1#*=}; shift ;;
     --no-panel) WITH_PANEL=0; shift ;;
+    --terminal-host-variant) need_value "$@"; TERMINAL_HOST_VARIANT=$2; shift 2 ;;
+    --terminal-host-variant=*) TERMINAL_HOST_VARIANT=${1#*=}; shift ;;
+    --stage-terminal-host) need_value "$@"; STAGE_TERMINAL_HOST=$2; shift 2 ;;
+    --stage-terminal-host=*) STAGE_TERMINAL_HOST=${1#*=}; shift ;;
+    --terminal-build-target) need_value "$@"; TERMINAL_BUILD_TARGET=$2; shift 2 ;;
+    --terminal-build-target=*) TERMINAL_BUILD_TARGET=${1#*=}; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown option $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# Explicit build-only variant selection precedes all dependency installation,
+# privilege elevation, configuration, enrollment or systemd work.
+case "$TERMINAL_HOST_VARIANT" in
+  default|amf) ;;
+  *) echo "install.sh: invalid --terminal-host-variant (expected default or amf)" >&2; exit 2 ;;
+esac
+if [ -n "$STAGE_TERMINAL_HOST" ]; then
+  [ -n "$REPO_DIR" ] && [ -n "$TERMINAL_BUILD_TARGET" ] || {
+    echo "install.sh: staging requires --repo-dir and --terminal-build-target" >&2; exit 2;
+  }
+  stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-terminal-host.py"
+  [ -f "$stage_helper" ] || { echo "install.sh: verified host staging helper not found" >&2; exit 2; }
+  exec python3 "$stage_helper" --source "$REPO_DIR" --mode "$TERMINAL_HOST_VARIANT"       --target "$TERMINAL_BUILD_TARGET" --stage "$STAGE_TERMINAL_HOST"
+fi
+if [ "$TERMINAL_HOST_VARIANT" != default ] || [ -n "$TERMINAL_BUILD_TARGET" ]; then
+  echo "install.sh: AMF variant and variant target options require explicit build-only staging; normal install remains the standard host" >&2
+  exit 2
+fi
 
 case "$PANEL_PORT" in
   ''|*[!0-9]*) echo "install.sh: invalid --panel-port '$PANEL_PORT' (expected a TCP port number)" >&2; exit 2 ;;

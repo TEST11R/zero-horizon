@@ -185,3 +185,35 @@ standard host; an explicitly authorized AMF enrollment/configuration and
 trusted installation signature/rollback gate are required before changing
 that live selection. No default installer, production service, live
 panel or owner key was changed, and the HTTPS test was not a real browser.
+
+### Installer build-only dispatch
+
+The normal installer now also accepts an **explicit build-only** variant
+selection, before any package installation, privilege elevation,
+configuration, enrollment or systemd step. Example from a clean
+development checkout and with the exact dependency cache:
+
+```sh
+bash install.sh --repo-dir "$CLEAN_SOURCE" --terminal-host-variant amf \
+    --terminal-build-target "$AMF_TARGET" --stage-terminal-host "$NEW_STAGE"
+```
+
+The default install path is unchanged. Selecting AMF without the explicit
+stage flag is refused even with --no-systemd; staging must specify both
+the clean source and build target. Unknown mode, missing target and
+cross-variant target reuse are refused. No signature or activation
+authority is minted by staging. The eventual AMF runtime selection must
+be made by a separately qualified enrollment/configuration and legitimate
+release procedure.
+
+ERA ARM64 verification: candidate installer shell syntax, help and negative
+argument tests passed; the actual installer stage command selected the
+exact previously verified AMF manifest, locked dependency graph and binary
+SHA-256 a2ea03661bfee46639512133ce9f3ecc0dfae7d149b1cf7a5f64887f0f3c004c.
+The repeatable `tests/installer_stage.sh` regression ran against the
+clean checkpoint c07d6edc148a1a348a5e16e293d8c95ed43f9798. It confirmed
+artifact and launcher SHA-256, correct variant/package and false
+release/activation flags. Negative probes use disposable paths and
+privilege/service/package-command refusal shims. Marker:
+INSTALLER-AMF-STAGING-REGRESSION-PASS. No full installer or live systemd
+execution was performed, and no live policy changed.
