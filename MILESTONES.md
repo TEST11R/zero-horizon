@@ -2,10 +2,10 @@
 
 **Project:** Zero Horizon — unified Zero Security Core + Horizon Execution Core, with Host OS and Zero OS modes
 **Tracker revision:** ZH-MILESTONES-001
-**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T089, 2026-12-27)
+**Current checkpoint:** [checkpoints/LATEST.md](checkpoints/LATEST.md) (ZH-T090, 2026-12-27)
 **Evidence ledger:** [checkpoints/TRYOUTS.md](checkpoints/TRYOUTS.md)
 **Current remaining-work plan:** [docs/REMAINING-WORK-PLAN.md](docs/REMAINING-WORK-PLAN.md)
-**Last planning review:** 2026-12-27 (ZH-T089 requalified the current worktree: Mini Horizon Rust 269/0/1 ignored across 47 harnesses and Python groups 12/8/2/33 pass; Terminal V4 Rust 180/0/5 ignored across 27 harnesses; Panel recovery 28/28; test-fixture PID marker race fixed in local commit 8acbc71. Still PARTIAL / NOT RELEASE; hardware, physical recovery, independent review, production owner proxy, canonical services, Terminal browser E2E and publication remain open.)
+**Last planning review:** 2026-12-27 (ZH-T090: canonical `sudo make -j2 test` passes on ERA AArch64; 147 PASS markers, 3 explicit BLOCKED probes, 1 root-context SKIP; separate non-root DAC test passes. Test runner now preserves 0700 nonce-journal directory policy and honestly classifies Apport/x86-only host limitations. Production owner proxy, measured D4 boot, native KVM/Firecracker/jailer, independent review and release remain open.)
 
 **Previous planning review:** [ZH-T088](checkpoints/ZH-T088-2026-12-27.md) — 2026-12-27 (ZH-T088 actually exercised the T086 runtime `ExecStartPre --recover-only`: systemd journal confirms status 0 before Mini Horizon starts; runtime comes up Host OS because authenticated CP167 owner proxy is absent. Panel was restarted to load T086 code. T084 Terminal V4 Admin-hardened `arcum-zh-host` release binary built and installed with rollback copy; Terminal service intentionally not restarted. Ports 39443/39444/39445 return 200. T086 Mini Horizon CI 269/0/1 ignored across 47 Rust harnesses, strict Clippy, builds and Python suites pass; T084 Terminal workspace tests 180/0/5 ignored across 27 harnesses. Actual interrupted-restore recovery, power-loss/provider rollback, off-host/full-platform backup, independent crypto/security review, browser E2E, production owner proxy/signed D4, canonical services and hardware remain open.)
 

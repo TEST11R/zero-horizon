@@ -282,3 +282,12 @@ ZH-T087 deployment (2026-12-27): the T086 recovery `ExecStartPre` hook, T086 Rus
 
 
 ZH-T088 (2026-12-27): actual runtime systemd restart executed the recovery `ExecStartPre` successfully (journal-confirmed status 0 and `local runtime restore recovery complete`), then Mini Horizon started in Host OS mode. Panel was restarted to load T086 status behavior. T084 Admin-hardened Terminal V4 `arcum-zh-host` release binary was installed with a rollback copy, but Terminal was not restarted to preserve live User/Admin sessions. All HTTPS ports 39443/39444/39445 return 200. Real interrupted-restore rollback/reboot, physical power-loss/provider/off-host/full-platform recovery, independent crypto review, signed browser E2E, production CP167 owner proxy, signed D4 boot, canonical dependency integration and hardware gates remain open. See `checkpoints/ZH-T088-2026-12-27.md`.
+
+
+## ZH-T090 — Zero Core host test requalification (2026-12-27)
+
+The Zero Core host test runner has been reconciled with the current implementation and this AArch64 host without weakening security checks. Runtime directories in the fixture are created as private 0700 directories to satisfy the nonce-journal ownership/mode invariant. Auth-only broker readiness waits on the socket and pre-arm test pin/measurement files rather than sending plaintext STATUS. Stale output assertions were aligned with the current nonce and channel tests. The runner treats the host's Apport-piped core_pattern and x86-64-only ptrace/red-team probes as BLOCKED, and its evidence exporter now tolerates artifacts not generated on this architecture.
+
+On ERA (Ubuntu 24.04 AArch64, 7.0.0-1017-oracle), `sudo make -j2 test` exits 0; the custody verifier covers recorded CP056–CP150 and CP081–CP102 source/marker checks. The host runner reports 147 PASS markers, 3 BLOCKED and 1 root-context SKIP. The separate non-root mode-0400 DAC test passes 1/1; Terminal V4's five non-root ignored tests pass 5/5. `make -j2 test-portable` and `make test-auth-lab` pass.
+
+This is a host software qualification only. It does not qualify the Apport core-dump handler, x86-64 red-team probes, native KVM/Firecracker/jailer, measured D4/zcored guest, production CP167 owner proxy, actual Zero-native APP_SPAWN, physical power loss/provider snapshot/off-host recovery, independent security review or release. No live service or production data was changed.

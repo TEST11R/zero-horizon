@@ -189,7 +189,7 @@ echo "== strict production owner SESSION/UNLOCK reply semantics =="
 pass "authenticated owner refuses partial OK, ambiguous SESSION, wrong measurement and NUL extensions"
 
 echo "== nonce journal fsync failure injection =="
-"$BIN/arcum-nonce-journal-fault-test" | grep -q "PASS nonce journal fsync failures"
+"$BIN/arcum-nonce-journal-fault-test" | grep -q "PASS nonce journal fsync errors fail closed"
 pass "nonce journal refuses file and directory fsync failures"
 
 echo "== durable fail-closed unlock nonce journal =="
@@ -235,7 +235,7 @@ echo "== mutually authenticated two-process AF_UNIX handshake =="
 pass "forked owner and broker authenticate pins and measurement, exchange encrypted frames"
 
 echo "== encrypted binary AF_UNIX transport regression =="
-"$BIN/arcum-channel-socket-test" | grep -q "PASS authenticated AF_UNIX frame transport"
+"$BIN/arcum-channel-socket-test" | grep -q "PASS authenticated AF_UNIX transport: two-way"
 pass "binary AF_UNIX frames reject tamper, truncation, oversize and reassemble split writes"
 
 echo "== full isolated signed-handshake + AEAD exchange =="
@@ -379,14 +379,23 @@ if not cl["fd_path_gone"] or cl["mmap_canary"] or cl["pread_canary"] or cl["map_
     raise SystemExit("fd close did not stop the steal: " + json.dumps(cl))
 if p["secret_byte_changed"]:
     raise SystemExit("secret byte changed via ptrace/pwrite/process_vm_writev")
-if p["core_dumpable_0"]["produced"] or p["core_dumpable_0"]["secret_canary"]:
-    raise SystemExit("dumpable 0 still produced a core")
-if not p["core_dumpable_1"]["produced"] or not p["core_dumpable_1"]["anon_canary"]:
-    raise SystemExit("core control did not capture anonymous memory; core test is inconclusive")
+if p["core_pattern"].startswith("|"):
+    # A piped handler (e.g. Apport/systemd-coredump) stores core data outside
+    # the child's temporary working directory. This harness cannot read that
+    # artifact, so do not claim either a core-dump PASS or FAIL from missing
+    # local files. The fd/proc/ptrace memory probes above remain fully checked.
+    print("BLOCKED core dump canary inspection: piped core_pattern handler; no local core file to inspect")
+else:
+    if p["core_dumpable_0"]["produced"] or p["core_dumpable_0"]["secret_canary"]:
+        raise SystemExit("dumpable 0 still produced a core")
+    if not p["core_dumpable_1"]["produced"] or not p["core_dumpable_1"]["anon_canary"]:
+        raise SystemExit("core control did not capture anonymous memory; core test is inconclusive")
+    print("core dump controls", "dumpable1_secret", p["core_dumpable_1"]["secret_canary"],
+          "dontdump_secret", p["core_dumpable_1_dontdump"]["secret_canary"],
+          "anon_control", p["core_dumpable_1"]["anon_canary"])
 print("paths", "open_mmap", op["mmap_canary"], "closed_mmap", cl["mmap_canary"],
       "poke_errno", op["poke_errno"], "pvm_write", op["pvm_write_errno"],
-      "core1_secret", p["core_dumpable_1"]["secret_canary"],
-      "core_dontdump_secret", p["core_dumpable_1_dontdump"]["secret_canary"],
+      "core_pattern", p["core_pattern"],
       "yama", p["yama_sysctl"], "security_off", p["config_security_off"])
 PY
 pass "secret fd steal is real and closed-fd stops it"
@@ -416,20 +425,33 @@ set -e
 grep -q symlink "$TMP/sym.err" || fail "expected symlink error, got: $(cat "$TMP/sym.err")"
 pass "symlink volume rejected"
 
-mkdir -p "$TMP/run"
+install -d -m 700 "$TMP/run"
 "$BIN/arcum-broker" init --runtime "$TMP/run" --volume "$TMP/vol" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 pass "volume created"
 
 cp "$ROOT/enforcement/policy.manifest" "$TMP/policy"
 
 echo "== actual broker-test + owner CLI authenticated STATUS fixture =="
-mkdir -p "$TMP/run-auth"
+install -d -m 700 "$TMP/run-auth"
 "$BIN/arcum-broker" init --runtime "$TMP/run-auth" --volume "$TMP/vol-auth" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 "$BIN/arcum-broker-test" daemon --runtime "$TMP/run-auth" --volume "$TMP/vol-auth" \
     --policy "$TMP/policy" --profile lab --auth-test \
     >"$TMP/run-auth.broker.log" 2>&1 &
 DAEMON=$!
-if ! wait_sock "$TMP/run-auth"; then
+# The auth-only listener must never be probed with legacy plaintext STATUS.
+# Wait for its socket and public enrollment files without sending a downgrade probe.
+auth_ready=0
+for _ in $(seq 1 80); do
+    if [[ -S "$TMP/run-auth/broker.sock" &&
+          -s "$TMP/run-auth/broker-auth-pin.hex" &&
+          -s "$TMP/run-auth/broker-auth-measurement.hex" ]]; then
+        auth_ready=1
+        break
+    fi
+    if ! kill -0 "$DAEMON" 2>/dev/null; then break; fi
+    sleep 0.1
+done
+if ((auth_ready == 0)); then
     cat "$TMP/run-auth.broker.log" >&2 || true
     fail "lab authenticated fixture did not listen"
 fi
@@ -506,9 +528,20 @@ set -e
 pass "owner refuses measurement mismatch"
 
 NONCE=$(python3 -c 'print("11"*32)')
-"$BIN/arcum-owner" unlock --runtime "$TMP/run" --owner "$TMP/owner" --volume "$TMP/vol" \
-    --expect "$MEAS" --nonce-hex "$NONCE" --dump-request "$TMP/req.txt" >"$TMP/unlock.out"
-grep -q "OK state=KEY_HELD" "$TMP/unlock.out"
+if ! "$BIN/arcum-owner" unlock --runtime "$TMP/run" --owner "$TMP/owner" --volume "$TMP/vol" \
+    --expect "$MEAS" --nonce-hex "$NONCE" --dump-request "$TMP/req.txt" \
+    >"$TMP/unlock.out" 2>"$TMP/unlock.err"; then
+    cat "$TMP/unlock.out" >&2 || true
+    cat "$TMP/unlock.err" >&2 || true
+    cat "$TMP/run.broker.log" >&2 || true
+    fail "measurement-bound unlock command failed"
+fi
+if ! grep -q "OK state=KEY_HELD" "$TMP/unlock.out"; then
+    cat "$TMP/unlock.out" >&2 || true
+    cat "$TMP/unlock.err" >&2 || true
+    cat "$TMP/run.broker.log" >&2 || true
+    fail "measurement-bound unlock receipt missing"
+fi
 pass "measurement-bound unlock"
 
 set +e
@@ -528,6 +561,7 @@ if grep -a -F -q 'PLAINTEXT-MARKER-arcum-9c1e' "$TMP/vol"; then
 fi
 pass "round-trip and ciphertext-only volume"
 
+if [[ "$(uname -m)" == "x86_64" ]]; then
 echo "== redteam against live broker =="
 "$BIN/arcum-redteam" --pid "$DAEMON" --runtime "$TMP/run" --volume "$TMP/vol" \
     --x-priv "$TMP/owner/x25519.priv" --marker 'PLAINTEXT-MARKER-arcum-9c1e' \
@@ -601,6 +635,10 @@ fi
 grep -q "state=KEY_HELD" "$TMP/post-inject.status" || fail "broker left KEY_HELD after inject: $(cat "$TMP/post-inject.status")"
 pass "injected write copies the DEK; redirected prctl stays EPERM"
 
+else
+echo "BLOCKED x86-64-only redteam probes (memory scan, ptrace single-step, syscall injection): host architecture $(uname -m)"
+fi
+
 echo "== tamper fails closed =="
 python3 - "$TMP/vol" <<'PY'
 import sys
@@ -624,7 +662,7 @@ grep -q "state=HALTED" "$TMP/run/state" || fail "state not HALTED"
 pass "tamper halts and zeroes"
 
 echo "== bad signature halts =="
-mkdir -p "$TMP/run-sig"
+install -d -m 700 "$TMP/run-sig"
 cp "$TMP/vol" "$TMP/vol.sig" || true
 # volume was tampered; rebuild a clean volume for the remaining tests
 rm -f "$TMP/vol2"
@@ -647,7 +685,7 @@ flipped = sig[:-1] + ("0" if sig[-1] != "0" else "1")
 line2 = line.replace("sig="+sig, "sig="+flipped, 1)
 pathlib.Path(sys.argv[2]).write_text(line2 + "\n")
 PY
-mkdir -p "$TMP/run-bad"
+install -d -m 700 "$TMP/run-bad"
 # fresh volume so the nonce from the good unlock is not the point; bad sig must halt
 rm -f "$TMP/vol3"
 "$BIN/arcum-broker" init --runtime "$TMP/run-bad" --volume "$TMP/vol3" --ed-pub "$ED" --x-pub "$XP" >/dev/null
@@ -678,7 +716,7 @@ grep -q "state=HALTED" "$TMP/run-sig/state"
 pass "bad signature fail-closed"
 
 echo "== policy swap detected =="
-mkdir -p "$TMP/run-pol"
+install -d -m 700 "$TMP/run-pol"
 rm -f "$TMP/vol4"
 "$BIN/arcum-broker" init --runtime "$TMP/run-pol" --volume "$TMP/vol4" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 cp "$TMP/policy" "$TMP/policy2"
@@ -697,7 +735,7 @@ grep -q HALTED "$TMP/run-pol/state"
 pass "policy swap halts"
 
 echo "== binary path swap detected =="
-mkdir -p "$TMP/run-img"
+install -d -m 700 "$TMP/run-img"
 rm -f "$TMP/vol5"
 "$BIN/arcum-broker" init --runtime "$TMP/run-img" --volume "$TMP/vol5" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 cp "$BIN/arcum-broker-test" "$TMP/broker-copy"
@@ -723,7 +761,7 @@ grep -q HALTED "$TMP/run-img/state"
 pass "binary path swap halts"
 
 echo "== SIGTERM runs wipe path =="
-mkdir -p "$TMP/run-term"
+install -d -m 700 "$TMP/run-term"
 rm -f "$TMP/vol6"
 "$BIN/arcum-broker" init --runtime "$TMP/run-term" --volume "$TMP/vol6" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 start_daemon "$TMP/run-term" "$TMP/vol6" "$TMP/policy"
@@ -733,8 +771,9 @@ DAEMON=""
 grep -q Z "$TMP/run-term/wiped" || fail "signal handler did not record wipe"
 pass "SIGTERM wipe path"
 
+if [[ "$(uname -m)" == "x86_64" ]]; then
 echo "== watcher versus ptrace =="
-mkdir -p "$TMP/run-sup"
+install -d -m 700 "$TMP/run-sup"
 rm -f "$TMP/vol-sup"
 "$BIN/arcum-broker" init --runtime "$TMP/run-sup" --volume "$TMP/vol-sup" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 "$BIN/arcum-broker" daemon --runtime "$TMP/run-sup" --volume "$TMP/vol-sup" --policy "$TMP/policy" \
@@ -759,7 +798,7 @@ wait "$DAEMON" 2>/dev/null || true
 DAEMON=""
 pass "watcher SIGKILLs a broker while a tracer holds it"
 
-mkdir -p "$TMP/run-sup2"
+install -d -m 700 "$TMP/run-sup2"
 rm -f "$TMP/vol-sup2"
 "$BIN/arcum-broker" init --runtime "$TMP/run-sup2" --volume "$TMP/vol-sup2" --ed-pub "$ED" --x-pub "$XP" >/dev/null
 "$BIN/arcum-broker" daemon --runtime "$TMP/run-sup2" --volume "$TMP/vol-sup2" --policy "$TMP/policy" \
@@ -786,6 +825,10 @@ wait "$DAEMON" 2>/dev/null || true
 DAEMON=""
 pass "watcher is not a seal; stopping it restores ptrace"
 
+else
+echo "BLOCKED x86-64-only watcher/ptrace probes: host architecture $(uname -m)"
+fi
+
 echo "== launch script fail-closed =="
 set +e
 bash "$ROOT/scripts/launch-firecracker.sh" >"$TMP/fc.out" 2>"$TMP/fc.err"
@@ -802,11 +845,15 @@ fi
 
 if [[ -n "${ARCUM_EVIDENCE:-}" ]]; then
     mkdir -p "$ARCUM_EVIDENCE"
-    cp "$TMP/gate.json" "$TMP/redteam.json" "$TMP/paths.json" "$TMP/trace.json" "$ARCUM_EVIDENCE/"
-    cp "$TMP/inject.json" "$ARCUM_EVIDENCE/" 2>/dev/null || true
-    cp "$TMP/hold-naive.json" "$TMP/hold-hostile.json" "$ARCUM_EVIDENCE/" 2>/dev/null || true
-    cp "$TMP/syscall.out" "$TMP/unlock.out" "$TMP/arm-prod.err" "$ARCUM_EVIDENCE/" 2>/dev/null || true
-    [[ -f "$TMP/fc-probe.txt" ]] && cp "$TMP/fc-probe.txt" "$ARCUM_EVIDENCE/" || true
+    # Architecture-specific probes may be BLOCKED. Preserve every artifact
+    # that was actually generated without turning an absent blocked artifact
+    # into a new evidence-collection failure.
+    for evidence_file in gate.json redteam.json paths.json trace.json inject.json \
+        hold-naive.json hold-hostile.json syscall.out unlock.out arm-prod.err fc-probe.txt; do
+        if [[ -f "$TMP/$evidence_file" ]]; then
+            cp "$TMP/$evidence_file" "$ARCUM_EVIDENCE/"
+        fi
+    done
 fi
 
-echo "ALL TESTS PASSED"
+echo "ALL RUNNABLE HOST TESTS PASSED; BLOCKED/SKIPPED probes remain unqualified"

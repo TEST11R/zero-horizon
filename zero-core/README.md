@@ -27,6 +27,15 @@ For each checkpoint record:
 
 Do not mark a design or component complete merely because it has been proposed or documented.
 
+#### Current checkpoint — host test requalification (2026-12-27)
+
+- **Stage:** runnable host tests validated; platform and production integration remain partial/blocked.
+- **Completed:** `sudo make -j2 test` exits 0 on ERA / Ubuntu 24.04 / AArch64 / kernel 7.0.0-1017-oracle. BPF command-custody source verifier passes its CP056–CP150 and CP081–CP102 checks. Host runner reports 147 PASS markers, 3 BLOCKED and 1 root-context SKIP. `make -j2 test-portable` and `make test-auth-lab` pass. The mode-0400 DAC test separately passes as the non-root `zero-horizon` service account.
+- **Changes and rationale:** the runner uses mode-0700 disposable runtime directories, preserves nonce-journal refusal of 0755 directories, waits for auth-only listener readiness without plaintext downgrade, and reports Apport-piped core dumps and x86-64-only probes as BLOCKED. No production security check was relaxed.
+- **Outstanding:** persistent authenticated owner-side proxy, production signed operation receipts, combined LSM + measured D4/zcored boot, native KVM/Firecracker/jailer/TPM, physical power-loss/provider/off-host recovery, and independent kernel/BPF/Guardian/crypto review.
+- **Risks and residuals:** AArch64 host cannot run this x86-64-only ptrace scanner; Apport's pipe handler prevents local core-file canary inspection; host reports `EOPNOTSUPP` for KVM-related production gates. This is not a security or production-release PASS.
+- **Next checkpoint:** qualify the persistent owner proxy only with a real measured guest and kernel-backed peer identity; add an architecture-native red-team implementation and an approved way to inspect piped core artifacts without changing global host policy.
+
 ### 2. Tryouts (Tested Methods and Results)
 
 Durable evidence ledger of methods actually attempted. Not a list of ideas.
@@ -238,6 +247,17 @@ Previous revision, kept as history:
 - **Next checkpoint:** The same production `KEY_HELD` deny on a stock host kernel, not under QEMU. Then attempt `bpftool` detach and record it. `stack` or `heap` during `GET` is still a failure wherever a tracer can single-step.
 
 ## Tryouts (Tested Methods and Results)
+
+### HOST-2026-12-27-01 — canonical host runner and authenticated owner lab
+
+- **Target:** ERA, Ubuntu 24.04, AArch64, kernel 7.0.0-1017-oracle; disposable lab broker/volume and temporary owner keys.
+- **Method:** `sudo make -j2 test`; earlier same-session `make -j2 test-portable`, `make test-auth-lab`; separately invoke `arcum-volume-index-integrity-test` under non-root service account `zero-horizon`.
+- **Observed:** canonical target exit 0. BPF custody verifier covers CP056–CP150 and CP081–CP102 markers. Host runner prints 147 PASS markers, 3 BLOCKED and one root-context SKIP. The mode-0400 DAC regression passes in the non-root invocation. Authenticated lab STATUS, signed/encrypted UNLOCK, replay rejection, ciphertext-only round-trip, tamper halt, bad-signature halt, policy/binary swap halt and wipe-on-SIGTERM pass.
+- **Verdict:** PARTIAL (host runnable checks PASS; three architecture/host-dependent probes BLOCKED; root-context DAC probe separately PASS non-root).
+- **What it proves:** current source/custody verifiers and runnable host/lab tests work on this single AArch64 host. Test fixture failures were corrected without relaxing strict nonce journal or production arming.
+- **What it does not prove:** production owner proxy, measured D4/zcored boot, actual Zero-native APP_SPAWN, host-root/hypervisor confidentiality, local core dump secrecy via Apport, x86-64 ptrace resistance, native KVM/Firecracker/jailer/TPM, provider rollback, off-host recovery or independent specialist review.
+- **Residual/follow-up:** build the persistent owner proxy only behind a real kernel-measured identity and signed receipt contract; qualify with an integrated guest, native architecture red-team tools and independent review.
+
 
 ### T-124 — pidfd, signal-0, and a pre-held BPF link fd (2026-11-19)
 
