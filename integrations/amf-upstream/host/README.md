@@ -68,3 +68,26 @@ The optional host strict Clippy command remains non-green: existing shared
 provision/runtime/ZHIP code triggers two clone-to-slice warnings, a
 nine-argument invocation warning and a test initializer warning. Those
 unchanged modules are not modified by this composition checkpoint.
+
+### Single canonical storage handle follow-up
+
+All four composition lockfiles now pin V2
+e1fb3b8fb0ec48342abbadc169d40684e11c8732. The canonical port opens one enrolled
+table and shares that exact handle across Guard, services and catalogue.
+The previous three descriptor openings could bind to different storage
+identities if the descriptor changed midway. The new implementation does
+not cache authorization or relax any check. The upgrade regression also
+demonstrates that legacy unscoped metadata does not confer qualification on
+a new scoped provider. Live legacy retirement and real canonical storage
+validation remain operator-controlled gates.
+
+The follow-up reran the three consumer tests, three AI workload tests,
+strict Clippy for both, the two optional host binary startup refusal tests
+and optimized host build, all passing. The original 12 existing host unit
+tests are prior-checkpoint evidence, not rerun for this pin-only change.
+
+The actual isolated HTTP fixture was rebuilt with this same pin and passed
+authenticated discovery, wrong Ship/pilot, revocation, expiry and replay
+checks. The optimized optional host SHA-256 is
+79e9675e3b01ccd3328928a6371c5fd9c5efe53fbbc3ced610bf2e28424b2164.
+The tests used disposable x86-64 Linux, not ERA or live canonical SSDB.

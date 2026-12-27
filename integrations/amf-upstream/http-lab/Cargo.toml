@@ -7,8 +7,8 @@ publish=false
 [dependencies]
 zero-horizon-amf-upstream={path=".."}
 
-mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c296b5dc87684bd14bf000923942dccf0661e3c6" }
-mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c296b5dc87684bd14bf000923942dccf0661e3c6" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "e1fb3b8fb0ec48342abbadc169d40684e11c8732" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "e1fb3b8fb0ec48342abbadc169d40684e11c8732" }
 amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
 amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
 amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
@@ -25,4 +25,4 @@ rand="0.8"
 ed25519-dalek={version="2",features=["rand_core"]}
 sha2="0.10"
 hex="0.4"
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c296b5dc87684bd14bf000923942dccf0661e3c6" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "e1fb3b8fb0ec48342abbadc169d40684e11c8732" }
