@@ -1,0 +1,130 @@
+--- a/scripts/zero-horizon-panel
++++ b/scripts/zero-horizon-panel
+@@ -12,6 +12,7 @@
+ import os
+ import re
+ import secrets
++import http.client
+ import shutil
+ import socket
+ import ssl
+@@ -2890,7 +2891,9 @@
+   </div>
+     <section class="view" id="v-fabric">
+       <div class="card"><h3>Mini Horizon V2 · AMF Guard <span class="tag">Fail-closed</span></h3>
+-        <p>Catalogue revision, digest, registered endpoints and active route are unverified.</p>
++        <p id="fabric-observation" style="white-space:pre-wrap;overflow-wrap:anywhere" aria-live="polite">Catalogue unavailable.</p>
++        <button id="refresh-fabric" type="button">Refresh catalogue</button>
++        <p>Active routing mode unverified.</p>
+         <p>Node AMF ↔ peer AMF. Arcum Horizon coordinates federation as master AMF.</p>
+         <p>ANP_READY=false · Transport closed pending qualification.</p></div>
+       <form class="card" id="intent-fabric"><h3>Requested network settings</h3>
+@@ -3156,6 +3159,22 @@
+  $("acc-info").innerHTML=dl([["Panel bind",a.panel_bind],["Protocol",a.protocol],["Token file",a.token_file],["Active sessions",a.active_sessions],["Session TTL (hours)",a.session_ttl_hours],["Auth",a.auth_note],["Note",a.external_access_note]]);
+  $("logs").textContent=(lg&&lg.logs)||"(no logs)";}
+ 
++let observationGeneration=0;
++async function observeFabric(){
++ const output=$("fabric-observation"), generation=++observationGeneration, start=performance.now();
++ const clear=()=>{if(generation===observationGeneration)output.textContent="Catalogue unavailable. A current Terminal session and trusted local TLS connection are required.";};
++ clear();
++ try{
++  const reply=await fetch("/api/runtime-observation/fabric",{credentials:"same-origin",cache:"no-store",headers:{"X-ZH-Observation":"1"}});
++  if(!reply.ok||generation!==observationGeneration)return;
++  const data=await reply.json(), remaining=data.ttl*1000-(performance.now()-start)-1000;
++  if(generation!==observationGeneration||!(remaining>0))return;
++  output.textContent="Observed catalogue revision "+data.revision+" · "+data.digest+"\nService / provider\n"+data.endpoints.join("\n")+"\nDiscovery only. Each call requires Guard and destination approval.";
++  setTimeout(clear,remaining);
++ }catch(e){clear();}
++}
++document.addEventListener("visibilitychange",()=>{if(document.hidden){++observationGeneration;$("fabric-observation").textContent="Observation expired.";}else if(current==="fabric")observeFabric();});
++$("refresh-fabric").onclick=observeFabric;
+ async function runtimePreferences(area,save){
+  const form=$("intent-"+area), out=form.querySelector("output"), btn=form.querySelector("button");
+  const fields=Array.from(form.querySelectorAll("input,select"));
+@@ -3180,6 +3199,7 @@
+ }
+ ["fabric","ai"].forEach(area=>$("intent-"+area).onsubmit=e=>{e.preventDefault();runtimePreferences(area,true);});
+ function loadView(v){showErr("");
++ if(v==="fabric")observeFabric();
+  if(v==="fabric"||v==="ai")return runtimePreferences(v,false);
+  if(v==="overview")return api("/api/overview").then(function(r){renderOverview(r.body);});
+  if(v==="zero-os")return api("/api/status").then(function(r){renderZeroOs(r.body.runtime||{});});
+@@ -3330,6 +3350,60 @@
+ </script></body></html>"""
+ 
+ 
++def catalogue_observation(reply, challenge, now):
++    """Accept only the fresh response to this authenticated discovery request."""
++    if (type(reply) is not dict or reply.get("jsonrpc") != "2.0"
++            or reply.get("id") != challenge or "error" in reply):
++        raise ValueError("Invalid RPC response")
++    result = reply.get("result")
++    if type(result) is not dict:
++        raise ValueError("No observation")
++    expires, revision, digest = (result.get(k) for k in ("expires", "revision", "digest"))
++    services = result.get("services")
++    if (type(expires) is not int or not now < expires <= now + 60
++            or type(revision) is not int or not 0 < revision < 2**64
++            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
++            or result.get("anp_ready") is not False or result.get("guard") != "required_per_call"
++            or type(services) is not list or not 1 <= len(services) <= 256):
++        raise ValueError("Invalid catalogue")
++    endpoints = []
++    for item in services:
++        if type(item) is not dict:
++            raise ValueError("Invalid service")
++        pair = [item.get(k) for k in ("service", "provider")]
++        if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", v) for v in pair):
++            raise ValueError("Invalid endpoint")
++        endpoints.append(" / ".join(pair))
++    return {"revision": str(revision), "digest": digest, "endpoints": endpoints,
++            "ttl": expires - now, "anp_ready": False}
++
++
++def terminal_catalogue(headers):
++    # Same-host Terminal cookie only. No panel credentials, caller-provided URL,
++    # redirect, configurable RPC method or fallback to unauthenticated HTTP.
++    values = [v for h in headers.get_all("Cookie", []) for c in h.split(";")
++              for k, _, v in [c.strip().partition("=")] if k == "__Host-arcum-v4"]
++    ca = os.environ.get("ZH_PANEL_TERMINAL_CA")
++    if not ca or len(values) != 1 or not re.fullmatch("[A-Fa-f0-9]{64}", values[0]):
++        return None
++    context = ssl.create_default_context(cafile=ca)
++    conn = http.client.HTTPSConnection("127.0.0.1", 39444, timeout=3, context=context)
++    challenge = secrets.token_hex(16)
++    try:
++        conn.request("POST", "/v4/mcp", json.dumps({
++            "jsonrpc": "2.0", "id": challenge, "method": "amf/status", "params": {}
++        }), {"Content-Type": "application/json", "Cookie": "__Host-arcum-v4=" + values[0]})
++        response = conn.getresponse()
++        if response.status != 200 or response.headers.get_content_type() != "application/json":
++            return None
++        data = response.read(262145)
++        if len(data) > 262144:
++            return None
++        return catalogue_observation(json.loads(data), challenge, int(time.time()))
++    finally:
++        conn.close()
++
++
+ RUNTIME_DEFAULTS = {
+     "fabric": {"endpoint": False, "master": "", "anp": False, "profile": "local"},
+     "ai": {"model": "", "context": 4096, "threads": 4, "target": "local",
+@@ -3487,6 +3561,16 @@
+         if path.startswith("/api/"):
+             if not self._authed():
+                 return self._send(401, {"error": "unauthenticated"})
++            if path == "/api/runtime-observation/fabric":
++                if self.headers.get("X-ZH-Observation") != "1":
++                    return self._send(403, {"error": "Panel request required"})
++                try:
++                    observation = terminal_catalogue(self.headers)
++                except (OSError, ValueError, http.client.HTTPException, RecursionError):
++                    observation = None
++                if not observation or not self._authed():
++                    return self._send(503, {"error": "Observation unavailable"})
++                return self._send(200, observation)
+             if path.startswith("/api/runtime-intent/"):
+                 return self._runtime_intent(path)
+             if path in ("/api/status", "/api/overview"):
