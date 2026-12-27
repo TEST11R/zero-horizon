@@ -130,6 +130,9 @@ impl<A: ZeroNativeAuthority> ZeroNativeBackend<A> {
             ZeroNativeCall::AppSpawn,
             request.binding.policy_generation,
         )?;
+        if receipt.cp167_task_id == 0 || receipt.cp167_state != crate::cp167::TASK_RUNNING {
+            return Err(WorkloadError::InvalidReceipt);
+        }
         Ok(receipt)
     }
 
@@ -150,6 +153,15 @@ impl<A: ZeroNativeAuthority> ZeroNativeBackend<A> {
             ZeroNativeCall::AppQuery,
             request.binding.policy_generation,
         )?;
+        if receipt.cp167_task_id == 0
+            || receipt.cp167_task_id != request.task_id
+            || !matches!(
+                receipt.cp167_state,
+                crate::cp167::TASK_RUNNING | crate::cp167::TASK_EXITED | crate::cp167::TASK_STOPPED
+            )
+        {
+            return Err(WorkloadError::InvalidReceipt);
+        }
         Ok(receipt)
     }
 
@@ -170,6 +182,15 @@ impl<A: ZeroNativeAuthority> ZeroNativeBackend<A> {
             ZeroNativeCall::AppStop,
             request.binding.policy_generation,
         )?;
+        if receipt.cp167_task_id == 0
+            || receipt.cp167_task_id != request.task_id
+            || !matches!(
+                receipt.cp167_state,
+                crate::cp167::TASK_EXITED | crate::cp167::TASK_STOPPED
+            )
+        {
+            return Err(WorkloadError::InvalidReceipt);
+        }
         Ok(receipt)
     }
 

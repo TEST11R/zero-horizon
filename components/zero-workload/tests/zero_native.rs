@@ -21,6 +21,8 @@ struct FixtureAuthority {
     receipt_generation: u64,
     receipt_lease: u64,
     spawn_calls: u32,
+    receipt_task_id: u64,
+    receipt_state_override: Option<u32>,
 }
 
 impl FixtureAuthority {
@@ -35,18 +37,27 @@ impl FixtureAuthority {
             receipt_generation: 1,
             receipt_lease: u64::MAX / 2,
             spawn_calls: 0,
+            receipt_task_id: 1,
+            receipt_state_override: None,
         }
     }
 
     fn receipt(&self, call: ZeroNativeCall) -> ZeroNativeReceipt {
+        let state = self
+            .receipt_state_override
+            .unwrap_or(if call == ZeroNativeCall::AppStop {
+                3
+            } else {
+                1
+            });
         ZeroNativeReceipt {
             call,
             fingerprint: self.receipt_fingerprint,
             policy_generation: self.receipt_generation,
             lease_expires_unix_ms: self.receipt_lease,
             profile: self.receipt_profile,
-            cp167_task_id: 1,
-            cp167_state: 1,
+            cp167_task_id: self.receipt_task_id,
+            cp167_state: state,
         }
     }
 }
@@ -212,4 +223,88 @@ fn query_and_stop_use_typed_zero_native_calls() {
         receipt: spawn.fingerprint,
     };
     backend.stop(&stop).unwrap();
+}
+
+#[test]
+fn mismatched_native_task_or_unrecognized_state_cannot_close() {
+    let query = QueryRequest {
+        contract_version: CONTRACT_VERSION,
+        mode: OperatingMode::ZeroNative,
+        binding: common::binding("app.one", 1),
+        task_id: 1,
+        receipt: ReceiptFingerprint([7; 32]),
+    };
+    let stop = StopRequest {
+        contract_version: query.contract_version,
+        mode: query.mode,
+        binding: query.binding.clone(),
+        task_id: query.task_id,
+        receipt: query.receipt,
+    };
+    let mut wrong = ZeroNativeBackend::new(Some(FixtureAuthority {
+        receipt_task_id: 2,
+        ..FixtureAuthority::ready()
+    }));
+    assert_eq!(
+        wrong.query(&query).unwrap_err(),
+        WorkloadError::InvalidReceipt
+    );
+    assert_eq!(
+        wrong.stop(&stop).unwrap_err(),
+        WorkloadError::InvalidReceipt
+    );
+    for state in [0, 4, u32::MAX] {
+        let mut invalid = ZeroNativeBackend::new(Some(FixtureAuthority {
+            receipt_state_override: Some(state),
+            ..FixtureAuthority::ready()
+        }));
+        assert_eq!(
+            invalid.spawn(&zero_spawn("app.one")).unwrap_err(),
+            WorkloadError::InvalidReceipt
+        );
+        assert_eq!(
+            invalid.query(&query).unwrap_err(),
+            WorkloadError::InvalidReceipt
+        );
+        assert_eq!(
+            invalid.stop(&stop).unwrap_err(),
+            WorkloadError::InvalidReceipt
+        );
+    }
+    let mut running = ZeroNativeBackend::new(Some(FixtureAuthority {
+        receipt_state_override: Some(1),
+        ..FixtureAuthority::ready()
+    }));
+    assert_eq!(
+        running.stop(&stop).unwrap_err(),
+        WorkloadError::InvalidReceipt
+    );
+    let mut zero = ZeroNativeBackend::new(Some(FixtureAuthority {
+        receipt_task_id: 0,
+        ..FixtureAuthority::ready()
+    }));
+    assert_eq!(
+        zero.spawn(&zero_spawn("app.one")).unwrap_err(),
+        WorkloadError::InvalidReceipt
+    );
+}
+
+#[test]
+fn duplicate_broker_task_id_does_not_overwrite_admission() {
+    let mut runtime = WorkloadRuntime::zero_native(1, FixtureAuthority::ready());
+    let first = runtime.spawn(zero_spawn("app.one")).unwrap();
+    assert_eq!(
+        runtime.spawn(zero_spawn("app.two")).unwrap_err(),
+        WorkloadError::InvalidReceipt
+    );
+    let live = runtime
+        .query(QueryRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: OperatingMode::ZeroNative,
+            binding: first.admission.binding.clone(),
+            task_id: first.task.task_id,
+            receipt: first.admission.fingerprint,
+        })
+        .unwrap();
+    assert_eq!(live.admission.binding, first.admission.binding);
 }

@@ -209,3 +209,48 @@ fn spawn_request_never_sends_executable_path_on_cp167_wire() {
     assert!(!encoded.contains(&request.executable));
     assert_eq!(encoded, "APP_SPAWN index=1\n");
 }
+
+#[test]
+fn independent_native_tasks_keep_exact_broker_identity() {
+    let dir = temp_dir("two-task-custody");
+    let harness = Cp167Harness::start(&dir, false).unwrap();
+    let authority =
+        Cp167UnixAuthority::connect_test_harness(&harness.broker_socket, 1, 1, lease()).unwrap();
+    let mut runtime = WorkloadRuntime::zero_native(1, authority);
+    let first = runtime.spawn(zero_spawn("app.one")).unwrap();
+    let second = runtime.spawn(zero_spawn("app.two")).unwrap();
+    assert_ne!(first.task.task_id, second.task.task_id);
+    let closed = runtime
+        .stop(StopRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: OperatingMode::ZeroNative,
+            binding: first.admission.binding.clone(),
+            task_id: first.task.task_id,
+            receipt: first.admission.fingerprint,
+        })
+        .unwrap();
+    assert_eq!(closed.cleanup, zero_workload::CleanupStatus::Complete);
+    let live = runtime
+        .query(QueryRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: OperatingMode::ZeroNative,
+            binding: second.admission.binding.clone(),
+            task_id: second.task.task_id,
+            receipt: second.admission.fingerprint,
+        })
+        .unwrap();
+    assert_eq!(live.exit, zero_workload::ExitState::Running);
+    let closed_second = runtime
+        .stop(StopRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: OperatingMode::ZeroNative,
+            binding: second.admission.binding.clone(),
+            task_id: second.task.task_id,
+            receipt: second.admission.fingerprint,
+        })
+        .unwrap();
+    assert_eq!(
+        closed_second.cleanup,
+        zero_workload::CleanupStatus::Complete
+    );
+}

@@ -330,15 +330,14 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             }
             ZeroSlot::Authority(backend) => {
                 let receipt = backend.spawn(&request)?;
-                let task_id = if receipt.cp167_task_id != 0 {
-                    receipt.cp167_task_id
-                } else {
-                    let id = self.next_task;
-                    self.next_task += 1;
-                    id
-                };
+                let task_id = receipt.cp167_task_id;
+                if task_id == 0 || self.tasks.contains_key(&task_id) {
+                    return Err(WorkloadError::InvalidReceipt);
+                }
                 if task_id >= self.next_task {
-                    self.next_task = task_id + 1;
+                    self.next_task = task_id
+                        .checked_add(1)
+                        .ok_or(WorkloadError::InvalidReceipt)?;
                 }
                 let task = TaskIdentity {
                     task_id,

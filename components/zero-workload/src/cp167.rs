@@ -441,6 +441,19 @@ impl Cp167UnixAuthority {
             .read_line(&mut line)
             .map_err(|_| WorkloadError::InvalidReceipt)?;
         let receipt = BrokerReceipt::parse(&line)?;
+        let valid = match command {
+            BrokerCommand::Spawn { .. } => receipt.state == TASK_RUNNING,
+            BrokerCommand::Query { task } => {
+                receipt.task_id == task
+                    && matches!(receipt.state, TASK_RUNNING | TASK_EXITED | TASK_STOPPED)
+            }
+            BrokerCommand::Stop { task } => {
+                receipt.task_id == task && matches!(receipt.state, TASK_EXITED | TASK_STOPPED)
+            }
+        };
+        if !valid {
+            return Err(WorkloadError::InvalidReceipt);
+        }
         self.last_task_id = receipt.task_id;
         self.last_state = receipt.state;
         Ok(receipt)
@@ -492,20 +505,12 @@ impl ZeroNativeAuthority for Cp167UnixAuthority {
         Ok(self.native_receipt(ZeroNativeCall::AppSpawn, receipt))
     }
     fn app_query(&mut self, request: &QueryRequest) -> Result<ZeroNativeReceipt, WorkloadError> {
-        let task = if self.last_task_id != 0 {
-            self.last_task_id
-        } else {
-            request.task_id
-        };
+        let task = request.task_id;
         let receipt = self.transact(BrokerCommand::Query { task })?;
         Ok(self.native_receipt(ZeroNativeCall::AppQuery, receipt))
     }
     fn app_stop(&mut self, request: &StopRequest) -> Result<ZeroNativeReceipt, WorkloadError> {
-        let task = if self.last_task_id != 0 {
-            self.last_task_id
-        } else {
-            request.task_id
-        };
+        let task = request.task_id;
         let receipt = self.transact(BrokerCommand::Stop { task })?;
         Ok(self.native_receipt(ZeroNativeCall::AppStop, receipt))
     }
