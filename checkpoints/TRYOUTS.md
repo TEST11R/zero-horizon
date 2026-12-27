@@ -1196,3 +1196,10 @@ ZH-T078 final software validation (2026-12-26 IST)
 - T084 Terminal release `cargo build --locked --offline --release -p arcum-zh-host --bin arcum-zh-host` under Rust 1.89 exited 0; binary SHA `c4e3f86bf5d14207bee2ae7b05166bc4ef15d430efc3521a696d159b3bbe6d15` installed with rollback copy. Terminal process not restarted; live Admin browser E2E remains open.
 - Seven exact project-created `/tmp/zh-*` target folders removed after verifying no compiler referenced them; freed root space from ~1 MB to ~19 GB. No project/runtime/data/evidence/credential files removed.
 - Actual restart used no pending restore marker; real interrupted-restore reboot rehearsal and power-loss/provider/off-host qualification remain open.
+
+
+## ZH-T089 — recovery/Terminal requalification
+
+The adopted-child process-reaping test could race by observing its marker file after creation but before the PID write completed. The fixture now uses temporary marker files plus atomic rename; focused regression passes 1/1. Fresh Mini Horizon CI on Rust 1.85 passes: 269/0/1 ignored across 47 Rust harnesses, formatting, strict Clippy, debug/release builds and Python groups 12/8/2/33 all pass. Panel recovery suite passes 28/28. Terminal V4 default workspace tests on Rust 1.89 pass 180/0/5 ignored across 27 harnesses; changed-file rustfmt and targeted non-strict arcum-control Clippy pass (existing workspace warnings remain). See `checkpoints/ZH-T089-2026-12-27.md`.
+
+T089 is PARTIAL / NOT RELEASE. The current working tree was tested but remains locally dirty, the dedicated regression fix is local commit `8acbc7187caf50306bd19bb5cd42a9039477651f`, and publication is blocked by the ERA SSH key's GitHub `Permission denied (publickey)`. Actual power-loss/provider/off-host/full-platform recovery, independent crypto/kernel review, production CP167 owner proxy, signed measured boot, canonical services, hardware and Terminal browser E2E remain open.

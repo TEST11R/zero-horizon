@@ -443,7 +443,7 @@ fn terminal_wrapper_waits_for_adopted_child_before_success() {
     let helper = dir.join("zh-t4-worker");
     // A normal orphaned child outlives the helper's successful direct exit.
     // Its file marker is only the test oracle, not production exit evidence.
-    fs::write(&helper, b"#!/bin/sh\n(i=0; while [ ! -f release-child ] && [ \"$i\" -lt 100 ]; do /bin/sleep 0.01; i=$((i+1)); done; [ -f release-child ] && echo done > descendant-finished) &\necho $$ > parent-finished\nexit 0\n").unwrap();
+    fs::write(&helper, b"#!/bin/sh\n(i=0; while [ ! -f release-child ] && [ \"$i\" -lt 100 ]; do /bin/sleep 0.01; i=$((i+1)); done; [ -f release-child ] && printf 'done\n' > descendant-finished.tmp && mv descendant-finished.tmp descendant-finished) &\nprintf '%s\n' \"$$\" > parent-finished.tmp && mv parent-finished.tmp parent-finished\nexit 0\n").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(dir.join("input"), br#"{"zh_op":"pty.open"}"#).unwrap();
     let mut child = std::process::Command::new(worker)

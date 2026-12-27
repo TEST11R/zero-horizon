@@ -150,6 +150,14 @@ impl AdminAuthority {
         self.rack.check(&f)?;
         Ok(Permit { grant: g })
     }
+    /// Offline provisioning inspection of a verified grant, including revoked
+    /// grants. This does not issue a permit or restore access.
+    pub fn stored_grant(&self, id: Uuid) -> Result<Option<Grant>, StoreError> {
+        let f = self.rack.fence()?;
+        let grant = self.read(&f, id)?.map(|r| r.value.grant);
+        self.rack.check(&f)?;
+        Ok(grant)
+    }
     pub fn revalidate(&self, p: &Permit, now: u64) -> Result<(), StoreError> {
         if self.authorize(p.grant.operator, p.grant.id, now)?.grant != p.grant {
             return Err(StoreError::Denied);

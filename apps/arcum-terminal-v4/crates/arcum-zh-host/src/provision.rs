@@ -256,6 +256,7 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
             _ => return Err("local host identity missing or mismatched".into()),
         }
         ensure_observation_master(&state.join("bridge.json"), ids.master)?;
+        migrate_local_admin_directory(state, &ids)?;
         return Ok(ids);
     }
 
@@ -522,13 +523,15 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         platform: ids.platform,
         module: Module::ShipManager,
         action: Action::Read,
+        // Ship Manager reads directory metadata for this exact Ship.
         subject: ids.ship,
-        object: ids.resource,
+        object: ids.ship,
         revision: 1,
         policy_revision: 1,
         expires: now() + 30 * 86400,
         active: true,
     };
+    let admin_read_grant = admin_grant.clone();
     let signature = keys.admin.sign(&admin_grant.signing_bytes()).to_bytes();
     let admin_auth = arcum_store::commercial::administration::AdminAuthority::open(
         &admin_registry,
@@ -540,6 +543,8 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
     admin_auth
         .install_grant(admin_grant, signature, now())
         .map_err(|e| format!("admin grant: {e:?}"))?;
+    // The local Ship and its signed connector enrollment were created above.
+    record_local_admin_directory(&admin_auth, &keys.admin, &admin_read_grant, now())?;
     let admin_sessions = state.join("auth/admin-sessions.json");
     issue_admin_session(
         &admin_sessions,
@@ -560,6 +565,261 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
     write_private(&ids_path, serde_json::to_vec_pretty(&ids).unwrap().as_slice())
         .map_err(|e| e.to_string())?;
     Ok(ids)
+}
+
+type LocalAdminAuthority = arcum_store::commercial::administration::AdminAuthority;
+
+fn store_admin_grant(
+    auth: &LocalAdminAuthority,
+    key: &SigningKey,
+    grant: &AdminGrant,
+    n: u64,
+) -> Result<(), String> {
+    auth.install_grant(grant.clone(), key.sign(&grant.signing_bytes()).to_bytes(), n)
+        .map_err(|e| format!("admin grant: {e:?}"))
+}
+
+fn revoke_admin_grant(
+    auth: &LocalAdminAuthority,
+    key: &SigningKey,
+    grant: &AdminGrant,
+    n: u64,
+) -> Result<(), String> {
+    let mut revoked = grant.clone();
+    revoked.revision = revoked.revision.checked_add(1).ok_or("admin grant revision overflow")?;
+    revoked.active = false;
+    store_admin_grant(auth, key, &revoked, n)
+}
+
+// Offline provisioning records only directory metadata for the locally enrolled
+// Ship. The temporary recording grant is never attached to a browser session.
+fn record_local_admin_directory(
+    auth: &LocalAdminAuthority,
+    key: &SigningKey,
+    read: &AdminGrant,
+    n: u64,
+) -> Result<(), String> {
+    let mut record = read.clone();
+    record.id = Uuid::new_v4();
+    record.action = Action::Record;
+    record.subject = read.subject;
+    record.object = read.subject;
+    record.revision = 1;
+    record.active = true;
+    store_admin_grant(auth, key, &record, n)?;
+    let result = auth
+        .authorize(record.operator, record.id, n)
+        .and_then(|permit| {
+            auth.directory(
+                &permit,
+                arcum_store::commercial::administration::ShipDirectory {
+                    ship: read.subject,
+                    active: true,
+                    provider: false,
+                    revision: 1,
+                    verified_at: n,
+                },
+                true,
+                n,
+            )
+        })
+        .map_err(|e| format!("admin directory: {e:?}"));
+    let revoked = revoke_admin_grant(auth, key, &record, n);
+    result?;
+    revoked
+}
+
+fn migrated_admin_grant_id(original: Uuid) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(b"zh-local-admin-ship-directory-v1\0");
+    hash.update(original.as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+fn read_admin_json(path: &Path) -> Result<serde_json::Value, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("admin migration requires regular state files".into());
+    }
+    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
+}
+
+fn replace_admin_sessions(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_file_name(format!(".admin-sessions-{}.tmp", Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(value.to_string().as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+// Upgrade only the exact legacy grant issued by earlier local provisioning.
+// Signed grants cannot change object in place. Preserve expiry and never
+// restore revoked, expired, inactive, or removed operator access.
+fn migrate_local_admin_directory(state: &Path, ids: &HostIds) -> Result<(), String> {
+    let admin_path = state.join("admin.json");
+    match fs::symlink_metadata(&admin_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+        Ok(_) => {}
+    }
+    let admin = read_admin_json(&admin_path)?;
+    let route: RackRoute = serde_json::from_value(admin["authority"]["route"].clone())
+        .map_err(|e| e.to_string())?;
+    let connection = admin["authority"]["connection"]
+        .as_str()
+        .ok_or("admin connection missing")?;
+    let issuer: [u8; 32] =
+        serde_json::from_value(admin["issuer"].clone()).map_err(|e| e.to_string())?;
+    if route.scope.tenant != ids.platform || route.scope.purpose != Purpose::Platform {
+        return Err("admin migration authority mismatch".into());
+    }
+    let registry = RouteRegistry::validate_admin_lab(vec![route])
+        .map_err(|e| format!("admin migration route: {e:?}"))?;
+    let auth = LocalAdminAuthority::open(&registry, route.scope, Path::new(connection), issuer)
+        .map_err(|e| format!("admin migration authority: {e:?}"))?;
+    let n = now();
+    let Some(old) = auth
+        .stored_grant(ids.admin_grant)
+        .map_err(|e| format!("admin migration grant: {e:?}"))?
+    else {
+        return Ok(());
+    };
+    if !old.active
+        || n >= old.expires
+        || old.operator != ids.operator
+        || old.platform != ids.platform
+        || old.module != Module::ShipManager
+        || old.action != Action::Read
+        || old.subject != ids.ship
+        || old.object != ids.resource
+        || old.revision != 1
+        || old.policy_revision != route.scope.policy_revision
+    {
+        return Ok(());
+    }
+
+    let raw = fs::read(state.join("admin.seed")).map_err(|e| e.to_string())?;
+    let seed: [u8; 32] = raw.try_into().map_err(|_| "invalid admin key length")?;
+    let key = SigningKey::from_bytes(&seed);
+    if key.verifying_key().to_bytes() != issuer {
+        return Err("admin migration issuer mismatch".into());
+    }
+
+    let mut replacement = old.clone();
+    replacement.id = migrated_admin_grant_id(old.id);
+    replacement.object = ids.ship;
+    let existing = auth
+        .stored_grant(replacement.id)
+        .map_err(|e| format!("admin migration grant: {e:?}"))?;
+    if let Some(g) = &existing {
+        if g != &replacement {
+            // A revoked or otherwise changed replacement is never reissued.
+            return Ok(());
+        }
+    }
+
+    let sessions_path = Path::new(
+        admin["sessions"]
+            .as_str()
+            .ok_or("admin sessions path missing")?,
+    );
+    let mut sessions = read_admin_json(sessions_path)?;
+    let list = sessions["sessions"]
+        .as_array_mut()
+        .ok_or("admin sessions missing")?;
+    let old_id = serde_json::json!(old.id);
+    let new_id = serde_json::json!(replacement.id);
+    let mut changed = false;
+    let mut eligible = false;
+    for session in list {
+        if session["operator"] != serde_json::json!(ids.operator)
+            || session["active"] != serde_json::json!(true)
+            || session["expires"].as_u64().is_none_or(|e| e <= n)
+        {
+            continue;
+        }
+        let grants = session["grants"]
+            .as_array_mut()
+            .ok_or("admin session grants missing")?;
+        if grants.contains(&old_id) {
+            eligible = true;
+            changed = true;
+            if grants.contains(&new_id) {
+                grants.retain(|g| g != &old_id);
+            } else {
+                for g in grants.iter_mut() {
+                    if *g == old_id {
+                        *g = new_id.clone();
+                    }
+                }
+            }
+        } else if grants.contains(&new_id) {
+            // Resume an interrupted migration after the session was updated.
+            eligible = true;
+        }
+    }
+    if !eligible {
+        return Ok(());
+    }
+
+    let bridge = read_admin_json(&state.join("bridge.json"))?;
+    let ship_route: RackRoute =
+        serde_json::from_value(bridge["route"].clone()).map_err(|e| e.to_string())?;
+    if ship_route.scope.tenant != ids.ship
+        || ship_route.scope.purpose != Purpose::TenantAuthority
+    {
+        return Err("admin migration ship mismatch".into());
+    }
+    let ship_connection = bridge["connection"]
+        .as_str()
+        .ok_or("ship connection missing")?;
+    let ship_registry = RouteRegistry::validate(vec![ship_route])
+        .map_err(|e| format!("admin migration ship route: {e:?}"))?;
+    ShipAuthorityReader::open(&ship_registry, ship_route.scope, Path::new(ship_connection))
+        .and_then(|r| r.memberships(ship_route.scope))
+        .map_err(|e| format!("admin migration ship: {e:?}"))?
+        .select(ids.master)
+        .map_err(|_| "admin migration: active local master membership missing".to_string())?;
+
+    if existing.is_none() {
+        store_admin_grant(&auth, &key, &replacement, n)?;
+    }
+    let permit = auth
+        .authorize(ids.operator, replacement.id, n)
+        .map_err(|e| format!("admin migration read grant: {e:?}"))?;
+    match auth.read_directory(&permit, n) {
+        Ok(_) => {}
+        Err(arcum_store::StoreError::Missing) => {
+            record_local_admin_directory(&auth, &key, &replacement, n)?;
+        }
+        Err(e) => return Err(format!("admin migration directory: {e:?}")),
+    }
+    if changed {
+        replace_admin_sessions(sessions_path, &sessions)?;
+    }
+    revoke_admin_grant(&auth, &key, &old, n)?;
+    eprintln!("arcum-zh-host: migrated local Admin directory and read grant");
+    Ok(())
 }
 
 fn policy_for(
@@ -649,6 +909,102 @@ mod tests {
             issuers: &issuers,
         };
         check(&ids, &runtime, &cat, &lab.0);
+    }
+
+    #[test]
+    fn admin_directory_is_provisioned_and_legacy_grant_migrates_once() {
+        with_provisioned_host(|ids, _, _, state| {
+            let admin = read_admin_json(&state.join("admin.json")).unwrap();
+            let route: RackRoute =
+                serde_json::from_value(admin["authority"]["route"].clone()).unwrap();
+            let registry = RouteRegistry::validate_admin_lab(vec![route]).unwrap();
+            let keys = load_keys(state).unwrap();
+            let auth = LocalAdminAuthority::open(
+                &registry,
+                route.scope,
+                Path::new(admin["authority"]["connection"].as_str().unwrap()),
+                keys.admin.verifying_key().to_bytes(),
+            )
+            .unwrap();
+            let n = now();
+            let permit = auth.authorize(ids.operator, ids.admin_grant, n).unwrap();
+            assert_eq!(permit.grant().object, ids.ship);
+            let directory = auth.read_directory(&permit, n).unwrap();
+            assert_eq!(directory.ship, ids.ship);
+            assert!(directory.active);
+            assert!(!directory.provider);
+            assert_eq!(directory.revision, 1);
+
+            // Recreate the legacy grant shape in a separate fresh installation.
+            let legacy_path = state.join("legacy");
+            fs::create_dir(&legacy_path).unwrap();
+            let legacy = provision(
+                &legacy_path,
+                "https://127.0.0.1:39444",
+                "https://127.0.0.1:39445",
+                "127.0.0.1:18792",
+                "127.0.0.1:18793",
+            )
+            .unwrap();
+            let legacy_admin = read_admin_json(&legacy_path.join("admin.json")).unwrap();
+            let legacy_route: RackRoute =
+                serde_json::from_value(legacy_admin["authority"]["route"].clone()).unwrap();
+            let legacy_registry =
+                RouteRegistry::validate_admin_lab(vec![legacy_route]).unwrap();
+            let legacy_keys = load_keys(&legacy_path).unwrap();
+            let legacy_auth = LocalAdminAuthority::open(
+                &legacy_registry,
+                legacy_route.scope,
+                Path::new(legacy_admin["authority"]["connection"].as_str().unwrap()),
+                legacy_keys.admin.verifying_key().to_bytes(),
+            )
+            .unwrap();
+
+            let mut old = legacy_auth.stored_grant(legacy.admin_grant).unwrap().unwrap();
+            old.id = Uuid::new_v4();
+            old.object = legacy.resource;
+            store_admin_grant(&legacy_auth, &legacy_keys.admin, &old, n).unwrap();
+            assert!(matches!(
+                legacy_auth.authorize(legacy.operator, old.id, n).and_then(|p| legacy_auth.read_directory(&p, n)),
+                Err(arcum_store::StoreError::Denied)
+            ));
+            let mut legacy_ids = legacy.clone();
+            legacy_ids.admin_grant = old.id;
+            let sessions_path = legacy_path.join("auth/admin-sessions.json");
+            let mut sessions = read_admin_json(&sessions_path).unwrap();
+            sessions["sessions"][0]["grants"] = serde_json::json!([old.id]);
+            replace_admin_sessions(&sessions_path, &sessions).unwrap();
+
+            let mut inactive = sessions.clone();
+            inactive["sessions"][0]["active"] = serde_json::json!(false);
+            replace_admin_sessions(&sessions_path, &inactive).unwrap();
+            migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
+            assert_eq!(read_admin_json(&sessions_path).unwrap(), inactive);
+            assert!(legacy_auth
+                .stored_grant(migrated_admin_grant_id(old.id))
+                .unwrap()
+                .is_none());
+
+            replace_admin_sessions(&sessions_path, &sessions).unwrap();
+            migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
+            let new_id = migrated_admin_grant_id(old.id);
+            let migrated = legacy_auth.authorize(legacy.operator, new_id, now()).unwrap();
+            assert_eq!(migrated.grant().expires, old.expires);
+            assert_eq!(
+                legacy_auth.read_directory(&migrated, now()).unwrap().ship,
+                legacy.ship
+            );
+            assert!(!legacy_auth.stored_grant(old.id).unwrap().unwrap().active);
+            let after = read_admin_json(&sessions_path).unwrap();
+            assert_eq!(after["sessions"][0]["grants"], serde_json::json!([new_id]));
+            assert_eq!(after["sessions"][0]["hash"], sessions["sessions"][0]["hash"]);
+            migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
+            assert_eq!(read_admin_json(&sessions_path).unwrap(), after);
+
+            revoke_admin_grant(&legacy_auth, &legacy_keys.admin, migrated.grant(), now()).unwrap();
+            migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
+            assert!(legacy_auth.authorize(legacy.operator, new_id, now()).is_err());
+        });
     }
 
     #[test]
