@@ -107,3 +107,29 @@ ERA ARM64 Rust 1.89: ordinary AI tests and strict Clippy passed; the
 actual receipt-bound CPU fixture passed, exit 0 (0.14s). The new slot
 remains unqualified for deployed use. AI work, NOT RELEASE, not
 independently reviewed by a human specialist.
+
+## Receipt-bound management observation
+
+The host-only supervisor now exposes a bounded ProviderLifecycleObservation
+for a future trusted management composition. It distinguishes NotStarted
+from Unconfirmed (a spawn was attempted but admission or query evidence is
+unavailable), Running (observed current receipt-bound task), CleanupPending
+and Stopped (only matching terminal execution receipt and complete cleanup).
+The configured mode and required profile are separate from an actually
+observed profile. Normal live Host OS queries report pending cleanup;
+incomplete cleanup is not treated as a live, healthy provider. An authority
+loss does not become a false stopped status.
+
+The observation exposes neither process IDs, raw command, model path,
+credentials nor output. It always reports inference_ready=false: process
+receipts cannot qualify an inference transport. It remains a host-only
+method and any client or panel read requires a separately authorized
+scope check. No deployed panel or preference was changed.
+
+ERA ARM64 Rust 1.89: four ordinary tests passed, two ignored opt-in
+fixture tests separately executed and passed with the exact local
+llama.cpp and R2D2 artifacts, and strict Clippy passed. The real
+receipt-bound fixtures now verify Stopped, HostManaged evidence and
+no inferred inference readiness. The unready Zero Native fixture reports
+Unconfirmed instead of a false stopped/running or protected status.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.

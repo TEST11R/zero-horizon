@@ -15,9 +15,9 @@ use mini_horizon_v2::{
 };
 use std::sync::{Arc, Mutex};
 use zero_workload::{
-    AdmissionReceipt, CONTRACT_VERSION, EffectClass, OperatingMode, QueryRequest,
-    SecurityRequirement, SpawnRequest, StopRequest, WorkloadError, WorkloadRuntime, WorkloadStatus,
-    ZeroNativeAuthority,
+    AdmissionReceipt, CONTRACT_VERSION, CleanupStatus, EffectClass, ExitState, OperatingMode,
+    QueryRequest, SecurityProfile, SecurityRequirement, SpawnRequest, StopRequest, WorkloadError,
+    WorkloadRuntime, WorkloadStatus, ZeroNativeAuthority,
 };
 
 const START: &str = "provider/start";
@@ -139,6 +139,33 @@ impl<A: ZeroNativeAuthority + Send> Destination for Launch<A> {
     }
 }
 
+/// Host-only lifecycle states. An unavailable receipt is not evidence
+/// that a previously attempted provider has stopped.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderLifecycleState {
+    NotStarted,
+    Unconfirmed,
+    Running,
+    CleanupPending,
+    Stopped,
+}
+
+/// A bounded, non-secret observation for a trusted management composition.
+/// This is not an authorization grant, a model response or liveness proof
+/// for an inference transport. Client exposure needs its own scope check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderLifecycleObservation {
+    pub provider: String,
+    pub configured_mode: OperatingMode,
+    pub required_profile: SecurityRequirement,
+    pub observed_profile: Option<SecurityProfile>,
+    pub state: ProviderLifecycleState,
+    pub exit: Option<ExitState>,
+    pub cleanup: Option<CleanupStatus>,
+    /// A process receipt alone cannot qualify model inference.
+    pub inference_ready: bool,
+}
+
 /// One owner, one configured provider, at most one spawn attempt. Retain
 /// until cleanup is confirmed. There is no raw PID, shell or storage API.
 pub struct Supervisor<A: ZeroNativeAuthority> {
@@ -246,6 +273,71 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
         Ok(())
     }
 
+    /// Management-plane snapshot using the same receipt-bound query as
+    /// host supervision. Preserve uncertainty if the backend loses evidence;
+    /// never conflate a configured slot, process liveness and model readiness.
+    pub fn observe_lifecycle(&self) -> Result<ProviderLifecycleObservation, WorkloadError> {
+        let mut state = self
+            .launch
+            .state
+            .lock()
+            .map_err(|_| WorkloadError::PolicyDenied)?;
+        let request = &self.launch.deployment.request;
+        let mut observation = ProviderLifecycleObservation {
+            provider: request.binding.provider.clone(),
+            configured_mode: request.mode,
+            required_profile: request.required_profile,
+            observed_profile: None,
+            state: if state.attempted {
+                ProviderLifecycleState::Unconfirmed
+            } else {
+                ProviderLifecycleState::NotStarted
+            },
+            exit: None,
+            cleanup: None,
+            inference_ready: false,
+        };
+        let Some(receipt) = state.admission.clone() else {
+            return Ok(observation);
+        };
+        let Ok(status) = state.runtime.query(QueryRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: receipt.mode,
+            binding: receipt.binding.clone(),
+            task_id: receipt.task.task_id,
+            receipt: receipt.fingerprint,
+        }) else {
+            return Ok(observation);
+        };
+        if status.admission.fingerprint != receipt.fingerprint || status.task != receipt.task {
+            return Ok(observation);
+        }
+        observation.observed_profile = Some(status.profile);
+        observation.exit = Some(status.exit);
+        observation.cleanup = Some(status.cleanup);
+        observation.state = match (status.exit, status.cleanup) {
+            // Host OS reports Pending for normal live tasks; Incomplete
+            // instead denotes an unconfirmed closure and is not readiness.
+            (ExitState::Running, CleanupStatus::NotStarted | CleanupStatus::Pending) => {
+                ProviderLifecycleState::Running
+            }
+            (ExitState::Running, _) => ProviderLifecycleState::Unconfirmed,
+            (_, CleanupStatus::Complete)
+                if status.execution.as_ref().is_some_and(|execution| {
+                    execution.admission == receipt.fingerprint
+                        && execution.task == receipt.task
+                        && execution.cleanup == CleanupStatus::Complete
+                        && execution.exit == status.exit
+                }) =>
+            {
+                ProviderLifecycleState::Stopped
+            }
+            (_, CleanupStatus::Complete) => ProviderLifecycleState::Unconfirmed,
+            _ => ProviderLifecycleState::CleanupPending,
+        };
+        Ok(observation)
+    }
+
     /// Host supervision and cleanup remain possible after caller revocation.
     /// Only the internally captured receipt can select a task.
     pub fn status(&self) -> Result<WorkloadStatus, WorkloadError> {
@@ -301,9 +393,7 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
-    use zero_workload::{
-        CleanupStatus, ExitState, FailClosedZeroNative, SecurityProfile, WorkloadBinding,
-    };
+    use zero_workload::{FailClosedZeroNative, WorkloadBinding};
 
     struct Account;
     fn principal() -> Principal {
@@ -618,6 +708,13 @@ mod tests {
             let stopped = supervisor.stop().unwrap();
             assert_eq!(stopped.admission.fingerprint, status.admission.fingerprint);
             assert_eq!(stopped.cleanup, CleanupStatus::Complete);
+            let observation = supervisor.observe_lifecycle().unwrap();
+            assert_eq!(observation.state, ProviderLifecycleState::Stopped);
+            assert_eq!(
+                observation.observed_profile,
+                Some(SecurityProfile::HostManaged)
+            );
+            assert!(!observation.inference_ready);
         }
     }
 
@@ -721,6 +818,60 @@ mod tests {
         let stopped = supervisor.stop().unwrap();
         assert_eq!(stopped.admission.fingerprint, status.admission.fingerprint);
         assert_eq!(stopped.cleanup, CleanupStatus::Complete);
+        let observation = supervisor.observe_lifecycle().unwrap();
+        assert_eq!(observation.state, ProviderLifecycleState::Stopped);
+        assert_eq!(
+            observation.observed_profile,
+            Some(SecurityProfile::HostManaged)
+        );
+        assert!(!observation.inference_ready);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lifecycle_observation_distinguishes_configuration_process_and_terminal_receipt() {
+        let lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::HostOs);
+        let expiry = lab.expires;
+        let mut supervisor = lab.host(0);
+        let before = supervisor.observe_lifecycle().unwrap();
+        assert_eq!(before.provider, "ai.local-llm");
+        assert_eq!(before.state, ProviderLifecycleState::NotStarted);
+        assert_eq!(before.observed_profile, None);
+        assert!(!before.inference_ready);
+        supervisor.start(&session(), [2; 16], expiry).unwrap();
+        let running = supervisor.observe_lifecycle().unwrap();
+        assert_eq!(running.state, ProviderLifecycleState::Running);
+        assert_eq!(running.observed_profile, Some(SecurityProfile::HostManaged));
+        assert_eq!(running.exit, Some(ExitState::Running));
+        assert!(!running.inference_ready);
+        supervisor.stop().unwrap();
+        let stopped = supervisor.observe_lifecycle().unwrap();
+        assert_eq!(stopped.state, ProviderLifecycleState::Stopped);
+        assert_eq!(stopped.cleanup, Some(CleanupStatus::Complete));
+        assert!(!stopped.inference_ready);
+
+        let lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::ZeroNative);
+        let expires = lab.expires;
+        let mut unavailable = Supervisor::protected(
+            lab.port,
+            Arc::new(Account),
+            Arc::new(Policy {
+                deny_at: 0,
+                checks: AtomicUsize::new(0),
+            }),
+            &lab.catalogue,
+            lab.deployment,
+            WorkloadRuntime::zero_native_unready(7),
+        )
+        .unwrap();
+        assert_eq!(
+            unavailable.start(&session(), [2; 16], expires),
+            Err(Denial::Destination)
+        );
+        let status = unavailable.observe_lifecycle().unwrap();
+        assert_eq!(status.state, ProviderLifecycleState::Unconfirmed);
+        assert_eq!(status.observed_profile, None);
+        assert!(!status.inference_ready);
     }
 
     #[cfg(target_os = "linux")]
