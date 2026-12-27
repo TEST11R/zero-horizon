@@ -8,7 +8,7 @@ Implementation b0258b63f5f19c9204f5763a7e74f74129db9dca links the existing Zero 
 
 1. Stage the tenant's ai.local-llm / ai.local-inference or ai.r2d2 / ai.distributed-intelligence slot through Catalogues::stage_intelligence_provider. This supplies no approval or inference readiness.
 2. Build Deployment from the independently verified installation. Pin its catalogue metadata digest and provider ID. Use an empty environment, a bounded deadline, NonIdempotent, ZeroNative and ZeroProtected. Never pass a user-selected executable or arguments from a request. The host and destination must independently validate the actual artifact, app identity, installation, approved resource policy and deployment generation.
-3. Supply Supervisor::protected with the SSDB canonical port, trusted live Identity, independent AmfEffectBoundary and enrolled Zero Workload runtime. The deployment's service and provider IDs must coincide. Publish provider/start as a write in the canonical service manifest. The Guard issuer binds the exact Deployment::grant_payload bytes, verified caller, revision, expiry and one-use nonce. Changing arguments invalidates the grant. A grant for ai.infer cannot start a provider.
+3. Supply Supervisor::protected with the SSDB canonical port, trusted live Identity, independent AmfEffectBoundary, enrolled Zero Workload runtime and a host-provisioned LaunchJournal opened on a dedicated canonical SSDB table. The deployment's service and provider IDs must coincide. Publish provider/start as a write in the canonical service manifest. The Guard issuer binds the exact Deployment::grant_payload bytes, verified caller, revision, expiry and one-use nonce. Changing arguments invalidates the grant. A grant for ai.infer cannot start a provider.
 4. Start with a verified session, nonce and expiry. Only the private destination receives a successful dispatch. It can attempt one spawn. The supervisor retains the admission receipt for host-only status and stop. Stop closes the AMF node before cleanup. Keep the supervisor until cleanup is confirmed. Do not retry an ambiguous launch. No PID, filesystem or shell control is exposed to the caller.
 
 The supervisor does not supply Arcum Auth, Arcum Shield, package verification, protected broker enrollment, task recovery or model inference. Those remain deployment responsibilities. No production daemon or command-line activation was installed. The AI workload and Terminal canonical consumers now share the exact V2 4b79b000835cc84a01c6c8a5a068a22e679b6ccc pin. The optional Terminal host composition is discovery-only; production AI launch still requires a qualified deployment and independent destination authority. No remote model or ANP path was added.
@@ -133,3 +133,60 @@ receipt-bound fixtures now verify Stopped, HostManaged evidence and
 no inferred inference readiness. The unready Zero Native fixture reports
 Unconfirmed instead of a false stopped/running or protected status.
 AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+
+## Restart-safe one-shot launch custody
+
+A process-local attempt flag is not evidence of prior-generation absence.
+The host must provision a dedicated canonical SSDB table with the existing
+AMF storage schema (!text unique key, bytes value). Open it through
+LaunchJournal::open using the independently provisioned connection and
+table, and reuse that exact enrolled storage identity across restarts
+and deployment revisions. No app input selects the table; no production
+schema creation or migration is performed by this integration.
+
+The journal key is tenant/router/provider scoped and intentionally stable
+over changed task attempts, artifact metadata and policy generations.
+Following Guard authorization, an atomic compare-put from absence to the
+exact deployment payload digest precedes spawn. A successful reservation
+is followed by fresh identity, full canonical catalogue digest/revision,
+independent destination-policy and expiry checks. This is not another
+Guard consumption. Admission records retain the exact receipt fingerprint.
+A reservation conflict, storage outage or indeterminate write cannot
+launch a replacement. Even a new valid grant cannot supersede a prior
+unreconciled attempt.
+
+A fresh supervisor reports Unconfirmed when a prior reservation exists
+or journal evidence is unavailable. It does not reconstruct process
+handles from stored identifiers. Current-process terminal observations
+still require the matching execution receipt and completed cleanup.
+No journal clear, automatic retry or cross-restart closure is invented;
+a future trusted, exact-receipt reconciliation workflow must qualify
+replacement. Restoring an older journal or changing enrollment identity
+would invalidate this proof and is not qualified. Production anti-rollback
+and protected Zero authority remain separate release gates.
+
+The dedicated opt-in disposable test uses the actual canonical SSDB CLI,
+a fresh enrolled test database, two independent Rust test processes,
+and an engine stop/restart between phases. The first process records the
+exact receipt of a harmless Host OS workload; the second sees the prior
+record, reports Unconfirmed and refuses a replacement despite a fresh
+valid synthetic Guard grant. The harness cleans its own test database.
+Run as an unprivileged user with qualified SSDB_BIN and SSDB_SHA256:
+
+    sh scripts/test-native-launch-restart.sh
+
+This is not panel acceptance, production inference readiness, or physical
+power-loss/rollback qualification. AI work, NOT RELEASE, not independently
+reviewed by a human specialist.
+
+ERA ARM64, Rust 1.89, locked offline, isolated network: eight ordinary
+tests passed, including concurrent reservation, simulated committed/lost
+reservation reply, fresh-supervisor refusal, changed deployment generation
+and post-reservation policy loss. Strict all-target Clippy and optimized
+release library build passed. Actual canonical SSDB CLI SHA-256
+ce5cd4d24075b15bf8ed31f5d31f8fbb276b654d89f3cbecfeb65867f7ab5174:
+both seed and check process phases passed after engine stop/restart
+(AI-JOURNAL-DISPOSABLE-NATIVE-RESTART-PASS). Exact local llama.cpp and
+R2D2 receipt-bound fixtures also passed again. No live service, enrolment
+or production database was changed.

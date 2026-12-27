@@ -2,6 +2,8 @@
 //! Only lifecycle operations are supported here. A started task is not a
 //! qualified inference endpoint. Do not expose the supervisor as an app API.
 #![forbid(unsafe_code)]
+use amf_contracts::sha256_digest;
+use amf_storage::{KvStore, SsdbKvStore, StoreError};
 use mini_horizon_canonical_runtime::{
     SsdbCanonicalAmfPort,
     gateway::{Call, Denial, Destination, Identity, Node, Principal, Session},
@@ -13,7 +15,10 @@ use mini_horizon_v2::{
     contracts::{CapabilityId, TenantId},
     registry::Catalogues,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use zero_workload::{
     AdmissionReceipt, CONTRACT_VERSION, CleanupStatus, EffectClass, ExitState, OperatingMode,
     QueryRequest, SecurityProfile, SecurityRequirement, SpawnRequest, StopRequest, WorkloadError,
@@ -80,16 +85,78 @@ impl Deployment {
     }
 }
 
+/// A dedicated, pre-enrolled canonical SSDB table for one-shot AI launch
+/// custody. It is host-provisioned, not an RPC field or AMF grant. No API
+/// clears a reservation: prior task closure must be independently reconciled
+/// before a future recovery workflow can authorize replacement.
+pub struct LaunchJournal {
+    store: Arc<dyn KvStore>,
+}
+
+impl LaunchJournal {
+    pub fn open(connection_file: impl AsRef<Path>, table_name: &str) -> Result<Self, StoreError> {
+        Ok(Self {
+            store: Arc::new(SsdbKvStore::open_table(connection_file, table_name)?),
+        })
+    }
+
+    fn key(deployment: &Deployment) -> String {
+        // Deliberately stable across changed artifact, policy generation and
+        // attempt: none of those changes proves the prior process closed.
+        let binding = &deployment.request.binding;
+        let mut scope = b"zh.ai.launch-slot.v1".to_vec();
+        for field in [&binding.tenant, &deployment.router, &binding.provider] {
+            scope.extend_from_slice(&(field.len() as u64).to_be_bytes());
+            scope.extend_from_slice(field.as_bytes());
+        }
+        format!("zh-ai-launch/v1/{}", sha256_digest(&scope))
+    }
+
+    fn reservation(deployment: &Deployment) -> Vec<u8> {
+        let mut record = b"ZHAI01".to_vec();
+        record.extend_from_slice(sha256_digest(&deployment.grant_payload()).as_bytes());
+        record
+    }
+
+    fn reserve(&self, deployment: &Deployment) -> Result<(), StoreError> {
+        self.store
+            .compare_put(&Self::key(deployment), None, &Self::reservation(deployment))
+    }
+
+    fn record_admission(
+        &self,
+        deployment: &Deployment,
+        receipt: &AdmissionReceipt,
+    ) -> Result<(), StoreError> {
+        let key = Self::key(deployment);
+        let reserved = Self::reservation(deployment);
+        let mut admitted = reserved.clone();
+        admitted.extend_from_slice(receipt.fingerprint.as_bytes());
+        self.store.compare_put(&key, Some(&reserved), &admitted)
+    }
+
+    fn has_prior_attempt(&self, deployment: &Deployment) -> Result<bool, StoreError> {
+        // Even an unrecognized or partial record must not become absence.
+        self.store
+            .get(&Self::key(deployment))
+            .map(|value| value.is_some())
+    }
+}
+
 struct State<A: ZeroNativeAuthority> {
     runtime: WorkloadRuntime<A>,
     admission: Option<AdmissionReceipt>,
     attempted: bool,
+    session_pin: Option<[u8; 32]>,
 }
 
 struct Launch<A: ZeroNativeAuthority> {
     state: Mutex<State<A>>,
     deployment: Deployment,
     authority: Arc<dyn AmfEffectBoundary>,
+    journal: Arc<LaunchJournal>,
+    port: Arc<SsdbCanonicalAmfPort>,
+    identity: Arc<dyn Identity>,
 }
 
 impl<A: ZeroNativeAuthority + Send> AmfEffectBoundary for Launch<A> {
@@ -113,6 +180,77 @@ impl<A: ZeroNativeAuthority + Send> AmfEffectBoundary for Launch<A> {
     }
 }
 
+impl<A: ZeroNativeAuthority + Send> Launch<A> {
+    fn revalidate_after_reservation(
+        &self,
+        principal: &Principal,
+        call: &Call<'_>,
+        session_pin: &[u8; 32],
+    ) -> Result<(), Denial> {
+        fn now() -> Result<u64, Denial> {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|duration| duration.as_secs())
+                .filter(|value| *value > 0)
+                .ok_or(Denial::Offline)
+        }
+        let before = now()?;
+        if before >= call.expires
+            || call.expires > principal.expires
+            || call.expires > call.pin.expires_at_unix
+            || self.identity.resolve(session_pin, before).as_ref() != Some(principal)
+        {
+            return Err(Denial::Identity);
+        }
+        let mut snapshot = self
+            .port
+            .load_catalogue_snapshot(
+                &principal.tenant,
+                &principal.router,
+                1,
+                before,
+                before.checked_add(60).ok_or(Denial::Stale)?,
+            )
+            .map_err(Denial::Catalogue)?;
+        snapshot.generation = snapshot.policy_revision;
+        if snapshot.generation != call.pin.generation
+            || snapshot.policy_revision != call.pin.policy_revision
+            || snapshot.digest() != call.pin.digest
+        {
+            return Err(Denial::Stale);
+        }
+        let at = now()?;
+        if at < before || at >= call.expires {
+            return Err(Denial::Stale);
+        }
+        let scope = CanonicalInvocationScope {
+            tenant: principal.tenant.clone(),
+            caller: principal.caller()?,
+            service: call.service.into(),
+            operation: call.operation.into(),
+            argument_digest: sha256_digest(call.payload),
+            expires_at_unix: call.expires,
+            nonce: call.nonce,
+            policy_revision: call.pin.policy_revision,
+        };
+        self.authorize_effect(call.pin, &scope, AmfEffect::Write, at)
+            .map_err(|_| Denial::Destination)?;
+        let after = now()?;
+        if after < at
+            || after >= call.expires
+            || self.identity.resolve(session_pin, after).as_ref() != Some(principal)
+        {
+            return Err(Denial::Identity);
+        }
+        let final_time = now()?;
+        if final_time < after || final_time >= call.expires {
+            return Err(Denial::Stale);
+        }
+        Ok(())
+    }
+}
+
 impl<A: ZeroNativeAuthority + Send> Destination for Launch<A> {
     fn execute(&self, principal: &Principal, call: &Call<'_>) -> Result<Vec<u8>, Denial> {
         let request = &self.deployment.request;
@@ -128,13 +266,32 @@ impl<A: ZeroNativeAuthority + Send> Destination for Launch<A> {
         if state.attempted {
             return Err(Denial::Destination);
         }
-        // Never retry an ambiguous launch or silently fall back to a host process.
+        // CAS the durable reservation before any process effect. An error
+        // (including an indeterminate commit) cannot authorize a retry.
         state.attempted = true;
+        self.journal.reserve(&self.deployment).map_err(|error| {
+            if error == StoreError::Conflict {
+                Denial::Destination
+            } else {
+                Denial::Offline
+            }
+        })?;
+        // Native journal I/O may outlast the earlier proof. Recheck the
+        // same verified identity, full canonical catalogue fence, live
+        // destination policy and expiry immediately before the process effect.
+        // The existing Guard nonce is never consumed a second time.
+        let session_pin = state.session_pin.as_ref().ok_or(Denial::Identity)?;
+        self.revalidate_after_reservation(principal, call, session_pin)?;
         let spawned = state
             .runtime
             .spawn(request.clone())
             .map_err(|_| Denial::Destination)?;
-        state.admission = Some(spawned.admission);
+        state.admission = Some(spawned.admission.clone());
+        // Persist exact receipt identity when available. An ambiguous write
+        // is not a successful start reply; keep in-memory custody for stop.
+        self.journal
+            .record_admission(&self.deployment, &spawned.admission)
+            .map_err(|_| Denial::Offline)?;
         Ok(Vec::new())
     }
 }
@@ -181,13 +338,16 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
         registry: &Catalogues,
         deployment: Deployment,
         runtime: WorkloadRuntime<A>,
+        journal: Arc<LaunchJournal>,
     ) -> Result<Self, Denial> {
         if runtime.mode() != OperatingMode::ZeroNative
             || deployment.request.required_profile != SecurityRequirement::ZeroProtected
         {
             return Err(Denial::Destination);
         }
-        Self::assemble(port, identity, authority, registry, deployment, runtime)
+        Self::assemble(
+            port, identity, authority, registry, deployment, runtime, journal,
+        )
     }
 
     fn assemble(
@@ -197,6 +357,7 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
         registry: &Catalogues,
         deployment: Deployment,
         runtime: WorkloadRuntime<A>,
+        journal: Arc<LaunchJournal>,
     ) -> Result<Self, Denial> {
         let request = &deployment.request;
         request.validate().map_err(|_| Denial::Destination)?;
@@ -227,9 +388,13 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
                 runtime,
                 admission: None,
                 attempted: false,
+                session_pin: None,
             }),
             deployment,
             authority,
+            journal,
+            port: port.clone(),
+            identity: identity.clone(),
         });
         let node = Node::new(
             port,
@@ -259,7 +424,13 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
         }) {
             return Err(Denial::Stale);
         }
-        self.node.dispatch(
+        // Retain the session pin only for this synchronous trusted call.
+        // It never enters the durable record or observation.
+        {
+            let mut state = self.launch.state.lock().map_err(|_| Denial::Offline)?;
+            state.session_pin = Some(*session.pin);
+        }
+        let result = self.node.dispatch(
             session,
             &Call {
                 pin: &observed.pin,
@@ -269,8 +440,13 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
                 nonce,
                 expires,
             },
-        )?;
-        Ok(())
+        );
+        self.launch
+            .state
+            .lock()
+            .map_err(|_| Denial::Offline)?
+            .session_pin = None;
+        result.map(|_| ())
     }
 
     /// Management-plane snapshot using the same receipt-bound query as
@@ -288,7 +464,13 @@ impl<A: ZeroNativeAuthority + Send + 'static> Supervisor<A> {
             configured_mode: request.mode,
             required_profile: request.required_profile,
             observed_profile: None,
-            state: if state.attempted {
+            state: if state.attempted
+                || !matches!(
+                    self.launch
+                        .journal
+                        .has_prior_attempt(&self.launch.deployment),
+                    Ok(false)
+                ) {
                 ProviderLifecycleState::Unconfirmed
             } else {
                 ProviderLifecycleState::NotStarted
@@ -447,6 +629,7 @@ mod tests {
         deployment: Deployment,
         port: Arc<SsdbCanonicalAmfPort>,
         expires: u64,
+        journal: Arc<LaunchJournal>,
     }
     impl Lab {
         fn new(slot: IntelligenceProvider, mode: OperatingMode) -> Self {
@@ -556,6 +739,9 @@ mod tests {
                 deployment,
                 port: Arc::new(SsdbCanonicalAmfPort::from_parts(guard, services, records)),
                 expires,
+                journal: Arc::new(LaunchJournal {
+                    store: Arc::new(MemoryKvStore::default()),
+                }),
             }
         }
         fn host(self, deny_at: usize) -> Supervisor<FailClosedZeroNative> {
@@ -569,6 +755,7 @@ mod tests {
                 &self.catalogue,
                 self.deployment,
                 WorkloadRuntime::host_os(7),
+                self.journal,
             )
             .unwrap()
         }
@@ -593,6 +780,7 @@ mod tests {
                 &lab.catalogue,
                 lab.deployment,
                 runtime,
+                lab.journal,
             );
             if mode == OperatingMode::HostOs {
                 assert!(matches!(supervisor, Err(Denial::Destination)));
@@ -612,7 +800,15 @@ mod tests {
 
     #[test]
     fn substitution_and_effect_denials_never_spawn() {
-        for scenario in ["args", "digest", "missing", "before", "after", "identity"] {
+        for scenario in [
+            "args",
+            "digest",
+            "missing",
+            "before",
+            "after",
+            "post-reservation",
+            "identity",
+        ] {
             let mut lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::HostOs);
             let expires = lab.expires;
             if scenario == "args" {
@@ -624,6 +820,7 @@ mod tests {
             let mut supervisor = lab.host(match scenario {
                 "before" => 1,
                 "after" => 2,
+                "post-reservation" => 3,
                 _ => 0,
             });
             let mut s = session();
@@ -645,6 +842,7 @@ mod tests {
                     "identity" => Denial::Identity,
                     "digest" => Denial::Stale,
                     "before" | "after" => Denial::Adapter(AmfAdapterError::EffectDenied),
+                    "post-reservation" => Denial::Destination,
                     _ => Denial::Adapter(AmfAdapterError::GuardDenied),
                 })
             );
@@ -862,6 +1060,7 @@ mod tests {
             &lab.catalogue,
             lab.deployment,
             WorkloadRuntime::zero_native_unready(7),
+            lab.journal,
         )
         .unwrap();
         assert_eq!(
@@ -872,6 +1071,198 @@ mod tests {
         assert_eq!(status.state, ProviderLifecycleState::Unconfirmed);
         assert_eq!(status.observed_profile, None);
         assert!(!status.inference_ready);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_retains_uncertainty_and_refuses_replacement() {
+        let lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::HostOs);
+        let expiry = lab.expires;
+        let journal = lab.journal.clone();
+        let key = LaunchJournal::key(&lab.deployment);
+        let mut first = lab.host(0);
+        first.start(&session(), [2; 16], expiry).unwrap();
+        let receipt = first.status().unwrap().admission;
+        let stored = journal.store.get(&key).unwrap().unwrap();
+        assert_eq!(&stored[stored.len() - 32..], receipt.fingerprint.as_bytes());
+        // Losing the supervisor loses the observation, even if Drop happens
+        // to terminate its harmless process. It does not prove closure.
+        drop(first);
+        let mut lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::HostOs);
+        lab.journal = journal.clone();
+        let expiry = lab.expires;
+        let mut replacement = lab.host(0);
+        assert_eq!(
+            replacement.observe_lifecycle().unwrap().state,
+            ProviderLifecycleState::Unconfirmed
+        );
+        // This is a new canonical Guard with a valid fresh grant, not a replay.
+        assert_eq!(
+            replacement.start(&session(), [2; 16], expiry),
+            Err(Denial::Destination)
+        );
+        assert!(matches!(
+            replacement.status(),
+            Err(WorkloadError::UnknownTask)
+        ));
+        assert_eq!(journal.store.get(&key).unwrap(), Some(stored));
+        assert!(!replacement.observe_lifecycle().unwrap().inference_ready);
+    }
+
+    #[test]
+    fn reservation_is_stable_and_atomic_across_deployment_generations() {
+        let mut lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::ZeroNative);
+        let key = LaunchJournal::key(&lab.deployment);
+        let old = LaunchJournal::reservation(&lab.deployment);
+        lab.journal.reserve(&lab.deployment).unwrap();
+        lab.deployment.request.binding.policy_generation += 1;
+        lab.deployment.request.binding.task_attempt += 1;
+        lab.deployment.metadata_digest = "b".repeat(64);
+        assert_eq!(LaunchJournal::key(&lab.deployment), key);
+        assert_ne!(LaunchJournal::reservation(&lab.deployment), old);
+        assert_eq!(
+            lab.journal.reserve(&lab.deployment),
+            Err(StoreError::Conflict)
+        );
+        assert_eq!(lab.journal.store.get(&key).unwrap(), Some(old));
+        let other = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::ZeroNative);
+        assert!(!lab.journal.has_prior_attempt(&other.deployment).unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ambiguous_reservation_reply_cannot_spawn_or_be_retried() {
+        struct LostReply(Arc<MemoryKvStore>);
+        impl KvStore for LostReply {
+            fn get(&self, _: &str) -> Result<Option<Vec<u8>>, StoreError> {
+                Err(StoreError::Indeterminate)
+            }
+            fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+                self.0.scan_prefix(prefix)
+            }
+            fn apply(&self, changes: &[amf_storage::Mutation<'_>]) -> Result<(), StoreError> {
+                self.0.apply(changes)?;
+                Err(StoreError::Indeterminate)
+            }
+        }
+        let committed = Arc::new(MemoryKvStore::default());
+        let mut lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::HostOs);
+        let key = LaunchJournal::key(&lab.deployment);
+        let reservation = LaunchJournal::reservation(&lab.deployment);
+        let expiry = lab.expires;
+        lab.journal = Arc::new(LaunchJournal {
+            store: Arc::new(LostReply(committed.clone())),
+        });
+        let mut first = lab.host(0);
+        assert_eq!(
+            first.observe_lifecycle().unwrap().state,
+            ProviderLifecycleState::Unconfirmed
+        );
+        assert_eq!(
+            first.start(&session(), [2; 16], expiry),
+            Err(Denial::Offline)
+        );
+        assert!(matches!(first.status(), Err(WorkloadError::UnknownTask)));
+        assert_eq!(committed.get(&key).unwrap(), Some(reservation.clone()));
+        drop(first);
+        let mut lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::HostOs);
+        lab.journal = Arc::new(LaunchJournal {
+            store: committed.clone(),
+        });
+        let expiry = lab.expires;
+        let mut restarted = lab.host(0);
+        assert_eq!(
+            restarted.observe_lifecycle().unwrap().state,
+            ProviderLifecycleState::Unconfirmed
+        );
+        assert_eq!(
+            restarted.start(&session(), [2; 16], expiry),
+            Err(Denial::Destination)
+        );
+        assert!(matches!(
+            restarted.status(),
+            Err(WorkloadError::UnknownTask)
+        ));
+        assert_eq!(committed.get(&key).unwrap(), Some(reservation));
+    }
+
+    #[test]
+    fn only_one_concurrent_reservation_can_win() {
+        let lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::ZeroNative);
+        let results = std::thread::scope(|scope| {
+            let first = scope.spawn(|| lab.journal.reserve(&lab.deployment));
+            let second = scope.spawn(|| lab.journal.reserve(&lab.deployment));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == Err(StoreError::Conflict))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a fresh disposable canonical SSDB table; run in two processes across engine restart"]
+    fn native_ai_launch_journal_restart() {
+        let root = std::path::PathBuf::from(std::env::var_os("AI_JOURNAL_LAB_ROOT").unwrap())
+            .canonicalize()
+            .unwrap();
+        let connection =
+            std::path::PathBuf::from(std::env::var_os("AI_JOURNAL_LAB_CONNECTION").unwrap())
+                .canonicalize()
+                .unwrap();
+        assert!(connection.starts_with(root.join("db")));
+        assert_eq!(
+            std::fs::read_to_string(root.join("fixture-marker"))
+                .unwrap()
+                .trim(),
+            "AI_JOURNAL_DISPOSABLE_V1"
+        );
+        let mut lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::HostOs);
+        lab.journal = Arc::new(LaunchJournal::open(connection, "ai-journal-lab").unwrap());
+        let journal = lab.journal.clone();
+        let key = LaunchJournal::key(&lab.deployment);
+        let expiry = lab.expires;
+        let mut supervisor = lab.host(0);
+        match std::env::var("AI_JOURNAL_LAB_PHASE").unwrap().as_str() {
+            "seed" => {
+                assert_eq!(
+                    supervisor.observe_lifecycle().unwrap().state,
+                    ProviderLifecycleState::NotStarted
+                );
+                supervisor.start(&session(), [2; 16], expiry).unwrap();
+                let admission = supervisor.status().unwrap().admission;
+                let record = journal.store.get(&key).unwrap().unwrap();
+                assert_eq!(
+                    &record[record.len() - 32..],
+                    admission.fingerprint.as_bytes()
+                );
+                // Store a synthetic comparison fixture outside the database.
+                std::fs::write(root.join("expected-receipt"), record).unwrap();
+            }
+            "check" => {
+                let expected = std::fs::read(root.join("expected-receipt")).unwrap();
+                assert_eq!(journal.store.get(&key).unwrap(), Some(expected.clone()));
+                assert_eq!(
+                    supervisor.observe_lifecycle().unwrap().state,
+                    ProviderLifecycleState::Unconfirmed
+                );
+                assert_eq!(
+                    supervisor.start(&session(), [2; 16], expiry),
+                    Err(Denial::Destination)
+                );
+                assert!(matches!(
+                    supervisor.status(),
+                    Err(WorkloadError::UnknownTask)
+                ));
+                assert_eq!(journal.store.get(&key).unwrap(), Some(expected));
+            }
+            _ => panic!("invalid disposable phase"),
+        }
     }
 
     #[cfg(target_os = "linux")]

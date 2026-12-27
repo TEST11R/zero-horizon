@@ -12,11 +12,13 @@ mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4
 mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4b79b000835cc84a01c6c8a5a068a22e679b6ccc" }
 zero-workload = { path = "../../components/zero-workload" }
 
+amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
+
+amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
+
 [dev-dependencies]
 mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4b79b000835cc84a01c6c8a5a068a22e679b6ccc" }
 amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
-amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
-amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
 
 [lints.rust]
 unsafe_code = "forbid"
