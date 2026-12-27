@@ -139,3 +139,49 @@ authenticated Terminal dispatch against the canonical in-memory fixture,
 including wrong Ship/pilot, revocation, expiry and replay refusal. It
 is not a production destination grant. All of these tests ran in private
 network namespaces with no exposed new ports.
+
+### Checked binary staging and normal TLS launcher acceptance
+
+`scripts/stage-terminal-host.py` is a non-privileged build and staging
+utility, not an installer or release signer. It requires an explicit
+`--mode default|amf`, a clean exact source checkout, a separate target
+directory with a recorded variant marker, and a new staging prefix.
+The AMF mode selects `integrations/amf-upstream/host/Cargo.toml` and the
+exact `zero-horizon-amf-terminal-host` Cargo package. The default mode
+selects the existing Terminal workspace and `arcum-zh-host` package.
+A Cargo executable event identifies the selected artifact; the staged
+binary and original launcher/proxy scripts are hashed into a build receipt.
+Cross-variant target reuse and optimized Python are refused. The receipt
+explicitly carries release_signed=false and activation_authorized=false.
+
+Example, only in a disposable development workspace with the pinned
+dependency graph available (never point the stage at a live prefix):
+
+```sh
+python3 integrations/amf-upstream/host/scripts/stage-terminal-host.py \
+    --source "$CLEAN_SOURCE" --mode amf --target "$AMF_TARGET" \
+    --stage "$NEW_STAGE"
+```
+
+On ERA the AMF selection built/staged the same independently verified ARM64
+host SHA a2ea03661bfee46639512133ce9f3ecc0dfae7d149b1cf7a5f64887f0f3c004c,
+from exact source 79d572a208c1a4afa77e2c9ca0cb8b18a86a550e, tree
+1a717cb8bc098023f19776eede40e834d08b5a3c. The staged manifest SHA
+5adbd1edd4c6b0cd65d04d990e44276e0a5a6bfb8f7b9ee908c5f189ed7fd735,
+lock SHA 0b37ea346229540746be9bf02800902fd29b26bf8de7f05291792a71c4545e2e,
+and original launcher/proxy identities were recorded. The current
+`native_host_ssdb.py` test accepts AMF_STAGED_PREFIX to select that
+receipt-verified binary and the existing untouched normal
+`zero-horizon-terminal-v4` + TLS proxy launchers. The same native restart
+acceptance passed over real HTTPS 39444 inside a private network namespace,
+using only a synthetic test certificate and test account. Native seed/check
+passed (2.75s/1.28s), exact catalogue digest survived, wrong token/Ship/router
+and unqualified destination refused. Marker:
+STAGED-NORMAL-LAUNCHER-HTTPS-PASS.
+
+This closes staged manifest selection and the normal launcher execution
+proof for the AMF mode. The default full installer still selects the
+standard host; an explicitly authorized AMF enrollment/configuration and
+trusted installation signature/rollback gate are required before changing
+that live selection. No default installer, production service, live
+panel or owner key was changed, and the HTTPS test was not a real browser.

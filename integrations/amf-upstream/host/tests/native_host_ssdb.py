@@ -11,6 +11,8 @@ import os
 import re
 from pathlib import Path
 import shutil
+import signal
+import ssl
 import subprocess
 import tempfile
 import time
@@ -33,19 +35,29 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, timeout=90, **kwargs)
 
 
-def stop_child(child):
-    if child is None or child.poll() is not None:
+def stop_child(child, group=False):
+    if child is None:
         return
-    child.terminate()
+    if group:
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    elif child.poll() is None:
+        child.terminate()
     try:
         child.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        child.kill()
+        if group:
+            os.killpg(child.pid, signal.SIGKILL)
+        else:
+            child.kill()
         child.wait(timeout=5)
 
 
-def rpc(method, token, params=None):
-    conn = http.client.HTTPConnection("127.0.0.1", 18792, timeout=10)
+def rpc(method, token, params=None, tls=None):
+    conn = (http.client.HTTPSConnection("127.0.0.1", 39444, timeout=10, context=tls)
+            if tls is not None else http.client.HTTPConnection("127.0.0.1", 18792, timeout=10))
     try:
         conn.request("POST", "/v4/mcp", json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": method, "params": params or {},
@@ -114,6 +126,35 @@ def check(root):
                   ZH_AMF_CONNECTION_FILE=str(connection),
                   ZH_AMF_SHIP=str(uuid.UUID(int=0)))
     config.pop("ZH_T4_RUNTIME_PUBLIC_KEY_HEX", None)
+    launcher = host
+    tls = None
+    if "AMF_STAGED_PREFIX" in os.environ:
+        source = Path(os.environ["AMF_STAGED_PREFIX"]).resolve(strict=True)
+        receipt = json.loads((source / "build-receipt.json").read_text())
+        assert receipt["mode"] == "amf"
+        assert receipt["manifest"] == "integrations/amf-upstream/host/Cargo.toml"
+        assert receipt["release_signed"] is False and receipt["activation_authorized"] is False
+        assert receipt["binary_sha256"] == os.environ["AMF_HOST_SHA256"]
+        prefix = root / "prefix"
+        (prefix / "bin").mkdir(parents=True)
+        shutil.copyfile(host, prefix / "bin/arcum-zh-host")
+        (prefix / "bin/arcum-zh-host").chmod(0o700)
+        for name in ("zero-horizon-terminal-v4", "zero-horizon-tls-proxy"):
+            src = source / "bin" / name
+            dst = prefix / "bin" / name
+            shutil.copyfile(src, dst)
+            dst.chmod(0o700)
+            assert hashlib.sha256(dst.read_bytes()).hexdigest() == receipt["launcher_sha256"][name]
+        cert, key = root / "cert.pem", root / "key.pem"
+        run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+             "-keyout", key, "-out", cert, "-days", "1"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        config.update(ZH_PREFIX=str(prefix), ZH_DATA_DIR=str(root / "data"),
+                      ZH_RUN_DIR=str(root / "run"), ZH_PANEL_CERT=str(cert),
+                      ZH_PANEL_KEY=str(key), ZH_T4_HOST="127.0.0.1")
+        launcher = prefix / "bin/zero-horizon-terminal-v4"
+        tls = ssl.create_default_context(cafile=str(cert))
 
     def check_preflight():
         result = run([host, "--check-amf"], env=config, capture_output=True, text=True)
@@ -125,7 +166,7 @@ def check(root):
     def start_host():
         host_log = root / "host.log"
         with host_log.open("wb") as log:
-            proc = subprocess.Popen([host], env=config, stdout=log, stderr=log)
+            proc = subprocess.Popen([launcher], env=config, stdout=log, stderr=log, start_new_session=True)
         for _ in range(600):
             if proc.poll() is not None:
                 lines = host_log.read_text(errors="replace").splitlines()
@@ -133,7 +174,8 @@ def check(root):
                         if line.startswith(("arcum-zh-host", "native bridge", "native admin", "thread '"))]
                 raise RuntimeError("optional host exited: " + "; ".join(safe[-12:]))
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", 18792, timeout=2)
+                conn = (http.client.HTTPSConnection("127.0.0.1", 39444, timeout=2, context=tls)
+                        if tls is not None else http.client.HTTPConnection("127.0.0.1", 18792, timeout=2))
                 conn.request("GET", "/health")
                 ready = conn.getresponse().status == 200
                 conn.close()
@@ -142,19 +184,19 @@ def check(root):
             except OSError:
                 pass
             time.sleep(0.1)
-        stop_child(proc)
+        stop_child(proc, group=True)
         raise TimeoutError("optional host startup")
 
     def observe():
         token = (state / "user.token").read_text().strip()
-        assert rpc("amf/status", "00" * 32)[0] == 401
-        status, reply = rpc("amf/status", token)
+        assert rpc("amf/status", "00" * 32, tls=tls)[0] == 401
+        status, reply = rpc("amf/status", token, tls=tls)
         assert status == 200 and reply["result"]["revision"] == 7
         assert reply["result"]["anp_ready"] is False
         digest = reply["result"]["digest"]
         request = dict(service="inventory", operation="tools/call:lookup", payload=[123,125],
                        revision=7, digest=digest, nonce=[23]*16, expires=int(time.time())+10)
-        status, reply = rpc("amf/call", token, request)
+        status, reply = rpc("amf/call", token, request, tls=tls)
         assert status in (401,403) or (status == 200 and "error" in reply)
         return digest
 
@@ -168,7 +210,7 @@ def check(root):
         config["ZH_AMF_SHIP"] = json.loads((state / "ids.json").read_text())["ship"]
         terminal = start_host()
         digest = observe()
-        stop_child(terminal)
+        stop_child(terminal, group=True)
         terminal = None
         stop_engine(engine)
         engine = None
@@ -178,8 +220,10 @@ def check(root):
         terminal = start_host()
         assert observe() == digest
         print("REAL-TERMINAL-AMF-NATIVE-SSDB-RESTART-PASS: scoped discovery, invalid token, wrong router/Ship and closed destination")
+        if tls is not None:
+            print("STAGED-NORMAL-LAUNCHER-HTTPS-PASS")
     finally:
-        stop_child(terminal)
+        stop_child(terminal, group=True)
         if engine is not None:
             if engine.poll() is None:
                 try:
