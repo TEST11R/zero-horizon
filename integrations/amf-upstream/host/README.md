@@ -91,3 +91,51 @@ authenticated discovery, wrong Ship/pilot, revocation, expiry and replay
 checks. The optimized optional host SHA-256 is
 79e9675e3b01ccd3328928a6371c5fd9c5efe53fbbc3ced610bf2e28424b2164.
 The tests used disposable x86-64 Linux, not ERA or live canonical SSDB.
+
+### Actual ARM64 Terminal + native canonical SSDB on ERA
+
+All four Zero composition manifests and locked dependencies now pin
+Mini Horizon V2 4b79b000835cc84a01c6c8a5a068a22e679b6ccc. The
+ARM64 optimized optional host built from this pin, SHA-256
+a2ea03661bfee46639512133ce9f3ecc0dfae7d149b1cf7a5f64887f0f3c004c.
+The two binary startup refusal tests, three consumer tests and three AI
+workload tests passed; consumer and AI strict Clippy passed on Rust 1.89.
+Previous optional host strict Clippy evidence remains as noted above.
+
+The additional `tests/native_host_ssdb.py` fixture runs the real optional
+host against an actual freshly enrolled canonical native SSDB table. The
+runner requires a dedicated network namespace with loopback enabled,
+non-root uid, trusted private parent directory chain, exact V2 source
+and explicit SHA-verified executable identities. It creates only temporary
+synthetic state, no live database or host runtime socket. Supply:
+
+- AMF_V2_SOURCE (verified clean source of 4b79b000)
+- AMF_HOST_BIN and AMF_HOST_SHA256 (release host just built)
+- SSDB_BIN and SSDB_SHA256 (qualified disposable test engine)
+- AMF_OUTER_NETNS (namespace identity before entering the isolated one)
+- AMF_PRIVATE_TEST_PARENT (root or test-user-owned full private directory
+  chain, not /tmp or /var/tmp)
+
+In the actual ERA ARM64 run, default /var/tmp was correctly refused by the
+native Bridge's private configuration ancestor validation. Moving the
+*new disposable fixture* into a trusted mode-0700 parent under
+/var/lib/sentinelx resolved this without weakening validation. The actual
+native configured host and both listeners then started. The positive
+authenticated HTTP AMF status call returned canonical revision 7 and a
+scoped catalogue digest. Wrong token, wrong router and wrong Ship were
+refused; unqualified destination calls stayed closed. After stopping both
+the host and the enrolled SSDB engine, the independent native check and
+reopened actual host returned the same catalogue digest. Both seed/check
+native phases passed (4.37s and 1.23s).
+
+Observed acceptance marker: REAL-TERMINAL-AMF-NATIVE-SSDB-RESTART-PASS.
+No new external listener, live panel, live data, real browser login,
+cross-host ANP, destination authorization or inference was qualified by
+this test. AI work, NOT RELEASE, not independently reviewed by a human
+specialist.
+
+The rebuilt ARM64 HTTP lab using the same V2 pin separately passed
+authenticated Terminal dispatch against the canonical in-memory fixture,
+including wrong Ship/pilot, revocation, expiry and replay refusal. It
+is not a production destination grant. All of these tests ran in private
+network namespaces with no exposed new ports.

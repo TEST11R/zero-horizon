@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 zero-horizon-amf-upstream = { path = ".." }
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "e1fb3b8fb0ec48342abbadc169d40684e11c8732" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4b79b000835cc84a01c6c8a5a068a22e679b6ccc" }
 arcum-control = { path = "../../../apps/arcum-terminal-v4/crates/arcum-control" }
 arcum-domain = { path = "../../../apps/arcum-terminal-v4/crates/arcum-domain" }
 arcum-store = { path = "../../../apps/arcum-terminal-v4/crates/arcum-store" }
