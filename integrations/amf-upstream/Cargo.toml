@@ -1,0 +1,23 @@
+[package]
+name = "zero-horizon-amf-upstream"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace]
+
+[dependencies]
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "3874c91da70006b5d0b74a404f74b95457330626" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "3874c91da70006b5d0b74a404f74b95457330626" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "3874c91da70006b5d0b74a404f74b95457330626" }
+amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
+amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
+amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
