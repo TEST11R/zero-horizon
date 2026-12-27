@@ -2706,6 +2706,8 @@ pre{background:#070b12;border:1px solid var(--line);border-radius:8px;padding:12
     <a data-v="modules"><i>&#9881;</i>Work Modules &amp; Tasks</a>
     <a data-v="executors"><i>&#9654;</i>Executors</a>
     <a data-v="providers"><i>&#9670;</i>Provider Registry</a>
+    <a data-v="fabric"><i>⇄</i>Mini Horizon (AMF + ANP)</a>
+    <a data-v="ai"><i>◇</i>AI Runtime</a>
     <a data-v="mcp"><i>&#8644;</i>Native MCP Server</a>
     <div class="grp">Zero OS / Host Substrate</div>
     <a data-v="zero-os"><i>&#9671;</i>Zero OS Status &amp; Settings</a>
@@ -2886,12 +2888,40 @@ zero-horizon mode zero-os</pre>
       <div class="card"><div class="row" style="justify-content:space-between"><h3>Runtime Logs</h3><button id="logs-refresh">Reload logs</button></div><div class="role">journalctl -u zero-horizon.service (last 60 lines)</div><pre id="logs"></pre></div>
     </section>
   </div>
+    <section class="view" id="v-fabric">
+      <div class="card"><h3>Mini Horizon V2 · AMF Guard <span class="tag">Fail-closed</span></h3>
+        <p>Catalogue revision, digest, registered endpoints and active route are unverified.</p>
+        <p>Node AMF ↔ peer AMF. Arcum Horizon coordinates federation as master AMF.</p>
+        <p>ANP_READY=false · Transport closed pending qualification.</p></div>
+      <form class="card" id="intent-fabric"><h3>Requested network settings</h3>
+        <label><input type="checkbox" name="endpoint"> Enable local AMF endpoint</label>
+        <p><label>Arcum Horizon master hostname <input name="master" placeholder="Optional"></label></p>
+        <label><input type="checkbox" name="anp"> Request ANP when qualified</label>
+        <p><label>Network profile <select name="profile"><option value="local">Local Standalone</option><option value="peer">Node peers</option><option value="federated">Arcum Horizon Federated</option></select></label></p>
+        <button disabled>Save network preferences</button> <output aria-live="polite"></output>
+      </form>
+    </section>
+    <section class="view" id="v-ai">
+      <div class="card"><h3>zero-ai · local-llm / llama.cpp</h3>
+        <p>Service, loaded model and effective limits unverified. R2D2 is not wired to this panel. Active build and governance binding unverified.</p>
+        <p>Tools require Mini Horizon V2 AMF Guard and destination approval. No direct SSDB or root access.</p></div>
+      <form class="card" id="intent-ai"><h3>Requested inference settings</h3>
+        <label>Model filename <input name="model" placeholder="model.gguf"></label>
+        <p><label>Context tokens <input type="number" name="context" required min="512" max="131072"></label>
+        <label>Threads <input type="number" name="threads" required min="1" max="256"></label></p>
+        <label>Target <select name="target"><option value="local">Local Zero Workload</option><option value="remote">Arcum Horizon Remote Workers</option></select></label>
+        <h3>R2D2 · Optional intelligence provider</h3>
+        <label><input name="r2d2" type="checkbox"> Enable R2D2</label>
+        <label>Mode <select name="mode"><option value="embedded">Embedded</option><option value="standalone">Standalone</option></select></label>
+        <p><button disabled>Save AI preferences</button> <output aria-live="polite"></output></p>
+      </form>
+    </section>
 </main>
 </div>
 <script>
 (function(){
 "use strict";
-var VIEWS={overview:"Overview","zero-os":"Zero OS Status & Settings",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks","executors":"Workload Executors & Worker Groups",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
+var VIEWS={fabric:"Mini Horizon (AMF + ANP)",ai:"AI Runtime",overview:"Overview","zero-os":"Zero OS Status & Settings",apps:"Applications & Catalogue",actions:"Action Registry",modules:"Work Modules & Tasks","executors":"Workload Executors & Worker Groups",providers:"Provider Registry",mcp:"Native MCP Server","local-pair":"Local Master / Non-Master Pairing",arcum:"Arcum Horizon",backups:"Local Backups & Single-Slice Restore",system:"System & Access"};
 var current="overview";
 var cache={};
 function $(id){return document.getElementById(id);}
@@ -3126,7 +3156,31 @@ function renderSystem(st,lg){var a=st.access||{};
  $("acc-info").innerHTML=dl([["Panel bind",a.panel_bind],["Protocol",a.protocol],["Token file",a.token_file],["Active sessions",a.active_sessions],["Session TTL (hours)",a.session_ttl_hours],["Auth",a.auth_note],["Note",a.external_access_note]]);
  $("logs").textContent=(lg&&lg.logs)||"(no logs)";}
 
+async function runtimePreferences(area,save){
+ const form=$("intent-"+area), out=form.querySelector("output"), btn=form.querySelector("button");
+ const fields=Array.from(form.querySelectorAll("input,select"));
+ const path="/api/runtime-intent/"+area;
+ btn.disabled=true;
+ out.textContent=save?"Saving…":"Loading…";
+ const options={credentials:"same-origin",cache:"no-store"};
+ if(save){
+  const data={};
+  fields.forEach(f=>data[f.name]=f.type==="checkbox"?f.checked:f.type==="number"?f.valueAsNumber:f.value);
+  Object.assign(options,{method:"POST",headers:{"Content-Type":"application/json","X-ZH-Intent":"1"},body:JSON.stringify(data)});
+ }
+ fields.forEach(f=>f.disabled=true);
+ try{
+  const response=await fetch(path,options), body=await response.json();
+  if(!response.ok)throw Error(body.error||"Settings unavailable");
+  fields.forEach(f=>{if(f.type==="checkbox")f.checked=body.intent[f.name];else f.value=body.intent[f.name];});
+  out.textContent=(save?"Saved. ":"")+"Preferences only. No runtime changes.";
+  btn.disabled=false;
+ }catch(e){out.textContent=e.message;btn.disabled=!save;}
+ finally{fields.forEach(f=>f.disabled=false);}
+}
+["fabric","ai"].forEach(area=>$("intent-"+area).onsubmit=e=>{e.preventDefault();runtimePreferences(area,true);});
 function loadView(v){showErr("");
+ if(v==="fabric"||v==="ai")return runtimePreferences(v,false);
  if(v==="overview")return api("/api/overview").then(function(r){renderOverview(r.body);});
  if(v==="zero-os")return api("/api/status").then(function(r){renderZeroOs(r.body.runtime||{});});
  if(v==="apps")return Promise.all([api("/api/apps"),api("/api/catalogue"),api("/api/status")]).then(function(r){setMode(r[2].body.runtime||{});renderApps(r[0].body,r[1].body,r[2].body);});
@@ -3275,6 +3329,52 @@ show((location.hash||"").replace("#",""));
 })();
 </script></body></html>"""
 
+
+RUNTIME_DEFAULTS = {
+    "fabric": {"endpoint": False, "master": "", "anp": False, "profile": "local"},
+    "ai": {"model": "", "context": 4096, "threads": 4, "target": "local",
+           "r2d2": False, "mode": "embedded"},
+}
+RUNTIME_LOCK = threading.Lock()
+
+
+def validate_runtime(area, settings):
+    defaults = RUNTIME_DEFAULTS[area]
+    if (type(settings) is not dict or settings.keys() != defaults.keys()
+            or any(type(settings[k]) is not type(v) for k, v in defaults.items())):
+        raise ValueError("Unexpected settings fields or types")
+    if area == "fabric":
+        master = settings["master"]
+        if master and (len(master) > 253 or any(
+                not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                for label in master.split("."))):
+            raise ValueError("Use a master hostname without credentials, port or path")
+        if settings["profile"] not in ("local", "peer", "federated"):
+            raise ValueError("Invalid network profile")
+    else:
+        if settings["target"] not in ("local", "remote") or settings["mode"] not in ("embedded", "standalone"):
+            raise ValueError("Invalid execution target or provider mode")
+        if not 1 <= settings["threads"] <= 256 or not 512 <= settings["context"] <= 131072:
+            raise ValueError("Threads must be 1–256 and context 512–131072")
+        if settings["model"] and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,155}\.gguf", settings["model"]):
+            raise ValueError("Use a GGUF filename without a directory")
+    return settings
+
+
+def runtime_settings(directory, area, update=None):
+    # No URLs, credentials, executable paths or provider commands.
+    path = os.path.join(directory, "runtime-" + area + "-intent-v1.json")
+    with RUNTIME_LOCK:
+        if update is not None:
+            write_private_json(path, validate_runtime(area, update))
+            return update
+        try:
+            with open(path, encoding="utf-8") as source:
+                return validate_runtime(area, json.load(source))
+        except FileNotFoundError:
+            return RUNTIME_DEFAULTS[area]
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ZeroHorizonPanel/2.0"
     sys_version = ""
@@ -3353,6 +3453,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def _runtime_intent(self, path, update=None):
+        area = path.rsplit("/", 1)[-1]
+        if area not in RUNTIME_DEFAULTS:
+            return self._send(404, {"error": "Unknown settings area"})
+        if update is not None and (self.headers.get_content_type() != "application/json"
+                                   or self.headers.get("X-ZH-Intent") != "1"):
+            return self._send(403, {"error": "Panel JSON request required"})
+        try:
+            settings = runtime_settings(self.panel.data_dir, area, update)
+        except ValueError as error:
+            if update is not None:
+                return self._send(400, {"error": str(error)})
+            return self._send(500, {"error": "Invalid saved settings"})
+        except OSError:
+            return self._send(503, {"error": "Settings storage unavailable"})
+        return self._send(200, {"intent": settings, "activated": False})
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path in ("/", "/index.html", "/login"):
@@ -3370,6 +3487,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             if not self._authed():
                 return self._send(401, {"error": "unauthenticated"})
+            if path.startswith("/api/runtime-intent/"):
+                return self._runtime_intent(path)
             if path in ("/api/status", "/api/overview"):
                 if path == "/api/overview":
                     return self._send(200, self.panel.overview())
@@ -3420,6 +3539,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self._json_body()
         if body is None:
             return self._send(400, {"error": "invalid JSON body"})
+        if path.startswith("/api/runtime-intent/"):
+            return self._runtime_intent(path, body)
         if path == "/api/runtime/restart":
             rc, out = self.panel.restart_runtime()
             return self._send(200 if rc == 0 else 500, {"ok": rc == 0, "exit_code": rc, "output": out,
