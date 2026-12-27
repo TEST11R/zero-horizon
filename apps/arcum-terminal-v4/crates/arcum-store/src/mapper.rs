@@ -42,6 +42,7 @@ pub enum Purpose {
     PlatformAccounting,
     PlatformVerification,
     PlatformCases,
+    Radio,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ScopeKey {

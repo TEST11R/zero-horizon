@@ -29,3 +29,70 @@
 .fm-entry[aria-current=true]{outline:1px solid #4af2df;background:#143654;}
 
 .fm-copy-dialog{width:min(450px,calc(100% - 24px));background:#111d44;color:#bcf4ff;border:1px solid #355da1;border-radius:10px;padding:20px}.fm-copy-dialog::backdrop{background:#070c21bb}.fm-copy-dialog label{display:grid;gap:5px}.fm-copy-dialog label[hidden]{display:none}.fm-copy-dialog select{background:#0b1735;color:#bcf4ff;border:1px solid #355da1;border-radius:6px;padding:10px}.fm-copy-dialog h3{margin-top:0}
+
+.connector-templates{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 14px}
+.connector-tpl-btn{border:1px solid #365c9f;border-radius:8px;padding:6px 10px;background:#101c42;color:#b9f3fa;cursor:pointer;font-size:12px}
+.connector-tpl-btn:hover{border-color:#4af2df;color:#4af2df}
+.connector-form{margin:10px 0 14px;padding:12px;border:1px solid #2a457c;border-radius:10px;background:#0d1736}
+.connector-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-bottom:10px}
+.connector-grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#abc2ed}
+.connector-grid input,.connector-grid select{padding:8px;border:1px solid #3b5e9c;border-radius:6px;background:#091129;color:#b9f3fa;font:inherit}
+#connector-tools-panel{margin-top:14px;padding:12px;border:1px solid #365c9f;border-radius:10px;background:#0d1736}
+#connector-tools-list{list-style:none;padding:0;margin:8px 0 0;display:grid;gap:6px}
+#connector-tools-list li{padding:8px;border:1px solid #243b6b;border-radius:6px;background:#091129;font-size:13px}
+
+
+.mcp-bar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;margin:10px 0 14px;border:1px solid #2a457c;border-radius:10px;background:#0d1736;font-size:13px}
+.mcp-actions{display:flex;flex-wrap:wrap;gap:8px}
+.mcp-output{margin:0 0 14px;padding:10px 12px;border:1px solid #365c9f;border-radius:8px;background:#070e24;color:#4af2df;font-size:12px;overflow:auto;max-height:240px}
+.mcp-check{flex-direction:row!important;align-items:center;gap:8px!important;padding-top:18px}
+
+
+/* Phase 5 explicit page visibility & Radio UI */
+body[data-page=bridge] #connectors-panel,
+body[data-page=bridge] #mcp-panel,
+body[data-page=bridge] #activity,
+body[data-page=bridge] #orders-panel,
+body[data-page=bridge] #radio-panel{display:none}
+body[data-page=gateway] .deck{grid-template-columns:1fr}
+body[data-page=gateway] .central,
+body[data-page=gateway] .rail,
+body[data-page=gateway] .workspace,
+body[data-page=gateway] #activity,
+body[data-page=gateway] #orders-panel,
+body[data-page=gateway] #radio-panel{display:none}
+body[data-page=gateway] #connectors-panel,
+body[data-page=gateway] #mcp-panel{display:block}
+body[data-page=terminal] #connectors-panel,
+body[data-page=terminal] #mcp-panel,
+body[data-page=terminal] #radio-panel,
+body[data-page=terminal] #activity{display:none}
+body[data-page=terminal] #orders-panel{display:block}
+body[data-page=activity] #connectors-panel,
+body[data-page=activity] #mcp-panel,
+body[data-page=activity] #radio-panel,
+body[data-page=activity] #orders-panel{display:none}
+body[data-page=activity] #activity{display:block}
+body[data-page=radio] .deck{grid-template-columns:1fr}
+body[data-page=radio] .central,
+body[data-page=radio] .rail,
+body[data-page=radio] .workspace,
+body[data-page=radio] #activity,
+body[data-page=radio] #orders-panel,
+body[data-page=radio] #connectors-panel,
+body[data-page=radio] #mcp-panel{display:none}
+body[data-page=radio] #radio-panel{display:block}
+.terminal-plan-box{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:10px 0 16px;padding:12px;border:1px solid #2a457c;border-radius:10px;background:#0d1736}
+.terminal-plan-box div span{display:block;font-size:11px;color:#abc2ed}
+.terminal-plan-box div strong{display:block;font-size:14px;color:#4af2df;margin-top:2px}
+.radio-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:10px}
+.radio-quota-pill{border:1px solid #365c9f;border-radius:8px;padding:6px 12px;background:#0d1736;color:#4af2df;font-size:12px;white-space:nowrap}
+.radio-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 14px;border-bottom:1px solid #2a457c;padding-bottom:8px}
+.radio-tabs button{border:1px solid #365c9f;border-radius:8px;padding:6px 14px;background:#101c42;color:#b9f3fa;cursor:pointer;font-size:13px}
+.radio-tabs button.selected{background:#113d55;border-color:#4af2df;color:#aefbff}
+.radio-badge{display:inline-block;margin-left:5px;padding:1px 6px;border-radius:10px;background:#cca0ff;color:#090c20;font-size:11px;font-weight:700}
+.radio-feed{list-style:none;padding:0;margin:10px 0 0;display:grid;gap:8px}
+.radio-feed li{padding:10px 12px;border:1px solid #243b6b;border-radius:8px;background:#091129;font-size:13px}
+.radio-item-head{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:11px;color:#abc2ed;margin-bottom:4px}
+.radio-item-body{color:#e1f8ff;white-space:pre-wrap;word-break:break-word}
+.radio-unread{border-color:#4af2df!important;background:#0d1e3e!important}

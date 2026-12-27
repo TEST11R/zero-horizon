@@ -73,9 +73,12 @@ name = "arcum-store"
 version = "0.1.0"
 dependencies = [
  "arcum-domain",
+ "hex",
  "libssdb",
+ "rand",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "uuid",
 ]
@@ -499,6 +502,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -22,7 +22,7 @@ use arcum_store::{
     },
 };
 use ed25519_dalek::{Signer, SigningKey};
-use libssdb::client::{Endpoint, provision_local};
+use libssdb::client::{provision_local, provision_local_with_profile, Endpoint, Profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -163,6 +163,8 @@ fn issue_session(path: &Path, user: Uuid, ship: Uuid, token_path: &Path) -> Resu
         "sessions": [{
             "user": user,
             "ship": ship,
+            "active_ship_id": ship,
+            "ship_ids": [ship],
             "hash": hash.to_vec(),
             "expires": now() + 30 * 86400,
             "active": true
@@ -255,8 +257,13 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
 
             _ => return Err("local host identity missing or mismatched".into()),
         }
+        migrate_local_store_identities(state)?;
         ensure_observation_master(&state.join("bridge.json"), ids.master)?;
         migrate_local_admin_directory(state, &ids)?;
+        ensure_local_admin_pilot_index(state, &ids)?;
+        ensure_local_commercial_mounted(state, &ids)?;
+        ensure_local_vault_mounted(state, &ids)?;
+        ensure_local_radio_mounted(state, &ids)?;
         return Ok(ids);
     }
 
@@ -308,6 +315,24 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         &[("commercial-v1", 6)],
     )
     .map_err(|e| e.to_string())?;
+    let vault_conn = provision_local_with_profile(
+        &state.join("db-vault"),
+        "vault",
+        &[(arcum_store::vault::TABLE, 6)],
+        Profile::Vault,
+    )
+    .map_err(|e| e.to_string())?;
+    let vault_key_path = state.join("vault.key");
+    arcum_store::vault::VaultKey::load_or_create(&vault_key_path)
+        .map_err(|e| format!("vault key: {e:?}"))?;
+    let radio_conn = provision_local(
+        &state.join("db-radio"),
+        "radio",
+        &[(arcum_store::radio::TABLE, 6)],
+    )
+    .map_err(|e| e.to_string())?;
+    let blobs_dir = state.join("blobs");
+    chmod_dir(&blobs_dir).map_err(|e| e.to_string())?;
 
     let ship_route = route_for(&ship_conn, ids.ship, Purpose::TenantAuthority)?;
     let registry = RouteRegistry::validate(vec![ship_route]).map_err(|e| format!("{e:?}"))?;
@@ -327,11 +352,47 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
     )
     .map_err(|e| format!("ship bootstrap: {e:?}"))?;
 
-    let commercial_route = route_for(&commercial_conn, ids.ship, Purpose::ShipCommercial)?;
+    let mut commercial_route = route_for(&commercial_conn, ids.ship, Purpose::ShipCommercial)?;
+    commercial_route.scope.policy_revision = 2;
     let commercial_registry =
         RouteRegistry::validate_commercial_lab(vec![commercial_route]).map_err(|e| format!("{e:?}"))?;
     initialize_empty_lab_rack(&commercial_registry, commercial_route.scope, &commercial_conn, true)
         .map_err(|e| format!("commercial bootstrap: {e:?}"))?;
+    {
+        let commercial_store = arcum_store::commercial::ship::ShipCommercial::open(
+            &commercial_registry,
+            commercial_route.scope,
+            &commercial_conn,
+        )
+        .map_err(|e| format!("commercial open: {e:?}"))?;
+        let mut ent =
+            arcum_domain::entitlements::PlanTier::BaseLocal.default_entitlements(ids.ship, now());
+        ent.inventory_used = 1;
+        commercial_store
+            .put_entitlements(&ent)
+            .map_err(|e| format!("commercial entitlements: {e:?}"))?;
+    }
+    let vault_route = vault_route_for(&vault_conn, ids.ship, 2)?;
+    let vault_registry =
+        RouteRegistry::validate_vault_lab(vec![vault_route]).map_err(|e| format!("{e:?}"))?;
+    arcum_store::vault::initialize_empty_vault_rack(
+        &vault_registry,
+        vault_route.scope,
+        &vault_conn,
+        true,
+    )
+    .map_err(|e| format!("vault bootstrap: {e:?}"))?;
+    let mut radio_route = route_for(&radio_conn, ids.ship, Purpose::Radio)?;
+    radio_route.scope.policy_revision = 2;
+    let radio_registry =
+        RouteRegistry::validate_radio_lab(vec![radio_route]).map_err(|e| format!("{e:?}"))?;
+    arcum_store::radio::initialize_empty_radio_rack(
+        &radio_registry,
+        radio_route.scope,
+        &radio_conn,
+        true,
+    )
+    .map_err(|e| format!("radio bootstrap: {e:?}"))?;
 
     let ctx = ShipAuthorityReader::open(&registry, ship_route.scope, &ship_conn)
         .map_err(|e| format!("{e:?}"))?
@@ -508,6 +569,20 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         "relations": catalog_value["relations"],
         "tools": catalog_value["tools"],
         "issuers": catalog_value["issuers"],
+        "commercial": {
+            "route": commercial_route,
+            "connection": commercial_conn,
+        },
+        "vault": {
+            "route": vault_route,
+            "connection": vault_conn,
+            "key_path": vault_key_path,
+        },
+        "radio": {
+            "route": radio_route,
+            "connection": radio_conn,
+            "blobs_dir": blobs_dir,
+        },
         "observation_master": ids.master,
     });
     write_private(&state.join("bridge.json"), bridge.to_string().as_bytes()).map_err(|e| e.to_string())?;
@@ -544,7 +619,7 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         .install_grant(admin_grant, signature, now())
         .map_err(|e| format!("admin grant: {e:?}"))?;
     // The local Ship and its signed connector enrollment were created above.
-    record_local_admin_directory(&admin_auth, &keys.admin, &admin_read_grant, now())?;
+    record_local_admin_directory(&admin_auth, &keys.admin, &admin_read_grant, ids.master, now())?;
     let admin_sessions = state.join("auth/admin-sessions.json");
     issue_admin_session(
         &admin_sessions,
@@ -558,7 +633,12 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         "authority": { "route": admin_route, "connection": admin_conn },
         "issuer": keys.admin.verifying_key().to_bytes(),
         "sessions": admin_sessions,
-        "sources": []
+        "sources": [
+            {
+                "route": commercial_route,
+                "connection": commercial_conn,
+            }
+        ]
     });
     write_private(&state.join("admin.json"), admin.to_string().as_bytes()).map_err(|e| e.to_string())?;
     write_private(&state.join("host-identity"), &ids.host_identity).map_err(|e| e.to_string())?;
@@ -597,6 +677,7 @@ fn record_local_admin_directory(
     auth: &LocalAdminAuthority,
     key: &SigningKey,
     read: &AdminGrant,
+    master: Uuid,
     n: u64,
 ) -> Result<(), String> {
     let mut record = read.clone();
@@ -621,12 +702,352 @@ fn record_local_admin_directory(
                 },
                 true,
                 n,
+            )?;
+            auth.record_pilot_membership(
+                &permit,
+                arcum_store::commercial::administration::PilotShipMembership {
+                    pilot_id: master,
+                    pilot_kind: arcum_domain::ship::PilotKind::Human,
+                    ship_id: read.subject,
+                    rank: arcum_domain::ship::ShipRole::Master,
+                    active: true,
+                    revision: 1,
+                    verified_at: n,
+                },
+                true,
+                n,
             )
         })
         .map_err(|e| format!("admin directory: {e:?}"));
     let revoked = revoke_admin_grant(auth, key, &record, n);
     result?;
     revoked
+}
+
+fn replace_private_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = path.with_file_name(format!(".json-{}.tmp", Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(value.to_string().as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+// Idempotently upgrade existing local stores from legacy hardcoded identities
+// ([1;16]/[2;16]/[3;16]/[4;16] + [7;32] seed) to distinct per-store identities
+// and sync bridge.json / admin.json routes to match.
+fn migrate_local_store_identities(state: &Path) -> Result<(), String> {
+    let mut upgraded = false;
+    for (dir, app) in [
+        ("db-ship", "ship"),
+        ("db-commercial", "commercial"),
+        ("db-admin", "admin"),
+    ] {
+        if libssdb::client::migrate_legacy_local_identity(&state.join(dir), app)
+            .map_err(|e| format!("store identity migration {dir}: {e:?}"))?
+        {
+            upgraded = true;
+        }
+    }
+    let bridge_path = state.join("bridge.json");
+    if bridge_path.exists() {
+        let mut bridge = read_admin_json(&bridge_path)?;
+        if let Some(conn) = bridge["connection"].as_str() {
+            let ep = Endpoint::read(conn).map_err(|e| e.to_string())?;
+            let id = RackIdentity::from_endpoint(&ep);
+            let new_id = serde_json::to_value(id).map_err(|e| e.to_string())?;
+            if bridge["route"]["identity"] != new_id {
+                bridge["route"]["identity"] = new_id;
+                replace_private_json(&bridge_path, &bridge)?;
+                upgraded = true;
+            }
+        }
+    }
+    let admin_path = state.join("admin.json");
+    if admin_path.exists() {
+        let mut admin = read_admin_json(&admin_path)?;
+        if let Some(conn) = admin["authority"]["connection"].as_str() {
+            let ep = Endpoint::read(conn).map_err(|e| e.to_string())?;
+            let id = RackIdentity::from_endpoint(&ep);
+            let new_id = serde_json::to_value(id).map_err(|e| e.to_string())?;
+            if admin["authority"]["route"]["identity"] != new_id {
+                admin["authority"]["route"]["identity"] = new_id;
+                replace_private_json(&admin_path, &admin)?;
+                upgraded = true;
+            }
+        }
+    }
+    if upgraded {
+        eprintln!("arcum-zh-host: migrated local store routing identities to distinct per-store values");
+    }
+    Ok(())
+}
+
+// Idempotently ensure the local Master Pilot-to-Ship membership is indexed in
+// db-admin for existing installs provisioned before Phase 1.
+fn ensure_local_admin_pilot_index(state: &Path, ids: &HostIds) -> Result<(), String> {
+    let admin_path = state.join("admin.json");
+    if !admin_path.exists() {
+        return Ok(());
+    }
+    let admin = read_admin_json(&admin_path)?;
+    let route: RackRoute = serde_json::from_value(admin["authority"]["route"].clone())
+        .map_err(|e| e.to_string())?;
+    let connection = admin["authority"]["connection"]
+        .as_str()
+        .ok_or("admin connection missing")?;
+    let issuer: [u8; 32] =
+        serde_json::from_value(admin["issuer"].clone()).map_err(|e| e.to_string())?;
+    if route.scope.tenant != ids.platform || route.scope.purpose != Purpose::Platform {
+        return Ok(());
+    }
+    let registry = RouteRegistry::validate_admin_lab(vec![route])
+        .map_err(|e| format!("admin pilot index route: {e:?}"))?;
+    let auth = LocalAdminAuthority::open(&registry, route.scope, Path::new(connection), issuer)
+        .map_err(|e| format!("admin pilot index authority: {e:?}"))?;
+    let n = now();
+
+    // Find an active ShipManager Read grant for ids.ship (either original or migrated).
+    let mut read_grant = None;
+    for candidate in [ids.admin_grant, migrated_admin_grant_id(ids.admin_grant)] {
+        if let Ok(Some(g)) = auth.stored_grant(candidate) {
+            if g.active
+                && n < g.expires
+                && g.operator == ids.operator
+                && g.module == Module::ShipManager
+                && g.action == Action::Read
+                && g.subject == ids.ship
+                && g.object == ids.ship
+            {
+                read_grant = Some(g);
+                break;
+            }
+        }
+    }
+    let Some(read_grant) = read_grant else {
+        return Ok(());
+    };
+    let permit = auth
+        .authorize(ids.operator, read_grant.id, n)
+        .map_err(|e| format!("admin pilot index read: {e:?}"))?;
+    let existing = auth
+        .list_ship_pilots(&permit, n)
+        .map_err(|e| format!("admin pilot index list: {e:?}"))?;
+    if existing.iter().any(|p| p.pilot_id == ids.master && p.ship_id == ids.ship) {
+        return Ok(());
+    }
+
+    let raw = fs::read(state.join("admin.seed")).map_err(|e| e.to_string())?;
+    let seed: [u8; 32] = raw.try_into().map_err(|_| "invalid admin key length")?;
+    let key = SigningKey::from_bytes(&seed);
+    if key.verifying_key().to_bytes() != issuer {
+        return Err("admin pilot index issuer mismatch".into());
+    }
+    let mut record = read_grant.clone();
+    record.id = Uuid::new_v4();
+    record.action = Action::Record;
+    record.revision = 1;
+    record.active = true;
+    store_admin_grant(&auth, &key, &record, n)?;
+    let res = auth
+        .authorize(record.operator, record.id, n)
+        .and_then(|rec_permit| {
+            auth.record_pilot_membership(
+                &rec_permit,
+                arcum_store::commercial::administration::PilotShipMembership {
+                    pilot_id: ids.master,
+                    pilot_kind: arcum_domain::ship::PilotKind::Human,
+                    ship_id: ids.ship,
+                    rank: arcum_domain::ship::ShipRole::Master,
+                    active: true,
+                    revision: 1,
+                    verified_at: n,
+                },
+                true,
+                n,
+            )
+        })
+        .map_err(|e| format!("admin pilot index record: {e:?}"));
+    let revoked = revoke_admin_grant(&auth, &key, &record, n);
+    res?;
+    revoked?;
+    eprintln!("arcum-zh-host: indexed local Master pilot in db-admin");
+    Ok(())
+}
+
+fn count_local_ship_inventory(state: &Path, ids: &HostIds) -> Result<u32, String> {
+    let bridge = read_admin_json(&state.join("bridge.json"))?;
+    let ship_conn = std::path::PathBuf::from(
+        bridge
+            .get("connection")
+            .and_then(|v| v.as_str())
+            .ok_or("bridge.json missing connection")?,
+    );
+    let route: RackRoute =
+        serde_json::from_value(bridge.get("route").cloned().ok_or("bridge.json missing route")?)
+            .map_err(|e| format!("bridge route: {e}"))?;
+    let reg = RouteRegistry::validate(vec![route]).map_err(|e| format!("{e:?}"))?;
+    let runtime = ShipRuntimeRegistry::open(&reg, route.scope, &ship_conn)
+        .map_err(|e| format!("ship registry open: {e:?}"))?;
+    let ctx = runtime
+        .select_member(ids.master)
+        .map_err(|e| format!("ship master member: {e:?}"))?;
+    let types: Vec<ResourceType> =
+        serde_json::from_value(bridge["types"].clone()).map_err(|e| format!("bridge types: {e}"))?;
+    let tools: Vec<ReadTool> =
+        serde_json::from_value(bridge["tools"].clone()).map_err(|e| format!("bridge tools: {e}"))?;
+    let issuers: Vec<Issuer> = serde_json::from_value(bridge["issuers"].clone())
+        .map_err(|e| format!("bridge issuers: {e}"))?;
+    let type_set = types.into_iter().collect();
+    let relations = Default::default();
+    let cat = arcum_store::ship_authority::runtime_registry::Catalog {
+        types: &type_set,
+        relations: &relations,
+        tools: &tools,
+        issuers: &issuers,
+    };
+    let (resources, _) = runtime
+        .inventory_snapshot(&ctx, &cat)
+        .map_err(|e| format!("inventory snapshot: {e:?}"))?;
+    u32::try_from(resources.len()).map_err(|_| "inventory count overflow".into())
+}
+
+fn ensure_local_commercial_mounted(state: &Path, ids: &HostIds) -> Result<(), String> {
+    let commercial_conn = state.join("db-commercial/apps/commercial/connection");
+    if !commercial_conn.exists() {
+        return Ok(());
+    }
+    let bridge_policy_rev = read_admin_json(&state.join("bridge.json"))?
+        .get("route")
+        .and_then(|r| r.get("scope"))
+        .and_then(|s| s.get("policy_revision"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1);
+    let mut commercial_route = route_for(&commercial_conn, ids.ship, Purpose::ShipCommercial)?;
+    commercial_route.scope.policy_revision = bridge_policy_rev;
+    let commercial_reg = RouteRegistry::validate_commercial_lab(vec![commercial_route])
+        .map_err(|e| format!("commercial route: {e:?}"))?;
+    let commercial_store = match arcum_store::commercial::ship::ShipCommercial::open(
+        &commercial_reg,
+        commercial_route.scope,
+        &commercial_conn,
+    ) {
+        Ok(store) => store,
+        Err(arcum_store::StoreError::Denied) if bridge_policy_rev > 1 => {
+            let mut old_route = commercial_route;
+            old_route.scope.policy_revision = 1;
+            let old_reg = RouteRegistry::validate_commercial_lab(vec![old_route])
+                .map_err(|e| format!("commercial old route: {e:?}"))?;
+            arcum_store::commercial::advance_lab_rack_policy_revision(
+                &old_reg,
+                old_route.scope,
+                bridge_policy_rev,
+                &commercial_conn,
+            )
+            .map_err(|e| format!("commercial policy_revision migration: {e:?}"))?;
+            eprintln!(
+                "arcum-zh-host: aligned db-commercial policy_revision 1 -> {bridge_policy_rev}"
+            );
+            arcum_store::commercial::ship::ShipCommercial::open(
+                &commercial_reg,
+                commercial_route.scope,
+                &commercial_conn,
+            )
+            .map_err(|e| format!("commercial open after migration: {e:?}"))?
+        }
+        Err(e) => return Err(format!("commercial open: {e:?}")),
+    };
+    let live_inventory = count_local_ship_inventory(state, ids)?;
+    match commercial_store
+        .get_entitlements()
+        .map_err(|e| format!("commercial get entitlements: {e:?}"))?
+    {
+        None => {
+            let mut ent = arcum_domain::entitlements::PlanTier::BaseLocal
+                .default_entitlements(ids.ship, now());
+            ent.inventory_used = live_inventory;
+            commercial_store
+                .put_entitlements(&ent)
+                .map_err(|e| format!("commercial put entitlements: {e:?}"))?;
+            eprintln!(
+                "arcum-zh-host: provisioned default ShipEntitlements (inventory_used={live_inventory})"
+            );
+        }
+        Some(existing) if existing.inventory_used != live_inventory => {
+            commercial_store
+                .set_inventory_used(live_inventory, now())
+                .map_err(|e| format!("commercial sync inventory_used: {e:?}"))?;
+        }
+        Some(_) => {}
+    }
+
+    let commercial_json = serde_json::json!({
+        "route": commercial_route,
+        "connection": commercial_conn,
+    });
+
+    let bridge_path = state.join("bridge.json");
+    if bridge_path.exists() {
+        let mut bridge = read_admin_json(&bridge_path)?;
+        if bridge.get("commercial") != Some(&commercial_json) {
+            bridge["commercial"] = commercial_json.clone();
+            write_private(&bridge_path, bridge.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
+            eprintln!("arcum-zh-host: mounted db-commercial in bridge.json");
+        }
+    }
+
+    let admin_path = state.join("admin.json");
+    if admin_path.exists() {
+        let mut admin = read_admin_json(&admin_path)?;
+        let sources = admin
+            .get_mut("sources")
+            .and_then(|v| v.as_array_mut())
+            .ok_or("admin.json missing sources array")?;
+        let ship_str = ids.ship.to_string();
+        let existing_idx = sources.iter().position(|entry| {
+            entry.get("route").and_then(|r| r.get("scope")).is_some_and(|sc| {
+                sc.get("purpose").and_then(|p| p.as_str()) == Some("ShipCommercial")
+                    && sc.get("tenant").and_then(|t| t.as_str()) == Some(ship_str.as_str())
+            })
+        });
+        let changed = match existing_idx {
+            Some(idx) => {
+                if sources[idx] != commercial_json {
+                    sources[idx] = commercial_json;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => {
+                sources.push(commercial_json);
+                true
+            }
+        };
+        if changed {
+            write_private(&admin_path, admin.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
+            eprintln!("arcum-zh-host: mounted db-commercial source in admin.json");
+        }
+    }
+
+    Ok(())
 }
 
 fn migrated_admin_grant_id(original: Uuid) -> Uuid {
@@ -810,7 +1231,7 @@ fn migrate_local_admin_directory(state: &Path, ids: &HostIds) -> Result<(), Stri
     match auth.read_directory(&permit, n) {
         Ok(_) => {}
         Err(arcum_store::StoreError::Missing) => {
-            record_local_admin_directory(&auth, &key, &replacement, n)?;
+            record_local_admin_directory(&auth, &key, &replacement, ids.master, n)?;
         }
         Err(e) => return Err(format!("admin migration directory: {e:?}")),
     }
@@ -848,6 +1269,189 @@ pub fn load_keys(state: &Path) -> Result<HostKeys, String> {
         dispatch: load_or_create_key(&state.join("dispatch.seed")).map_err(|e| e.to_string())?,
         admin: load_or_create_key(&state.join("admin.seed")).map_err(|e| e.to_string())?,
     })
+}
+
+
+fn vault_route_for(
+    connection: &Path,
+    tenant: Uuid,
+    policy_revision: u64,
+) -> Result<RackRoute, String> {
+    let endpoint = Endpoint::read(connection).map_err(|e| e.to_string())?;
+    Ok(RackRoute {
+        scope: ScopeKey {
+            tenant,
+            purpose: Purpose::TenantCritical,
+            policy_revision,
+        },
+        visibility: Visibility::Private,
+        protection: Protection::Critical,
+        identity: RackIdentity::from_endpoint(&endpoint),
+    })
+}
+
+/// Idempotently provision db-vault (Profile::Vault, distinct store identity)
+/// and vault.key (0600), and mount them in bridge.json for existing installs.
+fn ensure_local_vault_mounted(state: &Path, ids: &HostIds) -> Result<(), String> {
+    let bridge_path = state.join("bridge.json");
+    if !bridge_path.exists() {
+        return Ok(());
+    }
+    let mut bridge = read_admin_json(&bridge_path)?;
+    let ship_policy_rev = bridge["route"]["scope"]["policy_revision"]
+        .as_u64()
+        .unwrap_or(1);
+
+    let vault_key_path = state.join("vault.key");
+    arcum_store::vault::VaultKey::load_or_create(&vault_key_path)
+        .map_err(|e| format!("vault key: {e:?}"))?;
+
+    let vault_dir = state.join("db-vault");
+    let vault_conn = vault_dir.join("apps/vault/connection");
+    let freshly_created = !vault_conn.exists();
+    if freshly_created {
+        provision_local_with_profile(
+            &vault_dir,
+            "vault",
+            &[(arcum_store::vault::TABLE, 6)],
+            Profile::Vault,
+        )
+        .map_err(|e| format!("provision db-vault: {e}"))?;
+    }
+
+    let vault_route = vault_route_for(&vault_conn, ids.ship, ship_policy_rev)?;
+    let vault_registry =
+        RouteRegistry::validate_vault_lab(vec![vault_route]).map_err(|e| format!("{e:?}"))?;
+    if freshly_created {
+        arcum_store::vault::initialize_empty_vault_rack(
+            &vault_registry,
+            vault_route.scope,
+            &vault_conn,
+            true,
+        )
+        .map_err(|e| format!("vault bootstrap: {e:?}"))?;
+    } else if arcum_store::vault::VaultStore::open(
+        &vault_registry,
+        vault_route.scope,
+        &vault_conn,
+        &vault_key_path,
+    )
+    .is_err()
+    {
+        // Advance policy revision monotonically if Ship advanced ahead of vault fence
+        for old_rev in 1..ship_policy_rev {
+            let mut old_route = vault_route;
+            old_route.scope.policy_revision = old_rev;
+            if let Ok(old_reg) = RouteRegistry::validate_vault_lab(vec![old_route]) {
+                if arcum_store::vault::advance_vault_rack_policy_revision(
+                    &old_reg,
+                    old_route.scope,
+                    ship_policy_rev,
+                    &vault_conn,
+                )
+                .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+        arcum_store::vault::VaultStore::open(
+            &vault_registry,
+            vault_route.scope,
+            &vault_conn,
+            &vault_key_path,
+        )
+        .map_err(|e| format!("vault open after migration: {e:?}"))?;
+    }
+
+    let expected_vault = serde_json::json!({
+        "route": vault_route,
+        "connection": vault_conn,
+        "key_path": vault_key_path,
+    });
+    if bridge.get("vault") != Some(&expected_vault) {
+        bridge["vault"] = expected_vault;
+        replace_private_json(&bridge_path, &bridge)?;
+    }
+    Ok(())
+}
+
+fn ensure_local_radio_mounted(state: &Path, ids: &HostIds) -> Result<(), String> {
+    let bridge_path = state.join("bridge.json");
+    if !bridge_path.exists() {
+        return Ok(());
+    }
+    let mut bridge = read_admin_json(&bridge_path)?;
+    let ship_policy_rev = bridge["route"]["scope"]["policy_revision"]
+        .as_u64()
+        .unwrap_or(1);
+
+    let blobs_dir = state.join("blobs");
+    chmod_dir(&blobs_dir).map_err(|e| format!("blobs dir: {e}"))?;
+
+    let radio_dir = state.join("db-radio");
+    let radio_conn = radio_dir.join("apps/radio/connection");
+    let freshly_created = !radio_conn.exists();
+    if freshly_created {
+        provision_local(&radio_dir, "radio", &[(arcum_store::radio::TABLE, 6)])
+            .map_err(|e| format!("provision db-radio: {e}"))?;
+    }
+
+    let mut radio_route = route_for(&radio_conn, ids.ship, Purpose::Radio)?;
+    radio_route.scope.policy_revision = ship_policy_rev;
+    let radio_registry =
+        RouteRegistry::validate_radio_lab(vec![radio_route]).map_err(|e| format!("{e:?}"))?;
+    if freshly_created {
+        arcum_store::radio::initialize_empty_radio_rack(
+            &radio_registry,
+            radio_route.scope,
+            &radio_conn,
+            true,
+        )
+        .map_err(|e| format!("radio bootstrap: {e:?}"))?;
+    } else if arcum_store::radio::RadioStore::open(
+        &radio_registry,
+        radio_route.scope,
+        &radio_conn,
+        &blobs_dir,
+    )
+    .is_err()
+    {
+        for old_rev in 1..ship_policy_rev {
+            let mut old_route = radio_route;
+            old_route.scope.policy_revision = old_rev;
+            if let Ok(old_reg) = RouteRegistry::validate_radio_lab(vec![old_route]) {
+                if arcum_store::radio::advance_radio_rack_policy_revision(
+                    &old_reg,
+                    old_route.scope,
+                    ship_policy_rev,
+                    &radio_conn,
+                )
+                .is_ok()
+                {
+                    break;
+                }
+            }
+        }
+        arcum_store::radio::RadioStore::open(
+            &radio_registry,
+            radio_route.scope,
+            &radio_conn,
+            &blobs_dir,
+        )
+        .map_err(|e| format!("radio open after migration: {e:?}"))?;
+    }
+
+    let expected_radio = serde_json::json!({
+        "route": radio_route,
+        "connection": radio_conn,
+        "blobs_dir": blobs_dir,
+    });
+    if bridge.get("radio") != Some(&expected_radio) {
+        bridge["radio"] = expected_radio;
+        replace_private_json(&bridge_path, &bridge)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1404,4 +2008,164 @@ mod tests {
             assert_eq!(view().fence, restored.fence);
         });
     }
+
+    #[test]
+    fn commercial_entitlements_and_mounts_provision_and_migrate_idempotently() {
+        let state = std::env::temp_dir().join(format!("zh-comm-mig-{}", Uuid::new_v4()));
+        fs::create_dir(&state).unwrap();
+        let ids = provision(
+            &state,
+            "https://127.0.0.1:39444",
+            "https://127.0.0.1:39445",
+            "127.0.0.1:18792",
+            "127.0.0.1:18793",
+        )
+        .unwrap();
+
+        // Fresh provisioning mounts commercial in bridge.json and admin.json and sets inventory_used=1.
+        let bridge = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert!(bridge.get("commercial").is_some());
+        let admin = read_admin_json(&state.join("admin.json")).unwrap();
+        assert_eq!(admin["sources"].as_array().unwrap().len(), 1);
+
+        let comm_conn = state.join("db-commercial/apps/commercial/connection");
+        let mut comm_route = route_for(&comm_conn, ids.ship, Purpose::ShipCommercial).unwrap();
+        comm_route.scope.policy_revision = 2;
+        let comm_reg = RouteRegistry::validate_commercial_lab(vec![comm_route]).unwrap();
+        let comm_store = arcum_store::commercial::ship::ShipCommercial::open(
+            &comm_reg,
+            comm_route.scope,
+            &comm_conn,
+        )
+        .unwrap();
+        let ent = comm_store.get_entitlements().unwrap().unwrap();
+        assert_eq!(ent.ship_id, ids.ship);
+        assert_eq!(ent.plan_tier, arcum_domain::entitlements::PlanTier::BaseLocal);
+        assert_eq!(ent.cloud_storage_quota_bytes, 0);
+        assert_eq!(ent.inventory_limit, 5);
+        assert_eq!(ent.inventory_used, 1);
+        assert_eq!(
+            ent.executor_mode_allowed,
+            arcum_domain::entitlements::ExecutorMode::LocalDirect
+        );
+
+        // Simulate legacy install missing commercial in bridge.json and admin.json.
+        let mut legacy_bridge = bridge.clone();
+        legacy_bridge.as_object_mut().unwrap().remove("commercial");
+        write_private(&state.join("bridge.json"), legacy_bridge.to_string().as_bytes()).unwrap();
+        let mut legacy_admin = admin.clone();
+        legacy_admin["sources"] = serde_json::json!([]);
+        write_private(&state.join("admin.json"), legacy_admin.to_string().as_bytes()).unwrap();
+
+        // Re-running startup migration restores both mounts idempotently.
+        ensure_local_commercial_mounted(&state, &ids).unwrap();
+        let migrated_bridge = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert_eq!(migrated_bridge["commercial"], bridge["commercial"]);
+        let migrated_admin = read_admin_json(&state.join("admin.json")).unwrap();
+        assert_eq!(migrated_admin["sources"], admin["sources"]);
+
+        // Second run is a no-op (still 1 source).
+        ensure_local_commercial_mounted(&state, &ids).unwrap();
+        assert_eq!(
+            read_admin_json(&state.join("admin.json")).unwrap()["sources"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn vault_provisions_and_migrates_idempotently() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = std::env::temp_dir().join(format!("zh-vault-mig-{}", Uuid::new_v4()));
+        fs::create_dir(&state).unwrap();
+        let ids = provision(
+            &state,
+            "https://127.0.0.1:39444",
+            "https://127.0.0.1:39445",
+            "127.0.0.1:18792",
+            "127.0.0.1:18793",
+        )
+        .unwrap();
+
+        let bridge = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert!(bridge.get("vault").is_some());
+        let key_meta = fs::metadata(state.join("vault.key")).unwrap();
+        assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
+
+        // Distinct store identity compared to db-ship and db-commercial
+        assert_ne!(bridge["vault"]["route"]["identity"], bridge["route"]["identity"]);
+        assert_ne!(bridge["vault"]["route"]["identity"], bridge["commercial"]["route"]["identity"]);
+
+        // Simulate legacy install without db-vault or vault.key or bridge.json vault mount
+        let mut legacy_bridge = bridge.clone();
+        legacy_bridge.as_object_mut().unwrap().remove("vault");
+        write_private(&state.join("bridge.json"), legacy_bridge.to_string().as_bytes()).unwrap();
+        fs::remove_dir_all(state.join("db-vault")).unwrap();
+        fs::remove_file(state.join("vault.key")).unwrap();
+
+        ensure_local_vault_mounted(&state, &ids).unwrap();
+        let migrated = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert!(migrated.get("vault").is_some());
+        assert_eq!(
+            fs::metadata(state.join("vault.key")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Second call is idempotent
+        ensure_local_vault_mounted(&state, &ids).unwrap();
+        let migrated2 = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert_eq!(migrated["vault"], migrated2["vault"]);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn radio_provisions_and_migrates_idempotently() {
+        use std::os::unix::fs::PermissionsExt;
+        let state = std::env::temp_dir().join(format!("zh-radio-mig-{}", Uuid::new_v4()));
+        fs::create_dir(&state).unwrap();
+        let ids = provision(
+            &state,
+            "https://127.0.0.1:39444",
+            "https://127.0.0.1:39445",
+            "127.0.0.1:18792",
+            "127.0.0.1:18793",
+        )
+        .unwrap();
+
+        let bridge = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert!(bridge.get("radio").is_some());
+        let blobs_meta = fs::metadata(state.join("blobs")).unwrap();
+        assert_eq!(blobs_meta.permissions().mode() & 0o777, 0o700);
+
+        // Distinct store identity compared to db-ship, db-commercial, and db-vault
+        assert_ne!(bridge["radio"]["route"]["identity"], bridge["route"]["identity"]);
+        assert_ne!(bridge["radio"]["route"]["identity"], bridge["commercial"]["route"]["identity"]);
+        assert_ne!(bridge["radio"]["route"]["identity"], bridge["vault"]["route"]["identity"]);
+
+        // Simulate legacy install without db-radio, blobs, or bridge.json radio mount
+        let mut legacy_bridge = bridge.clone();
+        legacy_bridge.as_object_mut().unwrap().remove("radio");
+        write_private(&state.join("bridge.json"), legacy_bridge.to_string().as_bytes()).unwrap();
+        fs::remove_dir_all(state.join("db-radio")).unwrap();
+        fs::remove_dir_all(state.join("blobs")).unwrap();
+
+        ensure_local_radio_mounted(&state, &ids).unwrap();
+        let migrated = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert!(migrated.get("radio").is_some());
+        assert_eq!(
+            fs::metadata(state.join("blobs")).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Second call is idempotent
+        ensure_local_radio_mounted(&state, &ids).unwrap();
+        let migrated2 = read_admin_json(&state.join("bridge.json")).unwrap();
+        assert_eq!(migrated["radio"], migrated2["radio"]);
+
+        let _ = fs::remove_dir_all(&state);
+    }
+
 }

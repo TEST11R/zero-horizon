@@ -109,7 +109,7 @@ mod tests {
     use super::*;
     use crate::{
         inventory::ResourceType,
-        ship::{ShipMembership, ShipRole},
+        ship::{PilotKind, ShipMembership, ShipRole},
     };
     struct Fixture {
         members: ShipMemberships,
@@ -126,11 +126,12 @@ mod tests {
             user_id,
             ship_id: s,
             role,
+            pilot_kind: PilotKind::Human,
             active: true,
             revision: 1,
         };
         let mut members = vec![m(u, role)];
-        if role == ShipRole::Pilot {
+        if role == ShipRole::Crew {
             members.push(m(Uuid::new_v4(), ShipRole::Master));
         }
         let members = ShipMemberships::validate(s, 1, members).unwrap();
@@ -184,7 +185,7 @@ mod tests {
     }
     #[test]
     fn master_not_automatic_execution_and_pilot_narrow_grant() {
-        for role in [ShipRole::Master, ShipRole::Pilot] {
+        for role in [ShipRole::Master, ShipRole::Crew] {
             let f = fixture(role);
             assert_eq!(f.check(Action::Observe, 10), Ok(()));
             assert_eq!(f.check(Action::Manage, 10), Err(SafetyError::Grant));
@@ -193,7 +194,7 @@ mod tests {
     }
     #[test]
     fn stale_expired_revoked_and_foreign_grants_denied() {
-        let mut f = fixture(ShipRole::Pilot);
+        let mut f = fixture(ShipRole::Crew);
         f.grant.policy_revision = 2;
         assert_eq!(f.check(Action::Observe, 10), Err(SafetyError::Grant));
         f.grant.policy_revision = 1;
@@ -228,7 +229,7 @@ mod tests {
     }
     #[test]
     fn read_only_rental_expiry_and_inactive_resource_deny() {
-        let mut f = fixture(ShipRole::Pilot);
+        let mut f = fixture(ShipRole::Crew);
         f.grant.action = Action::Manage;
         assert_eq!(f.check(Action::Manage, 10), Err(SafetyError::Ceiling));
         f.state.read_only = false;

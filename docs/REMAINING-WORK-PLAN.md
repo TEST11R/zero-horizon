@@ -291,3 +291,30 @@ The Zero Core host test runner has been reconciled with the current implementati
 On ERA (Ubuntu 24.04 AArch64, 7.0.0-1017-oracle), `sudo make -j2 test` exits 0; the custody verifier covers recorded CP056–CP150 and CP081–CP102 source/marker checks. The host runner reports 147 PASS markers, 3 BLOCKED and 1 root-context SKIP. The separate non-root mode-0400 DAC test passes 1/1; Terminal V4's five non-root ignored tests pass 5/5. `make -j2 test-portable` and `make test-auth-lab` pass.
 
 This is a host software qualification only. It does not qualify the Apport core-dump handler, x86-64 red-team probes, native KVM/Firecracker/jailer, measured D4/zcored guest, production CP167 owner proxy, actual Zero-native APP_SPAWN, physical power loss/provider snapshot/off-host recovery, independent security review or release. No live service or production data was changed.
+
+
+## ZH-T091 — Terminal V4 Radio Phase 5 (2026-12-26)
+
+T091 adds the local-lab Radio implementation on top of the Terminal V4 Phase 1–4 work. arcum-domain::radio defines Timeline posts, channel messages, member Inbox items/read state and blob metadata. arcum-store::radio provides a private per-Ship Purpose::Radio RACK, fence/counter, content-addressed local blobs and fixture provisioning. Terminal Bridge exposes authenticated Timeline/Chats/Inbox CRUD/read-state and blob upload/list/download routes; the Bridge UI adds Timeline, Chats, Inbox and Cloud Blobs panes.
+
+Security and data rules in this tranche:
+- Radio metadata is scoped to one Ship RACK. An Inbox recipient must resolve to an enrolled member of that same Ship.
+- The user-visible Public timeline scope is still local to the current Ship; no global or cross-Ship feed/federation is claimed.
+- Local blob directories/files use 0700/0600. Reads require a regular file, private mode, expected size and SHA-256 matching the content-addressed key; symlink substitutions and tampered bytes fail closed.
+- Unique blob uploads reserve db-commercial quota using CAS before durable publication. Known pre-publication failures roll back; an ambiguous metadata write retains the reservation for reconciliation. Deduplicated content does not charge quota again.
+- Blob upload limit is 8 MiB. Delete/GC, last-reference quota release, remote S3/Arcum-sharded storage, attachment picker in the UI, and event push/realtime transport remain unimplemented.
+
+Verification on ERA / AArch64 using the Rust 1.89 workspace and an isolated /tmp Cargo target:
+CARGO_TARGET_DIR=/tmp/zh-t091-radio-root cargo test -p arcum-domain -p arcum-store -p arcum-control -p arcum-zh-host --locked — 172 passed, 0 failed, 2 ignored. Non-strict cargo clippy for the same crates with --all-targets --locked exits 0; existing warnings across the older workspace remain. git diff --check and rustfmt checks for the two new Radio Rust modules pass. JavaScript syntax could not be checked because Node/Deno/QuickJS are not installed on ERA.
+
+This is source and fixture qualification only. The live Bridge JSON config has not been changed to mount Radio, no services were restarted, and no live Radio database was provisioned. No browser E2E or canonical SSDB GRID test has run. Do not count the local libssdb adapter or test fixture as production SSDB GRID. No claim is made for global public feeds, real-time messaging, AI Pilot grant enforcement, cross-Ship inbox, or production attachments.
+
+Next acceptance criteria:
+1. Add and qualify canonical SSDB GRID persistence/restart/recovery and distinct live Radio store identity.
+2. Add explicit authorization tests for cross-Ship reads/writes and prove the live runtime only exposes the current Ship's Radio.
+3. Complete blob deletion/garbage collection/reference-count lifecycle and quota release with crash/reconciliation tests.
+4. Add authenticated browser E2E on a disposable account and prove upload/download, no-store behavior, unread/read and cross-Ship denials; do not use production secrets.
+5. Add attachment selection/linking in the UI and event/webhook/realtime delivery only after their independent contracts are specified.
+6. Keep owner proxy, measured D4 boot, hardware/TPM, provider/off-host rollback, independent security review, signed packages and production release gates open.
+
+No services were restarted, no live Radio configuration or production records were changed, no keys/tokens were read or modified, and no deployment or main-branch promotion was authorized by T091.

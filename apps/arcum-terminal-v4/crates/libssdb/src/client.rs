@@ -1,6 +1,7 @@
 //! File-backed Session API matching the Terminal V4 libssdb client surface.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -600,18 +601,133 @@ pub fn decode_matches(bytes: &[u8]) -> Result<Vec<MatchRow>, Error> {
     serde_json::from_slice(bytes).map_err(|_| Error::Decode)
 }
 
+/// Deterministic per-store routing identity derived from store role and path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalStoreIdentity {
+    pub seed: [u8; 32],
+    pub building: [u8; 16],
+    pub flat: [u8; 16],
+    pub principal: [u8; 16],
+    pub reception: [u8; 16],
+}
+
+fn non_zero_16(mut bytes: [u8; 16]) -> [u8; 16] {
+    if bytes == [0u8; 16] {
+        bytes[0] = 1;
+    }
+    bytes
+}
+
+fn derive_16(tag: &[u8], scope: &str) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update(b" ");
+    h.update(scope.as_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    non_zero_16(out)
+}
+
+fn derive_32(tag: &[u8], scope: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(tag);
+    h.update(b" ");
+    h.update(scope.as_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest[..32]);
+    if out == [0u8; 32] {
+        out[0] = 1;
+    }
+    out
+}
+
+/// Derive distinct deterministic routing identity and seed for a local store.
+pub fn derive_local_identity(engine_dir: &Path, app: &str) -> LocalStoreIdentity {
+    let scope = format!("{}/apps/{}", engine_dir.to_string_lossy(), app);
+    LocalStoreIdentity {
+        seed: derive_32(b"ZH-LOCAL-SSDB-1/seed", &scope),
+        building: derive_16(b"ZH-LOCAL-SSDB-1/building", &scope),
+        flat: derive_16(b"ZH-LOCAL-SSDB-1/flat", &scope),
+        principal: derive_16(b"ZH-LOCAL-SSDB-1/principal", &scope),
+        reception: derive_16(b"ZH-LOCAL-SSDB-1/reception", &scope),
+    }
+}
+
+/// Legacy hardcoded local identity used before per-store identity derivation.
+pub fn is_legacy_local_identity(
+    building: [u8; 16],
+    flat: [u8; 16],
+    principal: [u8; 16],
+) -> bool {
+    building == [1; 16] && flat == [2; 16] && principal == [3; 16]
+}
+
+/// Idempotently upgrade a legacy ZH-LOCAL-SSDB-1 store from hardcoded
+/// [1;16]/[2;16]/[3;16]/[4;16] + [7;32] seed to its distinct deterministic
+/// per-store identity. Returns Ok(true) if upgraded, Ok(false) if already distinct.
+pub fn migrate_legacy_local_identity(engine_dir: &Path, app: &str) -> Result<bool, Error> {
+    let data_dir = engine_dir.join("apps").join(app);
+    let connection = data_dir.join("connection");
+    if !connection.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(&connection)?;
+    let mut conn: ConnectionFile = serde_json::from_str(&raw).map_err(|_| Error::Contract)?;
+    if conn.format != "ZH-LOCAL-SSDB-1" || conn.tables.is_empty() {
+        return Err(Error::Contract);
+    }
+    let identity = derive_local_identity(engine_dir, app);
+    let mut changed = false;
+    if is_legacy_local_identity(conn.building, conn.flat, conn.principal)
+        && conn.reception == [4; 16]
+    {
+        conn.building = identity.building;
+        conn.flat = identity.flat;
+        conn.principal = identity.principal;
+        conn.reception = identity.reception;
+        let tmp = data_dir.join(".connection.migrate.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&conn).unwrap())?;
+        fs::rename(&tmp, &connection)?;
+        changed = true;
+    }
+    let seed_path = data_dir.join("seed");
+    if let Ok(existing_seed) = fs::read(&seed_path) {
+        if existing_seed.as_slice() == [7u8; 32] {
+            let tmp = data_dir.join(".seed.migrate.tmp");
+            fs::write(&tmp, identity.seed)?;
+            fs::rename(&tmp, &seed_path)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 /// Create a local durable engine directory and connection file.
 pub fn provision_local(
     engine_dir: &Path,
     app: &str,
     tables: &[(&str, u16)],
 ) -> Result<PathBuf, Error> {
+    provision_local_with_profile(engine_dir, app, tables, Profile::Private)
+}
+
+/// Create a local durable engine directory and connection file with an explicit profile
+/// (e.g. Profile::Vault for db-vault).
+pub fn provision_local_with_profile(
+    engine_dir: &Path,
+    app: &str,
+    tables: &[(&str, u16)],
+    profile: Profile,
+) -> Result<PathBuf, Error> {
     fs::create_dir_all(engine_dir.join("apps").join(app))?;
     let data_dir = engine_dir.join("apps").join(app);
     fs::create_dir_all(data_dir.join("tables"))?;
+    let identity = derive_local_identity(engine_dir, app);
     let seed = data_dir.join("seed");
     if !seed.exists() {
-        fs::write(&seed, [7u8; 32])?;
+        fs::write(&seed, identity.seed)?;
     }
     let mut bindings = vec![TableBinding {
         id: 1,
@@ -640,12 +756,12 @@ pub fn provision_local(
     }
     let conn = ConnectionFile {
         format: "ZH-LOCAL-SSDB-1".into(),
-        profile: Profile::Private,
+        profile,
         data_dir: data_dir.clone(),
-        building: [1; 16],
-        flat: [2; 16],
-        principal: [3; 16],
-        reception: [4; 16],
+        building: identity.building,
+        flat: identity.flat,
+        principal: identity.principal,
+        reception: identity.reception,
         epoch: 1,
         policy_epoch: 1,
         request_bytes: 16_384,
@@ -691,5 +807,79 @@ impl<'de> Deserialize<'de> for MatchRow {
             version: helper.version,
             values: helper.values,
         })
+    }
+}
+
+#[cfg(test)]
+mod local_identity_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn distinct_store_identities_for_all_roles() {
+        let base = std::env::temp_dir().join(format!("libssdb-id-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let roles = [
+            ("db-ship", "ship"),
+            ("db-commercial", "commercial"),
+            ("db-admin", "admin"),
+            ("db-vault", "vault"),
+            ("db-radio", "radio"),
+        ];
+        let mut seeds = HashSet::new();
+        let mut flats = HashSet::new();
+        let mut principals = HashSet::new();
+        for (dir, app) in roles {
+            let conn = provision_local(&base.join(dir), app, &[("records", 2)]).unwrap();
+            let ep = Endpoint::read(&conn).unwrap();
+            let seed = fs::read(&ep.key).unwrap();
+            assert_eq!(seed.len(), 32);
+            assert_ne!(seed.as_slice(), &[7u8; 32]);
+            assert_ne!(ep.building, [0u8; 16]);
+            assert_ne!(ep.flat, [0u8; 16]);
+            assert_ne!(ep.principal, [0u8; 16]);
+            assert!(seeds.insert(seed), "duplicate seed for {dir}/{app}");
+            assert!(flats.insert((ep.building, ep.flat)), "duplicate building/flat for {dir}/{app}");
+            assert!(principals.insert(ep.principal), "duplicate principal for {dir}/{app}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrate_legacy_identity_is_idempotent() {
+        let base = std::env::temp_dir().join(format!("libssdb-mig-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let engine = base.join("db-ship");
+        let data_dir = engine.join("apps/ship");
+        fs::create_dir_all(data_dir.join("tables")).unwrap();
+        fs::write(data_dir.join("seed"), [7u8; 32]).unwrap();
+        let legacy = ConnectionFile {
+            format: "ZH-LOCAL-SSDB-1".into(),
+            profile: Profile::Private,
+            data_dir: data_dir.clone(),
+            building: [1; 16],
+            flat: [2; 16],
+            principal: [3; 16],
+            reception: [4; 16],
+            epoch: 1,
+            policy_epoch: 1,
+            request_bytes: 16384,
+            output_bytes: 65536,
+            records: 4096,
+            tables: vec![TableBinding {
+                id: 1,
+                name: "records".into(),
+                columns: 2,
+                revision: 1,
+            }],
+        };
+        let conn = data_dir.join("connection");
+        fs::write(&conn, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        assert!(migrate_legacy_local_identity(&engine, "ship").unwrap());
+        let ep = Endpoint::read(&conn).unwrap();
+        assert!(!is_legacy_local_identity(ep.building, ep.flat, ep.principal));
+        assert_ne!(fs::read(&ep.key).unwrap().as_slice(), &[7u8; 32]);
+        assert!(!migrate_legacy_local_identity(&engine, "ship").unwrap());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -10,47 +10,71 @@ pub struct RouteRegistry {
 }
 impl RouteRegistry {
     pub fn validate(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, false, false)
+        Self::validate_inner(routes, false, false, false, false)
     }
     /// Explicit lab-only commercial routes; the default registry stays gated.
     pub fn validate_commercial_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, true, false)
+        Self::validate_inner(routes, true, false, false, false)
+    }
+    /// Explicit lab-only vault routes (Purpose::TenantCritical + Protection::Critical).
+    pub fn validate_vault_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
+        Self::validate_inner(routes, false, false, true, false)
+    }
+    /// Explicit lab-only radio routes (Purpose::Radio + Protection::Protected).
+    pub fn validate_radio_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
+        Self::validate_inner(routes, false, false, false, true)
+    }
+    /// Explicit Bridge lab routes: TenantAuthority + optional ShipCommercial + optional TenantCritical (db-vault) + optional Radio (db-radio).
+    pub fn validate_bridge_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
+        Self::validate_inner(routes, true, false, true, true)
     }
     /// Explicit protected laboratory profiles for platform authority, evidence,
     /// case and audit RACKs. Default and commercial-only registries stay gated.
     pub fn validate_admin_lab(routes: Vec<RackRoute>) -> Result<Self, StoreError> {
-        Self::validate_inner(routes, true, true)
+        Self::validate_inner(routes, true, true, false, false)
     }
     fn validate_inner(
         routes: Vec<RackRoute>,
         commercial: bool,
         admin: bool,
+        vault: bool,
+        radio: bool,
     ) -> Result<Self, StoreError> {
         if routes.is_empty() {
             return Err(StoreError::Denied);
         }
         for (i, r) in routes.iter().enumerate() {
+            let is_vault = vault && r.scope.purpose == Purpose::TenantCritical;
+            let is_radio = radio && r.scope.purpose == Purpose::Radio;
+            let purpose_ok = r.scope.purpose == Purpose::TenantAuthority
+                || is_vault
+                || is_radio
+                || (commercial
+                    && matches!(
+                        r.scope.purpose,
+                        Purpose::ShipCommercial
+                            | Purpose::ProviderCapacity
+                            | Purpose::PlatformAccounting
+                    ))
+                || (admin
+                    && matches!(
+                        r.scope.purpose,
+                        Purpose::Platform
+                            | Purpose::PlatformVerification
+                            | Purpose::PlatformCases
+                            | Purpose::Audit
+                    ));
+            let protection_ok = if is_vault {
+                r.protection == Protection::Critical
+            } else {
+                r.protection == Protection::Protected
+            };
             // At the pinned engine only the tested registration route is admitted.
             if r.scope.tenant.is_nil()
                 || r.scope.policy_revision == 0
-                || !(r.scope.purpose == Purpose::TenantAuthority
-                    || commercial
-                        && matches!(
-                            r.scope.purpose,
-                            Purpose::ShipCommercial
-                                | Purpose::ProviderCapacity
-                                | Purpose::PlatformAccounting
-                        )
-                    || admin
-                        && matches!(
-                            r.scope.purpose,
-                            Purpose::Platform
-                                | Purpose::PlatformVerification
-                                | Purpose::PlatformCases
-                                | Purpose::Audit
-                        ))
+                || !purpose_ok
                 || r.visibility != Visibility::Private
-                || r.protection != Protection::Protected
+                || !protection_ok
                 || r.identity.building == [0; 16]
                 || r.identity.flat == [0; 16]
                 || r.identity.principal == [0; 16]
@@ -147,5 +171,52 @@ mod tests {
             ..a
         }])
         .is_err());
+    }
+
+    #[test]
+    fn distinct_local_stores_register_together_without_collision() {
+        let base = std::env::temp_dir().join(format!("route-reg-local-{}", Uuid::new_v4()));
+        let ship_conn = libssdb::client::provision_local(
+            &base.join("db-ship"),
+            "ship",
+            &[("ship-memberships", 6)],
+        )
+        .unwrap();
+        let comm_conn = libssdb::client::provision_local(
+            &base.join("db-commercial"),
+            "commercial",
+            &[("commercial-v1", 6)],
+        )
+        .unwrap();
+        let admin_conn = libssdb::client::provision_local(
+            &base.join("db-admin"),
+            "admin",
+            &[("commercial-v1", 6)],
+        )
+        .unwrap();
+        let ship_id = Uuid::new_v4();
+        let platform_id = Uuid::new_v4();
+        let make_route = |conn: &std::path::Path, tenant: Uuid, purpose: Purpose| {
+            let ep = libssdb::client::Endpoint::read(conn).unwrap();
+            RackRoute {
+                scope: ScopeKey {
+                    tenant,
+                    purpose,
+                    policy_revision: 1,
+                },
+                visibility: Visibility::Private,
+                protection: Protection::Protected,
+                identity: RackIdentity::from_endpoint(&ep),
+            }
+        };
+        let ship_route = make_route(&ship_conn, ship_id, Purpose::TenantAuthority);
+        let comm_route = make_route(&comm_conn, ship_id, Purpose::ShipCommercial);
+        let admin_route = make_route(&admin_conn, platform_id, Purpose::Platform);
+        let reg = RouteRegistry::validate_admin_lab(vec![ship_route, comm_route, admin_route])
+            .expect("distinct local stores must register without collision");
+        assert_eq!(reg.resolve(ship_route.scope).unwrap(), ship_route);
+        assert_eq!(reg.resolve(comm_route.scope).unwrap(), comm_route);
+        assert_eq!(reg.resolve(admin_route.scope).unwrap(), admin_route);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

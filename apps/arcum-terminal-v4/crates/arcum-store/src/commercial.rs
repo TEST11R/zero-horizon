@@ -76,6 +76,50 @@ impl Row {
         ]
     }
 }
+/// Advance an initialized commercial lab RACK's fence policy_revision monotonically
+/// so it matches the Ship's live policy_revision without disturbing existing rows.
+pub fn advance_lab_rack_policy_revision(
+    registry: &RouteRegistry,
+    old_scope: ScopeKey,
+    new_policy_revision: u64,
+    connection: &Path,
+) -> Result<(), StoreError> {
+    if new_policy_revision <= old_scope.policy_revision {
+        return Ok(());
+    }
+    let rack = Rack::open_initialized(registry, old_scope, connection, old_scope.purpose)?;
+    let f = rack.fence()?;
+    let owner = old_scope.tenant.to_string();
+    let next = f.next.to_string();
+    let rev = i64::try_from(new_policy_revision).map_err(|_| StoreError::Limit)?;
+    let values = [
+        ScalarRef::Text(FENCE),
+        ScalarRef::Text(&owner),
+        ScalarRef::Text("FENCE"),
+        ScalarRef::Text(&next),
+        ScalarRef::Text("V1"),
+        ScalarRef::Integer(rev),
+    ];
+    rack.admit()?;
+    let table = rack.session.bind(TABLE).map_err(|_| StoreError::Contract)?;
+    match table.submit(
+        *Uuid::new_v4().as_bytes(),
+        &Operation::Commit {
+            changes: &[Change::Update {
+                row: FENCE_ROW,
+                version: f.version,
+                values: &values,
+            }],
+        },
+    ) {
+        Ok(Outcome::Committed(_)) => Ok(()),
+        Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
+        _ => Err(StoreError::Engine(
+            "commercial policy revision advance outcome unknown".into(),
+        )),
+    }
+}
+
 /// Open a freshly provisioned dedicated lab RACK and insert its first fence.
 /// The caller must hold exclusive provisioning custody and independently
 /// verify the table is empty. Never call during normal startup or recovery.

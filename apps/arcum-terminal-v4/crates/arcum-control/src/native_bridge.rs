@@ -5,7 +5,7 @@ use arcum_domain::{
     common_authority::{Issuer, Target},
     execution_authority::{operation_digest, Capability},
     inventory::{InventoryResource, RelationRule, ResourceRelation, ResourceType},
-    ship::{ShipContext, ShipRole},
+    ship::{PilotKind, ShipContext, ShipRole},
     typed_read::{ReadRequest, ReadTool, MAX_FILE_CREATE},
 };
 use arcum_store::{
@@ -34,15 +34,22 @@ use uuid::Uuid;
 
 /// Construct only after independent account identity verification. The
 /// legacy tenant bearer must not be converted into this extension.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct VerifiedAccount {
     user: Uuid,
     expires: u64,
     session_pin: Option<[u8; 32]>,
+    active_ship_id: Option<Uuid>,
+    ships: Arc<[Uuid]>,
 }
 impl VerifiedAccount {
     pub(crate) fn with_session_pin(mut self, pin: [u8; 32]) -> Self {
         self.session_pin = Some(pin);
+        self
+    }
+    pub(crate) fn with_ships(mut self, active_ship_id: Uuid, ships: Vec<Uuid>) -> Self {
+        self.active_ship_id = Some(active_ship_id);
+        self.ships = ships.into();
         self
     }
     pub(crate) fn user(&self) -> Uuid {
@@ -50,6 +57,12 @@ impl VerifiedAccount {
     }
     pub(crate) fn expires(&self) -> u64 {
         self.expires
+    }
+    pub(crate) fn active_ship_id(&self) -> Option<Uuid> {
+        self.active_ship_id
+    }
+    pub(crate) fn ships(&self) -> &[Uuid] {
+        &self.ships
     }
     pub fn from_authenticated_account(user: Uuid, expires: u64) -> Option<Self> {
         if user.is_nil() || expires == 0 {
@@ -59,6 +72,8 @@ impl VerifiedAccount {
                 user,
                 expires,
                 session_pin: None,
+                active_ship_id: None,
+                ships: Arc::from([]),
             })
         }
     }
@@ -81,6 +96,9 @@ pub struct NativeBridge {
     registry: ShipRuntimeRegistry,
     catalog: BridgeCatalog,
     commercial: Option<ShipCommercial>,
+    vault: Option<arcum_store::vault::VaultStore>,
+    radio: Option<arcum_store::radio::RadioStore>,
+    connectors: Option<arcum_store::ship_authority::connectors::ShipConnectorStore>,
     observations: Option<Arc<crate::native_observation::Hub>>,
     files: Option<FileAccess>,
     terminals: Option<Arc<TerminalAccess>>,
@@ -95,6 +113,9 @@ impl NativeBridge {
             registry,
             catalog,
             commercial: None,
+            vault: None,
+            radio: None,
+            connectors: None,
             observations: None,
             files: None,
             terminals: None,
@@ -103,6 +124,21 @@ impl NativeBridge {
     }
     pub fn with_commercial(mut self, commercial: ShipCommercial) -> Self {
         self.commercial = Some(commercial);
+        self
+    }
+    pub fn with_vault(mut self, vault: arcum_store::vault::VaultStore) -> Self {
+        self.vault = Some(vault);
+        self
+    }
+    pub fn with_radio(mut self, radio: arcum_store::radio::RadioStore) -> Self {
+        self.radio = Some(radio);
+        self
+    }
+    pub fn with_connectors(
+        mut self,
+        connectors: arcum_store::ship_authority::connectors::ShipConnectorStore,
+    ) -> Self {
+        self.connectors = Some(connectors);
         self
     }
     pub(crate) fn with_observations(
@@ -209,6 +245,59 @@ impl NativeBridge {
             .route("/v4/ship", get(ship))
             .route("/v4/ship/inventory", get(inventory))
             .route("/v4/ship/workspace", get(workspace))
+            .route("/v4/ship/entitlements", get(entitlements))
+            .route("/v4/ship/connector-templates", get(connector_templates))
+            .route(
+                "/v4/ship/connectors",
+                get(list_connectors)
+                    .post(create_connector)
+                    .layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/v4/ship/connectors/{id}/tools",
+                get(list_connector_tools)
+                    .post(create_connector_tool)
+                    .layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/v4/mcp",
+                get(mcp_discovery)
+                    .post(mcp_rpc)
+                    .layer(axum::extract::DefaultBodyLimit::max(65536)),
+            )
+            .route(
+                "/v4/ship/connector-grants",
+                get(list_connector_grants)
+                    .post(upsert_connector_grant)
+                    .layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+            .route("/v4/ship/mcp/logs", get(list_mcp_logs))
+            .route(
+                "/v4/radio/timeline",
+                get(list_radio_timeline)
+                    .post(create_radio_timeline_post)
+                    .layer(axum::extract::DefaultBodyLimit::max(16384)),
+            )
+            .route(
+                "/v4/radio/chats",
+                get(list_radio_chats)
+                    .post(create_radio_chat_message)
+                    .layer(axum::extract::DefaultBodyLimit::max(16384)),
+            )
+            .route(
+                "/v4/radio/inbox",
+                get(list_radio_inbox)
+                    .post(create_radio_inbox_item)
+                    .layer(axum::extract::DefaultBodyLimit::max(16384)),
+            )
+            .route("/v4/radio/inbox/{id}/read", post(mark_radio_inbox_read))
+            .route(
+                "/v4/ship/blobs",
+                get(list_ship_blobs)
+                    .post(create_ship_blob)
+                    .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
+            )
+            .route("/v4/ship/blobs/{id}", get(get_ship_blob))
             .route("/v4/terminal/orders", get(orders))
             .with_state(Arc::new(self))
     }
@@ -216,10 +305,32 @@ impl NativeBridge {
 #[derive(Serialize)]
 struct ShipView {
     ship: Uuid,
+    active_ship_id: Uuid,
+    ships: Vec<Uuid>,
+    pilot_id: Uuid,
+    pilot_kind: PilotKind,
     role: ShipRole,
     mode: &'static str,
     membership_revision: u64,
     policy_revision: u64,
+}
+
+fn account_ships(a: &VerifiedAccount, current: Uuid) -> Vec<Uuid> {
+    let mut ships: Vec<Uuid> = Vec::new();
+    if let Some(active) = a.active_ship_id() {
+        if !active.is_nil() {
+            ships.push(active);
+        }
+    }
+    if !ships.contains(&current) {
+        ships.push(current);
+    }
+    for &id in a.ships() {
+        if !id.is_nil() && !ships.contains(&id) {
+            ships.push(id);
+        }
+    }
+    ships
 }
 #[derive(Serialize)]
 struct InventoryView {
@@ -269,8 +380,13 @@ async fn ship(
         if now().is_none_or(|n| n >= a.expires) {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        let ships = account_ships(&a, ctx.ship_id());
         Ok::<_, StatusCode>(ShipView {
             ship: ctx.ship_id(),
+            active_ship_id: ctx.ship_id(),
+            ships,
+            pilot_id: ctx.user_id(),
+            pilot_kind: ctx.pilot_kind(),
             role: ctx.role(),
             mode,
             membership_revision: ctx.membership_revision(),
@@ -358,9 +474,14 @@ async fn bootstrap(
         if ended >= a.expires {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        let ships = account_ships(&a, ctx.ship_id());
         Ok::<_, StatusCode>(BootstrapView {
             ship: ShipView {
                 ship: ctx.ship_id(),
+                active_ship_id: ctx.ship_id(),
+                ships,
+                pilot_id: ctx.user_id(),
+                pilot_kind: ctx.pilot_kind(),
                 role: ctx.role(),
                 mode,
                 membership_revision: ctx.membership_revision(),
@@ -561,33 +682,107 @@ async fn workspace(
     Ok(private(result))
 }
 
+
 #[derive(Serialize)]
-struct OrdersView {
-    ship: Uuid,
-    orders: Vec<arcum_store::commercial::ship::orders::OrderSummary>,
+struct ConnectorTemplatesView {
+    templates: Vec<arcum_domain::connectors::ConnectorTemplate>,
 }
-async fn orders(
+
+#[derive(Serialize)]
+struct ConnectorItemView {
+    #[serde(flatten)]
+    connector: arcum_domain::connectors::ConnectorRecord,
+    secret: Option<arcum_domain::connectors::SecretMetadata>,
+    tool_count: usize,
+}
+
+#[derive(Serialize)]
+struct ConnectorsListView {
+    ship: Uuid,
+    vault_ready: bool,
+    connectors: Vec<ConnectorItemView>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateConnectorRequest {
+    name: String,
+    template_id: Option<String>,
+    provider: Option<String>,
+    transport: Option<arcum_domain::connectors::ConnectorTransport>,
+    endpoint_url: String,
+    secret_value: Option<String>,
+    secret_label: Option<String>,
+    secret_kind: Option<arcum_domain::connectors::SecretKind>,
+}
+
+#[derive(Serialize)]
+struct ConnectorToolsView {
+    ship: Uuid,
+    connector_id: Uuid,
+    tools: Vec<arcum_domain::connectors::DynamicToolRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateDynamicToolRequest {
+    name: String,
+    kind: arcum_domain::connectors::DynamicToolKind,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_tool_schema")]
+    input_schema: serde_json::Value,
+}
+
+fn default_tool_schema() -> serde_json::Value {
+    serde_json::json!({ "type": "object", "properties": {} })
+}
+
+async fn connector_templates(
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let _ = account(auth)?;
+    Ok(private(ConnectorTemplatesView {
+        templates: arcum_domain::connectors::builtin_connector_templates(),
+    }))
+}
+
+async fn list_connectors(
     State(state): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     let result = tokio::task::spawn_blocking(move || {
-        let c = state
-            .commercial
+        let store = state
+            .connectors
             .as_ref()
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let ctx = state.registry.select_member(a.user).map_err(status)?;
-        let orders = c.own_orders(&ctx).map_err(status)?;
-        // Revalidate membership after crossing the distinct commercial RACK.
-        if state.registry.select_member(a.user).map_err(status)? != ctx {
-            return Err(StatusCode::CONFLICT);
+        let list = store.list_connectors(&ctx).map_err(status)?;
+        let ids: Vec<Uuid> = list.iter().map(|c| c.id).collect();
+        let counts = store.count_tools_by_connector(&ctx, &ids).map_err(status)?;
+        let mut items = Vec::with_capacity(list.len());
+        for c in list {
+            let secret = match (c.secret_ref_id, state.vault.as_ref()) {
+                (Some(sid), Some(vault)) => vault
+                    .get_secret_metadata(ctx.ship_id(), sid)
+                    .map_err(status)?,
+                _ => None,
+            };
+            let tool_count = counts.get(&c.id).copied().unwrap_or(0);
+            items.push(ConnectorItemView {
+                connector: c,
+                secret,
+                tool_count,
+            });
         }
         if now().is_none_or(|n| n >= a.expires) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        Ok::<_, StatusCode>(OrdersView {
+        Ok::<_, StatusCode>(ConnectorsListView {
             ship: ctx.ship_id(),
-            orders,
+            vault_ready: state.vault.is_some(),
+            connectors: items,
         })
     })
     .await
@@ -595,968 +790,747 @@ async fn orders(
     Ok(private(result))
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InstallTokenRequest {
-    resource: Option<Uuid>,
-    read: bool,
-    write: bool,
-    expires_at: u64,
-}
-async fn install_token(
-    State(s): State<Arc<NativeBridge>>,
+async fn create_connector(
+    State(state): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<InstallTokenRequest>,
+    Json(req): Json<CreateConnectorRequest>,
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
-    let (store, origin) = s
-        .install_tokens
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
-        || origins.next().is_some()
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let store = store.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let ctx = s.registry.select_member(a.user).map_err(status)?;
+        let store = state
+            .connectors
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        if ctx.role() != ShipRole::Master {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if n >= a.expires {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        let token = store
-            .issue_install(&ctx, q.resource, q.read, q.write, q.expires_at, n)
-            .map_err(status)?;
-        Ok::<_, StatusCode>(serde_json::json!({"token":token,"expires_at":q.expires_at}))
+        let current_ent = if let Some(c) = state.commercial.as_ref() {
+            match c.check_inventory_allowance(1) {
+                Ok(ent) => Some(ent),
+                Err(StoreError::Denied) => {
+                    return Ok::<_, StatusCode>((
+                        StatusCode::FORBIDDEN,
+                        serde_json::json!({
+                            "error": "inventory_limit_exceeded",
+                            "message": "Ship inventory limit reached; upgrade subscription plan to add more connectors"
+                        }),
+                    ));
+                }
+                Err(err) => return Err(status(err)),
+            }
+        } else {
+            None
+        };
+
+        let (source, provider, transport, default_secret_kind) =
+            if let Some(tid) = req.template_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let tpl = arcum_domain::connectors::find_connector_template(tid)
+                    .ok_or(StatusCode::BAD_REQUEST)?;
+                (
+                    arcum_domain::connectors::ConnectorSource::Template {
+                        template_id: tpl.template_id,
+                    },
+                    req.provider
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or(tpl.provider),
+                    req.transport.unwrap_or(tpl.transport),
+                    tpl.required_secret_kind
+                        .unwrap_or(arcum_domain::connectors::SecretKind::ApiKey),
+                )
+            } else {
+                let provider = req
+                    .provider
+                    .filter(|p| !p.trim().is_empty())
+                    .ok_or(StatusCode::BAD_REQUEST)?;
+                let transport = req.transport.ok_or(StatusCode::BAD_REQUEST)?;
+                (
+                    arcum_domain::connectors::ConnectorSource::Custom,
+                    provider,
+                    transport,
+                    arcum_domain::connectors::SecretKind::ApiKey,
+                )
+            };
+
+        let mut secret_meta = None;
+        let mut secret_ref_id = None;
+        if let Some(raw_secret) = req.secret_value.as_deref().filter(|s| !s.is_empty()) {
+            let vault = state
+                .vault
+                .as_ref()
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let label = req
+                .secret_label
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| format!("{} credential", req.name.trim()));
+            let kind = req.secret_kind.unwrap_or(default_secret_kind);
+            let meta = vault
+                .put_secret(ctx.ship_id(), label, kind, raw_secret.as_bytes(), n)
+                .map_err(status)?;
+            secret_ref_id = Some(meta.secret_id);
+            secret_meta = Some(meta);
+        }
+
+        let record = arcum_domain::connectors::ConnectorRecord {
+            id: Uuid::new_v4(),
+            ship_id: ctx.ship_id(),
+            name: req.name.trim().to_string(),
+            source,
+            provider: provider.trim().to_string(),
+            transport,
+            endpoint_url: req.endpoint_url.trim().to_string(),
+            secret_ref_id,
+            enabled: true,
+            created_at: n,
+            updated_at: n,
+        };
+        if record.validate().is_err() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let saved = store.create_connector(&ctx, &record).map_err(status)?;
+        if let (Some(c), Some(ent)) = (state.commercial.as_ref(), current_ent) {
+            let _ = c.set_inventory_used(ent.inventory_used.saturating_add(1), n);
+        }
+        let item = ConnectorItemView {
+            connector: saved,
+            secret: secret_meta,
+            tool_count: 0,
+        };
+        Ok::<_, StatusCode>((
+            StatusCode::CREATED,
+            serde_json::to_value(item).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut r = (result.0, Json(result.1)).into_response();
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(r)
+}
+
+async fn list_connector_tools(
+    State(state): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    axum::extract::Path(connector_id): axum::extract::Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let store = state
+            .connectors
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        if store
+            .get_connector(&ctx, connector_id)
+            .map_err(status)?
+            .is_none()
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let tools = store.list_tools(&ctx, connector_id).map_err(status)?;
+        if now().is_none_or(|n| n >= a.expires) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(ConnectorToolsView {
+            ship: ctx.ship_id(),
+            connector_id,
+            tools,
+        })
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     Ok(private(result))
 }
 
-async fn file_script(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
-    account(auth)?;
-    Ok(asset(
-        "text/javascript; charset=utf-8",
-        include_str!("native_bridge_assets/server-files.js"),
-    ))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileBody {
-    resource: Uuid,
-    visibility: Uuid,
-    tool: Uuid,
-    grant: Uuid,
-    operation: arcum_domain::typed_read::ReadRequest,
-    #[serde(default)]
-    payload: Vec<u8>,
-}
-fn same_file_origin(headers: &HeaderMap, expected: &str) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    origins
-        .next()
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|got| crate::native_runtime::origin_allowed(got, expected))
-        && origins.next().is_none()
-}
-
-fn file_device(
-    workspace: &arcum_store::ship_authority::workspace::Workspace,
-) -> Option<(Uuid, u64)> {
-    let server = workspace.server.as_ref()?;
-    Some((server.connector?, server.generation?))
-}
-
-fn file_tool_version(
-    workspace: &arcum_store::ship_authority::workspace::Workspace,
-    request: &FileBody,
-    checked: u64,
-) -> Option<u64> {
-    use arcum_store::ship_authority::workspace::Availability;
-    if checked >= workspace.visibility_expires
-        || workspace
-            .server
-            .as_ref()
-            .and_then(|server| server.expires_at)
-            .is_some_and(|expires| checked >= expires)
-    {
-        return None;
-    }
-    workspace.tools.iter().find_map(|tool| {
-        (tool.id == request.tool
-            && tool.operation == request.operation.kind()
-            && tool.grants.contains(&request.grant)
-            && matches!(tool.availability, Availability::Candidate)
-            && tool.valid_until.is_some_and(|expires| checked < expires))
-        .then_some(tool.version)
-    })
-}
-
-struct FileAuthorization {
-    context: ShipContext,
-    workspace: Workspace,
-    device: (Uuid, u64),
-    tool_version: u64,
-}
-
-fn authorize_file(
-    bridge: &NativeBridge,
-    account: VerifiedAccount,
-    request: &FileBody,
-    unavailable: StatusCode,
-) -> Result<FileAuthorization, StatusCode> {
-    let started = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if started >= account.expires {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let (context, workspace) = bridge
-        .registry
-        .workspace_with_member(
-            account.user,
-            &bridge.catalog(),
-            request.visibility,
-            request.resource,
-            started,
-        )
-        .map_err(status)?;
-    let checked = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if checked >= account.expires {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let tool_version = file_tool_version(&workspace, request, checked).ok_or(unavailable)?;
-    let device = file_device(&workspace).ok_or(unavailable)?;
-    Ok(FileAuthorization {
-        context,
-        workspace,
-        device,
-        tool_version,
-    })
-}
-
-impl FileAuthorization {
-    fn matches(&self, other: &Self) -> bool {
-        self.context == other.context
-            && self.workspace.resource == other.workspace.resource
-            && self.device == other.device
-            && self.tool_version == other.tool_version
-    }
-}
-
-fn run_file(
-    bridge: &NativeBridge,
-    account: VerifiedAccount,
-    request: &FileBody,
-    before: &FileAuthorization,
-) -> Result<crate::native_files::CompletedFile, StatusCode> {
-    let runtime = bridge
-        .files
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let output = crate::native_files::execute_with_job(
-        runtime.runtime.provider().as_ref(),
-        &bridge.registry,
-        &bridge.catalog(),
-        &before.context,
-        crate::native_files::Request {
-            resource: &before.workspace.resource,
-            tool: request.tool,
-            grant: request.grant,
-            operation: &request.operation,
-            payload: &request.payload,
-            account_expires: account.expires,
-            visibility_expires: before.workspace.visibility_expires,
-        },
-    )
-    .map_err(|error| match error {
-        crate::native_delivery::DeliveryError::Claim(error) => status(error),
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
-    // A completed native operation does not authorize disclosure by itself.
-    let after = authorize_file(bridge, account, request, StatusCode::CONFLICT)?;
-    if !before.matches(&after) {
-        return Err(StatusCode::CONFLICT);
-    }
-    Ok(output)
-}
-
-fn admit_file_worker(
-    bridge: &NativeBridge,
-    headers: &HeaderMap,
-) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
-    let mount = bridge
-        .files
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(headers, &mount.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    Arc::clone(&mount.slots)
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-}
-
-async fn files(
-    State(bridge): State<Arc<NativeBridge>>,
+async fn create_connector_tool(
+    State(state): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(request): Json<FileBody>,
-) -> Result<Response, StatusCode> {
-    let account = account(auth)?;
-    let permit = admit_file_worker(&bridge, &headers)?;
-    let completed = tokio::task::spawn_blocking(move || {
-        // Keep the slot until native processing ends, even if HTTP disconnects.
-        let _permit = permit;
-        let before = authorize_file(&bridge, account, &request, StatusCode::FORBIDDEN)?;
-        run_file(&bridge, account, &request, &before)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(serde_json::json!({"bytes":completed.bytes})))
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CopyFileBody {
-    source: CopyEndpoint,
-    destination: CopyEndpoint,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CopyEndpoint {
-    resource: Uuid,
-    visibility: Uuid,
-    tool: Uuid,
-    grant: Uuid,
-    path: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileGrant {
-    tool: Uuid,
-    grant: Uuid,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MoveFileBody {
-    source: CopyEndpoint,
-    destination: CopyEndpoint,
-    stat: FileGrant,
-    remove: FileGrant,
-}
-
-#[derive(Deserialize)]
-struct MoveSourceStat {
-    identity: [u8; 32],
-    size_bytes: u64,
-}
-
-impl CopyEndpoint {
-    fn request(&self, operation: ReadRequest, payload: Vec<u8>) -> FileBody {
-        FileBody {
-            resource: self.resource,
-            visibility: self.visibility,
-            tool: self.tool,
-            grant: self.grant,
-            operation,
-            payload,
-        }
-    }
-
-    fn request_with_grant(&self, grant: FileGrant, operation: ReadRequest) -> FileBody {
-        let mut request = self.request(operation, Vec::new());
-        request.tool = grant.tool;
-        request.grant = grant.grant;
-        request
-    }
-}
-
-async fn copy_file(
-    State(bridge): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(request): Json<CopyFileBody>,
-) -> Result<Response, StatusCode> {
-    transfer_file(bridge, account(auth)?, headers, request, None).await
-}
-
-async fn move_resource_file(
-    State(bridge): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(request): Json<MoveFileBody>,
-) -> Result<Response, StatusCode> {
-    transfer_file(
-        bridge,
-        account(auth)?,
-        headers,
-        CopyFileBody {
-            source: request.source,
-            destination: request.destination,
-        },
-        Some((request.stat, request.remove)),
-    )
-    .await
-}
-
-// Separate the destination recheck from source dispatch so a failed
-// recheck cannot accidentally become an unconfirmed removal attempt.
-fn remove_after_destination_recheck<T>(
-    recheck: impl FnOnce() -> Result<(), StatusCode>,
-    remove: impl FnOnce() -> Option<T>,
-) -> Result<Option<T>, StatusCode> {
-    recheck()?;
-    Ok(remove())
-}
-
-#[cfg(test)]
-#[test]
-fn move_removal_requires_fresh_destination_before_dispatch() {
-    for status in [
-        StatusCode::UNAUTHORIZED,
-        StatusCode::FORBIDDEN,
-        StatusCode::CONFLICT,
-        StatusCode::SERVICE_UNAVAILABLE,
-    ] {
-        assert_eq!(
-            remove_after_destination_recheck(
-                || Err(status),
-                || -> Option<()> { panic!("source removal dispatched after destination denial") }
-            ),
-            Err(status)
-        );
-    }
-    let checked = std::cell::Cell::new(false);
-    assert_eq!(
-        remove_after_destination_recheck(
-            || {
-                checked.set(true);
-                Ok(())
-            },
-            || {
-                assert!(checked.get());
-                Some(7)
-            },
-        ),
-        Ok(Some(7))
-    );
-    assert_eq!(
-        remove_after_destination_recheck(|| Ok(()), || None::<()>),
-        Ok(None)
-    );
-}
-
-async fn transfer_file(
-    bridge: Arc<NativeBridge>,
-    account: VerifiedAccount,
-    headers: HeaderMap,
-    request: CopyFileBody,
-    move_grants: Option<(FileGrant, FileGrant)>,
-) -> Result<Response, StatusCode> {
-    let permit = admit_file_worker(&bridge, &headers)?;
-    if request.source.resource == request.destination.resource {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let response = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        let source = request.source.request(
-            ReadRequest::FileRead {
-                path: request.source.path.clone(),
-                offset: 0,
-                length: MAX_FILE_CREATE + 1,
-            },
-            Vec::new(),
-        );
-        let create = |payload: Vec<u8>| {
-            request.destination.request(
-                ReadRequest::FileCreate {
-                    path: request.destination.path.clone(),
-                    length: payload.len() as u32,
-                    content_digest: operation_digest(&payload),
-                },
-                payload,
-            )
-        };
-        let empty = create(Vec::new());
-        for request in [&source, &empty] {
-            request
-                .operation
-                .validate_payload(&request.payload)
-                .map_err(|_| StatusCode::BAD_REQUEST)?;
-        }
-        let destination_before = authorize_file(&bridge, account, &empty, StatusCode::FORBIDDEN)?;
-        let source_before = authorize_file(&bridge, account, &source, StatusCode::FORBIDDEN)?;
-        if source_before.context != destination_before.context {
-            return Err(StatusCode::CONFLICT);
-        }
-
-        let removal = if let Some((stat_grant, remove_grant)) = move_grants {
-            let stat = request.source.request_with_grant(
-                stat_grant,
-                ReadRequest::FileStat {
-                    path: request.source.path.clone(),
-                },
-            );
-            let stat_before = authorize_file(&bridge, account, &stat, StatusCode::FORBIDDEN)?;
-            if stat_before.context != source_before.context
-                || stat_before.device != source_before.device
-                || stat_before.workspace.resource != source_before.workspace.resource
-            {
-                return Err(StatusCode::CONFLICT);
-            }
-            let stat = run_file(&bridge, account, &stat, &stat_before)?;
-            let snapshot: MoveSourceStat =
-                serde_json::from_slice(&stat.bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            if snapshot.identity == [0; 32] {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            if snapshot.size_bytes > u64::from(MAX_FILE_CREATE) {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            let remove = request.source.request_with_grant(
-                remove_grant,
-                ReadRequest::FileRemove {
-                    path: request.source.path.clone(),
-                    expected_digest: operation_digest(&[]),
-                    expected_identity: Some(snapshot.identity),
-                },
-            );
-            let remove_before = authorize_file(&bridge, account, &remove, StatusCode::FORBIDDEN)?;
-            if remove_before.context != source_before.context
-                || remove_before.device != source_before.device
-                || remove_before.workspace.resource != source_before.workspace.resource
-            {
-                return Err(StatusCode::CONFLICT);
-            }
-            Some((remove, remove_before, snapshot))
-        } else {
-            None
-        };
-
-        let read = run_file(&bridge, account, &source, &source_before)?;
-        if read.bytes.len() > MAX_FILE_CREATE as usize {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        if removal
-            .as_ref()
-            .is_some_and(|(_, _, snapshot)| snapshot.size_bytes != read.bytes.len() as u64)
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        let destination = create(read.bytes);
-        let destination_current =
-            authorize_file(&bridge, account, &destination, StatusCode::FORBIDDEN)?;
-        if !destination_before.matches(&destination_current) {
-            return Err(StatusCode::CONFLICT);
-        }
-        let written = run_file(&bridge, account, &destination, &destination_current)?;
-        let mut response = serde_json::json!({
-            "copied_bytes": destination.payload.len(),
-            "source_job": read.job,
-            "destination_job": written.job,
-        });
-        if let Some((mut removal, original, snapshot)) = removal {
-            removal.operation = ReadRequest::FileRemove {
-                path: request.source.path,
-                expected_digest: operation_digest(&destination.payload),
-                expected_identity: Some(snapshot.identity),
-            };
-            let current = authorize_file(&bridge, account, &removal, StatusCode::FORBIDDEN);
-            let removed = match current {
-                Ok(current) if original.matches(&current) => {
-                    // Source authorization may have taken long enough for the
-                    // destination binding or grant to change. Refuse removal
-                    // before dispatch if that authority no longer matches.
-                    remove_after_destination_recheck(
-                        || {
-                            let guard = authorize_file(
-                                &bridge,
-                                account,
-                                &destination,
-                                StatusCode::CONFLICT,
-                            )?;
-                            if !destination_current.matches(&guard) {
-                                return Err(StatusCode::CONFLICT);
-                            }
-                            Ok(())
-                        },
-                        || run_file(&bridge, account, &removal, &current).ok(),
-                    )?
-                }
-                _ => None,
-            };
-            let destination_after =
-                authorize_file(&bridge, account, &destination, StatusCode::CONFLICT)?;
-            if !destination_current.matches(&destination_after) {
-                return Err(StatusCode::CONFLICT);
-            }
-            response["source_removal"] = serde_json::json!(if removed.is_some() {
-                "confirmed"
-            } else {
-                "unconfirmed"
-            });
-            if let Some(completed) = removed {
-                response["removal_job"] = serde_json::json!(completed.job);
-            }
-        }
-        Ok::<_, StatusCode>(response)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(private(response))
-}
-
-#[cfg(test)]
-#[test]
-fn file_runtime_origin_is_exact_and_single() {
-    use axum::http::HeaderValue;
-    let expected = "https://lab.example:8443";
-    assert!(crate::native_runtime::valid_origin(expected));
-    let mut hs = HeaderMap::new();
-    assert!(!same_file_origin(&hs, expected));
-    hs.insert(header::ORIGIN, HeaderValue::from_static("null"));
-    assert!(!same_file_origin(&hs, expected));
-    hs.insert(
-        header::ORIGIN,
-        HeaderValue::from_static("https://other.example:8443"),
-    );
-    assert!(!same_file_origin(&hs, expected));
-    hs.insert(
-        header::ORIGIN,
-        HeaderValue::from_static("https://lab.example:8443"),
-    );
-    assert!(same_file_origin(&hs, expected));
-    hs.append(
-        header::ORIGIN,
-        HeaderValue::from_static("https://lab.example:8443"),
-    );
-    assert!(!same_file_origin(&hs, expected));
-}
-
-#[cfg(test)]
-#[test]
-fn file_output_requires_current_exact_tool_and_device() {
-    use arcum_domain::{
-        execution_authority::Capability,
-        inventory::{InventoryResource, ResourceType},
-        typed_read::{ReadKind, ReadRequest},
-    };
-    use arcum_store::ship_authority::{
-        server::ServerView,
-        workspace::{Availability, ToolView, Workspace},
-    };
-
-    let mut request = FileBody {
-        resource: Uuid::new_v4(),
-        visibility: Uuid::new_v4(),
-        tool: Uuid::new_v4(),
-        grant: Uuid::new_v4(),
-        operation: ReadRequest::DirectoryList {
-            path: None,
-            max_entries: 8,
-        },
-        payload: Vec::new(),
-    };
-    let connector = Uuid::new_v4();
-    let mut view = Workspace {
-        resource: InventoryResource {
-            id: request.resource,
-            ship_id: Uuid::new_v4(),
-            resource_type: ResourceType {
-                id: "server".into(),
-                version: 1,
-            },
-            name: "fixture".into(),
-            revision: 1,
-        },
-        fence: 4,
-        origin: "brought_in",
-        mode: "ready",
-        visibility_expires: 200,
-        tools: vec![ToolView {
-            id: request.tool,
-            version: 2,
-            operation: ReadKind::DirectoryList,
-            capability: Capability::FilesRead,
-            grants: vec![request.grant],
-            availability: Availability::Candidate,
-            valid_until: Some(190),
-        }],
-        server: Some(ServerView {
-            enrollment: "enrolled",
-            binding: "bound",
-            generation: Some(7),
-            connector: Some(connector),
-            expires_at: Some(210),
-            capabilities: Vec::new(),
-            details: None,
-            signal: "fixture",
-        }),
-    };
-    assert_eq!(file_device(&view), Some((connector, 7)));
-    assert_eq!(file_tool_version(&view, &request, 189), Some(2));
-    assert_eq!(file_tool_version(&view, &request, 190), None);
-    request.operation = ReadRequest::FileStat {
-        path: "fixture".into(),
-    };
-    assert_eq!(file_tool_version(&view, &request, 189), None);
-    request.operation = ReadRequest::DirectoryList {
-        path: None,
-        max_entries: 8,
-    };
-    view.server.as_mut().unwrap().expires_at = Some(189);
-    assert_eq!(file_tool_version(&view, &request, 189), None);
-    view.server.as_mut().unwrap().connector = Some(Uuid::new_v4());
-    assert_ne!(file_device(&view), Some((connector, 7)));
-}
-
-// Bounded browser sessions; only trusted runtime composition can mount them.
-const TERMINAL_SLOTS: usize = 8;
-struct TerminalEntry {
-    owner: Uuid,
-    account_expires: u64,
-    session_pin: [u8; 32],
-    expires: u64,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-    session: std::sync::Mutex<crate::native_terminal::Session>,
-    _slot: tokio::sync::OwnedSemaphorePermit,
-}
-struct TerminalAccess {
-    runtime: Arc<dyn crate::native_terminal::TerminalRuntime>,
-    origin: String,
-    slots: Arc<tokio::sync::Semaphore>,
-    sessions: std::sync::Mutex<std::collections::HashMap<Uuid, Arc<TerminalEntry>>>,
-}
-// Detach exactly the entry that was just authenticated. A concurrent close
-// or expiry may have removed it already; never take a different entry.
-fn detach_exact<T>(
-    entries: &std::sync::Mutex<std::collections::HashMap<Uuid, Arc<T>>>,
-    id: Uuid,
-    expected: &Arc<T>,
-) -> Option<Arc<T>> {
-    let mut entries = entries.lock().ok()?;
-    if !entries
-        .get(&id)
-        .is_some_and(|entry| Arc::ptr_eq(entry, expected))
-    {
-        return None;
-    }
-    entries.remove(&id)
-}
-
-#[cfg(test)]
-#[test]
-fn graceful_detachment_is_exact_and_preserves_inflight_ownership() {
-    let id = Uuid::new_v4();
-    let entry = Arc::new(1u8);
-    let wrong = Arc::new(2u8);
-    let map = std::sync::Mutex::new(std::collections::HashMap::from([(id, Arc::clone(&entry))]));
-    assert!(detach_exact(&map, id, &wrong).is_none());
-    let detached = detach_exact(&map, id, &entry).unwrap();
-    assert!(Arc::ptr_eq(&detached, &entry));
-    assert!(detach_exact(&map, id, &entry).is_none());
-    // The detached owner keeps its local permit/transport alive until the
-    // bounded close attempt ends. Removing a map entry is not worker proof.
-    assert_eq!(Arc::strong_count(&entry), 2);
-}
-
-impl TerminalAccess {
-    fn remove(&self, id: Uuid) {
-        let entry = if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(&id)
-        } else {
-            None
-        };
-        if let Some(entry) = entry {
-            entry
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Release);
-            // Local cancellation releases only the browser permit. Neither
-            // disconnect nor expiry proves the supervisor reaped the worker.
-        }
-    }
-}
-fn terminal_error(e: crate::native_delivery::DeliveryError) -> StatusCode {
-    match e {
-        crate::native_delivery::DeliveryError::Claim(e) => status(e),
-        crate::native_delivery::DeliveryError::Clock => StatusCode::CONFLICT,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    }
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsoleOpen {
-    resource: Uuid,
-    visibility: Uuid,
-    tool: Uuid,
-    grant: Uuid,
-    cols: u16,
-    rows: u16,
-}
-async fn terminal_open(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<ConsoleOpen>,
+    axum::extract::Path(connector_id): axum::extract::Path<Uuid>,
+    Json(req): Json<CreateDynamicToolRequest>,
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
-    let session_pin = a.session_pin.ok_or(StatusCode::FORBIDDEN)?;
-    let t = s.terminals.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(&headers, &t.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if [q.resource, q.visibility, q.tool, q.grant]
-        .iter()
-        .any(Uuid::is_nil)
-        || !(1..=500).contains(&q.cols)
-        || !(1..=200).contains(&q.rows)
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let slot = t
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let runtime = t.runtime.clone();
-    let session = tokio::task::spawn_blocking(move || {
-        crate::native_terminal::Session::open(
-            runtime.as_ref(),
-            &s.registry,
-            &s.catalog(),
-            crate::native_terminal::OpenRequest {
-                user: a.user,
-                account_expires: a.expires,
-                resource: q.resource,
-                visibility: q.visibility,
-                tool: q.tool,
-                grant: q.grant,
-                cols: q.cols,
-                rows: q.rows,
-            },
-        )
-        .map_err(terminal_error)
-    })
-    .await
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    let id = Uuid::new_v4();
-    let expires = session.expires();
-    let delay = expires
-        .checked_sub(now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?)
-        .filter(|x| *x > 0)
-        .ok_or(StatusCode::CONFLICT)?;
-    let cancelled = session.cancel_handle();
-    let entry = Arc::new(TerminalEntry {
-        owner: a.user,
-        account_expires: a.expires,
-        session_pin,
-        expires,
-        cancelled,
-        session: std::sync::Mutex::new(session),
-        _slot: slot,
-    });
-    {
-        let mut sessions = t
-            .sessions
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if sessions.contains_key(&id) {
-            return Err(StatusCode::CONFLICT);
-        }
-        sessions.insert(id, entry);
-    }
-    let weak = Arc::downgrade(&t);
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-        if let Some(t) = weak.upgrade() {
-            t.remove(id);
-        }
-    });
-    Ok(private(serde_json::json!({"session":id,"expires":expires})))
-}
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum ConsoleInput {
-    Input { bytes: Vec<u8> },
-    Resize { cols: u16, rows: u16 },
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsoleExchange {
-    session: Uuid,
-    input: Option<ConsoleInput>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConsoleClose {
-    session: Uuid,
-}
-fn terminal_entry(
-    t: &TerminalAccess,
-    a: VerifiedAccount,
-    id: Uuid,
-) -> Result<Arc<TerminalEntry>, StatusCode> {
-    let entry = t
-        .sessions
-        .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .get(&id)
-        .cloned()
-        .ok_or(StatusCode::CONFLICT)?;
-    if entry.owner != a.user
-        || entry.account_expires != a.expires
-        || a.session_pin != Some(entry.session_pin)
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    if entry.cancelled.load(std::sync::atomic::Ordering::Acquire)
-        || now().is_none_or(|n| n >= entry.expires)
-    {
-        t.remove(id);
-        return Err(StatusCode::CONFLICT);
-    }
-    Ok(entry)
-}
-async fn terminal_exchange(
-    State(s): State<Arc<NativeBridge>>,
-    auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<ConsoleExchange>,
-) -> Result<Response, StatusCode> {
-    use arcum_domain::terminal_wire::{Direction, Frame};
-    let a = account(auth)?;
-    let t = s.terminals.clone().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(&headers, &t.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let entry = terminal_entry(&t, a, q.session)?;
-    let input = q.input.map(|v| match v {
-        ConsoleInput::Input { bytes } => Frame::Input(bytes),
-        ConsoleInput::Resize { cols, rows } => Frame::Resize { cols, rows },
-    });
-    if input
-        .as_ref()
-        .is_some_and(|v| v.validate(Direction::ToConnector).is_err())
-    {
-        t.remove(q.session);
-        return Err(StatusCode::BAD_REQUEST);
-    }
     let result = tokio::task::spawn_blocking(move || {
-        let mut session = entry.session.try_lock().map_err(|_| StatusCode::CONFLICT)?;
-        if entry.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            session.close();
-            return Err(StatusCode::CONFLICT);
+        let store = state
+            .connectors
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        if ctx.role() != ShipRole::Master {
+            return Err(StatusCode::FORBIDDEN);
         }
-        session
-            .exchange(&s.registry, &s.catalog(), a.user, a.expires, input.as_ref())
-            .map_err(terminal_error)
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if store
+            .get_connector(&ctx, connector_id)
+            .map_err(status)?
+            .is_none()
+        {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        let tool = arcum_domain::connectors::DynamicToolRecord {
+            id: Uuid::new_v4(),
+            ship_id: ctx.ship_id(),
+            connector_id,
+            name: req.name.trim().to_string(),
+            kind: req.kind,
+            description: req.description.trim().to_string(),
+            input_schema: req.input_schema,
+            enabled: true,
+            created_at: n,
+        };
+        if tool.validate().is_err() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let saved = store.register_tool(&ctx, &tool).map_err(status)?;
+        Ok::<_, StatusCode>((
+            StatusCode::CREATED,
+            serde_json::to_value(saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ))
     })
-    .await;
-    match result {
-        Ok(Ok(Some(Frame::Output(bytes)))) => {
-            Ok(private(serde_json::json!({"bytes":bytes,"closed":false})))
-        }
-        Ok(Ok(None)) => Ok(private(serde_json::json!({"bytes":[],"closed":false}))),
-        Ok(Ok(Some(Frame::Closed))) => {
-            t.remove(q.session);
-            Ok(private(serde_json::json!({"bytes":[],"closed":true})))
-        }
-        Ok(Err(e)) => {
-            t.remove(q.session);
-            Err(e)
-        }
-        _ => {
-            t.remove(q.session);
-            Err(StatusCode::SERVICE_UNAVAILABLE)
-        }
-    }
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut r = (result.0, Json(result.1)).into_response();
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(r)
 }
-async fn terminal_close(
-    State(s): State<Arc<NativeBridge>>,
+
+
+#[derive(Serialize)]
+struct McpDiscoveryView {
+    #[serde(rename = "protocolVersion")]
+    protocol_version: &'static str,
+    #[serde(rename = "serverInfo")]
+    server_info: serde_json::Value,
+    ship_id: Uuid,
+    pilot_id: Uuid,
+    pilot_kind: arcum_domain::ship::PilotKind,
+    role: ShipRole,
+    capabilities: serde_json::Value,
+    connector_count: usize,
+    tool_count: usize,
+}
+
+#[derive(Deserialize)]
+struct JsonRpcRequest {
+    jsonrpc: String,
+    #[serde(default)]
+    id: serde_json::Value,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct ConnectorGrantsView {
+    ship: Uuid,
+    grants: Vec<arcum_domain::connectors::ConnectorPilotGrant>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpsertConnectorGrantRequest {
+    pilot_id: Uuid,
+    connector_id: Uuid,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default)]
+    rate_limit_per_min: u32,
+    #[serde(default)]
+    token_limit_monthly: u64,
+    #[serde(default)]
+    spend_limit_cents_monthly: u64,
+    #[serde(default)]
+    expires_at: u64,
+    #[serde(default = "default_true")]
+    active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+struct McpLogsView {
+    ship: Uuid,
+    logs: Vec<arcum_domain::connectors::ConnectorInvocationLog>,
+}
+
+fn jsonrpc_ok(id: serde_json::Value, result: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+fn jsonrpc_err(
+    id: serde_json::Value,
+    code: i64,
+    message: impl Into<String>,
+    data: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut err = serde_json::json!({
+        "code": code,
+        "message": message.into(),
+    });
+    if let Some(d) = data {
+        err["data"] = d;
+    }
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": err,
+    })
+}
+
+fn builtin_ship_mcp_tools() -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({
+            "name": "ship/status",
+            "description": "Return active Ship identity, Pilot rank/kind, and connector/vault readiness.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "builtin": true
+        }),
+        serde_json::json!({
+            "name": "ship/connectors",
+            "description": "List enabled connectors registered on the active Ship (non-secret metadata only).",
+            "inputSchema": { "type": "object", "properties": {} },
+            "builtin": true
+        }),
+        serde_json::json!({
+            "name": "ship/entitlements",
+            "description": "Read the active Ship subscription plan, cloud storage/inventory quotas, and executor tier from db-commercial.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "builtin": true
+        }),
+    ]
+}
+
+async fn mcp_discovery(
+    State(state): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
-    headers: HeaderMap,
-    Json(q): Json<ConsoleClose>,
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
-    let t = s
-        .terminals
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if !same_file_origin(&headers, &t.origin) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let entry = terminal_entry(t, a, q.session)?;
-    let entry = detach_exact(&t.sessions, q.session, &entry).ok_or(StatusCode::CONFLICT)?;
-    // Stop accepting new browser exchanges, but keep the local permit and
-    // transport alive for one bounded, currently authorized close attempt.
-    // A dropped HTTP request does not cancel the blocking cleanup task.
-    tokio::task::spawn_blocking(move || {
-        if let Ok(mut session) = entry.session.try_lock() {
-            let _ = session.exchange(
-                &s.registry,
-                &s.catalog(),
-                a.user,
-                a.expires,
-                Some(&arcum_domain::terminal_wire::Frame::Close),
-            );
-            session.close();
-        } else {
-            // An in-flight exchange owns the transport; revoke its local
-            // continuation instead of competing or replaying the close.
-            entry
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Release);
+    let result = tokio::task::spawn_blocking(move || {
+        let store = state
+            .connectors
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        let conns: Vec<_> = store
+            .list_connectors(&ctx)
+            .map_err(status)?
+            .into_iter()
+            .filter(|c| c.enabled)
+            .collect();
+        let mut dynamic_tools = 0usize;
+        for c in &conns {
+            let tools = store.list_tools(&ctx, c.id).map_err(status)?;
+            dynamic_tools += tools.into_iter().filter(|t| t.enabled).count();
         }
-    });
-    // Local disconnection only. Even a real worker ack is not independent
-    // descendant closure and must never release the native Terminal lease.
-    Ok(private(serde_json::json!({"disconnected":true})))
+        if now().is_none_or(|n| n >= a.expires) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        Ok::<_, StatusCode>(McpDiscoveryView {
+            protocol_version: "2025-03-26",
+            server_info: serde_json::json!({
+                "name": "arcum-terminal-v4-bridge",
+                "version": "4.0.0"
+            }),
+            ship_id: ctx.ship_id(),
+            pilot_id: ctx.user_id(),
+            pilot_kind: ctx.pilot_kind(),
+            role: ctx.role(),
+            capabilities: serde_json::json!({
+                "tools": { "listChanged": true }
+            }),
+            connector_count: conns.len(),
+            tool_count: dynamic_tools + 3,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
 }
-async fn terminal_asset(
+
+async fn mcp_rpc(
+    State(state): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
-    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(req): Json<JsonRpcRequest>,
 ) -> Result<Response, StatusCode> {
-    account(auth)?;
-    let (mime, body) = match name.as_str() {
-        "xterm.css" => (
-            "text/css; charset=utf-8",
-            include_str!("native_bridge_assets/console/xterm.css"),
-        ),
-        "xterm.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/xterm.mjs"),
-        ),
-        "addon-fit.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/addon-fit.mjs"),
-        ),
-        "terminal.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/terminal.mjs"),
-        ),
-        "terminal-wire.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/terminal-wire.mjs"),
-        ),
-        "terminal-client.mjs" => (
-            "text/javascript; charset=utf-8",
-            include_str!("native_bridge_assets/console/terminal-client.mjs"),
-        ),
-        "xterm.LICENSE" => (
-            "text/plain; charset=utf-8",
-            include_str!("native_bridge_assets/console/xterm.LICENSE"),
-        ),
-        "addon-fit.LICENSE" => (
-            "text/plain; charset=utf-8",
-            include_str!("native_bridge_assets/console/addon-fit.LICENSE"),
-        ),
-        _ => return Err(StatusCode::NOT_FOUND),
-    };
-    Ok(asset(mime, body))
-}
+    let a = account(auth)?;
+    let payload = tokio::task::spawn_blocking(move || {
+        let store = state
+            .connectors
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let ctx = state.registry.select_member(a.user).map_err(status)?;
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if req.jsonrpc != "2.0" {
+            return Ok::<_, StatusCode>(jsonrpc_err(
+                req.id,
+                -32600,
+                "Invalid Request: jsonrpc must be 2.0",
+                None,
+            ));
+        }
+
+        match req.method.as_str() {
+            "initialize" => Ok(jsonrpc_ok(
+                req.id,
+                serde_json::json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": { "listChanged": true } },
+                    "serverInfo": {
+                        "name": "arcum-terminal-v4-bridge",
+                        "version": "4.0.0"
+                    },
+                    "ship_id": ctx.ship_id(),
+                    "pilot_id": ctx.user_id(),
+                    "pilot_kind": ctx.pilot_kind(),
+                    "role": ctx.role()
+                }),
+            )),
+            "ping" => Ok(jsonrpc_ok(req.id, serde_json::json!({}))),
+            "tools/list" => {
+                let mut tools = builtin_ship_mcp_tools();
+                let conns = store.list_connectors(&ctx).map_err(status)?;
+                for c in conns.into_iter().filter(|c| c.enabled) {
+                    let list = store.list_tools(&ctx, c.id).map_err(status)?;
+                    for t in list.into_iter().filter(|t| t.enabled) {
+                        tools.push(serde_json::json!({
+                            "name": format!("{}/{}", c.name, t.name),
+                            "tool_name": t.name,
+                            "connector_id": c.id,
+                            "connector_name": c.name,
+                            "kind": t.kind,
+                            "description": t.description,
+                            "inputSchema": t.input_schema
+                        }));
+                    }
+                }
+                Ok(jsonrpc_ok(req.id, serde_json::json!({ "tools": tools })))
+            }
+            "tools/call" => {
+                let started = std::time::Instant::now();
+                let Some(raw_name) = req.params.get("name").and_then(|v| v.as_str()) else {
+                    return Ok(jsonrpc_err(
+                        req.id,
+                        -32602,
+                        "Invalid params: missing tool name",
+                        None,
+                    ));
+                };
+                let arguments = req
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+
+                // Built-in Ship discovery tools
+                if matches!(
+                    raw_name,
+                    "ship/status" | "ship/connectors" | "ship/entitlements"
+                ) {
+                    let structured = match raw_name {
+                        "ship/status" => {
+                            let conns = store.list_connectors(&ctx).map_err(status)?;
+                            serde_json::json!({
+                                "ship_id": ctx.ship_id(),
+                                "pilot_id": ctx.user_id(),
+                                "pilot_kind": ctx.pilot_kind(),
+                                "role": ctx.role(),
+                                "vault_ready": state.vault.is_some(),
+                                "commercial_ready": state.commercial.is_some(),
+                                "connector_count": conns.iter().filter(|c| c.enabled).count()
+                            })
+                        }
+                        "ship/connectors" => {
+                            let conns: Vec<_> = store
+                                .list_connectors(&ctx)
+                                .map_err(status)?
+                                .into_iter()
+                                .filter(|c| c.enabled)
+                                .map(|c| {
+                                    serde_json::json!({
+                                        "id": c.id,
+                                        "name": c.name,
+                                        "provider": c.provider,
+                                        "transport": c.transport,
+                                        "endpoint_url": c.endpoint_url,
+                                        "has_vault_secret": c.secret_ref_id.is_some()
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({ "ship_id": ctx.ship_id(), "connectors": conns })
+                        }
+                        "ship/entitlements" => {
+                            if let Some(c) = state.commercial.as_ref() {
+                                let ent = c.read_entitlements(&ctx).map_err(status)?;
+                                serde_json::to_value(ent)
+                                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                            } else {
+                                serde_json::json!({ "available": false })
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let log = arcum_domain::connectors::ConnectorInvocationLog {
+                        id: Uuid::new_v4(),
+                        ship_id: ctx.ship_id(),
+                        pilot_id: ctx.user_id(),
+                        pilot_kind: ctx.pilot_kind(),
+                        connector_id: Uuid::nil(),
+                        tool_name: raw_name.to_string(),
+                        status: "ok".into(),
+                        latency_ms,
+                        request_count: 1,
+                        tokens_used: 0,
+                        spend_cents: 0,
+                        created_at: n,
+                    };
+                    let _ = store.record_invocation_log(&ctx, &log);
+                    let text = serde_json::to_string(&structured)
+                        .unwrap_or_else(|_| "{}".to_string());
+                    return Ok(jsonrpc_ok(
+                        req.id,
+                        serde_json::json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": structured,
+                            "_meta": {
+                                "metering": {
+                                    "log_id": log.id,
+                                    "request_count": 1,
+                                    "tokens_used": 0,
+                                    "spend_cents": 0,
+                                    "latency_ms": latency_ms
+                                }
+                            }
+                        }),
+                    ));
+                }
+
+                // Dynamic connector tool lookup
+                let req_connector_id = req
+                    .params
+                    .get("connector_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok());
+                let est_tokens = req
+                    .params
+                    .get("estimated_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let est_spend = req
+                    .params
+                    .get("estimated_spend_cents")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+
+                let conns = store.list_connectors(&ctx).map_err(status)?;
+                let mut matched = None;
+                for c in conns.into_iter().filter(|c| c.enabled) {
+                    if let Some(cid) = req_connector_id {
+                        if c.id != cid {
+                            continue;
+                        }
+                    }
+                    let list = store.list_tools(&ctx, c.id).map_err(status)?;
+                    for t in list.into_iter().filter(|t| t.enabled) {
+                        let qualified = format!("{}/{}", c.name, t.name);
+                        if raw_name == qualified || raw_name == t.name {
+                            matched = Some((c.clone(), t));
+                            break;
+                        }
+                    }
+                    if matched.is_some() {
+                        break;
+                    }
+                }
+                let Some((conn, tool)) = matched else {
+                    return Ok(jsonrpc_err(
+                        req.id,
+                        -32602,
+                        format!("Unknown or disabled tool: {raw_name}"),
+                        None,
+                    ));
+                };
+
+                let commercial_limits = if let Some(c) = state.commercial.as_ref() {
+                    c.read_entitlements(&ctx)
+                        .ok()
+                        .map(|e| (e.connector_request_limit_monthly, e.ai_token_limit_monthly))
+                } else {
+                    None
+                };
+
+                match store
+                    .authorize_connector_invocation(
+                        &ctx,
+                        conn.id,
+                        &tool.name,
+                        est_tokens,
+                        est_spend,
+                        commercial_limits,
+                        n,
+                    )
+                    .map_err(status)?
+                {
+                    Ok(()) => {}
+                    Err(denial) => {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let log = arcum_domain::connectors::ConnectorInvocationLog {
+                            id: Uuid::new_v4(),
+                            ship_id: ctx.ship_id(),
+                            pilot_id: ctx.user_id(),
+                            pilot_kind: ctx.pilot_kind(),
+                            connector_id: conn.id,
+                            tool_name: tool.name.clone(),
+                            status: denial.status_str().into(),
+                            latency_ms,
+                            request_count: 1,
+                            tokens_used: 0,
+                            spend_cents: 0,
+                            created_at: n,
+                        };
+                        let _ = store.record_invocation_log(&ctx, &log);
+                        let code = match denial {
+                            arcum_domain::connectors::ConnectorGrantDenial::RateLimited => -32029,
+                            arcum_domain::connectors::ConnectorGrantDenial::NoActiveGrant
+                            | arcum_domain::connectors::ConnectorGrantDenial::ToolNotAllowed => {
+                                -32001
+                            }
+                            _ => -32002,
+                        };
+                        return Ok(jsonrpc_err(
+                            req.id,
+                            code,
+                            format!("Invocation blocked: {}", denial.status_str()),
+                            Some(serde_json::json!({
+                                "reason": denial,
+                                "connector_id": conn.id,
+                                "tool_name": tool.name
+                            })),
+                        ));
+                    }
+                }
+
+                // Resolve vaulted secret inside runtime ONLY; never echo or log secret bytes.
+                let mut vault_secret_resolved = false;
+                if let Some(secret_id) = conn.secret_ref_id {
+                    let Some(vault) = state.vault.as_ref() else {
+                        let latency_ms = started.elapsed().as_millis() as u64;
+                        let log = arcum_domain::connectors::ConnectorInvocationLog {
+                            id: Uuid::new_v4(),
+                            ship_id: ctx.ship_id(),
+                            pilot_id: ctx.user_id(),
+                            pilot_kind: ctx.pilot_kind(),
+                            connector_id: conn.id,
+                            tool_name: tool.name.clone(),
+                            status: "error".into(),
+                            latency_ms,
+                            request_count: 1,
+                            tokens_used: 0,
+                            spend_cents: 0,
+                            created_at: n,
+                        };
+                        let _ = store.record_invocation_log(&ctx, &log);
+                        return Ok(jsonrpc_err(
+                            req.id,
+                            -32003,
+                            "Vault unavailable for connector credential resolution",
+                            None,
+                        ));
+                    };
+                    match vault.resolve_secret(ctx.ship_id(), secret_id) {
+                        Ok(secret_bytes) => {
+                            let non_empty = !secret_bytes.is_empty();
+                            drop(secret_bytes);
+                            vault_secret_resolved = non_empty;
+                        }
+                        Err(_) => {
+                            let latency_ms = started.elapsed().as_millis() as u64;
+                            let log = arcum_domain::connectors::ConnectorInvocationLog {
+                                id: Uuid::new_v4(),
+                                ship_id: ctx.ship_id(),
+                                pilot_id: ctx.user_id(),
+                                pilot_kind: ctx.pilot_kind(),
+                                connector_id: conn.id,
+                                tool_name: tool.name.clone(),
+                                status: "error".into(),
+                                latency_ms,
+                                request_count: 1,
+                                tokens_used: 0,
+                                spend_cents: 0,
+                                created_at: n,
+                            };
+                            let _ = store.record_invocation_log(&ctx, &log);
+                            return Ok(jsonrpc_err(
+                                req.id,
+                                -32003,
+                                "Vault secret resolution failed",
+                                None,
+                            ));
+                        }
+                    }
+                }
+
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let log = arcum_domain::connectors::ConnectorInvocationLog {
+                    id: Uuid::new_v4(),
+                    ship_id: ctx.ship_id(),
+                    pilot_id: ctx.user_id(),
+                    pilot_kind: ctx.pilot_kind(),
+                    connector_id: conn.id,
+                    tool_name: tool.name.clone(),
+                    status: "ok".into(),
+                    latency_ms,
+                    request_count: 1,
+                    tokens_used: est_tokens,
+                    spend_cents: est_spend,
+                    created_at: n,
+                };
+                store.record_invocation_log(&ctx, &log).map_err(status)?;
+
+                let structured = serde_json::json!({
+                    "dispatched": true,
+                    "connector_id": conn.id,
+                    "connector_name": conn.name,
+                    "provider": conn.provider,
+                    "transport": conn.transport,
+                    "endpoint_url": conn.endpoint_url,
+                    "tool_name": tool.name,
+                    "kind": tool.kind,
+                    "vault_secret_resolved": vault_secret_resolved,
+                    "arguments": arguments
+                });
+                let text = format!(
+                    "Dispatched {}/{} via {} (vault_secret_resolved={})",
+                    conn.name, tool.name, conn.provider, vault_secret_resolved
+                );
+                Ok(jsonrpc_ok(
+                    req.id,
+                    serde_json::json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "structuredContent": structured,
+                        "_meta": {
+                            "metering": {
+                                "log_id": log.id,
+                                "request_count": log.request_count,
+                                "tokens^Ç§¶)Ş—kºwµçvó¾}o+^±Ì¹±•¸ ¤€ø5a}%1}IQ…ÌÕÍ¥é”ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéAe1=}Q==}1I¤ì(€€€€€€€ô(€€€€€€€¥˜É•µ½Ù…°(€€€€€€€€€€€€¹…Í}É•˜ ¤(€€€€€€€€€€€€¹¥Í}Í½µ•}…¹¡ğ¡|°|°Í¹…ÁÍ¡½Ğ¥ğÍ¹…ÁÍ¡½Ğ¹Í¥é•}‰åÑ•Ì€„ôÉ•…¹‰åÑ•Ì¹±•¸ ¤…ÌÔØĞ¤(€€€€€€€ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€€€€€ô(€€€€€€€±•Ğ‘•ÍÑ¥¹…Ñ¥½¸€ôÉ•…Ñ”¡É•…¹‰åÑ•Ì¤ì(€€€€€€€±•Ğ‘•ÍÑ¥¹…Ñ¥½¹}ÕÉÉ•¹Ğ€ô(€€€€€€€€€€€…ÕÑ¡½É¥é•}™¥±” ™‰É¥‘”°…½Õ¹Ğ¹±½¹” ¤°€™‘•ÍÑ¥¹…Ñ¥½¸°MÑ…ÑÕÍ½‘”èé=I	%8¤üì(€€€€€€€¥˜€…‘•ÍÑ¥¹…Ñ¥½¹}‰•™½É”¹µ…Ñ¡•Ì ™‘•ÍÑ¥¹…Ñ¥½¹}ÕÉÉ•¹Ğ¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€€€€€ô(€€€€€€€±•ĞİÉ¥ÑÑ•¸€ôÉÕ¹}™¥±” ™‰É¥‘”°…½Õ¹Ğ¹±½¹” ¤°€™‘•ÍÑ¥¹…Ñ¥½¸°€™‘•ÍÑ¥¹…Ñ¥½¹}ÕÉÉ•¹Ğ¤üì(€€€€€€€±•ĞµÕĞÉ•ÍÁ½¹Í”€ôÍ•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€‰½Á¥•‘}‰åÑ•Ìˆè‘•ÍÑ¥¹…Ñ¥½¸¹Á…å±½…¹±•¸ ¤°(€€€€€€€€€€€€‰Í½ÕÉ•}©½ˆˆèÉ•…¹©½ˆ°(€€€€€€€€€€€€‰‘•ÍÑ¥¹…Ñ¥½¹}©½ˆˆèİÉ¥ÑÑ•¸¹©½ˆ°(€€€€€€€ô¤ì(€€€€€€€¥˜±•ĞM½µ” ¡µÕĞÉ•µ½Ù…°°½É¥¥¹…°°Í¹…ÁÍ¡½Ğ¤¤€ôÉ•µ½Ù…°ì(€€€€€€€€€€€É•µ½Ù…°¹½Á•É…Ñ¥½¸€ôI•…‘I•ÅÕ•ÍĞèé¥±•I•µ½Ù”ì(€€€€€€€€€€€€€€€Á…Ñ èÉ•ÅÕ•ÍĞ¹Í½ÕÉ”¹Á…Ñ °(€€€€€€€€€€€€€€€•áÁ•Ñ•‘}‘¥•ÍĞè½Á•É…Ñ¥½¹}‘¥•ÍĞ ™‘•ÍÑ¥¹…Ñ¥½¸¹Á…å±½…¤°(€€€€€€€€€€€€€€€•áÁ•Ñ•‘}¥‘•¹Ñ¥ÑäèM½µ”¡Í¹…ÁÍ¡½Ğ¹¥‘•¹Ñ¥Ñä¤°(€€€€€€€€€€€ôì(€€€€€€€€€€€±•ĞÕÉÉ•¹Ğ€ô…ÕÑ¡½É¥é•}™¥±” ™‰É¥‘”°…½Õ¹Ğ¹±½¹” ¤°€™É•µ½Ù…°°MÑ…ÑÕÍ½‘”èé=I	%8¤ì(€€€€€€€€€€€±•ĞÉ•µ½Ù•€ôµ…Ñ ÕÉÉ•¹Ğì(€€€€€€€€€€€€€€€=¬¡ÕÉÉ•¹Ğ¤¥˜½É¥¥¹…°¹µ…Ñ¡•Ì ™ÕÉÉ•¹Ğ¤€ôøì(€€€€€€€€€€€€€€€€€€€€¼¼M½ÕÉ”…ÕÑ¡½É¥é…Ñ¥½¸µ…ä¡…Ù”Ñ…­•¸±½¹œ•¹½Õ ™½ÈÑ¡”(€€€€€€€€€€€€€€€€€€€€¼¼‘•ÍÑ¥¹…Ñ¥½¸‰¥¹‘¥¹œ½ÈÉ…¹ĞÑ¼¡…¹”¸I•™ÕÍ”É•µ½Ù…°(€€€€€€€€€€€€€€€€€€€€¼¼‰•™½É”‘¥ÍÁ…Ñ ¥˜Ñ¡…Ğ…ÕÑ¡½É¥Ñä¹¼±½¹•Èµ…Ñ¡•Ì¸(€€€€€€€€€€€€€€€€€€€É•µ½Ù•}…™Ñ•É}‘•ÍÑ¥¹…Ñ¥½¹}É•¡•¬ (€€€€€€€€€€€€€€€€€€€€€€€ñğì(€€€€€€€€€€€€€€€€€€€€€€€€€€€±•ĞÕ…É€ô…ÕÑ¡½É¥é•}™¥±” (€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€™‰É¥‘”°(€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€…½Õ¹Ğ¹±½¹” ¤°(€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€™‘•ÍÑ¥¹…Ñ¥½¸°(€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé=91%P°(€€€€€€€€€€€€€€€€€€€€€€€€€€€€¤üì(€€€€€€€€€€€€€€€€€€€€€€€€€€€¥˜€…‘•ÍÑ¥¹…Ñ¥½¹}ÕÉÉ•¹Ğ¹µ…Ñ¡•Ì ™Õ…É¤ì(€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€€€€€€€€€€€€€€€€€€€€€€€€€ô(€€€€€€€€€€€€€€€€€€€€€€€€€€€=¬  ¤¤(€€€€€€€€€€€€€€€€€€€€€€€ô°(€€€€€€€€€€€€€€€€€€€€€€€ñğÉÕ¹}™¥±” ™‰É¥‘”°…½Õ¹Ğ¹±½¹” ¤°€™É•µ½Ù…°°€™ÕÉÉ•¹Ğ¤¹½¬ ¤°(€€€€€€€€€€€€€€€€€€€€¤ü(€€€€€€€€€€€€€€€ô(€€€€€€€€€€€€€€€|€ôø9½¹”°(€€€€€€€€€€€ôì(€€€€€€€€€€€±•Ğ‘•ÍÑ¥¹…Ñ¥½¹}…™Ñ•È€ô(€€€€€€€€€€€€€€€…ÕÑ¡½É¥é•}™¥±” ™‰É¥‘”°…½Õ¹Ğ¹±½¹” ¤°€™‘•ÍÑ¥¹…Ñ¥½¸°MÑ…ÑÕÍ½‘”èé=91%P¤üì(€€€€€€€€€€€¥˜€…‘•ÍÑ¥¹…Ñ¥½¹}ÕÉÉ•¹Ğ¹µ…Ñ¡•Ì ™‘•ÍÑ¥¹…Ñ¥½¹}…™Ñ•È¤ì(€€€€€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€€€€€€€€€ô(€€€€€€€€€€€É•ÍÁ½¹Í•l‰Í½ÕÉ•}É•µ½Ù…°‰t€ôÍ•É‘•}©Í½¸èé©Í½¸„¡¥˜É•µ½Ù•¹¥Í}Í½µ” ¤ì(€€€€€€€€€€€€€€€€‰½¹™¥Éµ•ˆ(€€€€€€€€€€€ô•±Í”ì(€€€€€€€€€€€€€€€€‰Õ¹½¹™¥Éµ•ˆ(€€€€€€€€€€€ô¤ì(€€€€€€€€€€€¥˜±•ĞM½µ”¡½µÁ±•Ñ•¤€ôÉ•µ½Ù•ì(€€€€€€€€€€€€€€€É•ÍÁ½¹Í•l‰É•µ½Ù…±}©½ˆ‰t€ôÍ•É‘•}©Í½¸èé©Í½¸„¡½µÁ±•Ñ•¹©½ˆ¤ì(€€€€€€€€€€€ô(€€€€€€€ô(€€€€€€€=¬èèñ|°MÑ…ÑÕÍ½‘”ø¡É•ÍÁ½¹Í”¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡ÁÉ¥Ù…Ñ”¡É•ÍÁ½¹Í”¤¤)ô((m™œ¡Ñ•ÍĞ¥t(mÑ•ÍÑt)™¸™¥±•}ÉÕ¹Ñ¥µ•}½É¥¥¹}¥Í}•á…Ñ}…¹‘}Í¥¹±” ¤ì(€€€ÕÍ”…áÕ´èé¡ÑÑÀèé!•…‘•ÉY…±Õ”ì(€€€±•Ğ•áÁ•Ñ•€ô€‰¡ÑÑÁÌè¼½±…ˆ¹•á…µÁ±”èàĞĞÌˆì(€€€…ÍÍ•ÉĞ„¡É…Ñ”èé¹…Ñ¥Ù•}ÉÕ¹Ñ¥µ”èéÙ…±¥‘}½É¥¥¸¡•áÁ•Ñ•¤¤ì(€€€±•ĞµÕĞ¡Ì€ô!•…‘•É5…Àèé¹•Ü ¤ì(€€€…ÍÍ•ÉĞ„ …Í…µ•}™¥±•}½É¥¥¸ ™¡Ì°•áÁ•Ñ•¤¤ì(€€€¡Ì¹¥¹Í•ÉĞ¡¡•…‘•Èèé=I%%8°!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰¹Õ±°ˆ¤¤ì(€€€…ÍÍ•ÉĞ„ …Í…µ•}™¥±•}½É¥¥¸ ™¡Ì°•áÁ•Ñ•¤¤ì(€€€¡Ì¹¥¹Í•ÉĞ (€€€€€€€¡•…‘•Èèé=I%%8°(€€€€€€€!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰¡ÑÑÁÌè¼½½Ñ¡•È¹•á…µÁ±”èàĞĞÌˆ¤°(€€€€¤ì(€€€…ÍÍ•ÉĞ„ …Í…µ•}™¥±•}½É¥¥¸ ™¡Ì°•áÁ•Ñ•¤¤ì(€€€¡Ì¹¥¹Í•ÉĞ (€€€€€€€¡•…‘•Èèé=I%%8°(€€€€€€€!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰¡ÑÑÁÌè¼½±…ˆ¹•á…µÁ±”èàĞĞÌˆ¤°(€€€€¤ì(€€€…ÍÍ•ÉĞ„¡Í…µ•}™¥±•}½É¥¥¸ ™¡Ì°•áÁ•Ñ•¤¤ì(€€€¡Ì¹…ÁÁ•¹ (€€€€€€€¡•…‘•Èèé=I%%8°(€€€€€€€!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰¡ÑÑÁÌè¼½±…ˆ¹•á…µÁ±”èàĞĞÌˆ¤°(€€€€¤ì(€€€…ÍÍ•ÉĞ„ …Í…µ•}™¥±•}½É¥¥¸ ™¡Ì°•áÁ•Ñ•¤¤ì)ô((m™œ¡Ñ•ÍĞ¥t(mÑ•ÍÑt)™¸™¥±•}½ÕÑÁÕÑ}É•ÅÕ¥É•Í}ÕÉÉ•¹Ñ}•á…Ñ}Ñ½½±}…¹‘}‘•Ù¥” ¤ì(€€€ÕÍ”…ÉÕµ}‘½µ…¥¸èéì(€€€€€€€•á•ÕÑ¥½¹}…ÕÑ¡½É¥Ñäèé…Á…‰¥±¥Ñä°(€€€€€€€¥¹Ù•¹Ñ½Éäèéí%¹Ù•¹Ñ½ÉåI•Í½ÕÉ”°I•Í½ÕÉ•QåÁ•ô°(€€€€€€€ÑåÁ•‘}É•…èéíI•…‘-¥¹°I•…‘I•ÅÕ•ÍÑô°(€€€ôì(€€€ÕÍ”…ÉÕµ}ÍÑ½É”èéÍ¡¥Á}…ÕÑ¡½É¥Ñäèéì(€€€€€€€Í•ÉÙ•ÈèéM•ÉÙ•ÉY¥•Ü°(€€€€€€€İ½É­ÍÁ…”èéíÙ…¥±…‰¥±¥Ñä°Q½½±Y¥•Ü°]½É­ÍÁ…•ô°(€€€ôì((€€€±•ĞµÕĞÉ•ÅÕ•ÍĞ€ô¥±•	½‘äì(€€€€€€€É•Í½ÕÉ”èUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€Ù¥Í¥‰¥±¥ÑäèUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€Ñ½½°èUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€É…¹ĞèUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€½Á•É…Ñ¥½¸èI•…‘I•ÅÕ•ÍĞèé¥É•Ñ½Éå1¥ÍĞì(€€€€€€€€€€€Á…Ñ è9½¹”°(€€€€€€€€€€€µ…á}•¹ÑÉ¥•Ìè€à°(€€€€€€€ô°(€€€€€€€Á…å±½…èY•Œèé¹•Ü ¤°(€€€ôì(€€€±•Ğ½¹¹•Ñ½È€ôUÕ¥èé¹•İ}ØĞ ¤ì(€€€±•ĞµÕĞÙ¥•Ü€ô]½É­ÍÁ…”ì(€€€€€€€É•Í½ÕÉ”è%¹Ù•¹Ñ½ÉåI•Í½ÕÉ”ì(€€€€€€€€€€€¥èÉ•ÅÕ•ÍĞ¹É•Í½ÕÉ”°(€€€€€€€€€€€Í¡¥Á}¥èUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€€€€€É•Í½ÕÉ•}ÑåÁ”èI•Í½ÕÉ•QåÁ”ì(€€€€€€€€€€€€€€€¥è€‰Í•ÉÙ•Èˆ¹¥¹Ñ¼ ¤°(€€€€€€€€€€€€€€€Ù•ÉÍ¥½¸è€Ä°(€€€€€€€€€€€ô°(€€€€€€€€€€€¹…µ”è€‰™¥áÑÕÉ”ˆ¹¥¹Ñ¼ ¤°(€€€€€€€€€€€É•Ù¥Í¥½¸è€Ä°(€€€€€€€ô°(€€€€€€€™•¹”è€Ğ°(€€€€€€€½É¥¥¸è€‰‰É½Õ¡Ñ}¥¸ˆ°(€€€€€€€µ½‘”è€‰É•…‘äˆ°(€€€€€€€Ù¥Í¥‰¥±¥Ñå}•áÁ¥É•Ìè€ÈÀÀ°(€€€€€€€Ñ½½±ÌèÙ•Œ…mQ½½±Y¥•Üì(€€€€€€€€€€€¥èÉ•ÅÕ•ÍĞ¹Ñ½½°°(€€€€€€€€€€€Ù•ÉÍ¥½¸è€È°(€€€€€€€€€€€½Á•É…Ñ¥½¸èI•…‘-¥¹èé¥É•Ñ½Éå1¥ÍĞ°(€€€€€€€€€€€…Á…‰¥±¥Ñäè…Á…‰¥±¥Ñäèé¥±•ÍI•…°(€€€€€€€€€€€É…¹ÑÌèÙ•Œ…mÉ•ÅÕ•ÍĞ¹É…¹Ñt°(€€€€€€€€€€€…Ù…¥±…‰¥±¥ÑäèÙ…¥±…‰¥±¥Ñäèé…¹‘¥‘…Ñ”°(€€€€€€€€€€€Ù…±¥‘}Õ¹Ñ¥°èM½µ” ÄäÀ¤°(€€€€€€€õt°(€€€€€€€Í•ÉÙ•ÈèM½µ”¡M•ÉÙ•ÉY¥•Üì(€€€€€€€€€€€•¹É½±±µ•¹Ğè€‰•¹É½±±•ˆ°(€€€€€€€€€€€‰¥¹‘¥¹œè€‰‰½Õ¹ˆ°(€€€€€€€€€€€•¹•É…Ñ¥½¸èM½µ” Ü¤°(€€€€€€€€€€€½¹¹•Ñ½ÈèM½µ”¡½¹¹•Ñ½È¤°(€€€€€€€€€€€•áÁ¥É•Í}…ĞèM½µ” ÈÄÀ¤°(€€€€€€€€€€€…Á…‰¥±¥Ñ¥•ÌèY•Œèé¹•Ü ¤°(€€€€€€€€€€€‘•Ñ…¥±Ìè9½¹”°(€€€€€€€€€€€Í¥¹…°è€‰™¥áÑÕÉ”ˆ°(€€€€€€€ô¤°(€€€ôì(€€€…ÍÍ•ÉÑ}•Ä„¡™¥±•}‘•Ù¥” ™Ù¥•Ü¤°M½µ” ¡½¹¹•Ñ½È°€Ü¤¤¤ì(€€€…ÍÍ•ÉÑ}•Ä„¡™¥±•}Ñ½½±}Ù•ÉÍ¥½¸ ™Ù¥•Ü°€™É•ÅÕ•ÍĞ°€Äàä¤°M½µ” È¤¤ì(€€€…ÍÍ•ÉÑ}•Ä„¡™¥±•}Ñ½½±}Ù•ÉÍ¥½¸ ™Ù¥•Ü°€™É•ÅÕ•ÍĞ°€ÄäÀ¤°9½¹”¤ì(€€€É•ÅÕ•ÍĞ¹½Á•É…Ñ¥½¸€ôI•…‘I•ÅÕ•ÍĞèé¥±•MÑ…Ğì(€€€€€€€Á…Ñ è€‰™¥áÑÕÉ”ˆ¹¥¹Ñ¼ ¤°(€€€ôì(€€€…ÍÍ•ÉÑ}•Ä„¡™¥±•}Ñ½½±}Ù•ÉÍ¥½¸ ™Ù¥•Ü°€™É•ÅÕ•ÍĞ°€Äàä¤°9½¹”¤ì(€€€É•ÅÕ•ÍĞ¹½Á•É…Ñ¥½¸€ôI•…‘I•ÅÕ•ÍĞèé¥É•Ñ½Éå1¥ÍĞì(€€€€€€€Á…Ñ è9½¹”°(€€€€€€€µ…á}•¹ÑÉ¥•Ìè€à°(€€€ôì(€€€Ù¥•Ü¹Í•ÉÙ•È¹…Í}µÕĞ ¤¹Õ¹İÉ…À ¤¹•áÁ¥É•Í}…Ğ€ôM½µ” Äàä¤ì(€€€…ÍÍ•ÉÑ}•Ä„¡™¥±•}Ñ½½±}Ù•ÉÍ¥½¸ ™Ù¥•Ü°€™É•ÅÕ•ÍĞ°€Äàä¤°9½¹”¤ì(€€€Ù¥•Ü¹Í•ÉÙ•È¹…Í}µÕĞ ¤¹Õ¹İÉ…À ¤¹½¹¹•Ñ½È€ôM½µ”¡UÕ¥èé¹•İ}ØĞ ¤¤ì(€€€…ÍÍ•ÉÑ}¹”„¡™¥±•}‘•Ù¥” ™Ù¥•Ü¤°M½µ” ¡½¹¹•Ñ½È°€Ü¤¤¤ì)ô((¼¼	½Õ¹‘•‰É½İÍ•ÈÍ•ÍÍ¥½¹Ìì½¹±äÑÉÕÍÑ•ÉÕ¹Ñ¥µ”½µÁ½Í¥Ñ¥½¸…¸µ½Õ¹ĞÑ¡•´¸)½¹ÍĞQI5%91}M1=QLèÕÍ¥é”€ô€àì)ÍÑÉÕĞQ•Éµ¥¹…±¹ÑÉäì(€€€½İ¹•ÈèUÕ¥°(€€€…½Õ¹Ñ}•áÁ¥É•ÌèÔØĞ°(€€€Í•ÍÍ¥½¹}Á¥¸èmÔàì€ÌÉt°(€€€•áÁ¥É•ÌèÔØĞ°(€€€…¹•±±•èÉŒñÍÑèéÍå¹Œèé…Ñ½µ¥ŒèéÑ½µ¥	½½°ø°(€€€Í•ÍÍ¥½¸èÍÑèéÍå¹Œèé5ÕÑ•àñÉ…Ñ”èé¹…Ñ¥Ù•}Ñ•Éµ¥¹…°èéM•ÍÍ¥½¸ø°(€€€}Í±½ĞèÑ½­¥¼èéÍå¹Œèé=İ¹•‘M•µ…Á¡½É•A•Éµ¥Ğ°)ô)ÍÑÉÕĞQ•Éµ¥¹…±•ÍÌì(€€€ÉÕ¹Ñ¥µ”èÉŒñ‘å¸É…Ñ”èé¹…Ñ¥Ù•}Ñ•Éµ¥¹…°èéQ•Éµ¥¹…±IÕ¹Ñ¥µ”ø°(€€€½É¥¥¸èMÑÉ¥¹œ°(€€€Í±½ÑÌèÉŒñÑ½­¥¼èéÍå¹ŒèéM•µ…Á¡½É”ø°(€€€Í•ÍÍ¥½¹ÌèÍÑèéÍå¹Œèé5ÕÑ•àñÍÑèé½±±•Ñ¥½¹Ìèé!…Í¡5…ÀñUÕ¥°ÉŒñQ•Éµ¥¹…±¹ÑÉäøøø°)ô(¼¼•Ñ… •á…Ñ±äÑ¡”•¹ÑÉäÑ¡…Ğİ…Ì©ÕÍĞ…ÕÑ¡•¹Ñ¥…Ñ•¸½¹ÕÉÉ•¹Ğ±½Í”(¼¼½È•áÁ¥Éäµ…ä¡…Ù”É•µ½Ù•¥Ğ…±É•…‘äì¹•Ù•ÈÑ…­”„‘¥™™•É•¹Ğ•¹ÑÉä¸)™¸‘•Ñ…¡}•á…ĞñPø (€€€•¹ÑÉ¥•Ìè€™ÍÑèéÍå¹Œèé5ÕÑ•àñÍÑèé½±±•Ñ¥½¹Ìèé!…Í¡5…ÀñUÕ¥°ÉŒñPøøø°(€€€¥èUÕ¥°(€€€•áÁ•Ñ•è€™ÉŒñPø°(¤€´ø=ÁÑ¥½¸ñÉŒñPøøì(€€€±•ĞµÕĞ•¹ÑÉ¥•Ì€ô•¹ÑÉ¥•Ì¹±½¬ ¤¹½¬ ¤üì(€€€¥˜€…•¹ÑÉ¥•Ì(€€€€€€€€¹•Ğ ™¥¤(€€€€€€€€¹¥Í}Í½µ•}…¹¡ñ•¹ÑÉåğÉŒèéÁÑÉ}•Ä¡•¹ÑÉä°•áÁ•Ñ•¤¤(€€€ì(€€€€€€€É•ÑÕÉ¸9½¹”ì(€€€ô(€€€•¹ÑÉ¥•Ì¹É•µ½Ù” ™¥¤)ô(((¼¼€´´´´A¡…Í”€ÔèI…‘¥¼€¡Q¥µ•±¥¹”°¡…ÑÌ°%¹‰½à¤€˜½¹Ñ•¹Ğµ‘‘É•ÍÍ•±½Õ	±½‰Ì€´´´´((m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞI…‘¥½Q¥µ•±¥¹•EÕ•Éäì(€€€Í½Á”è=ÁÑ¥½¸ñ…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èéI…‘¥½M½Á”ø°)ô((m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞÉ•…Ñ•I…‘¥½A½ÍÑI•ÅÕ•ÍĞì(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€Í½Á”è…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èéI…‘¥½M½Á”°(€€€‰½‘äèMÑÉ¥¹œ°(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€…ÑÑ…¡µ•¹Ñ}‰±½‰}¥‘ÌèY•ŒñUÕ¥ø°)ô((m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞI…‘¥½¡…ÑÍEÕ•Éäì(€€€¡…¹¹•°è=ÁÑ¥½¸ñMÑÉ¥¹œø°)ô((m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞÉ•…Ñ•I…‘¥½¡…ÑI•ÅÕ•ÍĞì(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€¡…¹¹•°èMÑÉ¥¹œ°(€€€‰½‘äèMÑÉ¥¹œ°(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€…ÑÑ…¡µ•¹Ñ}‰±½‰}¥‘ÌèY•ŒñUÕ¥ø°)ô((m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞÉ•…Ñ•I…‘¥½%¹‰½áI•ÅÕ•ÍĞì(€€€É•¥Á¥•¹Ñ}Á¥±½Ñ}¥è=ÁÑ¥½¸ñUÕ¥ø°(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€­¥¹è…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èé%¹‰½á%Ñ•µ-¥¹°(€€€ÍÕ‰©•ĞèMÑÉ¥¹œ°(€€€‰½‘äèMÑÉ¥¹œ°)ô((m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞÉ•…Ñ•	±½‰I•ÅÕ•ÍĞì(€€€™¥±•¹…µ”èMÑÉ¥¹œ°(€€€€mÍ•É‘”¡‘•™…Õ±Ğ€ô€‰‘•™…Õ±Ñ}‰±½‰}½¹Ñ•¹Ñ}ÑåÁ”ˆ¥t(€€€½¹Ñ•¹Ñ}ÑåÁ”èMÑÉ¥¹œ°(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€½¹Ñ•¹Ñ}‰…Í”ØĞè=ÁÑ¥½¸ñMÑÉ¥¹œø°(€€€€mÍ•É‘”¡‘•™…Õ±Ğ¥t(€€€Ñ•áĞè=ÁÑ¥½¸ñMÑÉ¥¹œø°)ô()™¸‘•™…Õ±Ñ}‰±½‰}½¹Ñ•¹Ñ}ÑåÁ” ¤€´øMÑÉ¥¹œì(€€€€‰…ÁÁ±¥…Ñ¥½¸½½Ñ•ĞµÍÑÉ•…´ˆ¹Ñ½}ÍÑÉ¥¹œ ¤)ô()™¸‘•½‘•}‰…Í”ØÑ}ÍÑ¡¥¹ÁÕĞè€™ÍÑÈ¤€´øI•ÍÕ±ĞñY•ŒñÔàø°€ ¤øì(€€€±•Ğ±•…¹•èY•ŒñÔàø€ô¥¹ÁÕĞ(€€€€€€€€¹‰åÑ•Ì ¤(€€€€€€€€¹™¥±Ñ•È¡ñ‰ğ€…ˆ¹¥Í}…Í¥¥}İ¡¥Ñ•ÍÁ…” ¤¤(€€€€€€€€¹½±±•Ğ ¤ì(€€€¥˜±•…¹•¹±•¸ ¤€”€Ğ€„ô€Àì(€€€€€€€É•ÑÕÉ¸ÉÈ  ¤¤ì(€€€ô(€€€±•ĞÙ…°€ôñˆèÔáğ€´øI•ÍÕ±ĞñÔà°€ ¤øì(€€€€€€€µ…Ñ ˆì(€€€€€€€€€€€ˆœ¸¸õˆhœ€ôø=¬¡ˆ€´ˆœ¤°(€€€€€€€€€€€ˆ„œ¸¸õˆèœ€ôø=¬¡ˆ€´ˆ„œ€¬€ÈØ¤°(€€€€€€€€€€€ˆœÀœ¸¸õˆœäœ€ôø=¬¡ˆ€´ˆœÀœ€¬€ÔÈ¤°(€€€€€€€€€€€ˆœ¬œ€ôø=¬ ØÈ¤°(€€€€€€€€€€€ˆœ¼œ€ôø=¬ ØÌ¤°(€€€€€€€€€€€|€ôøÉÈ  ¤¤°(€€€€€€€ô(€€€ôì(€€€±•ĞµÕĞ½ÕĞ€ôY•Œèéİ¥Ñ¡}…Á…¥Ñä ¡±•…¹•¹±•¸ ¤€¼€Ğ¤€¨€Ì¤ì(€€€™½È€¡¥‘à°¡Õ¹¬¤¥¸±•…¹•¹¡Õ¹­Í}•á…Ğ Ğ¤¹•¹Õµ•É…Ñ” ¤ì(€€€€€€€±•Ğ¥Í}±…ÍĞ€ô€¡¥‘à€¬€Ä¤€¨€Ğ€ôô±•…¹•¹±•¸ ¤ì(€€€€€€€±•Ğ„€ôÙ…°¡¡Õ¹­lÁt¤üì(€€€€€€€±•Ğˆ€ôÙ…°¡¡Õ¹­lÅt¤üì(€€€€€€€¥˜¡Õ¹­lÉt€ôôˆœôœì(€€€€€€€€€€€¥˜€…¥Í}±…ÍĞñğ¡Õ¹­lÍt€„ôˆœôœì(€€€€€€€€€€€€€€€É•ÑÕÉ¸ÉÈ  ¤¤ì(€€€€€€€€€€€ô(€€€€€€€€€€€½ÕĞ¹ÁÕÍ  ¡„€ğğ€È¤ğ€¡ˆ€øø€Ğ¤¤ì(€€€€€€€ô•±Í”¥˜¡Õ¹­lÍt€ôôˆœôœì(€€€€€€€€€€€¥˜€…¥Í}±…ÍĞì(€€€€€€€€€€€€€€€É•ÑÕÉ¸ÉÈ  ¤¤ì(€€€€€€€€€€€ô(€€€€€€€€€€€±•ĞŒ€ôÙ…°¡¡Õ¹­lÉt¤üì(€€€€€€€€€€€½ÕĞ¹ÁÕÍ  ¡„€ğğ€È¤ğ€¡ˆ€øø€Ğ¤¤ì(€€€€€€€€€€€½ÕĞ¹ÁÕÍ  ¡ˆ€ğğ€Ğ¤ğ€¡Œ€øø€È¤¤ì(€€€€€€€ô•±Í”ì(€€€€€€€€€€€±•ĞŒ€ôÙ…°¡¡Õ¹­lÉt¤üì(€€€€€€€€€€€±•Ğ€ôÙ…°¡¡Õ¹­lÍt¤üì(€€€€€€€€€€€½ÕĞ¹ÁÕÍ  ¡„€ğğ€È¤ğ€¡ˆ€øø€Ğ¤¤ì(€€€€€€€€€€€½ÕĞ¹ÁÕÍ  ¡ˆ€ğğ€Ğ¤ğ€¡Œ€øø€È¤¤ì(€€€€€€€€€€€½ÕĞ¹ÁÕÍ  ¡Œ€ğğ€Ø¤ğ¤ì(€€€€€€€ô(€€€ô(€€€=¬¡½ÕĞ¤)ô()™¸É…‘¥½}©Í½¹}É•ÍÁ½¹Í”¡½‘”èMÑ…ÑÕÍ½‘”°‰½‘äèÍ•É‘•}©Í½¸èéY…±Õ”¤€´øI•ÍÁ½¹Í”ì(€€€€ (€€€€€€€½‘”°(€€€€€€€l¡¡•…‘•Èèé!}=9QI=0°€‰¹¼µÍÑ½É”ˆ¥t°(€€€€€€€)Í½¸¡‰½‘ä¤°(€€€€¤(€€€€€€€€¹¥¹Ñ½}É•ÍÁ½¹Í” ¤)ô()…Íå¹Œ™¸±¥ÍÑ}É…‘¥½}Ñ¥µ•±¥¹” (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€EÕ•Éä¡ÅÕ•Éä¤èEÕ•ÉäñI…‘¥½Q¥µ•±¥¹•EÕ•Éäø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•ĞÁ½ÍÑÌ€ôÉ…‘¥¼¹±¥ÍÑ}Á½ÍÑÌ¡ÅÕ•Éä¹Í½Á”¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€¥˜¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô„¹•áÁ¥É•Ì¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€=¬èèñ|°MÑ…ÑÕÍ½‘”ø¡Í•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€‰Í¡¥ÀˆèÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€€‰Á¥±½Ñ}¥ˆèÑà¹ÕÍ•É}¥ ¤°(€€€€€€€€€€€€‰Á½ÍÑÌˆèÁ½ÍÑÌ°(€€€€€€€ô¤¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡ÁÉ¥Ù…Ñ”¡É•ÍÕ±Ğ¤¤)ô()…Íå¹Œ™¸É•…Ñ•}É…‘¥½}Ñ¥µ•±¥¹•}Á½ÍĞ (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€)Í½¸¡É•Ä¤è)Í½¸ñÉ•…Ñ•I…‘¥½A½ÍÑI•ÅÕ•ÍĞø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ¸€ô¹½Ü ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€¥˜¸€øô„¹•áÁ¥É•Ìì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€±•ĞÁ½ÍĞ€ô…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èéI…‘¥½A½ÍĞì(€€€€€€€€€€€¥èUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€€€€€Í¡¥Á}¥èÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€…ÕÑ¡½É}Á¥±½Ñ}¥èÑà¹ÕÍ•É}¥ ¤°(€€€€€€€€€€€…ÕÑ¡½É}­¥¹èÑà¹Á¥±½Ñ}­¥¹ ¤°(€€€€€€€€€€€Í½Á”èÉ•Ä¹Í½Á”°(€€€€€€€€€€€‰½‘äèÉ•Ä¹‰½‘ä¹ÑÉ¥´ ¤¹Ñ½}ÍÑÉ¥¹œ ¤°(€€€€€€€€€€€…ÑÑ…¡µ•¹Ñ}‰±½‰}¥‘ÌèÉ•Ä¹…ÑÑ…¡µ•¹Ñ}‰±½‰}¥‘Ì°(€€€€€€€€€€€É•…Ñ•‘}…Ğè¸°(€€€€€€€ôì(€€€€€€€µ…Ñ É…‘¥¼¹É•…Ñ•}Á½ÍĞ¡Á½ÍĞ¤ì(€€€€€€€€€€€=¬¡Í…Ù•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èéIQ°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èéÑ½}Ù…±Õ”¡Í…Ù•¤¹Õ¹İÉ…Á}½É}•±Í”¡ñ}ğÍ•É‘•}©Í½¸èé©Í½¸„¡íô¤¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé5¥ÍÍ¥¹œ¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰…ÑÑ…¡µ•¹Ñ}¹½Ñ}™½Õ¹ˆ°€‰µ•ÍÍ…”ˆè€‰=¹”½Èµ½É”…ÑÑ…¡µ•¹Ğ‰±½ˆ%Ì‘¼¹½Ğ•á¥ÍĞ½¸Ñ¡¥ÌM¡¥À¸ˆô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé•¹¥•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰¥¹Ù…±¥‘}Á½ÍĞˆ°€‰µ•ÍÍ…”ˆè€‰A½ÍĞ‰½‘ä¥Ì•µÁÑä°Ñ½¼±½¹œ°½È¥¹Ù…±¥¸ˆô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡”¤€ôøÉÈ¡ÍÑ…ÑÕÌ¡”¤¤°(€€€€€€€ô(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡É•ÍÕ±Ğ¤)ô()…Íå¹Œ™¸±¥ÍÑ}É…‘¥½}¡…ÑÌ (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€EÕ•Éä¡ÅÕ•Éä¤èEÕ•ÉäñI…‘¥½¡…ÑÍEÕ•Éäø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ¡…¹¹•°€ôÅÕ•Éä(€€€€€€€€€€€€¹¡…¹¹•°(€€€€€€€€€€€€¹…Í}‘•É•˜ ¤(€€€€€€€€€€€€¹µ…À¡…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èé¹½Éµ…±¥é•}¡…¹¹•°¤ì(€€€€€€€±•Ğµ•ÍÍ…•Ì€ôÉ…‘¥¼(€€€€€€€€€€€€¹±¥ÍÑ}¡…Ñ}µ•ÍÍ…•Ì¡¡…¹¹•°¹…Í}‘•É•˜ ¤¤(€€€€€€€€€€€€¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€¥˜¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô„¹•áÁ¥É•Ì¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€=¬èèñ|°MÑ…ÑÕÍ½‘”ø¡Í•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€‰Í¡¥ÀˆèÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€€‰¡…¹¹•°ˆè¡…¹¹•°¹Õ¹İÉ…Á}½É}•±Í”¡ñğ…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èéU1Q}!Q}!990¹Ñ½}ÍÑÉ¥¹œ ¤¤°(€€€€€€€€€€€€‰µ•ÍÍ…•Ìˆèµ•ÍÍ…•Ì°(€€€€€€€ô¤¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡ÁÉ¥Ù…Ñ”¡É•ÍÕ±Ğ¤¤)ô()…Íå¹Œ™¸É•…Ñ•}É…‘¥½}¡…Ñ}µ•ÍÍ…” (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€)Í½¸¡É•Ä¤è)Í½¸ñÉ•…Ñ•I…‘¥½¡…ÑI•ÅÕ•ÍĞø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ¸€ô¹½Ü ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€¥˜¸€øô„¹•áÁ¥É•Ìì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€±•ĞµÍœ€ô…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èéI…‘¥½¡…Ñ5•ÍÍ…”ì(€€€€€€€€€€€¥èUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€€€€€Í¡¥Á}¥èÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€¡…¹¹•°è…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èé¹½Éµ…±¥é•}¡…¹¹•° ™É•Ä¹¡…¹¹•°¤°(€€€€€€€€€€€Í•¹‘•É}Á¥±½Ñ}¥èÑà¹ÕÍ•É}¥ ¤°(€€€€€€€€€€€Í•¹‘•É}­¥¹èÑà¹Á¥±½Ñ}­¥¹ ¤°(€€€€€€€€€€€‰½‘äèÉ•Ä¹‰½‘ä¹ÑÉ¥´ ¤¹Ñ½}ÍÑÉ¥¹œ ¤°(€€€€€€€€€€€…ÑÑ…¡µ•¹Ñ}‰±½‰}¥‘ÌèÉ•Ä¹…ÑÑ…¡µ•¹Ñ}‰±½‰}¥‘Ì°(€€€€€€€€€€€É•…Ñ•‘}…Ğè¸°(€€€€€€€ôì(€€€€€€€µ…Ñ É…‘¥¼¹É•…Ñ•}¡…Ñ}µ•ÍÍ…”¡µÍœ¤ì(€€€€€€€€€€€=¬¡Í…Ù•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èéIQ°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èéÑ½}Ù…±Õ”¡Í…Ù•¤¹Õ¹İÉ…Á}½É}•±Í”¡ñ}ğÍ•É‘•}©Í½¸èé©Í½¸„¡íô¤¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé5¥ÍÍ¥¹œ¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰…ÑÑ…¡µ•¹Ñ}¹½Ñ}™½Õ¹ˆ°€‰µ•ÍÍ…”ˆè€‰=¹”½Èµ½É”…ÑÑ…¡µ•¹Ğ‰±½ˆ%Ì‘¼¹½Ğ•á¥ÍĞ½¸Ñ¡¥ÌM¡¥À¸ˆô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé•¹¥•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰¥¹Ù…±¥‘}¡…Ğˆ°€‰µ•ÍÍ…”ˆè€‰¡…¹¹•°½Èµ•ÍÍ…”‰½‘ä¥Ì¥¹Ù…±¥¸ˆô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡”¤€ôøÉÈ¡ÍÑ…ÑÕÌ¡”¤¤°(€€€€€€€ô(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡É•ÍÕ±Ğ¤)ô()…Íå¹Œ™¸±¥ÍÑ}É…‘¥½}¥¹‰½à (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ¥Ñ•µÌ€ôÉ…‘¥¼¹±¥ÍÑ}¥¹‰½á}¥Ñ•µÌ¡Ñà¹ÕÍ•É}¥ ¤¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•ĞÕ¹É•…‘}½Õ¹Ğ€ô¥Ñ•µÌ¹¥Ñ•È ¤¹™¥±Ñ•È¡ñ¥ğ€…¤¹É•…¤¹½Õ¹Ğ ¤ì(€€€€€€€¥˜¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô„¹•áÁ¥É•Ì¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€=¬èèñ|°MÑ…ÑÕÍ½‘”ø¡Í•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€‰Í¡¥ÀˆèÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€€‰Á¥±½Ñ}¥ˆèÑà¹ÕÍ•É}¥ ¤°(€€€€€€€€€€€€‰Õ¹É•…‘}½Õ¹ĞˆèÕ¹É•…‘}½Õ¹Ğ°(€€€€€€€€€€€€‰¥Ñ•µÌˆè¥Ñ•µÌ°(€€€€€€€ô¤¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡ÁÉ¥Ù…Ñ”¡É•ÍÕ±Ğ¤¤)ô()…Íå¹Œ™¸É•…Ñ•}É…‘¥½}¥¹‰½á}¥Ñ•´ (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€)Í½¸¡É•Ä¤è)Í½¸ñÉ•…Ñ•I…‘¥½%¹‰½áI•ÅÕ•ÍĞø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ¸€ô¹½Ü ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€¥˜¸€øô„¹•áÁ¥É•Ìì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€±•ĞÉ•¥Á¥•¹Ğ€ôÉ•Ä¹É•¥Á¥•¹Ñ}Á¥±½Ñ}¥¹Õ¹İÉ…Á}½É}•±Í”¡ñğÑà¹ÕÍ•É}¥ ¤¤ì(€€€€€€€€¼¼	¥¹É•¥Á¥•¹ÑÌÑ¼„ÕÉÉ•¹Ñ±ä•¹É½±±•µ•µ‰•È½˜Ñ¡¥ÌM¡¥À¸(€€€€€€€¥˜ÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡É•¥Á¥•¹Ğ¤¹¥Í}•ÉÈ ¤ì(€€€€€€€€€€€É•ÑÕÉ¸=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰É•¥Á¥•¹Ñ}¹½Ñ}½¹}Í¡¥Àˆ°€‰µ•ÍÍ…”ˆè€‰Q¡”É•¥Á¥•¹Ğ¥Ì¹½Ğ„µ•µ‰•È½˜Ñ¡¥ÌM¡¥À¸ˆô¤°(€€€€€€€€€€€€¤¤ì(€€€€€€€ô(€€€€€€€±•Ğ¥Ñ•´€ô…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èéI…‘¥½%¹‰½á%Ñ•´ì(€€€€€€€€€€€¥èUÕ¥èé¹•İ}ØĞ ¤°(€€€€€€€€€€€É•¥Á¥•¹Ñ}Á¥±½Ñ}¥èÉ•¥Á¥•¹Ğ°(€€€€€€€€€€€Í¡¥Á}¥èÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€­¥¹èÉ•Ä¹­¥¹°(€€€€€€€€€€€Í•¹‘•É}Á¥±½Ñ}¥èÑà¹ÕÍ•É}¥ ¤°(€€€€€€€€€€€ÍÕ‰©•ĞèÉ•Ä¹ÍÕ‰©•Ğ¹ÑÉ¥´ ¤¹Ñ½}ÍÑÉ¥¹œ ¤°(€€€€€€€€€€€‰½‘äèÉ•Ä¹‰½‘ä¹ÑÉ¥´ ¤¹Ñ½}ÍÑÉ¥¹œ ¤°(€€€€€€€€€€€É•…è™…±Í”°(€€€€€€€€€€€É•…Ñ•‘}…Ğè¸°(€€€€€€€ôì(€€€€€€€µ…Ñ É…‘¥¼¹É•…Ñ•}¥¹‰½á}¥Ñ•´¡¥Ñ•´¤ì(€€€€€€€€€€€=¬¡Í…Ù•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èéIQ°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èéÑ½}Ù…±Õ”¡Í…Ù•¤¹Õ¹İÉ…Á}½É}•±Í”¡ñ}ğÍ•É‘•}©Í½¸èé©Í½¸„¡íô¤¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé•¹¥•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰¥¹Ù…±¥‘}¥¹‰½á}¥Ñ•´ˆ°€‰µ•ÍÍ…”ˆè€‰MÕ‰©•Ğ°‰½‘ä°½ÈÉ•¥Á¥•¹Ğ¥Ì¥¹Ù…±¥¸ˆô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡”¤€ôøÉÈ¡ÍÑ…ÑÕÌ¡”¤¤°(€€€€€€€ô(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡É•ÍÕ±Ğ¤)ô()…Íå¹Œ™¸µ…É­}É…‘¥½}¥¹‰½á}É•… (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€…áÕ´èé•áÑÉ…ĞèéA…Ñ ¡¥¤è…áÕ´èé•áÑÉ…ĞèéA…Ñ ñUÕ¥ø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€¥˜¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô„¹•áÁ¥É•Ì¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€µ…Ñ É…‘¥¼¹µ…É­}¥¹‰½á}É•…¡¥°Ñà¹ÕÍ•É}¥ ¤¤ì(€€€€€€€€€€€=¬¡Í…Ù•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé=,°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èéÑ½}Ù…±Õ”¡Í…Ù•¤¹Õ¹İÉ…Á}½É}•±Í”¡ñ}ğÍ•É‘•}©Í½¸èé©Í½¸„¡íô¤¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé5¥ÍÍ¥¹œ¤€ôøÉÈ¡MÑ…ÑÕÍ½‘”èé9=Q}=U9¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé•¹¥•¤€ôøÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤°(€€€€€€€€€€€ÉÈ¡”¤€ôøÉÈ¡ÍÑ…ÑÕÌ¡”¤¤°(€€€€€€€ô(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡É•ÍÕ±Ğ¤)ô()…Íå¹Œ™¸±¥ÍÑ}Í¡¥Á}‰±½‰Ì (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ‰±½‰Ì€ôÉ…‘¥¼¹±¥ÍÑ}‰±½‰Ì ¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ•¹Ñ¥Ñ±•µ•¹ÑÌ€ôÍÑ…Ñ”(€€€€€€€€€€€€¹½µµ•É¥…°(€€€€€€€€€€€€¹…Í}É•˜ ¤(€€€€€€€€€€€€¹…¹‘}Ñ¡•¸¡ñğŒ¹•Ñ}•¹Ñ¥Ñ±•µ•¹ÑÌ ¤¹½¬ ¤¹™±…ÑÑ•¸ ¤¤ì(€€€€€€€¥˜¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô„¹•áÁ¥É•Ì¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€=¬èèñ|°MÑ…ÑÕÍ½‘”ø¡Í•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€‰Í¡¥ÀˆèÑà¹Í¡¥Á}¥ ¤°(€€€€€€€€€€€€‰‰±½‰Ìˆè‰±½‰Ì°(€€€€€€€€€€€€‰±½Õ‘}ÍÑ½É…•}ÕÍ•‘}‰åÑ•Ìˆè•¹Ñ¥Ñ±•µ•¹ÑÌ¹…Í}É•˜ ¤¹µ…À¡ñ•ğ”¹±½Õ‘}ÍÑ½É…•}ÕÍ•‘}‰åÑ•Ì¤¹Õ¹İÉ…Á}½È À¤°(€€€€€€€€€€€€‰±½Õ‘}ÍÑ½É…•}ÅÕ½Ñ…}‰åÑ•Ìˆè•¹Ñ¥Ñ±•µ•¹ÑÌ¹…Í}É•˜ ¤¹µ…À¡ñ•ğ”¹±½Õ‘}ÍÑ½É…•}ÅÕ½Ñ…}‰åÑ•Ì¤¹Õ¹İÉ…Á}½È À¤°(€€€€€€€€€€€€‰Á±…¹}Ñ¥•Èˆè•¹Ñ¥Ñ±•µ•¹ÑÌ¹…Í}É•˜ ¤¹µ…À¡ñ•ğ”¹Á±…¹}Ñ¥•È¤°(€€€€€€€ô¤¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡ÁÉ¥Ù…Ñ”¡É•ÍÕ±Ğ¤¤)ô()…Íå¹Œ™¸•Ñ}Í¡¥Á}‰±½ˆ (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€…áÕ´èé•áÑÉ…ĞèéA…Ñ ¡¥¤è…áÕ´èé•áÑÉ…ĞèéA…Ñ ñUÕ¥ø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•Ğ€¡É•½É°‰åÑ•Ì¤€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€¥˜¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô„¹•áÁ¥É•Ì¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€±•Ğ€¡É•½É°‰åÑ•Ì¤€ôµ…Ñ É…‘¥¼¹É•…‘}‰±½ˆ¡¥¤ì(€€€€€€€€€€€=¬¡É•ÍÕ±Ğ¤€ôøÉ•ÍÕ±Ğ°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé5¥ÍÍ¥¹œ¤€ôøÉ•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé9=Q}=U9¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé•¹¥•¤€ôøÉ•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤°(€€€€€€€€€€€ÉÈ¡•ÉÉ½È¤€ôøÉ•ÑÕÉ¸ÉÈ¡ÍÑ…ÑÕÌ¡•ÉÉ½È¤¤°(€€€€€€€ôì(€€€€€€€¥˜É•½É¹Í¡¥Á}¥€„ôÑà¹Í¡¥Á}¥ ¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤ì(€€€€€€€ô(€€€€€€€=¬èèñ|°MÑ…ÑÕÍ½‘”ø ¡É•½É°‰åÑ•Ì¤¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì((€€€±•ĞµÕĞÉ•ÍÁ½¹Í”€ôI•ÍÁ½¹Í”èé¹•Ü¡…áÕ´èé‰½‘äèé	½‘äèé™É½´¡‰åÑ•Ì¤¤ì(€€€€©É•ÍÁ½¹Í”¹ÍÑ…ÑÕÍ}µÕĞ ¤€ôMÑ…ÑÕÍ½‘”èé=,ì(€€€É•ÍÁ½¹Í”¹¡•…‘•ÉÍ}µÕĞ ¤¹¥¹Í•ÉĞ (€€€€€€€¡•…‘•Èèé=9Q9Q}QeA°(€€€€€€€…áÕ´èé¡ÑÑÀèé!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰…ÁÁ±¥…Ñ¥½¸½½Ñ•ĞµÍÑÉ•…´ˆ¤°(€€€€¤ì(€€€É•ÍÁ½¹Í”¹¡•…‘•ÉÍ}µÕĞ ¤¹¥¹Í•ÉĞ (€€€€€€€¡•…‘•Èèé!}=9QI=0°(€€€€€€€…áÕ´èé¡ÑÑÀèé!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰ÁÉ¥Ù…Ñ”°¹¼µÍÑ½É”ˆ¤°(€€€€¤ì(€€€É•ÍÁ½¹Í”¹¡•…‘•ÉÍ}µÕĞ ¤¹¥¹Í•ÉĞ (€€€€€€€€‰àµ½¹Ñ•¹ĞµÑåÁ”µ½ÁÑ¥½¹Ìˆ°(€€€€€€€…áÕ´èé¡ÑÑÀèé!•…‘•ÉY…±Õ”èé™É½µ}ÍÑ…Ñ¥Œ ‰¹½Í¹¥™˜ˆ¤°(€€€€¤ì(€€€É•ÍÁ½¹Í”¹¡•…‘•ÉÍ}µÕĞ ¤¹¥¹Í•ÉĞ (€€€€€€€¡•…‘•Èèé=9Q9Q}19Q °(€€€€€€€…áÕ´èé¡ÑÑÀèé!•…‘•ÉY…±Õ”èé™É½µ}ÍÑÈ ™É•½É¹Í¥é•}‰åÑ•Ì¹Ñ½}ÍÑÉ¥¹œ ¤¤(€€€€€€€€€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èé%9QI91}MIYI}II=H¤ü°(€€€€¤ì(€€€=¬¡É•ÍÁ½¹Í”¤)ô()…Íå¹Œ™¸É•…Ñ•}Í¡¥Á}‰±½ˆ (€€€MÑ…Ñ”¡ÍÑ…Ñ”¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€)Í½¸¡É•Ä¤è)Í½¸ñÉ•…Ñ•	±½‰I•ÅÕ•ÍĞø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞÉ…‘¥¼€ôÍÑ…Ñ”¹É…‘¥¼¹…Í}É•˜ ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•Ğ½µµ•É¥…°€ôÍÑ…Ñ”(€€€€€€€€€€€€¹½µµ•É¥…°(€€€€€€€€€€€€¹…Í}É•˜ ¤(€€€€€€€€€€€€¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€±•ĞÑà€ôÍÑ…Ñ”¹É•¥ÍÑÉä¹Í•±•Ñ}µ•µ‰•È¡„¹ÕÍ•È¤¹µ…Á}•ÉÈ¡ÍÑ…ÑÕÌ¤üì(€€€€€€€±•Ğ¸€ô¹½Ü ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€¥˜¸€øô„¹•áÁ¥É•Ìì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èéU9UQ!=I%i¤ì(€€€€€€€ô(€€€€€€€±•Ğ‰åÑ•Ì€ôµ…Ñ €¡É•Ä¹½¹Ñ•¹Ñ}‰…Í”ØĞ°É•Ä¹Ñ•áĞ¤ì(€€€€€€€€€€€€¡M½µ”¡ˆØĞ¤°|¤€ôøµ…Ñ ‘•½‘•}‰…Í”ØÑ}ÍÑ ™ˆØĞ¤ì(€€€€€€€€€€€€€€€=¬¡ˆ¤€ôøˆ°(€€€€€€€€€€€€€€€ÉÈ  ¤¤€ôøì(€€€€€€€€€€€€€€€€€€€É•ÑÕÉ¸=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰¥¹Ù…±¥‘}‰…Í”ØĞˆ°€‰µ•ÍÍ…”ˆè€‰½¹Ñ•¹Ñ}‰…Í”ØĞ¥Ì¹½ĞÙ…±¥‰…Í”ØĞ¸ˆô¤°(€€€€€€€€€€€€€€€€€€€€¤¤ì(€€€€€€€€€€€€€€€ô(€€€€€€€€€€€ô°(€€€€€€€€€€€€¡9½¹”°M½µ”¡ÑáĞ¤¤€ôøÑáĞ¹¥¹Ñ½}‰åÑ•Ì ¤°(€€€€€€€€€€€€¡9½¹”°9½¹”¤€ôøì(€€€€€€€€€€€€€€€É•ÑÕÉ¸=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé	}IEUMP°(€€€€€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰µ¥ÍÍ¥¹}½¹Ñ•¹Ğˆ°€‰µ•ÍÍ…”ˆè€‰AÉ½Ù¥‘”½¹Ñ•¹Ñ}‰…Í”ØĞ½ÈÑ•áĞ¸ˆô¤°(€€€€€€€€€€€€€€€€¤¤ì(€€€€€€€€€€€ô(€€€€€€€ôì(€€€€€€€¥˜‰åÑ•Ì¹±•¸ ¤€ø…ÉÕµ}‘½µ…¥¸èéÉ…‘¥¼èé5a}	1=	}	eQLì(€€€€€€€€€€€É•ÑÕÉ¸=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èéAe1=}Q==}1I°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰‰±½‰}Ñ½½}±…É”ˆ°€‰µ•ÍÍ…”ˆè€‰	±½ˆ•á••‘ÌÍ¥¹±”µÕÁ±½…Í¥é”±¥µ¥Ğ¸ˆô¤°(€€€€€€€€€€€€¤¤ì(€€€€€€€ô(€€€€€€€€¼¼I…‘¥½MÑ½É”Á•É™½ÉµÌÑ¡”…ÕÑ¡½É¥Ñ…Ñ¥Ù”LÅÕ½Ñ„É•Í•ÉÙ…Ñ¥½¸½¹±ä(€€€€€€€€¼¼…™Ñ•È¡•­¥¹œİ¡•Ñ¡•ÈÑ¡”Í…µ”½¹Ñ•¹Ğ¥Ì…±É•…‘äÁÉ•Í•¹Ğ¸(€€€€€€€µ…Ñ É…‘¥¼¹ÁÕÑ}‰±½ˆ (€€€€€€€€€€€½µµ•É¥…°°(€€€€€€€€€€€Ñà¹ÕÍ•É}¥ ¤°(€€€€€€€€€€€É•Ä¹™¥±•¹…µ”°(€€€€€€€€€€€É•Ä¹½¹Ñ•¹Ñ}ÑåÁ”°(€€€€€€€€€€€€™‰åÑ•Ì°(€€€€€€€€€€€¸°(€€€€€€€€¤ì(€€€€€€€€€€€=¬ ¡‰±½ˆ°‘•‘ÕÁ±¥…Ñ•¤¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èéIQ°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€€€€€€€€€‰‰±½ˆˆè‰±½ˆ°(€€€€€€€€€€€€€€€€€€€€‰‘•‘ÕÁ±¥…Ñ•ˆè‘•‘ÕÁ±¥…Ñ•°(€€€€€€€€€€€€€€€ô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé•¹¥•¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èé=I	%8°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì(€€€€€€€€€€€€€€€€€€€€‰•ÉÉ½Èˆè€‰±½Õ‘}ÍÑ½É…•}ÅÕ½Ñ…}•á••‘•ˆ°(€€€€€€€€€€€€€€€€€€€€‰µ•ÍÍ…”ˆè€‰	±½ˆÕÁ±½…É•©•Ñ•‰äÅÕ½Ñ„½ÈÙ…±¥‘…Ñ¥½¸¸ˆ(€€€€€€€€€€€€€€€ô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡MÑ½É•ÉÉ½Èèé1¥µ¥Ğ¤€ôø=¬¡É…‘¥½}©Í½¹}É•ÍÁ½¹Í” (€€€€€€€€€€€€€€€MÑ…ÑÕÍ½‘”èéAe1=}Q==}1I°(€€€€€€€€€€€€€€€Í•É‘•}©Í½¸èé©Í½¸„¡ì€‰•ÉÉ½Èˆè€‰‰±½‰}Ñ½½}±…É”ˆ°€‰µ•ÍÍ…”ˆè€‰	±½ˆ•á••‘ÌÍÑ½É…”±¥µ¥Ğ¸ˆô¤°(€€€€€€€€€€€€¤¤°(€€€€€€€€€€€ÉÈ¡”¤€ôøÉÈ¡ÍÑ…ÑÕÌ¡”¤¤°(€€€€€€€ô(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€=¬¡É•ÍÕ±Ğ¤)ô(((m™œ¡Ñ•ÍĞ¥t(mÑ•ÍÑt)™¸É…•™Õ±}‘•Ñ…¡µ•¹Ñ}¥Í}•á…Ñ}…¹‘}ÁÉ•Í•ÉÙ•Í}¥¹™±¥¡Ñ}½İ¹•ÉÍ¡¥À ¤ì(€€€±•Ğ¥€ôUÕ¥èé¹•İ}ØĞ ¤ì(€€€±•Ğ•¹ÑÉä€ôÉŒèé¹•Ü ÅÔà¤ì(€€€±•ĞİÉ½¹œ€ôÉŒèé¹•Ü ÉÔà¤ì(€€€±•Ğµ…À€ôÍÑèéÍå¹Œèé5ÕÑ•àèé¹•Ü¡ÍÑèé½±±•Ñ¥½¹Ìèé!…Í¡5…Àèé™É½´¡l¡¥°ÉŒèé±½¹” ™•¹ÑÉä¤¥t¤¤ì(€€€…ÍÍ•ÉĞ„¡‘•Ñ…¡}•á…Ğ ™µ…À°¥°€™İÉ½¹œ¤¹¥Í}¹½¹” ¤¤ì(€€€±•Ğ‘•Ñ…¡•€ô‘•Ñ…¡}•á…Ğ ™µ…À°¥°€™•¹ÑÉä¤¹Õ¹İÉ…À ¤ì(€€€…ÍÍ•ÉĞ„¡ÉŒèéÁÑÉ}•Ä ™‘•Ñ…¡•°€™•¹ÑÉä¤¤ì(€€€…ÍÍ•ÉĞ„¡‘•Ñ…¡}•á…Ğ ™µ…À°¥°€™•¹ÑÉä¤¹¥Í}¹½¹” ¤¤ì(€€€€¼¼Q¡”‘•Ñ…¡•½İ¹•È­••ÁÌ¥ÑÌ±½…°Á•Éµ¥Ğ½ÑÉ…¹ÍÁ½ÉĞ…±¥Ù”Õ¹Ñ¥°Ñ¡”(€€€€¼¼‰½Õ¹‘•±½Í”…ÑÑ•µÁĞ•¹‘Ì¸I•µ½Ù¥¹œ„µ…À•¹ÑÉä¥Ì¹½Ğİ½É­•ÈÁÉ½½˜¸(€€€…ÍÍ•ÉÑ}•Ä„¡ÉŒèéÍÑÉ½¹}½Õ¹Ğ ™•¹ÑÉä¤°€È¤ì)ô()¥µÁ°Q•Éµ¥¹…±•ÍÌì(€€€™¸É•µ½Ù” ™Í•±˜°¥èUÕ¥¤ì(€€€€€€€±•Ğ•¹ÑÉä€ô¥˜±•Ğ=¬¡µÕĞÍ•ÍÍ¥½¹Ì¤€ôÍ•±˜¹Í•ÍÍ¥½¹Ì¹±½¬ ¤ì(€€€€€€€€€€€Í•ÍÍ¥½¹Ì¹É•µ½Ù” ™¥¤(€€€€€€€ô•±Í”ì(€€€€€€€€€€€9½¹”(€€€€€€€ôì(€€€€€€€¥˜±•ĞM½µ”¡•¹ÑÉä¤€ô•¹ÑÉäì(€€€€€€€€€€€•¹ÑÉä(€€€€€€€€€€€€€€€€¹…¹•±±•(€€€€€€€€€€€€€€€€¹ÍÑ½É”¡ÑÉÕ”°ÍÑèéÍå¹Œèé…Ñ½µ¥Œèé=É‘•É¥¹œèéI•±•…Í”¤ì(€€€€€€€€€€€€¼¼1½…°…¹•±±…Ñ¥½¸É•±•…Í•Ì½¹±äÑ¡”‰É½İÍ•ÈÁ•Éµ¥Ğ¸9•¥Ñ¡•È(€€€€€€€€€€€€¼¼‘¥Í½¹¹•Ğ¹½È•áÁ¥ÉäÁÉ½Ù•ÌÑ¡”ÍÕÁ•ÉÙ¥Í½ÈÉ•…Á•Ñ¡”İ½É­•È¸(€€€€€€€ô(€€€ô)ô)™¸Ñ•Éµ¥¹…±}•ÉÉ½È¡”èÉ…Ñ”èé¹…Ñ¥Ù•}‘•±¥Ù•Éäèé•±¥Ù•ÉåÉÉ½È¤€´øMÑ…ÑÕÍ½‘”ì(€€€µ…Ñ ”ì(€€€€€€€É…Ñ”èé¹…Ñ¥Ù•}‘•±¥Ù•Éäèé•±¥Ù•ÉåÉÉ½Èèé±…¥´¡”¤€ôøÍÑ…ÑÕÌ¡”¤°(€€€€€€€É…Ñ”èé¹…Ñ¥Ù•}‘•±¥Ù•Éäèé•±¥Ù•ÉåÉÉ½Èèé±½¬€ôøMÑ…ÑÕÍ½‘”èé=91%P°(€€€€€€€|€ôøMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1°(€€€ô)ô(m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞ½¹Í½±•=Á•¸ì(€€€É•Í½ÕÉ”èUÕ¥°(€€€Ù¥Í¥‰¥±¥ÑäèUÕ¥°(€€€Ñ½½°èUÕ¥°(€€€É…¹ĞèUÕ¥°(€€€½±ÌèÔÄØ°(€€€É½İÌèÔÄØ°)ô)…Íå¹Œ™¸Ñ•Éµ¥¹…±}½Á•¸ (€€€MÑ…Ñ”¡Ì¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€¡•…‘•ÉÌè!•…‘•É5…À°(€€€)Í½¸¡Ä¤è)Í½¸ñ½¹Í½±•=Á•¸ø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞÍ•ÍÍ¥½¹}Á¥¸€ô„¹Í•ÍÍ¥½¹}Á¥¸¹½­}½È¡MÑ…ÑÕÍ½‘”èé=I	%8¤üì(€€€±•ĞĞ€ôÌ¹Ñ•Éµ¥¹…±Ì¹±½¹” ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€¥˜€…Í…µ•}™¥±•}½É¥¥¸ ™¡•…‘•ÉÌ°€™Ğ¹½É¥¥¸¤ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤ì(€€€ô(€€€¥˜mÄ¹É•Í½ÕÉ”°Ä¹Ù¥Í¥‰¥±¥Ñä°Ä¹Ñ½½°°Ä¹É…¹Ñt(€€€€€€€€¹¥Ñ•È ¤(€€€€€€€€¹…¹ä¡UÕ¥èé¥Í}¹¥°¤(€€€€€€€ñğ€„ Ä¸¸ôÔÀÀ¤¹½¹Ñ…¥¹Ì ™Ä¹½±Ì¤(€€€€€€€ñğ€„ Ä¸¸ôÈÀÀ¤¹½¹Ñ…¥¹Ì ™Ä¹É½İÌ¤(€€€ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé	}IEUMP¤ì(€€€ô(€€€±•ĞÍ±½Ğ€ôĞ(€€€€€€€€¹Í±½ÑÌ(€€€€€€€€¹±½¹” ¤(€€€€€€€€¹ÑÉå}…ÅÕ¥É•}½İ¹• ¤(€€€€€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€±•ĞÉÕ¹Ñ¥µ”€ôĞ¹ÉÕ¹Ñ¥µ”¹±½¹” ¤ì(€€€±•ĞÍ•ÍÍ¥½¸€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€É…Ñ”èé¹…Ñ¥Ù•}Ñ•Éµ¥¹…°èéM•ÍÍ¥½¸èé½Á•¸ (€€€€€€€€€€€ÉÕ¹Ñ¥µ”¹…Í}É•˜ ¤°(€€€€€€€€€€€€™Ì¹É•¥ÍÑÉä°(€€€€€€€€€€€€™Ì¹…Ñ…±½œ ¤°(€€€€€€€€€€€É…Ñ”èé¹…Ñ¥Ù•}Ñ•Éµ¥¹…°èé=Á•¹I•ÅÕ•ÍĞì(€€€€€€€€€€€€€€€ÕÍ•Èè„¹ÕÍ•È°(€€€€€€€€€€€€€€€…½Õ¹Ñ}•áÁ¥É•Ìè„¹•áÁ¥É•Ì°(€€€€€€€€€€€€€€€É•Í½ÕÉ”èÄ¹É•Í½ÕÉ”°(€€€€€€€€€€€€€€€Ù¥Í¥‰¥±¥ÑäèÄ¹Ù¥Í¥‰¥±¥Ñä°(€€€€€€€€€€€€€€€Ñ½½°èÄ¹Ñ½½°°(€€€€€€€€€€€€€€€É…¹ĞèÄ¹É…¹Ğ°(€€€€€€€€€€€€€€€½±ÌèÄ¹½±Ì°(€€€€€€€€€€€€€€€É½İÌèÄ¹É½İÌ°(€€€€€€€€€€€ô°(€€€€€€€€¤(€€€€€€€€¹µ…Á}•ÉÈ¡Ñ•Éµ¥¹…±}•ÉÉ½È¤(€€€ô¤(€€€€¹…İ…¥Ğ(€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üüì(€€€±•Ğ¥€ôUÕ¥èé¹•İ}ØĞ ¤ì(€€€±•Ğ•áÁ¥É•Ì€ôÍ•ÍÍ¥½¸¹•áÁ¥É•Ì ¤ì(€€€±•Ğ‘•±…ä€ô•áÁ¥É•Ì(€€€€€€€€¹¡•­•‘}ÍÕˆ¡¹½Ü ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤ü¤(€€€€€€€€¹™¥±Ñ•È¡ñáğ€©à€ø€À¤(€€€€€€€€¹½­}½È¡MÑ…ÑÕÍ½‘”èé=91%P¤üì(€€€±•Ğ…¹•±±•€ôÍ•ÍÍ¥½¸¹…¹•±}¡…¹‘±” ¤ì(€€€±•Ğ•¹ÑÉä€ôÉŒèé¹•Ü¡Q•Éµ¥¹…±¹ÑÉäì(€€€€€€€½İ¹•Èè„¹ÕÍ•È°(€€€€€€€…½Õ¹Ñ}•áÁ¥É•Ìè„¹•áÁ¥É•Ì°(€€€€€€€Í•ÍÍ¥½¹}Á¥¸°(€€€€€€€•áÁ¥É•Ì°(€€€€€€€…¹•±±•°(€€€€€€€Í•ÍÍ¥½¸èÍÑèéÍå¹Œèé5ÕÑ•àèé¹•Ü¡Í•ÍÍ¥½¸¤°(€€€€€€€}Í±½ĞèÍ±½Ğ°(€€€ô¤ì(€€€ì(€€€€€€€±•ĞµÕĞÍ•ÍÍ¥½¹Ì€ôĞ(€€€€€€€€€€€€¹Í•ÍÍ¥½¹Ì(€€€€€€€€€€€€¹±½¬ ¤(€€€€€€€€€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€€€€€¥˜Í•ÍÍ¥½¹Ì¹½¹Ñ…¥¹Í}­•ä ™¥¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€€€€€ô(€€€€€€€Í•ÍÍ¥½¹Ì¹¥¹Í•ÉĞ¡¥°•¹ÑÉä¤ì(€€€ô(€€€±•Ğİ•…¬€ôÉŒèé‘½İ¹É…‘” ™Ğ¤ì(€€€Ñ½­¥¼èéÍÁ…İ¸¡…Íå¹Œµ½Ù”ì(€€€€€€€Ñ½­¥¼èéÑ¥µ”èéÍ±••À¡ÍÑèéÑ¥µ”èéÕÉ…Ñ¥½¸èé™É½µ}Í•Ì¡‘•±…ä¤¤¹…İ…¥Ğì(€€€€€€€¥˜±•ĞM½µ”¡Ğ¤€ôİ•…¬¹ÕÁÉ…‘” ¤ì(€€€€€€€€€€€Ğ¹É•µ½Ù”¡¥¤ì(€€€€€€€ô(€€€ô¤ì(€€€=¬¡ÁÉ¥Ù…Ñ”¡Í•É‘•}©Í½¸èé©Í½¸„¡ì‰Í•ÍÍ¥½¸ˆé¥°‰•áÁ¥É•Ìˆé•áÁ¥É•Íô¤¤¤)ô(m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡Ñ…œ€ô€‰ÑåÁ”ˆ°É•¹…µ•}…±°€ô€‰Í¹…­•}…Í”ˆ°‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)•¹Õ´½¹Í½±•%¹ÁÕĞì(€€€%¹ÁÕĞì‰åÑ•ÌèY•ŒñÔàøô°(€€€I•Í¥é”ì½±ÌèÔÄØ°É½İÌèÔÄØô°)ô(m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞ½¹Í½±•á¡…¹”ì(€€€Í•ÍÍ¥½¸èUÕ¥°(€€€¥¹ÁÕĞè=ÁÑ¥½¸ñ½¹Í½±•%¹ÁÕĞø°)ô(m‘•É¥Ù”¡•Í•É¥…±¥é”¥t(mÍ•É‘”¡‘•¹å}Õ¹­¹½İ¹}™¥•±‘Ì¥t)ÍÑÉÕĞ½¹Í½±•±½Í”ì(€€€Í•ÍÍ¥½¸èUÕ¥°)ô)™¸Ñ•Éµ¥¹…±}•¹ÑÉä (€€€Ğè€™Q•Éµ¥¹…±•ÍÌ°(€€€„èY•É¥™¥•‘½Õ¹Ğ°(€€€¥èUÕ¥°(¤€´øI•ÍÕ±ĞñÉŒñQ•Éµ¥¹…±¹ÑÉäø°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ•¹ÑÉä€ôĞ(€€€€€€€€¹Í•ÍÍ¥½¹Ì(€€€€€€€€¹±½¬ ¤(€€€€€€€€¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤ü(€€€€€€€€¹•Ğ ™¥¤(€€€€€€€€¹±½¹• ¤(€€€€€€€€¹½­}½È¡MÑ…ÑÕÍ½‘”èé=91%P¤üì(€€€¥˜•¹ÑÉä¹½İ¹•È€„ô„¹ÕÍ•È(€€€€€€€ñğ•¹ÑÉä¹…½Õ¹Ñ}•áÁ¥É•Ì€„ô„¹•áÁ¥É•Ì(€€€€€€€ñğ„¹Í•ÍÍ¥½¹}Á¥¸€„ôM½µ”¡•¹ÑÉä¹Í•ÍÍ¥½¹}Á¥¸¤(€€€ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤ì(€€€ô(€€€¥˜•¹ÑÉä¹…¹•±±•¹±½…¡ÍÑèéÍå¹Œèé…Ñ½µ¥Œèé=É‘•É¥¹œèéÅÕ¥É”¤(€€€€€€€ñğ¹½Ü ¤¹¥Í}¹½¹•}½È¡ñ¹ğ¸€øô•¹ÑÉä¹•áÁ¥É•Ì¤(€€€ì(€€€€€€€Ğ¹É•µ½Ù”¡¥¤ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€ô(€€€=¬¡•¹ÑÉä¤)ô)…Íå¹Œ™¸Ñ•Éµ¥¹…±}•á¡…¹” (€€€MÑ…Ñ”¡Ì¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€¡•…‘•ÉÌè!•…‘•É5…À°(€€€)Í½¸¡Ä¤è)Í½¸ñ½¹Í½±•á¡…¹”ø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€ÕÍ”…ÉÕµ}‘½µ…¥¸èéÑ•Éµ¥¹…±}İ¥É”èéí¥É•Ñ¥½¸°É…µ•ôì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞĞ€ôÌ¹Ñ•Éµ¥¹…±Ì¹±½¹” ¤¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€¥˜€…Í…µ•}™¥±•}½É¥¥¸ ™¡•…‘•ÉÌ°€™Ğ¹½É¥¥¸¤ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤ì(€€€ô(€€€±•Ğ•¹ÑÉä€ôÑ•Éµ¥¹…±}•¹ÑÉä ™Ğ°„¹±½¹” ¤°Ä¹Í•ÍÍ¥½¸¤üì(€€€±•Ğ¥¹ÁÕĞ€ôÄ¹¥¹ÁÕĞ¹µ…À¡ñÙğµ…Ñ Øì(€€€€€€€½¹Í½±•%¹ÁÕĞèé%¹ÁÕĞì‰åÑ•Ìô€ôøÉ…µ”èé%¹ÁÕĞ¡‰åÑ•Ì¤°(€€€€€€€½¹Í½±•%¹ÁÕĞèéI•Í¥é”ì½±Ì°É½İÌô€ôøÉ…µ”èéI•Í¥é”ì½±Ì°É½İÌô°(€€€ô¤ì(€€€¥˜¥¹ÁÕĞ(€€€€€€€€¹…Í}É•˜ ¤(€€€€€€€€¹¥Í}Í½µ•}…¹¡ñÙğØ¹Ù…±¥‘…Ñ”¡¥É•Ñ¥½¸èéQ½½¹¹•Ñ½È¤¹¥Í}•ÉÈ ¤¤(€€€ì(€€€€€€€Ğ¹É•µ½Ù”¡Ä¹Í•ÍÍ¥½¸¤ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé	}IEUMP¤ì(€€€ô(€€€±•ĞÉ•ÍÕ±Ğ€ôÑ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€±•ĞµÕĞÍ•ÍÍ¥½¸€ô•¹ÑÉä¹Í•ÍÍ¥½¸¹ÑÉå}±½¬ ¤¹µ…Á}•ÉÈ¡ñ}ğMÑ…ÑÕÍ½‘”èé=91%P¤üì(€€€€€€€¥˜•¹ÑÉä¹…¹•±±•¹±½…¡ÍÑèéÍå¹Œèé…Ñ½µ¥Œèé=É‘•É¥¹œèéÅÕ¥É”¤ì(€€€€€€€€€€€Í•ÍÍ¥½¸¹±½Í” ¤ì(€€€€€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=91%P¤ì(€€€€€€€ô(€€€€€€€Í•ÍÍ¥½¸(€€€€€€€€€€€€¹•á¡…¹” ™Ì¹É•¥ÍÑÉä°€™Ì¹…Ñ…±½œ ¤°„¹ÕÍ•È°„¹•áÁ¥É•Ì°¥¹ÁÕĞ¹…Í}É•˜ ¤¤(€€€€€€€€€€€€¹µ…Á}•ÉÈ¡Ñ•Éµ¥¹…±}•ÉÉ½È¤(€€€ô¤(€€€€¹…İ…¥Ğì(€€€µ…Ñ É•ÍÕ±Ğì(€€€€€€€=¬¡=¬¡M½µ”¡É…µ”èé=ÕÑÁÕĞ¡‰åÑ•Ì¤¤¤¤€ôøì(€€€€€€€€€€€=¬¡ÁÉ¥Ù…Ñ”¡Í•É‘•}©Í½¸èé©Í½¸„¡ì‰‰åÑ•Ìˆé‰åÑ•Ì°‰±½Í•ˆé™…±Í•ô¤¤¤(€€€€€€€ô(€€€€€€€=¬¡=¬¡9½¹”¤¤€ôø=¬¡ÁÉ¥Ù…Ñ”¡Í•É‘•}©Í½¸èé©Í½¸„¡ì‰‰åÑ•Ìˆémt°‰±½Í•ˆé™…±Í•ô¤¤¤°(€€€€€€€=¬¡=¬¡M½µ”¡É…µ”èé±½Í•¤¤¤€ôøì(€€€€€€€€€€€Ğ¹É•µ½Ù”¡Ä¹Í•ÍÍ¥½¸¤ì(€€€€€€€€€€€=¬¡ÁÉ¥Ù…Ñ”¡Í•É‘•}©Í½¸èé©Í½¸„¡ì‰‰åÑ•Ìˆémt°‰±½Í•ˆéÑÉÕ•ô¤¤¤(€€€€€€€ô(€€€€€€€=¬¡ÉÈ¡”¤¤€ôøì(€€€€€€€€€€€Ğ¹É•µ½Ù”¡Ä¹Í•ÍÍ¥½¸¤ì(€€€€€€€€€€€ÉÈ¡”¤(€€€€€€€ô(€€€€€€€|€ôøì(€€€€€€€€€€€Ğ¹É•µ½Ù”¡Ä¹Í•ÍÍ¥½¸¤ì(€€€€€€€€€€€ÉÈ¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤(€€€€€€€ô(€€€ô)ô)…Íå¹Œ™¸Ñ•Éµ¥¹…±}±½Í” (€€€MÑ…Ñ”¡Ì¤èMÑ…Ñ”ñÉŒñ9…Ñ¥Ù•	É¥‘”øø°(€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€¡•…‘•ÉÌè!•…‘•É5…À°(€€€)Í½¸¡Ä¤è)Í½¸ñ½¹Í½±•±½Í”ø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€±•Ğ„€ô…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•ĞĞ€ôÌ(€€€€€€€€¹Ñ•Éµ¥¹…±Ì(€€€€€€€€¹…Í}É•˜ ¤(€€€€€€€€¹½­}½È¡MÑ…ÑÕÍ½‘”èéMIY%}U9Y%1	1¤üì(€€€¥˜€…Í…µ•}™¥±•}½É¥¥¸ ™¡•…‘•ÉÌ°€™Ğ¹½É¥¥¸¤ì(€€€€€€€É•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé=I	%8¤ì(€€€ô(€€€±•Ğ•¹ÑÉä€ôÑ•Éµ¥¹…±}•¹ÑÉä¡Ğ°„¹±½¹” ¤°Ä¹Í•ÍÍ¥½¸¤üì(€€€±•Ğ•¹ÑÉä€ô‘•Ñ…¡}•á…Ğ ™Ğ¹Í•ÍÍ¥½¹Ì°Ä¹Í•ÍÍ¥½¸°€™•¹ÑÉä¤¹½­}½È¡MÑ…ÑÕÍ½‘”èé=91%P¤üì(€€€€¼¼MÑ½À…•ÁÑ¥¹œ¹•Ü‰É½İÍ•È•á¡…¹•Ì°‰ÕĞ­••ÀÑ¡”±½…°Á•Éµ¥Ğ…¹(€€€€¼¼ÑÉ…¹ÍÁ½ÉĞ…±¥Ù”™½È½¹”‰½Õ¹‘•°ÕÉÉ•¹Ñ±ä…ÕÑ¡½É¥é•±½Í”…ÑÑ•µÁĞ¸(€€€€¼¼‘É½ÁÁ•!QQ@É•ÅÕ•ÍĞ‘½•Ì¹½Ğ…¹•°Ñ¡”‰±½­¥¹œ±•…¹ÕÀÑ…Í¬¸(€€€Ñ½­¥¼èéÑ…Í¬èéÍÁ…İ¹}‰±½­¥¹œ¡µ½Ù”ñğì(€€€€€€€¥˜±•Ğ=¬¡µÕĞÍ•ÍÍ¥½¸¤€ô•¹ÑÉä¹Í•ÍÍ¥½¸¹ÑÉå}±½¬ ¤ì(€€€€€€€€€€€±•Ğ|€ôÍ•ÍÍ¥½¸¹•á¡…¹” (€€€€€€€€€€€€€€€€™Ì¹É•¥ÍÑÉä°(€€€€€€€€€€€€€€€€™Ì¹…Ñ…±½œ ¤°(€€€€€€€€€€€€€€€„¹ÕÍ•È°(€€€€€€€€€€€€€€€„¹•áÁ¥É•Ì°(€€€€€€€€€€€€€€€M½µ” ™…ÉÕµ}‘½µ…¥¸èéÑ•Éµ¥¹…±}İ¥É”èéÉ…µ”èé±½Í”¤°(€€€€€€€€€€€€¤ì(€€€€€€€€€€€Í•ÍÍ¥½¸¹±½Í” ¤ì(€€€€€€€ô•±Í”ì(€€€€€€€€€€€€¼¼¸¥¸µ™±¥¡Ğ•á¡…¹”½İ¹ÌÑ¡”ÑÉ…¹ÍÁ½ÉĞìÉ•Ù½­”¥ÑÌ±½…°(€€€€€€€€€€€€¼¼½¹Ñ¥¹Õ…Ñ¥½¸¥¹ÍÑ•…½˜½µÁ•Ñ¥¹œ½ÈÉ•Á±…å¥¹œÑ¡”±½Í”¸(€€€€€€€€€€€•¹ÑÉä(€€€€€€€€€€€€€€€€¹…¹•±±•(€€€€€€€€€€€€€€€€¹ÍÑ½É”¡ÑÉÕ”°ÍÑèéÍå¹Œèé…Ñ½µ¥Œèé=É‘•É¥¹œèéI•±•…Í”¤ì(€€€€€€€ô(€€€ô¤ì(€€€€¼¼1½…°‘¥Í½¹¹•Ñ¥½¸½¹±ä¸Ù•¸„É•…°İ½É­•È…¬¥Ì¹½Ğ¥¹‘•Á•¹‘•¹Ğ(€€€€¼¼‘•Í•¹‘…¹Ğ±½ÍÕÉ”…¹µÕÍĞ¹•Ù•ÈÉ•±•…Í”Ñ¡”¹…Ñ¥Ù”Q•Éµ¥¹…°±•…Í”¸(€€€=¬¡ÁÉ¥Ù…Ñ”¡Í•É‘•}©Í½¸èé©Í½¸„¡ì‰‘¥Í½¹¹•Ñ•ˆéÑÉÕ•ô¤¤¤)ô)…Íå¹Œ™¸Ñ•Éµ¥¹…±}…ÍÍ•Ğ (€€€…ÕÑ è=ÁÑ¥½¸ñáÑ•¹Í¥½¸ñY•É¥™¥•‘½Õ¹Ğøø°(€€€…áÕ´èé•áÑÉ…ĞèéA…Ñ ¡¹…µ”¤è…áÕ´èé•áÑÉ…ĞèéA…Ñ ñMÑÉ¥¹œø°(¤€´øI•ÍÕ±ĞñI•ÍÁ½¹Í”°MÑ…ÑÕÍ½‘”øì(€€€…½Õ¹Ğ¡…ÕÑ ¤üì(€€€±•Ğ€¡µ¥µ”°‰½‘ä¤€ôµ…Ñ ¹…µ”¹…Í}ÍÑÈ ¤ì(€€€€€€€€‰áÑ•É´¹ÍÌˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½ÍÌì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½áÑ•É´¹ÍÌˆ¤°(€€€€€€€€¤°(€€€€€€€€‰áÑ•É´¹µ©Ìˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½©…Ù…ÍÉ¥ÁĞì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½áÑ•É´¹µ©Ìˆ¤°(€€€€€€€€¤°(€€€€€€€€‰…‘‘½¸µ™¥Ğ¹µ©Ìˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½©…Ù…ÍÉ¥ÁĞì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½…‘‘½¸µ™¥Ğ¹µ©Ìˆ¤°(€€€€€€€€¤°(€€€€€€€€‰Ñ•Éµ¥¹…°¹µ©Ìˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½©…Ù…ÍÉ¥ÁĞì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½Ñ•Éµ¥¹…°¹µ©Ìˆ¤°(€€€€€€€€¤°(€€€€€€€€‰Ñ•Éµ¥¹…°µİ¥É”¹µ©Ìˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½©…Ù…ÍÉ¥ÁĞì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½Ñ•Éµ¥¹…°µİ¥É”¹µ©Ìˆ¤°(€€€€€€€€¤°(€€€€€€€€‰Ñ•Éµ¥¹…°µ±¥•¹Ğ¹µ©Ìˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½©…Ù…ÍÉ¥ÁĞì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½Ñ•Éµ¥¹…°µ±¥•¹Ğ¹µ©Ìˆ¤°(€€€€€€€€¤°(€€€€€€€€‰áÑ•É´¹1%9Mˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½Á±…¥¸ì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½áÑ•É´¹1%9Mˆ¤°(€€€€€€€€¤°(€€€€€€€€‰…‘‘½¸µ™¥Ğ¹1%9Mˆ€ôø€ (€€€€€€€€€€€€‰Ñ•áĞ½Á±…¥¸ì¡…ÉÍ•ĞõÕÑ˜´àˆ°(€€€€€€€€€€€¥¹±Õ‘•}ÍÑÈ„ ‰¹…Ñ¥Ù•}‰É¥‘•}…ÍÍ•ÑÌ½½¹Í½±”½…‘‘½¸µ™¥Ğ¹1%9Mˆ¤°(€€€€€€€€¤°(€€€€€€€|€ôøÉ•ÑÕÉ¸ÉÈ¡MÑ…ÑÕÍ½‘”èé9=Q}=U9¤°(€€€ôì(€€€=¬¡…ÍÍ•Ğ¡µ¥µ”°‰½‘ä¤¤)ô

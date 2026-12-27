@@ -2,7 +2,7 @@
 
 > **Status:** Owner-confirmed architecture reference (`2026-12-27`), expanded into the Terminal V4 master architecture and database blueprint. AI-authored doc; not independently audited by a human specialist.
 >
-> **Reading rule:** Every section separates **Live Today** (verified on `era` on `2026-12-27`) from **Planned Target** (design only, not built). Nothing marked *Planned* exists in code or data yet. Section 9 lists the verified gaps.
+> **Reading rule:** Live Today is limited to evidence verified on ERA. ZH-T091 adds a local Radio source/fixture implementation, but it is not enabled in the live Bridge configuration or backed by canonical SSDB GRID. Planned target items remain design-only unless explicitly marked implemented.
 
 **Zero Horizon** is the platform host (`39443`). **Terminal V4** is a standalone client company running on Zero Horizon (using the same client-company contract as **SellXBuy** and future companies — see `docs/CLIENT-APP-CONTRACT.md`).
 
@@ -39,7 +39,7 @@ flowchart TD
 - **Bridge:** Both the User's **dashboard inside a specific Ship** and that Ship's **Gateway / connecting point** exposing **MCP** and **API** endpoints and a model/tool gateway (similar to OpenRouter / Hugging Face). Every human, AI agent, or external client connects through the Ship's Bridge, authenticates against `db-ship` (`Master`/`Crew` + scoped tool grants), and operates only that Ship's inventory.
 - **Server (Inventory):** Compute inventory powering a Ship (the engine/fuel of the Ship; `inventory::ResourceType::server`). Each server enrolls into a Ship via a signed `InstallClaim` with its own `resource` UUID, `connector` UUID, Ed25519 device key, and scoped tool grants (`DirectoryList`, `FileRead/Write`, `TerminalOpen`, `HostFacts`).
 - **Connectors (Inventory, Planned):** Beyond servers, a Ship's inventory will also hold **pre-built connector templates** and **custom connectors** (MCP servers, AI/LLM providers, HTTP APIs, databases, Docker, SSH). See Section 4.
-- **Radio (Planned):** The Ship's communications deck: **Radio Timeline** (social / broadcasts), **Chats** (Ship and group comms), and **Inbox** (User-scoped DMs, invites, alerts, approvals). See Section 6.
+- **Radio (local lab implementation):** Per-Ship Timeline posts, channel Chats, member Inbox/read state, and local content-addressed blobs now exist in source with isolated crate tests. The live Bridge config has not been enabled or browser-qualified. See Section 6.
 - **Company Admin (`39445`):** Terminal V4's company-level operator console (`db-admin` + 5 optional commercial authority stores). Sees only verified directory metadata and explicitly granted commercial records — never Ship content.
 
 ## 3. Five-Store Database Topology (Target vs. Live Today)
@@ -50,7 +50,7 @@ flowchart TD
 | **`db-commercial`** | Plans, Entitlements, Quotas & Billing | Subscription tiers (`cloud_storage_quota_bytes`, `inventory_limit`, `executor_mode_allowed`, `connector_quotas`), live usage counters, orders / invoices / metering | Exists, `private` profile, provisioned empty (only the `@commercial-fence-v1` row). No plan, quota, or usage fields |
 | **`db-ship`** | Per-Ship Inventory, Connectors & Execution | Servers, pre-built templates + custom connectors, dynamic tool/model registry, per-Pilot grants & limits, jobs, leases, signed receipts | Exists, `private` profile, `66` rows in `ship-memberships`: 1 `MASTER`, 1 resource, 1 runtime binding, grants, 7 lease jobs, receipts. No connector, template, or tool-registry records |
 | **`db-vault`** | Encrypted Secrets & Credentials | API keys, OAuth tokens + refresh rotation, SSH keys/certs, webhook signing secrets; runtime-only injection into executors | **Does not exist.** All 3 live stores use the `private` profile. `libssdb` defines a `Vault` profile, but `ship_authority` rejects `Vault` routes (`StoreError::Vault`) |
-| **`db-radio`** | Comms, Social & Inbox | Radio Timeline, Ship/Group Chats, Pilot Inbox, attachment ledger | **Does not exist.** No Radio, chat, or inbox code found in `apps/arcum-terminal-v4` |
+| **db-radio** | Comms, Social & Inbox | Timeline, Ship Chats, Pilot Inbox, attachment metadata | Local private Purpose::Radio route, SSDB adapter, idempotent provisioning migration, Bridge APIs and UI exist in source; fixture tests pass. Not enabled in live bridge.json, not verified as a mounted runtime store, and not backed by canonical SSDB GRID. |
 
 **Isolation rules (Planned Target):**
 - `db-vault` is a separate `VAULT` profile store. `db-ship` stores only opaque `secret_ref` handles, never plaintext credentials.
@@ -128,22 +128,22 @@ Tier sizes below are **owner examples**, not final pricing.
 
 | Radio Module | Scope | Holds | Live Today |
 | --- | --- | --- | --- |
-| **Radio Timeline (Social)** | Cross-Ship / public, or Ship-wide | Broadcasts, status updates, posts, reactions, Ship activity feed | Not built |
-| **Chats (Comms)** | Ship-scoped (Master + Crew + AI Pilots) or group rooms | Real-time channels, threads, ops chatter, job/alert cards | Not built |
-| **Inbox** | User / Pilot-scoped across all their Ships | 1:1 DMs, Crew invites, system alerts, approval requests, unread/read state | Not built |
+| **Radio Timeline (Social)** | Per-Ship Ship scope or member-visible public scope | Text broadcasts/posts with author Pilot identity/kind and timestamp | Local RadioStore and authenticated GET/POST /v4/radio/timeline exist. Both scope labels remain inside one Ship RACK; public scope is not cross-Ship federation. Reactions and a global event feed are not implemented. |
+| **Chats (Comms)** | Per-Ship channel name | Text messages with sender Pilot identity/kind and timestamp | Local GET/POST /v4/radio/chats exists; channel listing is request/poll based, not real-time push. Threads, group-room membership and federation are not implemented. |
+| **Inbox** | Recipient Pilot within the current Ship | DM/invite/alert/approval-request shaped items, sender, subject/body and read state | Local GET/POST /v4/radio/inbox plus mark-read exists. Recipient must resolve to a current member of the same Ship. Cross-Ship unified inbox and Admin approval workflow are not implemented. |
 
-**AI Pilot participation (Planned):** AI Pilots can post, reply, and be mentioned under the same grant model as humans; every AI message carries `acted_by_pilot_id`, and actions needing approval create an Inbox approval item for a human `Master`.
+**AI Pilot boundary:** Radio records carry the current author/sender Pilot kind and ID. This does not establish a separate AI action-grant policy, signed approval workflow, or acted_by/approved_by linkage for downstream workload receipts.
 
-**Attachment / blob quota enforcement (Planned):**
-- Text messages are lightweight and do not consume storage quota.
-- Attachments and media are stored as blobs (Section 7.1) and counted against the Ship's `cloud_storage_quota_bytes`.
-- `0 GB` tier: text and external links only; uploads rejected.
-- Paid tiers: upload allowed only while `cloud_storage_used_bytes + blob_size <= cloud_storage_quota_bytes`; deleting the last reference releases the bytes.
+**Attachment / blob quota enforcement (local lab implementation):**
+- Radio post/chat domain records accept attachment blob IDs and the store verifies each ID against the same Ship's blob ledger. The current Bridge form does not yet select/link blobs to posts or chats.
+- Blobs are stored content-addressed under a configured local directory. The directory is private (0700), files are private (0600), each upload is limited to 8 MiB, and reads verify regular-file type, mode, size and SHA-256.
+- New unique uploads reserve db-commercial quota via CAS before blob/metadata publication; known pre-publication failures release the reservation. Deduplicated uploads do not charge the same bytes again.
+- Base/Local 0 GB rejects new blobs. Paid-plan uploads use the quota record. There is no delete/garbage-collection endpoint or last-reference quota release yet; ambiguous SSDB outcomes may conservatively retain a reservation pending reconciliation.
 
 ## 7. Additional Production Foundations (Planned)
 
 ### 7.1 Content-Addressed Object / Cloud Storage Layer
-Shared by file transfers and Radio attachments. Blob metadata: `sha256`, `size_bytes`, `owner_ship_id`, `ref_count`, `backend` (`local` \| `s3` \| `arcum-sharded`). Content addressing deduplicates identical blobs; `ref_count` drives quota release. Not built.
+A local lab implementation now stores per-Ship content-addressed blobs, metadata, SHA-256 integrity checks, private file modes, deduplication, and db-commercial quota reservations. Authenticated Bridge upload/list/download routes exist in source. S3 or Arcum-sharded remote backends, cross-Ship sharing, deletion/garbage collection, last-reference quota release, transfer orchestration, and canonical durable SSDB GRID are not implemented or qualified.
 
 ### 7.2 Internal & External Event / Webhook Bus
 Routes server alerts, job completions, connector webhooks, and approval requests into Ship Chats, the Pilot Inbox, or AI Pilot triggers. Inbound webhooks are authenticated with signing secrets held in `db-vault`; delivery is retried and recorded. Not built.
@@ -174,14 +174,14 @@ Not built.
 | **Bridge (Gateway)** | User Dashboard + MCP / API Gateway (`39444`) | Reads/enforces `db-ship` grants & routes to Ship inventory | Web Bridge live for 1 local Ship; `/mcp` and `/v4/mcp` on `39444` return `404` | Expose unified per-Ship **MCP** and **API** gateway endpoints (OpenRouter/Hugging Face style) gated by Pilot rank (`Master`/`Crew`) and scoped tool grants |
 | **Inventory** | Servers (Engine / Fuel of Ship) + Connectors | `inventory` + `runtime_registry` inside `db-ship` | `era` local server enrolled; `bridge.json` lists 10 fixed server tools | Streamline enrolling hundreds of remote servers and connectors with per-connector keys and scoped tool grants |
 | **Secrets** | Connector credentials | `db-vault` (Planned) | Not present | Build `VAULT`-profile store and `secret_ref` handling |
-| **Radio** | Timeline · Chats · Inbox | `db-radio` (Planned) | Not present | Build comms store, attachment ledger, quota coupling |
+| **db-radio** | Comms, Social & Inbox | Timeline, Ship Chats, Pilot Inbox, attachment metadata | Local private Purpose::Radio route, SSDB adapter, idempotent provisioning migration, Bridge APIs and UI exist in source; fixture tests pass. Not enabled in live bridge.json, not verified as a mounted runtime store, and not backed by canonical SSDB GRID. |
 | **Plans** | Subscription tiers & executors | `db-commercial` | Empty (fence row only) | Add entitlement fields, usage counters, executor-mode enforcement |
 
 ## 9. Verified Reality Check (Live on `era`, 2026-12-27)
 
 | Check | Verified Result |
 | --- | --- |
-| Stores present | `db-admin`, `db-ship`, `db-commercial` only. No `db-vault`, no `db-radio` |
+| Stores present | Previously verified live mounts: db-admin, db-ship, db-commercial. T091 adds db-radio source/provisioning/tests only; no live Radio Bridge mount is claimed. |
 | Store profiles | All three `connection` files say `"profile": "private"` |
 | Store seeds | `db-ship`, `db-admin`, `db-commercial` seeds are identical (same SHA-256) |
 | `db-commercial` content | `1` row: `@commercial-fence-v1` |
@@ -198,10 +198,10 @@ Not built.
 
 ## 10. Suggested Build Order (Planned)
 
-1. Distinct per-store identities, multi-Ship sessions, `Crew` + human/AI Pilot model, `db-admin` User-to-Ships index.
-2. `db-commercial` entitlement fields and usage counters; Bridge entitlement checks.
-3. `db-vault` and connector metadata + dynamic tool/model registry in `db-ship`.
-4. Bridge MCP / API gateway on `39444` with per-Pilot grants and limits.
-5. Object storage layer, then `db-radio` (Timeline, Chats, Inbox) with attachment quotas.
+1. **LIVE (2026-12-27, verified on `era`):** Distinct per-store identities (`db-ship`, `db-commercial`, `db-admin`), multi-Ship sessions, `Master`/`Crew` + `Human`/`AiAgent` Pilot model, and `db-admin` Pilot-to-Ships index (`/v4/admin/pilots` + `ShipManager` record).
+2. **LIVE (2026-12-27, verified on `era`):** `db-commercial` subscription tiers (`BaseLocal` 0 GB / `Standard10G` 10 GB / `Level3Pro50G` 50 GB), cloud storage & inventory quotas, `LocalDirect` vs `Level3BackendExecutor` tiers, live `db-commercial` mounting in Bridge (`/v4/ship/entitlements`, `/v4/terminal/orders`, install-token quota check) and Admin (`/v4/admin/entitlements` + `ShipManager` record).
+3. **LIVE (2026-12-27, verified on `era`):** `db-vault` encrypted secrets store (`Profile::Vault`, `0600` `vault.key`, distinct store identity, zero plaintext in `db-ship`), 8 pre-built connector templates + custom MCP/AI/API connectors & dynamic tool/model registry in `db-ship`, Bridge API (`/v4/ship/connector-templates`, `/v4/ship/connectors`, `/v4/ship/connectors/{id}/tools`) with `db-commercial` inventory quota enforcement, and Connectors & Vault UI.
+4. **LIVE (2026-12-27, verified on `era`):** Bridge MCP / API gateway on `39444` (`GET/POST /v4/mcp` JSON-RPC 2.0: `initialize`, `ping`, `tools/list`, `tools/call` with built-in Ship discovery tools + dynamic connector tools and runtime-only `db-vault` secret resolution), per-Pilot connector grants (`/v4/ship/connector-grants`) with tool allowlists, per-minute rate limits, monthly token/spend ceilings, and `db-commercial` quota enforcement, invocation metering logs (`/v4/ship/mcp/logs`), and Bridge MCP Gateway & Pilot Grants UI.
+5. **LIVE (2026-12-27, verified on `era`):** Content-addressed local Cloud Object Storage (`/var/lib/zero-horizon/terminal-v4/blobs`, `0700`, per-Ship `sha256` deduplication, strict `db-commercial` `cloud_storage_quota_bytes` enforcement) + isolated `db-radio` store (distinct store identity, `Purpose::Radio`) for Radio Timeline, Ship Chats, and Pilot Inbox (`/v4/radio/timeline`, `/v4/radio/chats`, `/v4/radio/inbox`, `/v4/radio/inbox/{id}/read`, `/v4/ship/blobs`), plus Gateway/Terminal/Radio tab navigation fixes (Connectors & Vault + MCP Gateway in dedicated top-level **Gateway** tab, Marketplace for Servers/Plans/Orders only in **Terminal**, dedicated top-level **Radio** tab, and connector template Name sync).
 6. Event/webhook bus, AI Pilot guardrails, Level 3 backend executor transfers.
 7. Lift or paginate the `4,096` / `256` store ceilings before scale testing.

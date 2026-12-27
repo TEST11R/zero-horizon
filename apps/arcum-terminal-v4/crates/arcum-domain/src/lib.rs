@@ -394,6 +394,8 @@ pub mod inventory;
 
 pub mod safety;
 pub mod economy;
+pub mod entitlements;
+pub mod connectors;
 pub mod metering;
 pub mod execution_authority;
 
@@ -416,3 +418,5 @@ pub mod administration;
 pub mod server;
 
 pub mod terminal_wire;
+
+pub mod radio;

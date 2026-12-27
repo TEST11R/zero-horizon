@@ -6,6 +6,7 @@ use arcum_domain::{
     administration::{Action, Grant, Module},
     finance::{self, Dispute, ReviewGrant, ReviewState},
     inventory::ResourceType,
+    ship::{PilotKind, ShipRole},
     metering::{self, Allocation, MeterAuthority, MeterSigningKeys, SignedMeterReport},
 };
 use serde::{Deserialize, Serialize};
@@ -273,6 +274,105 @@ impl AdminAuthority {
         self.revalidate(p, now)?;
         Ok(r.value)
     }
+    /// Record a verified Pilot-to-Ship membership entry in db-admin.
+    /// Stores verified directory metadata only (no Ship content or credentials).
+    pub fn record_pilot_membership(
+        &self,
+        p: &Permit,
+        v: PilotShipMembership,
+        independent_registration_verified: bool,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        allowed(
+            self,
+            p,
+            Module::ShipManager,
+            Action::Record,
+            v.ship_id,
+            v.ship_id,
+            now,
+        )?;
+        if !independent_registration_verified
+            || v.pilot_id.is_nil()
+            || v.ship_id.is_nil()
+            || v.verified_at == 0
+            || v.verified_at > now
+        {
+            return Err(StoreError::Denied);
+        }
+        let f = self.rack.fence()?;
+        if self
+            .read(&f, p.grant.id)?
+            .is_none_or(|r| r.value.grant != p.grant)
+        {
+            return Err(StoreError::Denied);
+        }
+        let key = format!("@pilot-ship/{}/{}", v.ship_id, v.pilot_id);
+        let old = self
+            .rack
+            .get::<PilotShipMembership>(&f, &key, "PILOT_SHIP_MEMBERSHIP")?;
+        if let Some(r) = &old {
+            if r.value.ship_id != v.ship_id
+                || r.value.pilot_id != v.pilot_id
+                || r.rev != r.value.revision
+            {
+                return Err(StoreError::Decode);
+            }
+            if r.value == v {
+                self.rack.check(&f)?;
+                return Ok(());
+            }
+            if r.rev.checked_add(1) != Some(v.revision) || v.verified_at < r.value.verified_at {
+                return Err(StoreError::Conflict);
+            }
+        } else if v.revision != 1 {
+            return Err(StoreError::Conflict);
+        }
+        let row = Row::new(self.rack.scope, key, "PILOT_SHIP_MEMBERSHIP", &v, v.revision)?;
+        match old {
+            Some(r) => self.rack.commit(&f, vec![(r.row, r.version, row)], vec![]),
+            None => self.rack.commit(&f, vec![], vec![row]),
+        }
+    }
+    /// List verified Pilot-to-Ship memberships for the Ship authorized by the Read grant.
+    pub fn list_ship_pilots(
+        &self,
+        p: &Permit,
+        now: u64,
+    ) -> Result<Vec<PilotShipMembership>, StoreError> {
+        let ship_id = p.grant.subject;
+        allowed(self, p, Module::ShipManager, Action::Read, ship_id, ship_id, now)?;
+        let f = self.rack.fence()?;
+        let rows = self
+            .rack
+            .list::<PilotShipMembership>(&f, "PILOT_SHIP_MEMBERSHIP")?;
+        let mut pilots = Vec::new();
+        for r in rows {
+            if r.value.revision != r.rev {
+                return Err(StoreError::Decode);
+            }
+            if r.value.ship_id == ship_id {
+                pilots.push(r.value);
+            }
+        }
+        pilots.sort_by_key(|m| (m.rank != ShipRole::Master, m.pilot_id));
+        self.rack.check(&f)?;
+        self.revalidate(p, now)?;
+        Ok(pilots)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotShipMembership {
+    pub pilot_id: Uuid,
+    #[serde(default)]
+    pub pilot_kind: PilotKind,
+    pub ship_id: Uuid,
+    pub rank: ShipRole,
+    pub active: bool,
+    pub revision: u64,
+    pub verified_at: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

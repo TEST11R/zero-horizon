@@ -7,7 +7,7 @@ use crate::{
     route_registry::RouteRegistry,
     StoreError, LIST_LIMIT,
 };
-use arcum_domain::ship::{ShipContext, ShipMembership, ShipMemberships, ShipRole};
+use arcum_domain::ship::{PilotKind, ShipContext, ShipMembership, ShipMemberships, ShipRole};
 use libssdb::client::{
     decode_matches, decode_scalars, Change, Compare, Endpoint, Filter, Operation, Outcome, Profile,
     Scalar, ScalarRef, Session,
@@ -393,9 +393,11 @@ fn decode_membership(values: &[Scalar], ship: Uuid) -> Result<ShipMembership, St
     if id.is_nil() || user_id.is_nil() || revision == 0 {
         return Err(StoreError::Decode);
     }
-    let role = match role.as_str() {
-        "MASTER" => ShipRole::Master,
-        "PILOT" => ShipRole::Pilot,
+    let (role, pilot_kind) = match role.as_str() {
+        "MASTER" | "MASTER:HUMAN" => (ShipRole::Master, PilotKind::Human),
+        "MASTER:AI" => (ShipRole::Master, PilotKind::AiAgent),
+        "CREW" | "CREW:HUMAN" | "PILOT" | "PILOT:HUMAN" => (ShipRole::Crew, PilotKind::Human),
+        "CREW:AI" | "PILOT:AI" => (ShipRole::Crew, PilotKind::AiAgent),
         _ => return Err(StoreError::Decode),
     };
     let active = match state.as_str() {
@@ -408,6 +410,7 @@ fn decode_membership(values: &[Scalar], ship: Uuid) -> Result<ShipMembership, St
         user_id,
         ship_id: ship,
         role,
+        pilot_kind,
         active,
         revision,
     })
@@ -477,7 +480,8 @@ impl ShipAuthorityWriter {
                         id: membership,
                         user_id: user,
                         ship_id: scope.tenant,
-                        role: ShipRole::Pilot,
+                        role: ShipRole::Crew,
+                        pilot_kind: PilotKind::Human,
                         active: true,
                         revision: 1,
                     },
@@ -491,7 +495,7 @@ impl ShipAuthorityWriter {
                     .iter()
                     .find(|r| {
                         r.member.id == membership
-                            && r.member.role == ShipRole::Pilot
+                            && r.member.role == ShipRole::Crew
                             && r.member.active
                     })
                     .ok_or(StoreError::Denied)?;
@@ -541,7 +545,7 @@ impl ShipAuthorityWriter {
             ScalarRef::Text(&id),
             ScalarRef::Text(&ship),
             ScalarRef::Text(&user),
-            ScalarRef::Text("PILOT"),
+            ScalarRef::Text(if member.pilot_kind == PilotKind::AiAgent { "CREW:AI" } else { "CREW" }),
             ScalarRef::Text(if member.active { "ACTIVE" } else { "REVOKED" }),
             ScalarRef::Integer(i64::try_from(member.revision).map_err(|_| StoreError::Limit)?),
         ];
@@ -781,3 +785,5 @@ pub mod workspace;
 pub mod bootstrap;
 
 pub mod server;
+
+pub mod connectors;

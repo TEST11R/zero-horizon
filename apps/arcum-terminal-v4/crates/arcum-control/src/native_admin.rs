@@ -12,6 +12,7 @@ use arcum_store::{
         accounting::Ledger,
         administration::{AdminAuthority, AuditStore, Cases, EvidenceStore, Permit},
         capacity::CapacityWriter,
+        ship::ShipCommercial,
     },
     mapper::{Purpose, RackRoute},
     route_registry::RouteRegistry,
@@ -67,6 +68,7 @@ struct Sessions {
 }
 enum Data {
     Provider(Uuid, CapacityWriter),
+    ShipCommercial(Uuid, ShipCommercial),
     Evidence(EvidenceStore),
     Cases(Cases),
     Accounting(Ledger),
@@ -379,7 +381,26 @@ fn source(state: &Admin, p: &Permit, n: u64) -> Result<Value, StoreError> {
     let g = p.grant();
     let to_json = |r: Result<Value, serde_json::Error>| r.map_err(|_| StoreError::Decode);
     if g.module == Module::ShipManager {
-        return to_json(serde_json::to_value(state.auth.read_directory(p, n)?));
+        let dir = state.auth.read_directory(p, n)?;
+        let pilots = state.auth.list_ship_pilots(p, n)?;
+        let mut entitlements = None;
+        for data in &state.sources {
+            if let Data::ShipCommercial(ship_id, store) = data {
+                if *ship_id == dir.ship {
+                    entitlements = store.get_entitlements()?;
+                    break;
+                }
+            }
+        }
+        return Ok(json!({
+            "ship": dir.ship,
+            "active": dir.active,
+            "provider": dir.provider,
+            "revision": dir.revision,
+            "verified_at": dir.verified_at,
+            "pilots": pilots,
+            "entitlements": entitlements,
+        }));
     }
     for data in &state.sources {
         let value = match (g.module, data) {
@@ -421,6 +442,90 @@ fn source(state: &Admin, p: &Permit, n: u64) -> Result<Value, StoreError> {
 struct RecordQuery {
     grant: Uuid,
 }
+async fn pilots(
+    State(state): State<Arc<Admin>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let raw = credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let view = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let s = authenticate(&state, &raw, n)?;
+        let mut all = Vec::new();
+        for id in &s.grants {
+            match state.auth.authorize(s.operator, *id, n) {
+                Ok(p) if p.grant().action == Action::Read && p.grant().module == Module::ShipManager => {
+                    let entries = state.auth.list_ship_pilots(&p, n).map_err(status)?;
+                    all.extend(entries);
+                }
+                Ok(_) | Err(StoreError::Denied) => (),
+                Err(e) => return Err(status(e)),
+            }
+        }
+        let end = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        current_session(&state, &raw, &s, end)?;
+        Ok::<_, StatusCode>(json!({ "pilots": all }))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(view))
+}
+
+async fn entitlements(
+    State(state): State<Arc<Admin>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let raw = credential(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let view = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let s = authenticate(&state, &raw, n)?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for id in &s.grants {
+            match state.auth.authorize(s.operator, *id, n) {
+                Ok(p)
+                    if p.grant().action == Action::Read
+                        && p.grant().module == Module::ShipManager =>
+                {
+                    let ship_id = p.grant().subject;
+                    if !seen.insert(ship_id) {
+                        continue;
+                    }
+                    for data in &state.sources {
+                        if let Data::ShipCommercial(src_ship, store) = data {
+                            if *src_ship == ship_id {
+                                if let Some(ent) = store.get_entitlements().map_err(status)? {
+                                    out.push(ent);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(_) | Err(StoreError::Denied) => (),
+                Err(e) => return Err(status(e)),
+            }
+        }
+        let end = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        current_session(&state, &raw, &s, end)?;
+        Ok::<_, StatusCode>(json!({ "entitlements": out }))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(view))
+}
+
 async fn record(
     State(state): State<Arc<Admin>>,
     headers: HeaderMap,
@@ -458,11 +563,12 @@ fn authority(cfg: &Config) -> io::Result<(AdminAuthority, RouteRegistry)> {
         if !matches!(
             k.purpose,
             Purpose::ProviderCapacity
+                | Purpose::ShipCommercial
                 | Purpose::PlatformVerification
                 | Purpose::PlatformCases
                 | Purpose::PlatformAccounting
                 | Purpose::Audit
-        ) || (k.purpose != Purpose::ProviderCapacity
+        ) || (!matches!(k.purpose, Purpose::ProviderCapacity | Purpose::ShipCommercial)
             && (k.tenant != scope.tenant || k.policy_revision != scope.policy_revision))
         {
             return Err(bad());
@@ -505,6 +611,10 @@ pub async fn serve_native_admin(path: &Path) -> io::Result<()> {
                 k.tenant,
                 CapacityWriter::open(&registry, k, &s.connection).map_err(|_| bad())?,
             ),
+            Purpose::ShipCommercial => Data::ShipCommercial(
+                k.tenant,
+                ShipCommercial::open(&registry, k, &s.connection).map_err(|_| bad())?,
+            ),
             Purpose::PlatformVerification => {
                 Data::Evidence(EvidenceStore::open(&registry, k, &s.connection).map_err(|_| bad())?)
             }
@@ -540,6 +650,8 @@ pub async fn serve_native_admin(path: &Path) -> io::Result<()> {
         .route("/v4/admin.css", get(style))
         .route("/v4/admin/modules", get(modules))
         .route("/v4/admin/record", get(record))
+        .route("/v4/admin/pilots", get(pilots))
+        .route("/v4/admin/entitlements", get(entitlements))
         .with_state(state);
     axum::serve(tokio::net::TcpListener::bind(cfg.bind).await?, app).await
 }

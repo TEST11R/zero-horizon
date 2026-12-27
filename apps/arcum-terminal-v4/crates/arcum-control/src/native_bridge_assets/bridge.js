@@ -73,7 +73,7 @@ function status(text,error=false){el('status').textContent=text;el('status').cla
 function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
 function isServer(r){return r.resource_type.id==='server';}
 function closeMenu(){if(menu){menu.remove();menu=null;}}
-function navigate(p){closeMenu();page=p;el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace and your native acquisition records.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();}
+function navigate(p){closeMenu();page=p;el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],gateway:['Gateway','Connectors, encrypted Vault credentials, MCP / API Gateway, and per-Pilot grants.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace for servers, subscription plans, and commercial acquisition records.'],radio:['Radio','Timeline broadcasts, Ship chats, Pilot inbox, and content-addressed Cloud Blobs.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();}
 function renderTypes(){el('server-total').textContent=inventoryData?inventoryData.resources.filter(isServer).length:'—';el('types').replaceChildren();el('boxes').replaceChildren();if(!inventoryData)return;const counts=new Map();for(const r of inventoryData.resources)counts.set(key(r),(counts.get(key(r))||0)+1);for(const [t,count] of [['all',inventoryData.resources.length],...counts.entries()]){const name=t==='all'?'All resources':t;const select=()=>{selectedType=t;renderTypes();renderResources();};const b=node('button',name+' · '+count,t===selectedType?'selected':'');b.type='button';b.setAttribute('aria-pressed',String(t===selectedType));b.addEventListener('click',select);el('types').append(b);if(t!=='all'){const box=node('button',undefined,'box-type'+(t===selectedType?' selected':''));box.append(node('span','▧','cube'),node('strong',t.split(' / ')[0]),node('span',count+' resources','meta'));box.addEventListener('click',select);el('boxes').append(box);}}}
 function quickActions(r,wrap){closeMenu();const m=node('div',undefined,'quick-menu');menu=m;m.append(node('strong',r.name),node('p',key(r),'meta'),node('h3','WORKSPACE'));const open=node('button','↗ Open workspace');open.addEventListener('click',()=>{closeMenu();workspace(r);});m.append(open);for(const {tab:t,label,id} of modulesFor(r)){const b=node('button',label);b.dataset.inventoryModule=id;b.addEventListener('click',()=>{closeMenu();workspace(r,t);el('workspace-title').scrollIntoView({block:'nearest'});});m.append(b);}const copy=node('button','▧ Copy resource name');copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(r.name);copy.textContent='Copied';}catch(e){copy.textContent='Clipboard unavailable';}});m.append(copy);if(isServer(r)&&!el('enroll-open').hidden){const renew=node('button','Renew access token');renew.addEventListener('click',()=>{closeMenu();el('enroll-open').click();el('enroll-target').value=r.id;});m.append(renew);}wrap.append(m);}
 function renderResources(){closeMenu();el('resources').replaceChildren();if(!inventoryData)return;const q=el('search').value.trim().toLowerCase();const rows=inventoryData.resources.filter(r=>(page!=='servers'||isServer(r))&&(selectedType==='all'||key(r)===selectedType)&&(!q||(r.name+' '+key(r)).toLowerCase().includes(q)));for(const r of rows){const wrap=node('div',undefined,'resource-wrap'+(selected===r.id?' selected':''));const card=node('button',undefined,'resource');card.type='button';card.setAttribute('aria-pressed',String(selected===r.id));card.append(node('span','▥','cube'),node('strong',r.name),node('div',key(r),'meta'),node('div','Revision '+r.revision,'meta'));card.addEventListener('click',()=>workspace(r));const quick=node('button','…','quick');quick.setAttribute('aria-label','Quick options for '+r.name);quick.addEventListener('click',e=>{e.stopPropagation();quickActions(r,wrap);});wrap.append(card,quick);el('resources').append(wrap);}if(!rows.length)el('resources').append(node('p','No matching visible resources.'));}
@@ -141,9 +141,13 @@ async function refreshJobs(announce=false){
  }
 }
 function showOrders(v){el('orders').replaceChildren();for(const o of v.orders){const tr=node('tr');const currency=String.fromCharCode(...o.currency);for(const t of [o.id,o.term,o.amount_minor+' '+currency,date(o.starts),date(o.ends),o.state,o.budget_held?'Held':'Not held'])tr.append(node('td',t));el('orders').append(tr);}el('orders-state').textContent=v.orders.length?v.orders.length+' own acquisitions':'No own acquisitions recorded.';}
-async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;el('enroll-open').hidden=s.role!=='Master';el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;el('ship-role').textContent=s.role+' · '+s.ship;field('ship','Ship',s.ship);field('ship','Role',s.role);field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
+async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;el('enroll-open').hidden=s.role!=='Master';el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
  if(!Array.isArray(s.grants)||!Number.isSafeInteger(s.fence)||s.fence<=0)throw Error('Invalid Ship authority view');const available=s.grants.filter(x=>x.capability==='InventoryRead'&&uuid(x.id));for(const a of available){const o=node('option',grantTitle(a));o.value=a.id;el('grant').append(o);}el('grant').disabled=!available.length;status('Ship loaded');await inventory();if(seq!==gen)return;
  await refreshJobs();
+ if(seq!==gen)return;try{const ent=await get('/v4/ship/entitlements',{controller});if(seq!==gen)return;if(ent.ship_id===shipId){const tierNames={base_local:'Base / Local',standard_10g:'Standard (10 GB)',level3_pro_50g:'Level 3 Pro (50 GB)'};const execNames={local_direct:'Local / Direct (IP 1 -> IP 2)',level3_backend_executor:'Level 3 Backend Server Executors'};const fmtB=b=>b>=1073741824?(b/1073741824).toFixed(b%1073741824?1:0)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?(b/1024).toFixed(1)+' KB':b+' B';field('ship','Plan',tierNames[ent.plan_tier]||ent.plan_tier);field('ship','Cloud storage',fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes));field('ship','Inventory',ent.inventory_used+' / '+ent.inventory_limit);field('ship','Executor tier',execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed);if(el('term-plan'))el('term-plan').textContent=tierNames[ent.plan_tier]||ent.plan_tier;if(el('term-storage'))el('term-storage').textContent=fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes);if(el('term-inventory'))el('term-inventory').textContent=ent.inventory_used+' / '+ent.inventory_limit;if(el('term-executor'))el('term-executor').textContent=execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed;}}catch(_){}
+ if(seq!==gen)return;try{await refreshConnectors(controller);}catch(_){}
+ if(seq!==gen)return;try{await refreshMcp(controller);}catch(_){}
+ if(seq!==gen)return;try{await refreshRadio(controller);}catch(_){}
  if(seq!==gen)return;try{const o=await get('/v4/terminal/orders',{controller});if(seq!==gen)return;if(o.ship!==shipId)throw Error('Ship changed; refresh');showOrders(o);}catch(e){if(seq===gen)el('orders-state').textContent='Commercial scope unavailable: '+e.message;}
  }catch(e){if(seq===gen){clear();status(e.message,true);}}finally{if(refreshRequest===controller)refreshRequest=null;if(seq===gen)el('reload').disabled=false;}}
 document.addEventListener('visibilitychange',()=>{if(workspaceData)renderObservation(tab);});
@@ -154,3 +158,442 @@ el('enroll-open').addEventListener('click',()=>{clearEnrollment();const t=el('en
 el('enroll-close').addEventListener('click',()=>{clearEnrollment();el('enroll-panel').hidden=true;});
 el('enroll-copy').addEventListener('click',async()=>{if(!generatedCommand)return;try{await navigator.clipboard.writeText(generatedCommand);el('enroll-result').textContent='Copied. Keep the token private.';}catch{el('enroll-result').textContent='Select and copy the command manually.';}});
 el('enroll-form').addEventListener('submit',async e=>{e.preventDefault();clearEnrollment();const read=el('enroll-read').checked,write=el('enroll-write').checked,expires_at=Math.floor(new Date(el('enroll-expiry').value).getTime()/1000);if(!read&&!write||!Number.isFinite(expires_at)||expires_at<=Date.now()/1000){el('enroll-result').textContent='Select permissions and a future expiry.';return;}const b=e.target.querySelector('button[type=submit]');b.disabled=true;try{const r=await fetch('/v4/ship/install-token',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({resource:el('enroll-target').value||null,read,write,expires_at})});if(!r.ok)throw Error('Token creation failed ('+r.status+').');const j=await r.json();if(!/^[a-f0-9-]{36}\.[a-f0-9]{64}$/.test(j.token))throw Error('Invalid token response.');generatedCommand='curl -fsSL https://raw.githubusercontent.com/TEST11R/arc-installers/main/arcum-terminal-v4/enrollment-v3/pull.sh | sh -s -- '+location.origin+' '+j.token;el('enroll-command').textContent=generatedCommand;el('enroll-command').hidden=false;el('enroll-copy').hidden=false;el('enroll-result').textContent='One-time installer token. Device access ends '+date(j.expires_at)+'.';}catch(err){el('enroll-result').textContent=err.message;}finally{b.disabled=false;}});
+
+let connectorTemplates=[];
+let selectedConnectorId=null;
+async function refreshConnectors(controller){
+ try{
+  if(!connectorTemplates.length){
+   const t=await get('/v4/ship/connector-templates',{controller});
+   connectorTemplates=Array.isArray(t.templates)?t.templates:[];
+   renderConnectorTemplates();
+  }
+  const c=await get('/v4/ship/connectors',{controller});
+  renderConnectors(c);
+ }catch(e){
+  el('connectors-state').textContent='Connectors unavailable: '+e.message;
+ }
+}
+function renderConnectorTemplates(){
+ const box=el('connector-templates');
+ const sel=el('conn-template');
+ if(!box||!sel)return;
+ box.replaceChildren();
+ sel.replaceChildren();
+ const customOpt=node('option','Custom connector');customOpt.value='';sel.append(customOpt);
+ for(const t of connectorTemplates){
+  const opt=node('option',t.display_name+' ('+t.template_id+')');
+  opt.value=t.template_id;
+  sel.append(opt);
+  const b=node('button',t.display_name);
+  b.type='button';
+  b.className='connector-tpl-btn';
+  b.title=t.description;
+  b.addEventListener('click',()=>applyConnectorTemplate(t));
+  box.append(b);
+ }
+}
+function applyConnectorTemplate(t){
+ el('conn-template').value=t.template_id;
+ const curName=(el('conn-name').value||'').trim();if(!curName||connectorTemplates.some(x=>x.display_name===curName))el('conn-name').value=t.display_name;
+ el('conn-provider').value=t.provider;
+ el('conn-transport').value=t.transport;
+ el('conn-endpoint').value=t.endpoint_placeholder;
+ if(t.required_secret_kind)el('conn-secret-kind').value=t.required_secret_kind;
+ el('connector-form-state').textContent='Template selected: '+t.display_name;
+}
+el('conn-template')?.addEventListener('change',()=>{
+ const t=connectorTemplates.find(x=>x.template_id===el('conn-template').value);
+ if(t)applyConnectorTemplate(t);
+});
+function renderConnectors(v){
+ const body=el('connectors-list');
+ if(!body)return;
+ body.replaceChildren();
+ const items=Array.isArray(v.connectors)?v.connectors:[];
+ syncGrantConnectors(items);
+ for(const c of items){
+  const tr=node('tr');
+  const vaultText=c.secret?(c.secret.masked_hint+' ('+c.secret.fingerprint+')'):'None';
+  for(const text of [c.name,c.provider,c.transport,c.endpoint_url,vaultText,String(c.tool_count||0)]){
+   tr.append(node('td',text));
+  }
+  const tdAct=node('td');
+  const btn=node('button','Tools / Models');
+  btn.type='button';
+  btn.addEventListener('click',()=>openConnectorTools(c));
+  tdAct.append(btn);
+  tr.append(tdAct);
+  body.append(tr);
+ }
+ el('connectors-state').textContent=items.length?(items.length+' connector(s) registered · Vault '+(v.vault_ready?'active':'unavailable')):'No connectors registered yet. Pick a template above or add a custom MCP/AI/API connector. · Vault '+(v.vault_ready?'active':'unavailable');
+}
+async function openConnectorTools(c){
+ selectedConnectorId=c.id;
+ el('connector-tools-heading').textContent='Dynamic Tools & Models · '+c.name;
+ el('connector-tools-panel').hidden=false;
+ await loadConnectorTools(c.id);
+}
+async function loadConnectorTools(id){
+ const ul=el('connector-tools-list');
+ ul.replaceChildren();
+ try{
+  const res=await get('/v4/ship/connectors/'+encodeURIComponent(id)+'/tools');
+  const list=Array.isArray(res.tools)?res.tools:[];
+  if(!list.length){ul.append(node('li','No dynamic tools or models registered on this connector yet.'));return;}
+  for(const t of list){
+   ul.append(node('li',t.name+' ['+t.kind+']'+(t.description?' — '+t.description:'')));
+  }
+ }catch(e){
+  ul.append(node('li','Failed to load tools: '+e.message));
+ }
+}
+el('connector-tools-close')?.addEventListener('click',()=>{selectedConnectorId=null;el('connector-tools-panel').hidden=true;});
+el('connector-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('connector-form-state');
+ st.textContent='Saving connector…';
+ try{
+  const body={
+   name:el('conn-name').value.trim(),
+   template_id:el('conn-template').value||null,
+   provider:el('conn-provider').value.trim(),
+   transport:el('conn-transport').value,
+   endpoint_url:el('conn-endpoint').value.trim(),
+   secret_value:el('conn-secret').value||null,
+   secret_kind:el('conn-secret-kind').value||null,
+  };
+  const r=await fetch('/v4/ship/connectors',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('conn-name').value='';el('conn-secret').value='';
+  st.textContent='Connector saved'+(j.secret?' (secret vaulted as '+j.secret.masked_hint+')':'')+'.';
+  await refresh();
+ }catch(err){
+  st.textContent=err.message;
+ }
+});
+el('connector-tool-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ if(!selectedConnectorId)return;
+ const st=el('dtool-form-state');
+ st.textContent='Registering…';
+ try{
+  const schema=JSON.parse(el('dtool-schema').value||'{}');
+  const body={
+   name:el('dtool-name').value.trim(),
+   kind:el('dtool-kind').value,
+   description:el('dtool-desc').value.trim(),
+   input_schema:schema,
+  };
+  const r=await fetch('/v4/ship/connectors/'+encodeURIComponent(selectedConnectorId)+'/tools',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok)throw Error('Register failed ('+r.status+')');
+  el('dtool-name').value='';el('dtool-desc').value='';
+  st.textContent='Registered.';
+  await loadConnectorTools(selectedConnectorId);
+  await refreshConnectors();
+ }catch(err){
+  st.textContent=err.message;
+ }
+});
+
+
+let lastConnectorsList=[];
+async function refreshMcp(controller){
+ const urlEl=el('mcp-endpoint-url');
+ if(urlEl)urlEl.textContent=location.origin+'/v4/mcp';
+ try{
+  const info=await get('/v4/mcp',{controller});
+  el('mcp-status').textContent='Protocol '+info.protocolVersion+' · '+info.connector_count+' connector(s) · '+info.tool_count+' tool(s) ready';
+  if(el('cgrant-pilot')&&!el('cgrant-pilot').value&&info.pilot_id)el('cgrant-pilot').placeholder=info.pilot_id;
+ }catch(e){
+  if(el('mcp-status'))el('mcp-status').textContent='Gateway unavailable: '+e.message;
+ }
+ try{
+  const g=await get('/v4/ship/connector-grants',{controller});
+  renderConnectorGrants(g);
+ }catch(e){
+  if(el('cgrants-state'))el('cgrants-state').textContent='Grants unavailable: '+e.message;
+ }
+ await refreshMcpLogs(controller);
+}
+function syncGrantConnectors(items){
+ lastConnectorsList=items;
+ const sel=el('cgrant-connector');
+ if(!sel)return;
+ const prev=sel.value;
+ sel.replaceChildren();
+ const blank=node('option','Select connector…');blank.value='';sel.append(blank);
+ for(const c of items){
+  const o=node('option',c.name+' ('+c.provider+')');
+  o.value=c.id;
+  sel.append(o);
+ }
+ if(prev)sel.value=prev;
+}
+function renderConnectorGrants(v){
+ const body=el('cgrants-list');
+ if(!body)return;
+ body.replaceChildren();
+ const grants=Array.isArray(v.grants)?v.grants:[];
+ const connNames=new Map(lastConnectorsList.map(c=>[c.id,c.name]));
+ for(const g of grants){
+  const tr=node('tr');
+  const cname=connNames.get(g.connector_id)||g.connector_id;
+  const tools=(g.allowed_tools&&g.allowed_tools.length)?g.allowed_tools.join(', '):'All tools';
+  const rate=g.rate_limit_per_min?String(g.rate_limit_per_min):'Unlimited';
+  const toks=g.token_limit_monthly?String(g.token_limit_monthly):'Unlimited';
+  const spend=g.spend_limit_cents_monthly?('$'+(g.spend_limit_cents_monthly/100).toFixed(2)):'Unlimited';
+  const st=g.active?'Active':'Revoked';
+  for(const text of [g.pilot_id,cname,tools,rate,toks,spend,st])tr.append(node('td',text));
+  body.append(tr);
+ }
+ el('cgrants-state').textContent=grants.length?(grants.length+' Pilot connector grant(s) active/stored'):'No per-Pilot connector grants issued yet. Masters can call enabled Ship connectors directly; Crew / AI Pilots require an active grant.';
+}
+async function refreshMcpLogs(controller){
+ const body=el('mcp-logs-list');
+ if(!body)return;
+ try{
+  const res=await get('/v4/ship/mcp/logs',{controller});
+  const logs=Array.isArray(res.logs)?res.logs:[];
+  body.replaceChildren();
+  for(const l of logs){
+   const tr=node('tr');
+   const spend=l.spend_cents?('$'+(l.spend_cents/100).toFixed(2)):'$0.00';
+   for(const text of [date(l.created_at),l.pilot_id,l.pilot_kind,l.tool_name,l.status,String(l.request_count),String(l.tokens_used),spend,l.latency_ms+' ms']){
+    tr.append(node('td',text));
+   }
+   body.append(tr);
+  }
+  el('mcp-logs-state').textContent=logs.length?(logs.length+' recent invocation(s)'):'No MCP invocations recorded yet.';
+ }catch(e){
+  el('mcp-logs-state').textContent='Logs unavailable: '+e.message;
+ }
+}
+el('mcp-logs-refresh')?.addEventListener('click',()=>refreshMcpLogs());
+el('mcp-test-btn')?.addEventListener('click',async()=>{
+ const out=el('mcp-test-output');
+ out.hidden=false;
+ out.textContent='Running MCP initialize + tools/list…';
+ try{
+  const r1=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{}})});
+  const j1=await r1.json();
+  const r2=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list',params:{}})});
+  const j2=await r2.json();
+  const tools=(j2.result&&Array.isArray(j2.result.tools))?j2.result.tools:[];
+  out.textContent=JSON.stringify({initialize:j1.result||j1.error,tools_count:tools.length,tools:tools.map(t=>t.name)},null,2);
+ }catch(err){
+  out.textContent='MCP test failed: '+err.message;
+ }
+});
+el('cgrant-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('cgrant-form-state');
+ st.textContent='Saving grant…';
+ try{
+  const tools=(el('cgrant-tools').value||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const body={
+   pilot_id:el('cgrant-pilot').value.trim(),
+   connector_id:el('cgrant-connector').value,
+   allowed_tools:tools,
+   rate_limit_per_min:Number(el('cgrant-rate').value||0),
+   token_limit_monthly:Number(el('cgrant-tokens').value||0),
+   spend_limit_cents_monthly:Number(el('cgrant-spend').value||0),
+   expires_at:0,
+   active:el('cgrant-active').checked,
+  };
+  const r=await fetch('/v4/ship/connector-grants',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  st.textContent='Grant saved for pilot '+j.pilot_id+'.';
+  await refreshMcp();
+ }catch(err){
+  st.textContent=err.message;
+ }
+});
+
+
+// ---- Phase 5: Radio (Timeline, Chats, Inbox) & Cloud Blobs ----
+let activeRadioTab='timeline';
+const fmtBytes=b=>b>=1073741824?(b/1073741824).toFixed(b%1073741824?1:0)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?(b/1024).toFixed(1)+' KB':b+' B';
+function setRadioTab(t){
+ activeRadioTab=t;
+ document.querySelectorAll('#radio-tabs button').forEach(b=>b.classList.toggle('selected',b.dataset.rtab===t));
+ for(const name of ['timeline','chats','inbox','blobs']){
+  const pane=el('radio-pane-'+name);
+  if(pane)pane.hidden=name!==t;
+ }
+}
+document.querySelectorAll('#radio-tabs button').forEach(b=>b.addEventListener('click',()=>setRadioTab(b.dataset.rtab)));
+
+async function refreshRadio(controller){
+ await Promise.allSettled([
+  refreshRadioTimeline(controller),
+  refreshRadioChats(controller),
+  refreshRadioInbox(controller),
+  refreshShipBlobs(controller),
+ ]);
+}
+async function refreshRadioTimeline(controller){
+ const ul=el('radio-timeline-list'),st=el('radio-timeline-state');
+ if(!ul)return;
+ try{
+  const res=await get('/v4/radio/timeline',{controller});
+  const posts=Array.isArray(res.posts)?res.posts:[];
+  ul.replaceChildren();
+  for(const p of posts){
+   const li=node('li');
+   const head=node('div',undefined,'radio-item-head');
+   head.append(node('span',(p.scope==='public'?'Public':'Ship')+' · '+(p.author_kind==='AiAgent'?'AI Pilot':'Human')+' '+p.author_pilot_id.slice(0,8)),node('span',date(p.created_at)));
+   li.append(head,node('div',p.body,'radio-item-body'));
+   ul.append(li);
+  }
+  st.textContent=posts.length?(posts.length+' timeline broadcast(s)'):'No broadcasts yet. Post a Ship-wide or Ship-member public-scope update above.';
+ }catch(e){st.textContent='Timeline unavailable: '+e.message;}
+}
+async function refreshRadioChats(controller){
+ const ul=el('radio-chats-list'),st=el('radio-chats-state');
+ if(!ul)return;
+ const ch=(el('radio-chat-channel')?.value||'general').trim()||'general';
+ try{
+  const res=await get('/v4/radio/chats?channel='+encodeURIComponent(ch),{controller});
+  const msgs=Array.isArray(res.messages)?res.messages:[];
+  ul.replaceChildren();
+  for(const m of msgs){
+   const li=node('li');
+   const head=node('div',undefined,'radio-item-head');
+   head.append(node('span','#'+m.channel+' · '+(m.sender_kind==='AiAgent'?'AI Pilot':'Human')+' '+m.sender_pilot_id.slice(0,8)),node('span',date(m.created_at)));
+   li.append(head,node('div',m.body,'radio-item-body'));
+   ul.append(li);
+  }
+  st.textContent=msgs.length?(msgs.length+' message(s) in #'+res.channel):('No messages in #'+res.channel+' yet.');
+ }catch(e){st.textContent='Chats unavailable: '+e.message;}
+}
+async function refreshRadioInbox(controller){
+ const ul=el('radio-inbox-list'),st=el('radio-inbox-state'),badge=el('radio-inbox-badge');
+ if(!ul)return;
+ try{
+  const res=await get('/v4/radio/inbox',{controller});
+  const items=Array.isArray(res.items)?res.items:[];
+  const unread=res.unread_count||0;
+  if(badge){badge.textContent=String(unread);badge.hidden=unread===0;}
+  ul.replaceChildren();
+  for(const it of items){
+   const li=node('li',undefined,it.read?'':'radio-unread');
+   const head=node('div',undefined,'radio-item-head');
+   head.append(node('span','['+it.kind.toUpperCase()+'] '+it.subject+' · from '+it.sender_pilot_id.slice(0,8)),node('span',date(it.created_at)));
+   li.append(head,node('div',it.body,'radio-item-body'));
+   if(!it.read){
+    const btn=node('button','Mark Read');
+    btn.type='button';
+    btn.style.marginTop='6px';
+    btn.addEventListener('click',async()=>{
+     btn.disabled=true;
+     try{
+      const response=await fetch('/v4/radio/inbox/'+encodeURIComponent(it.id)+'/read',{method:'POST',credentials:'same-origin'});
+      if(!response.ok)throw Error('Mark read failed ('+response.status+').');
+      await refreshRadioInbox();
+     }catch(error){
+      btn.disabled=false;
+      st.textContent=error.message;
+     }
+    });
+    li.append(btn);
+   }
+   ul.append(li);
+  }
+  st.textContent=items.length?(items.length+' inbox item(s) · '+unread+' unread'):'Inbox is empty.';
+ }catch(e){st.textContent='Inbox unavailable: '+e.message;}
+}
+async function refreshShipBlobs(controller){
+ const tbody=el('radio-blobs-list'),st=el('radio-blobs-state'),pill=el('radio-quota-pill');
+ if(!tbody)return;
+ try{
+  const res=await get('/v4/ship/blobs',{controller});
+  const blobs=Array.isArray(res.blobs)?res.blobs:[];
+  const used=res.cloud_storage_used_bytes||0,quota=res.cloud_storage_quota_bytes||0;
+  if(pill)pill.textContent='Cloud storage: '+fmtBytes(used)+' / '+fmtBytes(quota)+(quota===0?' (Base/Local · text-only)':'');
+  tbody.replaceChildren();
+  for(const b of blobs){
+   const tr=node('tr');
+   for(const text of [b.filename,b.content_type,fmtBytes(b.size_bytes),b.sha256.slice(0,16)+'…'])tr.append(node('td',text));
+   const idCell=node('td');
+   const idValue=node('code',b.id);
+   idValue.title='Full content-addressed blob ID';
+   idCell.append(idValue);
+   tr.append(idCell,node('td',String(b.ref_count)),node('td',date(b.created_at)));
+   const action=node('td');
+   const link=document.createElement('a');
+   link.href='/v4/ship/blobs/'+encodeURIComponent(b.id);
+   link.download=b.filename;
+   link.rel='noopener';
+   link.textContent='Download';
+   action.append(link);
+   tr.append(action);
+   tbody.append(tr);
+  }
+  st.textContent=blobs.length?(blobs.length+' content-addressed blob(s) stored'):(quota===0?'0 GB Base/Local plan: text-only Radio enabled. Upgrade to 10 GB or 50 GB for Cloud Blobs.':'No cloud blobs uploaded yet.');
+ }catch(e){st.textContent='Cloud blobs unavailable: '+e.message;}
+}
+
+el('radio-post-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-post-state');st.textContent='Posting…';
+ try{
+  const r=await fetch('/v4/radio/timeline',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({scope:el('radio-post-scope').value,body:el('radio-post-body').value})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('radio-post-body').value='';st.textContent='Broadcast posted.';
+  await refreshRadioTimeline();
+ }catch(err){st.textContent=err.message;}
+});
+el('radio-chat-load')?.addEventListener('click',()=>refreshRadioChats());
+el('radio-chat-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-chat-state');st.textContent='Sending…';
+ try{
+  const r=await fetch('/v4/radio/chats',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({channel:el('radio-chat-channel').value,body:el('radio-chat-body').value})});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('radio-chat-body').value='';st.textContent='Sent to #'+j.channel+'.';
+  await refreshRadioChats();
+ }catch(err){st.textContent=err.message;}
+});
+el('radio-inbox-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-inbox-form-state');st.textContent='Sending…';
+ try{
+  const rec=el('radio-inbox-recipient').value.trim();
+  const payload={kind:el('radio-inbox-kind').value,subject:el('radio-inbox-subject').value,body:el('radio-inbox-body').value};
+  if(rec)payload.recipient_pilot_id=rec;
+  const r=await fetch('/v4/radio/inbox',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Failed ('+r.status+')'));
+  el('radio-inbox-subject').value='';el('radio-inbox-body').value='';st.textContent='Delivered to Inbox.';
+  await refreshRadioInbox();
+ }catch(err){st.textContent=err.message;}
+});
+el('radio-blob-form')?.addEventListener('submit',async e=>{
+ e.preventDefault();
+ const st=el('radio-blob-form-state');st.textContent='Uploading…';
+ try{
+  const fileInput=el('radio-blob-file');
+  const file=fileInput&&fileInput.files&&fileInput.files[0];
+  let payload={filename:el('radio-blob-name').value.trim(),content_type:el('radio-blob-type').value.trim()||'application/octet-stream'};
+  if(file){
+   if(!payload.filename)payload.filename=file.name;
+   if(file.type)payload.content_type=file.type;
+   const buf=new Uint8Array(await file.arrayBuffer());
+   let bin='';for(let i=0;i<buf.length;i++)bin+=String.fromCharCode(buf[i]);
+   payload.content_base64=btoa(bin);
+  }else{
+   payload.text=el('radio-blob-text').value;
+  }
+  const r=await fetch('/v4/ship/blobs',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(j.message||j.error||('Upload rejected ('+r.status+')'));
+  el('radio-blob-text').value='';if(fileInput)fileInput.value='';
+  st.textContent=j.deduplicated?'Deduplicated existing blob (ref_count='+j.blob.ref_count+').':'Blob stored ('+fmtBytes(j.blob.size_bytes)+').';
+  await refreshShipBlobs();
+ }catch(err){st.textContent=err.message;}
+});

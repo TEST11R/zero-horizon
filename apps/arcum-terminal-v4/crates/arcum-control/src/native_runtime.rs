@@ -57,6 +57,8 @@ struct Config {
     tools: Vec<ReadTool>,
     issuers: Vec<Issuer>,
     commercial: Option<CommercialConfig>,
+    vault: Option<VaultConfig>,
+    radio: Option<RadioConfig>,
     observation_master: Option<Uuid>,
 }
 #[derive(Deserialize)]
@@ -67,12 +69,59 @@ struct CommercialConfig {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct VaultConfig {
+    route: RackRoute,
+    connection: PathBuf,
+    key_path: PathBuf,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RadioConfig {
+    route: RackRoute,
+    connection: PathBuf,
+    blobs_dir: PathBuf,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionRecord {
     user: Uuid,
     ship: Uuid,
+    #[serde(default)]
+    active_ship_id: Option<Uuid>,
+    #[serde(default)]
+    ship_ids: Vec<Uuid>,
     hash: [u8; 32],
     expires: u64,
     active: bool,
+}
+impl SessionRecord {
+    fn allowed_ships(&self) -> Option<Vec<Uuid>> {
+        if self.ship.is_nil() {
+            return None;
+        }
+        let mut ships = Vec::new();
+        if let Some(active) = self.active_ship_id {
+            if active.is_nil() {
+                return None;
+            }
+            ships.push(active);
+        }
+        if !ships.contains(&self.ship) {
+            ships.push(self.ship);
+        }
+        for &id in &self.ship_ids {
+            if id.is_nil() {
+                return None;
+            }
+            if !ships.contains(&id) {
+                ships.push(id);
+            }
+        }
+        if ships.len() > 64 {
+            return None;
+        }
+        Some(ships)
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +209,38 @@ pub(crate) fn credential(req: &Request) -> Option<[u8; 32]> {
     parse_account_token(tokens[0])
 }
 
+
+fn verify_sessions_for_ship(
+    file: &SessionFile,
+    ship: Uuid,
+    raw: &[u8; 32],
+    now: u64,
+) -> io::Result<Option<VerifiedAccount>> {
+    if file.sessions.len() > 1024 {
+        return Err(bad());
+    }
+    let hash = token_hash(raw);
+    let mut found = None;
+    let mut hashes = HashSet::new();
+    for s in &file.sessions {
+        let Some(ships) = s.allowed_ships() else {
+            return Err(bad());
+        };
+        if s.user.is_nil()
+            || s.hash == [0; 32]
+            || s.expires == 0
+            || !hashes.insert(s.hash)
+        {
+            return Err(bad());
+        }
+        if same_hash(&s.hash, &hash) && s.active && now < s.expires && ships.contains(&ship) {
+            found = VerifiedAccount::from_authenticated_account(s.user, s.expires)
+                .map(|account| account.with_session_pin(hash).with_ships(ship, ships));
+        }
+    }
+    Ok(found)
+}
+
 impl Identity for Auth {
     type Evidence = [u8; 32];
     type Subject = Option<VerifiedAccount>;
@@ -167,28 +248,7 @@ impl Identity for Auth {
 
     fn verify_identity(&self, raw: &Self::Evidence) -> Result<Self::Subject, Self::Error> {
         let file: SessionFile = read_private(&self.path, 262144)?;
-        if file.sessions.len() > 1024 {
-            return Err(bad());
-        }
-        let now = now().ok_or_else(bad)?;
-        let hash = token_hash(raw);
-        let mut found = None;
-        let mut hashes = HashSet::new();
-        for s in file.sessions {
-            if s.user.is_nil()
-                || s.ship != self.ship
-                || s.hash == [0; 32]
-                || s.expires == 0
-                || !hashes.insert(s.hash)
-            {
-                return Err(bad());
-            }
-            if same_hash(&s.hash, &hash) && s.active && now < s.expires {
-                found = VerifiedAccount::from_authenticated_account(s.user, s.expires)
-                    .map(|account| account.with_session_pin(hash));
-            }
-        }
-        Ok(found)
+        verify_sessions_for_ship(&file, self.ship, raw, now().ok_or_else(bad)?)
     }
 }
 async fn authenticate(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
@@ -521,7 +581,27 @@ async fn serve_native_inner(
         }
         descriptors.push(c.route);
     }
-    let routes = if cfg.commercial.is_some() {
+    if let Some(v) = &cfg.vault {
+        if v.route.scope.tenant != scope.tenant
+            || v.route.scope.policy_revision != scope.policy_revision
+            || v.route.scope.purpose != Purpose::TenantCritical
+        {
+            return Err(bad());
+        }
+        descriptors.push(v.route);
+    }
+    if let Some(r) = &cfg.radio {
+        if r.route.scope.tenant != scope.tenant
+            || r.route.scope.policy_revision != scope.policy_revision
+            || r.route.scope.purpose != Purpose::Radio
+        {
+            return Err(bad());
+        }
+        descriptors.push(r.route);
+    }
+    let routes = if cfg.vault.is_some() || cfg.radio.is_some() {
+        RouteRegistry::validate_bridge_lab(descriptors)
+    } else if cfg.commercial.is_some() {
         RouteRegistry::validate_commercial_lab(descriptors)
     } else {
         RouteRegistry::validate(descriptors)
@@ -533,10 +613,42 @@ async fn serve_native_inner(
         .map(|c| ShipCommercial::open(&routes, c.route.scope, &c.connection))
         .transpose()
         .map_err(|_| bad())?;
+    let vault = cfg
+        .vault
+        .as_ref()
+        .map(|v| {
+            arcum_store::vault::VaultStore::open(
+                &routes,
+                v.route.scope,
+                &v.connection,
+                &v.key_path,
+            )
+        })
+        .transpose()
+        .map_err(|_| bad())?;
+    let radio = cfg
+        .radio
+        .as_ref()
+        .map(|r| {
+            arcum_store::radio::RadioStore::open(
+                &routes,
+                r.route.scope,
+                &r.connection,
+                &r.blobs_dir,
+            )
+        })
+        .transpose()
+        .map_err(|_| bad())?;
     eprintln!("native bridge: opening registry");
     let registry = ShipRuntimeRegistry::open(&routes, scope, &cfg.connection).map_err(|_| bad())?;
     eprintln!("native bridge: registry open");
     let enrollment = arcum_store::ship_authority::enrollment::ShipEnrollmentStore::open(
+        &routes,
+        scope,
+        &cfg.connection,
+    )
+    .map_err(|_| bad())?;
+    let connectors = arcum_store::ship_authority::connectors::ShipConnectorStore::open(
         &routes,
         scope,
         &cfg.connection,
@@ -579,6 +691,15 @@ async fn serve_native_inner(
         Some(c) => bridge.with_commercial(c),
         None => bridge,
     };
+    let bridge = match vault {
+        Some(v) => bridge.with_vault(v),
+        None => bridge,
+    };
+    let bridge = match radio {
+        Some(r) => bridge.with_radio(r),
+        None => bridge,
+    };
+    let bridge = bridge.with_connectors(connectors);
     let bridge = match file_runtime {
         Some(runtime) => bridge.with_file_runtime(runtime, install_origin.clone())?,
         None => bridge,
@@ -714,5 +835,53 @@ mod login_reliability_tests {
             assert!(html.contains("role=\"alert\""));
             assert!(html.contains("action=\"/v4/session\""));
         }
+    }
+
+    #[test]
+    fn multi_ship_sessions_are_accepted_without_rejecting_other_ships() {
+        let ship_a = Uuid::new_v4();
+        let ship_b = Uuid::new_v4();
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+        let tok_a = [11u8; 32];
+        let tok_b = [22u8; 32];
+        let file: SessionFile = serde_json::from_value(serde_json::json!({
+            "sessions": [
+                {
+                    "user": user_a,
+                    "ship": ship_a,
+                    "active_ship_id": ship_a,
+                    "ship_ids": [ship_a, ship_b],
+                    "hash": token_hash(&tok_a).to_vec(),
+                    "expires": 9999999999u64,
+                    "active": true
+                },
+                {
+                    "user": user_b,
+                    "ship": ship_b,
+                    "hash": token_hash(&tok_b).to_vec(),
+                    "expires": 9999999999u64,
+                    "active": true
+                }
+            ]
+        }))
+        .unwrap();
+
+        let acct_a = verify_sessions_for_ship(&file, ship_a, &tok_a, 1000)
+            .unwrap()
+            .expect("multi-ship session must authenticate on ship A");
+        assert_eq!(acct_a.user(), user_a);
+        assert_eq!(acct_a.active_ship_id(), Some(ship_a));
+        assert_eq!(acct_a.ships(), &[ship_a, ship_b]);
+
+        let acct_a_on_b = verify_sessions_for_ship(&file, ship_b, &tok_a, 1000)
+            .unwrap()
+            .expect("multi-ship session must also authenticate on ship B");
+        assert_eq!(acct_a_on_b.active_ship_id(), Some(ship_b));
+
+        // Session for ship B only must return None (401) on ship A, not Err (503).
+        assert!(verify_sessions_for_ship(&file, ship_a, &tok_b, 1000)
+            .unwrap()
+            .is_none());
     }
 }

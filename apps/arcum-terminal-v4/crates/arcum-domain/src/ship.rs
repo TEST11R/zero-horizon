@@ -7,8 +7,19 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ShipRole {
+    #[serde(alias = "MASTER", alias = "master")]
     Master,
-    Pilot,
+    #[serde(alias = "Pilot", alias = "PILOT", alias = "CREW", alias = "crew")]
+    Crew,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PilotKind {
+    #[default]
+    #[serde(alias = "human", alias = "HUMAN")]
+    Human,
+    #[serde(alias = "ai_agent", alias = "AI_AGENT", alias = "Ai", alias = "AI")]
+    AiAgent,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +28,8 @@ pub struct ShipMembership {
     pub user_id: Uuid,
     pub ship_id: Uuid,
     pub role: ShipRole,
+    #[serde(default)]
+    pub pilot_kind: PilotKind,
     pub active: bool,
     pub revision: u64,
 }
@@ -50,6 +63,7 @@ pub struct ShipContext {
     membership_revision: u64,
     policy_revision: u64,
     role: ShipRole,
+    pilot_kind: PilotKind,
 }
 impl ShipContext {
     pub fn user_id(&self) -> Uuid {
@@ -69,6 +83,9 @@ impl ShipContext {
     }
     pub fn role(&self) -> ShipRole {
         self.role
+    }
+    pub fn pilot_kind(&self) -> PilotKind {
+        self.pilot_kind
     }
 }
 impl ShipMemberships {
@@ -124,6 +141,7 @@ impl ShipMemberships {
             membership_revision: m.revision,
             policy_revision: self.policy_revision,
             role: m.role,
+            pilot_kind: m.pilot_kind,
         })
     }
     /// Recheck against the current trusted snapshot, including role and revision.
@@ -154,12 +172,13 @@ mod tests {
             user_id: user,
             ship_id: ship,
             role,
+            pilot_kind: PilotKind::Human,
             active: true,
             revision: 1,
         }
     }
     #[test]
-    fn one_user_master_twice_pilot_elsewhere() {
+    fn one_user_master_twice_crew_elsewhere() {
         let u = Uuid::new_v4();
         let other = Uuid::new_v4();
         let a = Uuid::new_v4();
@@ -170,7 +189,7 @@ mod tests {
         let sc = ShipMemberships::validate(
             c,
             1,
-            vec![m(c, u, ShipRole::Pilot), m(c, other, ShipRole::Master)],
+            vec![m(c, u, ShipRole::Crew), m(c, other, ShipRole::Master)],
         )
         .unwrap();
         assert!(sa.require_master(&sa.select(u).unwrap()).is_ok());
@@ -198,13 +217,13 @@ mod tests {
         )
         .is_err());
         assert!(
-            ShipMemberships::validate(s, 1, vec![owner.clone(), m(s, u, ShipRole::Pilot)]).is_err()
+            ShipMemberships::validate(s, 1, vec![owner.clone(), m(s, u, ShipRole::Crew)]).is_err()
         );
         assert!(ShipMemberships::validate(s, 1, vec![owner.clone(), owner.clone()]).is_err());
         assert!(ShipMemberships::validate(
             s,
             1,
-            vec![owner, m(Uuid::new_v4(), Uuid::new_v4(), ShipRole::Pilot)]
+            vec![owner, m(Uuid::new_v4(), Uuid::new_v4(), ShipRole::Crew)]
         )
         .is_err());
     }
@@ -212,16 +231,46 @@ mod tests {
     fn stale_role_policy_revision_and_revocation_denied() {
         let s = Uuid::new_v4();
         let owner = m(s, Uuid::new_v4(), ShipRole::Master);
-        let mut pilot = m(s, Uuid::new_v4(), ShipRole::Pilot);
-        let old = ShipMemberships::validate(s, 1, vec![owner.clone(), pilot.clone()]).unwrap();
-        let ctx = old.select(pilot.user_id).unwrap();
-        let newer = ShipMemberships::validate(s, 2, vec![owner.clone(), pilot.clone()]).unwrap();
+        let mut crew = m(s, Uuid::new_v4(), ShipRole::Crew);
+        let old = ShipMemberships::validate(s, 1, vec![owner.clone(), crew.clone()]).unwrap();
+        let ctx = old.select(crew.user_id).unwrap();
+        let newer = ShipMemberships::validate(s, 2, vec![owner.clone(), crew.clone()]).unwrap();
         assert_eq!(newer.revalidate(&ctx), Err(ShipError::Stale));
-        pilot.revision += 1;
-        let newer = ShipMemberships::validate(s, 1, vec![owner.clone(), pilot.clone()]).unwrap();
+        crew.revision += 1;
+        let newer = ShipMemberships::validate(s, 1, vec![owner.clone(), crew.clone()]).unwrap();
         assert_eq!(newer.revalidate(&ctx), Err(ShipError::Stale));
-        pilot.active = false;
-        let revoked = ShipMemberships::validate(s, 3, vec![owner, pilot]).unwrap();
+        crew.active = false;
+        let revoked = ShipMemberships::validate(s, 3, vec![owner, crew]).unwrap();
         assert_eq!(revoked.revalidate(&ctx), Err(ShipError::Denied));
+    }
+    #[test]
+    fn legacy_pilot_role_deserializes_to_crew_and_pilot_kind_defaults_human() {
+        let role_pilot: ShipRole = serde_json::from_str(r#""Pilot""#).unwrap();
+        let role_upper: ShipRole = serde_json::from_str(r#""PILOT""#).unwrap();
+        let role_crew: ShipRole = serde_json::from_str(r#""Crew""#).unwrap();
+        assert_eq!(role_pilot, ShipRole::Crew);
+        assert_eq!(role_upper, ShipRole::Crew);
+        assert_eq!(role_crew, ShipRole::Crew);
+
+        let raw = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "user_id": Uuid::new_v4(),
+            "ship_id": Uuid::new_v4(),
+            "role": "Pilot",
+            "active": true,
+            "revision": 1
+        });
+        let legacy: ShipMembership = serde_json::from_value(raw).unwrap();
+        assert_eq!(legacy.role, ShipRole::Crew);
+        assert_eq!(legacy.pilot_kind, PilotKind::Human);
+
+        let s = Uuid::new_v4();
+        let master = m(s, Uuid::new_v4(), ShipRole::Master);
+        let mut ai_crew = m(s, Uuid::new_v4(), ShipRole::Crew);
+        ai_crew.pilot_kind = PilotKind::AiAgent;
+        let snap = ShipMemberships::validate(s, 1, vec![master, ai_crew.clone()]).unwrap();
+        let ctx = snap.select(ai_crew.user_id).unwrap();
+        assert_eq!(ctx.role(), ShipRole::Crew);
+        assert_eq!(ctx.pilot_kind(), PilotKind::AiAgent);
     }
 }

@@ -496,7 +496,7 @@ fn native_ship_membership_snapshot() {
     let ctx = members.select(master_a).unwrap();
     let pilot_ctx = members.select(pilot).unwrap();
     assert_eq!(ctx.role(), ShipRole::Master);
-    assert_eq!(pilot_ctx.role(), ShipRole::Pilot);
+    assert_eq!(pilot_ctx.role(), ShipRole::Crew);
     assert!(members.select(master_b).is_err());
     assert!(reader_b
         .memberships(rb.scope)
@@ -536,7 +536,7 @@ fn native_ship_membership_snapshot() {
     let (reader2, writer2) = reopen(receipt.new_scope);
     let snapshot2 = reader2.memberships(receipt.new_scope).unwrap();
     let ctx2 = snapshot2.select(master_a).unwrap();
-    assert_eq!(snapshot2.select(new_user).unwrap().role(), ShipRole::Pilot);
+    assert_eq!(snapshot2.select(new_user).unwrap().role(), ShipRole::Crew);
     assert!(snapshot2.revalidate(&ctx).is_err());
     assert_eq!(
         writer2.reconcile(&ctx2, request).unwrap(),

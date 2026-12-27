@@ -226,3 +226,4 @@ impl ShipCommercial {
 }
 
 pub mod orders;
+pub mod entitlements;
