@@ -190,3 +190,65 @@ both seed and check process phases passed after engine stop/restart
 (AI-JOURNAL-DISPOSABLE-NATIVE-RESTART-PASS). Exact local llama.cpp and
 R2D2 receipt-bound fixtures also passed again. No live service, enrolment
 or production database was changed.
+
+## Recovery inventory and stale-archive rehearsal
+
+A signed installation/restore manifest must include the dedicated AI
+launch journal and independently bind its retained current enrollment
+identity, tenant/router/provider scope and restored archive role. A
+signature over an older archive cannot prove that it contains the latest
+launch record. No journal state may be omitted, substituted, cleared,
+or treated as a new provider just because a restore created a new
+enrollment or a deployment changed routers.
+
+For recovery while the current journal is independently retained, use
+LaunchJournal::open_recovery(current_connection, restored_connection,
+table_name). Both connection roles must come from trusted lifecycle
+custody; they must not be chosen by the restored archive or an app.
+The method rejects the same descriptor path, but different paths are
+not themselves proof of independent enrollment authority. The restored
+store can veto an admission and is never written by this journal. Only
+the retained current journal atomically reserves and records admission.
+Either store having prior or unavailable evidence leaves the observation
+Unconfirmed and refuses replacement. A genuinely new slot must be
+absent in both and still pass the current Guard, identity, catalogue,
+destination and atomic reservation checks.
+
+The new disposable harness takes a real native SSDB backup before launch
+and restores/reconnects it while current, under a separate enrollment.
+It then records a real prior launch in the original journal, stops the
+engine and verifies native SSDB refuses restoring that unchanged older
+archive (backup manifest or ciphertext failed verification). It does not
+work around the refusal. The previously valid archival enrollment is now
+stale relative to the original journal. Restart the engine and exercise
+the exact recovery constructor with these independent enrolled views.
+The archived view is deliberately authentic but missing the launch row.
+A prior slot is still Unconfirmed and a fresh grant cannot spawn it.
+The positive control is a genuinely independent provider absent from both
+journals; its exact receipt and cleanup are verified and no archived row
+is written. An independently provisioned router has a separate scope;
+moving an existing logical provider to that router is NOT a new-slot
+authorization or a tested handoff.
+
+Run only against a disposable database using the already verified SSDB CLI:
+
+    sh scripts/test-native-launch-archive.sh
+
+This does not implement protection against rollback or loss of the
+retained current journal, independently attest its identity, authorize a
+router migration or qualify a signed production restore. If that current
+custody cannot be established, do not activate the restored provider or
+fall back to an archive-only journal. No live state is touched.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+ERA ARM64 Rust 1.89 locked offline, isolated network: nine ordinary tests,
+strict all-target Clippy and optimized release library build passed.
+The verified canonical SSDB binary from the previous checkpoint was
+used unchanged. Its native restore rejected the unchanged earlier archive
+after the current journal advanced. The separately restored earlier
+enrollment remained stale, while the original restart test and the
+recovery test both passed (AI-JOURNAL-LATE-ARCHIVE-REFUSED and
+AI-JOURNAL-DISPOSABLE-NATIVE-ARCHIVE-PASS). Fresh provider launch, exact
+terminal receipt and cleanup passed; the archived rows were unchanged.
+This confirms the particular retained-current recovery case, not a
+general anti-rollback property or signed live restore.

@@ -91,13 +91,39 @@ impl Deployment {
 /// before a future recovery workflow can authorize replacement.
 pub struct LaunchJournal {
     store: Arc<dyn KvStore>,
+    archive: Option<Arc<dyn KvStore>>,
 }
 
 impl LaunchJournal {
     pub fn open(connection_file: impl AsRef<Path>, table_name: &str) -> Result<Self, StoreError> {
         Ok(Self {
             store: Arc::new(SsdbKvStore::open_table(connection_file, table_name)?),
+            archive: None,
         })
+    }
+
+    /// Recovery composition must retain an independently current enrollment.
+    /// The restored archive may only veto admission; it never authorizes
+    /// a launch and is never mutated by this journal. The caller must obtain
+    /// both role bindings from trusted lifecycle custody, not from the archive.
+    /// Different descriptor paths alone do NOT establish independent authority.
+    pub fn open_recovery(
+        current_connection: impl AsRef<Path>,
+        restored_connection: impl AsRef<Path>,
+        table_name: &str,
+    ) -> Result<Self, StoreError> {
+        let current = current_connection.as_ref().canonicalize().map_err(|_| {
+            StoreError::Backend("current launch-journal descriptor unavailable".into())
+        })?;
+        let restored = restored_connection.as_ref().canonicalize().map_err(|_| {
+            StoreError::Backend("archival launch-journal descriptor unavailable".into())
+        })?;
+        if current == restored {
+            return Err(StoreError::InvalidKey);
+        }
+        let mut journal = Self::open(current, table_name)?;
+        journal.archive = Some(Arc::new(SsdbKvStore::open_table(restored, table_name)?));
+        Ok(journal)
     }
 
     fn key(deployment: &Deployment) -> String {
@@ -119,8 +145,17 @@ impl LaunchJournal {
     }
 
     fn reserve(&self, deployment: &Deployment) -> Result<(), StoreError> {
+        let key = Self::key(deployment);
+        // Missing archive rows confer no authority. Check for additional
+        // unresolved historical evidence, then atomically reserve only in
+        // the independently current journal.
+        if let Some(archive) = &self.archive
+            && archive.get(&key)?.is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
         self.store
-            .compare_put(&Self::key(deployment), None, &Self::reservation(deployment))
+            .compare_put(&key, None, &Self::reservation(deployment))
     }
 
     fn record_admission(
@@ -137,9 +172,14 @@ impl LaunchJournal {
 
     fn has_prior_attempt(&self, deployment: &Deployment) -> Result<bool, StoreError> {
         // Even an unrecognized or partial record must not become absence.
-        self.store
-            .get(&Self::key(deployment))
-            .map(|value| value.is_some())
+        let key = Self::key(deployment);
+        if self.store.get(&key)?.is_some() {
+            return Ok(true);
+        }
+        match &self.archive {
+            Some(archive) => archive.get(&key).map(|value| value.is_some()),
+            None => Ok(false),
+        }
     }
 }
 
@@ -741,6 +781,7 @@ mod tests {
                 expires,
                 journal: Arc::new(LaunchJournal {
                     store: Arc::new(MemoryKvStore::default()),
+                    archive: None,
                 }),
             }
         }
@@ -1152,6 +1193,7 @@ mod tests {
         let expiry = lab.expires;
         lab.journal = Arc::new(LaunchJournal {
             store: Arc::new(LostReply(committed.clone())),
+            archive: None,
         });
         let mut first = lab.host(0);
         assert_eq!(
@@ -1168,6 +1210,7 @@ mod tests {
         let mut lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::HostOs);
         lab.journal = Arc::new(LaunchJournal {
             store: committed.clone(),
+            archive: None,
         });
         let expiry = lab.expires;
         let mut restarted = lab.host(0);
@@ -1263,6 +1306,114 @@ mod tests {
             }
             _ => panic!("invalid disposable phase"),
         }
+    }
+
+    #[test]
+    fn archived_evidence_is_veto_only_and_router_scopes_remain_independent() {
+        let mut lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::ZeroNative);
+        let archive = Arc::new(MemoryKvStore::default());
+        let current = Arc::new(MemoryKvStore::default());
+        let key = LaunchJournal::key(&lab.deployment);
+        let record = LaunchJournal::reservation(&lab.deployment);
+        archive.compare_put(&key, None, &record).unwrap();
+        let recovery = LaunchJournal {
+            store: current.clone(),
+            archive: Some(archive.clone()),
+        };
+        assert!(recovery.has_prior_attempt(&lab.deployment).unwrap());
+        assert_eq!(recovery.reserve(&lab.deployment), Err(StoreError::Conflict));
+        assert_eq!(current.get(&key).unwrap(), None);
+        // These are independently provisioned router slots, not a migration
+        // of an existing logical deployment.
+        lab.deployment.router = "router-b".into();
+        let other_key = LaunchJournal::key(&lab.deployment);
+        assert_ne!(key, other_key);
+        assert!(!recovery.has_prior_attempt(&lab.deployment).unwrap());
+        recovery.reserve(&lab.deployment).unwrap();
+        assert!(current.get(&other_key).unwrap().is_some());
+        assert_eq!(archive.get(&other_key).unwrap(), None);
+        assert_eq!(archive.get(&key).unwrap(), Some(record));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires current retained journal and genuine older SSDB archive restored as a separate enrollment"]
+    fn native_ai_stale_archive_recovery() {
+        let root = std::path::PathBuf::from(std::env::var_os("AI_JOURNAL_LAB_ROOT").unwrap())
+            .canonicalize()
+            .unwrap();
+        let current =
+            std::path::PathBuf::from(std::env::var_os("AI_JOURNAL_LAB_CONNECTION").unwrap())
+                .canonicalize()
+                .unwrap();
+        let archived =
+            std::path::PathBuf::from(std::env::var_os("AI_JOURNAL_ARCHIVE_CONNECTION").unwrap())
+                .canonicalize()
+                .unwrap();
+        assert!(current.starts_with(root.join("db")));
+        assert!(archived.starts_with(root.join("db")));
+        assert_ne!(current, archived);
+        assert_eq!(
+            std::fs::read_to_string(root.join("fixture-marker"))
+                .unwrap()
+                .trim(),
+            "AI_JOURNAL_DISPOSABLE_V1"
+        );
+        assert!(matches!(
+            LaunchJournal::open_recovery(&current, &current, "ai-journal-lab"),
+            Err(StoreError::InvalidKey)
+        ));
+        let journal =
+            Arc::new(LaunchJournal::open_recovery(current, archived, "ai-journal-lab").unwrap());
+        let mut old_lab = Lab::new(IntelligenceProvider::LocalLlm, OperatingMode::HostOs);
+        let key = LaunchJournal::key(&old_lab.deployment);
+        let expected = std::fs::read(root.join("expected-receipt")).unwrap();
+        assert_eq!(journal.store.get(&key).unwrap(), Some(expected.clone()));
+        assert_eq!(journal.archive.as_ref().unwrap().get(&key).unwrap(), None);
+        old_lab.journal = journal.clone();
+        let expiry = old_lab.expires;
+        let mut prior = old_lab.host(0);
+        assert_eq!(
+            prior.observe_lifecycle().unwrap().state,
+            ProviderLifecycleState::Unconfirmed
+        );
+        assert_eq!(
+            prior.start(&session(), [2; 16], expiry),
+            Err(Denial::Destination)
+        );
+        assert!(matches!(prior.status(), Err(WorkloadError::UnknownTask)));
+        assert_eq!(journal.store.get(&key).unwrap(), Some(expected));
+        assert_eq!(journal.archive.as_ref().unwrap().get(&key).unwrap(), None);
+
+        // Genuinely fresh, independently identified provider slot: both
+        // historical and current stores are absent. Only the current
+        // journal may authorize the new one-shot reservation.
+        let mut fresh_lab = Lab::new(IntelligenceProvider::R2d2, OperatingMode::HostOs);
+        let fresh_key = LaunchJournal::key(&fresh_lab.deployment);
+        assert_eq!(journal.store.get(&fresh_key).unwrap(), None);
+        assert_eq!(
+            journal.archive.as_ref().unwrap().get(&fresh_key).unwrap(),
+            None
+        );
+        fresh_lab.journal = journal.clone();
+        let expiry = fresh_lab.expires;
+        let mut fresh = fresh_lab.host(0);
+        assert_eq!(
+            fresh.observe_lifecycle().unwrap().state,
+            ProviderLifecycleState::NotStarted
+        );
+        fresh.start(&session(), [2; 16], expiry).unwrap();
+        let status = fresh.stop().unwrap();
+        assert_eq!(status.cleanup, CleanupStatus::Complete);
+        assert_eq!(
+            fresh.observe_lifecycle().unwrap().state,
+            ProviderLifecycleState::Stopped
+        );
+        assert!(journal.store.get(&fresh_key).unwrap().is_some());
+        assert_eq!(
+            journal.archive.as_ref().unwrap().get(&fresh_key).unwrap(),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]
