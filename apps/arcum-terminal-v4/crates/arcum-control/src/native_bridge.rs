@@ -95,7 +95,32 @@ struct FileAccess {
 
 const FILE_OPERATION_SLOTS: usize = 4;
 
+/// Trusted host composition only. Session pins never come from JSON.
+pub type AmfUpstream = Arc<
+    dyn Fn(&[u8; 32], &str, &str, u64, &str, serde_json::Value) -> Option<serde_json::Value>
+        + Send
+        + Sync,
+>;
+
+fn amf_rpc(
+    upstream: Option<&AmfUpstream>,
+    pin: Option<&[u8; 32]>,
+    ship: &str,
+    pilot: &str,
+    expires: u64,
+    req: JsonRpcRequest,
+) -> serde_json::Value {
+    let Some((upstream, pin)) = upstream.zip(pin) else {
+        return jsonrpc_err(req.id, -32003, "AMF unavailable", None);
+    };
+    match upstream(pin, ship, pilot, expires, &req.method, req.params) {
+        Some(result) => jsonrpc_ok(req.id, result),
+        None => jsonrpc_err(req.id, -32003, "AMF denied or unavailable", None),
+    }
+}
+
 pub struct NativeBridge {
+    amf_upstream: Option<AmfUpstream>,
     registry: ShipRuntimeRegistry,
     catalog: BridgeCatalog,
     commercial: Option<ShipCommercial>,
@@ -111,6 +136,12 @@ pub struct NativeBridge {
     )>,
 }
 impl NativeBridge {
+    /// Install the trusted Zero Horizon consumer during startup only.
+    pub fn with_amf_upstream(mut self, upstream: AmfUpstream) -> Self {
+        self.amf_upstream = Some(upstream);
+        self
+    }
+
     pub fn new(registry: ShipRuntimeRegistry, catalog: BridgeCatalog) -> Self {
         Self {
             registry,
@@ -119,6 +150,7 @@ impl NativeBridge {
             vault: None,
             radio: None,
             connectors: None,
+            amf_upstream: None,
             observations: None,
             files: None,
             terminals: None,
@@ -1198,6 +1230,28 @@ async fn mcp_rpc(
                 -32600,
                 "Invalid Request: jsonrpc must be 2.0",
                 None,
+            ));
+        }
+
+        // Separate upstream methods never fall through to local connector execution.
+        if matches!(req.method.as_str(), "amf/status" | "amf/call") {
+            let ship = ctx.ship_id();
+            let pilot = ctx.user_id();
+            if ship.is_nil()
+                || pilot.is_nil()
+                || a.active_ship_id != Some(ship)
+                || !a.ships.contains(&ship)
+                || a.user != pilot
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            return Ok(amf_rpc(
+                state.amf_upstream.as_ref(),
+                a.session_pin.as_ref(),
+                &ship.to_string(),
+                &pilot.to_string(),
+                a.expires,
+                req,
             ));
         }
 
@@ -3291,4 +3345,34 @@ async fn terminal_asset(
         _ => return Err(StatusCode::NOT_FOUND),
     };
     Ok(asset(mime, body))
+}
+
+#[cfg(test)]
+mod amf_upstream_tests {
+    use super::*;
+
+    #[test]
+    fn upstream_needs_both_host_binding_and_session_and_denies_without_fallback() {
+        let req = || JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: serde_json::json!(17),
+            method: "amf/call".into(),
+            params: serde_json::json!({"pilot":"untrusted"}),
+        };
+        let deny: AmfUpstream = Arc::new(|pin, ship, pilot, expiry, method, _| {
+            assert_eq!(pin, &[1; 32]);
+            assert_eq!((ship, pilot, expiry, method), ("ship", "pilot", 22, "amf/call"));
+            None
+        });
+        for (hook, pin) in [
+            (None, Some(&[1; 32])),
+            (Some(&deny), None),
+            (Some(&deny), Some(&[1; 32])),
+        ] {
+            let response = amf_rpc(hook, pin, "ship", "pilot", 22, req());
+            assert_eq!(response["id"], 17);
+            assert_eq!(response["error"]["code"], -32003);
+            assert!(response.get("result").is_none());
+        }
+    }
 }
