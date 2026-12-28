@@ -14,6 +14,46 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let args: Vec<String> = args.collect();
+    if args
+        .first()
+        .is_some_and(|arg| arg == "--stage-amf-preferences")
+    {
+        let [
+            _,
+            fabric,
+            ai,
+            config_digest,
+            fabric_digest,
+            ai_digest,
+            candidate,
+        ] = args.as_slice()
+        else {
+            eprintln!(
+                "usage: --stage-amf-preferences FABRIC AI CONFIG_SHA FABRIC_SHA AI_SHA OUTPUT.candidate.json"
+            );
+            return ExitCode::from(2);
+        };
+        return match zero_horizon_amf_upstream::startup::stage_preferences(
+            &path,
+            &PathBuf::from(fabric),
+            &PathBuf::from(ai),
+            config_digest,
+            fabric_digest,
+            ai_digest,
+            &PathBuf::from(candidate),
+        ) {
+            Ok(digest) => {
+                println!(
+                    "Private candidate staged and preflighted; not activated. SHA256={digest}"
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("AMF preference staging refused: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let check = args.as_slice() == ["--check-amf"];
     let enabled = args
         .windows(2)

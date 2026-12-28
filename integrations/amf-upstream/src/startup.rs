@@ -154,6 +154,67 @@ mod provider_mode_tests {
         assert!(read(&v).is_err());
     }
     #[test]
+    fn stage_only_exact_pinned_local_modes() {
+        let mut cfg = base();
+        cfg["local_cpu"]["model"] = json!("/owner/models/lab.gguf");
+        let fabric = json!({"endpoint":true,"master":"","anp":false,"profile":"local"});
+        let ai = json!({"model":"lab.gguf","context":512,"threads":1,"target":"local","r2d2":false,"mode":"embedded"});
+        let stage = |cfg: &serde_json::Value, f: &serde_json::Value, a: &serde_json::Value| {
+            candidate_preferences(
+                cfg.to_string().as_bytes(),
+                f.to_string().as_bytes(),
+                a.to_string().as_bytes(),
+            )
+        };
+        let candidate: serde_json::Value =
+            serde_json::from_slice(&stage(&cfg, &fabric, &ai).unwrap()).unwrap();
+        let mut expected = cfg.clone();
+        expected["provider_modes"] = json!({"local_llm":{"mode":"local_zero_workload","context_tokens":512,"threads":1},"r2d2":{"mode":"disabled"}});
+        assert_eq!(candidate, expected);
+        for (key, value) in [
+            ("model", json!("other.gguf")),
+            ("model", json!("../lab.gguf")),
+            ("context", json!(513)),
+            ("threads", json!(2)),
+            ("target", json!("remote")),
+            ("mode", json!("standalone")),
+        ] {
+            let mut bad = ai.clone();
+            bad[key] = value;
+            assert!(stage(&cfg, &fabric, &bad).is_err(), "{key}");
+        }
+        for (key, value) in [
+            ("endpoint", json!(false)),
+            ("master", json!("master.invalid")),
+            ("profile", json!("peer")),
+            ("profile", json!("federated")),
+            ("anp", json!(true)),
+        ] {
+            let mut bad = fabric.clone();
+            bad[key] = value;
+            assert!(stage(&cfg, &bad, &ai).is_err(), "{key}");
+        }
+        let mut bad = ai.clone();
+        bad["credential"] = json!("synthetic");
+        assert!(stage(&cfg, &fabric, &bad).is_err());
+        let mut metric = ai.clone();
+        metric["r2d2"] = json!(true);
+        assert_eq!(
+            stage(&cfg, &fabric, &metric).is_ok(),
+            cfg!(feature = "r2d2-provider")
+        );
+        let mut no_model = ai.clone();
+        no_model["model"] = json!("");
+        let dormant: serde_json::Value =
+            serde_json::from_slice(&stage(&cfg, &fabric, &no_model).unwrap()).unwrap();
+        assert_eq!(dormant["local_cpu"], cfg["local_cpu"]);
+        assert_eq!(dormant["auth"], cfg["auth"]);
+        assert_eq!(dormant["provider_modes"]["local_llm"]["mode"], "disabled");
+        cfg["local_cpu"] = json!(null);
+        assert!(stage(&cfg, &fabric, &ai).is_err());
+    }
+
+    #[test]
     fn invalid_modes_never_inherit() {
         let mut v = base();
         for mode in [
@@ -260,7 +321,10 @@ impl PrivateFile {
 /// socket. A failed preflight never falls back to a second authority.
 pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'static str> {
     let raw = PrivateFile::open(config_file, MAX_CONFIG as u64)?.read(MAX_CONFIG)?;
-    let config = decode_config(&raw)?;
+    prepare_config(decode_config(&raw)?)
+}
+
+fn prepare_config(config: Config) -> Result<Arc<dyn PlatformAmfGateway>, &'static str> {
     let tenant = TenantId::new(&config.tenant).map_err(|_| "invalid trusted tenant")?;
     amf_contracts::Identifier::parse(&config.router).map_err(|_| "invalid trusted router")?;
     if config.policy_revision == 0
@@ -497,6 +561,185 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(PrivateFile::open(&file, 16).is_err());
         fs::remove_file(file).unwrap();
+        let candidate = root.join("safe.candidate.json");
+        write_new_candidate(&candidate, b"synthetic").unwrap();
+        assert_eq!(fs::metadata(&candidate).unwrap().mode() & 0o777, 0o600);
+        let digest = amf_contracts::sha256_digest(b"synthetic");
+        assert_eq!(
+            read_expected(&candidate, 16, &digest).unwrap(),
+            b"synthetic"
+        );
+        assert!(read_expected(&candidate, 16, &"a".repeat(64)).is_err());
+        assert!(write_new_candidate(&candidate, b"replacement").is_err());
+        assert_eq!(fs::read(&candidate).unwrap(), b"synthetic");
+        assert!(write_new_candidate(&root.join("not-candidate.json"), b"synthetic").is_err());
+        fs::remove_file(candidate).unwrap();
         fs::remove_dir(root).unwrap();
     }
+}
+
+const MAX_INTENT: usize = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FabricIntent {
+    endpoint: bool,
+    master: String,
+    anp: bool,
+    profile: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiIntent {
+    model: String,
+    context: u32,
+    threads: u32,
+    target: String,
+    r2d2: bool,
+    mode: String,
+}
+
+/// The panel's intents never supply executable paths, credentials, grants,
+/// revisions, or remote authority. Only the already trusted local modes may
+/// be selected, and only the pinned model filename is selectable.
+fn candidate_preferences(
+    raw_config: &[u8],
+    fabric: &[u8],
+    ai: &[u8],
+) -> Result<Vec<u8>, &'static str> {
+    // Parse the original strict typed configuration first: a Value alone
+    // could silently collapse duplicate fields.
+    decode_config(raw_config)?;
+    let fabric: FabricIntent =
+        serde_json::from_slice(fabric).map_err(|_| "invalid fabric preferences")?;
+    let ai: AiIntent = serde_json::from_slice(ai).map_err(|_| "invalid AI preferences")?;
+    if !fabric.endpoint || !fabric.master.is_empty() || fabric.anp || fabric.profile != "local" {
+        return Err(
+            "endpoint enable and local standalone are required for startup staging; use native owner controls for endpoint disable",
+        );
+    }
+    if ai.target != "local"
+        || ai.mode != "embedded"
+        || !(512..=131072).contains(&ai.context)
+        || !(1..=256).contains(&ai.threads)
+    {
+        return Err("unsupported AI preference; remote and standalone modes remain closed");
+    }
+    let mut candidate: serde_json::Value =
+        serde_json::from_slice(raw_config).map_err(|_| "invalid trusted platform configuration")?;
+    let local = if ai.model.is_empty() {
+        serde_json::json!({"mode":"disabled"})
+    } else {
+        let pinned = candidate["local_cpu"]["model"]
+            .as_str()
+            .and_then(|s| Path::new(s).file_name())
+            .and_then(|n| n.to_str())
+            .ok_or("trusted model absent")?;
+        if ai.model != pinned
+            || !ai.model.ends_with(".gguf")
+            || ai.model.contains(['/', '\\'])
+            || ai.context != 512
+            || ai.threads != 1
+        {
+            return Err("requested model or limits differ from the pinned local runtime");
+        }
+        serde_json::json!({"mode":"local_zero_workload","context_tokens":512,"threads":1})
+    };
+    let metric = if ai.r2d2 {
+        serde_json::json!({"mode":"embedded"})
+    } else {
+        serde_json::json!({"mode":"disabled"})
+    };
+    candidate["provider_modes"] = serde_json::json!({"local_llm":local,"r2d2":metric});
+    let bytes = serde_json::to_vec_pretty(&candidate).map_err(|_| "candidate encoding failed")?;
+    if bytes.len() > MAX_CONFIG {
+        return Err("candidate exceeds trusted configuration limit");
+    }
+    decode_config(&bytes)?;
+    Ok(bytes)
+}
+
+fn read_expected(path: &Path, max: usize, digest: &str) -> Result<Vec<u8>, &'static str> {
+    let raw = PrivateFile::open(path, max as u64)?.read(max)?;
+    if digest.len() != 64 || amf_contracts::sha256_digest(&raw) != digest {
+        return Err("owner input digest mismatch");
+    }
+    Ok(raw)
+}
+
+fn write_new_candidate(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("candidate path refused")?;
+    let name = path.file_name().ok_or("candidate path refused")?;
+    if !parent.is_absolute()
+        || fs::canonicalize(parent).ok().as_deref() != Some(parent)
+        || !name
+            .to_str()
+            .is_some_and(|name| name.ends_with(".candidate.json"))
+    {
+        return Err(
+            "candidate must have an absolute owner-private directory and .candidate.json suffix",
+        );
+    }
+    let dir = rustix::fs::open(
+        parent,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|_| "candidate directory unavailable")?;
+    let dir = File::from(dir);
+    let meta = dir
+        .metadata()
+        .map_err(|_| "candidate directory unavailable")?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o7777 != 0o700 {
+        return Err("candidate directory must be owner-private");
+    }
+    let file = rustix::fs::openat(
+        &dir,
+        name,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .map_err(|_| "candidate destination already exists or unavailable")?;
+    let mut file = File::from(file);
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| dir.sync_all())
+        .map_err(|_| "candidate persistence uncertain; do not activate")?;
+    Ok(())
+}
+
+/// Explicit owner-local staging, not panel authority or service activation.
+/// Input files are private and pinned by their exact owner-observed digests.
+/// A fresh candidate must pass the same canonical startup preflight before
+/// it can be written. No listener, login, grant or workload is created.
+pub fn stage_preferences(
+    config: &Path,
+    fabric: &Path,
+    ai: &Path,
+    config_digest: &str,
+    fabric_digest: &str,
+    ai_digest: &str,
+    output: &Path,
+) -> Result<String, &'static str> {
+    let raw_config = read_expected(config, MAX_CONFIG, config_digest)?;
+    let raw_fabric = read_expected(fabric, MAX_INTENT, fabric_digest)?;
+    let raw_ai = read_expected(ai, MAX_INTENT, ai_digest)?;
+    let candidate = candidate_preferences(&raw_config, &raw_fabric, &raw_ai)?;
+    // Reuse exactly the actual trusted startup path, without serving.
+    drop(prepare_config(decode_config(&candidate)?)?);
+    // Never silently stage on top of changed input files.
+    read_expected(config, MAX_CONFIG, config_digest)?;
+    read_expected(fabric, MAX_INTENT, fabric_digest)?;
+    read_expected(ai, MAX_INTENT, ai_digest)?;
+    write_new_candidate(output, &candidate)?;
+    Ok(amf_contracts::sha256_digest(&candidate))
 }

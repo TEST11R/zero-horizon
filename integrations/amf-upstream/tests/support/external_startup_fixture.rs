@@ -434,6 +434,75 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
             .unwrap()
             .success()
     );
+    if std::env::var("AMF_PLATFORM_STAGE_PREFS").as_deref() == Ok("1") {
+        assert!(cpu_mode && metric_mode);
+        let fabric_file = trusted.join("fabric-intent.json");
+        let ai_file = trusted.join("ai-intent.json");
+        let candidate = trusted.join("selected.candidate.json");
+        let denied = trusted.join("denied.candidate.json");
+        let config_bytes = fs::read(&config).unwrap();
+        let fabric = json!({"endpoint":true,"master":"","anp":false,"profile":"local"});
+        let model = Path::new(provisioning["local_cpu"]["model"].as_str().unwrap())
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let mut ai = json!({"model":model,"context":512,"threads":1,"target":"local",
+            "r2d2":true,"mode":"embedded"});
+        let stage = |output: &Path, digest: &str| {
+            let fabric_sha = hex::encode(Sha256::digest(fs::read(&fabric_file).unwrap()));
+            let ai_sha = hex::encode(Sha256::digest(fs::read(&ai_file).unwrap()));
+            Command::new(bin)
+                .arg("--trusted-amf-config")
+                .arg(&config)
+                .arg("--stage-amf-preferences")
+                .arg(&fabric_file)
+                .arg(&ai_file)
+                .arg(digest)
+                .arg(fabric_sha)
+                .arg(ai_sha)
+                .arg(output)
+                .status()
+                .unwrap()
+                .success()
+        };
+        private(&fabric_file, &serde_json::to_vec(&fabric).unwrap());
+        private(&ai_file, &serde_json::to_vec(&ai).unwrap());
+        let expected = hex::encode(Sha256::digest(&config_bytes));
+        assert!(!stage(&denied, &"a".repeat(64)));
+        assert!(!denied.exists());
+        ai["target"] = json!("remote");
+        fs::write(&ai_file, serde_json::to_vec(&ai).unwrap()).unwrap();
+        assert!(!stage(&denied, &expected));
+        assert!(!denied.exists());
+        ai["target"] = json!("local");
+        fs::write(&ai_file, serde_json::to_vec(&ai).unwrap()).unwrap();
+        assert!(stage(&candidate, &expected));
+        let initial = fs::read(&candidate).unwrap();
+        let value: Value = serde_json::from_slice(&initial).unwrap();
+        assert_eq!(
+            value["provider_modes"]["local_llm"],
+            json!({"mode":"local_zero_workload","context_tokens":512,"threads":1})
+        );
+        assert_eq!(value["provider_modes"]["r2d2"], json!({"mode":"embedded"}));
+        assert_eq!(value["auth"], provisioning["auth"]);
+        assert_eq!(value["r2d2"], provisioning["r2d2"]);
+        assert_eq!(fs::read(&config).unwrap(), config_bytes);
+        assert!(!stage(&candidate, &expected));
+        assert_eq!(fs::read(&candidate).unwrap(), initial);
+        assert!(
+            Command::new(bin)
+                .arg("--trusted-amf-config")
+                .arg(&candidate)
+                .arg("--check-amf")
+                .status()
+                .unwrap()
+                .success()
+        );
+        println!(
+            "OWNER-PREFERENCES-STAGE-PASS actual signed startup preflight, pinned candidate, no overwrite or activation"
+        );
+    }
     let child = Command::new(bin)
         .arg("--trusted-amf-config")
         .arg(&config)
