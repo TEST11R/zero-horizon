@@ -7,10 +7,15 @@ const MODEL: &str = "270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3b
 pub struct LocalCpu {
     binary: String,
     model: String,
+    activity: AtomicU8,
 }
 impl LocalCpu {
     pub fn open(binary: String, model: String) -> Result<Self, WorkloadError> {
-        let config = Self { binary, model };
+        let config = Self {
+            binary,
+            model,
+            activity: AtomicU8::new(0),
+        };
         config.check()?;
         Ok(config)
     }
@@ -18,6 +23,20 @@ impl LocalCpu {
         verify(&self.binary, BIN, 64 << 20)?;
         verify(&self.model, MODEL, 8 << 20)
     }
+    pub fn model_name(&self) -> &str {
+        std::path::Path::new(&self.model)
+            .file_name()
+            .and_then(|p| p.to_str())
+            .unwrap_or("pinned-model")
+    }
+    pub fn runtime_state(&self) -> &'static str {
+        match self.activity.load(Ordering::SeqCst) {
+            0 => "stopped",
+            1 => "running",
+            _ => "unknown_cleanup",
+        }
+    }
+
     pub fn metadata_digest() -> String {
         format!(
             "{:x}",
@@ -162,7 +181,11 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         if !live() {
             return Err(WorkloadError::PolicyDenied);
         }
-        let (output, log) = self.capture_input(request, end, Some(&input))?;
+        if config.activity.load(Ordering::SeqCst) != 0 {
+            return Err(WorkloadError::CleanupIncomplete);
+        }
+        let (output, log) =
+            self.capture_input_observed(request, end, Some(&input), Some(&config.activity))?;
         let tokens = measured(&log, limit).ok_or(WorkloadError::SpawnFailed)?;
         let text = std::str::from_utf8(output.stdout()).map_err(|_| WorkloadError::SpawnFailed)?;
         if text.trim().is_empty() || text.contains('\0') || !live() || Instant::now() >= end {

@@ -403,11 +403,28 @@ fn local_ok(body: String) -> IpcResponse {
     }
 }
 
+fn owner_amf_status(
+    runtime: &HostRuntime,
+    gateway: Option<&Arc<dyn PlatformAmfGateway>>,
+) -> serde_json::Value {
+    let mut result = runtime.amf_control_status();
+    let state = runtime.operating_state();
+    result["routing"] = serde_json::json!({"mode":"local_standalone","local_role":state.local_role.name(),
+        "arcum_state":state.effective_arcum_state().as_str(),"global_management_authorized":state.global_management_authorized(),
+        "remote_data_plane_ready":false});
+    // Owner diagnostics are not consulted for admission or dispatch.
+    result["diagnostics"] = gateway
+        .and_then(|g| g.owner_diagnostics())
+        .unwrap_or(serde_json::Value::Null);
+    result
+}
+
 /// Runtime-owner-only control plane for local identity and signed pairing.
 /// TerminalPeer is rejected by PeerRole::permits before this function.
 fn dispatch_local_management(
     shared: &Arc<Mutex<HostRuntime>>,
     request: &IpcRequest,
+    gateway: Option<&Arc<dyn PlatformAmfGateway>>,
 ) -> IpcResponse {
     let mut runtime = match shared.lock() {
         Ok(runtime) => runtime,
@@ -424,14 +441,14 @@ fn dispatch_local_management(
                 Err(_) => err("encode failed"),
             }
         }
-        "local_amf_status" => local_ok(runtime.amf_control_status().to_string()),
+        "local_amf_status" => local_ok(owner_amf_status(&runtime, gateway).to_string()),
         "local_amf_toggle" => {
             let Ok(change) = serde_json::from_str::<platform_amf::ControlChange>(&request.input)
             else {
                 return err("invalid native control");
             };
             match runtime.change_amf_control(change) {
-                Ok(()) => local_ok(runtime.amf_control_status().to_string()),
+                Ok(()) => local_ok(owner_amf_status(&runtime, gateway).to_string()),
                 Err(HostRuntimeError::Stale) => err("stale native control revision"),
                 Err(_) => err("native control denied"),
             }
@@ -493,7 +510,7 @@ fn dispatch(
     gateway: Option<&Arc<dyn PlatformAmfGateway>>,
 ) -> IpcResponse {
     if request.op.starts_with("local_") {
-        return dispatch_local_management(shared, &request);
+        return dispatch_local_management(shared, &request, gateway);
     }
     if request.op == "handshake" {
         return handshake(shared, nonce, session, &request);

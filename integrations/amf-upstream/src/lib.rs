@@ -194,10 +194,20 @@ fn bound_upstream(node: Node, local: Option<Arc<local::Local>>) -> Upstream {
     bound_upstream_observed(node, local, None)
 }
 
+pub(crate) type CatalogueReadback = Arc<Mutex<Option<Value>>>;
+
 fn bound_upstream_observed(
     node: Node,
     local: Option<Arc<local::Local>>,
     observer: Option<DenialObserver>,
+) -> Upstream {
+    bound_upstream_with_readback(node, local, observer, None)
+}
+fn bound_upstream_with_readback(
+    node: Node,
+    local: Option<Arc<local::Local>>,
+    observer: Option<DenialObserver>,
+    readback: Option<CatalogueReadback>,
 ) -> Upstream {
     let service = Mutex::new(node);
     Arc::new(move |pin, ship, pilot, expires, method, params| {
@@ -205,7 +215,14 @@ fn bound_upstream_observed(
         let mut node = service.lock().ok()?;
         match method {
             "amf/status" if params.is_null() || params == json!({}) => {
-                let observed = report(node.observe(&session), "catalogue", &observer)?;
+                let Some(observed) = report(node.observe(&session), "catalogue", &observer) else {
+                    if let Some(readback) = &readback
+                        && let Ok(mut last) = readback.lock()
+                    {
+                        *last = None;
+                    }
+                    return None;
+                };
                 let services: Vec<_> = observed
                     .services
                     .iter()
@@ -216,6 +233,20 @@ fn bound_upstream_observed(
                         })
                     })
                     .collect();
+                if let Some(readback) = &readback {
+                    let at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_secs();
+                    let valid_until = observed.pin.expires_at_unix.min(expires);
+                    let observation = json!({"revision":observed.pin.policy_revision,
+                        "generation":observed.pin.generation,"digest":observed.pin.digest,
+                        "observed_at":at,"valid_until":valid_until,"services":services});
+                    if let Ok(mut slot) = readback.lock() {
+                        *slot = (at < valid_until && observation.to_string().len() <= 16 * 1024)
+                            .then_some(observation);
+                    }
+                }
                 Some(json!({"revision":observed.pin.policy_revision,
                     "digest":observed.pin.digest,"expires":observed.pin.expires_at_unix.min(expires),
                     "services":services,"guard":"required_per_call","anp_ready":false}))

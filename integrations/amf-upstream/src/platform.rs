@@ -2,7 +2,7 @@
 //! canonical AMF node. No new listener, routing protocol or Guard.
 //! Independent publisher trust and current identity are supplied by
 //! trusted platform startup; the application cannot provision either.
-use crate::{DenialObserver, Upstream, bound_upstream_observed};
+use crate::{CatalogueReadback, DenialObserver, Upstream, bound_upstream_with_readback};
 use mini_horizon_canonical_runtime::{
     CanonicalRuntimeError, SsdbCanonicalAmfPort,
     gateway::{Destination, Identity, Node},
@@ -27,6 +27,8 @@ pub struct PlatformTerminalGateway {
     serial: Mutex<()>,
     owned_identity: Option<Arc<IngressIdentity>>,
     bound_ai: BoundAiProviders,
+    catalogue_readback: CatalogueReadback,
+    local_readback: Option<Arc<crate::local::Local>>,
 }
 
 struct IngressIdentity {
@@ -126,9 +128,17 @@ impl PlatformTerminalGateway {
             Some(local.clone()),
             custody,
         );
+        let catalogue_readback = Arc::new(Mutex::new(None));
         Ok(Self {
             tenant,
-            hook: bound_upstream_observed(node, Some(local), observer),
+            hook: bound_upstream_with_readback(
+                node,
+                Some(local.clone()),
+                observer,
+                Some(catalogue_readback.clone()),
+            ),
+            catalogue_readback,
+            local_readback: Some(local),
             serial: Mutex::new(()),
             owned_identity: Some(guarded),
             bound_ai: BoundAiProviders {
@@ -207,9 +217,17 @@ impl PlatformTerminalGateway {
             Some(destination),
             custody,
         );
+        let catalogue_readback = Arc::new(Mutex::new(None));
         Ok(Self {
             tenant,
-            hook: bound_upstream_observed(node, Some(local), observer),
+            hook: bound_upstream_with_readback(
+                node,
+                Some(local.clone()),
+                observer,
+                Some(catalogue_readback.clone()),
+            ),
+            catalogue_readback,
+            local_readback: Some(local),
             serial: Mutex::new(()),
             owned_identity: Some(guarded),
             bound_ai: BoundAiProviders {
@@ -278,9 +296,17 @@ impl PlatformTerminalGateway {
             destination,
             custody,
         );
+        let catalogue_readback = Arc::new(Mutex::new(None));
         Ok(Self {
             tenant,
-            hook: bound_upstream_observed(node, None, observer),
+            hook: bound_upstream_with_readback(
+                node,
+                None,
+                observer,
+                Some(catalogue_readback.clone()),
+            ),
+            catalogue_readback,
+            local_readback: None,
             serial: Mutex::new(()),
             owned_identity: None,
             bound_ai: BoundAiProviders::default(),
@@ -334,6 +360,27 @@ impl Destination for AiDestinations {
 }
 
 impl PlatformAmfGateway for PlatformTerminalGateway {
+    fn owner_diagnostics(&self) -> Option<serde_json::Value> {
+        let mut catalogue = self.catalogue_readback.lock().ok()?.clone();
+        if let Some(c) = &mut catalogue {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            let within = c["observed_at"]
+                .as_u64()
+                .zip(c["valid_until"].as_u64())
+                .is_some_and(|(at, until)| at <= now && now < until);
+            c["within_observed_expiry"] = serde_json::json!(within);
+        }
+        let r2d2=self.bound_ai.r2d2.then(||serde_json::json!({"mode":"embedded",
+            "source_commit":"b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e",
+            "service":"ai.distributed-intelligence","operation":"metric.calc",
+            "governance":"independent_grant_and_amf_guard_required","qualification":"deterministic_metric_only"}));
+        Some(serde_json::json!({"catalogue":catalogue,
+            "local_llm":self.local_readback.as_ref().map(|p|p.owner_diagnostics()),
+            "r2d2":r2d2}))
+    }
     fn bound_ai_providers(&self) -> BoundAiProviders {
         self.bound_ai
     }

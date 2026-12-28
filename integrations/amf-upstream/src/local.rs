@@ -107,6 +107,14 @@ impl Host {
     }
 }
 impl Local {
+    #[cfg(feature = "platform-gateway")]
+    pub(super) fn owner_diagnostics(&self) -> serde_json::Value {
+        json!({"state":self.model.runtime_state(),"model_name":self.model.model_name(),
+            "context_tokens":512,"threads":1,"execution_target":"local_zero_workload",
+            "artifact_metadata_digest":LocalCpu::metadata_digest(),"loaded_on_demand":true,
+            "effect_authority":"independent_canonical_guard_required"})
+    }
+
     pub(super) fn begin(&self, pin: [u8; 32], metadata: &str) -> Option<()> {
         if metadata != self.connector_metadata {
             return None;

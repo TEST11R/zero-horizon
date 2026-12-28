@@ -2893,6 +2893,7 @@ zero-horizon mode zero-os</pre>
         <p>Native binding and admission state below are read from the runtime owner IPC. Catalogue, current session and per-effect Guard remain independently verified.</p>
         <div class="row"><strong>Local AMF endpoint</strong><span id="native-state-endpoint">Unavailable</span><button data-native="endpoint" disabled>Enable / Disable</button></div>
         <output id="native-fabric-msg" aria-live="polite"></output>
+        <pre id="native-catalogue-details">No verified catalogue observation.</pre>
         <p>Node AMF ↔ peer AMF. Arcum Horizon coordinates federation as master AMF.</p>
         <p>ANP_READY=false · Transport closed pending qualification.</p></div>
       <form class="card" id="intent-fabric"><h3>Requested network settings</h3>
@@ -2909,6 +2910,7 @@ zero-horizon mode zero-os</pre>
         <div class="row"><strong>Local LLM</strong><span id="native-state-local-llm">Unavailable</span><button data-native="local-llm" disabled>Enable / Disable</button></div>
         <div class="row"><strong>R2D2</strong><span id="native-state-r2d2">Unavailable</span><button data-native="r2d2" disabled>Enable / Disable</button></div>
         <output id="native-ai-msg" aria-live="polite"></output>
+        <pre id="native-ai-details">Provider diagnostics unavailable.</pre>
         <p>Tools require Mini Horizon V2 AMF Guard and destination approval. No direct SSDB or root access.</p></div>
       <form class="card" id="intent-ai"><h3>Requested inference settings</h3>
         <label>Model filename <input name="model" placeholder="model.gguf"></label>
@@ -3193,6 +3195,30 @@ function renderNativeControls(status){
   button.textContent=slot.enabled?"Disable":"Enable";
   label.textContent=!slot.bound?"Not bound":slot.effective?"Enabled (Guard still required)":slot.enabled?"Withheld by endpoint":"Disabled";
  }
+ const fabric=$("native-catalogue-details"),ai=$("native-ai-details");
+ if(!status){
+  fabric.textContent="Owner runtime observation unavailable.";
+  ai.textContent="Provider diagnostics unavailable.";
+  return;
+ }
+ const route=status.routing,d=status.diagnostics||{},c=d.catalogue;
+ const lines=["Routing: Local Standalone · topology "+route.local_role,"Arcum Horizon: "+route.arcum_state,"AMF Guard: required per call (fail-closed without grants)","ANP_READY=false; remote data plane closed"];
+ if(c){
+  lines.push((c.within_observed_expiry?"Last signed observation within expiry":"Expired signed observation")+" — not current permission",
+   "Catalogue revision "+c.revision+" · generation "+c.generation,"Digest: "+c.digest,
+   "Observed: "+new Date(c.observed_at*1000).toISOString()+" · valid until "+new Date(c.valid_until*1000).toISOString());
+  for(const svc of c.services)lines.push(svc.service+" → "+svc.provider+" ["+svc.operations.join(", ")+"]");
+ }else lines.push("No successful signed current catalogue observation.");
+ fabric.textContent=lines.join("\n");
+ const l=d.local_llm,r=d.r2d2,details=[];
+ if(l)details.push("Local LLM: "+l.state+" (on demand; admission gate separate)",
+  "Model: "+l.model_name,"Context: "+l.context_tokens+" · threads: "+l.threads,
+  "Target: Local Zero Workload","Artifact metadata: "+l.artifact_metadata_digest);
+ else details.push("Local LLM: not bound / installation unverified");
+ if(r)details.push("R2D2: "+r.mode+" · deterministic metric only","Source: "+r.source_commit,
+  "Service: "+r.service+" / "+r.operation,"Governance: independent grant + AMF Guard required");
+ else details.push("R2D2: not wired in current backend");
+ ai.textContent=details.join("\n");
 }
 async function nativeControls(change){
  const msg=change&&change.target==="endpoint"?$("native-fabric-msg"):$("native-ai-msg");
@@ -3416,15 +3442,67 @@ def runtime_settings(directory, area, update=None):
 NATIVE_CONTROL_TARGETS = ("endpoint", "local-llm", "r2d2")
 
 
+def validate_native_diagnostics(value):
+    if value is None:
+        return None
+    if type(value) is not dict or set(value) != {"catalogue", "local_llm", "r2d2"}:
+        raise ValueError("Malformed runtime diagnostics")
+    def digest(x):
+        return isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x) is not None
+    def number(x):
+        return type(x) is int and 0 < x <= 2**53 - 1
+    c = value["catalogue"]
+    if c is not None:
+        if (type(c) is not dict or set(c) != {"revision","generation","digest","observed_at","valid_until","services","within_observed_expiry"}
+                or not all(number(c[k]) for k in ("revision","generation","observed_at","valid_until"))
+                or c["observed_at"] >= c["valid_until"] or not digest(c["digest"])
+                or type(c["within_observed_expiry"]) is not bool or type(c["services"]) is not list
+                or len(c["services"]) > 128):
+            raise ValueError("Invalid signed catalogue observation")
+        for service in c["services"]:
+            if (type(service) is not dict or set(service) != {"service","provider","operations"}
+                    or any(type(service[k]) is not str or not 1 <= len(service[k]) <= 256 for k in ("service","provider"))
+                    or type(service["operations"]) is not list or len(service["operations"]) > 128
+                    or any(type(op) is not str or not 1 <= len(op) <= 256 for op in service["operations"])):
+                raise ValueError("Invalid signed catalogue service")
+    l = value["local_llm"]
+    if l is not None and (type(l) is not dict or set(l) != {"state","model_name","context_tokens","threads","execution_target","artifact_metadata_digest","loaded_on_demand","effect_authority"}
+            or l["state"] not in ("stopped","running","unknown_cleanup")
+            or type(l["model_name"]) is not str or not 1 <= len(l["model_name"]) <= 256
+            or "/" in l["model_name"] or "\\" in l["model_name"]
+            or l["context_tokens"] != 512 or l["threads"] != 1
+            or l["execution_target"] != "local_zero_workload" or not digest(l["artifact_metadata_digest"])
+            or l["loaded_on_demand"] is not True or l["effect_authority"] != "independent_canonical_guard_required"):
+        raise ValueError("Unverified local model diagnostic")
+    r = value["r2d2"]
+    if r is not None and (type(r) is not dict or set(r) != {"mode","source_commit","service","operation","governance","qualification"}
+            or r["mode"] != "embedded" or type(r["source_commit"]) is not str
+            or not re.fullmatch(r"[a-f0-9]{40}",r["source_commit"])
+            or r["service"] != "ai.distributed-intelligence" or r["operation"] != "metric.calc"
+            or r["governance"] != "independent_grant_and_amf_guard_required"
+            or r["qualification"] != "deterministic_metric_only"):
+        raise ValueError("Unverified R2D2 diagnostic")
+    return value
+
+
 def validate_native_control_status(value):
     """Owner IPC readback only. Bound is not a health or grant assertion."""
     if type(value) is not dict or set(value) != set(NATIVE_CONTROL_TARGETS) | {
-            "anp_ready", "authority", "effect_authority"}:
+            "anp_ready", "authority", "effect_authority", "routing", "diagnostics"}:
         raise ValueError("Malformed native control status")
     if (value["anp_ready"] is not False
             or value["authority"] != "runtime_owner_only"
             or value["effect_authority"] != "independent_canonical_guard_required"):
         raise ValueError("Unverified native control status")
+    route=value["routing"]
+    if (type(route) is not dict or set(route) != {"mode","local_role","arcum_state","global_management_authorized","remote_data_plane_ready"}
+            or route["mode"] != "local_standalone"
+            or route["local_role"] not in ("standalone","local_master","non_master")
+            or route["arcum_state"] not in ("not_installed","installed_unconfigured","configured_disconnected","connected_unauthorized","connected_authorized")
+            or type(route["global_management_authorized"]) is not bool
+            or route["remote_data_plane_ready"] is not False):
+        raise ValueError("Unverified routing status")
+    validate_native_diagnostics(value["diagnostics"])
     for target in NATIVE_CONTROL_TARGETS:
         slot = value[target]
         if (type(slot) is not dict or set(slot) != {"bound", "enabled", "effective", "revision"}

@@ -6,6 +6,7 @@ use crate::CONTRACT_VERSION;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 /// Paths and hashes supplied by the trusted host from immutable lab artifacts.
@@ -124,6 +125,24 @@ fn evidence(stderr: &[u8]) -> bool {
         })
 }
 
+// Diagnostic state does not grant authority. Unknown is retained when an
+// admitted process could not be independently proven closed.
+struct CaptureActivity<'a>(Option<&'a AtomicU8>);
+impl CaptureActivity<'_> {
+    fn completed(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.store(0, Ordering::SeqCst);
+        }
+    }
+}
+impl Drop for CaptureActivity<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.store(2, Ordering::SeqCst);
+        }
+    }
+}
+
 impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
     /// A fixed lab prompt keeps caller secrets out of argv. No general command interface.
     pub fn capture_cpu_fixture(
@@ -203,6 +222,16 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         end: Instant,
         input: Option<&[u8]>,
     ) -> Result<(Captured, Vec<u8>), WorkloadError> {
+        self.capture_input_observed(request, end, input, None)
+    }
+
+    fn capture_input_observed(
+        &mut self,
+        request: SpawnRequest,
+        end: Instant,
+        input: Option<&[u8]>,
+        activity: Option<&AtomicU8>,
+    ) -> Result<(Captured, Vec<u8>), WorkloadError> {
         request.validate()?;
         if self.mode() != OperatingMode::HostOs {
             return Err(WorkloadError::SilentDowngradeRejected);
@@ -222,7 +251,24 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         } else {
             Streams::Output
         };
-        let start = self.spawn_host(request, None, streams)?;
+        let start = match self.spawn_host(request, None, streams) {
+            Ok(start) => start,
+            Err(error) => {
+                if matches!(
+                    error,
+                    WorkloadError::SpawnFailed | WorkloadError::CleanupIncomplete
+                ) {
+                    if let Some(state) = activity {
+                        state.store(2, Ordering::SeqCst);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        if let Some(state) = activity {
+            state.store(1, Ordering::SeqCst);
+        }
+        let mut activity = CaptureActivity(activity);
         let task_id = start.task.task_id;
         let mode = start.admission.mode;
         let binding = start.admission.binding.clone();
@@ -278,6 +324,8 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
                 return Err(WorkloadError::CleanupIncomplete);
             }
         }
+        // Both success and explicitly complete cleanup prove no active task.
+        activity.completed();
         result
     }
 }
@@ -286,6 +334,37 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
 mod tests {
     use super::*;
     use crate::{EffectClass, ResourceCeilings, WorkloadBinding};
+    #[test]
+    fn capture_activity_tracks_actual_admission_and_complete_cleanup() {
+        let state = AtomicU8::new(0);
+        let mut rt = WorkloadRuntime::host_os(7);
+        let request = req("/usr/bin/sleep", &["0.15"]);
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                rt.capture_input_observed(
+                    request,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                    Some(&state),
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while state.load(Ordering::SeqCst) != 1 {
+                assert!(
+                    Instant::now() < deadline,
+                    "capture never marked actual admission"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(job.join().unwrap().is_ok());
+        });
+        assert_eq!(state.load(Ordering::SeqCst), 0);
+        // A dropped incomplete observation is never reported as stopped.
+        state.store(1, Ordering::SeqCst);
+        drop(CaptureActivity(Some(&state)));
+        assert_eq!(state.load(Ordering::SeqCst), 2);
+    }
+
     pub(super) fn req(bin: &str, args: &[&str]) -> SpawnRequest {
         SpawnRequest {
             contract_version: 1,

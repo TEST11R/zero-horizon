@@ -269,6 +269,11 @@ pub(crate) enum OwnedPoll {
 }
 
 pub trait PlatformAmfGateway: Send + Sync {
+    /// Non-authoritative infrastructure diagnostics for runtime owner only.
+    /// Must never block on the runtime mutex or expose session credentials.
+    fn owner_diagnostics(&self) -> Option<Value> {
+        None
+    }
     fn bound_ai_providers(&self) -> BoundAiProviders {
         BoundAiProviders::default()
     }

@@ -1356,6 +1356,27 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     assert_eq!(controls["local-llm"]["effective"], true);
     assert_eq!(controls["endpoint"]["effective"], true);
     assert_eq!(controls["anp_ready"], false);
+    assert_eq!(controls["routing"]["mode"], "local_standalone");
+    assert_eq!(controls["routing"]["remote_data_plane_ready"], false);
+    assert!(controls["diagnostics"]["catalogue"].is_null());
+    let model = &controls["diagnostics"]["local_llm"];
+    assert_eq!(model["state"], "stopped");
+    assert_eq!(model["model_name"], "stories260K-f32.gguf");
+    assert_eq!(model["context_tokens"], 512);
+    assert_eq!(model["threads"], 1);
+    assert_eq!(
+        model["artifact_metadata_digest"],
+        LocalCpu::metadata_digest()
+    );
+    #[cfg(feature = "r2d2-provider")]
+    if composed {
+        assert_eq!(controls["diagnostics"]["r2d2"]["mode"], "embedded");
+        assert_eq!(
+            controls["diagnostics"]["r2d2"]["qualification"],
+            "deterministic_metric_only"
+        );
+    }
+
     let status = gateway_call(
         &socket,
         &session_pin,
@@ -1364,6 +1385,12 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         session_expiry,
     )
     .unwrap();
+    let catalogue = owner_control(None).unwrap()["diagnostics"]["catalogue"].clone();
+    assert_eq!(catalogue["digest"], status["digest"]);
+    assert_eq!(catalogue["revision"], status["revision"]);
+    assert_eq!(catalogue["services"], status["services"]);
+    assert_eq!(catalogue["within_observed_expiry"], true);
+    assert!(catalogue.get("session_pin").is_none() && catalogue.get("payload").is_none());
     #[cfg(feature = "r2d2-provider")]
     if let Some((bridge, grant_id, metric_payload)) = &metric_control {
         assert_eq!(status["services"].as_array().unwrap().len(), 2);
@@ -1567,6 +1594,11 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         assert!(record.get("session_pin").is_none() && record.get("payload").is_none());
     }
     println!("OWNED-AI-DURABLE-RESULT-PASS one-digest-one-withheld-no-replay");
+    assert_eq!(
+        owner_control(None).unwrap()["diagnostics"]["local_llm"]["state"],
+        "stopped"
+    );
+
     #[cfg(feature = "r2d2-provider")]
     if composed && asynchronous {
         let status = owner_control(Some(("local-llm", false, 1))).unwrap();
@@ -1623,6 +1655,16 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         println!("OWNED-ASYNC-NATIVE-AUTH-POLICY-REVOKED-PASS");
     }
 
+    // Failed authenticated catalogue discovery clears the observation. It
+    // cannot leave a misleading current catalogue display in the owner panel.
+    assert!(matches!(
+        gateway_call(&socket, &[36; 32], "amf/status", json!({}), session_expiry),
+        Err(terminal_zhip::GatewayFailure::Denied)
+    ));
+    assert!(owner_control(None).unwrap()["diagnostics"]["catalogue"].is_null());
+    println!(
+        "OWNER-AMF-AI-READBACK-PASS signed-catalogue-model-profile-revoked-observation-cleared"
+    );
     println!(
         "PLATFORM-LOCAL-CPU-PASS bytes={} sampled={} receipt={} replay-denied",
         out.text.len(),

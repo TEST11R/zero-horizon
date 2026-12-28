@@ -13,7 +13,10 @@ def state():
             "local-llm":{"bound":True,"enabled":True,"effective":True,"revision":1},
             "r2d2":{"bound":True,"enabled":False,"effective":False,"revision":2},
             "anp_ready":False,"authority":"runtime_owner_only",
-            "effect_authority":"independent_canonical_guard_required"}
+            "effect_authority":"independent_canonical_guard_required",
+            "routing":{"mode":"local_standalone","local_role":"standalone","arcum_state":"not_installed",
+                       "global_management_authorized":False,"remote_data_plane_ready":False},
+            "diagnostics":None}
 
 class Fake:
     def __init__(self,status=None): self.calls=[]; self.status=state() if status is None else status
@@ -47,6 +50,19 @@ class Tests(unittest.TestCase):
         class Stale:
             def local_pair_json(self,args): return 1,{"error":"stale native control revision"}
         self.assertEqual(panel.native_control_command(Stale(),{"target":"r2d2","enabled":True,"expected_revision":1})[0],409)
+
+    def test_real_shape_diagnostics_and_false_federated_refusal(self):
+        s=state()
+        s["diagnostics"]={"catalogue":{"revision":7,"generation":7,"digest":"a"*64,
+            "observed_at":100,"valid_until":120,"within_observed_expiry":False,
+            "services":[{"service":"ai.local-inference","provider":"ai.local-llm","operations":["ai.infer"]}]},
+            "local_llm":{"state":"stopped","model_name":"lab.gguf","context_tokens":512,"threads":1,
+                         "execution_target":"local_zero_workload","artifact_metadata_digest":"b"*64,
+                         "loaded_on_demand":True,"effect_authority":"independent_canonical_guard_required"},
+            "r2d2":None}
+        self.assertEqual(panel.native_control_command(Fake(s))[0],200)
+        s["routing"]["mode"]="federated"
+        self.assertEqual(panel.native_control_command(Fake(s))[0],503)
 
     def test_no_mutation_without_json_csrf_header(self):
         class Headers(dict):
