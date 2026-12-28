@@ -58,6 +58,83 @@ impl GatewayRequest {
 
 // Durable request custody is not a grant and is not a process-exit receipt.
 // No prompt, credentials, session pin or output bytes are stored here.
+/// Trusted backend declaration, not a health or authority claim.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct BoundAiProviders {
+    pub local_llm: bool,
+    pub r2d2: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ControlTarget {
+    #[serde(rename = "endpoint")]
+    Endpoint,
+    #[serde(rename = "local-llm")]
+    LocalLlm,
+    #[serde(rename = "r2d2")]
+    R2d2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ControlSlot {
+    pub enabled: bool,
+    pub revision: u64,
+}
+impl Default for ControlSlot {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            revision: 1,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AmfControls {
+    pub endpoint: ControlSlot,
+    pub local_llm: ControlSlot,
+    pub r2d2: ControlSlot,
+}
+impl AmfControls {
+    pub(crate) fn slot(&self, target: ControlTarget) -> &ControlSlot {
+        match target {
+            ControlTarget::Endpoint => &self.endpoint,
+            ControlTarget::LocalLlm => &self.local_llm,
+            ControlTarget::R2d2 => &self.r2d2,
+        }
+    }
+    pub(crate) fn slot_mut(&mut self, target: ControlTarget) -> &mut ControlSlot {
+        match target {
+            ControlTarget::Endpoint => &mut self.endpoint,
+            ControlTarget::LocalLlm => &mut self.local_llm,
+            ControlTarget::R2d2 => &mut self.r2d2,
+        }
+    }
+    pub(crate) fn valid(&self) -> bool {
+        [self.endpoint, self.local_llm, self.r2d2]
+            .iter()
+            .all(|s| s.revision > 0)
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ControlChange {
+    pub target: ControlTarget,
+    pub enabled: bool,
+    pub expected_revision: u64,
+}
+impl GatewayRequest {
+    pub(crate) fn control_target(&self) -> ControlTarget {
+        match (
+            self.params.get("service").and_then(Value::as_str),
+            self.params.get("operation").and_then(Value::as_str),
+        ) {
+            (Some("ai.local-inference"), Some("ai.infer")) => ControlTarget::LocalLlm,
+            (Some("ai.distributed-intelligence"), Some("metric.calc")) => ControlTarget::R2d2,
+            _ => ControlTarget::Endpoint,
+        }
+    }
+}
+
 pub(crate) const MAX_OWNED_AMF: usize = 256;
 pub(crate) const MAX_OWNED_PER_APP: usize = 32;
 
@@ -76,6 +153,8 @@ pub(crate) struct OwnedAmfRecord {
     pub key: [u8; 32],
     pub request_digest: [u8; 32],
     pub ingress: [std::num::NonZeroU64; 4],
+    #[serde(default)]
+    pub control_fence: [u64; 2],
     pub created: u64,
     pub expires: u64,
     pub state: OwnedAmfState,
@@ -150,6 +229,7 @@ impl GatewayRequest {
             key,
             request_digest,
             ingress,
+            control_fence: [0; 2],
             created: now,
             expires: call.expires,
             state: OwnedAmfState::Pending,
@@ -189,6 +269,10 @@ pub(crate) enum OwnedPoll {
 }
 
 pub trait PlatformAmfGateway: Send + Sync {
+    fn bound_ai_providers(&self) -> BoundAiProviders {
+        BoundAiProviders::default()
+    }
+
     fn request(&self, app: &VerifiedApp, request: &GatewayRequest) -> Option<Value>;
     /// Defaults deny: a backend that has not composed the owned effect
     /// fence cannot be used by asynchronous submission.

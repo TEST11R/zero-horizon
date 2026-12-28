@@ -75,6 +75,13 @@ fn owned_async_ingress_revocation_prevents_effect_and_result_release() {
         effects: AtomicUsize,
     }
     impl PlatformAmfGateway for Fenced {
+        fn bound_ai_providers(&self) -> platform_amf::BoundAiProviders {
+            platform_amf::BoundAiProviders {
+                local_llm: true,
+                r2d2: false,
+            }
+        }
+
         fn request(&self, _: &VerifiedApp, _: &GatewayRequest) -> Option<Value> {
             None
         }
@@ -118,7 +125,9 @@ fn owned_async_ingress_revocation_prevents_effect_and_result_release() {
             live()
         }
     }
-    for revoke_before_effect in [true, false] {
+    for (revoke_before_effect, toggle_before_effect) in
+        [(true, false), (false, false), (true, true)]
+    {
         let scratch = Scratch(temp_dir("owned-amf-ingress-revoke"));
         let mut rt = open_runtime(&scratch.0, OperatingMode::HostOs);
         let tenant = TenantId::new(TENANT).unwrap();
@@ -191,7 +200,13 @@ fn owned_async_ingress_revocation_prevents_effect_and_result_release() {
         assert!(!client.call(request("amf/status", PIN)).unwrap().ok);
         let mut revoke = empty_request("revoke_grant");
         revoke.input = grant;
-        if revoke_before_effect {
+        if toggle_before_effect {
+            for (enabled, expected_revision) in [(false, 1), (true, 2)] {
+                let mut change = empty_request("local_amf_toggle");
+                change.input=json!({"target":"local-llm","enabled":enabled,"expected_revision":expected_revision}).to_string();
+                assert!(client.call(change).unwrap().ok);
+            }
+        } else if revoke_before_effect {
             assert!(client.call(revoke.clone()).unwrap().ok);
         }
         gateway.release.store(true, Ordering::SeqCst);

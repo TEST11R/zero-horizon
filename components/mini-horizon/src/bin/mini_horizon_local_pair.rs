@@ -19,7 +19,7 @@ const MAX_INVITATION_FILE_BYTES: u64 = 16 * 1024;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  mini-horizon-local-pair <socket> identity|status|unpair\n  mini-horizon-local-pair <socket> master-init <group-id> <revision> <invitation-file>\n  mini-horizon-local-pair <socket> issue-member <group-id> <member-node-id> <revision> <invitation-file>\n  mini-horizon-local-pair <socket> pin-master <group-id> <public-key-hex>\n  mini-horizon-local-pair <socket> replace-master-pin <group-id> <public-key-hex>\n  mini-horizon-local-pair <socket> list-pins|unpin-master <group-id>\n  mini-horizon-local-pair <socket> apply-pinned <invitation-file>\n  mini-horizon-local-pair <socket> apply <invitation-file> <trusted-master-public-key-hex>"
+        "usage:\n  mini-horizon-local-pair <socket> identity|status|unpair|amf-status\n  mini-horizon-local-pair <socket> amf-toggle <endpoint|local-llm|r2d2> <enable|disable> <revision>\n  mini-horizon-local-pair <socket> master-init <group-id> <revision> <invitation-file>\n  mini-horizon-local-pair <socket> issue-member <group-id> <member-node-id> <revision> <invitation-file>\n  mini-horizon-local-pair <socket> pin-master <group-id> <public-key-hex>\n  mini-horizon-local-pair <socket> replace-master-pin <group-id> <public-key-hex>\n  mini-horizon-local-pair <socket> list-pins|unpin-master <group-id>\n  mini-horizon-local-pair <socket> apply-pinned <invitation-file>\n  mini-horizon-local-pair <socket> apply <invitation-file> <trusted-master-public-key-hex>"
     );
     ExitCode::from(2)
 }
@@ -294,6 +294,39 @@ fn run() -> Result<(), String> {
             let body = call(&mut client, empty_request("local_pair_status"))?;
             let status: Value =
                 serde_json::from_str(&body).map_err(|_| "invalid status response".to_owned())?;
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+        }
+        "amf-status" if args.next().is_none() => {
+            let body = call(&mut client, empty_request("local_amf_status"))?;
+            let status: Value =
+                serde_json::from_str(&body).map_err(|_| "invalid AMF status".to_owned())?;
+            println!("{}", serde_json::to_string_pretty(&status).unwrap());
+        }
+        "amf-toggle" => {
+            let target = args.next().ok_or("missing control target")?;
+            if !matches!(target.as_str(), "endpoint" | "local-llm" | "r2d2") {
+                return Err("unknown native control".into());
+            }
+            let enabled = match args.next().as_deref() {
+                Some("enable") => true,
+                Some("disable") => false,
+                _ => return Err("expected enable or disable".into()),
+            };
+            let revision = args
+                .next()
+                .ok_or("missing revision")?
+                .parse::<u64>()
+                .map_err(|_| "invalid control revision")?;
+            if revision == 0 || args.next().is_some() {
+                return Err("invalid native control arguments".into());
+            }
+            let mut request = empty_request("local_amf_toggle");
+            request.input =
+                serde_json::json!({"target":target,"enabled":enabled,"expected_revision":revision})
+                    .to_string();
+            let body = call(&mut client, request)?;
+            let status: Value =
+                serde_json::from_str(&body).map_err(|_| "invalid AMF status".to_owned())?;
             println!("{}", serde_json::to_string_pretty(&status).unwrap());
         }
         "unpair" if args.next().is_none() => {

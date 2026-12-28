@@ -196,7 +196,10 @@ impl IpcServer {
         enabled: bool,
         gateway: Arc<dyn PlatformAmfGateway>,
     ) -> Self {
-        self.platform_amf = enabled.then_some(gateway);
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.bind_amf_controls(enabled, gateway.bound_ai_providers());
+            self.platform_amf = enabled.then_some(gateway);
+        }
         self
     }
 
@@ -421,6 +424,18 @@ fn dispatch_local_management(
                 Err(_) => err("encode failed"),
             }
         }
+        "local_amf_status" => local_ok(runtime.amf_control_status().to_string()),
+        "local_amf_toggle" => {
+            let Ok(change) = serde_json::from_str::<platform_amf::ControlChange>(&request.input)
+            else {
+                return err("invalid native control");
+            };
+            match runtime.change_amf_control(change) {
+                Ok(()) => local_ok(runtime.amf_control_status().to_string()),
+                Err(HostRuntimeError::Stale) => err("stale native control revision"),
+                Err(_) => err("native control denied"),
+            }
+        }
         "local_pair_status" => match local_status_body(&runtime) {
             Ok(body) => local_ok(body),
             Err(_) => err("encode failed"),
@@ -539,6 +554,10 @@ fn dispatch(
             else {
                 return err("AMF scope denied");
             };
+            let target = envelope.control_target();
+            let Ok(control) = runtime.platform_control_fence(target) else {
+                return err("AMF control disabled");
+            };
             let Ok(before) =
                 runtime.authorize_platform_amf(&identity, &authenticated.handshake_key)
             else {
@@ -556,6 +575,7 @@ fn dispatch(
                 let live: LiveIngress = Arc::new(move || {
                     access.lock().ok().is_some_and(|host| {
                         host.authorize_platform_amf(&owner, &handshake) == Ok(before)
+                            && host.platform_control_fence(target) == Ok(control)
                     })
                 });
                 if method == "amf/submit" {
@@ -594,6 +614,7 @@ fn dispatch(
                                 let result = result.filter(|_| {
                                     rt.authorize_platform_amf(&worker_identity, &handshake)
                                         == Ok(before)
+                                        && rt.platform_control_fence(target) == Ok(control)
                                 });
                                 let _ = rt.finish_async_owned_amf(
                                     &worker_identity,
@@ -643,7 +664,10 @@ fn dispatch(
                 let Some(now) = platform_amf::now_unix() else {
                     return err("AMF result denied");
                 };
-                if !valid || runtime.authorize_platform_amf(&identity, &handshake) != Ok(before) {
+                if !valid
+                    || runtime.authorize_platform_amf(&identity, &handshake) != Ok(before)
+                    || runtime.platform_control_fence(target) != Ok(control)
+                {
                     return err("AMF result denied");
                 }
                 let Ok(OwnedPoll::Ready(current)) =
@@ -680,6 +704,7 @@ fn dispatch(
             if platform_amf::now_unix().is_none_or(|at| at < now || at >= envelope.expires)
                 || runtime.authorize_platform_amf(&identity, &authenticated.handshake_key)
                     != Ok(before)
+                || runtime.platform_control_fence(target) != Ok(control)
             {
                 let _ = runtime.finish_owned_amf(&identity, owned, before, None);
                 return err("AMF denied");
@@ -1201,6 +1226,8 @@ mod local_management_peer_tests {
         for op in [
             "local_identity",
             "local_pair_status",
+            "local_amf_status",
+            "local_amf_toggle",
             "local_pair_issue",
             "local_pair_apply",
             "local_pair_unpair",

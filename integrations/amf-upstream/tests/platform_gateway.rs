@@ -1185,7 +1185,7 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             let grant_id = grant.id.clone();
             let bridge = Arc::new(std::sync::Mutex::new(bridge));
             let metric_payload = br#"{"samples":[1,10,4]}"#.to_vec();
-            for nonce in [[86; 16], [87; 16]] {
+            for nonce in [[86; 16], [87; 16], [88; 16]] {
                 LaboratoryGuard::from_store(store.clone())
                     .insert(&mh_amf::grant_for(InvocationScope {
                         tenant: id(TENANT),
@@ -1336,6 +1336,26 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
+    let owner_control = |change: Option<(&str, bool, u64)>| {
+        use zh_platform::ipc_client::{OwnerIpcClient, empty_request};
+        let mut cli = OwnerIpcClient::connect(&socket).unwrap();
+        let mut req = empty_request(if change.is_some() {
+            "local_amf_toggle"
+        } else {
+            "local_amf_status"
+        });
+        if let Some((target, enabled, revision)) = change {
+            req.input =
+                json!({"target":target,"enabled":enabled,"expected_revision":revision}).to_string();
+        }
+        let resp = cli.call(req).unwrap();
+        resp.ok
+            .then(|| serde_json::from_str::<Value>(&resp.body).unwrap())
+    };
+    let controls = owner_control(None).unwrap();
+    assert_eq!(controls["local-llm"]["effective"], true);
+    assert_eq!(controls["endpoint"]["effective"], true);
+    assert_eq!(controls["anp_ready"], false);
     let status = gateway_call(
         &socket,
         &session_pin,
@@ -1368,6 +1388,28 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         let answer: Value = serde_json::from_slice(&metric_bytes).unwrap();
         assert_eq!(answer["mean"], 5);
         assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 1);
+        assert_eq!(controls["r2d2"]["effective"], true);
+        let disabled = owner_control(Some(("r2d2", false, 1))).unwrap();
+        assert_eq!(disabled["r2d2"]["effective"], false);
+        assert_eq!(disabled["local-llm"]["effective"], true);
+        let next = json!({"service":zero_horizon_r2d2_metric::SERVICE,"operation":zero_horizon_r2d2_metric::OPERATION,
+            "payload":metric_payload,"nonce":([88u8;16]),"revision":7,"digest":status["digest"],"expires":expires});
+        assert!(matches!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/call",
+                next.clone(),
+                session_expiry
+            ),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 1);
+        assert!(owner_control(Some(("r2d2", true, 1))).is_none());
+        let reenabled = owner_control(Some(("r2d2", true, 2))).unwrap();
+        assert_eq!(reenabled["r2d2"]["effective"], true);
+        assert!(gateway_call(&socket, &session_pin, "amf/call", next, session_expiry).is_ok());
+        assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 2);
         bridge.lock().unwrap().revoke_grant(grant_id);
         let revoked = json!({"service":zero_horizon_r2d2_metric::SERVICE,"operation":zero_horizon_r2d2_metric::OPERATION,
             "payload":metric_payload,"nonce":([87u8;16]),"revision":7,"digest":status["digest"],"expires":expires});
@@ -1375,8 +1417,10 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             gateway_call(&socket, &session_pin, "amf/call", revoked, session_expiry),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
-        assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 1);
-        println!("COMPOSED-R2D2-PASS crossed-operation-and-revoked-grant-denied");
+        assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 2);
+        println!(
+            "COMPOSED-R2D2-PASS native-disable-reenable-crossed-operation-and-revoked-grant-denied"
+        );
     }
     let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload,"nonce":scope.nonce,"revision":7,"digest":status["digest"],"expires":expires});
     let asynchronous = std::env::var("AMF_PLATFORM_ASYNC").ok().as_deref() == Some("1");
@@ -1523,6 +1567,51 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         assert!(record.get("session_pin").is_none() && record.get("payload").is_none());
     }
     println!("OWNED-AI-DURABLE-RESULT-PASS one-digest-one-withheld-no-replay");
+    #[cfg(feature = "r2d2-provider")]
+    if composed && asynchronous {
+        let status = owner_control(Some(("local-llm", false, 1))).unwrap();
+        assert_eq!(status["local-llm"]["effective"], false);
+        assert_eq!(status["r2d2"]["effective"], true);
+        assert!(matches!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/result",
+                req.clone(),
+                session_expiry
+            ),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        let status = owner_control(Some(("local-llm", true, 2))).unwrap();
+        assert_eq!(status["local-llm"]["effective"], true);
+        assert!(matches!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/result",
+                req.clone(),
+                session_expiry
+            ),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        let global = owner_control(Some(("endpoint", false, 1))).unwrap();
+        assert_eq!(global["endpoint"]["effective"], false);
+        assert_eq!(global["local-llm"]["effective"], false);
+        assert!(matches!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/status",
+                json!({}),
+                session_expiry
+            ),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        let global = owner_control(Some(("endpoint", true, 2))).unwrap();
+        assert_eq!(global["local-llm"]["effective"], true);
+        println!("NATIVE-AI-AND-AMF-CONTROLS-PASS independent-and-old-result-fenced");
+    }
+
     #[cfg(feature = "native-auth")]
     if let Some(f) = &native {
         assert!(asynchronous, "native CPU qualification uses async");

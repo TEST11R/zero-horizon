@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex};
 use zh_platform::bootstrap::VerifiedApp;
 use zh_platform::contracts::TenantId;
 use zh_platform::platform_amf::{
-    GatewayRequest, LiveIngress, OwnedCataloguePin, OwnedGatewayResult, PlatformAmfGateway,
+    BoundAiProviders, GatewayRequest, LiveIngress, OwnedCataloguePin, OwnedGatewayResult,
+    PlatformAmfGateway,
 };
 
 /// First client binding. Canonical Principal's existing caller contract is
@@ -25,6 +26,7 @@ pub struct PlatformTerminalGateway {
     // request, and cleared before another request can enter the node.
     serial: Mutex<()>,
     owned_identity: Option<Arc<IngressIdentity>>,
+    bound_ai: BoundAiProviders,
 }
 
 struct IngressIdentity {
@@ -129,6 +131,10 @@ impl PlatformTerminalGateway {
             hook: bound_upstream_observed(node, Some(local), observer),
             serial: Mutex::new(()),
             owned_identity: Some(guarded),
+            bound_ai: BoundAiProviders {
+                local_llm: true,
+                r2d2: false,
+            },
         })
     }
 
@@ -206,6 +212,10 @@ impl PlatformTerminalGateway {
             hook: bound_upstream_observed(node, Some(local), observer),
             serial: Mutex::new(()),
             owned_identity: Some(guarded),
+            bound_ai: BoundAiProviders {
+                local_llm: true,
+                r2d2: true,
+            },
         })
     }
 
@@ -237,6 +247,10 @@ impl PlatformTerminalGateway {
             Some(destination),
             observer,
         )
+        .map(|mut gateway| {
+            gateway.bound_ai.r2d2 = true;
+            gateway
+        })
     }
 
     /// Own the existing canonical node on the platform side. The custody
@@ -269,6 +283,7 @@ impl PlatformTerminalGateway {
             hook: bound_upstream_observed(node, None, observer),
             serial: Mutex::new(()),
             owned_identity: None,
+            bound_ai: BoundAiProviders::default(),
         })
     }
 }
@@ -319,6 +334,9 @@ impl Destination for AiDestinations {
 }
 
 impl PlatformAmfGateway for PlatformTerminalGateway {
+    fn bound_ai_providers(&self) -> BoundAiProviders {
+        self.bound_ai
+    }
     fn request(&self, app: &VerifiedApp, req: &GatewayRequest) -> Option<serde_json::Value> {
         if !self.app_matches(app) {
             return None;

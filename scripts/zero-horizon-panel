@@ -2890,11 +2890,13 @@ zero-horizon mode zero-os</pre>
   </div>
     <section class="view" id="v-fabric">
       <div class="card"><h3>Mini Horizon V2 · AMF Guard <span class="tag">Fail-closed</span></h3>
-        <p>Catalogue revision, digest, registered endpoints and active route are unverified.</p>
+        <p>Native binding and admission state below are read from the runtime owner IPC. Catalogue, current session and per-effect Guard remain independently verified.</p>
+        <div class="row"><strong>Local AMF endpoint</strong><span id="native-state-endpoint">Unavailable</span><button data-native="endpoint" disabled>Enable / Disable</button></div>
+        <output id="native-fabric-msg" aria-live="polite"></output>
         <p>Node AMF ↔ peer AMF. Arcum Horizon coordinates federation as master AMF.</p>
         <p>ANP_READY=false · Transport closed pending qualification.</p></div>
       <form class="card" id="intent-fabric"><h3>Requested network settings</h3>
-        <label><input type="checkbox" name="endpoint"> Enable local AMF endpoint</label>
+        <label><input type="checkbox" name="endpoint"> Request local AMF endpoint at trusted startup</label>
         <p><label>Arcum Horizon master hostname <input name="master" placeholder="Optional"></label></p>
         <label><input type="checkbox" name="anp"> Request ANP when qualified</label>
         <p><label>Network profile <select name="profile"><option value="local">Local Standalone</option><option value="peer">Node peers</option><option value="federated">Arcum Horizon Federated</option></select></label></p>
@@ -2903,7 +2905,10 @@ zero-horizon mode zero-os</pre>
     </section>
     <section class="view" id="v-ai">
       <div class="card"><h3>zero-ai · local-llm / llama.cpp</h3>
-        <p>Service, loaded model and effective limits unverified. R2D2 is not wired to this panel. Active build and governance binding unverified.</p>
+        <p>Native controls below only admit or withhold an already bound provider. They cannot install a model, mint an authority or grant a capability. Model and effective limits remain independently qualified.</p>
+        <div class="row"><strong>Local LLM</strong><span id="native-state-local-llm">Unavailable</span><button data-native="local-llm" disabled>Enable / Disable</button></div>
+        <div class="row"><strong>R2D2</strong><span id="native-state-r2d2">Unavailable</span><button data-native="r2d2" disabled>Enable / Disable</button></div>
+        <output id="native-ai-msg" aria-live="polite"></output>
         <p>Tools require Mini Horizon V2 AMF Guard and destination approval. No direct SSDB or root access.</p></div>
       <form class="card" id="intent-ai"><h3>Requested inference settings</h3>
         <label>Model filename <input name="model" placeholder="model.gguf"></label>
@@ -2911,7 +2916,7 @@ zero-horizon mode zero-os</pre>
         <label>Threads <input type="number" name="threads" required min="1" max="256"></label></p>
         <label>Target <select name="target"><option value="local">Local Zero Workload</option><option value="remote">Arcum Horizon Remote Workers</option></select></label>
         <h3>R2D2 · Optional intelligence provider</h3>
-        <label><input name="r2d2" type="checkbox"> Enable R2D2</label>
+        <label><input name="r2d2" type="checkbox"> Request R2D2 at trusted startup</label>
         <label>Mode <select name="mode"><option value="embedded">Embedded</option><option value="standalone">Standalone</option></select></label>
         <p><button disabled>Save AI preferences</button> <output aria-live="polite"></output></p>
       </form>
@@ -3178,9 +3183,42 @@ async function runtimePreferences(area,save){
  }catch(e){out.textContent=e.message;btn.disabled=!save;}
  finally{fields.forEach(f=>f.disabled=false);}
 }
+let nativeControlState=null;
+function renderNativeControls(status){
+ nativeControlState=status;
+ for(const button of document.querySelectorAll("button[data-native]")){
+  const target=button.dataset.native, slot=status&&status[target], label=$("native-state-"+target);
+  if(!slot){button.disabled=true;label.textContent="Unavailable";continue;}
+  button.disabled=!slot.bound||!Number.isSafeInteger(slot.revision);
+  button.textContent=slot.enabled?"Disable":"Enable";
+  label.textContent=!slot.bound?"Not bound":slot.effective?"Enabled (Guard still required)":slot.enabled?"Withheld by endpoint":"Disabled";
+ }
+}
+async function nativeControls(change){
+ const msg=change&&change.target==="endpoint"?$("native-fabric-msg"):$("native-ai-msg");
+ for(const button of document.querySelectorAll("button[data-native]"))button.disabled=true;
+ try{
+  const opts={credentials:"same-origin",cache:"no-store"};
+  if(change)Object.assign(opts,{method:"POST",headers:{"Content-Type":"application/json","X-ZH-Native-Control":"1"},body:JSON.stringify(change)});
+  const response=await fetch("/api/runtime-effective"+(change?"/toggle":""),opts),body=await response.json();
+  if(!response.ok)throw Error(body.error||"Native owner control unavailable");
+  renderNativeControls(body);
+  if(change)msg.textContent="Runtime confirmed "+(change.enabled?"enabled":"disabled")+".";
+ }catch(e){
+  renderNativeControls(null);
+  $("native-fabric-msg").textContent=e.message;
+  $("native-ai-msg").textContent=e.message;
+ }
+}
+for(const button of document.querySelectorAll("button[data-native]")){
+ button.onclick=()=>{
+  const target=button.dataset.native,slot=nativeControlState&&nativeControlState[target];
+  if(slot&&slot.bound&&Number.isSafeInteger(slot.revision))nativeControls({target,enabled:!slot.enabled,expected_revision:slot.revision});
+ };
+}
 ["fabric","ai"].forEach(area=>$("intent-"+area).onsubmit=e=>{e.preventDefault();runtimePreferences(area,true);});
 function loadView(v){showErr("");
- if(v==="fabric"||v==="ai")return runtimePreferences(v,false);
+ if(v==="fabric"||v==="ai")return Promise.all([runtimePreferences(v,false),nativeControls(null)]);
  if(v==="overview")return api("/api/overview").then(function(r){renderOverview(r.body);});
  if(v==="zero-os")return api("/api/status").then(function(r){renderZeroOs(r.body.runtime||{});});
  if(v==="apps")return Promise.all([api("/api/apps"),api("/api/catalogue"),api("/api/status")]).then(function(r){setMode(r[2].body.runtime||{});renderApps(r[0].body,r[1].body,r[2].body);});
@@ -3375,6 +3413,64 @@ def runtime_settings(directory, area, update=None):
             return RUNTIME_DEFAULTS[area]
 
 
+NATIVE_CONTROL_TARGETS = ("endpoint", "local-llm", "r2d2")
+
+
+def validate_native_control_status(value):
+    """Owner IPC readback only. Bound is not a health or grant assertion."""
+    if type(value) is not dict or set(value) != set(NATIVE_CONTROL_TARGETS) | {
+            "anp_ready", "authority", "effect_authority"}:
+        raise ValueError("Malformed native control status")
+    if (value["anp_ready"] is not False
+            or value["authority"] != "runtime_owner_only"
+            or value["effect_authority"] != "independent_canonical_guard_required"):
+        raise ValueError("Unverified native control status")
+    for target in NATIVE_CONTROL_TARGETS:
+        slot = value[target]
+        if (type(slot) is not dict or set(slot) != {"bound", "enabled", "effective", "revision"}
+                or any(type(slot[k]) is not bool for k in ("bound", "enabled", "effective"))
+                or type(slot["revision"]) is not int
+                or not 1 <= slot["revision"] <= 2**64 - 1):
+            raise ValueError("Malformed native control slot")
+    endpoint = value["endpoint"]
+    if endpoint["effective"] != (endpoint["bound"] and endpoint["enabled"]):
+        raise ValueError("Inconsistent native endpoint status")
+    for target in ("local-llm", "r2d2"):
+        slot = value[target]
+        if ((slot["bound"] and not endpoint["bound"])
+                or slot["effective"] != (slot["bound"] and slot["enabled"] and endpoint["effective"])):
+            raise ValueError("Inconsistent native provider status")
+    return value
+
+
+def native_control_command(panel, change=None):
+    if change is None:
+        args = ["amf-status"]
+    else:
+        if (type(change) is not dict or set(change) != {"target", "enabled", "expected_revision"}
+                or change["target"] not in NATIVE_CONTROL_TARGETS
+                or type(change["enabled"]) is not bool
+                or type(change["expected_revision"]) is not int
+                or not 1 <= change["expected_revision"] <= 2**64 - 1):
+            return 400, {"error": "Invalid native control request"}
+        args = ["amf-toggle", change["target"], "enable" if change["enabled"] else "disable",
+                str(change["expected_revision"])]
+    code, status = panel.local_pair_json(args)
+    if code != 200:
+        if change is not None and isinstance(status, dict) and "stale native control revision" in str(status.get("error", "")):
+            return 409, {"error": "Native control changed; reload status"}
+        return 503 if change is None else 403, {"error": "Native runtime owner control unavailable or denied"}
+    try:
+        status = validate_native_control_status(status)
+    except ValueError:
+        return 503, {"error": "Native runtime control readback unverified"}
+    if change is not None and (status[change["target"]]["enabled"] is not change["enabled"]
+                              or not status[change["target"]]["bound"]
+                              or status[change["target"]]["revision"] < change["expected_revision"]):
+        return 503, {"error": "Native runtime did not confirm the requested control"}
+    return 200, status
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ZeroHorizonPanel/2.0"
     sys_version = ""
@@ -3470,6 +3566,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(503, {"error": "Settings storage unavailable"})
         return self._send(200, {"intent": settings, "activated": False})
 
+    def _native_controls(self, change=None):
+        if change is not None and (self.headers.get_content_type() != "application/json"
+                                   or self.headers.get("X-ZH-Native-Control") != "1"):
+            return self._send(403, {"error": "Panel JSON request required"})
+        code, value = native_control_command(self.panel, change)
+        return self._send(code, value)
+
     def do_GET(self):
         path = urlparse(self.path).path
         if path in ("/", "/index.html", "/login"):
@@ -3487,6 +3590,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             if not self._authed():
                 return self._send(401, {"error": "unauthenticated"})
+            if path == "/api/runtime-effective":
+                return self._native_controls()
             if path.startswith("/api/runtime-intent/"):
                 return self._runtime_intent(path)
             if path in ("/api/status", "/api/overview"):
@@ -3539,6 +3644,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self._json_body()
         if body is None:
             return self._send(400, {"error": "invalid JSON body"})
+        if path == "/api/runtime-effective/toggle":
+            return self._native_controls(body)
         if path.startswith("/api/runtime-intent/"):
             return self._runtime_intent(path, body)
         if path == "/api/runtime/restart":

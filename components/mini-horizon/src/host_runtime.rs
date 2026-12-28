@@ -79,6 +79,8 @@ struct RuntimeSnapshot {
     receipts: Vec<ReceiptSnap>,
     #[serde(default)]
     owned_amf: Vec<crate::platform_amf::OwnedAmfRecord>,
+    #[serde(default)]
+    amf_controls: crate::platform_amf::AmfControls,
     revoked_grants: Vec<String>,
     grants: Vec<GrantSnap>,
     enrolled: Vec<EnrolledSnap>,
@@ -239,6 +241,9 @@ pub struct HostRuntime {
     owned_amf_results:
         BTreeMap<(String, String, [u8; 32]), crate::platform_amf::OwnedGatewayResult>,
     owned_result_check_active: bool,
+    amf_controls: crate::platform_amf::AmfControls,
+    amf_backend_bound: bool,
+    amf_bound_ai: crate::platform_amf::BoundAiProviders,
     live: BTreeMap<u64, LiveTask>,
     mcp_disabled_apps: BTreeSet<(String, String)>,
     revision: u64,
@@ -288,6 +293,9 @@ impl HostRuntime {
             owned_amf_live: BTreeSet::new(),
             owned_amf_results: BTreeMap::new(),
             owned_result_check_active: false,
+            amf_controls: Default::default(),
+            amf_backend_bound: false,
+            amf_bound_ai: Default::default(),
             live: BTreeMap::new(),
             mcp_disabled_apps: BTreeSet::new(),
             revision: 0,
@@ -1073,12 +1081,13 @@ impl HostRuntime {
         ingress: [NonZeroU64; 4],
     ) -> Result<Option<[u8; 32]>, HostRuntimeError> {
         let owner = self.owner_scope(identity)?;
-        let Some(record) = request
+        let Some(mut record) = request
             .owned_inference(owner, now, ingress, identity)
             .map_err(|_| HostRuntimeError::Denied)?
         else {
             return Ok(None);
         };
+        record.control_fence = self.amf_control_revision(request.control_target());
         let key = (record.tenant.clone(), record.app.clone(), record.key);
         // Check the exact nonce even if the caller attempts to extend expiry.
         if self.owned_amf.contains_key(&key) {
@@ -1157,6 +1166,95 @@ impl HostRuntime {
         Ok(())
     }
 
+    pub(crate) fn bind_amf_controls(
+        &mut self,
+        bound: bool,
+        ai: crate::platform_amf::BoundAiProviders,
+    ) {
+        // This AMF composition is qualified only in Host OS mode. An
+        // injected backend must not report itself active in Zero OS mode.
+        self.amf_backend_bound = bound && self.mode == OperatingMode::HostOs;
+        self.amf_bound_ai = if self.amf_backend_bound {
+            ai
+        } else {
+            Default::default()
+        };
+    }
+
+    fn amf_control_revision(&self, target: crate::platform_amf::ControlTarget) -> [u64; 2] {
+        use crate::platform_amf::ControlTarget;
+        [
+            self.amf_controls.endpoint.revision,
+            if target == ControlTarget::Endpoint {
+                0
+            } else {
+                self.amf_controls.slot(target).revision
+            },
+        ]
+    }
+
+    pub(crate) fn platform_control_fence(
+        &self,
+        target: crate::platform_amf::ControlTarget,
+    ) -> Result<[u64; 2], HostRuntimeError> {
+        if !self.amf_backend_bound
+            || !self.amf_controls.endpoint.enabled
+            || !self.amf_controls.slot(target).enabled
+        {
+            return Err(HostRuntimeError::Denied);
+        }
+        Ok(self.amf_control_revision(target))
+    }
+
+    fn control_bound(&self, target: crate::platform_amf::ControlTarget) -> bool {
+        use crate::platform_amf::ControlTarget;
+        self.amf_backend_bound
+            && match target {
+                ControlTarget::Endpoint => true,
+                ControlTarget::LocalLlm => self.amf_bound_ai.local_llm,
+                ControlTarget::R2d2 => self.amf_bound_ai.r2d2,
+            }
+    }
+
+    pub(crate) fn amf_control_status(&self) -> serde_json::Value {
+        use crate::platform_amf::ControlTarget;
+        let slot = |t| {
+            let s = self.amf_controls.slot(t);
+            let bound = self.control_bound(t);
+            serde_json::json!({"bound":bound,"enabled":s.enabled,"effective":bound&&self.amf_controls.endpoint.enabled&&s.enabled,"revision":s.revision})
+        };
+        serde_json::json!({"endpoint":slot(ControlTarget::Endpoint),"local-llm":slot(ControlTarget::LocalLlm),
+            "r2d2":slot(ControlTarget::R2d2),"anp_ready":false,
+            "authority":"runtime_owner_only","effect_authority":"independent_canonical_guard_required"})
+    }
+
+    pub(crate) fn change_amf_control(
+        &mut self,
+        change: crate::platform_amf::ControlChange,
+    ) -> Result<(), HostRuntimeError> {
+        if !self.control_bound(change.target) {
+            return Err(HostRuntimeError::Denied);
+        }
+        let slot = self.amf_controls.slot_mut(change.target);
+        if slot.revision != change.expected_revision {
+            return Err(HostRuntimeError::Stale);
+        }
+        if slot.enabled == change.enabled {
+            return Ok(());
+        }
+        slot.revision = slot
+            .revision
+            .checked_add(1)
+            .ok_or(HostRuntimeError::Denied)?;
+        slot.enabled = change.enabled;
+        if let Err(e) = self.persist() {
+            // In this boot a failed durable enable must not open ingress.
+            self.amf_controls.slot_mut(change.target).enabled = false;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub(crate) fn owned_amf_busy(&self) -> bool {
         !self.owned_amf_live.is_empty() || self.owned_result_check_active
     }
@@ -1198,10 +1296,11 @@ impl HostRuntime {
     ) -> Result<crate::platform_amf::OwnedPoll, HostRuntimeError> {
         use crate::platform_amf::{OwnedAmfState, OwnedPoll};
         let owner = self.owner_scope(identity)?;
-        let exact = req
+        let mut exact = req
             .owned_inference(owner, now, ingress, identity)
             .map_err(|_| HostRuntimeError::Denied)?
             .ok_or(HostRuntimeError::Denied)?;
+        exact.control_fence = self.amf_control_revision(req.control_target());
         let key = (exact.tenant, exact.app, exact.key);
         let saved = self
             .owned_amf
@@ -1210,6 +1309,7 @@ impl HostRuntime {
         if saved.owner != owner
             || saved.request_digest != exact.request_digest
             || saved.ingress != ingress
+            || saved.control_fence != exact.control_fence
             || saved.expires != exact.expires
             || saved.created > now
             || now >= saved.expires
@@ -2060,6 +2160,7 @@ impl HostRuntime {
                 .collect(),
             receipts: self.receipts.values().cloned().collect(),
             owned_amf: self.owned_amf.values().cloned().collect(),
+            amf_controls: self.amf_controls.clone(),
             revoked_grants: self.auth.export_state().revoked,
             grants: self
                 .auth
@@ -2379,6 +2480,10 @@ impl HostRuntime {
                 return Err(HostRuntimeError::Durable(DurableError::Tampered));
             }
         }
+        if !snapshot.amf_controls.valid() {
+            return Err(HostRuntimeError::Durable(DurableError::Tampered));
+        }
+        self.amf_controls = snapshot.amf_controls;
         self.mcp_disabled_apps = snapshot.mcp_disabled_apps.into_iter().collect();
         self.revision = snapshot.revision;
         let _ = snapshot.policy_generation;
@@ -2538,6 +2643,125 @@ pub struct ActionSummary {
 mod operating_state_durable_tests {
     use super::*;
     use crate::operating_state::LocalGroupBinding;
+
+    #[test]
+    fn native_ai_control_is_durable_independent_and_unbound_after_restart() {
+        use crate::platform_amf::{BoundAiProviders, ControlChange, ControlTarget};
+        let dir = std::env::temp_dir().join(format!(
+            "zh-amf-controls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let worker = std::env::current_exe().unwrap();
+        let local_before;
+        {
+            let mut rt =
+                HostRuntime::create(&dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+            assert!(rt.platform_control_fence(ControlTarget::LocalLlm).is_err());
+            rt.bind_amf_controls(
+                true,
+                BoundAiProviders {
+                    local_llm: true,
+                    r2d2: true,
+                },
+            );
+            local_before = rt.platform_control_fence(ControlTarget::LocalLlm).unwrap();
+            rt.change_amf_control(ControlChange {
+                target: ControlTarget::R2d2,
+                enabled: false,
+                expected_revision: 1,
+            })
+            .unwrap();
+            assert_eq!(
+                rt.platform_control_fence(ControlTarget::LocalLlm),
+                Ok(local_before)
+            );
+            assert!(rt.platform_control_fence(ControlTarget::R2d2).is_err());
+            assert!(
+                rt.change_amf_control(ControlChange {
+                    target: ControlTarget::R2d2,
+                    enabled: true,
+                    expected_revision: 1
+                })
+                .is_err()
+            );
+            let status = rt.amf_control_status();
+            assert_eq!(status["r2d2"]["effective"], false);
+            assert_eq!(status["local-llm"]["effective"], true);
+            assert_eq!(status["anp_ready"], false);
+        }
+        let mut rt = HostRuntime::create(&dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+        assert!(rt.platform_control_fence(ControlTarget::LocalLlm).is_err());
+        assert!(
+            rt.change_amf_control(ControlChange {
+                target: ControlTarget::R2d2,
+                enabled: true,
+                expected_revision: 2
+            })
+            .is_err()
+        );
+        rt.bind_amf_controls(
+            true,
+            BoundAiProviders {
+                local_llm: true,
+                r2d2: true,
+            },
+        );
+        assert!(rt.platform_control_fence(ControlTarget::R2d2).is_err());
+        assert_eq!(
+            rt.platform_control_fence(ControlTarget::LocalLlm),
+            Ok(local_before)
+        );
+        rt.change_amf_control(ControlChange {
+            target: ControlTarget::R2d2,
+            enabled: true,
+            expected_revision: 2,
+        })
+        .unwrap();
+        assert_eq!(rt.platform_control_fence(ControlTarget::R2d2), Ok([1, 3]));
+        rt.change_amf_control(ControlChange {
+            target: ControlTarget::Endpoint,
+            enabled: false,
+            expected_revision: 1,
+        })
+        .unwrap();
+        assert!(rt.platform_control_fence(ControlTarget::LocalLlm).is_err());
+        rt.change_amf_control(ControlChange {
+            target: ControlTarget::Endpoint,
+            enabled: true,
+            expected_revision: 2,
+        })
+        .unwrap();
+        assert_eq!(
+            rt.platform_control_fence(ControlTarget::LocalLlm),
+            Ok([3, 1])
+        );
+        drop(rt);
+        let mut zero = HostRuntime::create(
+            dir.join("zero-unready"),
+            &worker,
+            [11; 32],
+            OperatingMode::ZeroNative,
+        )
+        .unwrap();
+        zero.bind_amf_controls(
+            true,
+            BoundAiProviders {
+                local_llm: true,
+                r2d2: true,
+            },
+        );
+        assert_eq!(zero.amf_control_status()["endpoint"]["bound"], false);
+        assert!(
+            zero.platform_control_fence(ControlTarget::LocalLlm)
+                .is_err()
+        );
+        drop(zero);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn owned_inference_attempt_and_unknown_outcome_survive_restart() {
