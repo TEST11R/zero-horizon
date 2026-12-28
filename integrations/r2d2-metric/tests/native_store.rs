@@ -1,6 +1,7 @@
 //! AI work, NOT RELEASE, not independently reviewed by a human specialist.
 use r2d2_bridge::durable_metric::{
     DurableMetricError, MetricStore, execute_metric, initial_metric_state, revoke_metric_grant,
+    validate_metric_authority,
 };
 use r2d2_core::{GovernanceAuthority, WorkerCapability};
 use zero_horizon_r2d2_metric::native_store::NativeMetricStore;
@@ -51,6 +52,8 @@ fn native_metric_governance_restart() {
         "resume" => {
             let before = store.current().unwrap();
             assert_eq!(before.version, 3);
+            validate_metric_authority(&mut store, &key, 102, "grant-0001", Some([1; 32])).unwrap();
+            assert_eq!(store.current().unwrap(), before);
             assert_eq!(
                 execute_metric(&mut store, &key, || 102, [1; 32], &[3, 7], "grant-0001", 5),
                 Err(DurableMetricError::Replay)
@@ -73,6 +76,10 @@ fn native_metric_governance_restart() {
         "revoked" => {
             let before = store.current().unwrap();
             assert_eq!(before.version, 6);
+            assert_eq!(
+                validate_metric_authority(&mut store, &key, 105, "grant-0001", Some([2; 32])),
+                Err(DurableMetricError::Authority)
+            );
             assert_eq!(
                 execute_metric(&mut store, &key, || 105, [3; 32], &[1], "grant-0001", 5),
                 Err(DurableMetricError::Authority)

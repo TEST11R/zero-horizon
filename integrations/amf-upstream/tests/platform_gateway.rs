@@ -52,12 +52,12 @@ use zh_platform::{
 #[path = "../../../apps/arcum-terminal-v4/crates/arcum-zh-host/src/zhip.rs"]
 mod terminal_zhip;
 
-#[cfg(feature = "native-auth")]
-#[path = "support/native_auth_fixture.rs"]
-mod native_auth_fixture;
 #[cfg(feature = "external-auth")]
 #[path = "support/external_startup_fixture.rs"]
 mod external_startup_fixture;
+#[cfg(feature = "native-auth")]
+#[path = "support/native_auth_fixture.rs"]
+mod native_auth_fixture;
 
 const TENANT: &str = "tenant-a";
 const ROUTER: &str = "router-a";
@@ -271,15 +271,19 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         Some("1") => true,
         _ => panic!("invalid R2D2 fixture selector"),
     };
+    let external_metric = std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
+        .ok()
+        .as_deref()
+        == Some("1");
     #[allow(unused_mut)]
     let mut manifests = signed_manifests();
     #[cfg(not(feature = "r2d2-provider"))]
     assert!(
-        !r2d2_mode,
+        !r2d2_mode && !external_metric,
         "R2D2 fixture requires explicit provider feature"
     );
     #[cfg(feature = "r2d2-provider")]
-    if r2d2_mode {
+    if r2d2_mode || external_metric {
         let mut metric = manifests
             .iter()
             .find(|m| m.manifest.family == ConnectorFamily::AiProvider)
@@ -294,7 +298,11 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         metric.signature = SigningKey::from_bytes(&SIGNING)
             .sign(&metric.manifest.signing_bytes().unwrap())
             .to_bytes();
-        manifests = vec![metric];
+        if external_metric {
+            manifests.push(metric);
+        } else {
+            manifests = vec![metric];
+        }
     }
     let owner_mode = match std::env::var("AMF_PLATFORM_OWNER_TRUST").ok().as_deref() {
         None | Some("0") => false,
@@ -355,9 +363,18 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         }
     }
     #[cfg(feature = "external-auth")]
-    if std::env::var("AMF_PLATFORM_EXTERNAL_STARTUP").ok().as_deref() == Some("1") {
+    if std::env::var("AMF_PLATFORM_EXTERNAL_STARTUP")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
         assert!(owner_mode && !r2d2_mode);
-        external_startup_fixture::run(&root,&connection,&worker,owner.verifying_key().to_bytes());
+        external_startup_fixture::run(
+            &root,
+            &connection,
+            &worker,
+            owner.verifying_key().to_bytes(),
+        );
         return;
     }
     let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
@@ -1581,13 +1598,20 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     let snapshot = durable.get("runtime.snapshot").unwrap().unwrap();
     let state: Value = serde_json::from_slice(&snapshot.payload).unwrap();
     let owned = state["owned_amf"].as_array().unwrap();
-    assert_eq!(owned.len(), 2); // wrong session withheld, exact session result; replay did not add
+    // Exact metric effects now share the same durable nonce/custody ledger.
+    // Two authorized metric results and one revoked metric attempt precede
+    // the two CPU records; the crossed pair and disabled ingress reserve none.
+    #[cfg(feature = "r2d2-provider")]
+    let (metric_records, metric_withheld) = if composed { (3, 1) } else { (0, 0) };
+    #[cfg(not(feature = "r2d2-provider"))]
+    let (metric_records, metric_withheld) = (0, 0);
+    assert_eq!(owned.len(), 2 + metric_records);
     assert_eq!(
         owned
             .iter()
             .filter(|r| r["state"] == "OutcomeWithheld")
             .count(),
-        1
+        1 + metric_withheld
     );
     let expected = Sha256::digest(serde_json::to_string(&result).unwrap().as_bytes()).to_vec();
     assert_eq!(

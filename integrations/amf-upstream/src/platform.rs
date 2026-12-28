@@ -38,6 +38,8 @@ struct ExternalPlatformLogin {
     custody: Arc<mini_horizon_canonical_runtime::auth_login::LoginCustody>,
     config: mini_horizon_canonical_runtime::auth_login::LoginConfig,
     effect: Option<Arc<ExternalEffectPolicy>>,
+    #[cfg(feature = "r2d2-provider")]
+    metric: Option<Arc<zero_horizon_r2d2_metric::durable_destination::DurableMetricDestination>>,
 }
 
 #[cfg(feature = "external-auth")]
@@ -74,6 +76,11 @@ impl ExternalEffectPolicy {
         req: &GatewayRequest,
         pin: &OwnedCataloguePin,
         live: LiveIngress,
+        extra: impl FnOnce(
+            &mini_horizon_v2::amf_adapter::AmfCataloguePin,
+            &mini_horizon_v2::amf_adapter::CanonicalInvocationScope,
+            u64,
+        ) -> Option<()>,
     ) -> Option<()> {
         use mini_horizon_canonical_runtime::auth_session::CurrentAuthSessions;
         use mini_horizon_v2::amf_adapter::{
@@ -81,9 +88,10 @@ impl ExternalEffectPolicy {
         };
         let _guard = self.install(req.session_pin, live)?;
         let call: crate::Request = serde_json::from_value(req.params.clone()).ok()?;
-        if call.service != "ai.local-inference"
-            || call.operation != "ai.infer"
-            || call.digest != pin.digest
+        if !matches!(
+            (call.service.as_str(), call.operation.as_str()),
+            ("ai.local-inference", "ai.infer") | ("ai.distributed-intelligence", "metric.calc")
+        ) || call.digest != pin.digest
             || call.revision != pin.policy_revision
             || call.expires > req.expires
             || call.expires > pin.expires_at_unix
@@ -115,7 +123,8 @@ impl ExternalEffectPolicy {
             .ok()?
             .as_secs();
         self.authorize_effect(&catalogue, &scope, AmfEffect::Write, now)
-            .ok()
+            .ok()?;
+        extra(&catalogue, &scope, now)
     }
 }
 #[cfg(feature = "external-auth")]
@@ -203,6 +212,13 @@ pub struct ExternalLocalCpuBinding<'a> {
     pub manifest: &'a mini_horizon_v2::amf_adapter::connector::ConnectorManifest,
 }
 
+#[cfg(all(feature = "external-auth", feature = "r2d2-provider"))]
+pub struct ExternalDurableMetricBinding<'a> {
+    pub cpu: Option<ExternalLocalCpuBinding<'a>>,
+    pub authority: zero_horizon_r2d2_metric::durable_destination::NativeMetricAuthority,
+    pub manifest: &'a mini_horizon_v2::amf_adapter::connector::ConnectorManifest,
+}
+
 pub struct LocalCpuBinding<'a> {
     pub host: crate::local::Host,
     pub manifest: &'a mini_horizon_v2::amf_adapter::connector::ConnectorManifest,
@@ -264,6 +280,8 @@ impl PlatformTerminalGateway {
             custody,
             config,
             effect: None,
+            #[cfg(feature = "r2d2-provider")]
+            metric: None,
         });
         Ok(gateway)
     }
@@ -329,8 +347,164 @@ impl PlatformTerminalGateway {
             custody,
             config,
             effect: Some(effect),
+            #[cfg(feature = "r2d2-provider")]
+            metric: None,
         });
         Ok(gateway)
+    }
+
+    /// One normal external-auth Node, with an explicitly provisioned native
+    /// durable metric and an optional already qualified CPU provider.
+    #[cfg(all(feature = "external-auth", feature = "r2d2-provider"))]
+    pub fn with_external_durable_metric(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        config: mini_horizon_canonical_runtime::auth_login::LoginConfig,
+        trust_anchor_der: &[u8],
+        owner_public_key: [u8; 32],
+        binding: ExternalDurableMetricBinding<'_>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        use zero_horizon_r2d2_metric::durable_destination::DurableMetricDestination;
+        let ExternalDurableMetricBinding {
+            cpu,
+            authority,
+            manifest,
+        } = binding;
+        if config.tenant != tenant.as_str() || config.router != router {
+            return Err(CanonicalRuntimeError::InvalidIdentifier);
+        }
+        let login = mini_horizon_canonical_runtime::auth_login::LoginCustody::new_external(
+            config.clone(),
+            trust_anchor_der,
+        )
+        .ok_or(CanonicalRuntimeError::InvalidSnapshot)?;
+        let identity: Arc<dyn Identity> = Arc::new(
+            login
+                .external_identity()
+                .ok_or(CanonicalRuntimeError::InvalidSnapshot)?,
+        );
+        let guarded = IngressIdentity::new(identity);
+        let identity: Arc<dyn Identity> = guarded.clone();
+        let effect = Arc::new(ExternalEffectPolicy {
+            custody: login.clone(),
+            active: Mutex::new(None),
+        });
+        let metric = DurableMetricDestination::bind(
+            authority,
+            manifest,
+            tenant.as_str(),
+            &router,
+            effect.clone(),
+        )
+        .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
+        let local = cpu
+            .map(|b| {
+                let manifest = b.manifest;
+                let host = crate::local::Host {
+                    model: b.model,
+                    runtime: zero_workload::WorkloadRuntime::host_os(manifest.policy_revision),
+                    binding: zero_workload::WorkloadBinding {
+                        tenant: tenant.as_str().into(),
+                        app: "arcum.terminal.v4".into(),
+                        publisher: "arcum.official".into(),
+                        manifest_id: crate::local::LocalCpu::metadata_digest(),
+                        manifest_version: "1".into(),
+                        provider: "ai.local-llm".into(),
+                        capability: "ai.local-inference".into(),
+                        policy_generation: manifest.policy_revision,
+                        task_attempt: 1,
+                    },
+                    policy: effect.clone(),
+                };
+                Self::compose_cpu_local(
+                    &tenant,
+                    &router,
+                    identity.clone(),
+                    LocalCpuBinding { host, manifest },
+                )
+            })
+            .transpose()?;
+        let publisher = port.publisher_trust(owner_public_key)?;
+        let custody = port.connector_catalogue(publisher)?;
+        let destination = Arc::new(AiDestinations {
+            cpu: local.clone(),
+            metric: metric.clone(),
+        });
+        let node = Node::new_signed(
+            port,
+            tenant.as_str().to_owned(),
+            router,
+            Some(identity),
+            Some(destination),
+            custody,
+        );
+        let catalogue_readback = Arc::new(Mutex::new(None));
+        Ok(Self {
+            tenant,
+            external_login: Some(ExternalPlatformLogin {
+                custody: login,
+                config,
+                effect: Some(effect),
+                metric: Some(metric),
+            }),
+            hook: bound_upstream_with_readback(
+                node,
+                local.clone(),
+                Some(Arc::new(|phase, denial| {
+                    use mini_horizon_canonical_runtime::gateway::Denial;
+                    use mini_horizon_v2::amf_adapter::{
+                        AmfAdapterError, connector::ConnectorError,
+                    };
+                    let reason = match denial {
+                        Denial::Identity => "identity",
+                        Denial::Offline => "offline",
+                        Denial::Stale => "stale",
+                        Denial::Destination => "destination",
+                        Denial::Catalogue(CanonicalRuntimeError::StorageUnavailable) => {
+                            "catalogue-storage"
+                        }
+                        Denial::Catalogue(_) => "catalogue",
+                        Denial::Connector(ConnectorError::Adapter(
+                            AmfAdapterError::GuardDenied,
+                        )) => "connector-guard",
+                        Denial::Connector(ConnectorError::Adapter(
+                            AmfAdapterError::EffectDenied,
+                        )) => "connector-effect",
+                        Denial::Connector(ConnectorError::Adapter(
+                            AmfAdapterError::BackendUnavailable,
+                        )) => "connector-backend",
+                        Denial::Connector(ConnectorError::Adapter(
+                            AmfAdapterError::StaleCatalogue,
+                        )) => "connector-catalogue-stale",
+                        Denial::Connector(ConnectorError::CatalogueMismatch) => {
+                            "connector-catalogue-mismatch"
+                        }
+                        Denial::Connector(ConnectorError::UntrustedPublisher) => {
+                            "connector-untrusted-publisher"
+                        }
+                        Denial::Connector(ConnectorError::Stale) => "connector-stale",
+                        Denial::Connector(_) => "connector",
+                        Denial::Adapter(AmfAdapterError::GuardDenied) => "guard",
+                        Denial::Adapter(AmfAdapterError::EffectDenied) => "effect",
+                        Denial::Adapter(AmfAdapterError::BackendUnavailable) => "backend",
+                        Denial::Adapter(AmfAdapterError::StaleCatalogue) => "catalogue-stale",
+                        Denial::Adapter(_) => "adapter",
+                    };
+                    // Static categorical codes only. No request or principal.
+                    eprintln!("platform AMF refusal phase={phase} reason={reason}");
+                })),
+                Some(catalogue_readback.clone()),
+            ),
+            catalogue_readback,
+            local_readback: local.clone(),
+            serial: Mutex::new(()),
+            owned_identity: Some(guarded),
+            bound_ai: BoundAiProviders {
+                local_llm: local.is_some(),
+                r2d2: true,
+            },
+        })
     }
 
     /// Explicit local inference destination on the same platform-owned node.
@@ -438,7 +612,7 @@ impl PlatformTerminalGateway {
         let trust = port.publisher_trust(owner_public_key)?;
         let custody = port.connector_catalogue(trust)?;
         let destination = Arc::new(AiDestinations {
-            cpu: local.clone(),
+            cpu: Some(local.clone()),
             metric,
         });
         let node = Node::new_signed(
@@ -552,15 +726,17 @@ impl PlatformTerminalGateway {
 
 #[cfg(feature = "r2d2-provider")]
 struct AiDestinations {
-    cpu: Arc<crate::local::Local>,
-    metric: Arc<zero_horizon_r2d2_metric::MetricDestination>,
+    cpu: Option<Arc<crate::local::Local>>,
+    metric: Arc<dyn Destination>,
 }
 
 #[cfg(feature = "r2d2-provider")]
 impl AiDestinations {
     fn select(&self, service: &str, operation: &str) -> Option<&dyn Destination> {
         match (service, operation) {
-            ("ai.local-inference", "ai.infer") => Some(self.cpu.as_ref()),
+            ("ai.local-inference", "ai.infer") => {
+                self.cpu.as_deref().map(|cpu| cpu as &dyn Destination)
+            }
             (zero_horizon_r2d2_metric::SERVICE, zero_horizon_r2d2_metric::OPERATION) => {
                 Some(self.metric.as_ref())
             }
@@ -670,9 +846,17 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
                 .is_some_and(|(at, until)| at <= now && now < until);
             c["within_observed_expiry"] = serde_json::json!(within);
         }
+        #[cfg(all(feature = "external-auth", feature = "r2d2-provider"))]
+        let durable_metric = self
+            .external_login
+            .as_ref()
+            .is_some_and(|login| login.metric.is_some());
+        #[cfg(not(all(feature = "external-auth", feature = "r2d2-provider")))]
+        let durable_metric = false;
         let r2d2=self.bound_ai.r2d2.then(||serde_json::json!({"mode":"embedded",
-            "source_commit":"b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e",
+            "source_commit":"113f1c768c17ecd84aadf4577cbee3c2881f899e",
             "service":"ai.distributed-intelligence","operation":"metric.calc",
+            "durable_governance":durable_metric,
             "governance":"independent_grant_and_amf_guard_required","qualification":"deterministic_metric_only"}));
         Some(serde_json::json!({"catalogue":catalogue,
             "local_llm":self.local_readback.as_ref().map(|p|p.owner_diagnostics()),
@@ -696,12 +880,12 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
                 .params
                 .get("service")
                 .and_then(serde_json::Value::as_str)
-                == Some("ai.local-inference")
+                .is_some_and(|s| matches!(s, "ai.local-inference" | "ai.distributed-intelligence"))
                 || req
                     .params
                     .get("operation")
                     .and_then(serde_json::Value::as_str)
-                    == Some("ai.infer"))
+                    .is_some_and(|s| matches!(s, "ai.infer" | "metric.calc")))
         {
             return None; // use only platform-owned inference receipt flow
         }
@@ -791,7 +975,29 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
             // Current identity/catalogue/publisher is necessary but not
             // sufficient: the independent destination grant must also
             // still be authorized at the actual output disclosure.
-            return policy.release(req, pin, live.clone()).is_some() && live();
+            return policy
+                .release(req, pin, live.clone(), |catalogue, scope, at| {
+                    if scope.service == "ai.distributed-intelligence" {
+                        #[cfg(feature = "r2d2-provider")]
+                        {
+                            return self
+                                .external_login
+                                .as_ref()?
+                                .metric
+                                .as_ref()?
+                                .revalidate_result(catalogue, scope, at)
+                                .ok();
+                        }
+                        #[cfg(not(feature = "r2d2-provider"))]
+                        {
+                            let _ = (catalogue, at);
+                            return None;
+                        }
+                    }
+                    Some(())
+                })
+                .is_some()
+                && live();
         }
         true
     }

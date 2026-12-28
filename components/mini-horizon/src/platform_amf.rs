@@ -186,16 +186,22 @@ impl GatewayRequest {
         if self.method != "amf/call" {
             return Ok(None);
         }
-        if self.params.get("service").and_then(Value::as_str) != Some("ai.local-inference")
-            && self.params.get("operation").and_then(Value::as_str) != Some("ai.infer")
-        {
+        let service = self.params.get("service").and_then(Value::as_str);
+        let operation = self.params.get("operation").and_then(Value::as_str);
+        let cpu = service == Some("ai.local-inference") || operation == Some("ai.infer");
+        let metric =
+            service == Some("ai.distributed-intelligence") || operation == Some("metric.calc");
+        if !cpu && !metric {
             return Ok(None);
         }
         let call: InferenceCall = serde_json::from_value(self.params.clone()).map_err(|_| ())?;
-        if call.service != "ai.local-inference"
-            || call.operation != "ai.infer"
-            || call.payload.is_empty()
-            || call.payload.len() > 4096
+        let max = match (call.service.as_str(), call.operation.as_str()) {
+            ("ai.local-inference", "ai.infer") => 4096,
+            ("ai.distributed-intelligence", "metric.calc") => 1024,
+            _ => return Err(()),
+        };
+        if call.payload.is_empty()
+            || call.payload.len() > max
             || call.revision == 0
             || call.digest.len() != 64
             || !call
@@ -403,4 +409,78 @@ pub(crate) fn now_unix() -> Option<u64> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+#[cfg(test)]
+mod owned_ai_tests {
+    use super::*;
+    use crate::contracts::{ClientId, PublisherId, TenantId};
+    use std::num::NonZeroU64;
+
+    #[test]
+    fn exact_metric_ownership_rejects_crossed_pair_and_retains_shared_nonce_fence() {
+        let app = VerifiedApp {
+            tenant: TenantId::new("tenant-a").unwrap(),
+            client: ClientId::new("arcum.terminal.v4").unwrap(),
+            publisher: PublisherId::new("arcum.official").unwrap(),
+        };
+        let request = |service: &str, operation: &str, payload: Vec<u8>, session: [u8; 32]| {
+            GatewayRequest {
+                session_pin: session,
+                ship: "ship-a".into(),
+                pilot: "pilot-a".into(),
+                expires: 200,
+                method: "amf/call".into(),
+                params: serde_json::json!({"service":service,"operation":operation,"payload":payload,"revision":7,"digest":"a".repeat(64),"expires":150,"nonce":([1u8;16])}),
+            }
+        };
+        let ingress = [NonZeroU64::new(1).unwrap(); 4];
+        let owned = |r: GatewayRequest| r.owned_inference([4; 32], 100, ingress, &app);
+        let metric = owned(request(
+            "ai.distributed-intelligence",
+            "metric.calc",
+            b"{\"samples\":[1]}".to_vec(),
+            [2; 32],
+        ))
+        .unwrap()
+        .unwrap();
+        let cpu = owned(request(
+            "ai.local-inference",
+            "ai.infer",
+            b"synthetic".to_vec(),
+            [2; 32],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(metric.key, cpu.key);
+        assert_ne!(metric.request_digest, cpu.request_digest);
+        assert!(
+            owned(request(
+                "ai.distributed-intelligence",
+                "ai.infer",
+                vec![1],
+                [2; 32]
+            ))
+            .is_err()
+        );
+        assert!(owned(request("inventory", "metric.calc", vec![1], [2; 32])).is_err());
+        assert!(
+            owned(request(
+                "ai.distributed-intelligence",
+                "metric.calc",
+                vec![1; 1025],
+                [2; 32]
+            ))
+            .is_err()
+        );
+        let different = owned(request(
+            "ai.distributed-intelligence",
+            "metric.calc",
+            vec![1],
+            [3; 32],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_ne!(metric.key, different.key);
+    }
 }

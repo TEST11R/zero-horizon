@@ -17,6 +17,18 @@ const CLIENT: &str = "terminal-client";
 const CALLBACK: &str = "https://terminal-lab.invalid/callback";
 const ACCESS: &str = "synthetic-external-platform-access";
 const CODE: &str = "synthetic-external-platform-code";
+fn session_ttl() -> u64 {
+    if std::env::var("AMF_PLATFORM_EXTERNAL_CPU").ok().as_deref() == Some("1")
+        && std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
+            .ok()
+            .as_deref()
+            == Some("1")
+    {
+        180
+    } else {
+        120
+    }
+}
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -156,13 +168,13 @@ fn fixture() -> TlsFixture {
                         serde_json::to_vec(&json!({"alg":"EdDSA","typ":"JWT","kid":"current"}))
                             .unwrap(),
                     );
-                    let claims=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"iss":server_issuer,"aud":CLIENT,"sub":"prn-external-fixture","nonce":nonce,"iat":at,"exp":at+120})).unwrap());
+                    let claims=URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"iss":server_issuer,"aud":CLIENT,"sub":"prn-external-fixture","nonce":nonce,"iat":at,"exp":at+session_ttl()})).unwrap());
                     let input = format!("{head}.{claims}");
                     let jwt = format!(
                         "{input}.{}",
                         URL_SAFE_NO_PAD.encode(signer.sign(input.as_bytes()).to_bytes())
                     );
-                    json!({"access_token":ACCESS,"refresh_token":null,"expires_in":120,"token_type":"Bearer","scopes":["openid"],"principal_id":"prn-external-fixture","switch":"green","id_token":jwt,"resources":[AUD]})
+                    json!({"access_token":ACCESS,"refresh_token":null,"expires_in":session_ttl(),"token_type":"Bearer","scopes":["openid"],"principal_id":"prn-external-fixture","switch":"green","id_token":jwt,"resources":[AUD]})
                 }
                 "GET /.well-known/jwks.json HTTP/1.1" => {
                     assert!(issued && !bearer && !resource);
@@ -183,12 +195,14 @@ fn fixture() -> TlsFixture {
                         assert_eq!(action, "amf.destination.write");
                         counted_effect.fetch_add(1, Ordering::SeqCst);
                         let policy = effect_policy.lock().unwrap();
-                        !revoked
+                        let decision = !revoked
                             && policy
                                 .as_ref()
-                                .is_some_and(|(expected, allow)| expected == res && *allow)
+                                .is_some_and(|(expected, allow)| expected == res && *allow);
+                        eprintln!("synthetic destination authority allowed={decision}");
+                        decision
                     };
-                    json!({"decision":{"id":"current","effect":if allowed{"allow"}else{"deny"},"reason":"fixture","policy_version":"p1","action":action,"resource":res,"tenant":TENANT,"obligations":[],"cache_ms":0},"expires_at_unix":now()+120})
+                    json!({"decision":{"id":"current","effect":if allowed{"allow"}else{"deny"},"reason":"fixture","policy_version":"p1","action":action,"resource":res,"tenant":TENANT,"obligations":[],"cache_ms":0},"expires_at_unix":now()+session_ttl()})
                 }
                 "POST /v1/oauth/logout HTTP/1.1" => {
                     assert!(issued && !revoked && bearer && resource);
@@ -255,6 +269,40 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
             "model":PathBuf::from(std::env::var("LLM_LAB_MODEL").unwrap()).canonicalize().unwrap()
         });
     }
+    let metric_mode = std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
+        .ok()
+        .as_deref()
+        == Some("1");
+    #[cfg(feature = "r2d2-provider")]
+    if metric_mode {
+        let key = [37; 32];
+        let key_file = trusted.join("r2d2.key");
+        private(&key_file, &key);
+        let mut g = r2d2_core::GovernanceAuthority::new(&key);
+        g.register_identity("alpha");
+        g.register_identity("omega");
+        let grant = g
+            .issue_grant(
+                "omega",
+                &[r2d2_core::WorkerCapability::new("metric.calc")],
+                now(),
+                120,
+            )
+            .unwrap();
+        let state = r2d2_bridge::durable_metric::initial_metric_state(&key, &g, now()).unwrap();
+        let mut native = zero_horizon_r2d2_metric::native_store::NativeMetricStore::open(
+            connection,
+            "r2d2-governance",
+        )
+        .unwrap();
+        native.provision(&state).unwrap();
+        provisioning["r2d2"] = json!({
+            "connection_file":connection.canonicalize().unwrap(),"table":"r2d2-governance",
+            "governance_key_file":key_file,"grant_id":grant.id,"ship":"ship-a","pilot":"pilot-a"
+        });
+    }
+    #[cfg(not(feature = "r2d2-provider"))]
+    assert!(!metric_mode);
     private(&config, &serde_json::to_vec(&provisioning).unwrap());
     let data = root.join("external-platform");
     let mut runtime =
@@ -371,7 +419,7 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     let start = owner(
         &socket,
         "local_amf_login_begin",
-        json!({"browser":browser,"expected_revision":1,"ship":"ship-a","pilot":"pilot-a","expires":now()+120}),
+        json!({"browser":browser,"expected_revision":1,"ship":"ship-a","pilot":"pilot-a","expires":now()+session_ttl()}),
     );
     assert!(start.ok, "owner login begin refused");
     let start: platform_amf::OwnerLoginStart = serde_json::from_str(&start.body).unwrap();
@@ -394,7 +442,10 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     )
     .expect("signed current catalogue");
     assert_eq!(response["anp_ready"], false);
-    assert_eq!(response["services"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        response["services"].as_array().unwrap().len(),
+        if metric_mode { 4 } else { 3 }
+    );
     assert!(fixture.calls.load(Ordering::SeqCst) >= 2);
     // A real native Guard grant cannot substitute for missing independent
     // destination authority in catalogue-only configured startup.
@@ -457,6 +508,10 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         .is_ok()
     );
     assert!(gateway_call(&socket, &[25; 32], "amf/status", json!({}), now() + 30).is_err());
+    #[cfg(feature = "r2d2-provider")]
+    if metric_mode {
+        external_metric(&socket, &data, connection, &session, &fixture);
+    }
     if cpu_mode {
         external_cpu(&socket, &data, connection, &session, &fixture);
     }
@@ -493,13 +548,30 @@ fn external_cpu(
     let control = owner(socket, "local_amf_status", json!({}));
     let control: Value = serde_json::from_str(&control.body).unwrap();
     assert_eq!(control["local-llm"]["effective"], true);
-    assert_eq!(control["r2d2"]["bound"], false);
+    assert_eq!(
+        control["r2d2"]["bound"],
+        std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
+            .ok()
+            .as_deref()
+            == Some("1")
+    );
     let revision = status["revision"].as_u64().unwrap();
     let expires = status["expires"]
         .as_u64()
         .unwrap()
         .min(session.expires)
-        .min(now() + 45)
+        .min(
+            now()
+                + if std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
+                    .ok()
+                    .as_deref()
+                    == Some("1")
+                {
+                    55
+                } else {
+                    45
+                },
+        )
         - 1;
     let pin = AmfCataloguePin {
         tenant: TENANT.into(),
@@ -549,6 +621,14 @@ fn external_cpu(
     assert!(matches!(mode.as_str(), "allowed" | "denied" | "revoked"));
     let (attempt, resource) = request([85; 16]);
     *fixture.effect.lock().unwrap() = Some((resource.clone(), mode != "denied"));
+    let effect_before = fixture.effect_calls.load(Ordering::SeqCst);
+    let submit_at = now();
+    println!(
+        "CPU synthetic submission window seconds={} prior destination decisions={}",
+        expires.saturating_sub(submit_at),
+        effect_before
+    );
+
     let poll = |req: Value| {
         let deadline = Instant::now() + Duration::from_secs(45);
         loop {
@@ -585,7 +665,33 @@ fn external_cpu(
             println!("EXTERNAL-LOCAL-CPU-DENIED-PASS independent destination policy denied");
         }
         "allowed" => {
-            let result = poll(attempt.clone()).unwrap();
+            let result = poll(attempt.clone()).unwrap_or_else(|error| {
+                eprintln!("CPU result refused: {:?}; membership decisions={}, destination decisions={}, remaining session seconds={}",
+                    error, fixture.calls.load(Ordering::SeqCst),fixture.effect_calls.load(Ordering::SeqCst),session.expires.saturating_sub(now()));
+                if let Ok(Some(snapshot))=FileDurableStore::open(data.join("durable")).and_then(|store|store.get("runtime.snapshot")) {
+                    let state:Value=serde_json::from_slice(&snapshot.payload).unwrap();
+                    if let Some(records)=state["owned_amf"].as_array(){
+                        let pending=records.iter().filter(|r|r["state"]=="Pending").count();
+                        let complete=records.iter().filter(|r|r["state"].get("ResultDigest").is_some()).count();
+                        let withheld=records.iter().filter(|r|r["state"]=="OutcomeWithheld").count();
+                        eprintln!("owned receipt counts: pending={pending} digests={complete} withheld={withheld}");
+                    }
+                }
+                panic!("CPU result refused");
+            });
+            if result["state"] != "complete" {
+                eprintln!(
+                    "CPU withheld: elapsed={} remaining invocation={} remaining session={} destination decisions since submit={} membership decisions={}",
+                    now().saturating_sub(submit_at),
+                    expires.saturating_sub(now()),
+                    session.expires.saturating_sub(now()),
+                    fixture
+                        .effect_calls
+                        .load(Ordering::SeqCst)
+                        .saturating_sub(effect_before),
+                    fixture.calls.load(Ordering::SeqCst)
+                );
+            }
             assert_eq!(result["state"], "complete");
             let bytes: Vec<u8> =
                 serde_json::from_value(result["result"]["payload"].clone()).unwrap();
@@ -656,6 +762,198 @@ fn external_cpu(
             );
             println!(
                 "EXTERNAL-LOCAL-CPU-REVOKE-PASS actual digest persisted; independent destination revoked before disclosure; membership still current"
+            );
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(feature = "r2d2-provider")]
+fn external_metric(
+    socket: &Path,
+    data: &Path,
+    connection: &Path,
+    session: &platform_amf::OwnerLoginSession,
+    fixture: &TlsFixture,
+) {
+    use mini_horizon_canonical_runtime::external_destination::destination_policy_resource;
+    use mini_horizon_v2::amf_adapter::{AmfCataloguePin, AmfEffect, CanonicalInvocationScope};
+    use r2d2_bridge::durable_metric::{MetricStore, revoke_metric_grant};
+    use zh_platform::durable::{DurableStore, FileDurableStore};
+    let mut native = zero_horizon_r2d2_metric::native_store::NativeMetricStore::open(
+        connection,
+        "r2d2-governance",
+    )
+    .unwrap();
+    let before = native.current().unwrap();
+    assert_eq!(before.version, 1);
+    let status = gateway_call(
+        socket,
+        &session.pin,
+        "amf/status",
+        json!({}),
+        session.expires,
+    )
+    .unwrap();
+    let control = owner(socket, "local_amf_status", json!({}));
+    let control: Value = serde_json::from_str(&control.body).unwrap();
+    assert_eq!(control["r2d2"]["effective"], true);
+    let revision = status["revision"].as_u64().unwrap();
+    let expires = status["expires"]
+        .as_u64()
+        .unwrap()
+        .min(session.expires)
+        .min(now() + 45)
+        - 1;
+    let pin = AmfCataloguePin {
+        tenant: TENANT.into(),
+        app_router: ROUTER.into(),
+        generation: revision,
+        policy_revision: revision,
+        digest: status["digest"].as_str().unwrap().into(),
+        expires_at_unix: status["expires"].as_u64().unwrap(),
+    };
+    let payload = json!({"samples":[-3,9,6]}).to_string().into_bytes();
+    let store: Arc<dyn KvStore> =
+        Arc::new(SsdbKvStore::open_table(connection, "amf-platform-lab").unwrap());
+    let guard = LaboratoryGuard::from_store(store);
+    let scope = CanonicalInvocationScope {
+        tenant: TENANT.into(),
+        caller: current().caller().unwrap(),
+        service: zero_horizon_r2d2_metric::SERVICE.into(),
+        operation: zero_horizon_r2d2_metric::OPERATION.into(),
+        argument_digest: amf_contracts::sha256_digest(&payload),
+        expires_at_unix: expires,
+        nonce: [88; 16],
+        policy_revision: revision,
+    };
+    let resource = destination_policy_resource(&pin, &scope, AmfEffect::Write)
+        .unwrap()
+        .resource;
+    guard
+        .insert(&mh_amf::grant_for(InvocationScope {
+            tenant: id(TENANT),
+            caller: id(&scope.caller),
+            service: id(&scope.service),
+            operation: Identifier::parse_operation(&scope.operation).unwrap(),
+            argument_digest: scope.argument_digest.clone(),
+            expires_at_unix: expires,
+            nonce: scope.nonce,
+            policy_revision: revision,
+        }))
+        .unwrap();
+    let attempt = json!({"service":scope.service,"operation":scope.operation,"payload":payload,"revision":revision,
+        "digest":pin.digest,"nonce":scope.nonce,"expires":expires});
+    let mode =
+        std::env::var("AMF_PLATFORM_EXTERNAL_METRIC_CASE").unwrap_or_else(|_| "allowed".into());
+    assert!(matches!(mode.as_str(), "allowed" | "denied" | "revoked"));
+    *fixture.effect.lock().unwrap() = Some((resource, mode != "denied"));
+    assert_eq!(
+        gateway_call(
+            socket,
+            &session.pin,
+            "amf/submit",
+            attempt.clone(),
+            session.expires
+        )
+        .unwrap()["state"],
+        "pending"
+    );
+    if mode == "revoked" {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "actual durable metric result not persisted"
+            );
+            if let Ok(Some(snapshot)) = FileDurableStore::open(data.join("durable"))
+                .and_then(|store| store.get("runtime.snapshot"))
+            {
+                let state: Value = serde_json::from_slice(&snapshot.payload).unwrap();
+                if let Some(records) = state["owned_amf"].as_array() {
+                    assert!(!records.iter().any(|r| r["state"] == "OutcomeWithheld"));
+                    if records
+                        .iter()
+                        .any(|r| r["state"].get("ResultDigest").is_some())
+                    {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(native.current().unwrap().version, 3);
+        revoke_metric_grant(&mut native, &[37; 32], now(), "grant-0001").unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let result = loop {
+        assert!(Instant::now() < deadline, "owned R2D2 result deadline");
+        match gateway_call(
+            socket,
+            &session.pin,
+            "amf/result",
+            attempt.clone(),
+            session.expires,
+        ) {
+            Ok(v) if v["state"] == "pending" => std::thread::sleep(Duration::from_millis(100)),
+            other => break other,
+        }
+    };
+    match mode.as_str() {
+        "allowed" => {
+            let result = result.unwrap();
+            assert_eq!(result["state"], "complete");
+            let bytes: Vec<u8> =
+                serde_json::from_value(result["result"]["payload"].clone()).unwrap();
+            let answer = zero_horizon_r2d2_metric::check_answer(
+                &payload,
+                &bytes,
+                &scope.caller,
+                scope.nonce,
+                expires,
+                &pin,
+            )
+            .unwrap();
+            assert_eq!(answer.mean, 4);
+            assert_eq!(native.current().unwrap().version, 3);
+            assert!(
+                gateway_call(socket, &session.pin, "amf/submit", attempt, session.expires).is_err()
+            );
+            println!(
+                "EXTERNAL-DURABLE-R2D2-ALLOW-PASS actual native mean4, version3, exact result and replay refusal"
+            );
+        }
+        "denied" => {
+            let result = result.unwrap();
+            assert_eq!(result["state"], "outcome_withheld");
+            assert!(result.get("result").is_none());
+            assert_eq!(native.current().unwrap(), before);
+            println!(
+                "EXTERNAL-DURABLE-R2D2-DENIED-PASS external policy refused; no native metric reservation"
+            );
+        }
+        "revoked" => {
+            match result {
+                Err(terminal_zhip::GatewayFailure::Denied) => {}
+                Ok(v) => {
+                    assert_ne!(v["state"], "complete");
+                    assert!(v.get("result").is_none());
+                }
+                Err(e) => panic!("unexpected R2D2 result refusal: {e:?}"),
+            }
+            assert_eq!(native.current().unwrap().version, 4);
+            assert!(
+                gateway_call(
+                    socket,
+                    &session.pin,
+                    "amf/status",
+                    json!({}),
+                    session.expires
+                )
+                .is_ok()
+            );
+            println!(
+                "EXTERNAL-DURABLE-R2D2-REVOKE-PASS was computed, native grant revoked before disclosure, membership still current"
             );
         }
         _ => unreachable!(),

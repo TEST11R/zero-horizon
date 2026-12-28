@@ -22,6 +22,10 @@ printf '%s\n' R2D2_DURABLE_V1 > "$root/fixture-marker"
 timeout 180 cargo test --offline --locked --release --test native_store --no-run
 timeout 30 "$cli" init "$db" >/dev/null
 connection=$(timeout 30 "$cli" enroll "$db" r2d2lab private wake_maximum=512 records=64 first_row=1 last_row=18446744073709551615)
+# Explicit bounded byte budget for this disposable dedicated metric table.
+# A full 8192-byte record plus native request/response framing is larger
+# than the older fixture's implicit default; never modify an existing rack.
+timeout 30 "$cli" policy "$db" r2d2lab request_bytes=16384 output_bytes=16384 >/dev/null
 timeout 30 "$cli" table "$db" r2d2lab create r2d2-governance "!text" bytes >/dev/null
 case "$(realpath "$connection")" in "$db"/*) ;; *) exit 1;; esac
 for phase in prepare resume revoked; do

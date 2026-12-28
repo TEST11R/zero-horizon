@@ -438,7 +438,7 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 [[package]]
 name = "r2d2-alpha"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
+source = "git+https://github.com/TEST11R/r2d2?rev=113f1c768c17ecd84aadf4577cbee3c2881f899e#113f1c768c17ecd84aadf4577cbee3c2881f899e"
 dependencies = [
  "r2d2-core",
 ]
@@ -446,7 +446,7 @@ dependencies = [
 [[package]]
 name = "r2d2-bridge"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
+source = "git+https://github.com/TEST11R/r2d2?rev=113f1c768c17ecd84aadf4577cbee3c2881f899e#113f1c768c17ecd84aadf4577cbee3c2881f899e"
 dependencies = [
  "r2d2-alpha",
  "r2d2-core",
@@ -457,12 +457,12 @@ dependencies = [
 [[package]]
 name = "r2d2-core"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
+source = "git+https://github.com/TEST11R/r2d2?rev=113f1c768c17ecd84aadf4577cbee3c2881f899e#113f1c768c17ecd84aadf4577cbee3c2881f899e"
 
 [[package]]
 name = "r2d2-fabric"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
+source = "git+https://github.com/TEST11R/r2d2?rev=113f1c768c17ecd84aadf4577cbee3c2881f899e#113f1c768c17ecd84aadf4577cbee3c2881f899e"
 dependencies = [
  "r2d2-alpha",
  "r2d2-core",
@@ -471,7 +471,7 @@ dependencies = [
 [[package]]
 name = "r2d2-omega"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
+source = "git+https://github.com/TEST11R/r2d2?rev=113f1c768c17ecd84aadf4577cbee3c2881f899e#113f1c768c17ecd84aadf4577cbee3c2881f899e"
 dependencies = [
  "r2d2-core",
 ]

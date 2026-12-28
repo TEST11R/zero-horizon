@@ -3216,7 +3216,8 @@ function renderNativeControls(status){
   "Target: Local Zero Workload","Artifact metadata: "+l.artifact_metadata_digest);
  else details.push("Local LLM: not bound / installation unverified");
  if(r)details.push("R2D2: "+r.mode+" · deterministic metric only","Source: "+r.source_commit,
-  "Service: "+r.service+" / "+r.operation,"Governance: independent grant + AMF Guard required");
+  "Service: "+r.service+" / "+r.operation,"Governance: independent grant + AMF Guard required",
+  "Authority persistence: "+(r.durable_governance===true?"native SSDB bound; current grant required":"not verified as durable"));
  else details.push("R2D2: not wired in current backend");
  ai.textContent=details.join("\n");
 }
@@ -3475,7 +3476,9 @@ def validate_native_diagnostics(value):
             or l["loaded_on_demand"] is not True or l["effect_authority"] != "independent_canonical_guard_required"):
         raise ValueError("Unverified local model diagnostic")
     r = value["r2d2"]
-    if r is not None and (type(r) is not dict or set(r) != {"mode","source_commit","service","operation","governance","qualification"}
+    metric_fields = {"mode","source_commit","service","operation","governance","qualification"}
+    if r is not None and (type(r) is not dict or set(r) not in (metric_fields, metric_fields | {"durable_governance"})
+            or type(r.get("durable_governance", False)) is not bool
             or r["mode"] != "embedded" or type(r["source_commit"]) is not str
             or not re.fullmatch(r"[a-f0-9]{40}",r["source_commit"])
             or r["service"] != "ai.distributed-intelligence" or r["operation"] != "metric.calc"

@@ -2,10 +2,10 @@
 //! No private Git dependencies enter the default Terminal build.
 use mini_horizon_canonical_runtime::gateway::{ClientCall, Denial, Node, Session};
 pub mod local;
-#[cfg(feature = "external-auth")]
-pub mod startup;
 #[cfg(feature = "platform-gateway")]
 pub mod platform;
+#[cfg(feature = "external-auth")]
+pub mod startup;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -274,11 +274,18 @@ fn bound_upstream_with_readback(
                 }
                 let check: Check = serde_json::from_value(params).ok()?;
                 let req = check.call;
-                if local.is_none()
-                    || req.service != "ai.local-inference"
-                    || req.operation != "ai.infer"
+                let cpu = local.is_some()
+                    && req.service == "ai.local-inference"
+                    && req.operation == "ai.infer"
+                    && InferRequest::decode(&req.payload).is_some();
+                #[cfg(feature = "r2d2-provider")]
+                let metric = req.service == zero_horizon_r2d2_metric::SERVICE
+                    && req.operation == zero_horizon_r2d2_metric::OPERATION
+                    && zero_horizon_r2d2_metric::durable_destination::valid_payload(&req.payload);
+                #[cfg(not(feature = "r2d2-provider"))]
+                let metric = false;
+                if (!cpu && !metric)
                     || req.expires > expires
-                    || InferRequest::decode(&req.payload).is_none()
                     || check.pin.policy_revision != req.revision
                     || check.pin.digest != req.digest
                     || req.expires > check.pin.expires_at_unix
@@ -305,12 +312,21 @@ fn bound_upstream_with_readback(
             }
             "amf/call" | "amf/owned-infer" => {
                 let req: Request = serde_json::from_value(params).ok()?;
-                if method == "amf/owned-infer"
-                    && (local.is_none()
-                        || req.service != "ai.local-inference"
-                        || req.operation != "ai.infer")
-                {
-                    return None;
+                if method == "amf/owned-infer" {
+                    let cpu = local.is_some()
+                        && req.service == "ai.local-inference"
+                        && req.operation == "ai.infer";
+                    #[cfg(feature = "r2d2-provider")]
+                    let metric = req.service == zero_horizon_r2d2_metric::SERVICE
+                        && req.operation == zero_horizon_r2d2_metric::OPERATION
+                        && zero_horizon_r2d2_metric::durable_destination::valid_payload(
+                            &req.payload,
+                        );
+                    #[cfg(not(feature = "r2d2-provider"))]
+                    let metric = false;
+                    if !cpu && !metric {
+                        return None;
+                    }
                 }
                 if req.expires > expires {
                     return None;
@@ -453,16 +469,18 @@ fn bound_upstream_with_readback(
                         req.expires,
                         &used_pin,
                     )?;
-                    report(
-                        node.revalidate_effect_result(
-                            &session,
-                            &used_pin,
-                            &req.service,
-                            req.expires,
-                        ),
-                        "r2d2-post-effect",
-                        &observer,
-                    )?;
+                    if method != "amf/owned-infer" {
+                        report(
+                            node.revalidate_effect_result(
+                                &session,
+                                &used_pin,
+                                &req.service,
+                                req.expires,
+                            ),
+                            "r2d2-post-effect",
+                            &observer,
+                        )?;
+                    }
                 }
                 if method == "amf/owned-infer" {
                     Some(json!({"payload":result,"owned_pin":{

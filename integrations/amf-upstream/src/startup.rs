@@ -33,6 +33,18 @@ struct Config {
     auth: AuthConfig,
     #[serde(default)]
     local_cpu: Option<LocalCpuConfig>,
+    #[serde(default)]
+    r2d2: Option<R2d2Config>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct R2d2Config {
+    connection_file: PathBuf,
+    table: String,
+    governance_key_file: PathBuf,
+    grant_id: String,
+    ship: String,
+    pilot: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +210,8 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
         .connector_catalogue(trust)
         .map_err(|_| "connector custody unavailable")?;
     let mut cpu_manifest = None;
+    #[cfg(feature = "r2d2-provider")]
+    let mut metric_manifest = None;
     for service in adapter
         .discover(&config.tenant, &config.router, now)
         .map_err(|_| "canonical AMF catalogue rejected")?
@@ -209,7 +223,11 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
             .verify_connector_metadata(&signed, custody.as_ref(), now)
             .map_err(|_| "current connector signature or publisher authority refused")?;
         if service.service_id == "ai.local-inference" {
-            cpu_manifest = Some(signed.manifest);
+            cpu_manifest = Some(signed.manifest.clone());
+        }
+        #[cfg(feature = "r2d2-provider")]
+        if service.service_id == zero_horizon_r2d2_metric::SERVICE {
+            metric_manifest = Some(signed.manifest);
         }
     }
     let login = LoginConfig {
@@ -220,7 +238,7 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
         tenant: config.tenant,
         router: config.router.clone(),
     };
-    let gateway = if let Some(cpu) = config.local_cpu {
+    let cpu = if let Some(cpu) = config.local_cpu {
         let manifest = cpu_manifest
             .as_ref()
             .ok_or("signed local CPU connector unavailable")?;
@@ -244,6 +262,83 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
                 .to_owned(),
         )
         .map_err(|_| "pinned local CPU artifact qualification refused")?;
+        Some(crate::platform::ExternalLocalCpuBinding { model, manifest })
+    } else {
+        None
+    };
+    #[cfg(feature = "r2d2-provider")]
+    if let Some(metric) = config.r2d2 {
+        use zero_horizon_r2d2_metric::{
+            durable_destination::NativeMetricAuthority, native_store::NativeMetricStore,
+        };
+        let manifest = metric_manifest
+            .as_ref()
+            .ok_or("signed R2D2 connector unavailable")?;
+        if metric.table == config.table
+            || metric.table.is_empty()
+            || metric.table.len() > 64
+            || !metric
+                .table
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+            || metric.grant_id.is_empty()
+            || metric.grant_id.len() > 128
+        {
+            return Err("invalid independent R2D2 governance provisioning");
+        }
+        let descriptor = PrivateFile::open(&metric.connection_file, MAX_CONNECTION)?;
+        let key = PrivateFile::open(&metric.governance_key_file, 128)?.read(128)?;
+        if key.len() < 32 {
+            return Err("invalid R2D2 governance key");
+        }
+        let store = NativeMetricStore::open(&metric.connection_file, &metric.table)
+            .map_err(|_| "independent R2D2 native store unavailable")?;
+        if !descriptor.unchanged() {
+            return Err("R2D2 descriptor changed");
+        }
+        let caller = mini_horizon_canonical_runtime::gateway::Principal {
+            tenant: tenant.as_str().to_owned(),
+            router: config.router.clone(),
+            ship: metric.ship,
+            pilot: metric.pilot,
+            expires: expiry,
+        }
+        .caller()
+        .map_err(|_| "invalid R2D2 owner scope")?;
+        let gateway = PlatformTerminalGateway::with_external_durable_metric(
+            port,
+            tenant,
+            config.router,
+            login,
+            &anchor,
+            owner,
+            crate::platform::ExternalDurableMetricBinding {
+                cpu,
+                authority: NativeMetricAuthority {
+                    store,
+                    governance_key: key,
+                    grant_id: metric.grant_id,
+                    caller,
+                },
+                manifest,
+            },
+        )
+        .map_err(|_| "trusted R2D2 platform composition refused")?;
+        return Ok(Arc::new(gateway));
+    }
+    #[cfg(not(feature = "r2d2-provider"))]
+    if let Some(metric) = config.r2d2 {
+        let _ = (
+            metric.connection_file,
+            metric.table,
+            metric.governance_key_file,
+            metric.grant_id,
+            metric.ship,
+            metric.pilot,
+        );
+        return Err("R2D2 provider not compiled");
+    }
+    let gateway = if let Some(cpu) = cpu {
         PlatformTerminalGateway::with_external_local_cpu(
             port,
             tenant,
@@ -251,7 +346,7 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
             login,
             &anchor,
             owner,
-            crate::platform::ExternalLocalCpuBinding { model, manifest },
+            cpu,
         )
     } else {
         PlatformTerminalGateway::with_external_login(

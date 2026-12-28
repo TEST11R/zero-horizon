@@ -49,6 +49,12 @@ case "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" in
        features="$features,external-auth" ;;
     *) echo "invalid external startup selector" >&2; exit 2 ;;
 esac
+case "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" in
+    0) ;;
+    1) [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] || exit 2
+       features="$features,r2d2-provider" ;;
+    *) exit 2 ;;
+esac
 case "${AMF_PLATFORM_R2D2:-0}" in
     0) ;;
     1) [ "${AMF_PLATFORM_OWNER_TRUST:-0}" = 1 ] || exit 2
@@ -76,6 +82,9 @@ timeout 30 "$cli" init "$db" >/dev/null
 # no production authority or runtime admission check is changed.
 connection=$(timeout 30 "$cli" enroll "$db" amfplatform private wake_maximum=512 records=64 first_row=1 last_row=18446744073709551615)
 timeout 30 "$cli" table "$db" amfplatform create amf-platform-lab "!text" bytes >/dev/null
+if [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ]; then
+    timeout 30 "$cli" table "$db" amfplatform create r2d2-governance "!text" bytes >/dev/null
+fi
 case "$(realpath "$connection")" in "$db"/*) ;; *) exit 1;; esac
 "$cli" serve "$db" > "$dir/engine.log" 2>&1 &
 pid=$!
