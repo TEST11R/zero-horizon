@@ -1,5 +1,7 @@
 //! Mode-selecting Zero Workload runtime. No silent downgrade.
 
+#[path = "capture.rs"]
+pub mod capture;
 use crate::contract::{
     CleanupStatus, ExecutionReceipt, ExitState, OperatingMode, QueryRequest, SecurityProfile,
     SecurityRequirement, SpawnRequest, SpawnResult, StopRequest, TaskIdentity,
@@ -151,7 +153,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             return Err(WorkloadError::StaleGeneration);
         }
         match self.config.mode {
-            OperatingMode::HostOs => self.spawn_host(request, None),
+            OperatingMode::HostOs => self.spawn_host(request, None, false),
             OperatingMode::ZeroNative => self.spawn_zero(request),
         }
     }
@@ -175,7 +177,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             return Err(WorkloadError::StaleGeneration);
         }
         match self.config.mode {
-            OperatingMode::HostOs => self.spawn_host(request, cwd),
+            OperatingMode::HostOs => self.spawn_host(request, cwd, false),
             OperatingMode::ZeroNative => self.spawn_zero(request),
         }
     }
@@ -280,13 +282,14 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         &mut self,
         request: SpawnRequest,
         cwd: Option<&std::path::Path>,
+        capture: bool,
     ) -> Result<SpawnResult, WorkloadError> {
         if request.required_profile == SecurityRequirement::ZeroProtected {
             return Err(WorkloadError::ZeroOnlyRejectedInHostOs);
         }
         let task_id = self.next_task;
         self.next_task = task_id.checked_add(1).ok_or(WorkloadError::PolicyDenied)?;
-        let process = self.host.spawn_in(task_id, &request, cwd)?;
+        let process = self.host.launch(task_id, &request, cwd, capture)?;
         let task = TaskIdentity {
             task_id,
             attempt: request.binding.task_attempt,

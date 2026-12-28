@@ -95,6 +95,24 @@ impl HostOsBackend {
         request: &SpawnRequest,
         cwd: Option<&Path>,
     ) -> Result<ProcessIdentity, WorkloadError> {
+        self.launch(task_id, request, cwd, false)
+    }
+
+    pub(crate) fn pipes(
+        &mut self,
+        task: u64,
+    ) -> Option<(std::process::ChildStdout, std::process::ChildStderr)> {
+        let child = &mut self.live.get_mut(&task)?.child;
+        Some((child.stdout.take()?, child.stderr.take()?))
+    }
+
+    pub(crate) fn launch(
+        &mut self,
+        task_id: u64,
+        request: &SpawnRequest,
+        cwd: Option<&Path>,
+        capture: bool,
+    ) -> Result<ProcessIdentity, WorkloadError> {
         self.admit(request)?;
         if let Some(cwd) = cwd {
             if !cwd.is_absolute() || !cwd.is_dir() {
@@ -107,6 +125,7 @@ impl HostOsBackend {
             &request.env,
             request.resources,
             cwd,
+            capture,
         )
         .map_err(|_| WorkloadError::SpawnFailed)?;
         let pid = child.id();

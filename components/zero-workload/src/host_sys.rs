@@ -16,7 +16,7 @@ pub fn spawn_constrained(
     env: &BTreeMap<String, String>,
     resources: ResourceCeilings,
 ) -> io::Result<Child> {
-    spawn_constrained_in(executable, args, env, resources, None)
+    spawn_constrained_in(executable, args, env, resources, None, false)
 }
 
 /// Isolated spawn with an optional per-task working directory.
@@ -26,14 +26,23 @@ pub fn spawn_constrained_in(
     env: &BTreeMap<String, String>,
     resources: ResourceCeilings,
     cwd: Option<&std::path::Path>,
+    capture: bool,
 ) -> io::Result<Child> {
     let mut command = Command::new(executable);
     command
         .args(args)
         .env_clear()
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

@@ -21,6 +21,13 @@ fn id(value: &str) -> Identifier {
 }
 
 fn fixture(revision: u64, grant: InvocationScope) -> SsdbCanonicalAmfPort {
+    fixture_metadata(revision, grant, "a".repeat(64))
+}
+fn fixture_metadata(
+    revision: u64,
+    grant: InvocationScope,
+    metadata_digest: String,
+) -> SsdbCanonicalAmfPort {
     let infer = grant.operation.as_str() == "ai.infer";
     let service = grant.service.clone();
     let store: Arc<dyn amf_storage::KvStore> = Arc::new(MemoryKvStore::default());
@@ -55,7 +62,7 @@ fn fixture(revision: u64, grant: InvocationScope) -> SsdbCanonicalAmfPort {
             service,
             provider: id(if infer { "ai.local-llm" } else { "ssdb-grid" }),
             revision,
-            metadata_digest: "a".repeat(64),
+            metadata_digest,
         })
         .unwrap();
     let guard = LaboratoryGuard::memory();
@@ -292,4 +299,159 @@ fn bounded_input() {
     ] {
         assert!(InferRequest::decode(bad.to_string().as_bytes()).is_none());
     }
+}
+
+const PROMPT: &[u8] = br#"{"prompt":"Once upon a time","max_tokens":12}"#;
+struct CpuLab {
+    binary: String,
+    model: String,
+    binary_hash: String,
+    model_hash: String,
+    metadata: String,
+    expires: u64,
+    receipt: std::sync::Mutex<Option<zero_workload::ExecutionReceipt>>,
+}
+impl AmfEffectBoundary for CpuLab {
+    fn authorize_effect(
+        &self,
+        pin: &AmfCataloguePin,
+        s: &CanonicalInvocationScope,
+        e: AmfEffect,
+        now: u64,
+    ) -> Result<(), AmfEffectDenial> {
+        if pin.tenant == "tenant-a"
+            && pin.app_router == "router-a"
+            && s.tenant == pin.tenant
+            && s.caller == Host.resolve(&[1; 32], 0).unwrap().caller().unwrap()
+            && s.service == "ai.local-inference"
+            && s.operation == "ai.infer"
+            && s.argument_digest == amf_contracts::sha256_digest(PROMPT)
+            && s.nonce == [5; 16]
+            && s.expires_at_unix == self.expires
+            && now < self.expires
+            && s.policy_revision == 7
+            && e == AmfEffect::Write
+        {
+            Ok(())
+        } else {
+            Err(AmfEffectDenial::Denied)
+        }
+    }
+}
+impl Destination for CpuLab {
+    fn execute(&self, p: &Principal, c: &Call<'_>) -> Result<Vec<u8>, Denial> {
+        use zero_workload::*;
+        let input = zero_horizon_amf_upstream::InferRequest::decode(c.payload)
+            .ok_or(Denial::Destination)?;
+        let mut receipt = self.receipt.lock().map_err(|_| Denial::Destination)?;
+        if receipt.is_some()
+            || c.payload != PROMPT
+            || c.nonce != [5; 16]
+            || c.expires != self.expires
+            || input.max_tokens != 12
+            || input.prompt != "Once upon a time"
+        {
+            return Err(Denial::Destination);
+        }
+        let deadline = (std::time::UNIX_EPOCH + std::time::Duration::from_secs(c.expires))
+            .duration_since(std::time::SystemTime::now())
+            .map_err(|_| Denial::Stale)?;
+        let request = SpawnRequest {
+            contract_version: CONTRACT_VERSION,
+            mode: OperatingMode::HostOs,
+            required_profile: SecurityRequirement::HostManaged,
+            binding: WorkloadBinding {
+                tenant: p.tenant.clone(),
+                app: "lab".into(),
+                publisher: "lab".into(),
+                manifest_id: self.metadata.clone(),
+                manifest_version: "1".into(),
+                provider: "ai.local-llm".into(),
+                capability: "ai.local-inference".into(),
+                policy_generation: 7,
+                task_attempt: 1,
+            },
+            executable: self.binary.clone(),
+            args: vec![],
+            env: Default::default(),
+            deadline,
+            resources: ResourceCeilings {
+                memory_bytes: 2 << 30,
+                ..Default::default()
+            },
+            effect: EffectClass::NonIdempotent,
+        };
+        let fixture = runtime::capture::CpuFixture {
+            binary: &self.binary,
+            binary_sha256: &self.binary_hash,
+            model: &self.model,
+            model_sha256: &self.model_hash,
+        };
+        let captured = WorkloadRuntime::host_os(7)
+            .capture_cpu_fixture(request, &fixture)
+            .map_err(|_| Denial::Destination)?;
+        *receipt = captured.status().execution.clone();
+        let text = std::str::from_utf8(captured.stdout()).map_err(|_| Denial::Destination)?;
+        Ok(json!({"nonce":c.nonce,"caller":p.caller()?,"request_digest":amf_contracts::sha256_digest(c.payload),"metadata_digest":self.metadata,"text":text,"tokens":12}).to_string().into_bytes())
+    }
+}
+#[test]
+#[ignore = "requires independently pinned read-only llama.cpp and tiny GGUF lab files"]
+fn local_cpu_response() {
+    let env = |key| std::env::var(key).unwrap();
+    let binary_hash = env("LLM_LAB_BIN_SHA256");
+    let model_hash = env("LLM_LAB_MODEL_SHA256");
+    let mut pair = b"zh.local-llm.lab-artifacts.v1".to_vec();
+    for h in [&binary_hash, &model_hash] {
+        pair.extend_from_slice(&(h.len() as u64).to_be_bytes());
+        pair.extend_from_slice(h.as_bytes())
+    }
+    let metadata = amf_contracts::sha256_digest(&pair);
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 45;
+    let grant = InvocationScope {
+        tenant: id("tenant-a"),
+        caller: id(&Host.resolve(&[1; 32], 0).unwrap().caller().unwrap()),
+        service: id("ai.local-inference"),
+        operation: Identifier::parse_operation("ai.infer").unwrap(),
+        argument_digest: amf_contracts::sha256_digest(PROMPT),
+        expires_at_unix: expires,
+        nonce: [5; 16],
+        policy_revision: 7,
+    };
+    let dest = Arc::new(CpuLab {
+        binary: env("LLM_LAB_BIN"),
+        model: env("LLM_LAB_MODEL"),
+        binary_hash,
+        model_hash,
+        metadata: metadata.clone(),
+        expires,
+        receipt: Default::default(),
+    });
+    let hook = zero_horizon_amf_upstream::terminal_factory(
+        Arc::new(fixture_metadata(7, grant, metadata)),
+        "tenant-a".into(),
+        "router-a".into(),
+        "a".into(),
+        Some(dest.clone()),
+    )(Arc::new(move |pin| {
+        (*pin == [1; 32]).then(|| ("a".into(), "b".into(), expires))
+    }));
+    let status = hook(&[1; 32], "a", "b", expires, "amf/status", json!({})).unwrap();
+    let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":PROMPT.to_vec(),"nonce":vec![5u8;16],"revision":7,"digest":status["digest"],"expires":expires});
+    assert!(hook(&[1; 32], "a", "wrong", expires, "amf/call", req.clone()).is_none());
+    let response =
+        hook(&[1; 32], "a", "b", expires, "amf/call", req.clone()).expect("no qualified result");
+    let bytes: Vec<u8> = serde_json::from_value(response["payload"].clone()).unwrap();
+    let result: zero_horizon_amf_upstream::InferResult = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result.text.len(), 43);
+    assert_eq!(
+        amf_contracts::sha256_digest(result.text.as_bytes()),
+        "2e2a44f376902c3ae7b06c0817cf6658e4878a05b1ce51a0180c179fb2601ab5"
+    );
+    assert!(dest.receipt.lock().unwrap().is_some());
+    assert!(hook(&[1; 32], "a", "b", expires, "amf/call", req).is_none());
 }
