@@ -53,6 +53,9 @@ use zh_platform::{
 mod terminal_zhip;
 
 #[cfg(feature = "external-auth")]
+#[path = "support/actual_auth_startup_fixture.rs"]
+mod actual_auth_startup_fixture;
+#[cfg(feature = "external-auth")]
 #[path = "support/external_startup_fixture.rs"]
 mod external_startup_fixture;
 #[cfg(feature = "native-auth")]
@@ -369,6 +372,15 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         == Some("1")
     {
         assert!(owner_mode && !r2d2_mode);
+        if std::env::var("AMF_PLATFORM_ACTUAL_AUTH").as_deref() == Ok("1") {
+            actual_auth_startup_fixture::run(
+                &root,
+                &connection,
+                &worker,
+                owner.verifying_key().to_bytes(),
+            );
+            return;
+        }
         external_startup_fixture::run(
             &root,
             &connection,

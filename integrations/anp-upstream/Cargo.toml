@@ -15,7 +15,7 @@ serde_json={version="=1.0.154",default-features=false,features=["std"]}
 rustix={version="=1.1.6",features=["fs","process"]}
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 zh-platform = { package="mini-horizon-v2", path="../../components/mini-horizon" }
-mini-horizon-anp-adapter = { git="https://github.com/TEST11R/mini-horizon-v2", rev="860730bcbc04c9da29f9540f6034c2b61342864e", features=["draft-quic"] }
+mini-horizon-anp-adapter = { git="https://github.com/TEST11R/mini-horizon-v2", rev="74595c696b7f85d6a5d31eb18ebefcb93e0baa21", features=["draft-quic"] }
 anp-core = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7" }
 
 tokio={version="1",default-features=false,features=["time"]}

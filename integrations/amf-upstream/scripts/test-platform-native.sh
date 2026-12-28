@@ -62,12 +62,27 @@ case "${AMF_PLATFORM_R2D2:-0}" in
        features="$features,r2d2-provider" ;;
     *) echo "invalid R2D2 fixture selector" >&2; exit 2 ;;
 esac
+case "${AMF_PLATFORM_ACTUAL_AUTH:-0}" in
+    0) ;;
+    1) [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_EXTERNAL_CPU:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] &&
+       [ "${AMF_PLATFORM_REAL_TERMINAL_CLIENT:-0}" = 0 ] || exit 2
+       [ -x "${AMF_PLATFORM_ACTUAL_AUTH_BIN:?verified independent Auth executable required}" ] || exit 2 ;;
+    *) exit 2 ;;
+esac
 unset AMF_PLATFORM_AUTH_CONNECTION
 case "${AMF_PLATFORM_AUTH_RACK:-0}" in
     0) ;;
-    1) [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] || exit 2
-       case "${AMF_PLATFORM_TEST_CASE:-mixed}" in mixed|local_cpu) ;; *) exit 2 ;; esac
-       features="$features,native-auth-rack" ;;
+    1) if [ "${AMF_PLATFORM_ACTUAL_AUTH:-0}" = 1 ]; then
+           [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 0 ] || exit 2
+       else
+           [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] || exit 2
+           features="$features,native-auth-rack"
+       fi
+       case "${AMF_PLATFORM_TEST_CASE:-mixed}" in mixed|local_cpu) ;; *) exit 2 ;; esac ;;
     *) echo "invalid persistent Auth fixture selector" >&2; exit 2 ;;
 esac
 case "${AMF_PLATFORM_TEST_PROFILE:-debug}" in
