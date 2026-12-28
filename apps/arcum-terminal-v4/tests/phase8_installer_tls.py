@@ -92,6 +92,11 @@ try:
     identity=json.loads((device/"enrolled.json").read_text())
     assert identity["ship"]==ship and identity["receipt"]["ceiling"]["read_only"]
     assert ("/v4/agent/heartbeat",204) in statuses
+    assert subprocess.run([device/"arcum-enroll","agent-event",device,"online"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode==0
+    assert ("/v4/agent/events",202) in statuses
+    event_count=len([x for x in statuses if x[0]=="/v4/agent/events"])
+    assert subprocess.run([device/"arcum-enroll","agent-event",device,"arbitrary.command"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode!=0
+    assert len([x for x in statuses if x[0]=="/v4/agent/events"])==event_count
     # Real timer cadence, not a same-second duplicate sample.
     time.sleep(30)
     rc=subprocess.run([device/"arcum-enroll","heartbeat",device],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode
@@ -138,6 +143,9 @@ try:
     time.sleep(2)
     assert subprocess.run([device/"arcum-enroll","heartbeat",device],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode!=0
     assert [v for p,v in statuses if p=="/v4/agent/heartbeat"][-1]==403
+    assert subprocess.run([device/"arcum-enroll","agent-event",device,"offline"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode!=0
+    assert [v for p,v in statuses if p=="/v4/agent/events"][-1]==403
+    print("PHASE8-ACTUAL-SIGNED-AGENT-EVENT-REVOKE-PASS")
     print("PHASE8-ACTUAL-TLS-INSTALL-ENROLL-HEARTBEAT-REVOKE-PASS")
     # Actual authenticated native Gateway and separate local Vault adapter:
     # no canonical upstream configured, so none of these probes may execute.

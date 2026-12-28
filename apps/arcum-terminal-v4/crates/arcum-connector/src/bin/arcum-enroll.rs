@@ -130,6 +130,7 @@ fn checked_response(mut bytes: Vec<u8>, transfer_ok: bool, endpoint: &str) -> io
     let expected = match endpoint {
         "claim" | "phase8-exchange" | "phase8-status" => 200,
         "observe" | "heartbeat" => 204,
+        "agent-event" => 202,
         _ => return Err(bad()),
     };
     if !transfer_ok || code != expected {
@@ -144,7 +145,7 @@ fn checked_response(mut bytes: Vec<u8>, transfer_ok: bool, endpoint: &str) -> io
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
     bytes.truncate(split);
-    if (matches!(endpoint, "observe" | "heartbeat") && !bytes.is_empty())
+    if (matches!(endpoint, "observe" | "heartbeat" | "agent-event") && !bytes.is_empty())
         || (matches!(endpoint, "claim" | "phase8-exchange" | "phase8-status") && bytes.is_empty())
     {
         return Err(bad());
@@ -156,7 +157,7 @@ fn post(url: &str, endpoint: &str, data: &Value) -> io::Result<Vec<u8>> {
     if !origin(url)
         || !matches!(
             endpoint,
-            "claim" | "observe" | "heartbeat" | "phase8-exchange" | "phase8-status"
+            "claim" | "observe" | "heartbeat" | "phase8-exchange" | "phase8-status" | "agent-event"
         )
     {
         return Err(bad());
@@ -191,6 +192,7 @@ fn post(url: &str, endpoint: &str, data: &Value) -> io::Result<Vec<u8>> {
             "phase8-exchange" => format!("{url}/v4/enroll/exchange"),
             "phase8-status" => format!("{url}/v4/enroll/exchange-status"),
             "heartbeat" => format!("{url}/v4/agent/heartbeat"),
+            "agent-event" => format!("{url}/v4/agent/events"),
             _ => format!("{url}/v4/enrollment/{endpoint}"),
         })
         .stdin(Stdio::piped())
@@ -469,6 +471,62 @@ fn observe(path: &Path, k: &SigningKey, heartbeat: bool) -> io::Result<()> {
     println!("Observation delivered for generation {}", generation);
     Ok(())
 }
+fn event_kind(name: &str) -> Option<(arcum_domain::server::AgentEventKind, &'static str)> {
+    use arcum_domain::server::AgentEventKind;
+    match name {
+        "online" => Some((AgentEventKind::Online, "agent.online")),
+        "offline" => Some((AgentEventKind::Offline, "agent.offline")),
+        "started" => Some((AgentEventKind::Audit, "agent.started")),
+        _ => None,
+    }
+}
+
+// Explicit signed device lifecycle evidence, not a workload request or job
+// closure. Only fixed codes are accepted and no arbitrary shell or payload
+// is read. An uncertain HTTP result is never automatically replayed.
+fn agent_event(path: &Path, k: &SigningKey, name: &str) -> io::Result<()> {
+    use arcum_domain::{execution_authority::Capability, server::AgentAuditEvent};
+    let (kind, code) = event_kind(name).ok_or_else(bad)?;
+    let e: Enrollment =
+        serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?).map_err(|_| bad())?;
+    let at = now()?;
+    if !e.receipt.ceiling.valid()
+        || !e.receipt.ceiling.read_only
+        || !e
+            .receipt
+            .ceiling
+            .capabilities
+            .contains(&Capability::InventoryRead)
+        || e.expires_at.is_none_or(|expiry| expiry <= at)
+        || e.receipt.public_key != k.verifying_key().to_bytes()
+    {
+        return Err(bad());
+    }
+    let mut event = AgentAuditEvent {
+        id: Uuid::new_v4(),
+        ship: e.ship,
+        resource: e.resource,
+        connector: e.receipt.connector,
+        generation: e.receipt.generation,
+        observed_at: at,
+        kind,
+        code: code.into(),
+        detail_digest: None,
+        signature: vec![],
+    };
+    event.signature = sign_connector(k, &event.signing_bytes().ok_or_else(bad)?).to_vec();
+    post(
+        &e.origin,
+        "agent-event",
+        &serde_json::json!({"kind":"audit","event":event}),
+    )?;
+    println!(
+        "Signed agent event accepted for generation {}",
+        e.receipt.generation
+    );
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 2 {
@@ -498,6 +556,7 @@ fn run() -> io::Result<()> {
         [cmd, _, url] if cmd == "enroll-phase8" => enroll(&path, url, &k, true),
         [cmd, _] if cmd == "observe" => observe(&path, &k, false),
         [cmd, _] if cmd == "heartbeat" => observe(&path, &k, true),
+        [cmd, _, name] if cmd == "agent-event" => agent_event(&path, &k, name),
         [cmd, _] if cmd == "status" => {
             let e: Enrollment = serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?)
                 .map_err(|_| bad())?;
@@ -570,5 +629,19 @@ mod response_tests {
         assert_eq!(e.to_string(), "Bridge unavailable (HTTP 503)");
         let e = checked_response(b"secret-body\n403".to_vec(), false, "claim").unwrap_err();
         assert_eq!(e.to_string(), "Bridge refused request (HTTP 403)");
+    }
+    #[test]
+    fn signed_agent_events_require_exact_fixed_code_and_empty_202() {
+        for name in ["online", "offline", "started"] {
+            assert!(event_kind(name).is_some());
+        }
+        assert!(event_kind("arbitrary.command").is_none());
+        assert!(
+            checked_response(b"\n202".to_vec(), true, "agent-event")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(checked_response(b"body\n202".to_vec(), true, "agent-event").is_err());
+        assert!(checked_response(b"\n204".to_vec(), true, "agent-event").is_err());
     }
 }
