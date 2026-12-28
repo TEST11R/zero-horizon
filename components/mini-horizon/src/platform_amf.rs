@@ -1,8 +1,9 @@
 //! Platform-owned AMF client ingress on the existing authenticated ZHIP.
 //! No second listener, router, Guard, identity issuer, or workload engine.
 use crate::bootstrap::VerifiedApp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub const IPC_OP: &str = "platform_amf_v1";
 const ACTION_PREFIX: &str = "arcum.amf.gateway";
@@ -13,7 +14,7 @@ const MAX_REQUEST: usize = 32 * 1024;
 pub(crate) const MAX_RESPONSE: usize = 24 * 1024;
 
 // Intentionally not Debug: the session pin is private.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayRequest {
     pub session_pin: [u8; 32],
@@ -52,6 +53,107 @@ impl GatewayRequest {
             _ => false,
         };
         valid.then_some(request)
+    }
+}
+
+// Durable request custody is not a grant and is not a process-exit receipt.
+// No prompt, credentials, session pin or output bytes are stored here.
+pub(crate) const MAX_OWNED_AMF: usize = 256;
+pub(crate) const MAX_OWNED_PER_APP: usize = 32;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum OwnedAmfState {
+    Pending,
+    OutcomeWithheld,
+    ResultDigest([u8; 32]),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OwnedAmfRecord {
+    pub tenant: String,
+    pub app: String,
+    pub owner: [u8; 32],
+    pub key: [u8; 32],
+    pub request_digest: [u8; 32],
+    pub ingress: [std::num::NonZeroU64; 4],
+    pub created: u64,
+    pub expires: u64,
+    pub state: OwnedAmfState,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceCall {
+    service: String,
+    operation: String,
+    payload: Vec<u8>,
+    revision: u64,
+    digest: String,
+    expires: u64,
+    nonce: [u8; 16],
+}
+
+impl GatewayRequest {
+    /// Exact local inference attempt identity. Malformed cross-service
+    /// requests cannot reserve a receipt; canonical AMF still owns effect
+    /// admission. A different session cannot burn this session's nonce.
+    pub(crate) fn owned_inference(
+        &self,
+        owner: [u8; 32],
+        now: u64,
+        ingress: [std::num::NonZeroU64; 4],
+        identity: &VerifiedApp,
+    ) -> Result<Option<OwnedAmfRecord>, ()> {
+        if self.method != "amf/call" {
+            return Ok(None);
+        }
+        if self.params.get("service").and_then(Value::as_str) != Some("ai.local-inference")
+            && self.params.get("operation").and_then(Value::as_str) != Some("ai.infer")
+        {
+            return Ok(None);
+        }
+        let call: InferenceCall = serde_json::from_value(self.params.clone()).map_err(|_| ())?;
+        if call.service != "ai.local-inference"
+            || call.operation != "ai.infer"
+            || call.payload.is_empty()
+            || call.payload.len() > 4096
+            || call.revision == 0
+            || call.digest.len() != 64
+            || !call
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || call.nonce == [0; 16]
+            || call.expires <= now
+            || call.expires > self.expires
+        {
+            return Err(());
+        }
+        let digest = serde_json::to_vec(self).map_err(|_| ())?;
+        let request_digest: [u8; 32] = Sha256::digest(digest).into();
+        let key: [u8; 32] = Sha256::digest(
+            serde_json::to_vec(&(
+                "zh-amf-owned-attempt-v1",
+                owner,
+                self.session_pin,
+                &self.ship,
+                &self.pilot,
+                call.nonce,
+            ))
+            .map_err(|_| ())?,
+        )
+        .into();
+        Ok(Some(OwnedAmfRecord {
+            tenant: identity.tenant.as_str().to_owned(),
+            app: identity.client.as_str().to_owned(),
+            owner,
+            key,
+            request_digest,
+            ingress,
+            created: now,
+            expires: call.expires,
+            state: OwnedAmfState::Pending,
+        }))
     }
 }
 

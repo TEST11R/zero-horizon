@@ -247,7 +247,7 @@ fn exact_terminal_client_and_second_app_share_one_platform_socket_without_sharin
     let mut terminal =
         terminal_zhip::ZhipClient::connect_gateway(&socket, SEED, TENANT, APP, PUB).unwrap();
     let result = terminal
-        .request_amf(
+        .request_amf_checked(
             (TENANT, APP, PUB),
             terminal_zhip::GatewayEnvelope {
                 session_pin: &PIN,

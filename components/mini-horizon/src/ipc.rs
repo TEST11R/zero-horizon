@@ -191,7 +191,11 @@ impl IpcServer {
     /// Install a trusted, platform-owned AMF backend on this same listener.
     /// The native MCP enable setting is supplied by trusted startup; the
     /// default and explicit disabled mode have no backend.
-    pub fn with_platform_amf(mut self, enabled: bool, gateway: Arc<dyn PlatformAmfGateway>) -> Self {
+    pub fn with_platform_amf(
+        mut self,
+        enabled: bool,
+        gateway: Arc<dyn PlatformAmfGateway>,
+    ) -> Self {
         self.platform_amf = enabled.then_some(gateway);
         self
     }
@@ -269,14 +273,24 @@ impl IpcServer {
             let terminal = self.terminal_peer.clone();
             let gateway = self.platform_amf.clone();
             std::thread::spawn(move || {
-                let _ = handle_client(&runtime, &mut stream, terminal.as_deref(), gateway.as_deref());
+                let _ = handle_client(
+                    &runtime,
+                    &mut stream,
+                    terminal.as_deref(),
+                    gateway.as_deref(),
+                );
             });
         }
         Ok(())
     }
 
     pub fn serve_once(&self, stream: &mut UnixStream) -> std::io::Result<()> {
-        handle_client(&self.runtime, stream, self.terminal_peer.as_deref(), self.platform_amf.as_deref())
+        handle_client(
+            &self.runtime,
+            stream,
+            self.terminal_peer.as_deref(),
+            self.platform_amf.as_deref(),
+        )
     }
 }
 
@@ -500,39 +514,71 @@ fn dispatch(
     }
     match request.op.as_str() {
         platform_amf::IPC_OP => {
-            let Some(gateway) = gateway else { return err("AMF unavailable"); };
+            let Some(gateway) = gateway else {
+                return err("AMF unavailable");
+            };
             // The envelope contains no caller-selected action, provider,
             // placement, credentials or alternative destination.
             if request.action != platform_amf::action_for(identity.client.as_str())
                 || request.capability != platform_amf::CAPABILITY
                 || request.operation != platform_amf::OPERATION
-                || !request.module.is_empty() || request.idempotency_key != 0
-                || request.task_id != 0 || !request.signature.is_empty()
-                || !request.public_key.is_empty() || request.patch != 0
-                || !request.digest.is_empty() || !request.package_signature.is_empty()
-                || !request.group_id.is_empty() || !request.member_node_id.is_empty()
-                || request.pairing_revision != 0 || request.expires_unix_ms != 0
+                || !request.module.is_empty()
+                || request.idempotency_key != 0
+                || request.task_id != 0
+                || !request.signature.is_empty()
+                || !request.public_key.is_empty()
+                || request.patch != 0
+                || !request.digest.is_empty()
+                || !request.package_signature.is_empty()
+                || !request.group_id.is_empty()
+                || !request.member_node_id.is_empty()
+                || request.pairing_revision != 0
+                || request.expires_unix_ms != 0
             {
                 return err("AMF scope denied");
             }
-            let Some(now) = platform_amf::now_unix() else { return err("AMF unavailable"); };
-            let Some(envelope) = platform_amf::GatewayRequest::decode(&request.input, now)
-                else { return err("AMF scope denied"); };
-            let Ok(before) = runtime.authorize_platform_amf(&identity, &authenticated.handshake_key)
-                else { return err("AMF denied"); };
+            let Some(now) = platform_amf::now_unix() else {
+                return err("AMF unavailable");
+            };
+            let Some(envelope) = platform_amf::GatewayRequest::decode(&request.input, now) else {
+                return err("AMF scope denied");
+            };
+            let Ok(before) =
+                runtime.authorize_platform_amf(&identity, &authenticated.handshake_key)
+            else {
+                return err("AMF denied");
+            };
             // This trusted local backend uses current application/session
             // identity and the canonical AMF Guard/effect path, not this
             // ingress grant as execution authority.
-            let Some(result) = gateway.request(&identity, &envelope)
-                else { return err("AMF denied"); };
+            let Ok(owned) = runtime.reserve_owned_amf(&identity, &envelope, now, before) else {
+                return err("AMF attempt denied");
+            };
+            let Some(result) = gateway.request(&identity, &envelope) else {
+                let _ = runtime.finish_owned_amf(&identity, owned, before, None);
+                return err("AMF denied");
+            };
             if platform_amf::now_unix().is_none_or(|at| at < now || at >= envelope.expires)
-                || runtime.authorize_platform_amf(&identity, &authenticated.handshake_key) != Ok(before)
+                || runtime.authorize_platform_amf(&identity, &authenticated.handshake_key)
+                    != Ok(before)
             {
+                let _ = runtime.finish_owned_amf(&identity, owned, before, None);
                 return err("AMF denied");
             }
             match serde_json::to_string(&result) {
-                Ok(body) if body.len() <= platform_amf::MAX_RESPONSE => local_ok(body),
-                _ => err("AMF response denied"),
+                Ok(body) if body.len() <= platform_amf::MAX_RESPONSE => {
+                    if runtime
+                        .finish_owned_amf(&identity, owned, before, Some(&body))
+                        .is_err()
+                    {
+                        return err("AMF result custody denied");
+                    }
+                    local_ok(body)
+                }
+                _ => {
+                    let _ = runtime.finish_owned_amf(&identity, owned, before, None);
+                    err("AMF response denied")
+                }
             }
         }
         "register_action" => match runtime.register_action(
@@ -811,7 +857,10 @@ fn handshake(
     {
         return err("denied");
     }
-    *session = Some(AuthenticatedSession { identity, handshake_key: public_key });
+    *session = Some(AuthenticatedSession {
+        identity,
+        handshake_key: public_key,
+    });
     IpcResponse {
         ok: true,
         error: String::new(),

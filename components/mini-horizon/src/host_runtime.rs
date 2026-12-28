@@ -77,6 +77,8 @@ struct RuntimeSnapshot {
     actions: Vec<ActionSnap>,
     modules: Vec<ModuleSnap>,
     receipts: Vec<ReceiptSnap>,
+    #[serde(default)]
+    owned_amf: Vec<crate::platform_amf::OwnedAmfRecord>,
     revoked_grants: Vec<String>,
     grants: Vec<GrantSnap>,
     enrolled: Vec<EnrolledSnap>,
@@ -228,6 +230,10 @@ pub struct HostRuntime {
     workloads: WorkloadOrchestrator,
     supervisor: ModuleSupervisor,
     receipts: BTreeMap<(String, String, u64), ReceiptSnap>,
+    owned_amf: BTreeMap<(String, String, [u8; 32]), crate::platform_amf::OwnedAmfRecord>,
+    // Never serialized: a recovery snapshot cannot recreate a worker's
+    // in-flight execution authority or claim a newly completed result.
+    owned_amf_live: BTreeSet<(String, String, [u8; 32])>,
     live: BTreeMap<u64, LiveTask>,
     mcp_disabled_apps: BTreeSet<(String, String)>,
     revision: u64,
@@ -273,6 +279,8 @@ impl HostRuntime {
             workloads,
             supervisor,
             receipts: BTreeMap::new(),
+            owned_amf: BTreeMap::new(),
+            owned_amf_live: BTreeSet::new(),
             live: BTreeMap::new(),
             mcp_disabled_apps: BTreeSet::new(),
             revision: 0,
@@ -972,21 +980,30 @@ impl HostRuntime {
     /// Application-facing gateway admission only. The platform's canonical
     /// AMF service owns the independent operation and effect authorization.
     pub(crate) fn authorize_platform_amf(
-        &self, identity: &VerifiedApp, handshake_key: &[u8; 32],
+        &self,
+        identity: &VerifiedApp,
+        handshake_key: &[u8; 32],
     ) -> Result<[NonZeroU64; 4], HostRuntimeError> {
-        use crate::platform_amf::{action_for, CAPABILITY, OPERATION, PROVIDER};
+        use crate::platform_amf::{CAPABILITY, OPERATION, PROVIDER, action_for};
         if self.mode != OperatingMode::HostOs
             || &self.owner_key(identity)? != handshake_key
             || !self.is_app_mcp_enabled(&identity.tenant, &identity.client)
         {
             return Err(HostRuntimeError::Denied);
         }
-        let action = ActionId::new(&action_for(identity.client.as_str())).map_err(|_| HostRuntimeError::Denied)?;
+        let action = ActionId::new(&action_for(identity.client.as_str()))
+            .map_err(|_| HostRuntimeError::Denied)?;
         let capability = CapabilityId::new(CAPABILITY).map_err(|_| HostRuntimeError::Denied)?;
         let operation = OperationId::new(OPERATION).map_err(|_| HostRuntimeError::Denied)?;
-        let record = self.actions.require_invocable(
-            &identity.tenant, &identity.client, &action, version(1,0,0),
-        ).map_err(|_| HostRuntimeError::Denied)?;
+        let record = self
+            .actions
+            .require_invocable(
+                &identity.tenant,
+                &identity.client,
+                &action,
+                version(1, 0, 0),
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
         if record.descriptor.owner != ActionOwner::App(identity.client.clone())
             || record.descriptor.publisher != identity.publisher
             || record.descriptor.capability_deps != [capability.clone()]
@@ -994,22 +1011,42 @@ impl HostRuntime {
         {
             return Err(HostRuntimeError::Denied);
         }
-        let manifest = self.clients.export_manifests().into_iter()
+        let manifest = self
+            .clients
+            .export_manifests()
+            .into_iter()
             .find(|(tenant, m)| tenant == &identity.tenant && m.client.id == identity.client)
-            .map(|(_, m)| m).ok_or(HostRuntimeError::Denied)?;
-        let binding = self.bindings.bind(
-            &self.clients, &self.catalogues,
-            AppContext { manifest: &manifest, evidence: identity.client.as_str().as_bytes(), verifier: Some(&self.auth) },
-            BindRequest { capability: &capability, operation: &operation },
-            Some(&self.auth),
-        ).map_err(|_| HostRuntimeError::Denied)?;
+            .map(|(_, m)| m)
+            .ok_or(HostRuntimeError::Denied)?;
+        let binding = self
+            .bindings
+            .bind(
+                &self.clients,
+                &self.catalogues,
+                AppContext {
+                    manifest: &manifest,
+                    evidence: identity.client.as_str().as_bytes(),
+                    verifier: Some(&self.auth),
+                },
+                BindRequest {
+                    capability: &capability,
+                    operation: &operation,
+                },
+                Some(&self.auth),
+            )
+            .map_err(|_| HostRuntimeError::Denied)?;
         if binding.scope().provider.as_str() != PROVIDER {
             return Err(HostRuntimeError::Denied);
         }
         let scope = ActionGrantScope {
-            tenant: identity.tenant.clone(), app: identity.client.clone(),
-            publisher: identity.publisher.clone(), action,
-            version: version(1,0,0), module: None, capability, operation,
+            tenant: identity.tenant.clone(),
+            app: identity.client.clone(),
+            publisher: identity.publisher.clone(),
+            action,
+            version: version(1, 0, 0),
+            module: None,
+            capability,
+            operation,
         };
         Ok([
             self.auth.check_action_grant(&scope, None)?,
@@ -1017,6 +1054,98 @@ impl HostRuntime {
             binding.scope().provider_generation,
             binding.client_revision(),
         ])
+    }
+
+    // Reserve in the existing durable snapshot before handing the attempt to
+    // AMF. Unknown/withheld effects can never be resubmitted by this receipt.
+    pub(crate) fn reserve_owned_amf(
+        &mut self,
+        identity: &VerifiedApp,
+        request: &crate::platform_amf::GatewayRequest,
+        now: u64,
+        ingress: [NonZeroU64; 4],
+    ) -> Result<Option<[u8; 32]>, HostRuntimeError> {
+        let owner = self.owner_scope(identity)?;
+        let Some(record) = request
+            .owned_inference(owner, now, ingress, identity)
+            .map_err(|_| HostRuntimeError::Denied)?
+        else {
+            return Ok(None);
+        };
+        let key = (record.tenant.clone(), record.app.clone(), record.key);
+        // Check the exact nonce even if the caller attempts to extend expiry.
+        if self.owned_amf.contains_key(&key) {
+            return Err(HostRuntimeError::Denied);
+        }
+        self.owned_amf.retain(|_, old| now < old.expires);
+        self.owned_amf_live
+            .retain(|key| self.owned_amf.contains_key(key));
+        if self.owned_amf.len() >= crate::platform_amf::MAX_OWNED_AMF
+            || self
+                .owned_amf
+                .values()
+                .filter(|r| r.tenant == record.tenant && r.app == record.app)
+                .count()
+                >= crate::platform_amf::MAX_OWNED_PER_APP
+        {
+            return Err(HostRuntimeError::Denied);
+        }
+        let id = record.key;
+        self.owned_amf.insert(key.clone(), record);
+        self.persist()?;
+        self.owned_amf_live.insert(key);
+        Ok(Some(id))
+    }
+
+    // Only a successful, current, exact completion can retain an output
+    // digest. An uncertain result never becomes evidence of no effect.
+    pub(crate) fn finish_owned_amf(
+        &mut self,
+        identity: &VerifiedApp,
+        key: Option<[u8; 32]>,
+        ingress: [NonZeroU64; 4],
+        body: Option<&str>,
+    ) -> Result<(), HostRuntimeError> {
+        use crate::platform_amf::OwnedAmfState;
+        let Some(key) = key else {
+            return Ok(());
+        };
+        let owner = self.owner_scope(identity)?;
+        let key = (
+            identity.tenant.as_str().to_owned(),
+            identity.client.as_str().to_owned(),
+            key,
+        );
+        if !self.owned_amf_live.contains(&key) {
+            return Err(HostRuntimeError::UnknownTask);
+        }
+        let record = self
+            .owned_amf
+            .get_mut(&key)
+            .ok_or(HostRuntimeError::UnknownTask)?;
+        if record.owner != owner
+            || record.ingress != ingress
+            || record.state != OwnedAmfState::Pending
+        {
+            return Err(HostRuntimeError::Denied);
+        }
+        record.state = match body {
+            Some(body)
+                if body.len() <= crate::platform_amf::MAX_RESPONSE
+                    && crate::platform_amf::now_unix()
+                        .is_some_and(|now| now >= record.created && now < record.expires) =>
+            {
+                OwnedAmfState::ResultDigest(Sha256::digest(body.as_bytes()).into())
+            }
+            _ => OwnedAmfState::OutcomeWithheld,
+        };
+        let withheld = body.is_some() && record.state == OwnedAmfState::OutcomeWithheld;
+        self.owned_amf_live.remove(&key);
+        self.persist()?;
+        if withheld {
+            return Err(HostRuntimeError::Denied);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1833,6 +1962,7 @@ impl HostRuntime {
                 })
                 .collect(),
             receipts: self.receipts.values().cloned().collect(),
+            owned_amf: self.owned_amf.values().cloned().collect(),
             revoked_grants: self.auth.export_state().revoked,
             grants: self
                 .auth
@@ -2133,6 +2263,25 @@ impl HostRuntime {
                 item,
             );
         }
+        if snapshot.owned_amf.len() > crate::platform_amf::MAX_OWNED_AMF {
+            return Err(HostRuntimeError::Durable(DurableError::Tampered));
+        }
+        for item in snapshot.owned_amf {
+            if item.created == 0
+                || item.expires <= item.created
+                || item.key == [0; 32]
+                || item.owner == [0; 32]
+                || item.request_digest == [0; 32]
+                || TenantId::new(&item.tenant).is_err()
+                || ClientId::new(&item.app).is_err()
+                || self
+                    .owned_amf
+                    .insert((item.tenant.clone(), item.app.clone(), item.key), item)
+                    .is_some()
+            {
+                return Err(HostRuntimeError::Durable(DurableError::Tampered));
+            }
+        }
         self.mcp_disabled_apps = snapshot.mcp_disabled_apps.into_iter().collect();
         self.revision = snapshot.revision;
         let _ = snapshot.policy_generation;
@@ -2292,6 +2441,161 @@ pub struct ActionSummary {
 mod operating_state_durable_tests {
     use super::*;
     use crate::operating_state::LocalGroupBinding;
+
+    #[test]
+    fn owned_inference_attempt_and_unknown_outcome_survive_restart() {
+        use crate::platform_amf::{self, GatewayRequest, OwnedAmfState};
+        let now = platform_amf::now_unix().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "zh-owned-amf-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let worker = std::env::current_exe().unwrap();
+        let tenant = TenantId::new("tenant-owned").unwrap();
+        let app = ClientId::new("arcum.terminal.v4").unwrap();
+        let publisher = PublisherId::new("arcum.official").unwrap();
+        let key = crate::auth::public_from_seed(&[18; 32]);
+        let signer = LocalEd25519Authority::from_seed([11; 32]);
+        let enrollment = signer.sign_enrollment(&tenant, &app, &publisher, key);
+        let make = |pin: [u8; 32], nonce: [u8; 16]| -> GatewayRequest {
+            GatewayRequest::decode(
+                &serde_json::json!({"session_pin":pin, "ship":"ship-a",
+                "pilot":"pilot-a","expires":now+120,"method":"amf/call","params":{
+                    "service":"ai.local-inference","operation":"ai.infer",
+                    "payload":b"private synthetic prompt".to_vec(),"revision":7,
+                    "digest":"a".repeat(64),"expires":now+90,"nonce":nonce}})
+                .to_string(),
+                now,
+            )
+            .unwrap()
+        };
+        let action = platform_amf::action_for(app.as_str());
+        let first = make([21; 32], [31; 16]);
+        let second = make([21; 32], [32; 16]);
+        let other_session = make([22; 32], [31; 16]);
+        let (identity, first_id, second_id, other_id, ingress) = {
+            let mut rt =
+                HostRuntime::create(&dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+            let identity = rt
+                .enroll_signed(
+                    &enrollment,
+                    platform_amf::CAPABILITY,
+                    platform_amf::OPERATION,
+                )
+                .unwrap();
+            rt.register_capability_provider(
+                &tenant,
+                platform_amf::CAPABILITY,
+                platform_amf::PROVIDER,
+                platform_amf::OPERATION,
+            )
+            .unwrap();
+            rt.register_action(
+                &tenant,
+                &app,
+                &publisher,
+                &action,
+                platform_amf::CAPABILITY,
+                None,
+            )
+            .unwrap();
+            rt.issue_grant(
+                &identity,
+                &action,
+                platform_amf::CAPABILITY,
+                platform_amf::OPERATION,
+                None,
+            )
+            .unwrap();
+            let ingress = rt.authorize_platform_amf(&identity, &key).unwrap();
+            let first_id = rt
+                .reserve_owned_amf(&identity, &first, now, ingress)
+                .unwrap()
+                .unwrap();
+            assert!(
+                rt.reserve_owned_amf(&identity, &first, now, ingress)
+                    .is_err()
+            );
+            let other_id = rt
+                .reserve_owned_amf(&identity, &other_session, now, ingress)
+                .unwrap()
+                .unwrap();
+            assert_ne!(first_id, other_id);
+            let second_id = rt
+                .reserve_owned_amf(&identity, &second, now, ingress)
+                .unwrap()
+                .unwrap();
+            let mut bad = ingress;
+            bad[0] = NonZeroU64::new(ingress[0].get() + 1).unwrap();
+            assert!(
+                rt.finish_owned_amf(&identity, Some(second_id), bad, Some("ignored"))
+                    .is_err()
+            );
+            rt.finish_owned_amf(
+                &identity,
+                Some(second_id),
+                ingress,
+                Some("private synthetic output"),
+            )
+            .unwrap();
+            rt.finish_owned_amf(&identity, Some(other_id), ingress, None)
+                .unwrap();
+            assert!(
+                rt.finish_owned_amf(&identity, Some(other_id), ingress, Some("retry"))
+                    .is_err()
+            );
+            (identity, first_id, second_id, other_id, ingress)
+        };
+        let mut restored =
+            HostRuntime::create(&dir, &worker, [11; 32], OperatingMode::HostOs).unwrap();
+        let record = |id| {
+            restored
+                .owned_amf
+                .get(&(tenant.as_str().into(), app.as_str().into(), id))
+                .unwrap()
+        };
+        assert_eq!(record(first_id).state, OwnedAmfState::Pending);
+        assert_eq!(record(other_id).state, OwnedAmfState::OutcomeWithheld);
+        assert_eq!(
+            record(second_id).state,
+            OwnedAmfState::ResultDigest(Sha256::digest(b"private synthetic output").into())
+        );
+        let serialized = serde_json::to_string(&restored.export_snapshot()).unwrap();
+        for private in [
+            "private synthetic prompt",
+            "private synthetic output",
+            "session_pin",
+            "payload",
+        ] {
+            assert!(!serialized.contains(private));
+        }
+        assert!(
+            restored
+                .reserve_owned_amf(&identity, &first, now, ingress)
+                .is_err()
+        );
+        assert!(
+            restored
+                .reserve_owned_amf(&identity, &second, now, ingress)
+                .is_err()
+        );
+        assert!(
+            restored
+                .finish_owned_amf(
+                    &identity,
+                    Some(first_id),
+                    ingress,
+                    Some("forged completion")
+                )
+                .is_err()
+        );
+        drop(restored);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn local_role_configuration_is_durable_but_pairing_proof_is_boot_ephemeral() {

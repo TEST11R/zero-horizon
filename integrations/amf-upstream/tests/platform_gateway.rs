@@ -1362,6 +1362,35 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         gateway_call(&socket, &PIN, "amf/call", req, session_expiry),
         Err(terminal_zhip::GatewayFailure::Denied)
     ));
+    // Read the existing runtime-owned verified durable snapshot independently
+    // after the actual IPC response, not an in-memory test assertion.
+    use zh_platform::durable::{DurableStore, FileDurableStore};
+    let durable = FileDurableStore::open(root.join("platform/durable")).unwrap();
+    let snapshot = durable.get("runtime.snapshot").unwrap().unwrap();
+    let state: Value = serde_json::from_slice(&snapshot.payload).unwrap();
+    let owned = state["owned_amf"].as_array().unwrap();
+    assert_eq!(owned.len(), 2); // wrong session withheld, exact session result; replay did not add
+    assert_eq!(
+        owned
+            .iter()
+            .filter(|r| r["state"] == "OutcomeWithheld")
+            .count(),
+        1
+    );
+    let expected = Sha256::digest(serde_json::to_string(&result).unwrap().as_bytes()).to_vec();
+    assert_eq!(
+        owned
+            .iter()
+            .filter(|r| r["state"]["ResultDigest"] == json!(expected))
+            .count(),
+        1
+    );
+    for record in owned {
+        assert_eq!(record["tenant"], TENANT);
+        assert_eq!(record["app"], APP);
+        assert!(record.get("session_pin").is_none() && record.get("payload").is_none());
+    }
+    println!("OWNED-AI-DURABLE-RESULT-PASS one-digest-one-withheld-no-replay");
     println!(
         "PLATFORM-LOCAL-CPU-PASS bytes={} sampled={} receipt={} replay-denied",
         out.text.len(),
