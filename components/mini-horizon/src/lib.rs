@@ -36,6 +36,7 @@ pub mod ipc_client;
 pub mod local_pairing;
 pub mod local_runtime;
 pub mod mcp;
+pub mod platform_amf;
 pub mod module_exec;
 pub mod native_host;
 pub mod operating_state;

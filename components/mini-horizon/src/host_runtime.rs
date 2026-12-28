@@ -969,6 +969,56 @@ impl HostRuntime {
         Ok(())
     }
 
+    /// Application-facing gateway admission only. The platform's canonical
+    /// AMF service owns the independent operation and effect authorization.
+    pub(crate) fn authorize_platform_amf(
+        &self, identity: &VerifiedApp, handshake_key: &[u8; 32],
+    ) -> Result<[NonZeroU64; 4], HostRuntimeError> {
+        use crate::platform_amf::{action_for, CAPABILITY, OPERATION, PROVIDER};
+        if self.mode != OperatingMode::HostOs
+            || &self.owner_key(identity)? != handshake_key
+            || !self.is_app_mcp_enabled(&identity.tenant, &identity.client)
+        {
+            return Err(HostRuntimeError::Denied);
+        }
+        let action = ActionId::new(&action_for(identity.client.as_str())).map_err(|_| HostRuntimeError::Denied)?;
+        let capability = CapabilityId::new(CAPABILITY).map_err(|_| HostRuntimeError::Denied)?;
+        let operation = OperationId::new(OPERATION).map_err(|_| HostRuntimeError::Denied)?;
+        let record = self.actions.require_invocable(
+            &identity.tenant, &identity.client, &action, version(1,0,0),
+        ).map_err(|_| HostRuntimeError::Denied)?;
+        if record.descriptor.owner != ActionOwner::App(identity.client.clone())
+            || record.descriptor.publisher != identity.publisher
+            || record.descriptor.capability_deps != [capability.clone()]
+            || !record.descriptor.module_deps.is_empty()
+        {
+            return Err(HostRuntimeError::Denied);
+        }
+        let manifest = self.clients.export_manifests().into_iter()
+            .find(|(tenant, m)| tenant == &identity.tenant && m.client.id == identity.client)
+            .map(|(_, m)| m).ok_or(HostRuntimeError::Denied)?;
+        let binding = self.bindings.bind(
+            &self.clients, &self.catalogues,
+            AppContext { manifest: &manifest, evidence: identity.client.as_str().as_bytes(), verifier: Some(&self.auth) },
+            BindRequest { capability: &capability, operation: &operation },
+            Some(&self.auth),
+        ).map_err(|_| HostRuntimeError::Denied)?;
+        if binding.scope().provider.as_str() != PROVIDER {
+            return Err(HostRuntimeError::Denied);
+        }
+        let scope = ActionGrantScope {
+            tenant: identity.tenant.clone(), app: identity.client.clone(),
+            publisher: identity.publisher.clone(), action,
+            version: version(1,0,0), module: None, capability, operation,
+        };
+        Ok([
+            self.auth.check_action_grant(&scope, None)?,
+            record.revision,
+            binding.scope().provider_generation,
+            binding.client_revision(),
+        ])
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn invoke(
         &mut self,
@@ -980,6 +1030,10 @@ impl HostRuntime {
         idempotency_key: u64,
         input: &[u8],
     ) -> Result<ReceiptSnapView, HostRuntimeError> {
+        // Reserved AMF ingress may only use the canonical platform backend.
+        if crate::platform_amf::reserved(action, capability) {
+            return Err(HostRuntimeError::Denied);
+        }
         let request = ActionInvokeRequest {
             action: ActionId::new(action).map_err(|_| HostRuntimeError::Denied)?,
             version: version(1, 0, 0),

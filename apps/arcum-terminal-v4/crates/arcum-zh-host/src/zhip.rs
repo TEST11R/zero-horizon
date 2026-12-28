@@ -177,6 +177,17 @@ fn verify_owned_exit(response: &IpcResponse, pin: &[u8; 32], tenant: &str, app: 
     key.verify_strict(&bytes, &signature).is_ok()
 }
 
+/// Application-facing wire envelope for the platform's existing ZHIP.
+#[derive(Serialize)]
+pub(crate) struct GatewayEnvelope<'a> {
+    pub session_pin: &'a [u8; 32],
+    pub ship: &'a str,
+    pub pilot: &'a str,
+    pub expires: u64,
+    pub method: &'a str,
+    pub params: serde_json::Value,
+}
+
 pub struct ZhipClient {
     stream: UnixStream,
 }
@@ -239,6 +250,35 @@ impl ZhipClient {
             return Err(std::io::Error::other(response.error));
         }
         Ok(client)
+    }
+
+    pub(crate) fn connect_gateway(socket: &Path, seed: [u8; 32], tenant: &str, app: &str, publisher: &str) -> std::io::Result<Self> {
+        Self::connect_inner(socket, seed, tenant, app, publisher, Some(std::time::Duration::from_secs(5)))
+    }
+
+    /// Client only: never issues the gateway grant, opens a listener, or
+    /// dispatches a local connector when the platform refuses the request.
+    pub(crate) fn request_amf(&mut self, scope: (&str, &str, &str), request: GatewayEnvelope<'_>) -> Option<serde_json::Value> {
+        if !matches!(request.method, "amf/status" | "amf/call") || request.session_pin == &[0;32] {
+            return None;
+        }
+        let input = serde_json::to_string(&request).ok()?;
+        if input.len() > 32 * 1024 {
+            return None;
+        }
+        let response = self.call(IpcRequest {
+            op: "platform_amf_v1".into(), tenant: scope.0.into(), app: scope.1.into(), publisher: scope.2.into(),
+            action: format!("arcum.amf.gateway.app.s{:x}", Sha256::digest(scope.1.as_bytes())), module: String::new(), capability: "arcum.amf.gateway".into(),
+            operation: "access".into(), idempotency_key: 0, task_id: 0, input,
+            signature: String::new(), public_key: String::new(), patch: 0, digest: String::new(),
+            package_signature: String::new(),
+        }).ok()?;
+        if !response.ok || response.task_id != 0 || response.result.is_some() || !response.events.is_empty()
+            || response.body.len() > 24 * 1024 {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&response.body).ok()?;
+        value.is_object().then_some(value)
     }
 
     fn call(&mut self, request: IpcRequest) -> std::io::Result<IpcResponse> {
@@ -372,7 +412,57 @@ mod tests {
         response.body = altered.to_string();
         assert!(!check(&response, &pin, &expected));
         let event = format!("zw-admission-v1:2:{}:{}", hex::encode(link.invocation), hex::encode(link.admission));
-        assert_eq!(admission_link(&[event.clone()]), Some(link));
+        assert_eq!(admission_link(std::slice::from_ref(&event)), Some(link));
         assert!(admission_link(&[event.clone(), event]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod platform_gateway_client_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn gateway_client_only_sends_fixed_platform_scope_never_issues_grant() {
+        for allowed in [true, false] {
+            let directory = std::env::temp_dir().join(format!("zhip-gateway-{}-{}", std::process::id(), allowed));
+            std::fs::create_dir(&directory).unwrap();
+            let socket = directory.join("platform.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let challenge = serde_json::json!({"ok":true,"error":"","nonce":hex_encode(&[9;32])});
+                write_frame(&mut stream, &serde_json::to_vec(&challenge).unwrap()).unwrap();
+                let handshake: serde_json::Value = serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(handshake["op"],"handshake");
+                assert_eq!(handshake["signature"], hex_encode(&sign(&[7;32], &handshake_bytes(&[9;32],"tenant-a","arcum.terminal.v4","arcum.official"))));
+                write_frame(&mut stream, br#"{"ok":true,"error":""}"#).unwrap();
+                let wire: serde_json::Value = serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(wire["op"],"platform_amf_v1");
+                assert_eq!(wire["action"],format!("arcum.amf.gateway.app.s{:x}",Sha256::digest(b"arcum.terminal.v4")));
+                assert_eq!(wire["capability"],"arcum.amf.gateway");
+                assert_eq!(wire["operation"],"access");
+                assert_eq!(wire["idempotency_key"],0);
+                let body:serde_json::Value=serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
+                assert_eq!(body["method"],"amf/call");
+                assert_eq!(body["ship"],"ship-a");
+                assert_eq!(body["pilot"],"pilot-a");
+                assert_eq!(body["session_pin"],serde_json::to_value([8u8;32]).unwrap());
+                let response=serde_json::json!({"ok":allowed,"error":if allowed{""}else{"denied"},
+                    "body": if allowed {r#"{"payload":[7]}"#} else {""}});
+                write_frame(&mut stream,&serde_json::to_vec(&response).unwrap()).unwrap();
+                assert!(read_frame(&mut stream).is_err(), "no retry or fallback request");
+            });
+            let mut client=ZhipClient::connect_gateway(&socket,[7;32],"tenant-a","arcum.terminal.v4","arcum.official").unwrap();
+            let result=client.request_amf(("tenant-a","arcum.terminal.v4","arcum.official"), GatewayEnvelope {
+                session_pin:&[8;32],ship:"ship-a",pilot:"pilot-a",expires:4_000_000_000,
+                method:"amf/call",params:serde_json::json!({"service":"test"}),
+            });
+            assert_eq!(result,allowed.then_some(serde_json::json!({"payload":[7]})));
+            drop(client);
+            server.join().unwrap();
+            std::fs::remove_file(socket).unwrap();
+            std::fs::remove_dir(directory).unwrap();
+        }
     }
 }

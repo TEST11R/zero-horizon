@@ -9,6 +9,7 @@ use crate::auth::{
 use crate::bootstrap::VerifiedApp;
 use crate::contracts::{ClientId, PublisherId, TenantId};
 use crate::host_runtime::{HostRuntime, HostRuntimeError};
+use crate::platform_amf::{self, PlatformAmfGateway};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -160,6 +161,7 @@ impl PeerRole<'_> {
                             | "events"
                             | "cancel"
                             | "observe_owned_exit"
+                            | platform_amf::IPC_OP
                     )
             }
         }
@@ -169,6 +171,12 @@ impl PeerRole<'_> {
 pub struct IpcServer {
     runtime: Arc<Mutex<HostRuntime>>,
     terminal_peer: Option<Arc<TerminalPeer>>,
+    platform_amf: Option<Arc<dyn PlatformAmfGateway>>,
+}
+
+struct AuthenticatedSession {
+    identity: VerifiedApp,
+    handshake_key: [u8; 32],
 }
 
 impl IpcServer {
@@ -176,7 +184,16 @@ impl IpcServer {
         Self {
             runtime: Arc::new(Mutex::new(runtime)),
             terminal_peer: None,
+            platform_amf: None,
         }
+    }
+
+    /// Install a trusted, platform-owned AMF backend on this same listener.
+    /// The native MCP enable setting is supplied by trusted startup; the
+    /// default and explicit disabled mode have no backend.
+    pub fn with_platform_amf(mut self, enabled: bool, gateway: Arc<dyn PlatformAmfGateway>) -> Self {
+        self.platform_amf = enabled.then_some(gateway);
+        self
     }
 
     /// Enable the existing Terminal action path for one distinct service UID.
@@ -250,15 +267,16 @@ impl IpcServer {
             let mut stream = stream?;
             let runtime = Arc::clone(&self.runtime);
             let terminal = self.terminal_peer.clone();
+            let gateway = self.platform_amf.clone();
             std::thread::spawn(move || {
-                let _ = handle_client(&runtime, &mut stream, terminal.as_deref());
+                let _ = handle_client(&runtime, &mut stream, terminal.as_deref(), gateway.as_deref());
             });
         }
         Ok(())
     }
 
     pub fn serve_once(&self, stream: &mut UnixStream) -> std::io::Result<()> {
-        handle_client(&self.runtime, stream, self.terminal_peer.as_deref())
+        handle_client(&self.runtime, stream, self.terminal_peer.as_deref(), self.platform_amf.as_deref())
     }
 }
 
@@ -296,6 +314,7 @@ fn handle_client(
     runtime: &Arc<Mutex<HostRuntime>>,
     stream: &mut UnixStream,
     terminal: Option<&TerminalPeer>,
+    gateway: Option<&dyn PlatformAmfGateway>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -317,7 +336,7 @@ fn handle_client(
         body: "challenge".to_owned(),
     };
     write_frame(stream, &serde_json::to_vec(&challenge).unwrap())?;
-    let mut session: Option<VerifiedApp> = None;
+    let mut session: Option<AuthenticatedSession> = None;
     loop {
         let frame = match read_frame(stream) {
             Ok(frame) => frame,
@@ -331,7 +350,7 @@ fn handle_client(
             }
         };
         let response = if role.permits(&request) {
-            dispatch(runtime, &nonce, &mut session, request)
+            dispatch(runtime, &nonce, &mut session, request, gateway)
         } else {
             err("peer scope denied")
         };
@@ -445,8 +464,9 @@ fn dispatch_local_management(
 fn dispatch(
     runtime: &Arc<Mutex<HostRuntime>>,
     nonce: &[u8],
-    session: &mut Option<VerifiedApp>,
+    session: &mut Option<AuthenticatedSession>,
     request: IpcRequest,
+    gateway: Option<&dyn PlatformAmfGateway>,
 ) -> IpcResponse {
     if request.op.starts_with("local_") {
         return dispatch_local_management(runtime, &request);
@@ -457,9 +477,10 @@ fn dispatch(
     if request.op == "enroll_app" {
         return enroll_app(runtime, &request);
     }
-    let Some(identity) = session.clone() else {
+    let Some(authenticated) = session.as_ref() else {
         return err("unauthenticated");
     };
+    let identity = authenticated.identity.clone();
     if request.tenant != identity.tenant.as_str()
         || request.app != identity.client.as_str()
         || (!request.publisher.is_empty() && request.publisher != identity.publisher.as_str())
@@ -470,7 +491,50 @@ fn dispatch(
         Ok(runtime) => runtime,
         Err(_) => return err("busy"),
     };
+    // The legacy application self-management operations cannot mint or
+    // qualify the reserved gateway admission scope.
+    if matches!(request.op.as_str(), "issue_grant" | "register_action")
+        && platform_amf::reserved(&request.action, &request.capability)
+    {
+        return err("platform AMF owner provisioning required");
+    }
     match request.op.as_str() {
+        platform_amf::IPC_OP => {
+            let Some(gateway) = gateway else { return err("AMF unavailable"); };
+            // The envelope contains no caller-selected action, provider,
+            // placement, credentials or alternative destination.
+            if request.action != platform_amf::action_for(identity.client.as_str())
+                || request.capability != platform_amf::CAPABILITY
+                || request.operation != platform_amf::OPERATION
+                || !request.module.is_empty() || request.idempotency_key != 0
+                || request.task_id != 0 || !request.signature.is_empty()
+                || !request.public_key.is_empty() || request.patch != 0
+                || !request.digest.is_empty() || !request.package_signature.is_empty()
+                || !request.group_id.is_empty() || !request.member_node_id.is_empty()
+                || request.pairing_revision != 0 || request.expires_unix_ms != 0
+            {
+                return err("AMF scope denied");
+            }
+            let Some(now) = platform_amf::now_unix() else { return err("AMF unavailable"); };
+            let Some(envelope) = platform_amf::GatewayRequest::decode(&request.input, now)
+                else { return err("AMF scope denied"); };
+            let Ok(before) = runtime.authorize_platform_amf(&identity, &authenticated.handshake_key)
+                else { return err("AMF denied"); };
+            // This trusted local backend uses current application/session
+            // identity and the canonical AMF Guard/effect path, not this
+            // ingress grant as execution authority.
+            let Some(result) = gateway.request(&identity, &envelope)
+                else { return err("AMF denied"); };
+            if platform_amf::now_unix().is_none_or(|at| at < now || at >= envelope.expires)
+                || runtime.authorize_platform_amf(&identity, &authenticated.handshake_key) != Ok(before)
+            {
+                return err("AMF denied");
+            }
+            match serde_json::to_string(&result) {
+                Ok(body) if body.len() <= platform_amf::MAX_RESPONSE => local_ok(body),
+                _ => err("AMF response denied"),
+            }
+        }
         "register_action" => match runtime.register_action(
             &identity.tenant,
             &identity.client,
@@ -691,7 +755,7 @@ fn dispatch(
 fn handshake(
     runtime: &Arc<Mutex<HostRuntime>>,
     nonce: &[u8],
-    session: &mut Option<VerifiedApp>,
+    session: &mut Option<AuthenticatedSession>,
     request: &IpcRequest,
 ) -> IpcResponse {
     let runtime = match runtime.lock() {
@@ -747,7 +811,7 @@ fn handshake(
     {
         return err("denied");
     }
-    *session = Some(identity);
+    *session = Some(AuthenticatedSession { identity, handshake_key: public_key });
     IpcResponse {
         ok: true,
         error: String::new(),

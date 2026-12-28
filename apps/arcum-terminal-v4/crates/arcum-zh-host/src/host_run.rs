@@ -80,9 +80,21 @@ pub(crate) fn run(amf: Option<HostAmfBuilder>) -> Result<(), String> {
         workspace,
         runtime_authority_pin,
     };
-    // Construct the selected upstream before either listener is opened.
-    // Default builds preserve their intentionally closed AMF upstream.
-    let amf = amf.map(|build| build(&cfg.tenant, ids.ship)).transpose()?;
+    // Product mode is a client of the existing Zero Horizon runtime socket.
+    // The older optional embedded host is retained only as explicit lab
+    // evidence. Never let both paths be selected or silently fall back.
+    let platform_client = match env::var("ZH_T4_AMF_PLATFORM_CLIENT") {
+        Ok(value) if value == "true" => true,
+        Ok(value) if value == "false" => false,
+        Err(env::VarError::NotPresent) => false,
+        _ => return Err("invalid AMF platform client configuration".into()),
+    };
+    let amf = match (platform_client, amf) {
+        (true, Some(_)) => return Err("conflicting AMF upstream configuration".into()),
+        (true, None) => Some(platform_amf_client(&cfg)),
+        (false, Some(build)) => Some(build(&cfg.tenant, ids.ship)?),
+        (false, None) => None,
+    };
     let files = Arc::new(HostFileRuntime::new(cfg.clone()));
     let terminals = Arc::new(HostTerminalRuntime::new(cfg.clone()));
     let observe_cfg = cfg.clone();
@@ -118,6 +130,29 @@ pub(crate) fn run(amf: Option<HostAmfBuilder>) -> Result<(), String> {
     }
     let _ = admin_thread.join();
     Ok(())
+}
+
+fn platform_amf_client(cfg: &HostConfig) -> arcum_control::native_runtime::AmfFactory {
+    use crate::zhip::{GatewayEnvelope, ZhipClient};
+    let socket = cfg.socket.clone();
+    let seed = cfg.seed;
+    let tenant = cfg.tenant.clone();
+    let app = cfg.app.clone();
+    let publisher = cfg.publisher.clone();
+    Box::new(move |resolve| Arc::new(move |pin, ship, pilot, expires, method, params| {
+        // Local verified session check, NOT a replacement for the platform's
+        // independent identity resolution and exact canonical operation grant.
+        let current = resolve(pin)?;
+        if current.0 != ship || current.1 != pilot || current.2 != expires {
+            return None;
+        }
+        let mut client = ZhipClient::connect_gateway(&socket, seed, &tenant, &app, &publisher).ok()?;
+        let value = client.request_amf((&tenant, &app, &publisher), GatewayEnvelope {
+            session_pin: pin, ship, pilot, expires, method, params,
+        })?;
+        if resolve(pin)? != current { return None; }
+        Some(value)
+    }))
 }
 
 fn publish_observations(cfg: HostConfig, bind: String) {
