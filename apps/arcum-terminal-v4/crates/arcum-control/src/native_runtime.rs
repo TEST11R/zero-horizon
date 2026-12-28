@@ -10,19 +10,19 @@ use arcum_domain::{
 };
 use arcum_infra::v1::Identity;
 use arcum_store::{
+    StoreError,
     commercial::ship::ShipCommercial,
     mapper::{Purpose, RackRoute},
     route_registry::RouteRegistry,
     ship_authority::runtime_registry::ShipRuntimeRegistry,
-    StoreError,
 };
 use axum::{
+    Form, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Form, Router,
 };
 use serde::Deserialize;
 use std::{
@@ -60,6 +60,7 @@ struct Config {
     vault: Option<VaultConfig>,
     radio: Option<RadioConfig>,
     observation_master: Option<Uuid>,
+    phase8_installer: Option<crate::native_phase8_installer::InstallerConfig>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -145,6 +146,9 @@ fn bad() -> io::Error {
 /// The trusted operator must own/control the full directory chain. Reject
 /// symlinks, writable parents, non-private files and replacement during open.
 pub(crate) fn read_private<T: serde::de::DeserializeOwned>(path: &Path, max: u64) -> io::Result<T> {
+    serde_json::from_slice(&read_private_bytes(path, max)?).map_err(|_| bad())
+}
+pub(crate) fn read_private_bytes(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     if !path.is_absolute() || path.canonicalize()? != path {
         return Err(bad());
     }
@@ -175,7 +179,7 @@ pub(crate) fn read_private<T: serde::de::DeserializeOwned>(path: &Path, max: u64
     if bytes.len() as u64 > max {
         return Err(bad());
     }
-    serde_json::from_slice(&bytes).map_err(|_| bad())
+    Ok(bytes)
 }
 pub(crate) fn now() -> Option<u64> {
     SystemTime::now()
@@ -209,7 +213,6 @@ pub(crate) fn credential(req: &Request) -> Option<[u8; 32]> {
     parse_account_token(tokens[0])
 }
 
-
 fn verify_sessions_for_ship(
     file: &SessionFile,
     ship: Uuid,
@@ -234,11 +237,7 @@ fn verify_session_pin(
         let Some(ships) = s.allowed_ships() else {
             return Err(bad());
         };
-        if s.user.is_nil()
-            || s.hash == [0; 32]
-            || s.expires == 0
-            || !hashes.insert(s.hash)
-        {
+        if s.user.is_nil() || s.hash == [0; 32] || s.expires == 0 || !hashes.insert(s.hash) {
             return Err(bad());
         }
         if same_hash(&s.hash, hash) && s.active && now < s.expires && ships.contains(&ship) {
@@ -348,7 +347,9 @@ async fn login_page() -> Response {
 fn login_failure(status: StatusCode) -> Response {
     let message = match status {
         StatusCode::FORBIDDEN => "This sign-in is not authorized for the current Ship.",
-        StatusCode::SERVICE_UNAVAILABLE => "The native authority service is temporarily unavailable. Your access token was not reset. Try signing in again.",
+        StatusCode::SERVICE_UNAVAILABLE => {
+            "The native authority service is temporarily unavailable. Your access token was not reset. Try signing in again."
+        }
         _ => "Sign-in was not accepted. Check your account access token and try again.",
     };
     let html = login_document().replace(
@@ -515,8 +516,7 @@ pub async fn serve_native_with_runtimes(
 
 /// Resolve only current authenticated host sessions and current registry members.
 /// The callback is confined to trusted host composition, never an HTTP parameter.
-pub type AmfSessionResolver =
-    Arc<dyn Fn(&[u8; 32]) -> Option<(String, String, u64)> + Send + Sync>;
+pub type AmfSessionResolver = Arc<dyn Fn(&[u8; 32]) -> Option<(String, String, u64)> + Send + Sync>;
 pub type AmfFactory =
     Box<dyn FnOnce(AmfSessionResolver) -> crate::native_bridge::AmfUpstream + Send>;
 
@@ -540,12 +540,17 @@ fn session_resolver(auth: Arc<Auth>) -> AmfSessionResolver {
             return None;
         }
         let member = auth.registry.select_member(account.user()).ok()?;
-        if member.ship_id() != auth.ship || member.user_id() != account.user()
+        if member.ship_id() != auth.ship
+            || member.user_id() != account.user()
             || now()? >= account.expires()
         {
             return None;
         }
-        Some((auth.ship.to_string(), member.user_id().to_string(), account.expires()))
+        Some((
+            auth.ship.to_string(),
+            member.user_id().to_string(),
+            account.expires(),
+        ))
     })
 }
 
@@ -662,12 +667,7 @@ async fn serve_native_inner(
         .vault
         .as_ref()
         .map(|v| {
-            arcum_store::vault::VaultStore::open(
-                &routes,
-                v.route.scope,
-                &v.connection,
-                &v.key_path,
-            )
+            arcum_store::vault::VaultStore::open(&routes, v.route.scope, &v.connection, &v.key_path)
         })
         .transpose()
         .map_err(|_| bad())?;
@@ -700,6 +700,11 @@ async fn serve_native_inner(
     )
     .map_err(|_| bad())?;
     let install_origin = cfg.https_origin.clone();
+    let installer = cfg
+        .phase8_installer
+        .as_ref()
+        .map(|c| crate::native_phase8_installer::Installer::load(c, &install_origin))
+        .transpose()?;
     let auth = Arc::new(Auth {
         path: cfg.sessions,
         ship: scope.tenant,
@@ -776,7 +781,8 @@ async fn serve_native_inner(
         .with_state(auth);
     let app = app
         .merge(public)
-        .merge(crate::native_enrollment::router(enrollment));
+        .merge(crate::native_enrollment::router(enrollment))
+        .merge(crate::native_phase8_installer::router(installer));
     let app = match observations {
         Some(h) => app.merge(h.router()),
         None => app,
@@ -929,8 +935,10 @@ mod login_reliability_tests {
         assert_eq!(acct_a_on_b.active_ship_id(), Some(ship_b));
 
         // Session for ship B only must return None (401) on ship A, not Err (503).
-        assert!(verify_sessions_for_ship(&file, ship_a, &tok_b, 1000)
-            .unwrap()
-            .is_none());
+        assert!(
+            verify_sessions_for_ship(&file, ship_a, &tok_b, 1000)
+                .unwrap()
+                .is_none()
+        );
     }
 }

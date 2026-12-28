@@ -33,3 +33,8 @@ required-features = ["live"]
 name = "mapper_live"
 path = "tests/mapper_live.rs"
 required-features = ["live"]
+
+[[test]]
+name = "phase8_live"
+path = "tests/phase8_live.rs"
+required-features = ["live"]

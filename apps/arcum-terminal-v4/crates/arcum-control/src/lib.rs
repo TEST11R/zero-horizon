@@ -343,6 +343,7 @@ pub mod native_runtime;
 pub mod native_admin;
 
 pub mod native_enrollment;
+mod native_phase8_installer;
 
 mod native_observation;
 

@@ -330,11 +330,36 @@ impl NativeBridge {
                 "/v4/ship/install-token",
                 post(install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
             )
+            .route(
+                "/v4/enroll/tokens",
+                post(phase8_install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/v4/enroll/revoke",
+                post(phase8_revoke).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
             .route("/v4/ship/jobs", get(jobs))
             .route("/v4/ship", get(ship))
             .route("/v4/ship/inventory", get(inventory))
             .route("/v4/ship/workspace", get(workspace))
             .route("/v4/ship/entitlements", get(entitlements))
+            .route("/v4/gateway/catalog", get(gateway::catalog))
+            .route(
+                "/v4/gateway/providers",
+                post(gateway::register).layer(axum::extract::DefaultBodyLimit::max(8192)),
+            )
+            .route(
+                "/v4/gateway/providers/{id}/test",
+                post(gateway::test_provider).layer(axum::extract::DefaultBodyLimit::max(32768)),
+            )
+            .route(
+                "/v4/gateway/invoke",
+                post(gateway::invoke).layer(axum::extract::DefaultBodyLimit::max(65536)),
+            )
+            .route(
+                "/v4/gateway/providers/{id}",
+                axum::routing::delete(gateway::remove),
+            )
             .route("/v4/ship/connector-templates", get(connector_templates))
             .route(
                 "/v4/ship/connectors",
@@ -1976,6 +2001,89 @@ async fn install_token(
     Ok(r)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phase8TokenRequest {
+    count: u16,
+    expires_at: u64,
+}
+async fn phase8_install_token(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<Phase8TokenRequest>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let (store, origin) = s
+        .install_tokens
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
+        || origins.next().is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let store = store.clone();
+    let result=tokio::task::spawn_blocking(move||{
+        let ctx=s.registry.select_member(a.user).map_err(status)?;
+        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n>=a.expires{return Err(StatusCode::UNAUTHORIZED);}
+        if !arcum_store::ship_authority::enrollment::phase8_token_bounds(q.count,q.expires_at,n){
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if let Some(c)=s.commercial.as_ref(){c.check_inventory_allowance(u32::from(q.count)).map_err(status)?;}
+        let token=store.issue_phase8_install(&ctx,q.count,q.expires_at,n).map_err(status)?;
+        Ok::<_,StatusCode>(serde_json::json!({"token":token,"count":q.count,"expires_at":q.expires_at,"initial_permissions":"read-only"}))
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut response = Json(result).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phase8RevokeRequest {
+    resource: Uuid,
+    generation: Uuid,
+    request: Uuid,
+}
+async fn phase8_revoke(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<Phase8RevokeRequest>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let (store, origin) = s
+        .install_tokens
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if origins.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
+        || origins.next().is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        let ctx = s.registry.select_member(a.user).map_err(status)?;
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n >= a.expires {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        store
+            .revoke_phase8_install(&ctx, q.resource, q.generation, q.request, n)
+            .map_err(status)?;
+        Ok::<_, StatusCode>(())
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 async fn file_script(auth: Option<Extension<VerifiedAccount>>) -> Result<Response, StatusCode> {
     account(auth)?;
     Ok(asset(
@@ -3490,3 +3598,6 @@ mod amf_upstream_tests {
         );
     }
 }
+
+#[path = "native_bridge_gateway.rs"]
+mod gateway;

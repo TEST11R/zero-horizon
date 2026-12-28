@@ -2,7 +2,7 @@
 //! read bindings. All writes are same-table CAS against Ship authority.
 //! The platform qualification catalog remains independently trusted; no
 //! customer-selected issuer or tool can extend its ceiling.
-use super::access::{typed_row, NativeRows, Row, ShipAccessStore, Stored};
+use super::access::{NativeRows, Row, ShipAccessStore, Stored, typed_row};
 use super::leases::{ExecutionInput, Job, McpCall, ShipLeaseStore};
 use super::*;
 use arcum_domain::{
@@ -11,7 +11,7 @@ use arcum_domain::{
     },
     execution_authority::{Capability, CurrentAuthority, Lease, MAX_LEASE_SECONDS},
     inventory::{
-        validate_inventory, InventoryResource, RelationRule, ResourceRelation, ResourceType,
+        InventoryResource, RelationRule, ResourceRelation, ResourceType, validate_inventory,
     },
     organization::CollectionKind,
     typed_read::{ReadDispatch, ReadRequest, ReadTool},
@@ -103,7 +103,9 @@ fn policy_count_allowed(
     {
         return false;
     }
-    let mut reads = tools.iter().filter(|t| t.supports(resource_type, InventoryRead));
+    let mut reads = tools
+        .iter()
+        .filter(|t| t.supports(resource_type, InventoryRead));
     matches!(reads.next(), Some(t) if t.kind == arcum_domain::typed_read::OperationKind::HostFacts)
         && reads.next().is_none()
 }
@@ -210,7 +212,7 @@ impl ShipRuntimeRegistry {
         Ok(Self(ShipAccessStore::open(registry, scope, connection)?))
     }
     pub(super) fn rows(&self) -> &NativeRows {
-        &self.0 .0
+        &self.0.0
     }
     pub(super) fn reader(&self) -> &ShipAuthorityReader {
         &self.rows().0
@@ -445,8 +447,8 @@ impl ShipRuntimeRegistry {
         catalog: &Catalog<'_>,
         change: HostFactsChange,
     ) -> Result<bool, StoreError> {
-        use arcum_domain::execution_authority::Mode;
         use Capability::{FilesRead, FilesWrite, InventoryRead, TerminalOpen};
+        use arcum_domain::execution_authority::Mode;
         let now = resolution_time()?;
         let snap = self.snapshot(change.fence)?;
         snap.domain
@@ -773,6 +775,29 @@ impl ShipRuntimeRegistry {
         observation: &arcum_domain::server::Observation,
         now: u64,
     ) -> Result<(), StoreError> {
+        self.verify_current_observation(master, catalog, observation, now, |g| {
+            observation.verifies(g, now)
+        })
+    }
+    pub fn verify_agent_heartbeat(
+        &self,
+        master: Uuid,
+        catalog: &Catalog<'_>,
+        heartbeat: &arcum_domain::server::AgentHeartbeat,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.verify_current_observation(master, catalog, &heartbeat.observation, now, |g| {
+            heartbeat.verifies(g, now)
+        })
+    }
+    fn verify_current_observation(
+        &self,
+        master: Uuid,
+        catalog: &Catalog<'_>,
+        observation: &arcum_domain::server::Observation,
+        now: u64,
+        verifier: impl FnOnce(&arcum_domain::enrollment::Generation) -> bool,
+    ) -> Result<(), StoreError> {
         let reader = self.reader();
         if observation.ship != reader.scope.tenant
             || observation.signing_bytes().is_none()
@@ -797,10 +822,7 @@ impl ShipRuntimeRegistry {
         }
         let generation = super::enrollment::ShipEnrollmentStore(reader.clone())
             .active_generation(&snap, observation.resource)?;
-        if !generation
-            .as_ref()
-            .is_some_and(|g| observation.verifies(g, now))
-        {
+        if !generation.as_ref().is_some_and(verifier) {
             return Err(StoreError::Denied);
         }
         self.rows().recheck(&snap)

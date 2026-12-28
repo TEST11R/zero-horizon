@@ -5,10 +5,10 @@ use arcum_domain::{
     entitlements::{ExecutorMode, ShipEntitlements},
 };
 use arcum_store::ship_authority::automation::{
-    require_human_master, AutomationError, ShipAutomationStore, TransferInput,
+    AutomationError, ShipAutomationStore, TransferInput, require_human_master,
 };
 use axum::{body::Bytes, extract::Path, http::Method};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 type ApiResult<T> = Result<T, Response>;
 
@@ -1149,7 +1149,9 @@ pub(super) async fn record_existing_mutations(
             "/v4/ship/files/copy" => Some("file.copied"),
             "/v4/ship/files/move" => Some("file.moved"),
             "/v4/ship/blobs" => Some("blob.uploaded"),
-            "/v4/ship/install-token" => Some("server.enrollment_requested"),
+            "/v4/ship/install-token" | "/v4/enroll/tokens" => Some("server.enrollment_requested"),
+            "/v4/enroll/revoke" => Some("server.enrollment_revoked"),
+            "/v4/gateway/providers" => Some("connector.gateway_provider_registered"),
             "/v4/ship/console/open" => Some("server.console_opened"),
             "/v4/radio/timeline" => Some("radio.timeline_posted"),
             "/v4/radio/chats" => Some("radio.chat_posted"),

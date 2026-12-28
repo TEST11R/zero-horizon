@@ -1,16 +1,19 @@
 //! Volatile device-signed observation feed. No command dispatch or privileges.
 use crate::native_runtime::now;
-use arcum_domain::{inventory::ResourceType, server::Observation};
+use arcum_domain::{
+    inventory::ResourceType,
+    server::{AgentHeartbeat, DiskMetrics, Observation},
+};
 use arcum_infra::v1::{DeviceScope, Telemetry};
 use arcum_store::{
-    ship_authority::runtime_registry::{Catalog, ShipRuntimeRegistry},
     StoreError,
+    ship_authority::runtime_registry::{Catalog, ShipRuntimeRegistry},
 };
 use axum::{
+    Json, Router,
     extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::post,
-    Json, Router,
 };
 use serde::Serialize;
 use std::{
@@ -48,12 +51,14 @@ pub struct Sample {
     pub architecture: String,
     pub metrics: arcum_domain::server::ServerMetrics,
     pub cpu_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskMetrics>,
 }
 pub struct Hub {
     registry: ShipRuntimeRegistry,
     master: Uuid,
     types: HashSet<ResourceType>,
-    rows: Mutex<Cache<(Observation, Option<f64>)>>,
+    rows: Mutex<Cache<(Observation, Option<f64>, Option<DiskMetrics>)>>,
     slot: Arc<tokio::sync::Semaphore>,
 }
 impl Hub {
@@ -71,6 +76,16 @@ impl Hub {
         })
     }
     fn accept(&self, o: Observation) -> Result<(), StoreError> {
+        self.accept_sample(o, None)
+    }
+    fn accept_heartbeat(&self, heartbeat: AgentHeartbeat) -> Result<(), StoreError> {
+        self.accept_sample(heartbeat.observation.clone(), Some(heartbeat))
+    }
+    fn accept_sample(
+        &self,
+        o: Observation,
+        heartbeat: Option<AgentHeartbeat>,
+    ) -> Result<(), StoreError> {
         let n = now().ok_or(StoreError::Denied)?;
         if o.signing_bytes().is_none() || !cache::is_current(o.observed_at, n) {
             return Err(StoreError::Denied);
@@ -88,14 +103,21 @@ impl Hub {
             tools: &[],
             issuers: &[],
         };
-        self.registry
-            .verify_server_observation(self.master, &catalog, &o, n)?;
+        let disk = if let Some(h) = heartbeat {
+            self.registry
+                .verify_agent_heartbeat(self.master, &catalog, &h, n)?;
+            Some(h.disk)
+        } else {
+            self.registry
+                .verify_server_observation(self.master, &catalog, &o, n)?;
+            None
+        };
         // A native authority lookup may take long enough for a previously
         // fresh sample to expire. Re-evaluate under the cache lock at publish.
         let mut rows = self.rows.lock().map_err(|_| StoreError::Conflict)?;
         let completed_at = now().ok_or(StoreError::Denied)?;
         rows.publish(next, completed_at, |previous| {
-            let cpu = previous.and_then(|(old, _)| {
+            let cpu = previous.and_then(|(old, _, _)| {
                 if old.metrics.uptime_seconds > o.metrics.uptime_seconds {
                     return None;
                 }
@@ -112,7 +134,7 @@ impl Hub {
                 }
                 Some(100.0 * (dt - di) as f64 / dt as f64)
             });
-            (o, cpu)
+            (o, cpu, disk)
         })
         .map_err(cache_error)
     }
@@ -126,6 +148,7 @@ impl Hub {
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
             .route("/v4/observe", post(ingest))
+            .route("/v4/agent/heartbeat", post(ingest_heartbeat))
             .layer(DefaultBodyLimit::max(4096))
             .with_state(self)
     }
@@ -133,7 +156,7 @@ impl Hub {
 /// Reads only evidence already verified by Hub::accept. Bridge must supply
 /// the current device binding from the authorized native workspace.
 pub(crate) struct TelemetryView<'a> {
-    rows: &'a Mutex<Cache<(Observation, Option<f64>)>>,
+    rows: &'a Mutex<Cache<(Observation, Option<f64>, Option<DiskMetrics>)>>,
     as_of: u64,
 }
 
@@ -143,7 +166,7 @@ impl Telemetry for TelemetryView<'_> {
 
     fn latest_sample(&self, device: DeviceScope) -> Result<Option<Sample>, StoreError> {
         let rows = self.rows.lock().map_err(|_| StoreError::Conflict)?;
-        let Some((observation, cpu_percent)) = rows.latest(
+        let Some((observation, cpu_percent, disk)) = rows.latest(
             device.ship.get(),
             device.resource.get(),
             device.device.get(),
@@ -159,6 +182,7 @@ impl Telemetry for TelemetryView<'_> {
             architecture: observation.architecture.clone(),
             metrics: observation.metrics.clone(),
             cpu_percent: *cpu_percent,
+            disk: disk.clone(),
         }))
     }
 }
@@ -186,10 +210,33 @@ async fn ingest(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn ingest_heartbeat(
+    State(h): State<Arc<Hub>>,
+    Json(heartbeat): Json<AgentHeartbeat>,
+) -> Result<StatusCode, StatusCode> {
+    let slot = h
+        .slot
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        h.accept_heartbeat(heartbeat)
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|e| match e {
+        StoreError::Denied | StoreError::Missing => StatusCode::FORBIDDEN,
+        StoreError::Conflict => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::num::{NonZeroU128, NonZeroU64};
+    use std::num::{NonZeroU64, NonZeroU128};
 
     #[test]
     fn compatibility_projection_requires_exact_current_device_scope() {
@@ -222,7 +269,9 @@ mod tests {
         // of a signed sample itself is still enforced by the native store.
         let mut cache = Cache::new();
         cache
-            .publish(stamp(&observation), 100, |_| (observation, Some(50.0)))
+            .publish(stamp(&observation), 100, |_| {
+                (observation, Some(50.0), None)
+            })
             .unwrap();
         let rows = Mutex::new(cache);
         let view = TelemetryView {

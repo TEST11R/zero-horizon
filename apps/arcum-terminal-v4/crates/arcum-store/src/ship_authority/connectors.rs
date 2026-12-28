@@ -5,7 +5,7 @@
 
 use super::*;
 use arcum_domain::connectors::{ConnectorRecord, DynamicToolRecord};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 use std::collections::{HashMap, HashSet};
 
 const CONNECTOR_KIND: &str = "CONNECTOR_V1";
@@ -55,8 +55,14 @@ fn decode<T: DeserializeOwned>(
     owner: &str,
     kind: &str,
 ) -> Result<(String, T, i64, String), StoreError> {
-    let [Scalar::Text(id), Scalar::Text(own), Scalar::Text(body), Scalar::Text(k), Scalar::Text(state), Scalar::Integer(revision)] =
-        values
+    let [
+        Scalar::Text(id),
+        Scalar::Text(own),
+        Scalar::Text(body),
+        Scalar::Text(k),
+        Scalar::Text(state),
+        Scalar::Integer(revision),
+    ] = values
     else {
         return Err(StoreError::Decode);
     };
@@ -168,7 +174,9 @@ impl ShipConnectorStore {
         ) {
             Ok(Outcome::Committed(_)) => Ok(record.clone()),
             Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine("connector commit outcome unknown".into())),
+            _ => Err(StoreError::Engine(
+                "connector commit outcome unknown".into(),
+            )),
         }
     }
 
@@ -330,7 +338,9 @@ impl ShipConnectorStore {
         ) {
             Ok(Outcome::Committed(_)) => Ok(tool.clone()),
             Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine("dynamic tool commit outcome unknown".into())),
+            _ => Err(StoreError::Engine(
+                "dynamic tool commit outcome unknown".into(),
+            )),
         }
     }
 
@@ -456,12 +466,11 @@ impl ShipConnectorStore {
                 _ => return Err(StoreError::Decode),
             };
             let values = decode_scalars(&bytes).map_err(|_| StoreError::Decode)?;
-            let (_, existing, existing_rev, _) =
-                decode::<arcum_domain::connectors::ConnectorPilotGrant>(
-                    &values,
-                    &owner,
-                    CONNECTOR_GRANT_KIND,
-                )?;
+            let (_, existing, existing_rev, _) = decode::<
+                arcum_domain::connectors::ConnectorPilotGrant,
+            >(
+                &values, &owner, CONNECTOR_GRANT_KIND
+            )?;
             let mut updated = grant.clone();
             updated.id = existing.id;
             updated.created_at = existing.created_at;
@@ -494,7 +503,9 @@ impl ShipConnectorStore {
             ) {
                 Ok(Outcome::Committed(_)) => Ok(updated),
                 Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-                _ => Err(StoreError::Engine("connector grant update outcome unknown".into())),
+                _ => Err(StoreError::Engine(
+                    "connector grant update outcome unknown".into(),
+                )),
             };
         }
 
@@ -529,7 +540,9 @@ impl ShipConnectorStore {
         ) {
             Ok(Outcome::Committed(_)) => Ok(grant.clone()),
             Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine("connector grant commit outcome unknown".into())),
+            _ => Err(StoreError::Engine(
+                "connector grant commit outcome unknown".into(),
+            )),
         }
     }
 
@@ -696,7 +709,9 @@ impl ShipConnectorStore {
         ) {
             Ok(Outcome::Committed(_)) => Ok(log.clone()),
             Err(libssdb::client::Error::Rejected) => Err(StoreError::Conflict),
-            _ => Err(StoreError::Engine("invocation log commit outcome unknown".into())),
+            _ => Err(StoreError::Engine(
+                "invocation log commit outcome unknown".into(),
+            )),
         }
     }
 
@@ -776,9 +791,7 @@ impl ShipConnectorStore {
         self.verify_ctx(ctx)?;
         let grant_opt = self.get_pilot_grant(ctx, ctx.user_id(), connector_id)?;
         let active_grant = match ctx.role() {
-            arcum_domain::ship::ShipRole::Master => {
-                grant_opt.filter(|g| g.is_active_at(now))
-            }
+            arcum_domain::ship::ShipRole::Master => grant_opt.filter(|g| g.is_active_at(now)),
             arcum_domain::ship::ShipRole::Crew => match grant_opt {
                 Some(g) if g.is_active_at(now) => Some(g),
                 _ => return Ok(Err(ConnectorGrantDenial::NoActiveGrant)),
@@ -798,9 +811,7 @@ impl ShipConnectorStore {
             let mut tok_30d: u64 = 0;
             let mut spend_30d: u64 = 0;
             for l in &logs {
-                if l.pilot_id == ctx.user_id()
-                    && l.connector_id == connector_id
-                    && l.status == "ok"
+                if l.pilot_id == ctx.user_id() && l.connector_id == connector_id && l.status == "ok"
                 {
                     if l.created_at >= minute_cutoff {
                         req_1m = req_1m.saturating_add(l.request_count);
@@ -811,7 +822,8 @@ impl ShipConnectorStore {
                     }
                 }
             }
-            if g.rate_limit_per_min > 0 && req_1m.saturating_add(1) > u64::from(g.rate_limit_per_min)
+            if g.rate_limit_per_min > 0
+                && req_1m.saturating_add(1) > u64::from(g.rate_limit_per_min)
             {
                 return Ok(Err(ConnectorGrantDenial::RateLimited));
             }
@@ -846,7 +858,6 @@ impl ShipConnectorStore {
 
         Ok(Ok(()))
     }
-
 }
 
 #[cfg(test)]
@@ -854,8 +865,8 @@ mod tests {
     use super::*;
     use crate::{
         mapper::RackRoute,
-        ship_authority::bootstrap::{initialize_empty_ship_lab, Bootstrap},
-        vault::{initialize_empty_vault_rack, VaultKey, VaultStore, TABLE as VAULT_TABLE},
+        ship_authority::bootstrap::{Bootstrap, initialize_empty_ship_lab},
+        vault::{TABLE as VAULT_TABLE, VaultKey, VaultStore, initialize_empty_vault_rack},
     };
     use arcum_domain::connectors::{
         ConnectorSource, ConnectorTransport, DynamicToolKind, SecretKind,
@@ -923,10 +934,15 @@ mod tests {
 
         let vault_key = dir.join("vault.key");
         let _ = VaultKey::load_or_create(&vault_key).unwrap();
-        let vault = VaultStore::open(&registry, vault_route.scope, &vault_conn, &vault_key).unwrap();
+        let vault =
+            VaultStore::open(&registry, vault_route.scope, &vault_conn, &vault_key).unwrap();
 
         let reader = ShipAuthorityReader::open(&registry, ship_route.scope, &ship_conn).unwrap();
-        let ctx = reader.memberships(ship_route.scope).unwrap().select(master).unwrap();
+        let ctx = reader
+            .memberships(ship_route.scope)
+            .unwrap()
+            .select(master)
+            .unwrap();
         let store = ShipConnectorStore::open(&registry, ship_route.scope, &ship_conn).unwrap();
 
         let raw_secret = b"sk-live-never-in-db-ship-4242";
@@ -1002,14 +1018,19 @@ mod tests {
         store.register_tool(&ctx, &model).unwrap();
         store.register_tool(&ctx, &mcp_tool).unwrap();
 
-        assert_eq!(store.list_tools(&ctx, template_conn.id).unwrap(), vec![model]);
-        assert_eq!(store.list_tools(&ctx, custom_conn.id).unwrap(), vec![mcp_tool]);
+        assert_eq!(
+            store.list_tools(&ctx, template_conn.id).unwrap(),
+            vec![model]
+        );
+        assert_eq!(
+            store.list_tools(&ctx, custom_conn.id).unwrap(),
+            vec![mcp_tool]
+        );
 
         // Critical invariant: db-ship on disk contains ZERO plaintext secret bytes
-        let ship_table_raw = std::fs::read_to_string(
-            dir.join("db-ship/apps/ship/tables/ship-memberships.json"),
-        )
-        .unwrap();
+        let ship_table_raw =
+            std::fs::read_to_string(dir.join("db-ship/apps/ship/tables/ship-memberships.json"))
+                .unwrap();
         assert!(!ship_table_raw.contains("sk-live-never-in-db-ship-4242"));
         assert!(ship_table_raw.contains(&secret_meta.secret_id.to_string()));
 
@@ -1175,7 +1196,10 @@ mod tests {
             };
             store.record_invocation_log(&ai_ctx, &log).unwrap();
         }
-        assert_eq!(store.list_invocation_logs(&master_ctx, 10).unwrap().len(), 2);
+        assert_eq!(
+            store.list_invocation_logs(&master_ctx, 10).unwrap().len(),
+            2
+        );
 
         // 4. Rate-limit rejection (3rd request within 60s exceeds 2/min)
         assert_eq!(
@@ -1196,7 +1220,15 @@ mod tests {
         // 6. Within token limit (100 tokens) but exceeds 50c spend cap (20 + 35 = 55 > 50)
         assert_eq!(
             store
-                .authorize_connector_invocation(&ai_ctx, conn.id, "gpt-4.1", 100, 35, None, now + 70)
+                .authorize_connector_invocation(
+                    &ai_ctx,
+                    conn.id,
+                    "gpt-4.1",
+                    100,
+                    35,
+                    None,
+                    now + 70
+                )
                 .unwrap(),
             Err(ConnectorGrantDenial::SpendLimitExceeded)
         );
@@ -1235,5 +1267,198 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
-
+}
+// Phase 8 provider configuration is an application binding only. The
+// legacy ConnectorRecord stays disabled so it can never invoke a second
+// local executor. Availability and invocation come from the canonical
+// Mini Horizon AMF catalogue and Guard through the existing upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayProviderKind {
+    OpenAi,
+    HuggingFace,
+    LocalLlm,
+}
+impl GatewayProviderKind {
+    pub fn provider(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::HuggingFace => "huggingface",
+            Self::LocalLlm => "zero-ai",
+        }
+    }
+    pub fn canonical_provider(self) -> &'static str {
+        match self {
+            Self::OpenAi => "ai.openai",
+            Self::HuggingFace => "ai.huggingface",
+            Self::LocalLlm => "ai.local-llm",
+        }
+    }
+    pub fn requires_secret(self) -> bool {
+        self != Self::LocalLlm
+    }
+}
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayProviderBinding {
+    pub id: Uuid,
+    pub ship: Uuid,
+    pub kind: GatewayProviderKind,
+    pub enabled: bool,
+    pub revision: u64,
+}
+impl ShipConnectorStore {
+    pub fn register_gateway_provider(
+        &self,
+        ctx: &ShipContext,
+        record: &ConnectorRecord,
+        kind: GatewayProviderKind,
+    ) -> Result<GatewayProviderBinding, StoreError> {
+        use super::access::{NativeRows, typed_row};
+        self.verify_ctx(ctx)?;
+        let snap = self.0.snapshot(self.0.scope)?;
+        snap.domain
+            .require_master(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        if record.ship_id != ctx.ship_id()
+            || record.enabled
+            || record.provider != kind.provider()
+            || record.validate().is_err()
+        {
+            return Err(StoreError::Denied);
+        }
+        let binding = GatewayProviderBinding {
+            id: record.id,
+            ship: record.ship_id,
+            kind,
+            enabled: true,
+            revision: 1,
+        };
+        NativeRows(self.0.clone()).commit(
+            &snap,
+            vec![],
+            vec![
+                typed_row(
+                    format!("@connector/{}", record.id),
+                    Self::connector_owner(record.ship_id),
+                    CONNECTOR_KIND,
+                    "DISABLED",
+                    1,
+                    record,
+                )?,
+                typed_row(
+                    format!("@gateway-provider/{}", binding.id),
+                    format!("@gateway-provider/{}", binding.ship),
+                    "GATEWAY_PROVIDER_V1",
+                    "ACTIVE",
+                    1,
+                    &binding,
+                )?,
+            ],
+        )?;
+        Ok(binding)
+    }
+    pub fn gateway_provider(
+        &self,
+        ctx: &ShipContext,
+        id: Uuid,
+    ) -> Result<Option<GatewayProviderBinding>, StoreError> {
+        use super::access::NativeRows;
+        self.verify_ctx(ctx)?;
+        let snap = self.0.snapshot(self.0.scope)?;
+        snap.domain
+            .revalidate(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        let rows = NativeRows(self.0.clone());
+        let Some((stored, revision, state)) = rows.read::<GatewayProviderBinding>(
+            &snap,
+            &format!("@gateway-provider/{id}"),
+            &format!("@gateway-provider/{}", ctx.ship_id()),
+            "GATEWAY_PROVIDER_V1",
+        )?
+        else {
+            return Ok(None);
+        };
+        let b = stored.value;
+        if b.id != id
+            || b.ship != ctx.ship_id()
+            || b.revision != revision
+            || state != if b.enabled { "ACTIVE" } else { "DISABLED" }
+        {
+            return Err(StoreError::Denied);
+        }
+        rows.recheck(&snap)?;
+        Ok(Some(b))
+    }
+    pub fn list_gateway_providers(
+        &self,
+        ctx: &ShipContext,
+    ) -> Result<Vec<GatewayProviderBinding>, StoreError> {
+        use super::access::NativeRows;
+        self.verify_ctx(ctx)?;
+        let snap = self.0.snapshot(self.0.scope)?;
+        snap.domain
+            .revalidate(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        let rows = NativeRows(self.0.clone());
+        let mut result = Vec::new();
+        for (key, stored, revision, state) in rows.list::<GatewayProviderBinding>(
+            &snap,
+            &format!("@gateway-provider/{}", ctx.ship_id()),
+            "GATEWAY_PROVIDER_V1",
+        )? {
+            let b = stored.value;
+            if key != format!("@gateway-provider/{}", b.id)
+                || b.ship != ctx.ship_id()
+                || b.revision != revision
+                || state != if b.enabled { "ACTIVE" } else { "DISABLED" }
+            {
+                return Err(StoreError::Denied);
+            }
+            result.push(b);
+        }
+        rows.recheck(&snap)?;
+        Ok(result)
+    }
+    pub fn disable_gateway_provider(&self, ctx: &ShipContext, id: Uuid) -> Result<(), StoreError> {
+        use super::access::{NativeRows, typed_row};
+        self.verify_ctx(ctx)?;
+        let snap = self.0.snapshot(self.0.scope)?;
+        snap.domain
+            .require_master(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        let rows = NativeRows(self.0.clone());
+        let key = format!("@gateway-provider/{id}");
+        let owner = format!("@gateway-provider/{}", ctx.ship_id());
+        let (stored, revision, state) = rows
+            .read::<GatewayProviderBinding>(&snap, &key, &owner, "GATEWAY_PROVIDER_V1")?
+            .ok_or(StoreError::Missing)?;
+        let mut b = stored.value;
+        if b.id != id
+            || b.ship != ctx.ship_id()
+            || b.revision != revision
+            || state != "ACTIVE"
+            || !b.enabled
+        {
+            return Err(StoreError::Denied);
+        }
+        b.enabled = false;
+        b.revision = b.revision.checked_add(1).ok_or(StoreError::Limit)?;
+        rows.commit(
+            &snap,
+            vec![(
+                stored.row,
+                stored.version,
+                typed_row(
+                    key,
+                    owner,
+                    "GATEWAY_PROVIDER_V1",
+                    "DISABLED",
+                    b.revision,
+                    &b,
+                )?,
+            )],
+            vec![],
+        )
+    }
 }

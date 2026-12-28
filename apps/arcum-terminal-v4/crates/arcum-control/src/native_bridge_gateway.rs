@@ -1,0 +1,363 @@
+// Phase 8 provider hub is an application facade over the existing canonical
+// AMF upstream. No local HTTP/LLM execution or second transport is installed.
+use super::*;
+use arcum_domain::connectors::{ConnectorRecord, ConnectorSource, ConnectorTransport, SecretKind};
+use arcum_store::ship_authority::connectors::{GatewayProviderBinding, GatewayProviderKind};
+use serde_json::{Value, json};
+
+fn exact_origin(state: &NativeBridge, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let (_, origin) = state
+        .install_tokens
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut values = headers.get_all(header::ORIGIN).iter();
+    if values.next().and_then(|v| v.to_str().ok()) != Some(origin.as_str())
+        || values.next().is_some()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(())
+}
+fn current(
+    state: &NativeBridge,
+    a: &VerifiedAccount,
+) -> Result<arcum_domain::ship::ShipContext, StatusCode> {
+    let ctx = state.registry.select_member(a.user).map_err(status)?;
+    if now().is_none_or(|n| n >= a.expires)
+        || a.active_ship_id != Some(ctx.ship_id())
+        || !a.ships.contains(&ctx.ship_id())
+        || a.user != ctx.user_id()
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(ctx)
+}
+fn error(e: AmfUpstreamError) -> Response {
+    let (status, outcome) = match e {
+        AmfUpstreamError::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid"),
+        AmfUpstreamError::Denied => (StatusCode::FORBIDDEN, "refused"),
+        AmfUpstreamError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        AmfUpstreamError::OutcomeUnknown => (StatusCode::CONFLICT, "unknown"),
+    };
+    let mut response = (status, Json(json!({"outcome":outcome,"retryable":false}))).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+fn upstream(
+    state: &NativeBridge,
+    a: &VerifiedAccount,
+    ctx: &arcum_domain::ship::ShipContext,
+    method: &str,
+    params: Value,
+) -> Result<Value, AmfUpstreamError> {
+    let pin = a.session_pin.as_ref().ok_or(AmfUpstreamError::Denied)?;
+    let caller = state
+        .amf_upstream
+        .as_ref()
+        .ok_or(AmfUpstreamError::Unavailable)?;
+    let result = caller(
+        pin,
+        &ctx.ship_id().to_string(),
+        &ctx.user_id().to_string(),
+        a.expires,
+        method,
+        params,
+    )?;
+    if now().is_none_or(|n| n >= a.expires) {
+        return Err(if method == "amf/call" {
+            AmfUpstreamError::OutcomeUnknown
+        } else {
+            AmfUpstreamError::Denied
+        });
+    }
+    Ok(result)
+}
+fn catalogue_current(c: &Value, n: u64) -> bool {
+    c["revision"].as_u64().is_some_and(|v| v > 0)
+        && c["digest"].as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        })
+        && c["expires"].as_u64().is_some_and(|exp| exp > n)
+        && c["guard"] == "required_per_call"
+        && c["anp_ready"].is_boolean()
+        && c["services"].as_array().is_some_and(|services| {
+            services.len() <= 128
+                && services.iter().all(|p| {
+                    p["service"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 256)
+                        && p["provider"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.len() <= 256)
+                        && p["operations"].as_array().is_some_and(|ops| {
+                            ops.len() <= 128
+                                && ops.iter().all(|op| {
+                                    op.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256)
+                                })
+                        })
+                })
+        })
+}
+fn matching_service(c: &Value, b: &GatewayProviderBinding, p: &Value, n: u64) -> bool {
+    b.enabled
+        && catalogue_current(c, n)
+        && p["revision"] == c["revision"]
+        && p["digest"] == c["digest"]
+        && p["expires"]
+            .as_u64()
+            .is_some_and(|t| t > n && t <= c["expires"].as_u64().unwrap_or(0))
+        && c["services"].as_array().is_some_and(|services| {
+            services.iter().any(|s| {
+                s["provider"] == b.kind.canonical_provider()
+                    && s["service"] == p["service"]
+                    && s["operations"]
+                        .as_array()
+                        .is_some_and(|ops| ops.iter().any(|op| op == &p["operation"]))
+            })
+        })
+}
+pub(super) async fn catalog(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    let result=tokio::task::spawn_blocking(move||{
+        let ctx=current(&s,&a)?;
+        let store=s.connectors.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let bindings=store.list_gateway_providers(&ctx).map_err(status)?;
+        let mut registered=Vec::new();
+        for binding in bindings {
+            let record=store.get_connector(&ctx,binding.id).map_err(status)?.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            registered.push(json!({"binding":binding,"name":record.name,"provider":record.provider,"has_vault_secret":record.secret_ref_id.is_some()}));
+        }
+        let canonical=upstream(&s,&a,&ctx,"amf/status",json!({})).ok().filter(|c|now().is_some_and(|n|catalogue_current(c,n)));
+        if now().is_none_or(|n|n>=a.expires){return Err(StatusCode::UNAUTHORIZED);}
+        Ok::<_,StatusCode>(json!({"ship":ctx.ship_id(),"registered":registered,"templates":arcum_domain::connectors::builtin_connector_templates(),"platform_status":if canonical.is_some(){"current"}else{"unavailable"},"platform":canonical}))
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(private(result))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProviderRequest {
+    name: String,
+    provider: GatewayProviderKind,
+    secret_value: Option<String>,
+}
+pub(super) async fn register(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(mut q): Json<ProviderRequest>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    exact_origin(&s, &headers)?;
+    let result=tokio::task::spawn_blocking(move||{
+        let ctx=current(&s,&a)?;
+        if ctx.role()!=ShipRole::Master{return Err(StatusCode::FORBIDDEN);}
+        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let store=s.connectors.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let (source,transport,endpoint)=match q.provider {
+            GatewayProviderKind::OpenAi=>(ConnectorSource::Template{template_id:"openai-api".into()},ConnectorTransport::OpenAiCompatible,"https://api.openai.com/v1"),
+            GatewayProviderKind::HuggingFace=>(ConnectorSource::Template{template_id:"huggingface".into()},ConnectorTransport::HttpApi,"https://api-inference.huggingface.co"),
+            GatewayProviderKind::LocalLlm=>(ConnectorSource::Custom,ConnectorTransport::NativeServer,"amf://ai.local-inference"),
+        };
+        let mut record=ConnectorRecord{id:Uuid::new_v4(),ship_id:ctx.ship_id(),name:q.name.trim().into(),source,provider:q.provider.provider().into(),transport,endpoint_url:endpoint.into(),secret_ref_id:None,enabled:false,created_at:n,updated_at:n};
+        if record.validate().is_err()||(!q.provider.requires_secret()&&q.secret_value.is_some()){return Err(StatusCode::BAD_REQUEST);}
+        let entitlement = s.commercial.as_ref().map(|c|c.check_inventory_allowance(1)).transpose().map_err(status)?;
+        if let Some(secret)=q.secret_value.take() {
+            if secret.is_empty()||secret.len()>4096{return Err(StatusCode::BAD_REQUEST);}
+            let vault=s.vault.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let mut raw=secret.into_bytes();
+            let outcome=vault.put_secret(ctx.ship_id(),format!("{} credential",record.name),SecretKind::ApiKey,&raw,n);
+            raw.fill(0);
+            record.secret_ref_id=Some(outcome.map_err(status)?.secret_id);
+        }
+        let binding=store.register_gateway_provider(&ctx,&record,q.provider).map_err(status)?;
+        if let (Some(c),Some(e))=(s.commercial.as_ref(),entitlement){let _=c.set_inventory_used(e.inventory_used.saturating_add(1),n);}
+        Ok::<_,StatusCode>(json!({"binding":binding,"name":record.name,"has_vault_secret":record.secret_ref_id.is_some(),"canonical_activation":"not_granted_by_registration"}))
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut response = (StatusCode::CREATED, Json(result)).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InvokeRequest {
+    provider_id: Uuid,
+    params: Value,
+    approval_id: Option<Uuid>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TestRequest {
+    probe: Option<Value>,
+}
+fn bound_record(
+    s: &NativeBridge,
+    ctx: &arcum_domain::ship::ShipContext,
+    id: Uuid,
+) -> Result<(GatewayProviderBinding, ConnectorRecord), StatusCode> {
+    let store = s
+        .connectors
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let binding = store
+        .gateway_provider(ctx, id)
+        .map_err(status)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let record = store
+        .get_connector(ctx, id)
+        .map_err(status)?
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if !binding.enabled || record.enabled || record.provider != binding.kind.provider() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if binding.kind.requires_secret() {
+        let secret = record
+            .secret_ref_id
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let vault = s.vault.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        // Verify only inside trusted runtime; never pass raw secret to the
+        // app, the catalogue, a caller URL, logs or an invented connector.
+        let mut raw = vault
+            .resolve_secret(ctx.ship_id(), secret)
+            .map_err(status)?;
+        let found = !raw.is_empty();
+        raw.fill(0);
+        if !found {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    Ok((binding, record))
+}
+pub(super) async fn invoke(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    Json(q): Json<InvokeRequest>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    exact_origin(&s, &headers)?;
+    tokio::task::spawn_blocking(move || {
+        let ctx = current(&s, &a)?;
+        let (binding, _) = bound_record(&s, &ctx, q.provider_id)?;
+        let canonical = match upstream(&s, &a, &ctx, "amf/status", json!({})) {
+            Ok(v) => v,
+            Err(e) => return Ok(error(e)),
+        };
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if !matching_service(&canonical, &binding, &q.params, n) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let payload = json!({"provider_id":q.provider_id,"params":q.params});
+        match automation::gate_ai(
+            &s,
+            &ctx,
+            "gateway.invoke",
+            binding.kind.canonical_provider(),
+            payload,
+            q.approval_id,
+            n,
+        ) {
+            Ok(_) => {}
+            Err(reason) => return Ok((StatusCode::FORBIDDEN, Json(reason)).into_response()),
+        }
+        // Current app binding rechecked after any approval wait/consumption;
+        // the canonical AMF authority still performs its own exact checks.
+        let (fresh, _) = bound_record(&s, &ctx, q.provider_id)?;
+        if fresh.revision != binding.revision
+            || fresh.kind != binding.kind
+            || !matching_service(
+                &canonical,
+                &fresh,
+                &q.params,
+                now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+            )
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        match upstream(&s, &a, &ctx, "amf/call", q.params) {
+            Ok(v) => Ok(private(v)),
+            Err(e) => Ok(error(e)),
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+pub(super) async fn test_provider(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+    Json(q): Json<TestRequest>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    exact_origin(&s, &headers)?;
+    tokio::task::spawn_blocking(move||{
+        let ctx=current(&s,&a)?;
+        if ctx.role()!=ShipRole::Master{return Err(StatusCode::FORBIDDEN);}
+        let (binding,_)=bound_record(&s,&ctx,id)?;
+        let canonical=match upstream(&s,&a,&ctx,"amf/status",json!({})){Ok(v)=>v,Err(e)=>return Ok(error(e))};
+        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let Some(probe)=q.probe else {
+            return Ok((StatusCode::SERVICE_UNAVAILABLE,Json(json!({"health":"unqualified","configuration_resolved":true,"canonical_provider":binding.kind.canonical_provider(),"reason":"explicit signed canonical health operation required"}))).into_response());
+        };
+        if !matches!(probe["operation"].as_str(),Some("health"|"provider.health"))||!matching_service(&canonical,&binding,&probe,n){return Err(StatusCode::FORBIDDEN);}
+        match upstream(&s,&a,&ctx,"amf/call",probe){Ok(v)=>Ok(private(v)),Err(e)=>Ok(error(e))}
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?
+}
+pub(super) async fn remove(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Response, StatusCode> {
+    let a = account(auth)?;
+    exact_origin(&s, &headers)?;
+    tokio::task::spawn_blocking(move || {
+        let ctx = current(&s, &a)?;
+        if ctx.role() != ShipRole::Master {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        s.connectors
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+            .disable_gateway_provider(&ctx, id)
+            .map_err(status)?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn current_catalogue_and_exact_provider_service_scope() {
+        let c = json!({"revision":7,"digest":"ab".repeat(32),"expires":100,"guard":"required_per_call","anp_ready":false,"services":[{"service":"ai.local-inference","provider":"ai.local-llm","operations":["ai.infer"]}]});
+        let b = GatewayProviderBinding {
+            id: Uuid::new_v4(),
+            ship: Uuid::new_v4(),
+            kind: GatewayProviderKind::LocalLlm,
+            enabled: true,
+            revision: 1,
+        };
+        let mut p = json!({"revision":7,"digest":"ab".repeat(32),"expires":90,"service":"ai.local-inference","operation":"ai.infer"});
+        assert!(matching_service(&c, &b, &p, 50));
+        p["service"] = json!("other");
+        assert!(!matching_service(&c, &b, &p, 50));
+        p["service"] = json!("ai.local-inference");
+        assert!(!matching_service(&c, &b, &p, 100));
+        p["digest"] = json!("cd".repeat(32));
+        assert!(!matching_service(&c, &b, &p, 50));
+    }
+}

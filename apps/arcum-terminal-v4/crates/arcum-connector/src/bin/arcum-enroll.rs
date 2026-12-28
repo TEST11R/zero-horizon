@@ -128,8 +128,8 @@ fn checked_response(mut bytes: Vec<u8>, transfer_ok: bool, endpoint: &str) -> io
         + u16::from(trailer[2] - b'0') * 10
         + u16::from(trailer[3] - b'0');
     let expected = match endpoint {
-        "claim" => 200,
-        "observe" => 204,
+        "claim" | "phase8-exchange" | "phase8-status" => 200,
+        "observe" | "heartbeat" => 204,
         _ => return Err(bad()),
     };
     if !transfer_ok || code != expected {
@@ -144,14 +144,21 @@ fn checked_response(mut bytes: Vec<u8>, transfer_ok: bool, endpoint: &str) -> io
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
     bytes.truncate(split);
-    if (endpoint == "observe" && !bytes.is_empty()) || (endpoint == "claim" && bytes.is_empty()) {
+    if (matches!(endpoint, "observe" | "heartbeat") && !bytes.is_empty())
+        || (matches!(endpoint, "claim" | "phase8-exchange" | "phase8-status") && bytes.is_empty())
+    {
         return Err(bad());
     }
     Ok(bytes)
 }
 
 fn post(url: &str, endpoint: &str, data: &Value) -> io::Result<Vec<u8>> {
-    if !origin(url) || !matches!(endpoint, "claim" | "observe") {
+    if !origin(url)
+        || !matches!(
+            endpoint,
+            "claim" | "observe" | "heartbeat" | "phase8-exchange" | "phase8-status"
+        )
+    {
         return Err(bad());
     }
     let mut c = Command::new("/usr/bin/curl")
@@ -179,10 +186,12 @@ fn post(url: &str, endpoint: &str, data: &Value) -> io::Result<Vec<u8>> {
             "--data-binary",
             "@-",
         ])
-        .arg(if endpoint == "observe" {
-            format!("{url}/v4/observe")
-        } else {
-            format!("{url}/v4/enrollment/{endpoint}")
+        .arg(match endpoint {
+            "observe" => format!("{url}/v4/observe"),
+            "phase8-exchange" => format!("{url}/v4/enroll/exchange"),
+            "phase8-status" => format!("{url}/v4/enroll/exchange-status"),
+            "heartbeat" => format!("{url}/v4/agent/heartbeat"),
+            _ => format!("{url}/v4/enrollment/{endpoint}"),
         })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -211,6 +220,8 @@ fn post(url: &str, endpoint: &str, data: &Value) -> io::Result<Vec<u8>> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pending {
+    #[serde(default)]
+    phase8: bool,
     origin: String,
     ticket: Uuid,
     name: String,
@@ -229,7 +240,7 @@ struct Enrollment {
     #[serde(default)]
     expires_at: Option<u64>,
 }
-fn enroll(path: &Path, url: &str, k: &SigningKey) -> io::Result<()> {
+fn enroll(path: &Path, url: &str, k: &SigningKey, phase8: bool) -> io::Result<()> {
     use arcum_domain::enrollment::{InstallClaim, InstallReceipt};
     if !origin(url) {
         return Err(bad());
@@ -252,8 +263,8 @@ fn enroll(path: &Path, url: &str, k: &SigningKey) -> io::Result<()> {
     }
     let existing_resource = existing.as_ref().map(|e| e.resource);
     let p = path.join(format!("install-pending-{id}.json"));
-    let pending: Pending = match read(&p, 4096) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|_| bad())?,
+    let (pending, newly_created): (Pending, bool) = match read(&p, 4096) {
+        Ok(b) => (serde_json::from_slice(&b).map_err(|_| bad())?, false),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut buf = [0u8; 256];
             if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
@@ -264,7 +275,11 @@ fn enroll(path: &Path, url: &str, k: &SigningKey) -> io::Result<()> {
                 .to_str()
                 .map_err(|_| bad())?
                 .to_owned();
+            if phase8 && existing_resource.is_some() {
+                return Err(bad());
+            }
             let pnd = Pending {
+                phase8,
                 origin: url.into(),
                 ticket: id,
                 name,
@@ -274,11 +289,11 @@ fn enroll(path: &Path, url: &str, k: &SigningKey) -> io::Result<()> {
                 connector: Uuid::new_v4(),
             };
             create(&p, &serde_json::to_vec(&pnd).map_err(|_| bad())?)?;
-            pnd
+            (pnd, true)
         }
         Err(e) => return Err(e),
     };
-    if pending.origin != url || pending.ticket != id {
+    if pending.origin != url || pending.ticket != id || pending.phase8 != phase8 {
         return Err(bad());
     }
     if existing_resource != pending.existing_resource
@@ -301,7 +316,15 @@ fn enroll(path: &Path, url: &str, k: &SigningKey) -> io::Result<()> {
     q.signature = sign_connector(k, &q.signing_bytes().ok_or_else(bad)?).to_vec();
     let r: InstallReceipt = serde_json::from_slice(&post(
         url,
-        "claim",
+        if phase8 {
+            if newly_created {
+                "phase8-exchange"
+            } else {
+                "phase8-status"
+            }
+        } else {
+            "claim"
+        },
         &serde_json::to_value(&q).map_err(|_| bad())?,
     )?)
     .map_err(|_| bad())?;
@@ -358,7 +381,7 @@ fn enroll(path: &Path, url: &str, k: &SigningKey) -> io::Result<()> {
     );
     Ok(())
 }
-fn observe(path: &Path, k: &SigningKey) -> io::Result<()> {
+fn observe(path: &Path, k: &SigningKey, heartbeat: bool) -> io::Result<()> {
     use arcum_domain::server::{Observation, ServerMetrics};
     let e: Enrollment =
         serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?).map_err(|_| bad())?;
@@ -400,12 +423,44 @@ fn observe(path: &Path, k: &SigningKey) -> io::Result<()> {
         signature: vec![],
     };
     o.signature = sign_connector(k, &o.signing_bytes().ok_or_else(bad)?).to_vec();
-    post(
-        &e.origin,
-        "observe",
-        &serde_json::to_value(&o).map_err(|_| bad())?,
-    )?;
-    println!("Observation delivered for generation {}", o.generation);
+    let generation = o.generation;
+    if heartbeat {
+        use arcum_domain::server::{AgentHeartbeat, DiskMetrics};
+        // Fixed root filesystem only. This never runs a caller-supplied
+        // path, shell command, or privileged filesystem operation.
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: fixed valid C string, writable statvfs output, checked
+        // successful initialization before reading the struct.
+        if unsafe { libc::statvfs(c"/".as_ptr(), stats.as_mut_ptr()) } != 0 {
+            return Err(bad());
+        }
+        let stats = unsafe { stats.assume_init() };
+        let total = u64::try_from(u128::from(stats.f_blocks) * u128::from(stats.f_frsize))
+            .map_err(|_| bad())?;
+        let available = u64::try_from(u128::from(stats.f_bavail) * u128::from(stats.f_frsize))
+            .map_err(|_| bad())?;
+        let mut h = AgentHeartbeat {
+            observation: o,
+            disk: DiskMetrics {
+                total_bytes: total,
+                available_bytes: available,
+            },
+            signature: vec![],
+        };
+        h.signature = sign_connector(k, &h.signing_bytes().ok_or_else(bad)?).to_vec();
+        post(
+            &e.origin,
+            "heartbeat",
+            &serde_json::to_value(&h).map_err(|_| bad())?,
+        )?;
+    } else {
+        post(
+            &e.origin,
+            "observe",
+            &serde_json::to_value(&o).map_err(|_| bad())?,
+        )?;
+    }
+    println!("Observation delivered for generation {}", generation);
     Ok(())
 }
 fn run() -> io::Result<()> {
@@ -433,8 +488,10 @@ fn run() -> io::Result<()> {
     }
     let k = key(&path)?;
     match args.as_slice() {
-        [cmd, _, url] if cmd == "enroll" => enroll(&path, url, &k),
-        [cmd, _] if cmd == "observe" => observe(&path, &k),
+        [cmd, _, url] if cmd == "enroll" => enroll(&path, url, &k, false),
+        [cmd, _, url] if cmd == "enroll-phase8" => enroll(&path, url, &k, true),
+        [cmd, _] if cmd == "observe" => observe(&path, &k, false),
+        [cmd, _] if cmd == "heartbeat" => observe(&path, &k, true),
         [cmd, _] if cmd == "status" => {
             let e: Enrollment = serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?)
                 .map_err(|_| bad())?;
@@ -446,7 +503,14 @@ fn run() -> io::Result<()> {
                 Some(_) => "Recorded",
                 None => "Legacy",
             };
-            println!("{state} enrollment: resource {} · generation {} · read_only={} · expires_at={:?} · capabilities={:?}",e.resource,e.receipt.generation,e.receipt.ceiling.read_only,e.expires_at,e.receipt.ceiling.capabilities);
+            println!(
+                "{state} enrollment: resource {} · generation {} · read_only={} · expires_at={:?} · capabilities={:?}",
+                e.resource,
+                e.receipt.generation,
+                e.receipt.ceiling.read_only,
+                e.expires_at,
+                e.receipt.ceiling.capabilities
+            );
             Ok(())
         }
         _ => Err(bad()),
@@ -472,9 +536,11 @@ mod response_tests {
             checked_response(b"{ok}\n200".to_vec(), true, "claim").unwrap(),
             b"{ok}"
         );
-        assert!(checked_response(b"\n204".to_vec(), true, "observe")
-            .unwrap()
-            .is_empty());
+        assert!(
+            checked_response(b"\n204".to_vec(), true, "observe")
+                .unwrap()
+                .is_empty()
+        );
         assert!(checked_response(b"\n200".to_vec(), true, "claim").is_err());
         assert!(checked_response(b"body\n204".to_vec(), true, "observe").is_err());
         assert!(checked_response(b"\n200".to_vec(), true, "observe").is_err());
