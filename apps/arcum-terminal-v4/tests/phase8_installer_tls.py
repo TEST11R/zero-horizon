@@ -183,6 +183,12 @@ try:
     verified=subprocess.run([fixture,state,"verify-vault"],input=json.dumps(expected).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
     assert verified.returncode==0,"independent Vault readback failed"
     assert b"PHASE8-INDEPENDENT-DURABLE-VAULT-READBACK-PASS" in verified.stdout
+    # Independent Master-scoped native audit readback from the stopped
+    # bridge. Only the original signed online event was durably accepted.
+    audit_readback=subprocess.run([fixture,state,"verify-audits"],input=json.dumps(prior).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+    assert audit_readback.returncode==0,"independent agent audit readback failed"
+    assert b"PHASE8-INDEPENDENT-DURABLE-AGENT-AUDIT-READBACK-PASS" in audit_readback.stdout
+    print("PHASE8-INDEPENDENT-DURABLE-AGENT-AUDIT-READBACK-PASS")
     for path in [state/"db-ship",state/"db-vault"]:
         for p in path.rglob("*"):
             if p.is_file() and not p.is_symlink() and p.stat().st_size<=16*1024*1024:

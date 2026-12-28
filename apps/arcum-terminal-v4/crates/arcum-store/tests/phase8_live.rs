@@ -977,3 +977,99 @@ fn native_phase8_bound_renewal_preserves_identity() {
     assert_eq!(events.len(), 3);
     println!("PHASE8-EXACT-BOUND-RENEWAL-PASS");
 }
+
+#[test]
+fn native_phase8_agent_audit_retention_and_replay_floor() {
+    use arcum_domain::server::{AGENT_EVIDENCE_FRESH_SECONDS, AgentAuditEvent, AgentEventKind};
+    use arcum_store::{StoreError, ship_authority::runtime_registry::AGENT_AUDIT_RETENTION};
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("phase8-audit-bounds-{}", Uuid::new_v4())));
+    fs::create_dir(&scratch.0).unwrap();
+    let now = 1_800_000_000;
+    let f = fixture(&scratch.0.join("primary"), now);
+    let key = arcum_domain::generate_connector_key();
+    let mut q = InstallClaim {
+        token: f
+            .store
+            .issue_phase8_install(&f.ctx, 1, now + 600, now)
+            .unwrap(),
+        name: "audit-bound-disposable".into(),
+        existing_resource: None,
+        request: Uuid::new_v4(),
+        generation_id: Uuid::new_v4(),
+        connector: Uuid::new_v4(),
+        public_key: key.verifying_key().to_bytes(),
+        signature: vec![],
+    };
+    q.signature = arcum_domain::sign_connector(&key, &q.signing_bytes().unwrap()).to_vec();
+    let receipt = f.store.redeem_phase8_install(q, now).unwrap();
+    let types = HashSet::from([arcum_domain::inventory::ResourceType {
+        id: "server".into(),
+        version: 1,
+    }]);
+    let rel = HashSet::new();
+    let cat = Catalog {
+        types: &types,
+        relations: &rel,
+        tools: &[],
+        issuers: &[],
+    };
+    let event = |at| {
+        let mut e = AgentAuditEvent {
+            id: Uuid::new_v4(),
+            ship: f.ship,
+            resource: receipt.resource,
+            connector: receipt.receipt.connector,
+            generation: receipt.receipt.generation,
+            observed_at: at,
+            kind: AgentEventKind::Audit,
+            code: "agent.fixture".into(),
+            detail_digest: None,
+            signature: vec![],
+        };
+        e.signature = arcum_domain::sign_connector(&key, &e.signing_bytes().unwrap()).to_vec();
+        e
+    };
+    let first = event(now);
+    f.runtime
+        .record_agent_audit(f.user, &cat, &first, now)
+        .unwrap();
+    for _ in 1..AGENT_AUDIT_RETENTION {
+        f.runtime
+            .record_agent_audit(f.user, &cat, &event(now), now)
+            .unwrap();
+    }
+    assert_eq!(
+        f.runtime.list_agent_audit(&f.ctx).unwrap().len(),
+        AGENT_AUDIT_RETENTION
+    );
+    assert!(matches!(
+        f.runtime.record_agent_audit(f.user, &cat, &first, now),
+        Err(StoreError::Conflict)
+    ));
+    assert!(matches!(
+        f.runtime
+            .record_agent_audit(f.user, &cat, &event(now + 1), now + 1),
+        Err(StoreError::Limit)
+    ));
+    let later = now + AGENT_EVIDENCE_FRESH_SECONDS + 1;
+    let fresh = event(later);
+    f.runtime
+        .record_agent_audit(f.user, &cat, &fresh, later)
+        .unwrap();
+    let list = f.runtime.list_agent_audit(&f.ctx).unwrap();
+    assert_eq!(list.len(), AGENT_AUDIT_RETENTION);
+    assert_eq!(list[0].id, fresh.id);
+    assert!(!list.iter().any(|e| e.id == first.id));
+    assert!(matches!(
+        f.runtime.record_agent_audit(f.user, &cat, &first, later),
+        Err(StoreError::Denied)
+    ));
+    // An old signed observation cannot reenter even if the observed wall
+    // clock falls back inside its original freshness interval.
+    assert!(matches!(
+        f.runtime.record_agent_audit(f.user, &cat, &first, now),
+        Err(StoreError::Denied)
+    ));
+    println!("PHASE8-AGENT-AUDIT-BOUNDED-REPLAY-FLOOR-PASS");
+}

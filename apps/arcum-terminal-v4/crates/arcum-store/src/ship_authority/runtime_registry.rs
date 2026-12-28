@@ -19,6 +19,10 @@ use arcum_domain::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+/// Retain recent signed agent evidence per Ship. Never recycle evidence
+/// that can still be replayed within its signed freshness interval.
+pub const AGENT_AUDIT_RETENTION: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Origin {
@@ -860,28 +864,144 @@ impl ShipRuntimeRegistry {
         }
         let key = format!("@agent-event/{}", event.id);
         let owner = format!("@agent-event/{}", event.ship);
-        // The local durable adapter does not enforce column uniqueness itself.
-        // Reject a retained event ID under the same allocator fence; a racing
-        // commit changes that fence, so it cannot append a second row.
-        if self
-            .rows()
-            .read::<arcum_domain::server::AgentAuditEvent>(&snap, &key, &owner, "AGENT_EVENT_V1")?
-            .is_some()
-        {
-            return Err(StoreError::Conflict);
+        // All validation and row replacement share the existing native
+        // allocator CAS. Never evict evidence still within its accepted
+        // signature window, nor silently truncate a legacy over-limit log.
+        let rows = self.rows();
+        let items =
+            rows.list::<arcum_domain::server::AgentAuditEvent>(&snap, &owner, "AGENT_EVENT_V1")?;
+        if items.len() > AGENT_AUDIT_RETENTION {
+            return Err(StoreError::Limit);
         }
-        self.rows().commit(
-            &snap,
-            vec![],
-            vec![typed_row(
+        let floor_key = format!("@agent-audit-floor/{}", event.ship);
+        let floor_owner = format!("@agent-audit-floor/{}", event.ship);
+        let floor = rows.read::<u64>(&snap, &floor_key, &floor_owner, "AGENT_AUDIT_FLOOR_V1")?;
+        let prior_floor = match &floor {
+            Some((entry, rev, state)) if *rev > 0 && state == "ACTIVE" && entry.value > 0 => {
+                entry.value
+            }
+            Some(_) => return Err(StoreError::Decode),
+            None => 0,
+        };
+        if event.observed_at <= prior_floor {
+            return Err(StoreError::Denied);
+        }
+        let mut oldest = None;
+        let mut seen = HashSet::new();
+        for (stored_key, stored, rev, state) in &items {
+            if stored_key != &format!("@agent-event/{}", stored.value.id)
+                || stored.value.ship != event.ship
+                || stored.value.observed_at == 0
+                || *rev == 0
+                || state != "RECEIVED"
+                || !seen.insert(stored.value.id)
+            {
+                return Err(StoreError::Decode);
+            }
+            if stored.value.id == event.id {
+                return Err(StoreError::Conflict);
+            }
+            let coordinates = (stored.value.observed_at, stored.row, stored.version, *rev);
+            if oldest.is_none_or(|old: (u64, u64, u64, u64)| coordinates < old) {
+                oldest = Some(coordinates);
+            }
+        }
+        if items.len() < AGENT_AUDIT_RETENTION {
+            return rows.commit(
+                &snap,
+                vec![],
+                vec![typed_row(
+                    key,
+                    owner,
+                    "AGENT_EVENT_V1",
+                    "RECEIVED",
+                    1,
+                    event,
+                )?],
+            );
+        }
+        let (observed_at, row, version, rev) = oldest.ok_or(StoreError::Decode)?;
+        if now.saturating_sub(observed_at) <= arcum_domain::server::AGENT_EVIDENCE_FRESH_SECONDS {
+            return Err(StoreError::Limit);
+        }
+        // Persist the greatest recycled timestamp even if wall time rolls
+        // back. Old exact signed messages cannot become fresh again just
+        // because their original row was reclaimed.
+        let mut updates = vec![(
+            row,
+            version,
+            typed_row(
                 key,
                 owner,
                 "AGENT_EVENT_V1",
                 "RECEIVED",
-                1,
+                rev.checked_add(1).ok_or(StoreError::Limit)?,
                 event,
-            )?],
-        )
+            )?,
+        )];
+        let mut inserts = vec![];
+        if observed_at > prior_floor {
+            match floor {
+                Some((old, rev, _)) => updates.push((
+                    old.row,
+                    old.version,
+                    typed_row(
+                        floor_key,
+                        floor_owner,
+                        "AGENT_AUDIT_FLOOR_V1",
+                        "ACTIVE",
+                        rev.checked_add(1).ok_or(StoreError::Limit)?,
+                        &observed_at,
+                    )?,
+                )),
+                None => inserts.push(typed_row(
+                    floor_key,
+                    floor_owner,
+                    "AGENT_AUDIT_FLOOR_V1",
+                    "ACTIVE",
+                    1,
+                    &observed_at,
+                )?),
+            }
+        }
+        rows.commit(&snap, updates, inserts)
+    }
+    /// Current Master-scoped bounded signed audit evidence. This is not
+    /// independent job closure or a workload authorization.
+    pub fn list_agent_audit(
+        &self,
+        ctx: &ShipContext,
+    ) -> Result<Vec<arcum_domain::server::AgentAuditEvent>, StoreError> {
+        let snap = self.reader().snapshot(self.reader().scope)?;
+        snap.domain
+            .require_master(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        let rows = self.rows();
+        let entries = rows.list::<arcum_domain::server::AgentAuditEvent>(
+            &snap,
+            &format!("@agent-event/{}", ctx.ship_id()),
+            "AGENT_EVENT_V1",
+        )?;
+        if entries.len() > AGENT_AUDIT_RETENTION {
+            return Err(StoreError::Limit);
+        }
+        let mut seen = HashSet::new();
+        let mut result = Vec::with_capacity(entries.len());
+        for (key, stored, rev, state) in entries {
+            if key != format!("@agent-event/{}", stored.value.id)
+                || stored.value.ship != ctx.ship_id()
+                || stored.value.observed_at == 0
+                || rev == 0
+                || state != "RECEIVED"
+                || !seen.insert(stored.value.id)
+            {
+                return Err(StoreError::Decode);
+            }
+            result.push(stored.value);
+        }
+        rows.recheck(&snap)?;
+        result.sort_by_key(|e| (std::cmp::Reverse(e.observed_at), e.id));
+        Ok(result)
     }
     /// Signed and current device authentication. A poll conveys no dispatch
     /// authority; the actual remote backend must independently admit work.

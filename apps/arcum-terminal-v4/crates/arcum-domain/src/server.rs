@@ -318,6 +318,8 @@ pub struct AgentAuditEvent {
     pub detail_digest: Option<[u8; 32]>,
     pub signature: Vec<u8>,
 }
+pub const AGENT_EVIDENCE_FRESH_SECONDS: u64 = 120;
+
 fn agent_scope(
     g: &crate::enrollment::Generation,
     ship: Uuid,
@@ -337,7 +339,7 @@ fn agent_scope(
             .capabilities
             .contains(&crate::execution_authority::Capability::InventoryRead)
         && observed_at <= now.saturating_add(5)
-        && now.saturating_sub(observed_at) <= 120
+        && now.saturating_sub(observed_at) <= AGENT_EVIDENCE_FRESH_SECONDS
 }
 fn agent_scope_bytes(
     id: Uuid,

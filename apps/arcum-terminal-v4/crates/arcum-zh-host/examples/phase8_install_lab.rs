@@ -49,6 +49,70 @@ async fn main() {
         println!("PHASE8-INDEPENDENT-DURABLE-VAULT-READBACK-PASS");
         return;
     }
+    if args[2] == "verify-audits" {
+        assert!(
+            state
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("phase8-tls-fixture."))
+        );
+        use arcum_store::{
+            mapper::RackRoute, route_registry::RouteRegistry,
+            ship_authority::runtime_registry::ShipRuntimeRegistry,
+        };
+        let c: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join("bridge.json")).unwrap()).unwrap();
+        let ids: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.join("ids.json")).unwrap()).unwrap();
+        let route: RackRoute = serde_json::from_value(c["route"].clone()).unwrap();
+        let connection: PathBuf = serde_json::from_value(c["connection"].clone()).unwrap();
+        let mut descriptors = vec![route];
+        for name in ["commercial", "vault", "radio"] {
+            if !c[name].is_null() {
+                descriptors.push(serde_json::from_value(c[name]["route"].clone()).unwrap());
+            }
+        }
+        let routes = RouteRegistry::validate_bridge_lab(descriptors).unwrap();
+        let registry = ShipRuntimeRegistry::open(&routes, route.scope, &connection).unwrap();
+        let master = serde_json::from_value(ids["master"].clone()).unwrap();
+        let ctx = registry.select_member(master).unwrap();
+        let mut raw = vec![];
+        std::io::stdin().take(4096).read_to_end(&mut raw).unwrap();
+        let expected: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let entries = registry.list_agent_audit(&ctx).unwrap();
+        assert_eq!(entries.len(), 1);
+        let event = &entries[0];
+        assert_eq!(event.ship.to_string(), expected["ship"].as_str().unwrap());
+        assert_eq!(
+            event.resource.to_string(),
+            expected["resource"].as_str().unwrap()
+        );
+        assert_eq!(
+            event.connector.to_string(),
+            expected["receipt"]["connector"].as_str().unwrap()
+        );
+        assert_eq!(
+            event.generation,
+            expected["receipt"]["generation"].as_u64().unwrap()
+        );
+        assert!(matches!(
+            event.kind,
+            arcum_domain::server::AgentEventKind::Online
+        ));
+        assert_eq!(event.code, "agent.online");
+        let public: [u8; 32] =
+            serde_json::from_value(expected["receipt"]["public_key"].clone()).unwrap();
+        let signature: [u8; 64] = event.signature.as_slice().try_into().unwrap();
+        arcum_domain::verify_execution_outcome(
+            &public,
+            &event.signing_bytes().unwrap(),
+            &signature,
+        )
+        .unwrap();
+        println!("PHASE8-INDEPENDENT-DURABLE-AGENT-AUDIT-READBACK-PASS");
+        return;
+    }
     assert!(!state.exists());
     let source = PathBuf::from(&args[2]);
     provision::provision(
