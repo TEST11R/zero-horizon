@@ -99,6 +99,26 @@ try:
     registered=json.loads(raw)["registered"]
     assert all(not item["binding"]["enabled"] for item in registered if item["binding"]["id"] in {active["id"],next_binding["id"]})
     print("PHASE8-NATIVE-GATEWAY-PROBE-FENCE-PASS")
+    # The invoke route uses the same current-custody fence without removing
+    # canonical AMF admission or the existing AI-Pilot approval gate.
+    def invoke(b):
+        now=int(time.time())
+        body={"expected":{"ship":ship,"pilot":pilot,"revision":b["revision"]},
+              "provider_id":b["id"],"params":{"service":"ai.local-inference","operation":"ai.infer",
+              "payload":[],"revision":7,"digest":"ab"*32,"expires":now+30,"nonce":list(secrets.token_bytes(16))}}
+        return request("POST","/v4/gateway/invoke",body)
+    invoking=register("Current invocation provider")
+    status,raw=invoke(invoking)
+    assert status==200 and json.loads(raw)["probe"]=="synthetic-fixture-only",status
+    status,raw=invoke(invoking)
+    assert status==409 and b"synthetic-fixture-only" not in raw,status
+    assert (state/"probe-call-count").read_text()=="4"
+    assert invoke(invoking)[0]==403
+    next_invocation=register("Pre-dispatch invocation retirement")
+    status,raw=invoke(next_invocation)
+    assert status==403 and b"synthetic-fixture-only" not in raw,status
+    assert (state/"probe-call-count").read_text()=="4"
+    print("PHASE8-NATIVE-GATEWAY-INVOKE-FENCE-PASS")
 finally:
     lab.terminate()
     try:lab.wait(timeout=5)

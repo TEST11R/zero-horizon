@@ -274,7 +274,7 @@ pub(super) async fn invoke(
     exact_origin(&s, &headers)?;
     tokio::task::spawn_blocking(move || {
         let ctx = current(&s, &a)?;
-        let (binding, _) = bound_record(&s, &ctx, q.provider_id)?;
+        let (binding, record) = bound_record(&s, &ctx, q.provider_id)?;
         check_scope(q.expected.as_ref(), &ctx, &binding)?;
         let canonical = match upstream(&s, &a, &ctx, "amf/status", json!({})) {
             Ok(v) => v,
@@ -297,43 +297,24 @@ pub(super) async fn invoke(
             Ok(_) => {}
             Err(reason) => return Ok((StatusCode::FORBIDDEN, Json(reason)).into_response()),
         }
-        // Current app binding rechecked after any approval wait/consumption;
-        // the canonical AMF authority still performs its own exact checks.
-        let (fresh, _) = bound_record(&s, &ctx, q.provider_id)?;
-        if fresh.revision != binding.revision
-            || fresh.kind != binding.kind
-            || !matching_service(
-                &canonical,
-                &fresh,
-                &q.params,
-                now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
-            )
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
+        // Recheck the exact current Ship membership and provider record
+        // after any approval wait/consumption and before releasing results.
         let deadline = q.params["expires"]
             .as_u64()
             .ok_or(StatusCode::BAD_REQUEST)?;
-        match upstream(&s, &a, &ctx, "amf/call", q.params) {
-            Ok(v) => {
-                let still_current = current(&s, &a).and_then(|live| {
-                    let (b, _) = bound_record(&s, &live, q.provider_id)?;
-                    Ok(b.ship == binding.ship
-                        && b.revision == binding.revision
-                        && b.kind == binding.kind)
-                });
-                if still_current != Ok(true) || now().is_none_or(|n| n >= deadline) {
-                    return Ok(error(AmfUpstreamError::OutcomeUnknown));
-                }
-                Ok(private(v))
-            }
-            Err(e) => Ok(error(e)),
-        }
+        let result = fenced_provider_call(
+            || provider_current(&s, &a, &ctx, &binding, &record, deadline),
+            || upstream(&s, &a, &ctx, "amf/call", q.params),
+        );
+        Ok(match result {
+            Ok(value) => private(value),
+            Err(e) => error(e),
+        })
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
-fn same_probe_binding(
+fn same_provider_binding(
     a: &GatewayProviderBinding,
     b: &GatewayProviderBinding,
     initial: &ConnectorRecord,
@@ -348,10 +329,25 @@ fn same_probe_binding(
         && initial == fresh
 }
 
+fn provider_current(
+    s: &NativeBridge,
+    a: &VerifiedAccount,
+    ctx: &ShipContext,
+    binding: &GatewayProviderBinding,
+    record: &ConnectorRecord,
+    deadline: u64,
+) -> bool {
+    let valid = current(s, a).and_then(|live| {
+        let (fresh, fresh_record) = bound_record(s, &live, binding.id)?;
+        Ok(live == *ctx && same_provider_binding(binding, &fresh, record, &fresh_record))
+    });
+    valid == Ok(true) && now().is_some_and(|at| at < deadline)
+}
+
 // A provider test crosses the existing canonical execution boundary too.
 // Check current local custody immediately before dispatch and independently
 // before disclosing the result. A denied/uncertain call is never retried.
-fn fenced_probe(
+fn fenced_provider_call(
     mut current: impl FnMut() -> bool,
     call: impl FnOnce() -> Result<Value, AmfUpstreamError>,
 ) -> Result<Value, AmfUpstreamError> {
@@ -385,13 +381,7 @@ pub(super) async fn test_provider(
             Err(e) => return Ok(error(e)),
         };
         let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let still_current = |deadline: u64| {
-            let valid = current(&s, &a).and_then(|live| {
-                let (fresh, fresh_record) = bound_record(&s, &live, id)?;
-                Ok(live == ctx && same_probe_binding(&binding, &fresh, &record, &fresh_record))
-            });
-            valid == Ok(true) && now().is_some_and(|at| at < deadline)
-        };
+        let still_current = |deadline: u64| provider_current(&s, &a, &ctx, &binding, &record, deadline);
         let Some(probe) = q.probe else {
             // Configuration-only response is not healthy, and must not
             // disclose a revoked binding after the canonical observation.
@@ -406,7 +396,7 @@ pub(super) async fn test_provider(
             return Err(StatusCode::FORBIDDEN);
         }
         let deadline = probe["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
-        let result = fenced_probe(
+        let result = fenced_provider_call(
             || still_current(deadline),
             || upstream(&s, &a, &ctx, "amf/call", probe),
         );
@@ -485,7 +475,7 @@ mod tests {
         ] {
             let observed = Cell::new(0);
             let calls = Cell::new(0);
-            let result = fenced_probe(
+            let result = fenced_provider_call(
                 || {
                     let n = observed.get();
                     observed.set(n + 1);
@@ -531,18 +521,18 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         };
-        assert!(same_probe_binding(&b, &b, &r, &r));
+        assert!(same_provider_binding(&b, &b, &r, &r));
         let mut stale = b.clone();
         stale.revision += 1;
-        assert!(!same_probe_binding(&b, &stale, &r, &r));
+        assert!(!same_provider_binding(&b, &stale, &r, &r));
         stale = b.clone();
         stale.enabled = false;
-        assert!(!same_probe_binding(&b, &stale, &r, &r));
+        assert!(!same_provider_binding(&b, &stale, &r, &r));
         stale = b.clone();
         stale.ship = Uuid::new_v4();
-        assert!(!same_probe_binding(&b, &stale, &r, &r));
+        assert!(!same_provider_binding(&b, &stale, &r, &r));
         let mut changed = r.clone();
         changed.secret_ref_id = Some(Uuid::new_v4());
-        assert!(!same_probe_binding(&b, &b, &r, &changed));
+        assert!(!same_provider_binding(&b, &b, &r, &changed));
     }
 }

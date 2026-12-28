@@ -151,18 +151,18 @@ async fn main() {
                     match method {
                         "amf/status" => {
                             let n = status_count.fetch_add(1, Ordering::SeqCst) + 1;
-                            if n == 3 {
+                            if matches!(n, 3 | 7) {
                                 disable();
                             }
                             Ok(json!({"revision":7,"digest":"ab".repeat(32),
                             "expires":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+60,
                             "guard":"required_per_call","anp_ready":false,
-                            "services":[{"service":"ai.local-inference","provider":"ai.local-llm","operations":["health"]}]}))
+                            "services":[{"service":"ai.local-inference","provider":"ai.local-llm","operations":["health","ai.infer"]}]}))
                         }
                         "amf/call" => {
                             let n = call_count.fetch_add(1, Ordering::SeqCst) + 1;
                             fs::write(&marker, n.to_string()).unwrap();
-                            if n == 2 {
+                            if matches!(n, 2 | 4) {
                                 disable();
                             }
                             Ok(json!({"probe":"synthetic-fixture-only"}))
