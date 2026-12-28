@@ -84,7 +84,100 @@ async fn main() {
         "signer_public_key":hex::encode(key.verifying_key().to_bytes()),
         "signature":hex::encode(arcum_domain::sign_connector(&key,manifest.as_bytes()))});
     fs::write(&config, serde_json::to_vec(&c).unwrap()).unwrap();
-    arcum_control::native_runtime::serve_native(&config)
-        .await
-        .unwrap();
+    if std::env::var("PHASE8_PROBE_FENCE_FIXTURE").as_deref() == Ok("1") {
+        // This synthetic AMF upstream is confined to the disposable example.
+        // The real authenticated Bridge and native Ship store still execute
+        // their normal checks. No production trust or external health claim.
+        assert!(
+            state
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("phase8-tls-fixture."))
+        );
+        use arcum_control::native_bridge::{AmfUpstream, AmfUpstreamError};
+        use arcum_store::{
+            mapper::RackRoute,
+            route_registry::RouteRegistry,
+            ship_authority::{
+                connectors::{GatewayProviderKind, ShipConnectorStore},
+                runtime_registry::ShipRuntimeRegistry,
+            },
+        };
+        use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let route: RackRoute = serde_json::from_value(c["route"].clone()).unwrap();
+        let connection: PathBuf = serde_json::from_value(c["connection"].clone()).unwrap();
+        let mut descriptors = vec![route];
+        for name in ["commercial", "vault", "radio"] {
+            if !c[name].is_null() {
+                descriptors.push(serde_json::from_value(c[name]["route"].clone()).unwrap());
+            }
+        }
+        let routes = RouteRegistry::validate_bridge_lab(descriptors).unwrap();
+        let registry = ShipRuntimeRegistry::open(&routes, route.scope, &connection).unwrap();
+        let connectors = ShipConnectorStore::open(&routes, route.scope, &connection).unwrap();
+        let marker = state.join("probe-call-count");
+        let factory: arcum_control::native_runtime::AmfFactory = Box::new(
+            move |resolve| -> AmfUpstream {
+                let status_count = AtomicUsize::new(0);
+                let call_count = AtomicUsize::new(0);
+                Arc::new(move |pin, ship, pilot, expires, method, _params| {
+                    let Some((live_ship, live_pilot, live_expiry)) = resolve(pin) else {
+                        return Err(AmfUpstreamError::Denied);
+                    };
+                    if live_ship != ship || live_pilot != pilot || live_expiry != expires {
+                        return Err(AmfUpstreamError::Denied);
+                    }
+                    let disable = || {
+                        let ctx = registry
+                            .select_member(uuid::Uuid::parse_str(pilot).unwrap())
+                            .unwrap();
+                        assert_eq!(ctx.ship_id().to_string(), ship);
+                        let active: Vec<_> = connectors
+                            .list_gateway_providers(&ctx)
+                            .unwrap()
+                            .into_iter()
+                            .filter(|b| b.enabled && b.kind == GatewayProviderKind::LocalLlm)
+                            .collect();
+                        assert_eq!(active.len(), 1);
+                        connectors
+                            .disable_gateway_provider(&ctx, active[0].id)
+                            .unwrap();
+                    };
+                    match method {
+                        "amf/status" => {
+                            let n = status_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 3 {
+                                disable();
+                            }
+                            Ok(json!({"revision":7,"digest":"ab".repeat(32),
+                            "expires":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+60,
+                            "guard":"required_per_call","anp_ready":false,
+                            "services":[{"service":"ai.local-inference","provider":"ai.local-llm","operations":["health"]}]}))
+                        }
+                        "amf/call" => {
+                            let n = call_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            fs::write(&marker, n.to_string()).unwrap();
+                            if n == 2 {
+                                disable();
+                            }
+                            Ok(json!({"probe":"synthetic-fixture-only"}))
+                        }
+                        _ => Err(AmfUpstreamError::Denied),
+                    }
+                })
+            },
+        );
+        arcum_control::native_runtime::serve_native_with_amf(&config, None, None, factory)
+            .await
+            .unwrap();
+    } else {
+        arcum_control::native_runtime::serve_native(&config)
+            .await
+            .unwrap();
+    }
 }

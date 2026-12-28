@@ -311,12 +311,16 @@ pub(super) async fn invoke(
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        let deadline = q.params["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
+        let deadline = q.params["expires"]
+            .as_u64()
+            .ok_or(StatusCode::BAD_REQUEST)?;
         match upstream(&s, &a, &ctx, "amf/call", q.params) {
             Ok(v) => {
                 let still_current = current(&s, &a).and_then(|live| {
                     let (b, _) = bound_record(&s, &live, q.provider_id)?;
-                    Ok(b.ship == binding.ship && b.revision == binding.revision && b.kind == binding.kind)
+                    Ok(b.ship == binding.ship
+                        && b.revision == binding.revision
+                        && b.kind == binding.kind)
                 });
                 if still_current != Ok(true) || now().is_none_or(|n| n >= deadline) {
                     return Ok(error(AmfUpstreamError::OutcomeUnknown));
@@ -329,6 +333,37 @@ pub(super) async fn invoke(
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
+fn same_probe_binding(
+    a: &GatewayProviderBinding,
+    b: &GatewayProviderBinding,
+    initial: &ConnectorRecord,
+    fresh: &ConnectorRecord,
+) -> bool {
+    a.id == b.id
+        && a.ship == b.ship
+        && a.kind == b.kind
+        && a.revision == b.revision
+        && a.enabled
+        && b.enabled
+        && initial == fresh
+}
+
+// A provider test crosses the existing canonical execution boundary too.
+// Check current local custody immediately before dispatch and independently
+// before disclosing the result. A denied/uncertain call is never retried.
+fn fenced_probe(
+    mut current: impl FnMut() -> bool,
+    call: impl FnOnce() -> Result<Value, AmfUpstreamError>,
+) -> Result<Value, AmfUpstreamError> {
+    if !current() {
+        return Err(AmfUpstreamError::Denied);
+    }
+    let value = call()?;
+    if !current() {
+        return Err(AmfUpstreamError::OutcomeUnknown);
+    }
+    Ok(value)
+}
 pub(super) async fn test_provider(
     State(s): State<Arc<NativeBridge>>,
     auth: Option<Extension<VerifiedAccount>>,
@@ -338,19 +373,50 @@ pub(super) async fn test_provider(
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     exact_origin(&s, &headers)?;
-    tokio::task::spawn_blocking(move||{
-        let ctx=current(&s,&a)?;
-        if ctx.role()!=ShipRole::Master{return Err(StatusCode::FORBIDDEN);}
-        let (binding,_)=bound_record(&s,&ctx,id)?;
+    tokio::task::spawn_blocking(move || {
+        let ctx = current(&s, &a)?;
+        if ctx.role() != ShipRole::Master {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let (binding, record) = bound_record(&s, &ctx, id)?;
         check_scope(q.expected.as_ref(), &ctx, &binding)?;
-        let canonical=match upstream(&s,&a,&ctx,"amf/status",json!({})){Ok(v)=>v,Err(e)=>return Ok(error(e))};
-        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let Some(probe)=q.probe else {
-            return Ok((StatusCode::SERVICE_UNAVAILABLE,Json(json!({"health":"unqualified","configuration_resolved":true,"canonical_provider":binding.kind.canonical_provider(),"reason":"explicit signed canonical health operation required"}))).into_response());
+        let canonical = match upstream(&s, &a, &ctx, "amf/status", json!({})) {
+            Ok(v) => v,
+            Err(e) => return Ok(error(e)),
         };
-        if !matches!(probe["operation"].as_str(),Some("health"|"provider.health"))||!matching_service(&canonical,&binding,&probe,n){return Err(StatusCode::FORBIDDEN);}
-        match upstream(&s,&a,&ctx,"amf/call",probe){Ok(v)=>Ok(private(v)),Err(e)=>Ok(error(e))}
-    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?
+        let n = now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let still_current = |deadline: u64| {
+            let valid = current(&s, &a).and_then(|live| {
+                let (fresh, fresh_record) = bound_record(&s, &live, id)?;
+                Ok(live == ctx && same_probe_binding(&binding, &fresh, &record, &fresh_record))
+            });
+            valid == Ok(true) && now().is_some_and(|at| at < deadline)
+        };
+        let Some(probe) = q.probe else {
+            // Configuration-only response is not healthy, and must not
+            // disclose a revoked binding after the canonical observation.
+            if !still_current(a.expires) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"health":"unqualified","configuration_resolved":true,"canonical_provider":binding.kind.canonical_provider(),"reason":"explicit signed canonical health operation required"}))).into_response());
+        };
+        if !matches!(probe["operation"].as_str(), Some("health" | "provider.health"))
+            || !matching_service(&canonical, &binding, &probe, n)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let deadline = probe["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
+        let result = fenced_probe(
+            || still_current(deadline),
+            || upstream(&s, &a, &ctx, "amf/call", probe),
+        );
+        Ok(match result {
+            Ok(value) => private(value),
+            Err(e) => error(e),
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
 }
 pub(super) async fn remove(
     State(s): State<Arc<NativeBridge>>,
@@ -396,5 +462,87 @@ mod tests {
         assert!(!matching_service(&c, &b, &p, 100));
         p["digest"] = json!("cd".repeat(32));
         assert!(!matching_service(&c, &b, &p, 50));
+    }
+
+    #[test]
+    fn probe_never_dispatches_or_discloses_on_lost_current_custody() {
+        use std::cell::Cell;
+        for (checks, call_error, expected, expected_calls) in [
+            ([false, true], None, Err(AmfUpstreamError::Denied), 0),
+            (
+                [true, false],
+                None,
+                Err(AmfUpstreamError::OutcomeUnknown),
+                1,
+            ),
+            (
+                [true, true],
+                Some(AmfUpstreamError::OutcomeUnknown),
+                Err(AmfUpstreamError::OutcomeUnknown),
+                1,
+            ),
+            ([true, true], None, Ok(json!({"probe":"result"})), 1),
+        ] {
+            let observed = Cell::new(0);
+            let calls = Cell::new(0);
+            let result = fenced_probe(
+                || {
+                    let n = observed.get();
+                    observed.set(n + 1);
+                    checks[n]
+                },
+                || {
+                    calls.set(calls.get() + 1);
+                    call_error.map_or_else(|| Ok(json!({"probe":"result"})), Err)
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(calls.get(), expected_calls);
+            assert_eq!(
+                observed.get(),
+                if expected_calls == 1 && call_error.is_none() {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn probe_requires_exact_unchanged_binding_and_connector_record() {
+        let b = GatewayProviderBinding {
+            id: Uuid::new_v4(),
+            ship: Uuid::new_v4(),
+            kind: GatewayProviderKind::OpenAi,
+            enabled: true,
+            revision: 1,
+        };
+        let r = ConnectorRecord {
+            id: b.id,
+            ship_id: b.ship,
+            name: "lab".into(),
+            source: ConnectorSource::Custom,
+            provider: "openai".into(),
+            transport: ConnectorTransport::OpenAiCompatible,
+            endpoint_url: "https://api.openai.com/v1".into(),
+            secret_ref_id: Some(Uuid::new_v4()),
+            enabled: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert!(same_probe_binding(&b, &b, &r, &r));
+        let mut stale = b.clone();
+        stale.revision += 1;
+        assert!(!same_probe_binding(&b, &stale, &r, &r));
+        stale = b.clone();
+        stale.enabled = false;
+        assert!(!same_probe_binding(&b, &stale, &r, &r));
+        stale = b.clone();
+        stale.ship = Uuid::new_v4();
+        assert!(!same_probe_binding(&b, &stale, &r, &r));
+        let mut changed = r.clone();
+        changed.secret_ref_id = Some(Uuid::new_v4());
+        assert!(!same_probe_binding(&b, &b, &r, &changed));
     }
 }
