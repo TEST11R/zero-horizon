@@ -14,6 +14,7 @@ renewals=[]
 resource="33333333-3333-4333-8333-333333333333"
 generation="44444444-4444-4444-8444-444444444444"
 active=True
+audit_ship=ship
 errors=[]
 def respond(route):
     global active
@@ -29,6 +30,9 @@ def respond(route):
         assert data["expected_ship"]==ship and data["count"]==100
         writes.append(data["count"])
         return route.fulfill(json=dict(token=synthetic,count=data["count"],expires_at=data["expires_at"],initial_permissions="read-only"))
+    if path=="/v4/agent/audit":
+        return route.fulfill(json=dict(ship=audit_ship,source="signed_device_self_report",closure_authority=False,
+            events=[dict(id=generation,resource=resource,connector=resource,generation=1,observed_at=1800000000,kind="online",code="agent.online")]))
     if path=="/v4/enroll/identity/"+resource:
         return route.fulfill(json=dict(ship=ship,resource=resource,generation_id=generation,generation=1,active=active,expires_at=2100000000,read_only=True,expired=False))
     if path=="/v4/enroll/renew-token":
@@ -85,8 +89,15 @@ with sync_playwright() as pw:
     expect(page.locator("#phase8-identity-result")).to_contain_text("Revocation verified")
     expect(page.locator("#phase8-revoke")).to_be_hidden()
 
+    page.locator("#phase8-audit-read").click()
+    expect(page.locator("#phase8-audit-result")).to_contain_text("agent.online")
+    audit_ship=resource
+    page.locator("#phase8-audit-read").click()
+    expect(page.locator("#phase8-audit-result")).to_contain_text("unavailable")
+    expect(page.locator("#phase8-audit-result")).not_to_contain_text("agent.online")
     page.locator('#pages [data-page="terminal"]').click()
     expect(page.locator("#phase8-enroll-panel")).to_be_hidden()
+    expect(page.locator("#phase8-audit-result")).to_have_text("")
     expect(page.locator("#phase8-token")).to_have_value("")
     role="Pilot"
     page.locator("#reload").click()

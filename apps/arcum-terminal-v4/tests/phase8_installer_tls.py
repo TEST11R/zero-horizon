@@ -94,6 +94,14 @@ try:
     assert ("/v4/agent/heartbeat",204) in statuses
     assert subprocess.run([device/"arcum-enroll","agent-event",device,"online"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode==0
     assert ("/v4/agent/events",202) in statuses
+    assert request("GET","/v4/agent/audit",auth=False)[0]==401
+    status,raw=request("GET","/v4/agent/audit")
+    assert status==200,status
+    audit_view=json.loads(raw)
+    assert audit_view["ship"]==ship and audit_view["source"]=="signed_device_self_report" and audit_view["closure_authority"] is False
+    assert len(audit_view["events"])==1 and audit_view["events"][0]["code"]=="agent.online"
+    assert audit_view["events"][0]["resource"]==identity["resource"] and audit_view["events"][0]["generation"]==identity["receipt"]["generation"]
+    assert "signature" not in audit_view["events"][0] and "detail_digest" not in audit_view["events"][0]
     event_count=len([x for x in statuses if x[0]=="/v4/agent/events"])
     assert subprocess.run([device/"arcum-enroll","agent-event",device,"arbitrary.command"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode!=0
     assert len([x for x in statuses if x[0]=="/v4/agent/events"])==event_count

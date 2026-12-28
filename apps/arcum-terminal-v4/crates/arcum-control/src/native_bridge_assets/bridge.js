@@ -855,7 +855,7 @@ function resetBulkEnrollment(close=false){
  const state=bulkState();state.epoch++;state.controller?.abort();state.controller=null;clearTimeout(state.timer);
  el('phase8-token').value='';el('phase8-install-command').textContent='';el('phase8-token-result').hidden=true;
  el('phase8-enroll-result').textContent='';el('phase8-enroll-form').querySelector('button[type=submit]').disabled=false;
- resetIdentityView();
+ resetIdentityView();resetAgentAudit();
  if(close)el('phase8-enroll-panel').hidden=true;
 }
 function bulkAllowed(){return uuid(shipId)&&!el('enroll-open').hidden&&(page==='servers'||page==='inventory');}
@@ -1189,3 +1189,38 @@ el('phase8-renew').addEventListener('click',async()=>{
  }catch(err){if(current())el('phase8-enroll-result').textContent=err.name==='AbortError'?'Renewal issuance unconfirmed. Read identity before retrying.':err.message;}
  finally{clearTimeout(timer);}
 });
+
+
+// Explicit Master audit history request. No hidden refresh or trusted
+// health/closure inference from the device's signed self-report.
+function resetAgentAudit(){
+ const state=resetAgentAudit.state??={epoch:0,controller:null};state.epoch++;
+ state.controller?.abort();state.controller=null;
+ el('phase8-audit-result').textContent='';
+ el('phase8-audit-read').disabled=false;
+ return state;
+}
+async function readAgentAudit(){
+ if(!bulkAllowed()||el('phase8-enroll-panel').hidden)return;
+ const ship=shipId,state=resetAgentAudit(),epoch=state.epoch,controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ el('phase8-audit-read').disabled=true;
+ try{
+  const v=await get('/v4/agent/audit',{controller});
+  if(!current())return;
+  if(v.ship!==ship||v.source!=='signed_device_self_report'||v.closure_authority!==false||
+     !Array.isArray(v.events)||v.events.length>128)throw Error();
+  const seen=new Set(), lines=[];
+  for(const e of v.events){
+   if(!uuid(e.id)||seen.has(e.id)||!uuid(e.resource)||!uuid(e.connector)||
+      !Number.isSafeInteger(e.generation)||e.generation<1||!Number.isSafeInteger(e.observed_at)||e.observed_at<1||
+      !['online','offline','audit'].includes(e.kind)||typeof e.code!=='string'||!(/^[a-z0-9._-]{1,64}$/).test(e.code))throw Error();
+   seen.add(e.id);
+   lines.push(date(e.observed_at)+' · '+e.code+' · '+e.resource+' · generation '+e.generation);
+  }
+  el('phase8-audit-result').textContent=lines.length?lines.join('\n'):'No signed device audit retained.';
+ }catch{if(current())el('phase8-audit-result').textContent='Signed device audit unavailable.';}
+ finally{clearTimeout(timer);if(current())el('phase8-audit-read').disabled=false;}
+}
+el('phase8-audit-read').addEventListener('click',readAgentAudit);

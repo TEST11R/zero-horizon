@@ -335,6 +335,7 @@ impl NativeBridge {
                 post(phase8_install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
             )
             .route("/v4/enroll/identity/{resource}",get(phase8_identity_view))
+            .route("/v4/agent/audit", get(phase8_agent_audit_view))
             .route("/v4/enroll/renew-token",post(phase8_renew_token).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route(
                 "/v4/enroll/revoke",
@@ -2095,6 +2096,39 @@ async fn phase8_identity_view(
             return Err(StatusCode::FORBIDDEN);
         }
         store.phase8_identity_view(&ctx,resource,n).map_err(status)
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut response=Json(view).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+// The Master reads only recent audit metadata for the current Ship.
+// Signed self-reported evidence is not independent workload closure or
+// authority. Never expose raw signatures or secret-bearing payloads.
+async fn phase8_agent_audit_view(
+    State(s): State<Arc<NativeBridge>>,
+    auth: Option<Extension<VerifiedAccount>>,
+) -> Result<Response, StatusCode> {
+    let a=account(auth)?;
+    let view=tokio::task::spawn_blocking(move || {
+        let ctx=s.registry.select_member(a.user).map_err(status)?;
+        if now().is_none_or(|n| n>=a.expires)
+            || a.active_ship_id!=Some(ctx.ship_id()) || !a.ships.contains(&ctx.ship_id())
+            || ctx.role()!=ShipRole::Master
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let events=s.registry.list_agent_audit(&ctx).map_err(status)?;
+        let current=s.registry.select_member(a.user).map_err(status)?;
+        if now().is_none_or(|n| n>=a.expires) || current!=ctx {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let visible: Vec<_>=events.into_iter().map(|e|serde_json::json!({
+            "id":e.id,"resource":e.resource,"connector":e.connector,
+            "generation":e.generation,"observed_at":e.observed_at,"kind":e.kind,"code":e.code
+        })).collect();
+        Ok::<_,StatusCode>(serde_json::json!({"ship":ctx.ship_id(),"events":visible,
+            "source":"signed_device_self_report","closure_authority":false}))
     }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
     let mut response=Json(view).into_response();
     response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
