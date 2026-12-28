@@ -22,3 +22,47 @@ Use the authenticated /v4/mcp route with the existing connector store and active
 Run cargo test --locked and cargo clippy --locked --all-targets -- -D warnings in canonical-runtime and this crate with authenticated access to the pinned repositories. The isolated run used Rust 1.88 and local path mappings to GitHub connector sources at the exact revisions because shell Git could not authenticate. Lockfile registry versions were preserved.
 
 Eight canonical tests and two consumer tests passed. Both crates passed strict Clippy. An extracted Terminal JSON-RPC helper test passed, and a separate focused harness exercised the helper through the consumer and real in-memory Guard. The full Terminal HTTP binary and live SSDB were not tested. The panel is not connected to the authenticated observation path. Provider launch, Arcum Auth and destination integration, remote transport and deployment remain open.
+
+## Real caller-bound local CPU inference (ERA, 2026-12-28)
+
+Exact source 26cb0977086a9e6c7cc3cf08e9c824c25f650f0e,
+tree 8bad3752631edc581d796a7210c042213c74fd0c, independently fetched
+and tested without source changes on ERA ARM64, Rust 1.89, locked offline
+in an isolated network namespace. AMF typed-request source 5aa101c was
+also independently verified on ERA before the capture change.
+
+The actual pinned llama.cpp and GGUF artifacts from the AI workload
+fixture were reused (binary SHA-256
+aa5666db4c6d913a4394a1451c632aa77cfa19df773189bc6935872fba07d1aa;
+model SHA-256
+270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d).
+A standalone run confirmed effective n_ctx=512, n_threads=1 and
+n_predict=12 (11 evaluation runs), rather than just configured values.
+The actual caller-bound test used the same pinned artifacts, fixed
+synthetic prompt and exact Guard scope:
+
+    cargo test --locked --offline --test bridge local_cpu_response -- --ignored --exact
+
+PASS: returned a matching real 43-byte response (SHA-256
+2e2a44f376902c3ae7b06c0817cf6658e4878a05b1ce51a0180c179fb2601ab5)
+through the existing AMF upstream hook and receipt-bound Host OS
+Workload capture. Effective runtime settings and deterministic output
+were checked by the capture adapter; wrong pilot and nonce replay
+were refused; terminal execution receipt and cleanup matched. This was
+an authorized synthetic caller and fixed local laboratory fixture,
+not a generic inference server or a live browser action.
+
+Additional regression: 47 Zero Workload tests, five ordinary AMF
+tests, strict all-target Clippy for both crates all passed. The one
+opt-in model test was separately executed as above (0.17 seconds).
+Evidence SHA-256:
+- Real caller response test log: 23e23217d29b9ca7489d571660f061bdeeff0e4ca9a3af7849855910d3d9fdc8
+- Workload regression log: 32d5fce7e80d54c9ca4273f513e8f7adf3d495c3006bedf69c2e31244cec6058
+- AMF regression log: ff838117854cfbfcc073a99e68d267368357341704f168eb9e60c2f94d84cc35
+
+No output content, logs with private paths, or model/binary is shipped.
+General prompt inference, independent protected ZeroNative result
+authority, operational R2D2, canonical remote ANP, 39443 browser
+integration and signed live activation remain open. No production
+settings or live services were modified.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
