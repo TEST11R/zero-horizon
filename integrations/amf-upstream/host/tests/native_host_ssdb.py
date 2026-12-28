@@ -126,12 +126,21 @@ def check(root):
                   ZH_AMF_CONNECTION_FILE=str(connection),
                   ZH_AMF_SHIP=str(uuid.UUID(int=0)))
     config.pop("ZH_T4_RUNTIME_PUBLIC_KEY_HEX", None)
+    config.pop("ZH_AMF_CPU_LAB_ROOT", None)
+    cpu = os.environ.get("AMF_TEST_CPU") == "1"
+    if cpu:
+        # Build before the disposable engine and short-lived grant are started.
+        subprocess.run(["cargo", "test", "--offline", "--locked", "--features", "cpu-lab",
+                        "--bin", "arcum-zh-host", "--no-run"],
+                       cwd=Path(__file__).resolve().parents[1], check=True, timeout=600)
+    if cpu and "AMF_STAGED_PREFIX" not in os.environ:
+        raise RuntimeError("CPU qualification requires staged HTTPS launcher")
     launcher = host
     tls = None
     if "AMF_STAGED_PREFIX" in os.environ:
         source = Path(os.environ["AMF_STAGED_PREFIX"]).resolve(strict=True)
         receipt = json.loads((source / "build-receipt.json").read_text())
-        assert receipt["mode"] == "amf"
+        assert receipt["mode"] == ("amf-cpu-lab" if cpu else "amf")
         assert receipt["manifest"] == "integrations/amf-upstream/host/Cargo.toml"
         assert receipt["release_signed"] is False and receipt["activation_authorized"] is False
         assert receipt["binary_sha256"] == os.environ["AMF_HOST_SHA256"]
@@ -222,6 +231,52 @@ def check(root):
         print("REAL-TERMINAL-AMF-NATIVE-SSDB-RESTART-PASS: scoped discovery, invalid token, wrong router/Ship and closed destination")
         if tls is not None:
             print("STAGED-NORMAL-LAUNCHER-HTTPS-PASS")
+        if cpu:
+            assert tls is not None
+            params = {"prompt": "The little dog", "max_tokens": 10}
+            token = (state / "user.token").read_text().strip()
+
+            def denied(body):
+                code, value = rpc("amf/call", token, body, tls)
+                assert code == 200 and "error" in value and "result" not in value
+
+            denied(params)
+            stop_child(terminal, group=True)
+            terminal = None
+            config["ZH_AMF_CPU_LAB_ROOT"] = str(root)
+            # Test-only enrollment. Never run an issuer in the host process.
+            run(["cargo", "test", "--offline", "--locked", "--features", "cpu-lab",
+                 "--bin", "arcum-zh-host", "cpu_lab::tests::seed_disposable",
+                 "--", "--ignored", "--exact"],
+                cwd=Path(__file__).resolve().parents[1], env=config)
+            missing = subprocess.run([host, "--check-amf"],
+                env=dict(config, LLM_LAB_MODEL=str(root / "absent.gguf")),
+                capture_output=True, timeout=30)
+            assert missing.returncode != 0 and b"artifacts unavailable" in missing.stderr
+            check_preflight()
+            terminal = start_host()
+            token = (state / "user.token").read_text().strip()
+            assert rpc("amf/call", "00" * 32, params, tls)[0] == 401
+            denied(dict(params, pilot="other"))
+            denied(dict(params, model="other"))
+            denied(dict(params, max_tokens=9))
+            status, reply = rpc("amf/call", token, params, tls)
+            assert status == 200 and "result" in reply and "error" not in reply
+            result = json.loads(bytes(reply["result"]["payload"]))
+            assert set(result) == {"text", "tokens", "nonce", "caller", "metadata_digest", "request_digest"}
+            assert 0 < len(result["text"].encode()) <= 4096 and 0 < result["tokens"] <= 10
+            permit = json.loads((root / "cpu-permit.json").read_text())
+            assert result["nonce"] == permit["nonce"] and result["request_digest"] == permit["digest"]
+            denied(params)
+            stop_child(terminal, group=True)
+            terminal = None
+            terminal = start_host()
+            token = (state / "user.token").read_text().strip()
+            assert int(time.time()) < permit["expires"], "replay test outlived grant"
+            denied(params)
+            assert int(time.time()) < permit["expires"], "replay result inconclusive"
+            print("SIGNED-IN-HTTPS-CPU-LAB-PASS", len(result["text"].encode()),
+                  "bytes", result["tokens"], "measured tokens; verified 512 context, one thread")
     finally:
         stop_child(terminal, group=True)
         if engine is not None:
@@ -233,6 +288,8 @@ def check(root):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("optimized Python cannot verify isolation")
     assert os.geteuid() != 0
     outer = os.environ["AMF_OUTER_NETNS"]
     assert outer.startswith("net:[") and os.readlink("/proc/self/ns/net") != outer, "dedicated network namespace required"

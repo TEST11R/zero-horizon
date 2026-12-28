@@ -1,7 +1,9 @@
 //! Optional composition of the existing Terminal host with canonical AMF.
 //! AI work, NOT RELEASE, not independently reviewed by a human specialist.
 //! No destination effect authority is provisioned here. Discovery is scoped
-//! to the enrolled Ship; invocation and nonlocal transport remain closed.
+//! to the enrolled Ship. Only the explicit disposable CPU lab has a synthetic destination.
+#[cfg(feature = "cpu-lab")]
+mod cpu_lab;
 #[path = "../../../../apps/arcum-terminal-v4/crates/arcum-zh-host/src/host_run.rs"]
 mod host_run;
 #[path = "../../../../apps/arcum-terminal-v4/crates/arcum-zh-host/src/provision.rs"]
@@ -31,6 +33,11 @@ fn identifier(value: &str) -> bool {
 }
 
 fn prepare() -> Result<host_run::HostAmfBuilder, String> {
+    let cpu = env::var_os("ZH_AMF_CPU_LAB_ROOT");
+    #[cfg(not(feature = "cpu-lab"))]
+    if cpu.is_some() {
+        return Err("CPU lab disabled in this host build".into());
+    }
     let tenant = required("ZH_AMF_TENANT")?;
     let configured_tenant = env::var("ZH_TENANT").unwrap_or_else(|_| "default.tenant".into());
     if configured_tenant != tenant {
@@ -68,11 +75,29 @@ fn prepare() -> Result<host_run::HostAmfBuilder, String> {
         .map_err(|_| "clock unavailable")?
         .as_secs();
     let expiry = now.checked_add(60).ok_or("clock unavailable")?;
-    port.load_catalogue_snapshot(&tenant, &router, 1, now, expiry)
+    let _snapshot = port
+        .load_catalogue_snapshot(&tenant, &router, 1, now, expiry)
         .map_err(|_| "canonical AMF catalogue unavailable")?;
+    #[cfg(feature = "cpu-lab")]
+    let cpu_factory = cpu
+        .map(|root| {
+            cpu_lab::prepare(
+                root.into(),
+                &connection,
+                &table,
+                ship,
+                &_snapshot,
+                port.clone(),
+            )
+        })
+        .transpose()?;
     Ok(Box::new(move |enrolled_tenant, enrolled_ship| {
         if enrolled_tenant != tenant || enrolled_ship != ship {
             return Err("AMF deployment and enrolled Ship do not match".into());
+        }
+        #[cfg(feature = "cpu-lab")]
+        if let Some(factory) = cpu_factory {
+            return Ok(factory);
         }
         // No production destination policy has been supplied by this host
         // binary. Guard authorization alone is insufficient to invoke a tool.

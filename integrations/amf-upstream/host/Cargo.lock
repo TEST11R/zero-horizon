@@ -1262,6 +1262,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "zero-horizon-amf-terminal-host"
 version = "0.1.0"
 dependencies = [
+ "amf-contracts",
+ "amf-core",
+ "amf-storage",
  "arcum-control",
  "arcum-domain",
  "arcum-store",
@@ -1269,7 +1272,9 @@ dependencies = [
  "hex",
  "libc",
  "libssdb 0.1.0",
+ "mh-amf",
  "mini-horizon-canonical-runtime",
+ "mini-horizon-v2",
  "rand",
  "serde",
  "serde_json",
@@ -1277,15 +1282,28 @@ dependencies = [
  "tokio",
  "uuid",
  "zero-horizon-amf-upstream",
+ "zero-workload",
 ]
 
 [[package]]
 name = "zero-horizon-amf-upstream"
 version = "0.1.0"
 dependencies = [
+ "amf-contracts",
  "mini-horizon-canonical-runtime",
+ "mini-horizon-v2",
  "serde",
  "serde_json",
+ "zero-workload",
+]
+
+[[package]]
+name = "zero-workload"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "sha2 0.10.9",
 ]
 
 [[package]]

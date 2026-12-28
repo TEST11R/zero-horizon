@@ -217,3 +217,49 @@ release/activation flags. Negative probes use disposable paths and
 privilege/service/package-command refusal shims. Marker:
 INSTALLER-AMF-STAGING-REGRESSION-PASS. No full installer or live systemd
 execution was performed, and no live policy changed.
+
+## Disposable opt-in CPU destination through Terminal HTTPS
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The normal AMF build is discovery-only. It refuses ZH_AMF_CPU_LAB_ROOT.
+A separate staging mode compiles the synthetic cpu-lab destination into
+the existing host and keeps a separate build marker. It still defaults to
+discovery unless the isolated test explicitly enables the destination.
+No signing, installation or release activation is performed.
+
+From the clean source checkout, stage a separate artifact using fresh
+absolute target and stage paths outside the source tree.
+
+    python3 integrations/amf-upstream/host/scripts/stage-terminal-host.py \
+        --source "$PWD" --mode amf-cpu-lab --target "$LAB_TARGET" --stage "$LAB_STAGE"
+
+Use the same disposable native SSDB environment described above, including
+AMF_V2_SOURCE, SSDB_BIN, SSDB_SHA256, AMF_PRIVATE_TEST_PARENT and
+AMF_OUTER_NETNS (the original network namespace identifier). Set
+AMF_STAGED_PREFIX to LAB_STAGE, AMF_HOST_BIN to the staged bin/arcum-zh-host,
+and AMF_HOST_SHA256 to the verified binary_sha256 from its build receipt.
+Use the previously qualified ARM64 LLM_LAB_BIN and LLM_LAB_MODEL absolute
+paths on read-only mounts, including trusted loader and libraries. Run
+unprivileged inside the isolated network namespace with only loopback
+and the pinned offline build cache available.
+
+    AMF_TEST_CPU=1 python3 integrations/amf-upstream/host/tests/native_host_ssdb.py
+
+The harness provisions the disposable Terminal identity and proves default
+denial first. Only the ignored test issuer writes an exact short-lived
+canonical Guard grant for that Ship and pilot to the enrolled amf-lab
+table. A separate disposable policy file is reread at effect checks.
+The host cannot issue the grant. The application submits only prompt
+and max_tokens via amf/call at https://127.0.0.1:39444/v4/mcp. The host
+supplies all scope, catalogue and grant fields. The lab tests invalid
+authentication, forged parameters, absent artifacts, measured output and
+replay before and after restarting the staged host. The private CPU adapter
+requires measured context 512, one thread and verified token accounting.
+The lab does not enable a production destination, protected ZeroNative,
+remote execution, a panel setting or a signing authority.
+
+Local x86-64 checks covered both host variants, typed scope, synthetic
+policy withdrawal, fail-closed preflight and Python syntax. The integrated
+native HTTPS model run requires the isolated ARM64 environment. Earlier
+direct model tests are separate evidence.

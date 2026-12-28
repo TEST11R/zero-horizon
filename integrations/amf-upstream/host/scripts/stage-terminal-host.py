@@ -23,7 +23,7 @@ def git(source, *args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("default", "amf"))
+    parser.add_argument("--mode", required=True, choices=("default", "amf", "amf-cpu-lab"))
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--stage", required=True, type=Path)
     args = parser.parse_args()
@@ -36,7 +36,7 @@ def main():
     assert not git(source, "status", "--porcelain"), "source checkout must be clean"
     commit = git(source, "rev-parse", "HEAD")
     tree = git(source, "rev-parse", "HEAD^{tree}")
-    relative = ("integrations/amf-upstream/host/Cargo.toml" if args.mode == "amf"
+    relative = ("integrations/amf-upstream/host/Cargo.toml" if args.mode in ("amf", "amf-cpu-lab")
                 else "apps/arcum-terminal-v4/Cargo.toml")
     manifest = source / relative
     lockfile = manifest.with_name("Cargo.lock")
@@ -48,10 +48,12 @@ def main():
             out.write(args.mode + "\n")
     except FileExistsError:
         assert marker.read_text().strip() == args.mode, "refuse cross-variant target reuse"
-    package = "zero-horizon-amf-terminal-host" if args.mode == "amf" else "arcum-zh-host"
+    package = "zero-horizon-amf-terminal-host" if args.mode in ("amf", "amf-cpu-lab") else "arcum-zh-host"
     cmd = ["cargo", "build", "--locked", "--offline", "--release",
            "--manifest-path", str(manifest), "--target-dir", str(target),
            "--package", package, "--bin", "arcum-zh-host", "--message-format=json"]
+    if args.mode == "amf-cpu-lab":
+        cmd.extend(["--features", "cpu-lab"])
     result = subprocess.run(cmd, cwd=source, capture_output=True, text=True, timeout=240)
     if result.returncode:
         raise RuntimeError("selected host build failed: " + result.stderr[-2000:])
