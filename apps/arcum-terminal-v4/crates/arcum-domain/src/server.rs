@@ -293,3 +293,167 @@ mod phase8_heartbeat_tests {
         assert!(!heartbeat.verifies(&generation, 100));
     }
 }
+
+// Bounded signed device audit evidence, not user-supplied job completion or
+// authority. Status and log codes are structured; optional details are
+// represented by a digest, not arbitrary potentially secret plaintext.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentEventKind {
+    Online,
+    Offline,
+    Audit,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAuditEvent {
+    pub id: Uuid,
+    pub ship: Uuid,
+    pub resource: Uuid,
+    pub connector: Uuid,
+    pub generation: u64,
+    pub observed_at: u64,
+    pub kind: AgentEventKind,
+    pub code: String,
+    pub detail_digest: Option<[u8; 32]>,
+    pub signature: Vec<u8>,
+}
+fn agent_scope(
+    g: &crate::enrollment::Generation,
+    ship: Uuid,
+    resource: Uuid,
+    connector: Uuid,
+    generation: u64,
+    observed_at: u64,
+    now: u64,
+) -> bool {
+    g.active
+        && g.ship == ship
+        && g.resource == resource
+        && g.connector == connector
+        && g.generation == generation
+        && g.expires_at.is_none_or(|n| now < n)
+        && g.ceiling
+            .capabilities
+            .contains(&crate::execution_authority::Capability::InventoryRead)
+        && observed_at <= now.saturating_add(5)
+        && now.saturating_sub(observed_at) <= 120
+}
+fn agent_scope_bytes(
+    id: Uuid,
+    ship: Uuid,
+    resource: Uuid,
+    connector: Uuid,
+    generation: u64,
+    observed_at: u64,
+    domain: &[u8],
+) -> Option<Vec<u8>> {
+    if [id, ship, resource, connector].iter().any(Uuid::is_nil)
+        || generation == 0
+        || observed_at == 0
+    {
+        return None;
+    }
+    let mut b = domain.to_vec();
+    for id in [id, ship, resource, connector] {
+        b.extend_from_slice(id.as_bytes());
+    }
+    for n in [generation, observed_at] {
+        b.extend_from_slice(&n.to_be_bytes());
+    }
+    Some(b)
+}
+impl AgentAuditEvent {
+    pub fn signing_bytes(&self) -> Option<Vec<u8>> {
+        if self.code.is_empty()
+            || self.code.len() > 64
+            || !self.code.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return None;
+        }
+        let mut b = agent_scope_bytes(
+            self.id,
+            self.ship,
+            self.resource,
+            self.connector,
+            self.generation,
+            self.observed_at,
+            b"arcum-v4/agent-audit/v1\0",
+        )?;
+        b.push(match self.kind {
+            AgentEventKind::Online => 1,
+            AgentEventKind::Offline => 2,
+            AgentEventKind::Audit => 3,
+        });
+        b.extend_from_slice(&(self.code.len() as u32).to_be_bytes());
+        b.extend_from_slice(self.code.as_bytes());
+        match self.detail_digest {
+            Some(d) => {
+                b.push(1);
+                b.extend_from_slice(&d);
+            }
+            None => b.push(0),
+        }
+        Some(b)
+    }
+    pub fn verifies(&self, g: &crate::enrollment::Generation, now: u64) -> bool {
+        agent_scope(
+            g,
+            self.ship,
+            self.resource,
+            self.connector,
+            self.generation,
+            self.observed_at,
+            now,
+        ) && self.signing_bytes().is_some_and(|b| {
+            self.signature
+                .as_slice()
+                .try_into()
+                .ok()
+                .is_some_and(|s| crate::verify_execution_outcome(&g.public_key, &b, s).is_ok())
+        })
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPoll {
+    pub id: Uuid,
+    pub ship: Uuid,
+    pub resource: Uuid,
+    pub connector: Uuid,
+    pub generation: u64,
+    pub observed_at: u64,
+    pub signature: Vec<u8>,
+}
+impl AgentPoll {
+    pub fn signing_bytes(&self) -> Option<Vec<u8>> {
+        agent_scope_bytes(
+            self.id,
+            self.ship,
+            self.resource,
+            self.connector,
+            self.generation,
+            self.observed_at,
+            b"arcum-v4/agent-uplink/v1\0",
+        )
+    }
+    pub fn verifies(&self, g: &crate::enrollment::Generation, now: u64) -> bool {
+        agent_scope(
+            g,
+            self.ship,
+            self.resource,
+            self.connector,
+            self.generation,
+            self.observed_at,
+            now,
+        ) && self.signing_bytes().is_some_and(|b| {
+            self.signature
+                .as_slice()
+                .try_into()
+                .ok()
+                .is_some_and(|s| crate::verify_execution_outcome(&g.public_key, &b, s).is_ok())
+        })
+    }
+}

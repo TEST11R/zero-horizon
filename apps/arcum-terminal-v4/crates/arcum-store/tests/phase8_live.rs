@@ -211,6 +211,60 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
     runtime
         .verify_server_observation(user, &cat, &sample, now)
         .unwrap();
+    use arcum_domain::server::{AgentAuditEvent, AgentEventKind, AgentPoll};
+    let mut audit = AgentAuditEvent {
+        id: Uuid::new_v4(),
+        ship,
+        resource: a.resource,
+        connector: a.receipt.connector,
+        generation: a.receipt.generation,
+        observed_at: now,
+        kind: AgentEventKind::Audit,
+        code: "agent.lab_started".into(),
+        detail_digest: Some([42; 32]),
+        signature: vec![],
+    };
+    audit.signature =
+        arcum_domain::sign_connector(&first_key, &audit.signing_bytes().unwrap()).to_vec();
+    runtime.record_agent_audit(user, &cat, &audit, now).unwrap();
+    assert!(
+        runtime.record_agent_audit(user, &cat, &audit, now).is_err(),
+        "duplicate signed event must not append"
+    );
+    let mut altered = audit.clone();
+    altered.id = Uuid::new_v4();
+    altered.detail_digest = Some([43; 32]);
+    assert!(
+        runtime
+            .record_agent_audit(user, &cat, &altered, now)
+            .is_err()
+    );
+    assert!(
+        other
+            .runtime
+            .record_agent_audit(other.user, &cat, &audit, now)
+            .is_err()
+    );
+    let mut poll = AgentPoll {
+        id: Uuid::new_v4(),
+        ship,
+        resource: a.resource,
+        connector: a.receipt.connector,
+        generation: a.receipt.generation,
+        observed_at: now,
+        signature: vec![],
+    };
+    poll.signature =
+        arcum_domain::sign_connector(&first_key, &poll.signing_bytes().unwrap()).to_vec();
+    runtime.verify_agent_poll(user, &cat, &poll, now).unwrap();
+    assert!(
+        runtime
+            .verify_agent_poll(user, &cat, &poll, now + 121)
+            .is_err()
+    );
+    let mut wrong = poll.clone();
+    wrong.resource = b.resource;
+    assert!(runtime.verify_agent_poll(user, &cat, &wrong, now).is_err());
     let mut other_ship = sample.clone();
     other_ship.ship = Uuid::new_v4();
     other_ship.signature =
@@ -245,6 +299,11 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
             .verify_server_observation(user, &cat, &sample, now)
             .is_err()
     );
+    audit.id = Uuid::new_v4();
+    audit.signature =
+        arcum_domain::sign_connector(&first_key, &audit.signing_bytes().unwrap()).to_vec();
+    assert!(runtime.record_agent_audit(user, &cat, &audit, now).is_err());
+    assert!(runtime.verify_agent_poll(user, &cat, &poll, now).is_err());
     assert!(store.phase8_install_receipt(first.clone(), now).is_err());
     let (inventory, _) = runtime.inventory_snapshot(&ctx, &cat).unwrap();
     assert_eq!(inventory.len(), 2);

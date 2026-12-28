@@ -827,6 +827,93 @@ impl ShipRuntimeRegistry {
         }
         self.rows().recheck(&snap)
     }
+
+    /// Store a signed device audit observation. The device cannot write a
+    /// Pilot event, choose a resource, or change an execution/job state.
+    pub fn record_agent_audit(
+        &self,
+        master: Uuid,
+        catalog: &Catalog<'_>,
+        event: &arcum_domain::server::AgentAuditEvent,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        use super::access::typed_row;
+        let snap = self.reader().snapshot(self.reader().scope)?;
+        let ctx = snap.domain.select(master).map_err(|_| StoreError::Denied)?;
+        snap.domain
+            .require_master(&ctx)
+            .map_err(|_| StoreError::Denied)?;
+        if ctx.ship_id() != event.ship
+            || !self.resources(&snap, catalog)?.iter().any(|r| {
+                r.value.active
+                    && r.value.record.id == event.resource
+                    && r.value.record.resource_type.id == "server"
+            })
+        {
+            return Err(StoreError::Denied);
+        }
+        let g = super::enrollment::ShipEnrollmentStore(self.reader().clone())
+            .active_generation(&snap, event.resource)?
+            .ok_or(StoreError::Denied)?;
+        if !event.verifies(&g, now) {
+            return Err(StoreError::Denied);
+        }
+        let key = format!("@agent-event/{}", event.id);
+        let owner = format!("@agent-event/{}", event.ship);
+        // The local durable adapter does not enforce column uniqueness itself.
+        // Reject a retained event ID under the same allocator fence; a racing
+        // commit changes that fence, so it cannot append a second row.
+        if self
+            .rows()
+            .read::<arcum_domain::server::AgentAuditEvent>(&snap, &key, &owner, "AGENT_EVENT_V1")?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+        self.rows().commit(
+            &snap,
+            vec![],
+            vec![typed_row(
+                key,
+                owner,
+                "AGENT_EVENT_V1",
+                "RECEIVED",
+                1,
+                event,
+            )?],
+        )
+    }
+    /// Signed and current device authentication. A poll conveys no dispatch
+    /// authority; the actual remote backend must independently admit work.
+    pub fn verify_agent_poll(
+        &self,
+        master: Uuid,
+        catalog: &Catalog<'_>,
+        poll: &arcum_domain::server::AgentPoll,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let snap = self.reader().snapshot(self.reader().scope)?;
+        let ctx = snap.domain.select(master).map_err(|_| StoreError::Denied)?;
+        snap.domain
+            .require_master(&ctx)
+            .map_err(|_| StoreError::Denied)?;
+        if ctx.ship_id() != poll.ship
+            || !self.resources(&snap, catalog)?.iter().any(|r| {
+                r.value.active
+                    && r.value.record.id == poll.resource
+                    && r.value.record.resource_type.id == "server"
+            })
+        {
+            return Err(StoreError::Denied);
+        }
+        let g = super::enrollment::ShipEnrollmentStore(self.reader().clone())
+            .active_generation(&snap, poll.resource)?
+            .ok_or(StoreError::Denied)?;
+        if !poll.verifies(&g, now) {
+            return Err(StoreError::Denied);
+        }
+        self.rows().recheck(&snap)
+    }
     pub fn inventory_snapshot(
         &self,
         ctx: &ShipContext,

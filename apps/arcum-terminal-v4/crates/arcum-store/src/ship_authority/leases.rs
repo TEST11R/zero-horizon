@@ -3,7 +3,7 @@
 //! A signed lease, nonce, job and concurrency slot are atomically recorded.
 //! Dispatch is claimed once; a lost response never authorizes a second send.
 //! This module does not start a process or establish remote execution custody.
-use super::access::{challenge_row, typed_row, NativeRows, Row, ShipAccessStore, Stored};
+use super::access::{NativeRows, Row, ShipAccessStore, Stored, challenge_row, typed_row};
 use super::*;
 use arcum_domain::{
     common_authority::{
@@ -232,7 +232,7 @@ impl ShipLeaseStore {
         Ok(Self(ShipAccessStore::open(registry, scope, connection)?))
     }
     fn rows(&self) -> &NativeRows {
-        &self.0 .0
+        &self.0.0
     }
     fn reader(&self) -> &ShipAuthorityReader {
         &self.rows().0
@@ -1049,6 +1049,80 @@ impl ShipLeaseStore {
             .verify(&d, &job.connector_key, now)
             .map_err(|_| StoreError::Denied)?;
         self.rows().recheck(&snap)
+    }
+
+    /// Accept evidence only for the exact already claimed durable dispatch.
+    /// This does not confirm terminal closure, release a slot, or publish job
+    /// success. The existing independent observer remains the sole closer.
+    pub fn record_agent_read_reply(&self, reply: &SignedReply, now: u64) -> Result<(), StoreError> {
+        use super::access::typed_row;
+        let scope = self.reader().scope;
+        let snap = self.reader().snapshot(scope)?;
+        let id = reply.receipt.job;
+        let job = self.job(&snap, id)?.value;
+        let (stored, rev, state) = self
+            .rows()
+            .read::<ReadDispatch>(
+                &snap,
+                &format!("@read-dispatch/{id}"),
+                &format!("@read-dispatch/{}", scope.tenant),
+                "READ_DISPATCH_V1",
+            )?
+            .ok_or(StoreError::Missing)?;
+        let d = stored.value;
+        if reply.receipt.ship != scope.tenant
+            || d.lease != job.lease
+            || d.job_revision != rev
+            || state != "CLAIMED"
+            || job.dispatched_at != Some(d.claimed_at)
+            || job.phase != Phase::DispatchClaimed
+            || job.revision != d.job_revision
+        {
+            return Err(StoreError::Conflict);
+        }
+        let b = &d.lease.binding;
+        let current = super::enrollment::ShipEnrollmentStore(self.reader().clone())
+            .active_generation(&snap, b.resource)?
+            .ok_or(StoreError::Denied)?;
+        if current.ship != b.ship
+            || current.resource != b.resource
+            || current.connector != b.connector
+            || current.generation != b.connector_generation
+            || current.public_key != job.connector_key
+        {
+            return Err(StoreError::Denied);
+        }
+        reply
+            .verify(&d, &job.connector_key, now)
+            .map_err(|_| StoreError::Denied)?;
+        let key = format!(
+            "@agent-receipt/{}/{}",
+            reply.receipt.job, reply.receipt.request
+        );
+        let owner = format!("@agent-receipt/{}", scope.tenant);
+        if self
+            .rows()
+            .read::<serde_json::Value>(&snap, &key, &owner, "AGENT_RECEIPT_V1")?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+        self.rows().commit(
+            &snap,
+            vec![],
+            vec![typed_row(
+                key,
+                owner,
+                "AGENT_RECEIPT_V1",
+                "RECEIVED",
+                1,
+                &(
+                    &reply.receipt,
+                    &reply.receipt_signature,
+                    &reply.outcome_signature,
+                ),
+            )?],
+        )
     }
     /// Reconcile an exact signed read reply against the durable dispatch.
     /// The caller independently verifies terminal closure. Output bytes are

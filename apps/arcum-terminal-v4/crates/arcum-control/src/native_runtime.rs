@@ -699,6 +699,23 @@ async fn serve_native_inner(
         &cfg.connection,
     )
     .map_err(|_| bad())?;
+    let agent_routes = cfg
+        .observation_master
+        .map(|master| {
+            let leases = arcum_store::ship_authority::leases::ShipLeaseStore::open(
+                &routes,
+                scope,
+                &cfg.connection,
+            )
+            .map_err(|_| bad())?;
+            Ok::<_, io::Error>(crate::native_agent::router(
+                registry.clone(),
+                leases,
+                master,
+                cfg.types.iter().cloned().collect(),
+            ))
+        })
+        .transpose()?;
     let install_origin = cfg.https_origin.clone();
     let installer = cfg
         .phase8_installer
@@ -787,6 +804,11 @@ async fn serve_native_inner(
         Some(h) => app.merge(h.router()),
         None => app,
     };
+    let app = match agent_routes {
+        Some(routes) => app.merge(routes),
+        None => app,
+    };
+
     eprintln!("native bridge: binding {}", cfg.bind);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     eprintln!("native bridge: listening");
