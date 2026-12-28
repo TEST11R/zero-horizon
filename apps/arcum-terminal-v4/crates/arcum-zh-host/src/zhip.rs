@@ -188,6 +188,14 @@ pub(crate) struct GatewayEnvelope<'a> {
     pub params: serde_json::Value,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GatewayFailure {
+    Invalid,
+    Transport,
+    Denied,
+    Response,
+}
+
 pub struct ZhipClient {
     stream: UnixStream,
 }
@@ -259,26 +267,41 @@ impl ZhipClient {
     /// Client only: never issues the gateway grant, opens a listener, or
     /// dispatches a local connector when the platform refuses the request.
     pub(crate) fn request_amf(&mut self, scope: (&str, &str, &str), request: GatewayEnvelope<'_>) -> Option<serde_json::Value> {
+        self.request_amf_checked(scope, request).ok()
+    }
+
+    /// Distinguish an explicit platform refusal from a transport failure.
+    /// A timed-out call may have completed an effect: never retry it.
+    pub(crate) fn request_amf_checked(&mut self, scope: (&str, &str, &str), request: GatewayEnvelope<'_>) -> Result<serde_json::Value, GatewayFailure> {
         if !matches!(request.method, "amf/status" | "amf/call") || request.session_pin == &[0;32] {
-            return None;
+            return Err(GatewayFailure::Invalid);
         }
-        let input = serde_json::to_string(&request).ok()?;
-        if input.len() > 32 * 1024 {
-            return None;
-        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| GatewayFailure::Invalid)?.as_secs();
+        let deadline = request.params.get("expires").and_then(serde_json::Value::as_u64)
+            .map_or(request.expires, |expires| expires.min(request.expires));
+        let remaining = deadline.checked_sub(now).filter(|seconds| *seconds > 0)
+            .ok_or(GatewayFailure::Invalid)?;
+        // Handshake and write retain the existing 5 s bounds. The response
+        // must fit the current signed request/session deadline, at most 15 s.
+        self.stream.set_read_timeout(Some(std::time::Duration::from_secs(remaining.min(15))))
+            .map_err(|_| GatewayFailure::Transport)?;
+        let input = serde_json::to_string(&request).map_err(|_| GatewayFailure::Invalid)?;
+        if input.len() > 32 * 1024 { return Err(GatewayFailure::Invalid); }
         let response = self.call(IpcRequest {
             op: "platform_amf_v1".into(), tenant: scope.0.into(), app: scope.1.into(), publisher: scope.2.into(),
             action: format!("arcum.amf.gateway.app.s{:x}", Sha256::digest(scope.1.as_bytes())), module: String::new(), capability: "arcum.amf.gateway".into(),
             operation: "access".into(), idempotency_key: 0, task_id: 0, input,
             signature: String::new(), public_key: String::new(), patch: 0, digest: String::new(),
             package_signature: String::new(),
-        }).ok()?;
-        if !response.ok || response.task_id != 0 || response.result.is_some() || !response.events.is_empty()
+        }).map_err(|_| GatewayFailure::Transport)?;
+        if !response.ok { return Err(GatewayFailure::Denied); }
+        if response.task_id != 0 || response.result.is_some() || !response.events.is_empty()
             || response.body.len() > 24 * 1024 {
-            return None;
+            return Err(GatewayFailure::Response);
         }
-        let value: serde_json::Value = serde_json::from_str(&response.body).ok()?;
-        value.is_object().then_some(value)
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_|GatewayFailure::Response)?;
+        if value.is_object() { Ok(value) } else { Err(GatewayFailure::Response) }
     }
 
     fn call(&mut self, request: IpcRequest) -> std::io::Result<IpcResponse> {

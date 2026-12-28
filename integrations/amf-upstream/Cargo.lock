@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "amf-contracts"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/arcum-amf?rev=a71d5aa57d01c752aba6074050e9cb1c13415643#a71d5aa57d01c752aba6074050e9cb1c13415643"
+source = "git+https://github.com/TEST11R/arcum-amf?rev=5223344372bc49a2845615b3c590deb4b20a86d8#5223344372bc49a2845615b3c590deb4b20a86d8"
 dependencies = [
  "sha2 0.10.9",
 ]
@@ -13,7 +13,7 @@ dependencies = [
 [[package]]
 name = "amf-core"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/arcum-amf?rev=a71d5aa57d01c752aba6074050e9cb1c13415643#a71d5aa57d01c752aba6074050e9cb1c13415643"
+source = "git+https://github.com/TEST11R/arcum-amf?rev=5223344372bc49a2845615b3c590deb4b20a86d8#5223344372bc49a2845615b3c590deb4b20a86d8"
 dependencies = [
  "amf-contracts",
  "amf-guard",
@@ -29,7 +29,7 @@ dependencies = [
 [[package]]
 name = "amf-guard"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/arcum-amf?rev=a71d5aa57d01c752aba6074050e9cb1c13415643#a71d5aa57d01c752aba6074050e9cb1c13415643"
+source = "git+https://github.com/TEST11R/arcum-amf?rev=5223344372bc49a2845615b3c590deb4b20a86d8#5223344372bc49a2845615b3c590deb4b20a86d8"
 dependencies = [
  "amf-contracts",
  "amf-storage",
@@ -38,7 +38,7 @@ dependencies = [
 [[package]]
 name = "amf-storage"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/arcum-amf?rev=a71d5aa57d01c752aba6074050e9cb1c13415643#a71d5aa57d01c752aba6074050e9cb1c13415643"
+source = "git+https://github.com/TEST11R/arcum-amf?rev=5223344372bc49a2845615b3c590deb4b20a86d8#5223344372bc49a2845615b3c590deb4b20a86d8"
 dependencies = [
  "getrandom 0.2.17",
  "libssdb",
@@ -310,6 +310,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hex"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -333,7 +339,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libssdb"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/arcum-amf?rev=a71d5aa57d01c752aba6074050e9cb1c13415643#a71d5aa57d01c752aba6074050e9cb1c13415643"
+source = "git+https://github.com/TEST11R/arcum-amf?rev=5223344372bc49a2845615b3c590deb4b20a86d8#5223344372bc49a2845615b3c590deb4b20a86d8"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.3.4",
@@ -357,7 +363,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "mh-amf"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=4b79b000835cc84a01c6c8a5a068a22e679b6ccc#4b79b000835cc84a01c6c8a5a068a22e679b6ccc"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=2ab5e7efe6fe78ba16a547c60dad1075aa0d593a#2ab5e7efe6fe78ba16a547c60dad1075aa0d593a"
 dependencies = [
  "amf-contracts",
  "amf-core",
@@ -368,20 +374,32 @@ dependencies = [
 [[package]]
 name = "mini-horizon-canonical-runtime"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=4b79b000835cc84a01c6c8a5a068a22e679b6ccc#4b79b000835cc84a01c6c8a5a068a22e679b6ccc"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=2ab5e7efe6fe78ba16a547c60dad1075aa0d593a#2ab5e7efe6fe78ba16a547c60dad1075aa0d593a"
 dependencies = [
  "amf-contracts",
  "amf-core",
  "amf-guard",
  "amf-storage",
  "mh-amf",
- "mini-horizon-v2",
+ "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=2ab5e7efe6fe78ba16a547c60dad1075aa0d593a)",
 ]
 
 [[package]]
 name = "mini-horizon-v2"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=4b79b000835cc84a01c6c8a5a068a22e679b6ccc#4b79b000835cc84a01c6c8a5a068a22e679b6ccc"
+dependencies = [
+ "ed25519-dalek 2.2.0",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "zero-workload",
+]
+
+[[package]]
+name = "mini-horizon-v2"
+version = "0.1.0"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=2ab5e7efe6fe78ba16a547c60dad1075aa0d593a#2ab5e7efe6fe78ba16a547c60dad1075aa0d593a"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "rustix",
@@ -473,9 +491,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -483,18 +501,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -680,11 +698,16 @@ dependencies = [
  "amf-contracts",
  "amf-core",
  "amf-storage",
+ "ed25519-dalek 2.2.0",
+ "hex",
+ "libssdb",
  "mh-amf",
  "mini-horizon-canonical-runtime",
- "mini-horizon-v2",
+ "mini-horizon-v2 0.1.0",
+ "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=2ab5e7efe6fe78ba16a547c60dad1075aa0d593a)",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "zero-workload",
 ]
 

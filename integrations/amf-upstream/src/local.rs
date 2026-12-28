@@ -1,5 +1,6 @@
 //! Explicit trusted-host composition. No automatic provider or runtime activation.
 use super::*;
+use mini_horizon_canonical_runtime::gateway::Call;
 use mini_horizon_canonical_runtime::{
     SsdbCanonicalAmfPort,
     gateway::{Denial, Destination, Identity, Principal},

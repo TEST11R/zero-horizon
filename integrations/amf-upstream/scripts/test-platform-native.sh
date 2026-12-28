@@ -1,0 +1,55 @@
+#!/bin/sh
+# AI work, NOT RELEASE, not independently reviewed by a human specialist.
+# Existing platform ZHIP + canonical signed AMF, disposable native SSDB.
+set -eu
+[ "$#" -eq 0 ] || { echo "usage: SSDB_BIN=... SSDB_SHA256=... ZH_PLATFORM_LAB_WORKER=... ZH_PLATFORM_LAB_WORKER_SHA=... $0" >&2; exit 2; }
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+bin=$(realpath "${SSDB_BIN:?set verified SSDB CLI path}")
+expected=${SSDB_SHA256:?set verified SSDB SHA256}
+worker=$(realpath "${ZH_PLATFORM_LAB_WORKER:?set verified fixture worker}")
+worker_sha=${ZH_PLATFORM_LAB_WORKER_SHA:?set verified worker SHA256}
+case "$expected$worker_sha" in *[!0-9a-f]*) exit 2 ;; esac
+[ "${#expected}" -eq 64 ] && [ "${#worker_sha}" -eq 64 ] && [ -x "$bin" ] && [ -x "$worker" ] || exit 2
+[ "$(sha256sum < "$worker"|cut -d ' ' -f1)" = "$worker_sha" ] || exit 2
+umask 077
+dir=$(mktemp -d "${TMPDIR:-/tmp}/amf-platform-native.XXXXXXXX")
+db="$dir/db"
+cli="$dir/ssdb-cli"
+pid=
+cleanup() {
+    if [ -n "$pid" ]; then
+        timeout 15 "$cli" stop "$db" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cp -- "$bin" "$cli"
+chmod 700 "$cli"
+[ "$(sha256sum < "$cli" | cut -d ' ' -f 1)" = "$expected" ] || exit 2
+printf '%s\n' AMF_PLATFORM_NATIVE_V1 > "$dir/fixture-marker"
+cd "$root"
+timeout 180 cargo test --locked --offline --features platform-gateway --test platform_gateway --no-run
+timeout 30 "$cli" init "$db" >/dev/null
+# Explicit bounded budget solely for three-family synthetic integration.
+# The cumulative test exposed native scan rejection even at 2048; retain 512.
+# no production authority or runtime admission check is changed.
+connection=$(timeout 30 "$cli" enroll "$db" amfplatform private wake_maximum=512 records=64 first_row=1 last_row=18446744073709551615)
+timeout 30 "$cli" table "$db" amfplatform create amf-platform-lab "!text" bytes >/dev/null
+case "$(realpath "$connection")" in "$db"/*) ;; *) exit 1;; esac
+"$cli" serve "$db" > "$dir/engine.log" 2>&1 &
+pid=$!
+i=0
+until [ -S "$db/apps/amfplatform/nsoe.sock" ]; do
+    kill -0 "$pid" 2>/dev/null && [ "$i" -lt 150 ] || { echo "disposable SSDB failed to start" >&2; exit 1; }
+    i=$((i+1))
+    sleep 0.1
+done
+AMF_PLATFORM_LAB_ROOT="$dir" AMF_PLATFORM_LAB_CONNECTION="$connection" AMF_PLATFORM_LAB_WORKER="$worker" AMF_PLATFORM_LAB_WORKER_SHA="$worker_sha" \
+    timeout 180 cargo test --locked --offline --features platform-gateway --test platform_gateway actual_platform_ipc_signed_three_families_and_current_scope -- --ignored --exact --nocapture
+timeout 20 "$cli" stop "$db" >/dev/null
+wait "$pid"
+pid=
+test ! -S "$db/apps/amfplatform/nsoe.sock"

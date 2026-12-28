@@ -1,0 +1,523 @@
+#![cfg(feature = "platform-gateway")]
+//! Actual platform ZHIP -> canonical signed AMF -> fixture destination on
+//! disposable native SSDB. No new transport, live session, or model claim.
+use amf_contracts::{Identifier, InvocationScope};
+use amf_core::{
+    ServiceRecord,
+    durable::DurableCatalogue,
+    durable_services::DurableServiceRegistry,
+    services::{ServiceKind, ServiceSpec},
+};
+use amf_storage::{KvStore, SsdbKvStore};
+use ed25519_dalek::{Signer, SigningKey};
+use mh_amf::LaboratoryGuard;
+use mini_horizon_canonical_runtime::{
+    SsdbCanonicalAmfPort,
+    connector_custody::connector_record_key,
+    gateway::{Call, Denial, Destination, Identity, Principal},
+};
+use mini_horizon_v2::{
+    amf_adapter::{
+        AmfCataloguePin, AmfEffect, AmfEffectBoundary, AmfEffectDenial, CanonicalInvocationScope,
+        connector::{ConnectorFamily, ConnectorManifest, ConnectorPublisherTrust, SignedConnector},
+    },
+    contracts::{PublisherId, PublisherKeyId, TenantId},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    os::unix::net::UnixListener,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use zero_horizon_amf_upstream::platform::PlatformTerminalGateway;
+use zh_platform::{
+    auth::{LocalEd25519Authority, public_from_seed},
+    contracts as zh_ids,
+    host_runtime::HostRuntime,
+    ipc::IpcServer,
+    platform_amf,
+};
+#[allow(dead_code, clippy::too_many_arguments)]
+#[path = "../../../apps/arcum-terminal-v4/crates/arcum-zh-host/src/zhip.rs"]
+mod terminal_zhip;
+
+const TENANT: &str = "tenant-a";
+const ROUTER: &str = "router-a";
+const APP: &str = "arcum.terminal.v4";
+const PUBLISHER: &str = "arcum.official";
+const PIN: [u8; 32] = [35; 32];
+const SEED: [u8; 32] = [61; 32];
+const SIGNING: [u8; 32] = [73; 32];
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+fn id(s: &str) -> Identifier {
+    Identifier::parse(s).unwrap()
+}
+fn current() -> Principal {
+    Principal {
+        tenant: TENANT.into(),
+        router: ROUTER.into(),
+        ship: "ship-a".into(),
+        pilot: "pilot-a".into(),
+        expires: 4_000_000_000,
+    }
+}
+struct SessionAuthority;
+impl Identity for SessionAuthority {
+    fn resolve(&self, pin: &[u8; 32], _: u64) -> Option<Principal> {
+        (*pin == PIN).then(current)
+    }
+}
+struct Trust;
+impl ConnectorPublisherTrust for Trust {
+    fn public_key(&self, m: &ConnectorManifest) -> Option<[u8; 32]> {
+        (m.tenant.as_str() == TENANT
+            && m.app_router == ROUTER
+            && m.publisher.as_str() == "lab.publisher"
+            && m.key.as_str() == "lab.key")
+            .then(|| SigningKey::from_bytes(&SIGNING).verifying_key().to_bytes())
+    }
+}
+struct Effect {
+    manifests: Vec<SignedConnector>,
+    called: AtomicUsize,
+}
+impl AmfEffectBoundary for Effect {
+    fn authorize_effect(
+        &self,
+        pin: &AmfCataloguePin,
+        scope: &CanonicalInvocationScope,
+        e: AmfEffect,
+        _: u64,
+    ) -> Result<(), AmfEffectDenial> {
+        if pin.tenant != TENANT
+            || pin.app_router != ROUTER
+            || scope.caller != current().caller().unwrap()
+            || !self.manifests.iter().any(|m| {
+                m.manifest.service_id == scope.service
+                    && m.manifest.operations.get(&scope.operation) == Some(&e)
+            })
+        {
+            return Err(AmfEffectDenial::Denied);
+        }
+        Ok(())
+    }
+}
+impl Destination for Effect {
+    fn execute(&self, p: &Principal, c: &Call<'_>) -> Result<Vec<u8>, Denial> {
+        assert_eq!(p, &current());
+        self.called.fetch_add(1, Ordering::SeqCst);
+        if c.service == "ai.local-inference" {
+            let meta = self
+                .manifests
+                .iter()
+                .find(|m| m.manifest.service_id == c.service)
+                .unwrap()
+                .manifest
+                .metadata_digest()
+                .unwrap();
+            Ok(json!({"text":"synthetic AI fixture","tokens":2,"nonce":c.nonce,"caller":p.caller()?,
+                "request_digest":amf_contracts::sha256_digest(c.payload),"metadata_digest":meta}).to_string().into_bytes())
+        } else {
+            Ok(c.payload.to_vec())
+        }
+    }
+}
+fn signed_manifests() -> Vec<SignedConnector> {
+    let issued = now().saturating_sub(1);
+    [
+        (
+            ConnectorFamily::Infrastructure,
+            "inventory",
+            "ssdb-grid",
+            "tools/call:lookup",
+            AmfEffect::Read,
+        ),
+        (
+            ConnectorFamily::AiProvider,
+            "ai.local-inference",
+            "ai.local-llm",
+            "ai.infer",
+            AmfEffect::Write,
+        ),
+        (
+            ConnectorFamily::Platform,
+            "platform.echo",
+            "platform.fixture",
+            "tools/call:echo",
+            AmfEffect::Read,
+        ),
+    ]
+    .into_iter()
+    .map(|(family, service, provider, operation, effect)| {
+        let m = ConnectorManifest {
+            format: 1,
+            family,
+            publisher: PublisherId::new("lab.publisher").unwrap(),
+            key: PublisherKeyId::new("lab.key").unwrap(),
+            tenant: TenantId::new(TENANT).unwrap(),
+            app_router: ROUTER.into(),
+            service_id: service.into(),
+            provider_id: provider.into(),
+            revision: 7,
+            generation: 7,
+            policy_revision: 7,
+            issued_at_unix: issued,
+            expires_at_unix: issued + 600,
+            max_payload_bytes: 4096,
+            max_result_bytes: 8192,
+            operations: [(operation.into(), effect)].into(),
+        };
+        let signature = SigningKey::from_bytes(&SIGNING)
+            .sign(&m.signing_bytes().unwrap())
+            .to_bytes();
+        SignedConnector {
+            manifest: m,
+            signature,
+        }
+    })
+    .collect()
+}
+
+fn gateway_call(
+    socket: &Path,
+    pin: &[u8; 32],
+    method: &str,
+    params: Value,
+    expires: u64,
+) -> Result<Value, terminal_zhip::GatewayFailure> {
+    let mut client =
+        terminal_zhip::ZhipClient::connect_gateway(socket, SEED, TENANT, APP, PUBLISHER)
+            .map_err(|_| terminal_zhip::GatewayFailure::Transport)?;
+    client.request_amf_checked(
+        (TENANT, APP, PUBLISHER),
+        terminal_zhip::GatewayEnvelope {
+            session_pin: pin,
+            ship: "ship-a",
+            pilot: "pilot-a",
+            expires,
+            method,
+            params,
+        },
+    )
+}
+struct ListenStop(Arc<AtomicBool>);
+impl Drop for ListenStop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+#[ignore = "requires disposable native SSDB connection and pinned platform worker"]
+fn actual_platform_ipc_signed_three_families_and_current_scope() {
+    let root = PathBuf::from(std::env::var_os("AMF_PLATFORM_LAB_ROOT").unwrap());
+    let connection = PathBuf::from(std::env::var_os("AMF_PLATFORM_LAB_CONNECTION").unwrap());
+    assert!(
+        root.is_absolute()
+            && root
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("amf-platform-native.")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("fixture-marker")).unwrap(),
+        "AMF_PLATFORM_NATIVE_V1\n"
+    );
+    assert!(
+        connection
+            .canonicalize()
+            .unwrap()
+            .starts_with(root.canonicalize().unwrap().join("db"))
+    );
+    let worker = PathBuf::from(std::env::var_os("AMF_PLATFORM_LAB_WORKER").unwrap());
+    assert!(worker.is_absolute());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(&worker).unwrap())),
+        std::env::var("AMF_PLATFORM_LAB_WORKER_SHA").unwrap()
+    );
+
+    let store: Arc<dyn KvStore> =
+        Arc::new(SsdbKvStore::open_table(&connection, "amf-platform-lab").unwrap());
+    let services = DurableServiceRegistry::from_store(store.clone());
+    let catalogue = DurableCatalogue::from_store(store.clone());
+    let guard = LaboratoryGuard::from_store(store.clone());
+    let manifests = signed_manifests();
+    for signed in &manifests {
+        let m = &signed.manifest;
+        let spec = ServiceSpec {
+            service_id: id(&m.service_id),
+            kind: if m.family == ConnectorFamily::AiProvider {
+                ServiceKind::Custom
+            } else {
+                ServiceKind::Mcp
+            },
+            tenant_id: id(TENANT),
+            app_router_id: id(ROUTER),
+            operations: m.operations.keys().cloned().collect(),
+            write_operations: m
+                .operations
+                .iter()
+                .filter(|(_, effect)| **effect == AmfEffect::Write)
+                .map(|(name, _)| name.clone())
+                .collect(),
+            max_payload_bytes: m.max_payload_bytes as usize,
+            max_result_bytes: m.max_result_bytes as usize,
+        };
+        services.register(&spec, 7).unwrap();
+        catalogue
+            .publish_metadata(&ServiceRecord {
+                tenant: id(TENANT),
+                service: id(&m.service_id),
+                provider: id(&m.provider_id),
+                revision: 7,
+                metadata_digest: m.metadata_digest().unwrap(),
+            })
+            .unwrap();
+        let key = connector_record_key(TENANT, ROUTER, &m.service_id).unwrap();
+        store
+            .compare_put(&key, None, &signed.encode().unwrap())
+            .unwrap();
+    }
+    let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
+    let dest = Arc::new(Effect {
+        manifests: manifests.clone(),
+        called: AtomicUsize::new(0),
+    });
+    let backend = Arc::new(
+        PlatformTerminalGateway::new(
+            port.clone(),
+            zh_ids::TenantId::new(TENANT).unwrap(),
+            ROUTER.into(),
+            Arc::new(SessionAuthority),
+            Arc::new(Trust),
+            Some(dest.clone()),
+            Some(Arc::new(|phase, denial| {
+                eprintln!("canonical phase={phase} denial={denial:?}")
+            })),
+        )
+        .unwrap(),
+    );
+
+    let mut runtime = HostRuntime::create(
+        root.join("platform"),
+        &worker,
+        [9; 32],
+        zero_workload::OperatingMode::HostOs,
+    )
+    .unwrap();
+    let tenant = zh_ids::TenantId::new(TENANT).unwrap();
+    let app = zh_ids::ClientId::new(APP).unwrap();
+    let publisher = zh_ids::PublisherId::new(PUBLISHER).unwrap();
+    let signer = LocalEd25519Authority::from_seed([9; 32]);
+    let enrollment = signer.sign_enrollment(&tenant, &app, &publisher, public_from_seed(&SEED));
+    let identity = runtime
+        .enroll_signed(
+            &enrollment,
+            platform_amf::CAPABILITY,
+            platform_amf::OPERATION,
+        )
+        .unwrap();
+    runtime
+        .register_capability_provider(
+            &tenant,
+            platform_amf::CAPABILITY,
+            platform_amf::PROVIDER,
+            platform_amf::OPERATION,
+        )
+        .unwrap();
+    let action = platform_amf::action_for(APP);
+    runtime
+        .register_action(
+            &tenant,
+            &app,
+            &publisher,
+            &action,
+            platform_amf::CAPABILITY,
+            None,
+        )
+        .unwrap();
+    runtime
+        .issue_grant(
+            &identity,
+            &action,
+            platform_amf::CAPABILITY,
+            platform_amf::OPERATION,
+            None,
+        )
+        .unwrap();
+    let socket = root.join("platform.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = ListenStop(Arc::new(AtomicBool::new(false)));
+    let flag = stop.0.clone();
+    let server = IpcServer::new(runtime).with_platform_amf(true, backend);
+    let runner = std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(180);
+        while !flag.load(Ordering::SeqCst) && Instant::now() < end {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    server.serve_once(&mut stream).unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("isolated listener error: {e}"),
+            }
+        }
+    });
+    let session_expiry = now() + 240;
+    assert!(matches!(
+        gateway_call(&socket, &[36; 32], "amf/status", json!({}), session_expiry),
+        Err(terminal_zhip::GatewayFailure::Denied)
+    ));
+    assert_eq!(dest.called.load(Ordering::SeqCst), 0);
+    // One client discovery pin; every operation still reloads canonical state on the platform.
+    let status = gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry)
+            .unwrap_or_else(|failure| {
+                eprintln!("status failure class: {:?}",failure);
+                let at = now();
+                let diagnostic = port.load_catalogue_snapshot(TENANT, ROUTER, 7, at, at + 60);
+                let raw_scan = store.scan_prefix("services/");
+                eprintln!("native service scan diagnostic: {}", match raw_scan {
+                    Ok(_) => "ok",
+                    Err(amf_storage::StoreError::Conflict) => "conflict/rejected",
+                    Err(amf_storage::StoreError::Indeterminate) => "indeterminate",
+                    Err(amf_storage::StoreError::Capacity) => "capacity",
+                    Err(amf_storage::StoreError::Corrupt) => "corrupt",
+                    Err(amf_storage::StoreError::Backend(ref detail)) if detail.contains("queue is full") => "listener busy",
+                    Err(amf_storage::StoreError::Backend(_)) => "other backend error",
+                    Err(_) => "other storage error",
+                });
+                eprintln!("initial signed status: canonical snapshot available={}, error={:?}", diagnostic.is_ok(), diagnostic.err());
+                // Inspect a second exact authenticated read, not a tool call,
+                // to distinguish connection timeout from platform rejection.
+                let result = zh_platform::ipc_client::IpcClient::connect(&socket, SEED, TENANT, APP, PUBLISHER)
+                    .and_then(|mut c| {
+                        let mut req=zh_platform::ipc_client::empty_request(platform_amf::IPC_OP);
+                        req.action=platform_amf::action_for(APP);req.capability=platform_amf::CAPABILITY.into();req.operation=platform_amf::OPERATION.into();
+                        req.input=json!({"session_pin":PIN,"ship":"ship-a","pilot":"pilot-a","expires":session_expiry,"method":"amf/status","params":{}}).to_string();
+                        c.call(req).map(|r|(r.ok,r.error))
+                    });
+                eprintln!("signed status diagnostic: {:?}", result);
+                panic!("signed status");
+            });
+    assert_eq!(status["anp_ready"], false);
+    assert_eq!(status["services"].as_array().unwrap().len(), 3);
+    let only_platform = match std::env::var("AMF_PLATFORM_TEST_FAMILY").ok().as_deref() {
+        None | Some("all") => false,
+        Some("platform") => true,
+        _ => panic!("invalid synthetic family selector"),
+    };
+    let mut expected_count = 0;
+    for (i, signed) in manifests.iter().enumerate() {
+        let m = &signed.manifest;
+        if only_platform && m.family != ConnectorFamily::Platform {
+            continue;
+        }
+        let operation = m.operations.keys().next().unwrap();
+        let payload = if m.family == ConnectorFamily::AiProvider {
+            br#"{"prompt":"fixture","max_tokens":2}"#.to_vec()
+        } else {
+            b"{}".to_vec()
+        };
+        let expires = status["expires"].as_u64().unwrap().min(now() + 45) - 1;
+        assert!(expires > now());
+        let nonce = [81 + i as u8; 16];
+        let grant = InvocationScope {
+            tenant: id(TENANT),
+            caller: id(&current().caller().unwrap()),
+            service: id(&m.service_id),
+            operation: Identifier::parse_operation(operation).unwrap(),
+            argument_digest: amf_contracts::sha256_digest(&payload),
+            expires_at_unix: expires,
+            nonce,
+            policy_revision: 7,
+        };
+        guard.insert(&mh_amf::grant_for(grant)).unwrap();
+        let req = json!({"service":m.service_id,"operation":operation,"payload":payload,
+            "revision":7,"digest":status["digest"],"nonce":nonce,"expires":expires});
+        let when = Instant::now();
+        let result = gateway_call(&socket, &PIN, "amf/call", req.clone(), session_expiry)
+            .unwrap_or_else(|failure| {
+                let raw = store.scan_prefix("services/");
+                eprintln!(
+                    "dispatch diagnostic: raw scan {}",
+                    match raw {
+                        Ok(_) => "ok",
+                        Err(amf_storage::StoreError::Conflict) => "conflict/rejected",
+                        Err(amf_storage::StoreError::Indeterminate) => "indeterminate",
+                        Err(amf_storage::StoreError::Capacity) => "capacity",
+                        Err(amf_storage::StoreError::Corrupt) => "corrupt",
+                        Err(amf_storage::StoreError::Backend(ref detail))
+                            if detail.contains("queue is full") =>
+                            "listener busy",
+                        Err(amf_storage::StoreError::Backend(_)) => "other backend error",
+                        Err(_) => "other storage error",
+                    }
+                );
+                // Read-only diagnostic on the same synthetic enrolled table.
+                // Do not retry the failed operation or change its authorization.
+                if let Ok(raw_session) = libssdb::client::Session::open(&connection)
+                    .and_then(|s| s.bind("amf-platform-lab"))
+                {
+                    let endpoint = raw_session.endpoint();
+                    eprintln!(
+                        "native limits: records={} output_bytes={} request_bytes={}",
+                        endpoint.records, endpoint.output_bytes, endpoint.request_bytes
+                    );
+                    for (probe, rows) in [(211, 1), (212, 8), (213, 64)] {
+                        let result = raw_session.projection_page([probe; 16], &[0, 1], None, rows);
+                        eprintln!(
+                            "native projection rows={rows}: {:?}",
+                            result.map(|page| (page.rows.len(), page.next_after.is_some()))
+                        );
+                    }
+                }
+                panic!(
+                    "canonical signed call: {:?}; effect count={}; elapsed={}ms",
+                    failure,
+                    dest.called.load(Ordering::SeqCst),
+                    when.elapsed().as_millis()
+                )
+            });
+        if m.family == ConnectorFamily::AiProvider {
+            let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
+            let infer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(infer["metadata_digest"], m.metadata_digest().unwrap());
+            assert_eq!(infer["tokens"], 2);
+        } else {
+            assert_eq!(result["payload"], json!([123, 125]));
+        }
+        expected_count += 1;
+        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        let effect_ms = when.elapsed().as_millis();
+        let replay_start = Instant::now();
+        assert!(matches!(
+            gateway_call(&socket, &PIN, "amf/call", req, session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        println!(
+            "SIGNED-PLATFORM-FAMILY-{}-PASS effect={}ms replay-denied={}ms",
+            i + 1,
+            effect_ms,
+            replay_start.elapsed().as_millis()
+        );
+    }
+    drop(stop);
+    runner.join().unwrap();
+    assert_eq!(expected_count, if only_platform { 1 } else { 3 });
+    println!("PLATFORM-SIGNED-CANONICAL-NATIVE-PASS effects={expected_count}");
+}

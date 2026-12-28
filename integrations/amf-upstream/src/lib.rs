@@ -1,7 +1,9 @@
 //! Trusted host composition: install with NativeBridge::with_amf_upstream(upstream(node)).
 //! No private Git dependencies enter the default Terminal build.
-use mini_horizon_canonical_runtime::gateway::{Call, Node, Session};
+use mini_horizon_canonical_runtime::gateway::{ClientCall, Denial, Node, Session};
 pub mod local;
+#[cfg(feature = "platform-gateway")]
+pub mod platform;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -128,14 +130,43 @@ pub fn terminal_factory(
 pub fn upstream(node: Node) -> Upstream {
     bound_upstream(node, None)
 }
+/// Optional trusted diagnostic observer. Only categorical denials are
+/// surfaced: no payload, pin, credentials, or identity are passed.
+pub type DenialObserver =
+    Arc<dyn Fn(&'static str, &mini_horizon_canonical_runtime::gateway::Denial) + Send + Sync>;
+
+fn report<T>(
+    result: Result<T, mini_horizon_canonical_runtime::gateway::Denial>,
+    phase: &'static str,
+    observer: &Option<DenialObserver>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(denial) => {
+            if let Some(observer) = observer {
+                observer(phase, &denial);
+            }
+            None
+        }
+    }
+}
+
 fn bound_upstream(node: Node, local: Option<Arc<local::Local>>) -> Upstream {
+    bound_upstream_observed(node, local, None)
+}
+
+fn bound_upstream_observed(
+    node: Node,
+    local: Option<Arc<local::Local>>,
+    observer: Option<DenialObserver>,
+) -> Upstream {
     let service = Mutex::new(node);
     Arc::new(move |pin, ship, pilot, expires, method, params| {
         let session = Session { pin, ship, pilot };
         let mut node = service.lock().ok()?;
         match method {
             "amf/status" if params.is_null() || params == json!({}) => {
-                let observed = node.observe(&session).ok()?;
+                let observed = report(node.observe(&session), "catalogue", &observer)?;
                 let services: Vec<_> = observed
                     .services
                     .iter()
@@ -155,54 +186,58 @@ fn bound_upstream(node: Node, local: Option<Arc<local::Local>>) -> Upstream {
                 if req.expires > expires {
                     return None;
                 }
-                let observed = node.observe(&session).ok()?;
-                if req.revision != observed.pin.policy_revision || req.digest != observed.pin.digest
-                {
-                    return None;
-                }
-                let inference = if req.operation == "ai.infer" {
-                    let input = InferRequest::decode(&req.payload)?;
-                    let descriptor = observed
-                        .services
-                        .iter()
-                        .find(|s| s.service_id == req.service)?;
-                    if req.service != "ai.local-inference"
-                        || descriptor.provider_id != "ai.local-llm"
-                        || !descriptor.operations.iter().any(|op| {
-                            op.name == req.operation
-                                && op.effect == mini_horizon_v2::amf_adapter::AmfEffect::Write
-                        })
-                    {
-                        return None;
-                    }
-                    Some((input.max_tokens, &descriptor.metadata_digest))
-                } else {
-                    None
+                let call = ClientCall {
+                    revision: req.revision,
+                    digest: &req.digest,
+                    service: &req.service,
+                    operation: &req.operation,
+                    payload: &req.payload,
+                    expires: req.expires,
+                    nonce: req.nonce,
                 };
-                // The node lock serializes dispatch and its temporary session binding.
-                if let Some(cpu) = &local {
-                    cpu.begin(*pin, inference?.1)?;
+                let mut local_started = false;
+                // Typed preflight consumes the dispatch's own just-refreshed
+                // canonical observation, not a separate redundant SSDB read.
+                // The node retains its final Guard/effect identity refresh.
+                let result = node.dispatch_checked(&session, &call, |observed| {
+                    let inference = if req.operation == "ai.infer" {
+                        let input =
+                            InferRequest::decode(&req.payload).ok_or(Denial::Destination)?;
+                        let descriptor = observed
+                            .services
+                            .iter()
+                            .find(|s| s.service_id == req.service)
+                            .ok_or(Denial::Destination)?;
+                        if req.service != "ai.local-inference"
+                            || descriptor.provider_id != "ai.local-llm"
+                            || !descriptor.operations.iter().any(|op| {
+                                op.name == req.operation
+                                    && op.effect == mini_horizon_v2::amf_adapter::AmfEffect::Write
+                            })
+                        {
+                            return Err(Denial::Destination);
+                        }
+                        Some((input.max_tokens, descriptor.metadata_digest.clone()))
+                    } else {
+                        None
+                    };
+                    // The node lock serializes the temporary local lab binding.
+                    if let Some(cpu) = &local {
+                        let metadata = &inference.as_ref().ok_or(Denial::Destination)?.1;
+                        cpu.begin(*pin, metadata).ok_or(Denial::Destination)?;
+                        local_started = true;
+                    }
+                    Ok(inference)
+                });
+                if local_started {
+                    local.as_ref()?.clear()?;
                 }
-                let result = node.dispatch(
-                    &session,
-                    &Call {
-                        pin: &observed.pin,
-                        service: &req.service,
-                        operation: &req.operation,
-                        payload: &req.payload,
-                        expires: req.expires,
-                        nonce: req.nonce,
-                    },
-                );
-                if let Some(cpu) = &local {
-                    cpu.clear()?;
-                }
-                let result = result.ok()?;
+                let (result, inference, used_pin) = report(result, "dispatch", &observer)?;
                 if let Some((limit, metadata)) = inference {
-                    let output = InferResult::checked(&result, &req, limit, metadata)?;
+                    let output = InferResult::checked(&result, &req, limit, &metadata)?;
                     let expected = mini_horizon_canonical_runtime::gateway::Principal {
-                        tenant: observed.pin.tenant.clone(),
-                        router: observed.pin.app_router.clone(),
+                        tenant: used_pin.tenant.clone(),
+                        router: used_pin.app_router.clone(),
                         ship: ship.into(),
                         pilot: pilot.into(),
                         expires,
@@ -213,7 +248,7 @@ fn bound_upstream(node: Node, local: Option<Arc<local::Local>>) -> Upstream {
                         return None;
                     }
                     // Re-resolve the same authenticated session after a slow effect.
-                    let current = node.observe(&session).ok()?;
+                    let current = report(node.observe(&session), "post-effect", &observer)?;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()?
@@ -221,7 +256,7 @@ fn bound_upstream(node: Node, local: Option<Arc<local::Local>>) -> Upstream {
                     if now >= req.expires
                         || current.pin.digest != req.digest
                         || current.pin.policy_revision != req.revision
-                        || current.pin.generation != observed.pin.generation
+                        || current.pin.generation != used_pin.generation
                     {
                         return None;
                     }
