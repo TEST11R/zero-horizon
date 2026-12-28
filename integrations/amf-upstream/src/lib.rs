@@ -5,6 +5,55 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
+/// JSON inside the canonical AMF payload. No caller, tools, model path or route.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferRequest {
+    pub prompt: String,
+    pub max_tokens: u16,
+}
+impl InferRequest {
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > 4096 || bytes.first() != Some(&b'{') {
+            return None;
+        }
+        let r: Self = serde_json::from_slice(bytes).ok()?;
+        (!r.prompt.trim().is_empty()
+            && r.prompt.len() <= 2048
+            && !r.prompt.contains('\0')
+            && (1..=128).contains(&r.max_tokens))
+        .then_some(r)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferResult {
+    pub text: String,
+    pub tokens: u16,
+    pub nonce: [u8; 16],
+    pub caller: String,
+    pub request_digest: String,
+    pub metadata_digest: String,
+}
+
+impl InferResult {
+    fn checked(bytes: &[u8], req: &Request, limit: u16, metadata: &str) -> Option<Self> {
+        if bytes.len() > 8192 || bytes.first() != Some(&b'{') {
+            return None;
+        }
+        let r: Self = serde_json::from_slice(bytes).ok()?;
+        (r.nonce == req.nonce
+            && r.request_digest == amf_contracts::sha256_digest(&req.payload)
+            && r.metadata_digest == metadata
+            && (1..=limit).contains(&r.tokens)
+            && !r.text.trim().is_empty()
+            && r.text.len() <= 4096
+            && !r.text.contains('\0'))
+        .then_some(r)
+    }
+}
+
 pub type Upstream =
     Arc<dyn Fn(&[u8; 32], &str, &str, u64, &str, Value) -> Option<Value> + Send + Sync>;
 
@@ -107,6 +156,25 @@ pub fn upstream(node: Node) -> Upstream {
                 {
                     return None;
                 }
+                let inference = if req.operation == "ai.infer" {
+                    let input = InferRequest::decode(&req.payload)?;
+                    let descriptor = observed
+                        .services
+                        .iter()
+                        .find(|s| s.service_id == req.service)?;
+                    if req.service != "ai.local-inference"
+                        || descriptor.provider_id != "ai.local-llm"
+                        || !descriptor.operations.iter().any(|op| {
+                            op.name == req.operation
+                                && op.effect == mini_horizon_v2::amf_adapter::AmfEffect::Write
+                        })
+                    {
+                        return None;
+                    }
+                    Some((input.max_tokens, &descriptor.metadata_digest))
+                } else {
+                    None
+                };
                 let result = node
                     .dispatch(
                         &session,
@@ -120,6 +188,34 @@ pub fn upstream(node: Node) -> Upstream {
                         },
                     )
                     .ok()?;
+                if let Some((limit, metadata)) = inference {
+                    let output = InferResult::checked(&result, &req, limit, metadata)?;
+                    let expected = mini_horizon_canonical_runtime::gateway::Principal {
+                        tenant: observed.pin.tenant.clone(),
+                        router: observed.pin.app_router.clone(),
+                        ship: ship.into(),
+                        pilot: pilot.into(),
+                        expires,
+                    }
+                    .caller()
+                    .ok()?;
+                    if output.caller != expected {
+                        return None;
+                    }
+                    // Re-resolve the same authenticated session after a slow effect.
+                    let current = node.observe(&session).ok()?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_secs();
+                    if now >= req.expires
+                        || current.pin.digest != req.digest
+                        || current.pin.policy_revision != req.revision
+                        || current.pin.generation != observed.pin.generation
+                    {
+                        return None;
+                    }
+                }
                 Some(json!({"payload":result}))
             }
             _ => None,

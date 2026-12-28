@@ -21,16 +21,30 @@ fn id(value: &str) -> Identifier {
 }
 
 fn fixture(revision: u64, grant: InvocationScope) -> SsdbCanonicalAmfPort {
+    let infer = grant.operation.as_str() == "ai.infer";
+    let service = grant.service.clone();
     let store: Arc<dyn amf_storage::KvStore> = Arc::new(MemoryKvStore::default());
     let services = DurableServiceRegistry::from_store(Arc::clone(&store));
     let catalogue = DurableCatalogue::from_store(store);
     let spec = ServiceSpec {
-        service_id: id("inventory"),
-        kind: ServiceKind::Mcp,
+        service_id: service.clone(),
+        kind: if infer {
+            ServiceKind::Custom
+        } else {
+            ServiceKind::Mcp
+        },
         tenant_id: id("tenant-a"),
         app_router_id: id("router-a"),
-        operations: vec!["tools/call:lookup".into(), "tools/call:update".into()],
-        write_operations: vec!["tools/call:update".into()],
+        operations: if infer {
+            vec!["ai.infer".into()]
+        } else {
+            vec!["tools/call:lookup".into(), "tools/call:update".into()]
+        },
+        write_operations: if infer {
+            vec!["ai.infer".into()]
+        } else {
+            vec!["tools/call:update".into()]
+        },
         max_payload_bytes: 4096,
         max_result_bytes: 8192,
     };
@@ -38,8 +52,8 @@ fn fixture(revision: u64, grant: InvocationScope) -> SsdbCanonicalAmfPort {
     catalogue
         .publish_metadata(&ServiceRecord {
             tenant: id("tenant-a"),
-            service: id("inventory"),
-            provider: id("ssdb-grid"),
+            service,
+            provider: id(if infer { "ai.local-llm" } else { "ssdb-grid" }),
             revision,
             metadata_digest: "a".repeat(64),
         })
@@ -169,4 +183,113 @@ fn reopened_host_factory_does_not_reissue_authority() {
     assert!(discovery_only(&[1; 32], "a", "b", expires, "amf/status", json!({})).is_some());
     assert!(discovery_only(&[1; 32], "a", "b", expires, "amf/call", call).is_none());
     assert!(discovery_only(&[2; 32], "a", "b", expires, "amf/status", json!({})).is_none());
+}
+
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+struct Fixture {
+    mode: &'static str,
+    active: Arc<AtomicBool>,
+    called: AtomicBool,
+}
+impl AmfEffectBoundary for Fixture {
+    fn authorize_effect(
+        &self,
+        _: &AmfCataloguePin,
+        _: &CanonicalInvocationScope,
+        e: AmfEffect,
+        _: u64,
+    ) -> Result<(), AmfEffectDenial> {
+        if self.mode == "deny" || e != AmfEffect::Write {
+            Err(AmfEffectDenial::Denied)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl Destination for Fixture {
+    fn execute(&self, p: &Principal, c: &Call<'_>) -> Result<Vec<u8>, Denial> {
+        assert!(!self.called.swap(true, SeqCst));
+        let mut out = json!({"nonce":c.nonce,"caller":p.caller()?,"request_digest":amf_contracts::sha256_digest(c.payload),"metadata_digest":"a".repeat(64),"text":"fixture","tokens":2});
+        match self.mode {
+            "revoke" => self.active.store(false, SeqCst),
+            "oversize" => out["text"] = json!("x".repeat(8193)),
+            "tokens" => out["tokens"] = json!(3),
+            "nonce" => out["nonce"] = json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            "ok" => (),
+            other => out[other] = json!("unexpected"),
+        }
+        Ok(out.to_string().into_bytes())
+    }
+}
+
+#[test]
+fn authenticated_inference_release() {
+    for mode in [
+        "ok",
+        "deny",
+        "revoke",
+        "caller",
+        "nonce",
+        "request_digest",
+        "metadata_digest",
+        "tokens",
+        "oversize",
+        "tools",
+    ] {
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 45;
+        let payload = br#"{"prompt":"hi","max_tokens":2}"#;
+        let grant = InvocationScope {
+            tenant: id("tenant-a"),
+            caller: id(&Host.resolve(&[1; 32], 0).unwrap().caller().unwrap()),
+            service: id("ai.local-inference"),
+            operation: Identifier::parse_operation("ai.infer").unwrap(),
+            argument_digest: amf_contracts::sha256_digest(payload),
+            expires_at_unix: expires,
+            nonce: [3; 16],
+            policy_revision: 7,
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let dest = Arc::new(Fixture {
+            mode,
+            active: active.clone(),
+            called: AtomicBool::new(false),
+        });
+        let hook = zero_horizon_amf_upstream::terminal_factory(
+            Arc::new(fixture(7, grant)),
+            "tenant-a".into(),
+            "router-a".into(),
+            "a".into(),
+            Some(dest.clone()),
+        )(Arc::new(move |pin| {
+            (*pin == [1; 32] && active.load(SeqCst)).then(|| ("a".into(), "b".into(), expires))
+        }));
+        let status = hook(&[1; 32], "a", "b", expires, "amf/status", json!({})).unwrap();
+        let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload.to_vec(),"nonce":vec![3u8;16],"revision":7,"digest":status["digest"],"expires":expires});
+        for (ship, pilot) in [("x", "b"), ("a", "x")] {
+            assert!(hook(&[1; 32], ship, pilot, expires, "amf/call", req.clone()).is_none());
+        }
+        assert!(!dest.called.load(SeqCst));
+        let out = hook(&[1; 32], "a", "b", expires, "amf/call", req.clone());
+        assert_eq!(out.is_some(), mode == "ok", "{mode}");
+        assert_eq!(dest.called.load(SeqCst), mode != "deny");
+        assert!(hook(&[1; 32], "a", "b", expires, "amf/call", req).is_none());
+    }
+}
+#[test]
+fn bounded_input() {
+    use zero_horizon_amf_upstream::InferRequest;
+    assert!(InferRequest::decode(br#"["hi",1]"#).is_none());
+    for bad in [
+        json!({"prompt":" ","max_tokens":1}),
+        json!({"prompt":"x","max_tokens":129}),
+        json!({"prompt":"x","max_tokens":0}),
+        json!({"prompt":"x","max_tokens":1,"pilot":"b"}),
+        json!({"prompt":"é".repeat(1025),"max_tokens":1}),
+    ] {
+        assert!(InferRequest::decode(bad.to_string().as_bytes()).is_none());
+    }
 }
