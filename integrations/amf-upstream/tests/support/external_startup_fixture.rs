@@ -391,7 +391,13 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         )
         .unwrap();
     drop(runtime);
-    let socket = root.join("external-platform.sock");
+    let panel_browser = std::env::var("AMF_PLATFORM_PANEL_BROWSER").as_deref() == Ok("1");
+    let socket = if panel_browser {
+        assert!(cpu_mode && metric_mode);
+        root.join("mini-horizon.sock")
+    } else {
+        root.join("external-platform.sock")
+    };
     let status = root.join("external-platform-status.json");
     let bin = env!("CARGO_BIN_EXE_mini-horizon-runtime-amf");
     for (name, field, value) in [
@@ -572,6 +578,48 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     );
     assert!(logout.ok, "canonical logout failed");
     assert!(gateway_call(&socket, &session.pin, "amf/status", json!({}), now() + 30).is_err());
+    if panel_browser {
+        // Run only after the effect tests and logout. The browser gets no
+        // login fixture, SSDB handles, model paths or provider credentials.
+        let read = || {
+            let reply = owner(&socket, "local_amf_status", json!({}));
+            assert!(reply.ok);
+            serde_json::from_str::<Value>(&reply.body).unwrap()
+        };
+        let before = read();
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/panel_owner_browser.py");
+        let mut command = Command::new("timeout");
+        command
+            .env_clear()
+            .args(["-k", "5", "90", "python3"])
+            .arg(script)
+            .arg("--native")
+            .env("AMF_PLATFORM_LAB_ROOT", root)
+            .env("AMF_PLATFORM_PANEL_PID", child.0.id().to_string())
+            .env(
+                "AMF_PLATFORM_PANEL_CLI_SHA",
+                std::env::var("AMF_PLATFORM_PANEL_CLI_SHA").unwrap(),
+            );
+        for key in ["PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        assert!(command.status().unwrap().success(), "owner browser failed");
+        assert!(child.0.try_wait().unwrap().is_none());
+        let after = read();
+        assert_eq!(after["anp_ready"], false);
+        for target in ["endpoint", "local-llm", "r2d2"] {
+            assert_eq!(after[target]["bound"], true);
+            assert_eq!(after[target]["effective"], true);
+            assert_eq!(
+                after[target]["revision"],
+                before[target]["revision"].as_u64().unwrap() + 2
+            );
+        }
+        println!("NATIVE-OWNER-BROWSER-PASS three independently verified revision pairs");
+    }
     println!(
         "EXTERNAL-CANONICAL-STARTUP-IPC-PASS signed catalogue, hybrid TLS, owner login and logout"
     );
