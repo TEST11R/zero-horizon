@@ -112,15 +112,25 @@ struct AdmissionLink {
 }
 
 fn admission_link(events: &[String]) -> Option<AdmissionLink> {
-    let mut items = events.iter().filter_map(|e| e.strip_prefix("zw-admission-v1:"));
+    let mut items = events
+        .iter()
+        .filter_map(|e| e.strip_prefix("zw-admission-v1:"));
     let first = items.next()?;
-    if items.next().is_some() { return None; }
+    if items.next().is_some() {
+        return None;
+    }
     let mut fields = first.split(':');
     let attempt = fields.next()?.parse::<u64>().ok()?;
     let invocation = hex::decode(fields.next()?).ok()?.try_into().ok()?;
     let admission = hex::decode(fields.next()?).ok()?.try_into().ok()?;
-    if attempt == 0 || fields.next().is_some() { return None; }
-    Some(AdmissionLink { attempt, invocation, admission })
+    if attempt == 0 || fields.next().is_some() {
+        return None;
+    }
+    Some(AdmissionLink {
+        attempt,
+        invocation,
+        admission,
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -157,23 +167,62 @@ struct SignedOwnedExit {
     signature: Vec<u8>,
 }
 
-fn verify_owned_exit(response: &IpcResponse, pin: &[u8; 32], tenant: &str, app: &str, publisher: &str, enrolled_key: &[u8; 32], expected: &Invocation) -> bool {
+fn verify_owned_exit(
+    response: &IpcResponse,
+    pin: &[u8; 32],
+    tenant: &str,
+    app: &str,
+    publisher: &str,
+    enrolled_key: &[u8; 32],
+    expected: &Invocation,
+) -> bool {
     use ed25519_dalek::{Signature, VerifyingKey};
-    if !response.ok || response.task_id != expected.task_id || response.result.is_some() || !response.events.is_empty() { return false; }
-    let Some(link) = expected.admission.as_ref() else { return false; };
-    let Ok(evidence) = serde_json::from_str::<SignedOwnedExit>(&response.body) else { return false; };
+    if !response.ok
+        || response.task_id != expected.task_id
+        || response.result.is_some()
+        || !response.events.is_empty()
+    {
+        return false;
+    }
+    let Some(link) = expected.admission.as_ref() else {
+        return false;
+    };
+    let Ok(evidence) = serde_json::from_str::<SignedOwnedExit>(&response.body) else {
+        return false;
+    };
     let observation = &evidence.observation;
     let binding = &observation.binding;
     if observation.scope != "host_managed_owned_process_only_descendants_unconfirmed"
-        || observation.pid == 0 || observation.start_time_ticks == 0 || binding.policy_generation == 0
-        || binding.tenant != tenant || binding.app != app || binding.publisher != publisher
-        || &binding.enrolled_key != enrolled_key || binding.task_id != expected.task_id
-        || binding.idempotency_key != expected.key || binding.input_digest != expected.input_digest
-        || binding.attempt != link.attempt || binding.invocation != link.invocation
-        || binding.admission != link.admission { return false; }
-    let Ok(bytes) = serde_json::to_vec(&("zh-owned-process-exit-v1", "host_managed_not_fully_activated", "descendants_unconfirmed", observation)) else { return false; };
-    let Ok(key) = VerifyingKey::from_bytes(pin) else { return false; };
-    let Ok(signature) = Signature::from_slice(&evidence.signature) else { return false; };
+        || observation.pid == 0
+        || observation.start_time_ticks == 0
+        || binding.policy_generation == 0
+        || binding.tenant != tenant
+        || binding.app != app
+        || binding.publisher != publisher
+        || &binding.enrolled_key != enrolled_key
+        || binding.task_id != expected.task_id
+        || binding.idempotency_key != expected.key
+        || binding.input_digest != expected.input_digest
+        || binding.attempt != link.attempt
+        || binding.invocation != link.invocation
+        || binding.admission != link.admission
+    {
+        return false;
+    }
+    let Ok(bytes) = serde_json::to_vec(&(
+        "zh-owned-process-exit-v1",
+        "host_managed_not_fully_activated",
+        "descendants_unconfirmed",
+        observation,
+    )) else {
+        return false;
+    };
+    let Ok(key) = VerifyingKey::from_bytes(pin) else {
+        return false;
+    };
+    let Ok(signature) = Signature::from_slice(&evidence.signature) else {
+        return false;
+    };
     key.verify_strict(&bytes, &signature).is_ok()
 }
 
@@ -211,11 +260,31 @@ impl ZhipClient {
         Self::connect_inner(socket, seed, tenant, app, publisher, None)
     }
 
-    pub fn connect_readback(socket: &Path, seed: [u8; 32], tenant: &str, app: &str, publisher: &str) -> std::io::Result<Self> {
-        Self::connect_inner(socket, seed, tenant, app, publisher, Some(std::time::Duration::from_secs(1)))
+    pub fn connect_readback(
+        socket: &Path,
+        seed: [u8; 32],
+        tenant: &str,
+        app: &str,
+        publisher: &str,
+    ) -> std::io::Result<Self> {
+        Self::connect_inner(
+            socket,
+            seed,
+            tenant,
+            app,
+            publisher,
+            Some(std::time::Duration::from_secs(1)),
+        )
     }
 
-    fn connect_inner(socket: &Path, seed: [u8; 32], tenant: &str, app: &str, publisher: &str, timeout: Option<std::time::Duration>) -> std::io::Result<Self> {
+    fn connect_inner(
+        socket: &Path,
+        seed: [u8; 32],
+        tenant: &str,
+        app: &str,
+        publisher: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> std::io::Result<Self> {
         let mut stream = UnixStream::connect(socket)?;
         if let Some(timeout) = timeout {
             stream.set_read_timeout(Some(timeout))?;
@@ -260,48 +329,105 @@ impl ZhipClient {
         Ok(client)
     }
 
-    pub(crate) fn connect_gateway(socket: &Path, seed: [u8; 32], tenant: &str, app: &str, publisher: &str) -> std::io::Result<Self> {
-        Self::connect_inner(socket, seed, tenant, app, publisher, Some(std::time::Duration::from_secs(5)))
+    pub(crate) fn connect_gateway(
+        socket: &Path,
+        seed: [u8; 32],
+        tenant: &str,
+        app: &str,
+        publisher: &str,
+    ) -> std::io::Result<Self> {
+        Self::connect_inner(
+            socket,
+            seed,
+            tenant,
+            app,
+            publisher,
+            Some(std::time::Duration::from_secs(5)),
+        )
     }
 
     /// Client only: never issues the gateway grant, opens a listener, or
     /// dispatches a local connector when the platform refuses the request.
-    pub(crate) fn request_amf(&mut self, scope: (&str, &str, &str), request: GatewayEnvelope<'_>) -> Option<serde_json::Value> {
+    pub(crate) fn request_amf(
+        &mut self,
+        scope: (&str, &str, &str),
+        request: GatewayEnvelope<'_>,
+    ) -> Option<serde_json::Value> {
         self.request_amf_checked(scope, request).ok()
     }
 
     /// Distinguish an explicit platform refusal from a transport failure.
     /// A timed-out call may have completed an effect: never retry it.
-    pub(crate) fn request_amf_checked(&mut self, scope: (&str, &str, &str), request: GatewayEnvelope<'_>) -> Result<serde_json::Value, GatewayFailure> {
-        if !matches!(request.method, "amf/status" | "amf/call") || request.session_pin == &[0;32] {
+    pub(crate) fn request_amf_checked(
+        &mut self,
+        scope: (&str, &str, &str),
+        request: GatewayEnvelope<'_>,
+    ) -> Result<serde_json::Value, GatewayFailure> {
+        if !matches!(request.method, "amf/status" | "amf/call") || request.session_pin == &[0; 32] {
             return Err(GatewayFailure::Invalid);
         }
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| GatewayFailure::Invalid)?.as_secs();
-        let deadline = request.params.get("expires").and_then(serde_json::Value::as_u64)
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| GatewayFailure::Invalid)?
+            .as_secs();
+        let deadline = request
+            .params
+            .get("expires")
+            .and_then(serde_json::Value::as_u64)
             .map_or(request.expires, |expires| expires.min(request.expires));
-        let remaining = deadline.checked_sub(now).filter(|seconds| *seconds > 0)
+        let remaining = deadline
+            .checked_sub(now)
+            .filter(|seconds| *seconds > 0)
             .ok_or(GatewayFailure::Invalid)?;
         // Handshake and write retain the existing 5 s bounds. The response
         // must fit the current signed request/session deadline, at most 15 s.
-        self.stream.set_read_timeout(Some(std::time::Duration::from_secs(remaining.min(15))))
+        self.stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(remaining.min(15))))
             .map_err(|_| GatewayFailure::Transport)?;
         let input = serde_json::to_string(&request).map_err(|_| GatewayFailure::Invalid)?;
-        if input.len() > 32 * 1024 { return Err(GatewayFailure::Invalid); }
-        let response = self.call(IpcRequest {
-            op: "platform_amf_v1".into(), tenant: scope.0.into(), app: scope.1.into(), publisher: scope.2.into(),
-            action: format!("arcum.amf.gateway.app.s{:x}", Sha256::digest(scope.1.as_bytes())), module: String::new(), capability: "arcum.amf.gateway".into(),
-            operation: "access".into(), idempotency_key: 0, task_id: 0, input,
-            signature: String::new(), public_key: String::new(), patch: 0, digest: String::new(),
-            package_signature: String::new(),
-        }).map_err(|_| GatewayFailure::Transport)?;
-        if !response.ok { return Err(GatewayFailure::Denied); }
-        if response.task_id != 0 || response.result.is_some() || !response.events.is_empty()
-            || response.body.len() > 24 * 1024 {
+        if input.len() > 32 * 1024 {
+            return Err(GatewayFailure::Invalid);
+        }
+        let response = self
+            .call(IpcRequest {
+                op: "platform_amf_v1".into(),
+                tenant: scope.0.into(),
+                app: scope.1.into(),
+                publisher: scope.2.into(),
+                action: format!(
+                    "arcum.amf.gateway.app.s{:x}",
+                    Sha256::digest(scope.1.as_bytes())
+                ),
+                module: String::new(),
+                capability: "arcum.amf.gateway".into(),
+                operation: "access".into(),
+                idempotency_key: 0,
+                task_id: 0,
+                input,
+                signature: String::new(),
+                public_key: String::new(),
+                patch: 0,
+                digest: String::new(),
+                package_signature: String::new(),
+            })
+            .map_err(|_| GatewayFailure::Transport)?;
+        if !response.ok {
+            return Err(GatewayFailure::Denied);
+        }
+        if response.task_id != 0
+            || response.result.is_some()
+            || !response.events.is_empty()
+            || response.body.len() > 24 * 1024
+        {
             return Err(GatewayFailure::Response);
         }
-        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|_|GatewayFailure::Response)?;
-        if value.is_object() { Ok(value) } else { Err(GatewayFailure::Response) }
+        let value: serde_json::Value =
+            serde_json::from_str(&response.body).map_err(|_| GatewayFailure::Response)?;
+        if value.is_object() {
+            Ok(value)
+        } else {
+            Err(GatewayFailure::Response)
+        }
     }
 
     fn call(&mut self, request: IpcRequest) -> std::io::Result<IpcResponse> {
@@ -383,17 +509,46 @@ impl ZhipClient {
         })
     }
 
-    pub fn observe_owned_exit(&mut self, pin: &[u8; 32], tenant: &str, app: &str, publisher: &str, enrolled_key: &[u8; 32], expected: &Invocation) -> std::io::Result<bool> {
-        if expected.task_id == 0 || expected.admission.is_none() { return Ok(false); }
+    pub fn observe_owned_exit(
+        &mut self,
+        pin: &[u8; 32],
+        tenant: &str,
+        app: &str,
+        publisher: &str,
+        enrolled_key: &[u8; 32],
+        expected: &Invocation,
+    ) -> std::io::Result<bool> {
+        if expected.task_id == 0 || expected.admission.is_none() {
+            return Ok(false);
+        }
         let response = self.call(IpcRequest {
-            op: "observe_owned_exit".into(), tenant: tenant.into(), app: app.into(), publisher: publisher.into(),
-            action: String::new(), module: String::new(), capability: String::new(), operation: String::new(),
-            idempotency_key: 0, task_id: expected.task_id, input: String::new(), signature: String::new(),
-            public_key: String::new(), patch: 0, digest: String::new(), package_signature: String::new(),
+            op: "observe_owned_exit".into(),
+            tenant: tenant.into(),
+            app: app.into(),
+            publisher: publisher.into(),
+            action: String::new(),
+            module: String::new(),
+            capability: String::new(),
+            operation: String::new(),
+            idempotency_key: 0,
+            task_id: expected.task_id,
+            input: String::new(),
+            signature: String::new(),
+            public_key: String::new(),
+            patch: 0,
+            digest: String::new(),
+            package_signature: String::new(),
         })?;
-        Ok(verify_owned_exit(&response, pin, tenant, app, publisher, enrolled_key, expected))
+        Ok(verify_owned_exit(
+            &response,
+            pin,
+            tenant,
+            app,
+            publisher,
+            enrolled_key,
+            expected,
+        ))
     }
-
 }
 
 // Test against the actual producer's wire serialization, not a second
@@ -407,25 +562,90 @@ mod producer_contract;
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use producer_contract::{OwnedExitBinding, OwnedExitScope, OwnedProcessExit, SignedOwnedProcessExit};
+    use producer_contract::{
+        OwnedExitBinding, OwnedExitScope, OwnedProcessExit, SignedOwnedProcessExit,
+    };
     #[test]
     fn owned_exit_matches_actual_producer_and_exact_invocation() {
         let authority = SigningKey::from_bytes(&[9; 32]);
         let app = SigningKey::from_bytes(&[7; 32]);
-        let link = AdmissionLink { attempt: 2, invocation: [3; 32], admission: [4; 32] };
-        let expected = Invocation { task_id: 42, body: String::new(), key: 12, input_digest: [5; 32], admission: Some(link.clone()) };
+        let link = AdmissionLink {
+            attempt: 2,
+            invocation: [3; 32],
+            admission: [4; 32],
+        };
+        let expected = Invocation {
+            task_id: 42,
+            body: String::new(),
+            key: 12,
+            input_digest: [5; 32],
+            admission: Some(link.clone()),
+        };
         let observation = OwnedProcessExit {
             scope: OwnedExitScope::HostManagedOwnedProcessOnlyDescendantsUnconfirmed,
-            binding: OwnedExitBinding { tenant: "lab.tenant".into(), app: "arcum.terminal.v4".into(), publisher: "arcum.official".into(), enrolled_key: app.verifying_key().to_bytes(), task_id: 42, attempt: 2, idempotency_key: 12, input_digest: [5;32], invocation: [3;32], admission: [4;32], policy_generation: 1 }, execution: [6;32], pid: 17, start_time_ticks: 22, outcome: "Exited:0".into(),
+            binding: OwnedExitBinding {
+                tenant: "lab.tenant".into(),
+                app: "arcum.terminal.v4".into(),
+                publisher: "arcum.official".into(),
+                enrolled_key: app.verifying_key().to_bytes(),
+                task_id: 42,
+                attempt: 2,
+                idempotency_key: 12,
+                input_digest: [5; 32],
+                invocation: [3; 32],
+                admission: [4; 32],
+                policy_generation: 1,
+            },
+            execution: [6; 32],
+            pid: 17,
+            start_time_ticks: 22,
+            outcome: "Exited:0".into(),
         };
-        let signed = SignedOwnedProcessExit { signature: authority.sign(&observation.signing_bytes().unwrap()).to_bytes().to_vec(), observation };
-        assert!(signed.verify(&authority.verifying_key().to_bytes(), &signed.observation.binding));
-        let mut response = IpcResponse { ok: true, error: String::new(), nonce: String::new(), body: serde_json::to_string(&signed).unwrap(), events: Vec::new(), task_id: 42, result: None };
-        let check = |r: &IpcResponse, pin: &[u8; 32], e: &Invocation| verify_owned_exit(r, pin, "lab.tenant", "arcum.terminal.v4", "arcum.official", &app.verifying_key().to_bytes(), e);
+        let signed = SignedOwnedProcessExit {
+            signature: authority
+                .sign(&observation.signing_bytes().unwrap())
+                .to_bytes()
+                .to_vec(),
+            observation,
+        };
+        assert!(signed.verify(
+            &authority.verifying_key().to_bytes(),
+            &signed.observation.binding
+        ));
+        let mut response = IpcResponse {
+            ok: true,
+            error: String::new(),
+            nonce: String::new(),
+            body: serde_json::to_string(&signed).unwrap(),
+            events: Vec::new(),
+            task_id: 42,
+            result: None,
+        };
+        let check = |r: &IpcResponse, pin: &[u8; 32], e: &Invocation| {
+            verify_owned_exit(
+                r,
+                pin,
+                "lab.tenant",
+                "arcum.terminal.v4",
+                "arcum.official",
+                &app.verifying_key().to_bytes(),
+                e,
+            )
+        };
         let pin = authority.verifying_key().to_bytes();
         assert!(check(&response, &pin, &expected));
-        assert!(!check(&response, &app.verifying_key().to_bytes(), &expected));
-        let wrong = Invocation { task_id: 42, body: String::new(), key: 12, input_digest: [8;32], admission: Some(link.clone()) };
+        assert!(!check(
+            &response,
+            &app.verifying_key().to_bytes(),
+            &expected
+        ));
+        let wrong = Invocation {
+            task_id: 42,
+            body: String::new(),
+            key: 12,
+            input_digest: [8; 32],
+            admission: Some(link.clone()),
+        };
         assert!(!check(&response, &pin, &wrong));
         response.task_id = 43;
         assert!(!check(&response, &pin, &expected));
@@ -434,7 +654,11 @@ mod tests {
         altered["observation"]["scope"] = serde_json::json!("descendants_confirmed");
         response.body = altered.to_string();
         assert!(!check(&response, &pin, &expected));
-        let event = format!("zw-admission-v1:2:{}:{}", hex::encode(link.invocation), hex::encode(link.admission));
+        let event = format!(
+            "zw-admission-v1:2:{}:{}",
+            hex::encode(link.invocation),
+            hex::encode(link.admission)
+        );
         assert_eq!(admission_link(std::slice::from_ref(&event)), Some(link));
         assert!(admission_link(&[event.clone(), event]).is_none());
     }
@@ -448,40 +672,88 @@ mod platform_gateway_client_tests {
     #[test]
     fn gateway_client_only_sends_fixed_platform_scope_never_issues_grant() {
         for allowed in [true, false] {
-            let directory = std::env::temp_dir().join(format!("zhip-gateway-{}-{}", std::process::id(), allowed));
+            let directory = std::env::temp_dir().join(format!(
+                "zhip-gateway-{}-{}",
+                std::process::id(),
+                allowed
+            ));
             std::fs::create_dir(&directory).unwrap();
             let socket = directory.join("platform.sock");
             let listener = UnixListener::bind(&socket).unwrap();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let challenge = serde_json::json!({"ok":true,"error":"","nonce":hex_encode(&[9;32])});
+                let challenge =
+                    serde_json::json!({"ok":true,"error":"","nonce":hex_encode(&[9;32])});
                 write_frame(&mut stream, &serde_json::to_vec(&challenge).unwrap()).unwrap();
-                let handshake: serde_json::Value = serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
-                assert_eq!(handshake["op"],"handshake");
-                assert_eq!(handshake["signature"], hex_encode(&sign(&[7;32], &handshake_bytes(&[9;32],"tenant-a","arcum.terminal.v4","arcum.official"))));
+                let handshake: serde_json::Value =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(handshake["op"], "handshake");
+                assert_eq!(
+                    handshake["signature"],
+                    hex_encode(&sign(
+                        &[7; 32],
+                        &handshake_bytes(
+                            &[9; 32],
+                            "tenant-a",
+                            "arcum.terminal.v4",
+                            "arcum.official"
+                        )
+                    ))
+                );
                 write_frame(&mut stream, br#"{"ok":true,"error":""}"#).unwrap();
-                let wire: serde_json::Value = serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
-                assert_eq!(wire["op"],"platform_amf_v1");
-                assert_eq!(wire["action"],format!("arcum.amf.gateway.app.s{:x}",Sha256::digest(b"arcum.terminal.v4")));
-                assert_eq!(wire["capability"],"arcum.amf.gateway");
-                assert_eq!(wire["operation"],"access");
-                assert_eq!(wire["idempotency_key"],0);
-                let body:serde_json::Value=serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
-                assert_eq!(body["method"],"amf/call");
-                assert_eq!(body["ship"],"ship-a");
-                assert_eq!(body["pilot"],"pilot-a");
-                assert_eq!(body["session_pin"],serde_json::to_value([8u8;32]).unwrap());
-                let response=serde_json::json!({"ok":allowed,"error":if allowed{""}else{"denied"},
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(wire["op"], "platform_amf_v1");
+                assert_eq!(
+                    wire["action"],
+                    format!(
+                        "arcum.amf.gateway.app.s{:x}",
+                        Sha256::digest(b"arcum.terminal.v4")
+                    )
+                );
+                assert_eq!(wire["capability"], "arcum.amf.gateway");
+                assert_eq!(wire["operation"], "access");
+                assert_eq!(wire["idempotency_key"], 0);
+                let body: serde_json::Value =
+                    serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
+                assert_eq!(body["method"], "amf/call");
+                assert_eq!(body["ship"], "ship-a");
+                assert_eq!(body["pilot"], "pilot-a");
+                assert_eq!(
+                    body["session_pin"],
+                    serde_json::to_value([8u8; 32]).unwrap()
+                );
+                let response = serde_json::json!({"ok":allowed,"error":if allowed{""}else{"denied"},
                     "body": if allowed {r#"{"payload":[7]}"#} else {""}});
-                write_frame(&mut stream,&serde_json::to_vec(&response).unwrap()).unwrap();
-                assert!(read_frame(&mut stream).is_err(), "no retry or fallback request");
+                write_frame(&mut stream, &serde_json::to_vec(&response).unwrap()).unwrap();
+                assert!(
+                    read_frame(&mut stream).is_err(),
+                    "no retry or fallback request"
+                );
             });
-            let mut client=ZhipClient::connect_gateway(&socket,[7;32],"tenant-a","arcum.terminal.v4","arcum.official").unwrap();
-            let result=client.request_amf(("tenant-a","arcum.terminal.v4","arcum.official"), GatewayEnvelope {
-                session_pin:&[8;32],ship:"ship-a",pilot:"pilot-a",expires:4_000_000_000,
-                method:"amf/call",params:serde_json::json!({"service":"test"}),
-            });
-            assert_eq!(result,allowed.then_some(serde_json::json!({"payload":[7]})));
+            let mut client = ZhipClient::connect_gateway(
+                &socket,
+                [7; 32],
+                "tenant-a",
+                "arcum.terminal.v4",
+                "arcum.official",
+            )
+            .unwrap();
+            let result = client.request_amf(
+                ("tenant-a", "arcum.terminal.v4", "arcum.official"),
+                GatewayEnvelope {
+                    session_pin: &[8; 32],
+                    ship: "ship-a",
+                    pilot: "pilot-a",
+                    expires: 4_000_000_000,
+                    method: "amf/call",
+                    params: serde_json::json!({"service":"test"}),
+                },
+            );
+            assert_eq!(
+                result,
+                allowed.then_some(serde_json::json!({"payload":[7]}))
+            );
             drop(client);
             server.join().unwrap();
             std::fs::remove_file(socket).unwrap();

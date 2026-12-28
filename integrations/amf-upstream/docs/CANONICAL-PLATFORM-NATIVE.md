@@ -48,3 +48,33 @@ destination, browser Gateway-to-effect, remote ANP application data, or
 live activation is qualified. The platform backend is explicit and the
 default runtime remains closed. The second enrolled SellXBuy fixture is
 not the SellXBuy product. Both live services remain unaffected.
+
+## Frozen native projection follow-up
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+Exact dependencies: Arcum AMF `438372e5575727fbe212f33ef7aef908ac63fab4`
+and Mini Horizon V2 `c90beb51ec5a1c26e0981772c75d811e64971b49`.
+
+On ERA, with the same disposable native SSDB fixture (512 wakes, 64 records,
+4096-byte output), all three connector families completed sequentially in
+one runtime and each exact replay was denied. The test observed exactly three
+synthetic destination effects, plus the existing wrong-session refusal.
+
+| Family | Effect | Replay denied |
+|---|---:|---:|
+| Infrastructure | 4949 ms | 3223 ms |
+| AI provider (synthetic destination) | 10194 ms | 4465 ms |
+| Platform connector | 8522 ms | 5574 ms |
+
+The native mixed test finished in 48.10 s (one passed, two filtered). The
+full-response storage rejection is closed in this fixture. It does not
+qualify a real neural destination, production identity provisioning,
+subsecond latency or normal runtime startup.
+
+The separate V2 immediate restart fixture is **still open** at its existing
+100-wake policy: seed passed, restart reached the signed manifest read but
+failed closed. A separate test after a natural 61-second idle window reached
+the signed dispatch replay check, but its expected unexpired Guard denial
+was not observed; it is not a pass. No test policy was increased and no live
+service or storage was changed.

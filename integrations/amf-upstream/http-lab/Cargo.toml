@@ -7,11 +7,11 @@ publish=false
 [dependencies]
 zero-horizon-amf-upstream={path=".."}
 
-mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "2ab5e7efe6fe78ba16a547c60dad1075aa0d593a" }
-mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "2ab5e7efe6fe78ba16a547c60dad1075aa0d593a" }
-amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "5223344372bc49a2845615b3c590deb4b20a86d8" }
-amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "5223344372bc49a2845615b3c590deb4b20a86d8" }
-amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "5223344372bc49a2845615b3c590deb4b20a86d8" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c90beb51ec5a1c26e0981772c75d811e64971b49" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c90beb51ec5a1c26e0981772c75d811e64971b49" }
+amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
+amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
+amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
 
 arcum-control={path="../../../apps/arcum-terminal-v4/crates/arcum-control"}
 arcum-domain={path="../../../apps/arcum-terminal-v4/crates/arcum-domain"}
@@ -25,4 +25,4 @@ rand="0.8"
 ed25519-dalek={version="2",features=["rand_core"]}
 sha2="0.10"
 hex="0.4"
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "2ab5e7efe6fe78ba16a547c60dad1075aa0d593a" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "c90beb51ec5a1c26e0981772c75d811e64971b49" }
