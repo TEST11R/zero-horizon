@@ -398,6 +398,37 @@ async function refreshMcpLogs(controller){
   el('mcp-logs-state').textContent='Logs unavailable: '+e.message;
  }
 }
+// A separate upstream observation through the existing authenticated MCP
+// endpoint. Never fall through to local connector discovery or imply grants.
+async function refreshPlatformAmf(){
+ const out=el('amf-catalogue-output'),button=el('amf-catalogue-refresh');
+ if(!out||!button)return;
+ button.disabled=true;
+ out.textContent='Reading current signed platform catalogue…';
+ try{
+  const response=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({jsonrpc:'2.0',id:'platform-catalogue',method:'amf/status',params:{}})});
+  if(!response.ok)throw Error('Platform catalogue unavailable or denied');
+  const reply=await response.json(),v=reply?.result;
+  if(reply?.id!=='platform-catalogue'||reply?.jsonrpc!=='2.0'||reply?.error!==undefined||!v||
+   !Number.isSafeInteger(v.revision)||v.revision<1||typeof v.digest!=='string'||!/^[a-f0-9]{64}$/.test(v.digest)||
+   !Number.isSafeInteger(v.expires)||v.expires<=Math.floor(Date.now()/1000)||v.guard!=='required_per_call'||
+   typeof v.anp_ready!=='boolean'||!Array.isArray(v.services)||v.services.length>128)throw Error('No current verified platform catalogue');
+  const lines=['Catalogue revision '+v.revision,'Digest: '+v.digest,
+   'Valid until: '+new Date(v.expires*1000).toISOString(),'AMF Guard: required per call · discovery grants no access',
+   'ANP: '+(v.anp_ready?'runtime reports ready':'not qualified / transport closed')];
+  for(const provider of v.services){
+   if(!provider||typeof provider.service!=='string'||provider.service.length>256||typeof provider.provider!=='string'||provider.provider.length>256||
+    !Array.isArray(provider.operations)||provider.operations.length>128||provider.operations.some(op=>typeof op!=='string'||op.length>256))
+    throw Error('Malformed platform catalogue');
+   lines.push(provider.service+' → '+provider.provider+' ['+provider.operations.join(', ')+']');
+  }
+  if(!v.services.length)lines.push('No platform services returned.');
+  out.textContent=lines.join('\n');
+ }catch(_){out.textContent='Platform catalogue unavailable, denied, or expired. No local fallback.';}
+ finally{button.disabled=false;}
+}
+el('amf-catalogue-refresh')?.addEventListener('click',refreshPlatformAmf);
 el('mcp-logs-refresh')?.addEventListener('click',()=>refreshMcpLogs());
 el('mcp-test-btn')?.addEventListener('click',async()=>{
  const out=el('mcp-test-output');

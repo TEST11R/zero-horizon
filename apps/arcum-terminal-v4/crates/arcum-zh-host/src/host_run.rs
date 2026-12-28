@@ -159,13 +159,24 @@ fn platform_amf_client_for(
             if current.0 != ship || current.1 != pilot || current.2 != expires {
                 return Err(Failure::Denied);
             }
-            // Only the exact local inference capability uses owned async
-            // custody. Never resubmit an effect after a transport ambiguity.
-            if method == "amf/call"
-                && params.get("service").and_then(serde_json::Value::as_str)
-                    == Some("ai.local-inference")
-                && params.get("operation").and_then(serde_json::Value::as_str) == Some("ai.infer")
-            {
+            // Both exact AI effects use Zero Horizon's existing owned async
+            // custody. Never resubmit after a transport ambiguity and never
+            // fall back to a synchronous AI effect or local connector.
+            let service = params.get("service").and_then(serde_json::Value::as_str);
+            let operation = params.get("operation").and_then(serde_json::Value::as_str);
+            let ai_pair = matches!(
+                (service, operation),
+                (Some("ai.local-inference"), Some("ai.infer"))
+                    | (Some("ai.distributed-intelligence"), Some("metric.calc"))
+            );
+            let ai_mentioned = matches!(
+                service,
+                Some("ai.local-inference" | "ai.distributed-intelligence")
+            ) || matches!(operation, Some("ai.infer" | "metric.calc"));
+            if method == "amf/call" && ai_mentioned && !ai_pair {
+                return Err(Failure::InvalidRequest);
+            }
+            if method == "amf/call" && ai_pair {
                 let deadline = params
                     .get("expires")
                     .and_then(serde_json::Value::as_u64)
@@ -381,82 +392,123 @@ mod platform_amf_outcome_tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn local_inference_submits_once_then_only_polls_exact_request_even_after_lost_reply() {
-        let root = std::env::temp_dir().join(format!("zhip-owned-product-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let socket = root.join("gateway.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+    fn both_ai_operations_submit_once_then_only_poll_exact_request_after_lost_reply() {
+        for (index, (service, operation)) in [
+            ("ai.local-inference", "ai.infer"),
+            ("ai.distributed-intelligence", "metric.calc"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = std::env::temp_dir()
+                .join(format!("zhip-owned-product-{}-{index}", std::process::id()));
+            fs::create_dir(&root).unwrap();
+            let socket = root.join("gateway.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let expires = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 15;
+            let params = serde_json::json!({"service":service,"operation":operation,"expires":expires,"nonce":[8,9]});
+            let expected = params.clone();
+            let server = thread::spawn(move || {
+                for i in 0..3 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    write_frame(
+                        &mut stream,
+                        &serde_json::to_vec(
+                            &serde_json::json!({"ok":true,"error":"","nonce":hex::encode([9;32])}),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    let hs: serde_json::Value =
+                        serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                    assert_eq!(hs["op"], "handshake");
+                    write_frame(&mut stream, br#"{"ok":true,"error":""}"#).unwrap();
+                    let wire: serde_json::Value =
+                        serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                    let body: serde_json::Value =
+                        serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
+                    assert_eq!(
+                        body["method"],
+                        if i == 0 { "amf/submit" } else { "amf/result" }
+                    );
+                    assert_eq!(body["params"], expected);
+                    if i == 0 {
+                        continue;
+                    } // effect may have been admitted, response lost
+                    let payload = if i == 1 {
+                        serde_json::json!({"state":"pending"})
+                    } else {
+                        serde_json::json!({"state":"complete","result":{"payload":[7]}})
+                    };
+                    write_frame(
+                        &mut stream,
+                        &serde_json::to_vec(
+                            &serde_json::json!({"ok":true,"error":"","body":payload.to_string()}),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                listener.set_nonblocking(true).unwrap();
+                assert!(
+                    matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock)
+                );
+            });
+            let resolver =
+                Arc::new(move |_: &[u8; 32]| Some(("ship-a".into(), "pilot-a".into(), expires)));
+            let factory = platform_amf_client_for(
+                socket.clone(),
+                [7; 32],
+                "tenant-a".into(),
+                "arcum.terminal.v4".into(),
+                "arcum.official".into(),
+            );
+            let upstream = factory(resolver);
+            assert_eq!(
+                upstream(&[8; 32], "ship-a", "pilot-a", expires, "amf/call", params),
+                Ok(serde_json::json!({"payload":[7]}))
+            );
+            server.join().unwrap();
+            fs::remove_file(socket).unwrap();
+            fs::remove_dir(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn crossed_ai_operation_is_rejected_before_any_platform_connection() {
         let expires = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs()
             + 15;
-        let params = serde_json::json!({"service":"ai.local-inference","operation":"ai.infer","expires":expires,"nonce":[8,9]});
-        let expected = params.clone();
-        let server = thread::spawn(move || {
-            for i in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                write_frame(
-                    &mut stream,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"ok":true,"error":"","nonce":hex::encode([9;32])}),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-                let hs: serde_json::Value =
-                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
-                assert_eq!(hs["op"], "handshake");
-                write_frame(&mut stream, br#"{"ok":true,"error":""}"#).unwrap();
-                let wire: serde_json::Value =
-                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
-                let body: serde_json::Value =
-                    serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
-                assert_eq!(
-                    body["method"],
-                    if i == 0 { "amf/submit" } else { "amf/result" }
-                );
-                assert_eq!(body["params"], expected);
-                if i == 0 {
-                    continue;
-                } // effect may have been admitted, response lost
-                let payload = if i == 1 {
-                    serde_json::json!({"state":"pending"})
-                } else {
-                    serde_json::json!({"state":"complete","result":{"payload":[7]}})
-                };
-                write_frame(
-                    &mut stream,
-                    &serde_json::to_vec(
-                        &serde_json::json!({"ok":true,"error":"","body":payload.to_string()}),
-                    )
-                    .unwrap(),
-                )
-                .unwrap();
-            }
-            listener.set_nonblocking(true).unwrap();
-            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
-        });
-        let resolver =
-            Arc::new(move |_: &[u8; 32]| Some(("ship-a".into(), "pilot-a".into(), expires)));
         let factory = platform_amf_client_for(
-            socket.clone(),
+            PathBuf::from("/nonexistent/synthetic-gateway.sock"),
             [7; 32],
             "tenant-a".into(),
             "arcum.terminal.v4".into(),
             "arcum.official".into(),
         );
+        let resolver =
+            Arc::new(move |_: &[u8; 32]| Some(("ship-a".into(), "pilot-a".into(), expires)));
         let upstream = factory(resolver);
-        assert_eq!(
-            upstream(&[8; 32], "ship-a", "pilot-a", expires, "amf/call", params),
-            Ok(serde_json::json!({"payload":[7]}))
-        );
-        server.join().unwrap();
-        fs::remove_file(socket).unwrap();
-        fs::remove_dir(root).unwrap();
+        for (service, operation) in [
+            ("ai.local-inference", "metric.calc"),
+            ("inventory", "metric.calc"),
+            ("ai.distributed-intelligence", "ai.infer"),
+        ] {
+            let params = serde_json::json!({"service":service,"operation":operation,"expires":expires,"nonce":[8,9]});
+            assert!(matches!(
+                upstream(&[8; 32], "ship-a", "pilot-a", expires, "amf/call", params),
+                Err(AmfUpstreamError::InvalidRequest)
+            ));
+        }
     }
 
     #[test]
