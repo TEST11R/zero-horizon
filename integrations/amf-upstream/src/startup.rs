@@ -24,6 +24,8 @@ const MAX_CONNECTION: u64 = 64 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    provider_modes: ProviderModes,
     tenant: String,
     router: String,
     policy_revision: u64,
@@ -60,6 +62,114 @@ struct AuthConfig {
     redirect: String,
     audience: String,
     trust_anchor_der_file: PathBuf,
+}
+
+// Omission preserves existing installations. Once supplied, both provider
+// decisions are mandatory. Null, unknown fields and remote targets fail closed.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderModes {
+    local_llm: CpuMode,
+    r2d2: MetricMode,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum CpuMode {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    Disabled {},
+    LocalZeroWorkload {
+        context_tokens: u32,
+        threads: u32,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum MetricMode {
+    #[default]
+    #[serde(skip)]
+    Legacy,
+    Disabled {},
+    Embedded {},
+}
+
+fn decode_config(raw: &[u8]) -> Result<Config, &'static str> {
+    let mut config: Config =
+        serde_json::from_slice(raw).map_err(|_| "invalid trusted platform configuration")?;
+    match config.provider_modes.local_llm {
+        CpuMode::Legacy => {}
+        CpuMode::Disabled {} => config.local_cpu = None,
+        CpuMode::LocalZeroWorkload {
+            context_tokens: 512,
+            threads: 1,
+        } if config.local_cpu.is_some() => {}
+        CpuMode::LocalZeroWorkload { .. } => {
+            return Err("local CPU requires pinned artifacts, context 512 and one thread");
+        }
+    }
+    match config.provider_modes.r2d2 {
+        MetricMode::Legacy => {}
+        MetricMode::Disabled {} => config.r2d2 = None,
+        MetricMode::Embedded {} if config.r2d2.is_some() && cfg!(feature = "r2d2-provider") => {}
+        MetricMode::Embedded {} => {
+            return Err("embedded metric requires governance configuration and provider build");
+        }
+    }
+    Ok(config)
+}
+
+#[cfg(test)]
+mod provider_mode_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base() -> serde_json::Value {
+        json!({"tenant":"lab","router":"lab","policy_revision":1,"table":"lab","connection_file":"unused",
+        "publisher_owner_public_key":"unused","auth":{"issuer":"lab","client_id":"lab","redirect":"lab","audience":"lab","trust_anchor_der_file":"unused"},
+        "local_cpu":{"binary":"unused","model":"unused"},
+        "r2d2":{"connection_file":"unused","table":"lab","governance_key_file":"unused","grant_id":"lab","ship":"lab","pilot":"lab"}})
+    }
+    #[test]
+    fn omission_and_explicit_selection() {
+        let mut v = base();
+        let read = |v: &serde_json::Value| decode_config(v.to_string().as_bytes());
+        let c = read(&v).unwrap();
+        assert!(c.local_cpu.is_some() && c.r2d2.is_some());
+        v["provider_modes"] = json!({"local_llm":{"mode":"disabled"},"r2d2":{"mode":"disabled"}});
+        let c = read(&v).unwrap();
+        assert!(c.local_cpu.is_none() && c.r2d2.is_none());
+        v["provider_modes"]["local_llm"] =
+            json!({"mode":"local_zero_workload","context_tokens":512,"threads":1});
+        let c = read(&v).unwrap();
+        assert!(c.local_cpu.is_some() && c.r2d2.is_none());
+        v["provider_modes"]["r2d2"] = json!({"mode":"embedded"});
+        assert_eq!(read(&v).is_ok(), cfg!(feature = "r2d2-provider"));
+        v["r2d2"] = json!(null);
+        assert!(read(&v).is_err());
+        v["provider_modes"]["r2d2"] = json!({"mode":"disabled"});
+        v["local_cpu"] = json!(null);
+        assert!(read(&v).is_err());
+    }
+    #[test]
+    fn invalid_modes_never_inherit() {
+        let mut v = base();
+        for mode in [
+            json!(null),
+            json!({}),
+            json!({"r2d2":{"mode":"disabled"}}),
+            json!({"local_llm":{"mode":"disabled"},"r2d2":{"mode":"remote"}}),
+            json!({"local_llm":{"mode":"legacy"},"r2d2":{"mode":"disabled"}}),
+            json!({"local_llm":{"mode":"disabled","ready":true},"r2d2":{"mode":"disabled"}}),
+            json!({"local_llm":{"mode":"local_zero_workload","context_tokens":128,"threads":1},"r2d2":{"mode":"disabled"}}),
+            json!({"local_llm":{"mode":"local_zero_workload","context_tokens":512,"threads":2},"r2d2":{"mode":"disabled"}}),
+        ] {
+            v["provider_modes"] = mode;
+            assert!(decode_config(v.to_string().as_bytes()).is_err());
+        }
+    }
 }
 
 fn same_file(a: &Metadata, b: &Metadata) -> bool {
@@ -150,8 +260,7 @@ impl PrivateFile {
 /// socket. A failed preflight never falls back to a second authority.
 pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'static str> {
     let raw = PrivateFile::open(config_file, MAX_CONFIG as u64)?.read(MAX_CONFIG)?;
-    let config: Config =
-        serde_json::from_slice(&raw).map_err(|_| "invalid trusted platform configuration")?;
+    let config = decode_config(&raw)?;
     let tenant = TenantId::new(&config.tenant).map_err(|_| "invalid trusted tenant")?;
     amf_contracts::Identifier::parse(&config.router).map_err(|_| "invalid trusted router")?;
     if config.policy_revision == 0
