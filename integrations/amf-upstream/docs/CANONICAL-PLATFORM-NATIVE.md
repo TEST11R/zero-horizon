@@ -78,3 +78,25 @@ failed closed. A separate test after a natural 61-second idle window reached
 the signed dispatch replay check, but its expected unexpired Guard denial
 was not observed; it is not a pass. No test policy was increased and no live
 service or storage was changed.
+
+## Normal runtime startup with independently supplied backend
+
+The stock runtime uses the shared `run_with_platform_amf` startup entry.
+`--platform-amf enabled` requires a trusted process-supplied backend and
+fails before filesystem/socket creation if absent. Disabled is the default.
+The status reports `bound` only after the existing single listener binds;
+it is not an Auth, ANP, Zero OS or production readiness claim.
+
+Actual ordinary startup test on ERA reopened the existing durable
+enrollment and grant in forced Host OS mode, then executed all three native
+connector families against the disposable canonical backend. Effect/replay
+times were 5109/3205 ms, 10045/4274 ms and 8435/5844 ms; exactly three
+synthetic effects and all three Guard replay denials, total 43.43 s.
+The first run during concurrent compilation failed closed before any
+effect with a categorical storage denial; the fresh uncontended fixture
+passed without changing timeout, scope, wake or byte limits.
+
+Platform component tests: 233 passed, two ignored; strict Clippy and
+optimized runtime/worker builds passed. Actual stock startup refuses
+unprovisioned enablement before creating any path. Real Arcum Auth,
+publisher provisioning, actual destinations and deployment remain open.

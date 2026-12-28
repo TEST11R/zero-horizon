@@ -358,25 +358,81 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         )
         .unwrap();
     let socket = root.join("platform.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let stop = ListenStop(Arc::new(AtomicBool::new(false)));
-    let flag = stop.0.clone();
-    let server = IpcServer::new(runtime).with_platform_amf(true, backend);
-    let runner = std::thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(180);
-        while !flag.load(Ordering::SeqCst) && Instant::now() < end {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    server.serve_once(&mut stream).unwrap();
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(e) => panic!("isolated listener error: {e}"),
+    let normal_startup = match std::env::var("AMF_PLATFORM_NORMAL_STARTUP").ok().as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => panic!("invalid fixture startup selector"),
+    };
+    let manual = if normal_startup {
+        // Preserve enrolment and grant state, then reopen through the exact
+        // stock runtime startup entry point with independently supplied lab
+        // authority. The listener thread lives only in this disposable test
+        // process, which exits before the shell stops the isolated SSDB.
+        drop(runtime);
+        let status_path = root.join("platform-status.json");
+        let args = vec![
+            "--mode=host-os".to_owned(),
+            "--platform-amf=enabled".to_owned(),
+            "--seed-byte=9".to_owned(),
+            "--data-dir".to_owned(),
+            root.join("platform").display().to_string(),
+            "--socket".to_owned(),
+            socket.display().to_string(),
+            "--worker".to_owned(),
+            worker.display().to_string(),
+            "--status-file".to_owned(),
+            status_path.display().to_string(),
+        ];
+        let startup = std::thread::spawn(move || {
+            zh_platform::runtime_startup::run_with_platform_amf(args, Some(backend))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(bytes) = std::fs::read(&status_path) {
+                let status: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status["platform_amf_state"], "bound");
+                assert_eq!(status["mode"], "host-os");
+                assert_eq!(status["fully_zero_activated"], false);
+                assert!(socket.exists());
+                break;
             }
+            assert!(
+                !startup.is_finished(),
+                "normal runtime returned before binding"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "normal runtime readiness timeout"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
-    });
+        println!("NORMAL-PLATFORM-STARTUP-BOUND existing-durable-state");
+        // Detaching is limited to the isolated test executable. It is not a
+        // production service or a second listener.
+        drop(startup);
+        None
+    } else {
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = ListenStop(Arc::new(AtomicBool::new(false)));
+        let flag = stop.0.clone();
+        let server = IpcServer::new(runtime).with_platform_amf(true, backend);
+        let runner = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(180);
+            while !flag.load(Ordering::SeqCst) && Instant::now() < end {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        server.serve_once(&mut stream).unwrap();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("isolated listener error: {e}"),
+                }
+            }
+        });
+        Some((stop, runner))
+    };
     let session_expiry = now() + 240;
     assert!(matches!(
         gateway_call(&socket, &[36; 32], "amf/status", json!({}), session_expiry),
@@ -516,8 +572,10 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             replay_start.elapsed().as_millis()
         );
     }
-    drop(stop);
-    runner.join().unwrap();
+    if let Some((stop, runner)) = manual {
+        drop(stop);
+        runner.join().unwrap();
+    }
     assert_eq!(expected_count, if only_platform { 1 } else { 3 });
     println!("PLATFORM-SIGNED-CANONICAL-NATIVE-PASS effects={expected_count}");
 }

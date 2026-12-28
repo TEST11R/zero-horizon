@@ -45,6 +45,7 @@ pub mod provider_package;
 pub mod provider_wire;
 pub mod recovery;
 pub mod registry;
+pub mod runtime_startup;
 pub mod sdk;
 pub mod tasks;
 mod terminal_route;
