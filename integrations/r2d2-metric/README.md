@@ -34,3 +34,30 @@ with authenticated access to the pinned sources. Tests use the real
 R2D2 library with disposable identities and in-memory canonical storage.
 They cover a successful calculation, mismatched input, nonce, pilot and
 metadata, replay, policy veto, lost identity, expiry and grant revocation.
+
+## Independent ERA ARM64 qualification
+
+Exact R2D2 upstream b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e,
+tree 961118c5b576b2b7d3844849796e4f66bc47c904, is two commits
+ahead of 981fe34a3fe81630c48b5fa1f619e8ec7d84eb46 with no divergence.
+Both changed private source blobs were recovered through the authorized
+repository connector and verified; the full staged tree matched the
+published Git tree exactly. The private source and intermediate transfer
+files were not published. The local-only Cargo directory replacement
+normalizes inherited workspace package fields and same-source dependency
+references without changing versions or source pins.
+
+Rust 1.89 locked offline on ERA ARM64: all 28 upstream R2D2 workspace
+tests passed, strict all-target Clippy passed. Exact Zero Horizon
+90e99dfe216b7d42686006ccf6ca048ff040f329 tree
+d86c24955784f9beadc195d69d4ca263d7f2485f was independently fetched
+and tested with the verified real upstream dependency. Both governed
+adapter integration tests passed, including exact request/replay and
+independent vetoes; strict all-target Clippy passed. The calculation
+is genuine deterministic governed R2D2 operation, not neural inference
+or production governance enrollment. No deployed services, credentials
+or panel settings were changed.
+
+This checkpoint also preserves the separately tested ARM64 CPU host
+staging evidence from d0987bf493d551a46a38eb938cf44da20c5120da.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
