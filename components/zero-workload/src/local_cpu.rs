@@ -23,6 +23,11 @@ impl LocalCpu {
         verify(&self.binary, BIN, 64 << 20)?;
         verify(&self.model, MODEL, 8 << 20)
     }
+    /// Fresh bounded readback of the existing pinned artifacts. This is
+    /// an integrity observation, not an execution lease or health result.
+    pub fn artifact_integrity_verified(&self) -> bool {
+        self.check().is_ok()
+    }
     pub fn model_name(&self) -> &str {
         std::path::Path::new(&self.model)
             .file_name()

@@ -3213,7 +3213,8 @@ function renderNativeControls(status){
  const l=d.local_llm,r=d.r2d2,details=[];
  if(l)details.push("Local LLM: "+l.state+" (on demand; admission gate separate)",
   "Model: "+l.model_name,"Context: "+l.context_tokens+" · threads: "+l.threads,
-  "Target: Local Zero Workload","Artifact metadata: "+l.artifact_metadata_digest);
+  "Target: Local Zero Workload","Artifact metadata: "+l.artifact_metadata_digest,
+  "Pinned artifacts: "+(l.artifact_integrity_verified===true?"verified at observation (not execution permission)":l.artifact_integrity_verified===false?"integrity unverified":"not observed by this backend"));
  else details.push("Local LLM: not bound / installation unverified");
  if(r)details.push("R2D2: "+r.mode+" · deterministic metric only","Source: "+r.source_commit,
   "Service: "+r.service+" / "+r.operation,"Governance: independent grant + AMF Guard required",
@@ -3467,7 +3468,9 @@ def validate_native_diagnostics(value):
                     or any(type(op) is not str or not 1 <= len(op) <= 256 for op in service["operations"])):
                 raise ValueError("Invalid signed catalogue service")
     l = value["local_llm"]
-    if l is not None and (type(l) is not dict or set(l) != {"state","model_name","context_tokens","threads","execution_target","artifact_metadata_digest","loaded_on_demand","effect_authority"}
+    local_fields = {"state","model_name","context_tokens","threads","execution_target","artifact_metadata_digest","loaded_on_demand","effect_authority"}
+    if l is not None and (type(l) is not dict or set(l) not in (local_fields, local_fields | {"artifact_integrity_verified"})
+            or ("artifact_integrity_verified" in l and type(l["artifact_integrity_verified"]) is not bool)
             or l["state"] not in ("stopped","running","unknown_cleanup")
             or type(l["model_name"]) is not str or not 1 <= len(l["model_name"]) <= 256
             or "/" in l["model_name"] or "\\" in l["model_name"]

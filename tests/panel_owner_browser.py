@@ -66,7 +66,7 @@ def initial():
                                          operations=["ai.infer"])]),
         "local_llm": dict(state="stopped", model_name="fixture.gguf", context_tokens=512,
                           threads=1, execution_target="local_zero_workload",
-                          artifact_metadata_digest="b"*64, loaded_on_demand=True,
+                          artifact_metadata_digest="b"*64, artifact_integrity_verified=True, loaded_on_demand=True,
                           effect_authority="independent_canonical_guard_required"),
         "r2d2": dict(mode="embedded", source_commit="113f1c768c17ecd84aadf4577cbee3c2881f899e",
                      service="ai.distributed-intelligence", operation="metric.calc",
@@ -207,6 +207,7 @@ def exercise(root, browser, port):
         assert status == 200
         details = page.locator("#native-ai-details")
         for label in ("fixture.gguf", "Context: 512", "threads: 1", "metric.calc",
+                      "Pinned artifacts: verified at observation (not execution permission)",
                       "deterministic metric only", "current grant required"):
             expect(details).to_contain_text(label)
         ai.locator('[name="model"]').fill("requested.gguf")
@@ -385,7 +386,9 @@ def native_exercise(root, browser, port, lab, pid, bound):
             status = visit("ai")
             diagnostics = status["diagnostics"]
             assert diagnostics["catalogue"] and diagnostics["r2d2"]["durable_governance"] is True
-            for label in ("Context: 512", "threads: 1", "metric.calc", "current grant required"):
+            assert diagnostics["local_llm"]["artifact_integrity_verified"] is True
+            for label in ("Context: 512", "threads: 1", "metric.calc", "current grant required",
+                          "Pinned artifacts: verified at observation (not execution permission)"):
                 expect(page.locator("#native-ai-details")).to_contain_text(label)
             for target in ("r2d2", "local-llm"):
                 old = change(target, False)

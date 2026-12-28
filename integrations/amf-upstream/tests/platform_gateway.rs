@@ -1171,10 +1171,18 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         }))
         .unwrap();
     let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
+    // Never modify the original pinned artifact. Use a disposable copy
+    // to prove that owner readback checks current integrity, not a startup
+    // Boolean, and restore the exact bytes before the actual inference.
+    let original_model = PathBuf::from(std::env::var("LLM_LAB_MODEL").unwrap());
+    let copied_model_dir = root.join("diagnostic-model");
+    fs::create_dir(&copied_model_dir).unwrap();
+    let copied_model = copied_model_dir.join(original_model.file_name().unwrap());
+    fs::copy(&original_model, &copied_model).unwrap();
     let host = LocalHost {
         model: LocalCpu::open(
             std::env::var("LLM_LAB_BIN").unwrap(),
-            std::env::var("LLM_LAB_MODEL").unwrap(),
+            copied_model.to_str().unwrap().to_owned(),
         )
         .unwrap(),
         runtime: WorkloadRuntime::host_os(7),
@@ -1399,6 +1407,23 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     assert!(controls["diagnostics"]["catalogue"].is_null());
     let model = &controls["diagnostics"]["local_llm"];
     assert_eq!(model["state"], "stopped");
+    assert_eq!(model["artifact_integrity_verified"], true);
+    let original_bytes = fs::read(&copied_model).unwrap();
+    let mut altered = original_bytes.clone();
+    altered[0] ^= 1;
+    fs::write(&copied_model, altered).unwrap();
+    let changed = owner_control(None).unwrap();
+    assert_eq!(changed["diagnostics"]["local_llm"]["state"], "stopped");
+    assert_eq!(
+        changed["diagnostics"]["local_llm"]["artifact_integrity_verified"],
+        false
+    );
+    fs::write(&copied_model, original_bytes).unwrap();
+    assert_eq!(
+        owner_control(None).unwrap()["diagnostics"]["local_llm"]["artifact_integrity_verified"],
+        true
+    );
+    println!("LOCAL-RAW-PINNED-ARTIFACT-INTEGRITY-READBACK-PASS");
     assert_eq!(model["model_name"], "stories260K-f32.gguf");
     assert_eq!(model["context_tokens"], 512);
     assert_eq!(model["threads"], 1);
