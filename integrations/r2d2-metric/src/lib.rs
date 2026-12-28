@@ -14,6 +14,8 @@ use mini_horizon_v2::amf_adapter::{
     connector::{ConnectorFamily, ConnectorManifest},
 };
 use r2d2_bridge::HBridge;
+
+pub mod native_store;
 use r2d2_core::Grant;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -24,7 +26,7 @@ use std::{
 pub const SERVICE: &str = "ai.distributed-intelligence";
 pub const OPERATION: &str = "metric.calc";
 pub fn metadata_digest() -> String {
-    sha256_digest(b"ai.r2d2/b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e/metric.calc/i32-mean-v1")
+    sha256_digest(b"ai.r2d2/ace36445dd685824a13064638680428374123f7d/metric.calc/i32-mean-v1")
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

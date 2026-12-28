@@ -17,9 +17,9 @@ r2d2-provider = ["platform-gateway", "dep:zero-horizon-r2d2-metric", "dep:r2d2-b
 [dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process"], optional = true }
 zero-horizon-r2d2-metric = { path = "../r2d2-metric", optional = true }
-r2d2-bridge = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e", optional = true }
-r2d2-core = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e", optional = true }
-r2d2-fabric = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e", optional = true }
+r2d2-bridge = { git = "https://github.com/TEST11R/r2d2", rev = "ace36445dd685824a13064638680428374123f7d", optional = true }
+r2d2-core = { git = "https://github.com/TEST11R/r2d2", rev = "ace36445dd685824a13064638680428374123f7d", optional = true }
+r2d2-fabric = { git = "https://github.com/TEST11R/r2d2", rev = "ace36445dd685824a13064638680428374123f7d", optional = true }
 arcum-core = { git = "https://github.com/TEST11R/arcum-auth", rev = "3e6a50db93b90d0cf4be65fd185073a313152e52", optional = true }
 zeroize = { version = "=1.8.2", optional = true }
 arcum-store = { git = "https://github.com/TEST11R/arcum-auth", rev = "3e6a50db93b90d0cf4be65fd185073a313152e52", optional = true }

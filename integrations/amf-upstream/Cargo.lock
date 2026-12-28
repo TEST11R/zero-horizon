@@ -1873,7 +1873,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 [[package]]
 name = "r2d2-alpha"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e#b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e"
+source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
 dependencies = [
  "r2d2-core",
 ]
@@ -1881,7 +1881,7 @@ dependencies = [
 [[package]]
 name = "r2d2-bridge"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e#b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e"
+source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
 dependencies = [
  "r2d2-alpha",
  "r2d2-core",
@@ -1892,12 +1892,12 @@ dependencies = [
 [[package]]
 name = "r2d2-core"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e#b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e"
+source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
 
 [[package]]
 name = "r2d2-fabric"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e#b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e"
+source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
 dependencies = [
  "r2d2-alpha",
  "r2d2-core",
@@ -1906,7 +1906,7 @@ dependencies = [
 [[package]]
 name = "r2d2-omega"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/r2d2?rev=b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e#b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e"
+source = "git+https://github.com/TEST11R/r2d2?rev=ace36445dd685824a13064638680428374123f7d#ace36445dd685824a13064638680428374123f7d"
 dependencies = [
  "r2d2-core",
 ]
@@ -2939,6 +2939,7 @@ name = "zero-horizon-r2d2-metric"
 version = "0.1.0"
 dependencies = [
  "amf-contracts",
+ "amf-storage",
  "mini-horizon-canonical-runtime",
  "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009)",
  "r2d2-bridge",
