@@ -31,7 +31,12 @@ chmod 700 "$cli"
 [ "$(sha256sum < "$cli" | cut -d ' ' -f 1)" = "$expected" ] || exit 2
 printf '%s\n' AMF_PLATFORM_NATIVE_V1 > "$dir/fixture-marker"
 cd "$root"
-timeout 180 cargo test --locked --offline --features platform-gateway --test platform_gateway --no-run
+case "${AMF_PLATFORM_NATIVE_AUTH:-0}" in
+    0) features=platform-gateway ;;
+    1) features=platform-gateway,native-auth ;;
+    *) echo "invalid native Auth selector" >&2; exit 2 ;;
+esac
+timeout 180 cargo test --locked --offline --features "$features" --test platform_gateway --no-run
 timeout 30 "$cli" init "$db" >/dev/null
 # Explicit bounded budget solely for three-family synthetic integration.
 # The cumulative test exposed native scan rejection even at 2048; retain 512.
@@ -53,7 +58,7 @@ case "${AMF_PLATFORM_TEST_CASE:-mixed}" in
     *) echo "invalid native platform test selector" >&2; exit 2 ;;
 esac
 AMF_PLATFORM_LAB_ROOT="$dir" AMF_PLATFORM_LAB_CONNECTION="$connection" AMF_PLATFORM_LAB_WORKER="$worker" AMF_PLATFORM_LAB_WORKER_SHA="$worker_sha" \
-    timeout 180 cargo test --locked --offline --features platform-gateway --test platform_gateway "$test_name" -- --ignored --exact --nocapture
+    timeout 180 cargo test --locked --offline --features "$features" --test platform_gateway "$test_name" -- --ignored --exact --nocapture
 timeout 20 "$cli" stop "$db" >/dev/null
 wait "$pid"
 pid=

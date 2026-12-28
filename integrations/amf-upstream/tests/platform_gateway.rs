@@ -45,8 +45,15 @@ use zh_platform::{
     platform_amf,
 };
 #[allow(dead_code, clippy::too_many_arguments)]
+// Rust 1.95 flags the pre-existing imported Terminal nonce parity syntax.
+// Preserve that client source and its check; this allowance is test-module only.
+#[allow(clippy::manual_is_multiple_of)]
 #[path = "../../../apps/arcum-terminal-v4/crates/arcum-zh-host/src/zhip.rs"]
 mod terminal_zhip;
+
+#[cfg(feature = "native-auth")]
+#[path = "support/native_auth_fixture.rs"]
+mod native_auth_fixture;
 
 const TENANT: &str = "tenant-a";
 const ROUTER: &str = "router-a";
@@ -90,6 +97,7 @@ impl ConnectorPublisherTrust for Trust {
     }
 }
 struct Effect {
+    expected: Principal,
     manifests: Vec<SignedConnector>,
     called: AtomicUsize,
 }
@@ -116,7 +124,7 @@ impl AmfEffectBoundary for Effect {
 }
 impl Destination for Effect {
     fn execute(&self, p: &Principal, c: &Call<'_>) -> Result<Vec<u8>, Denial> {
-        assert_eq!(p, &current());
+        assert_eq!(p, &self.expected);
         self.called.fetch_add(1, Ordering::SeqCst);
         if c.service == "ai.local-inference" {
             let meta = self
@@ -314,7 +322,35 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         }
     }
     let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
+    // Native Auth is an explicitly selected test fixture, not a production
+    // fallback. The same single existing platform listener uses its identity.
+    let native_auth = match std::env::var("AMF_PLATFORM_NATIVE_AUTH").ok().as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => panic!("invalid native Auth fixture selector"),
+    };
+    #[cfg(not(feature = "native-auth"))]
+    assert!(
+        !native_auth,
+        "native Auth fixture requires the explicit feature"
+    );
+    #[cfg(feature = "native-auth")]
+    let native = native_auth.then(native_auth_fixture::NativeFixture::new);
+    assert!(
+        !native_auth || owner_mode,
+        "native Auth requires owner publisher trust"
+    );
+    #[allow(unused_mut)]
+    let mut session_identity: Arc<dyn Identity> = Arc::new(SessionAuthority);
+    #[allow(unused_mut)]
+    let mut expected = current();
+    #[cfg(feature = "native-auth")]
+    if let Some(fixture) = &native {
+        session_identity = fixture.identity.clone();
+        expected.expires = fixture.expires;
+    }
     let dest = Arc::new(Effect {
+        expected: expected.clone(),
         manifests: manifests.clone(),
         called: AtomicUsize::new(0),
     });
@@ -326,7 +362,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             port.clone(),
             tenant,
             ROUTER.into(),
-            Arc::new(SessionAuthority),
+            session_identity.clone(),
             owner.verifying_key().to_bytes(),
             Some(dest.clone()),
             Some(observer),
@@ -337,7 +373,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             port.clone(),
             tenant,
             ROUTER.into(),
-            Arc::new(SessionAuthority),
+            session_identity,
             Arc::new(Trust),
             Some(dest.clone()),
             Some(observer),
@@ -467,7 +503,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         });
         Some((stop, runner))
     };
-    let session_expiry = now() + 240;
+    let session_expiry = (now() + 240).min(expected.expires);
     assert!(matches!(
         gateway_call(&socket, &[36; 32], "amf/status", json!({}), session_expiry),
         Err(terminal_zhip::GatewayFailure::Denied)
@@ -606,7 +642,24 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             replay_start.elapsed().as_millis()
         );
     }
-    if owner_mode {
+    #[cfg(feature = "native-auth")]
+    if let Some(fixture) = &native {
+        fixture.revoke_policy();
+        assert!(matches!(
+            gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        fixture.renew_policy();
+        assert!(gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry).is_ok());
+        fixture.revoke_token();
+        assert!(matches!(
+            gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        println!("NATIVE-AUTH-MEMBERSHIP-AND-REVOCATION-PASS");
+    }
+    if owner_mode && !native_auth {
         let revoked = &manifests[0].manifest;
         let reader = port
             .publisher_trust(owner.verifying_key().to_bytes())
