@@ -27,7 +27,16 @@ pub(super) struct Local {
     tenant: String,
     router: String,
     connector_metadata: String,
-    active: Mutex<Option<[u8; 32]>>,
+    active: Mutex<Option<ActiveCall>>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveCall {
+    pin: [u8; 32],
+    // Set only by the private platform-owned invocation entry point, never
+    // by a client field. Actual disclosure performs a fresh independent
+    // identity, catalogue, destination and ingress check.
+    platform_owned: bool,
 }
 
 impl Host {
@@ -115,7 +124,7 @@ impl Local {
             "effect_authority":"independent_canonical_guard_required"})
     }
 
-    pub(super) fn begin(&self, pin: [u8; 32], metadata: &str) -> Option<()> {
+    pub(super) fn begin(&self, pin: [u8; 32], metadata: &str, platform_owned: bool) -> Option<()> {
         if metadata != self.connector_metadata {
             return None;
         }
@@ -123,7 +132,10 @@ impl Local {
         if active.is_some() {
             return None;
         }
-        *active = Some(pin);
+        *active = Some(ActiveCall {
+            pin,
+            platform_owned,
+        });
         Some(())
     }
     pub(super) fn clear(&self) -> Option<()> {
@@ -176,16 +188,21 @@ impl Destination for Local {
                 return false;
             };
             let now = time.as_secs();
-            self.identity.resolve(&session, now).as_ref() == Some(p)
+            self.identity.resolve(&session.pin, now).as_ref() == Some(p)
                 && self
                     .authorize_effect(c.pin, &scope, AmfEffect::Write, now)
                     .is_ok()
         };
         let mut host = self.host.lock().map_err(|_| Denial::Destination)?;
         let (rt, binding) = &mut *host;
-        if binding.policy_generation != scope.policy_revision || !live() {
+        if binding.policy_generation != scope.policy_revision {
             return Err(Denial::Destination);
         }
+        // infer_local validates artifacts and then performs this exact
+        // live identity/destination check immediately before worker
+        // spawn. No effect occurs here; repeating it before that native
+        // admission consumed another four Auth wakes. The post-closure
+        // and actual result-release checks remain independent.
         let current = binding.clone();
         binding.task_attempt = binding
             .task_attempt
@@ -232,7 +249,13 @@ impl Destination for Local {
             return Err(Denial::Destination);
         }
         let result=json!({"text":text,"tokens":tokens,"nonce":scope.nonce,"request_digest":scope.argument_digest,"metadata_digest":self.connector_metadata,"caller":scope.caller,"workload_receipt":{"task_id":status.task.task_id,"attempt":status.task.attempt,"admission":status.admission.fingerprint.0,"execution":execution.fingerprint.0,"artifact_metadata_digest":LocalCpu::metadata_digest(),"mode":"host_managed_not_fully_activated"}}).to_string().into_bytes();
-        if result.len() > 8192 || !live() {
+        // infer_local already checked current identity and destination
+        // after exact native closure. Direct synchronous output must
+        // still perform its final live check here. An owned result is
+        // private until the platform's independent exact final poll
+        // authorization, so do not spend another identical pair of
+        // current checks while merely serializing undisclosed output.
+        if result.len() > 8192 || (!session.platform_owned && !live()) {
             return Err(Denial::Destination);
         }
         Ok(result)

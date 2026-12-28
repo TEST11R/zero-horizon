@@ -72,15 +72,13 @@ impl ExternalEffectPolicy {
     }
 
     fn release(
-        &self,
+        self: &Arc<Self>,
         req: &GatewayRequest,
         pin: &OwnedCataloguePin,
         live: LiveIngress,
-        extra: impl FnOnce(
-            &mini_horizon_v2::amf_adapter::AmfCataloguePin,
-            &mini_horizon_v2::amf_adapter::CanonicalInvocationScope,
-            u64,
-        ) -> Option<()>,
+        #[cfg(feature = "r2d2-provider")] metric: Option<
+            &zero_horizon_r2d2_metric::durable_destination::DurableMetricDestination,
+        >,
     ) -> Option<()> {
         use mini_horizon_canonical_runtime::auth_session::CurrentAuthSessions;
         use mini_horizon_v2::amf_adapter::{
@@ -122,9 +120,31 @@ impl ExternalEffectPolicy {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_secs();
-        self.authorize_effect(&catalogue, &scope, AmfEffect::Write, now)
-            .ok()?;
-        extra(&catalogue, &scope, now)
+        match (scope.service.as_str(), scope.operation.as_str()) {
+            ("ai.local-inference", "ai.infer") => self
+                .authorize_effect(&catalogue, &scope, AmfEffect::Write, now)
+                .ok(),
+            ("ai.distributed-intelligence", "metric.calc") => {
+                #[cfg(feature = "r2d2-provider")]
+                {
+                    // The native metric release has its own mandatory
+                    // current external authorization followed by original
+                    // native governance grant and receipt validation. It
+                    // must use this exact policy instance. Calling it after
+                    // an identical external authorization burned another
+                    // two wakes in the same release boundary.
+                    let expected: Arc<dyn AmfEffectBoundary> = self.clone();
+                    metric?
+                        .revalidate_result_with_policy(&expected, &catalogue, &scope, now)
+                        .ok()
+                }
+                #[cfg(not(feature = "r2d2-provider"))]
+                {
+                    None
+                }
+            }
+            _ => None,
+        }
     }
 }
 #[cfg(feature = "external-auth")]
@@ -982,29 +1002,18 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
             // Current identity/catalogue/publisher is necessary but not
             // sufficient: the independent destination grant must also
             // still be authorized at the actual output disclosure.
-            return policy
-                .release(req, pin, live.clone(), |catalogue, scope, at| {
-                    if scope.service == "ai.distributed-intelligence" {
-                        #[cfg(feature = "r2d2-provider")]
-                        {
-                            return self
-                                .external_login
-                                .as_ref()?
-                                .metric
-                                .as_ref()?
-                                .revalidate_result(catalogue, scope, at)
-                                .ok();
-                        }
-                        #[cfg(not(feature = "r2d2-provider"))]
-                        {
-                            let _ = (catalogue, at);
-                            return None;
-                        }
-                    }
-                    Some(())
-                })
-                .is_some()
-                && live();
+            #[cfg(feature = "r2d2-provider")]
+            let released = policy.release(
+                req,
+                pin,
+                live.clone(),
+                self.external_login
+                    .as_ref()
+                    .and_then(|login| login.metric.as_deref()),
+            );
+            #[cfg(not(feature = "r2d2-provider"))]
+            let released = policy.release(req, pin, live.clone());
+            return released.is_some() && live();
         }
         true
     }

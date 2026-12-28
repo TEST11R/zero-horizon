@@ -77,6 +77,22 @@ impl DurableMetricDestination {
         }))
     }
 
+    /// Reuse the exact same externally provisioned policy at the result
+    /// release boundary. Reject a substituted authority rather than
+    /// assuming two distinct policy objects are equivalent.
+    pub fn revalidate_result_with_policy(
+        &self,
+        expected: &Arc<dyn AmfEffectBoundary>,
+        pin: &AmfCataloguePin,
+        scope: &CanonicalInvocationScope,
+        at: u64,
+    ) -> Result<(), Denial> {
+        if !Arc::ptr_eq(&self.policy, expected) {
+            return Err(Denial::Destination);
+        }
+        self.revalidate_result(pin, scope, at)
+    }
+
     /// No effects; proves that this exact completed attempt is still authorized
     /// by the original native governance grant at time of actual disclosure.
     pub fn revalidate_result(

@@ -62,14 +62,21 @@ case "${AMF_PLATFORM_R2D2:-0}" in
        features="$features,r2d2-provider" ;;
     *) echo "invalid R2D2 fixture selector" >&2; exit 2 ;;
 esac
-case "${AMF_PLATFORM_ACTUAL_AUTH:-0}" in
-    0) ;;
-    1) [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] &&
+case "${AMF_PLATFORM_ACTUAL_AUTH:-0}:${AMF_PLATFORM_ACTUAL_AUTH_AI:-0}" in
+    0:0) ;;
+    1:0) [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] &&
        [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
        [ "${AMF_PLATFORM_EXTERNAL_CPU:-0}" = 0 ] &&
        [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 0 ] &&
        [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] &&
        [ "${AMF_PLATFORM_REAL_TERMINAL_CLIENT:-0}" = 0 ] || exit 2
+       [ -x "${AMF_PLATFORM_ACTUAL_AUTH_BIN:?verified independent Auth executable required}" ] || exit 2 ;;
+    1:1) [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_EXTERNAL_CPU:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_REAL_TERMINAL_CLIENT:-0}" = 1 ] &&
+       [ "${AMF_PLATFORM_PANEL_BROWSER:-0}" = 0 ] || exit 2
        [ -x "${AMF_PLATFORM_ACTUAL_AUTH_BIN:?verified independent Auth executable required}" ] || exit 2 ;;
     *) exit 2 ;;
 esac
@@ -93,6 +100,7 @@ esac
 # Optional browser gate uses the same private mixed-fixture child.
 # No installation or caller-supplied owner CLI. The default stays headless.
 platform_limit=180
+if [ "${AMF_PLATFORM_ACTUAL_AUTH_AI:-0}" = 1 ]; then platform_limit=285; fi
 unset AMF_PLATFORM_PANEL_CLI_SHA
 case "${AMF_PLATFORM_PANEL_BROWSER:-0}" in
     0) ;;
@@ -125,6 +133,9 @@ esac
 if [ "${AMF_PLATFORM_REAL_TERMINAL_CLIENT:-0}" = 1 ]; then
     [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] || exit 2
     (cd "$root/../../apps/arcum-terminal-v4" &&
+     if [ -n "${AMF_PLATFORM_TERMINAL_TEST_TARGET:-}" ]; then
+         export CARGO_TARGET_DIR="$AMF_PLATFORM_TERMINAL_TEST_TARGET"
+     fi &&
      timeout 180 cargo test --release --offline --locked -p arcum-zh-host --bin arcum-zh-host --no-run --message-format=json) > "$dir/terminal-test.json"
     terminal_test=$(python3 - "$dir/terminal-test.json" <<'PYCODE'
 import json,sys

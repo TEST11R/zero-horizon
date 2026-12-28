@@ -484,3 +484,26 @@ mod owned_ai_tests {
         assert_ne!(metric.key, different.key);
     }
 }
+
+#[cfg(test)]
+mod private_owned_method_tests {
+    use super::*;
+    #[test]
+    fn public_gateway_rejects_private_owned_invocation_and_release_methods() {
+        for (method, accepted) in [
+            ("amf/call", true),
+            ("amf/submit", true),
+            ("amf/result", true),
+            ("amf/owned-infer", false),
+            ("amf/owned-result-check", false),
+        ] {
+            let raw = serde_json::json!({
+                "session_pin": vec![1u8; 32],
+                "ship": "ship-a", "pilot": "pilot-a", "expires": 100,
+                "method": method, "params": {}
+            })
+            .to_string();
+            assert_eq!(GatewayRequest::decode(&raw, 1).is_some(), accepted);
+        }
+    }
+}

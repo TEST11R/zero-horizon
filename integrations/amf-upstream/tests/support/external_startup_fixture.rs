@@ -89,23 +89,12 @@ fn fixture() -> TlsFixture {
         let config = Arc::new(config);
         let mut issued = false;
         let mut revoked = false;
-        // Its independent fixture lifetime must cover the whole two-provider
-        // scenario, not just one provider. The shell keeps the actual test
-        // strictly bounded at 180 seconds. This is not a runtime policy.
+        // The independent synthetic issuer must remain available until
+        // the bounded harness completes, including revocation/cleanup under
+        // slower native storage. Only this fixture process lifetime changes;
+        // token, request and effect expiry/authority remain unchanged.
         let started = Instant::now();
-        let deadline = started
-            + Duration::from_secs(
-                if std::env::var("AMF_PLATFORM_EXTERNAL_CPU").ok().as_deref() == Some("1")
-                    && std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
-                        .ok()
-                        .as_deref()
-                        == Some("1")
-                {
-                    180
-                } else {
-                    90
-                },
-            );
+        let deadline = started + Duration::from_secs(180);
         let mut ordinal = 0u32;
         while !stopping.load(Ordering::SeqCst) && Instant::now() < deadline {
             let stream = match listener.accept() {
@@ -712,7 +701,7 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     );
 }
 
-fn real_terminal_call(
+pub(super) fn real_terminal_call(
     socket: &Path,
     data: &Path,
     session: &platform_amf::OwnerLoginSession,

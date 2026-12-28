@@ -392,7 +392,8 @@ fn bound_upstream_with_readback(
                     };
                     // The node lock serializes the temporary local lab binding.
                     if let (Some(cpu), Some((_, metadata))) = (&local, &inference) {
-                        cpu.begin(*pin, metadata).ok_or(Denial::Destination)?;
+                        cpu.begin(*pin, metadata, method == "amf/owned-infer")
+                            .ok_or(Denial::Destination)?;
                         local_started = true;
                     }
                     Ok(inference)
