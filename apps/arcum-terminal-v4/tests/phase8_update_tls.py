@@ -128,6 +128,30 @@ try:
     assert again.returncode==0 and rb.read_bytes()==old_bytes
     assert (device/"enrolled.json").read_bytes()==original_record and (device/"device.key").read_bytes()==original_key
     print("PHASE8-ACTUAL-SIGNED-UPDATE-PRESERVED-IDENTITY-PASS")
+    # Verify the installed B image itself, not the pre-swap authority probe.
+    time.sleep(2)
+    before=len(statuses)
+    heartbeat=subprocess.run([device/"arcum-enroll","heartbeat",device],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
+    assert heartbeat.returncode==0 and statuses[before:]==[("/v4/agent/heartbeat",204)]
+    print("PHASE8-INSTALLED-B-HEARTBEAT-PASS")
+    # Optional independently built third artifact tests the local updater's
+    # retained rollback refusal. The fixture does not issue a new C manifest,
+    # run a service manager, or archive/delete the previous recovery image.
+    third_source=os.environ.get("PHASE8_THIRD_CANDIDATE")
+    if third_source:
+        third=root/"third-candidate-check"
+        shutil.copyfile(Path(third_source).resolve(),third)
+        third.chmod(0o700)
+        third_hash=hashlib.sha256(third.read_bytes()).hexdigest()
+        assert third_hash not in {hashlib.sha256(old_bytes).hexdigest(),hashlib.sha256(connector.read_bytes()).hexdigest()}
+        time.sleep(2)
+        before=len(statuses)
+        distinct=subprocess.run([third,"update-self",device,origin,third_hash],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+        assert distinct.returncode!=0 and b"Existing offline rollback retained" in distinct.stderr
+        assert statuses[before:]==[("/v4/agent/heartbeat",204)]
+        assert rb.read_bytes()==old_bytes and (device/"arcum-enroll").read_bytes()==connector.read_bytes()
+        assert (device/"enrolled.json").read_bytes()==original_record and (device/"device.key").read_bytes()==original_key
+        print("PHASE8-DISTINCT-C-ROLLBACK-CUSTODY-REFUSAL-PASS")
     status,_=request("POST","/v4/enroll/revoke",{"resource":identity["resource"],"generation":identity["receipt"]["generation_id"],"request":str(uuid.uuid4())})
     assert status==204
     time.sleep(2)
