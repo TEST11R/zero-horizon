@@ -197,7 +197,12 @@ impl Destination for Local {
                 deadline,
                 live,
             )
-            .map_err(|_| Denial::Destination)?;
+            .map_err(|error| {
+                // Machine-readable failure only; never log prompt, output,
+                // session, credential, executable or model paths.
+                eprintln!("local workload refusal={}", error.code());
+                Denial::Destination
+            })?;
         let text = std::str::from_utf8(output.stdout()).map_err(|_| Denial::Destination)?;
         // capture_input already verifies exact successful process closure.
         // Expose only the actual host-managed observation fingerprints, not

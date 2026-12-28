@@ -273,12 +273,7 @@ impl IpcServer {
             let terminal = self.terminal_peer.clone();
             let gateway = self.platform_amf.clone();
             std::thread::spawn(move || {
-                let _ = handle_client(
-                    &runtime,
-                    &mut stream,
-                    terminal.as_deref(),
-                    gateway.as_deref(),
-                );
+                let _ = handle_client(&runtime, &mut stream, terminal.as_deref(), gateway.as_ref());
             });
         }
         Ok(())
@@ -289,7 +284,7 @@ impl IpcServer {
             &self.runtime,
             stream,
             self.terminal_peer.as_deref(),
-            self.platform_amf.as_deref(),
+            self.platform_amf.as_ref(),
         )
     }
 }
@@ -328,7 +323,7 @@ fn handle_client(
     runtime: &Arc<Mutex<HostRuntime>>,
     stream: &mut UnixStream,
     terminal: Option<&TerminalPeer>,
-    gateway: Option<&dyn PlatformAmfGateway>,
+    gateway: Option<&Arc<dyn PlatformAmfGateway>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -476,20 +471,20 @@ fn dispatch_local_management(
 }
 
 fn dispatch(
-    runtime: &Arc<Mutex<HostRuntime>>,
+    shared: &Arc<Mutex<HostRuntime>>,
     nonce: &[u8],
     session: &mut Option<AuthenticatedSession>,
     request: IpcRequest,
-    gateway: Option<&dyn PlatformAmfGateway>,
+    gateway: Option<&Arc<dyn PlatformAmfGateway>>,
 ) -> IpcResponse {
     if request.op.starts_with("local_") {
-        return dispatch_local_management(runtime, &request);
+        return dispatch_local_management(shared, &request);
     }
     if request.op == "handshake" {
-        return handshake(runtime, nonce, session, &request);
+        return handshake(shared, nonce, session, &request);
     }
     if request.op == "enroll_app" {
-        return enroll_app(runtime, &request);
+        return enroll_app(shared, &request);
     }
     let Some(authenticated) = session.as_ref() else {
         return err("unauthenticated");
@@ -501,7 +496,7 @@ fn dispatch(
     {
         return err("scope denied");
     }
-    let mut runtime = match runtime.lock() {
+    let mut runtime = match shared.lock() {
         Ok(runtime) => runtime,
         Err(_) => return err("busy"),
     };
@@ -540,7 +535,8 @@ fn dispatch(
             let Some(now) = platform_amf::now_unix() else {
                 return err("AMF unavailable");
             };
-            let Some(envelope) = platform_amf::GatewayRequest::decode(&request.input, now) else {
+            let Some(mut envelope) = platform_amf::GatewayRequest::decode(&request.input, now)
+            else {
                 return err("AMF scope denied");
             };
             let Ok(before) =
@@ -548,6 +544,129 @@ fn dispatch(
             else {
                 return err("AMF denied");
             };
+            let method = envelope.method.clone();
+            if method == "amf/submit" || method == "amf/result" {
+                use platform_amf::{LiveIngress, OwnedPoll};
+                // Same exact call fingerprint across synchronous attempts,
+                // submission and result polling. Polling never executes.
+                envelope.method = "amf/call".into();
+                let owner = identity.clone();
+                let handshake = authenticated.handshake_key;
+                let access = Arc::clone(shared);
+                let live: LiveIngress = Arc::new(move || {
+                    access.lock().ok().is_some_and(|host| {
+                        host.authorize_platform_amf(&owner, &handshake) == Ok(before)
+                    })
+                });
+                if method == "amf/submit" {
+                    if runtime.owned_amf_busy() {
+                        return err("AMF busy");
+                    }
+                    let Ok(Some(key)) =
+                        runtime.reserve_owned_amf(&identity, &envelope, now, before)
+                    else {
+                        return err("AMF attempt denied");
+                    };
+                    let worker_runtime = Arc::clone(shared);
+                    let worker_gateway = Arc::clone(gateway);
+                    let worker_identity = identity.clone();
+                    let worker_live = live.clone();
+                    drop(runtime);
+                    let launched = std::thread::Builder::new()
+                        .name("zh-owned-inference".into())
+                        .spawn(move || {
+                            let result = if worker_live() {
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    worker_gateway.request_owned(
+                                        &worker_identity,
+                                        &envelope,
+                                        worker_live.clone(),
+                                    )
+                                }))
+                                .ok()
+                                .flatten()
+                                .filter(|_| worker_live())
+                            } else {
+                                None
+                            };
+                            if let Ok(mut rt) = worker_runtime.lock() {
+                                // Final ingress check while holding the runtime fence.
+                                let result = result.filter(|_| {
+                                    rt.authorize_platform_amf(&worker_identity, &handshake)
+                                        == Ok(before)
+                                });
+                                let _ = rt.finish_async_owned_amf(
+                                    &worker_identity,
+                                    key,
+                                    before,
+                                    result,
+                                );
+                            }
+                        });
+                    if launched.is_err() {
+                        if let Ok(mut rt) = shared.lock() {
+                            let _ = rt.finish_async_owned_amf(&identity, key, before, None);
+                        }
+                        return err("AMF unavailable");
+                    }
+                    return local_ok(serde_json::json!({"state":"pending"}).to_string());
+                }
+                let Ok(view) = runtime.observe_async_owned_amf(&identity, &envelope, now, before)
+                else {
+                    return err("AMF result denied");
+                };
+                let result = match view {
+                    OwnedPoll::Pending => {
+                        return local_ok(serde_json::json!({"state":"pending"}).to_string());
+                    }
+                    OwnedPoll::Withheld => {
+                        return local_ok(
+                            serde_json::json!({"state":"outcome_withheld"}).to_string(),
+                        );
+                    }
+                    OwnedPoll::Ready(result) => result,
+                };
+                // Never hold the runtime mutex while the node calls its
+                // live ingress closure, and reject simultaneous node entry.
+                if !runtime.start_owned_result_check() {
+                    return local_ok(serde_json::json!({"state":"pending"}).to_string());
+                }
+                drop(runtime);
+                let valid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    gateway.revalidate_owned_result(&identity, &envelope, &result.pin, live.clone())
+                }))
+                .unwrap_or(false);
+                let Ok(mut runtime) = shared.lock() else {
+                    return err("AMF result denied");
+                };
+                runtime.end_owned_result_check();
+                let Some(now) = platform_amf::now_unix() else {
+                    return err("AMF result denied");
+                };
+                if !valid || runtime.authorize_platform_amf(&identity, &handshake) != Ok(before) {
+                    return err("AMF result denied");
+                }
+                let Ok(OwnedPoll::Ready(current)) =
+                    runtime.observe_async_owned_amf(&identity, &envelope, now, before)
+                else {
+                    return err("AMF result denied");
+                };
+                if current.pin != result.pin || current.value != result.value {
+                    return err("AMF result denied");
+                }
+                let body =
+                    serde_json::json!({"state":"complete","result":current.value}).to_string();
+                if body.len() > platform_amf::MAX_RESPONSE {
+                    return err("AMF response denied");
+                }
+                return local_ok(body);
+            }
+            // A normal synchronous call holds runtime authority across the
+            // backend. Refuse it before node entry while an async callback
+            // may need that same runtime mutex.
+            if runtime.owned_amf_busy() {
+                return err("AMF busy");
+            }
             // This trusted local backend uses current application/session
             // identity and the canonical AMF Guard/effect path, not this
             // ingress grant as execution authority.

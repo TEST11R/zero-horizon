@@ -353,7 +353,11 @@ impl ZhipClient {
         scope: (&str, &str, &str),
         request: GatewayEnvelope<'_>,
     ) -> Result<serde_json::Value, GatewayFailure> {
-        if !matches!(request.method, "amf/status" | "amf/call") || request.session_pin == &[0; 32] {
+        if !matches!(
+            request.method,
+            "amf/status" | "amf/call" | "amf/submit" | "amf/result"
+        ) || request.session_pin == &[0; 32]
+        {
             return Err(GatewayFailure::Invalid);
         }
         let now = std::time::SystemTime::now()
@@ -426,6 +430,8 @@ impl ZhipClient {
         serde_json::from_slice(&read_frame(&mut self.stream)?).map_err(std::io::Error::other)
     }
 
+    // Exact legacy ZHIP wire scope; retain explicit fields rather than implicit authority.
+    #[allow(clippy::too_many_arguments)]
     pub fn invoke(
         &mut self,
         tenant: &str,

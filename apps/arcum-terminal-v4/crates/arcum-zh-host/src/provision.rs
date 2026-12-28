@@ -13,16 +13,16 @@ use arcum_store::{
     mapper::{Protection, Purpose, RackIdentity, RackRoute, ScopeKey, Visibility},
     route_registry::RouteRegistry,
     ship_authority::{
+        ShipAuthorityReader,
         access::{GrantManager, GrantRequest, ShipAccessStore},
-        bootstrap::{initialize_empty_ship_lab, Bootstrap},
+        bootstrap::{Bootstrap, initialize_empty_ship_lab},
         enrollment::ShipEnrollmentStore,
         operating_policy::ShipPolicyStore,
         runtime_registry::{RegistryGrant, RuntimeBinding, ShipRuntimeRegistry},
-        ShipAuthorityReader,
     },
 };
 use ed25519_dalek::{Signer, SigningKey};
-use libssdb::client::{provision_local, provision_local_with_profile, Endpoint, Profile};
+use libssdb::client::{Endpoint, Profile, provision_local, provision_local_with_profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -113,7 +113,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 fn ensure_observation_master(path: &Path, master: Uuid) -> Result<(), String> {
     let mut value: serde_json::Value =
-        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     if value.get("observation_master").and_then(|v| v.as_str()) == Some(&master.to_string()) {
         return Ok(());
     }
@@ -240,7 +241,13 @@ pub fn catalog(ids: &HostIds, keys: &HostKeys) -> serde_json::Value {
     })
 }
 
-pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind: &str, admin_bind: &str) -> Result<HostIds, String> {
+pub fn provision(
+    state: &Path,
+    user_origin: &str,
+    admin_origin: &str,
+    user_bind: &str,
+    admin_bind: &str,
+) -> Result<HostIds, String> {
     chmod_dir(state).map_err(|e| e.to_string())?;
     let ids_path = state.join("ids.json");
     if ids_path.exists() && state.join("bridge.json").exists() {
@@ -297,24 +304,16 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         admin_grant: Uuid::new_v4(),
     };
 
-    let ship_conn = provision_local(
-        &state.join("db-ship"),
-        "ship",
-        &[("ship-memberships", 6)],
-    )
-    .map_err(|e| e.to_string())?;
+    let ship_conn = provision_local(&state.join("db-ship"), "ship", &[("ship-memberships", 6)])
+        .map_err(|e| e.to_string())?;
     let commercial_conn = provision_local(
         &state.join("db-commercial"),
         "commercial",
         &[("commercial-v1", 6)],
     )
     .map_err(|e| e.to_string())?;
-    let admin_conn = provision_local(
-        &state.join("db-admin"),
-        "admin",
-        &[("commercial-v1", 6)],
-    )
-    .map_err(|e| e.to_string())?;
+    let admin_conn = provision_local(&state.join("db-admin"), "admin", &[("commercial-v1", 6)])
+        .map_err(|e| e.to_string())?;
     let vault_conn = provision_local_with_profile(
         &state.join("db-vault"),
         "vault",
@@ -354,10 +353,15 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
 
     let mut commercial_route = route_for(&commercial_conn, ids.ship, Purpose::ShipCommercial)?;
     commercial_route.scope.policy_revision = 2;
-    let commercial_registry =
-        RouteRegistry::validate_commercial_lab(vec![commercial_route]).map_err(|e| format!("{e:?}"))?;
-    initialize_empty_lab_rack(&commercial_registry, commercial_route.scope, &commercial_conn, true)
-        .map_err(|e| format!("commercial bootstrap: {e:?}"))?;
+    let commercial_registry = RouteRegistry::validate_commercial_lab(vec![commercial_route])
+        .map_err(|e| format!("{e:?}"))?;
+    initialize_empty_lab_rack(
+        &commercial_registry,
+        commercial_route.scope,
+        &commercial_conn,
+        true,
+    )
+    .map_err(|e| format!("commercial bootstrap: {e:?}"))?;
     {
         let commercial_store = arcum_store::commercial::ship::ShipCommercial::open(
             &commercial_registry,
@@ -405,7 +409,15 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         .map_err(|e| format!("{e:?}"))?;
     let fence = policy.load(&ctx).map_err(|e| format!("{e:?}"))?.1;
     let ready = policy
-        .set_mode(&ctx, fence, Uuid::new_v4(), Mode::Ready, Uuid::new_v4(), true, now())
+        .set_mode(
+            &ctx,
+            fence,
+            Uuid::new_v4(),
+            Mode::Ready,
+            Uuid::new_v4(),
+            true,
+            now(),
+        )
         .map_err(|e| format!("ready mode: {e:?}"))?;
     let mut live_route = ship_route;
     live_route.scope = ready.scope;
@@ -505,10 +517,30 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
                 issuer: issuers[0].clone(),
                 active: true,
                 policies: vec![
-                    policy_for(ids.ship, ids.resource, Capability::FilesRead, ctx.policy_revision()),
-                    policy_for(ids.ship, ids.resource, Capability::FilesWrite, ctx.policy_revision()),
-                    policy_for(ids.ship, ids.resource, Capability::TerminalOpen, ctx.policy_revision()),
-                    policy_for(ids.ship, ids.resource, Capability::InventoryRead, ctx.policy_revision()),
+                    policy_for(
+                        ids.ship,
+                        ids.resource,
+                        Capability::FilesRead,
+                        ctx.policy_revision(),
+                    ),
+                    policy_for(
+                        ids.ship,
+                        ids.resource,
+                        Capability::FilesWrite,
+                        ctx.policy_revision(),
+                    ),
+                    policy_for(
+                        ids.ship,
+                        ids.resource,
+                        Capability::TerminalOpen,
+                        ctx.policy_revision(),
+                    ),
+                    policy_for(
+                        ids.ship,
+                        ids.resource,
+                        Capability::InventoryRead,
+                        ctx.policy_revision(),
+                    ),
                 ],
             },
             None,
@@ -541,7 +573,7 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
                 &ctx,
                 access.authority_fence(&ctx).map_err(|e| format!("{e:?}"))?,
                 &manager,
-                &[resource.clone()],
+                std::slice::from_ref(&resource),
                 Uuid::new_v4(),
                 GrantRequest {
                     id: grant_id,
@@ -585,7 +617,8 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         },
         "observation_master": ids.master,
     });
-    write_private(&state.join("bridge.json"), bridge.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    write_private(&state.join("bridge.json"), bridge.to_string().as_bytes())
+        .map_err(|e| e.to_string())?;
 
     let admin_route = route_for(&admin_conn, ids.platform, Purpose::Platform)?;
     let admin_registry =
@@ -619,7 +652,13 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
         .install_grant(admin_grant, signature, now())
         .map_err(|e| format!("admin grant: {e:?}"))?;
     // The local Ship and its signed connector enrollment were created above.
-    record_local_admin_directory(&admin_auth, &keys.admin, &admin_read_grant, ids.master, now())?;
+    record_local_admin_directory(
+        &admin_auth,
+        &keys.admin,
+        &admin_read_grant,
+        ids.master,
+        now(),
+    )?;
     let admin_sessions = state.join("auth/admin-sessions.json");
     issue_admin_session(
         &admin_sessions,
@@ -640,10 +679,14 @@ pub fn provision(state: &Path, user_origin: &str, admin_origin: &str, user_bind:
             }
         ]
     });
-    write_private(&state.join("admin.json"), admin.to_string().as_bytes()).map_err(|e| e.to_string())?;
-    write_private(&state.join("host-identity"), &ids.host_identity).map_err(|e| e.to_string())?;
-    write_private(&ids_path, serde_json::to_vec_pretty(&ids).unwrap().as_slice())
+    write_private(&state.join("admin.json"), admin.to_string().as_bytes())
         .map_err(|e| e.to_string())?;
+    write_private(&state.join("host-identity"), &ids.host_identity).map_err(|e| e.to_string())?;
+    write_private(
+        &ids_path,
+        serde_json::to_vec_pretty(&ids).unwrap().as_slice(),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(ids)
 }
 
@@ -655,8 +698,12 @@ fn store_admin_grant(
     grant: &AdminGrant,
     n: u64,
 ) -> Result<(), String> {
-    auth.install_grant(grant.clone(), key.sign(&grant.signing_bytes()).to_bytes(), n)
-        .map_err(|e| format!("admin grant: {e:?}"))
+    auth.install_grant(
+        grant.clone(),
+        key.sign(&grant.signing_bytes()).to_bytes(),
+        n,
+    )
+    .map_err(|e| format!("admin grant: {e:?}"))
 }
 
 fn revoke_admin_grant(
@@ -666,7 +713,10 @@ fn revoke_admin_grant(
     n: u64,
 ) -> Result<(), String> {
     let mut revoked = grant.clone();
-    revoked.revision = revoked.revision.checked_add(1).ok_or("admin grant revision overflow")?;
+    revoked.revision = revoked
+        .revision
+        .checked_add(1)
+        .ok_or("admin grant revision overflow")?;
     revoked.active = false;
     store_admin_grant(auth, key, &revoked, n)
 }
@@ -793,7 +843,9 @@ fn migrate_local_store_identities(state: &Path) -> Result<(), String> {
         }
     }
     if upgraded {
-        eprintln!("arcum-zh-host: migrated local store routing identities to distinct per-store values");
+        eprintln!(
+            "arcum-zh-host: migrated local store routing identities to distinct per-store values"
+        );
     }
     Ok(())
 }
@@ -806,8 +858,8 @@ fn ensure_local_admin_pilot_index(state: &Path, ids: &HostIds) -> Result<(), Str
         return Ok(());
     }
     let admin = read_admin_json(&admin_path)?;
-    let route: RackRoute = serde_json::from_value(admin["authority"]["route"].clone())
-        .map_err(|e| e.to_string())?;
+    let route: RackRoute =
+        serde_json::from_value(admin["authority"]["route"].clone()).map_err(|e| e.to_string())?;
     let connection = admin["authority"]["connection"]
         .as_str()
         .ok_or("admin connection missing")?;
@@ -848,7 +900,10 @@ fn ensure_local_admin_pilot_index(state: &Path, ids: &HostIds) -> Result<(), Str
     let existing = auth
         .list_ship_pilots(&permit, n)
         .map_err(|e| format!("admin pilot index list: {e:?}"))?;
-    if existing.iter().any(|p| p.pilot_id == ids.master && p.ship_id == ids.ship) {
+    if existing
+        .iter()
+        .any(|p| p.pilot_id == ids.master && p.ship_id == ids.ship)
+    {
         return Ok(());
     }
 
@@ -898,19 +953,23 @@ fn count_local_ship_inventory(state: &Path, ids: &HostIds) -> Result<u32, String
             .and_then(|v| v.as_str())
             .ok_or("bridge.json missing connection")?,
     );
-    let route: RackRoute =
-        serde_json::from_value(bridge.get("route").cloned().ok_or("bridge.json missing route")?)
-            .map_err(|e| format!("bridge route: {e}"))?;
+    let route: RackRoute = serde_json::from_value(
+        bridge
+            .get("route")
+            .cloned()
+            .ok_or("bridge.json missing route")?,
+    )
+    .map_err(|e| format!("bridge route: {e}"))?;
     let reg = RouteRegistry::validate(vec![route]).map_err(|e| format!("{e:?}"))?;
     let runtime = ShipRuntimeRegistry::open(&reg, route.scope, &ship_conn)
         .map_err(|e| format!("ship registry open: {e:?}"))?;
     let ctx = runtime
         .select_member(ids.master)
         .map_err(|e| format!("ship master member: {e:?}"))?;
-    let types: Vec<ResourceType> =
-        serde_json::from_value(bridge["types"].clone()).map_err(|e| format!("bridge types: {e}"))?;
-    let tools: Vec<ReadTool> =
-        serde_json::from_value(bridge["tools"].clone()).map_err(|e| format!("bridge tools: {e}"))?;
+    let types: Vec<ResourceType> = serde_json::from_value(bridge["types"].clone())
+        .map_err(|e| format!("bridge types: {e}"))?;
+    let tools: Vec<ReadTool> = serde_json::from_value(bridge["tools"].clone())
+        .map_err(|e| format!("bridge tools: {e}"))?;
     let issuers: Vec<Issuer> = serde_json::from_value(bridge["issuers"].clone())
         .map_err(|e| format!("bridge issuers: {e}"))?;
     let type_set = types.into_iter().collect();
@@ -1021,10 +1080,13 @@ fn ensure_local_commercial_mounted(state: &Path, ids: &HostIds) -> Result<(), St
             .ok_or("admin.json missing sources array")?;
         let ship_str = ids.ship.to_string();
         let existing_idx = sources.iter().position(|entry| {
-            entry.get("route").and_then(|r| r.get("scope")).is_some_and(|sc| {
-                sc.get("purpose").and_then(|p| p.as_str()) == Some("ShipCommercial")
-                    && sc.get("tenant").and_then(|t| t.as_str()) == Some(ship_str.as_str())
-            })
+            entry
+                .get("route")
+                .and_then(|r| r.get("scope"))
+                .is_some_and(|sc| {
+                    sc.get("purpose").and_then(|p| p.as_str()) == Some("ShipCommercial")
+                        && sc.get("tenant").and_then(|t| t.as_str()) == Some(ship_str.as_str())
+                })
         });
         let changed = match existing_idx {
             Some(idx) => {
@@ -1041,8 +1103,7 @@ fn ensure_local_commercial_mounted(state: &Path, ids: &HostIds) -> Result<(), St
             }
         };
         if changed {
-            write_private(&admin_path, admin.to_string().as_bytes())
-                .map_err(|e| e.to_string())?;
+            write_private(&admin_path, admin.to_string().as_bytes()).map_err(|e| e.to_string())?;
             eprintln!("arcum-zh-host: mounted db-commercial source in admin.json");
         }
     }
@@ -1065,8 +1126,7 @@ fn read_admin_json(path: &Path) -> Result<serde_json::Value, String> {
     if !meta.file_type().is_file() {
         return Err("admin migration requires regular state files".into());
     }
-    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
 fn replace_admin_sessions(path: &Path, value: &serde_json::Value) -> Result<(), String> {
@@ -1104,8 +1164,8 @@ fn migrate_local_admin_directory(state: &Path, ids: &HostIds) -> Result<(), Stri
         Ok(_) => {}
     }
     let admin = read_admin_json(&admin_path)?;
-    let route: RackRoute = serde_json::from_value(admin["authority"]["route"].clone())
-        .map_err(|e| e.to_string())?;
+    let route: RackRoute =
+        serde_json::from_value(admin["authority"]["route"].clone()).map_err(|e| e.to_string())?;
     let connection = admin["authority"]["connection"]
         .as_str()
         .ok_or("admin connection missing")?;
@@ -1206,9 +1266,7 @@ fn migrate_local_admin_directory(state: &Path, ids: &HostIds) -> Result<(), Stri
     let bridge = read_admin_json(&state.join("bridge.json"))?;
     let ship_route: RackRoute =
         serde_json::from_value(bridge["route"].clone()).map_err(|e| e.to_string())?;
-    if ship_route.scope.tenant != ids.ship
-        || ship_route.scope.purpose != Purpose::TenantAuthority
-    {
+    if ship_route.scope.tenant != ids.ship || ship_route.scope.purpose != Purpose::TenantAuthority {
         return Err("admin migration ship mismatch".into());
     }
     let ship_connection = bridge["connection"]
@@ -1270,7 +1328,6 @@ pub fn load_keys(state: &Path) -> Result<HostKeys, String> {
         admin: load_or_create_key(&state.join("admin.seed")).map_err(|e| e.to_string())?,
     })
 }
-
 
 fn vault_route_for(
     connection: &Path,
@@ -1493,7 +1550,10 @@ mod tests {
         assert_eq!(reopened.resource, ids.resource);
         assert_eq!(reopened.host_identity, ids.host_identity);
         assert_ne!(ids.host_identity, legacy_host_identity());
-        assert_eq!(fs::read(lab.0.join("host-identity")).unwrap(), ids.host_identity);
+        assert_eq!(
+            fs::read(lab.0.join("host-identity")).unwrap(),
+            ids.host_identity
+        );
         let bridge: serde_json::Value =
             serde_json::from_slice(&fs::read(lab.0.join("bridge.json")).unwrap()).unwrap();
         let route: RackRoute = serde_json::from_value(bridge["route"].clone()).unwrap();
@@ -1553,8 +1613,7 @@ mod tests {
             let legacy_admin = read_admin_json(&legacy_path.join("admin.json")).unwrap();
             let legacy_route: RackRoute =
                 serde_json::from_value(legacy_admin["authority"]["route"].clone()).unwrap();
-            let legacy_registry =
-                RouteRegistry::validate_admin_lab(vec![legacy_route]).unwrap();
+            let legacy_registry = RouteRegistry::validate_admin_lab(vec![legacy_route]).unwrap();
             let legacy_keys = load_keys(&legacy_path).unwrap();
             let legacy_auth = LocalAdminAuthority::open(
                 &legacy_registry,
@@ -1564,12 +1623,17 @@ mod tests {
             )
             .unwrap();
 
-            let mut old = legacy_auth.stored_grant(legacy.admin_grant).unwrap().unwrap();
+            let mut old = legacy_auth
+                .stored_grant(legacy.admin_grant)
+                .unwrap()
+                .unwrap();
             old.id = Uuid::new_v4();
             old.object = legacy.resource;
             store_admin_grant(&legacy_auth, &legacy_keys.admin, &old, n).unwrap();
             assert!(matches!(
-                legacy_auth.authorize(legacy.operator, old.id, n).and_then(|p| legacy_auth.read_directory(&p, n)),
+                legacy_auth
+                    .authorize(legacy.operator, old.id, n)
+                    .and_then(|p| legacy_auth.read_directory(&p, n)),
                 Err(arcum_store::StoreError::Denied)
             ));
             let mut legacy_ids = legacy.clone();
@@ -1584,15 +1648,19 @@ mod tests {
             replace_admin_sessions(&sessions_path, &inactive).unwrap();
             migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
             assert_eq!(read_admin_json(&sessions_path).unwrap(), inactive);
-            assert!(legacy_auth
-                .stored_grant(migrated_admin_grant_id(old.id))
-                .unwrap()
-                .is_none());
+            assert!(
+                legacy_auth
+                    .stored_grant(migrated_admin_grant_id(old.id))
+                    .unwrap()
+                    .is_none()
+            );
 
             replace_admin_sessions(&sessions_path, &sessions).unwrap();
             migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
             let new_id = migrated_admin_grant_id(old.id);
-            let migrated = legacy_auth.authorize(legacy.operator, new_id, now()).unwrap();
+            let migrated = legacy_auth
+                .authorize(legacy.operator, new_id, now())
+                .unwrap();
             assert_eq!(migrated.grant().expires, old.expires);
             assert_eq!(
                 legacy_auth.read_directory(&migrated, now()).unwrap().ship,
@@ -1601,24 +1669,45 @@ mod tests {
             assert!(!legacy_auth.stored_grant(old.id).unwrap().unwrap().active);
             let after = read_admin_json(&sessions_path).unwrap();
             assert_eq!(after["sessions"][0]["grants"], serde_json::json!([new_id]));
-            assert_eq!(after["sessions"][0]["hash"], sessions["sessions"][0]["hash"]);
+            assert_eq!(
+                after["sessions"][0]["hash"],
+                sessions["sessions"][0]["hash"]
+            );
             migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
             assert_eq!(read_admin_json(&sessions_path).unwrap(), after);
 
             revoke_admin_grant(&legacy_auth, &legacy_keys.admin, migrated.grant(), now()).unwrap();
             migrate_local_admin_directory(&legacy_path, &legacy_ids).unwrap();
-            assert!(legacy_auth.authorize(legacy.operator, new_id, now()).is_err());
+            assert!(
+                legacy_auth
+                    .authorize(legacy.operator, new_id, now())
+                    .is_err()
+            );
         });
     }
 
     #[test]
     fn local_identity_binds_exact_enrollment_and_generation() {
-        let ship = Uuid::new_v4(); let resource = Uuid::new_v4(); let connector = Uuid::new_v4();
+        let ship = Uuid::new_v4();
+        let resource = Uuid::new_v4();
+        let connector = Uuid::new_v4();
         let identity = local_host_identity(ship, resource, connector, 1, [1; 32]);
-        assert_eq!(identity, local_host_identity(ship, resource, connector, 1, [1; 32]));
-        assert_ne!(identity, local_host_identity(ship, resource, connector, 2, [1; 32]));
-        assert_ne!(identity, local_host_identity(ship, resource, connector, 1, [2; 32]));
-        assert_ne!(identity, local_host_identity(ship, resource, Uuid::new_v4(), 1, [1; 32]));
+        assert_eq!(
+            identity,
+            local_host_identity(ship, resource, connector, 1, [1; 32])
+        );
+        assert_ne!(
+            identity,
+            local_host_identity(ship, resource, connector, 2, [1; 32])
+        );
+        assert_ne!(
+            identity,
+            local_host_identity(ship, resource, connector, 1, [2; 32])
+        );
+        assert_ne!(
+            identity,
+            local_host_identity(ship, resource, Uuid::new_v4(), 1, [1; 32])
+        );
     }
 
     #[test]
@@ -1627,7 +1716,25 @@ mod tests {
         fs::create_dir(&path).unwrap();
         let lab = Lab(path);
         let mut raw = serde_json::Map::new();
-        for name in ["ship", "master", "membership", "visibility_grant", "reason", "resource", "connector", "issuer", "files_read_tool", "files_write_tool", "terminal_tool", "files_read_grant", "files_write_grant", "terminal_grant", "platform", "operator", "admin_grant"] {
+        for name in [
+            "ship",
+            "master",
+            "membership",
+            "visibility_grant",
+            "reason",
+            "resource",
+            "connector",
+            "issuer",
+            "files_read_tool",
+            "files_write_tool",
+            "terminal_tool",
+            "files_read_grant",
+            "files_write_grant",
+            "terminal_grant",
+            "platform",
+            "operator",
+            "admin_grant",
+        ] {
             raw.insert(name.into(), serde_json::json!(Uuid::new_v4()));
         }
         raw.insert("resource_revision".into(), serde_json::json!(1));
@@ -1637,12 +1744,27 @@ mod tests {
         let identity_path = lab.0.join("host-identity");
         let legacy = serde_json::to_vec(&raw).unwrap();
         fs::write(&ids_path, &legacy).unwrap();
-        fs::write(&bridge_path, serde_json::to_vec(&serde_json::json!({"observation_master":raw["master"]})).unwrap()).unwrap();
-        let reopen = || provision(&lab.0, "https://127.0.0.1:39444", "https://127.0.0.1:39445", "127.0.0.1:18792", "127.0.0.1:18793");
+        fs::write(
+            &bridge_path,
+            serde_json::to_vec(&serde_json::json!({"observation_master":raw["master"]})).unwrap(),
+        )
+        .unwrap();
+        let reopen = || {
+            provision(
+                &lab.0,
+                "https://127.0.0.1:39444",
+                "https://127.0.0.1:39445",
+                "127.0.0.1:18792",
+                "127.0.0.1:18793",
+            )
+        };
         assert_eq!(reopen().unwrap().host_identity, legacy_host_identity());
         assert_eq!(fs::read(&ids_path).unwrap(), legacy);
         assert!(!identity_path.exists());
-        raw.insert("host_identity".into(), serde_json::to_value([9u8; 32]).unwrap());
+        raw.insert(
+            "host_identity".into(),
+            serde_json::to_value([9u8; 32]).unwrap(),
+        );
         let current = serde_json::to_vec(&raw).unwrap();
         fs::write(&ids_path, &current).unwrap();
         assert!(reopen().is_err());
@@ -1657,8 +1779,8 @@ mod tests {
     fn unconfirmed_console_claim_survives_reopen() {
         use arcum_domain::{execution_authority::Lease, typed_read::ReadRequest};
         use arcum_store::ship_authority::{
-            leases::{outcome_signing_bytes, OutcomeEvidence, Phase},
-            runtime_registry::{observation_bytes, HostObservation, ReadQuery},
+            leases::{OutcomeEvidence, Phase, outcome_signing_bytes},
+            runtime_registry::{HostObservation, ReadQuery, observation_bytes},
         };
         use std::os::unix::fs::MetadataExt;
         fn size(path: &Path) -> (u64, u64) {
@@ -1745,10 +1867,12 @@ mod tests {
                 .device
                 .sign(&outcome_signing_bytes(&evidence))
                 .to_bytes();
-            assert!(runtime
-                .lease_store()
-                .confirm_outcome(fence, Uuid::new_v4(), &evidence, &report, false, now())
-                .is_err());
+            assert!(
+                runtime
+                    .lease_store()
+                    .confirm_outcome(fence, Uuid::new_v4(), &evidence, &report, false, now())
+                    .is_err()
+            );
             let bridge: serde_json::Value =
                 serde_json::from_slice(&fs::read(state.join("bridge.json")).unwrap()).unwrap();
             let route: RackRoute = serde_json::from_value(bridge["route"].clone()).unwrap();
@@ -1772,14 +1896,16 @@ mod tests {
                         &keys.device.verifying_key().to_bytes(),
                     )
                     .unwrap();
-                assert!(resolved
-                    .authorize_claimed_member_terminal(
-                        &member,
-                        &dispatch,
-                        &signature,
-                        &keys.issuer.verifying_key().to_bytes()
-                    )
-                    .is_err());
+                assert!(
+                    resolved
+                        .authorize_claimed_member_terminal(
+                            &member,
+                            &dispatch,
+                            &signature,
+                            &keys.issuer.verifying_key().to_bytes()
+                        )
+                        .is_err()
+                );
                 assert_eq!(
                     fresh
                         .lease_store()
@@ -1789,7 +1915,10 @@ mod tests {
                 );
                 assert_eq!(size(state), claimed);
             }
-            eprintln!("apparent/allocated bytes before {initial:?}, claimed {claimed:?}, after 20 reopens {:?}",size(state));
+            eprintln!(
+                "apparent/allocated bytes before {initial:?}, claimed {claimed:?}, after 20 reopens {:?}",
+                size(state)
+            );
         });
     }
 
@@ -1813,7 +1942,7 @@ mod tests {
             assert_eq!(facts.capability, Capability::InventoryRead);
             assert_eq!(facts.grants, vec![HOST_FACTS_GRANT]);
             use arcum_store::ship_authority::runtime_registry::{
-                observation_bytes, HostObservation, ReadQuery,
+                HostObservation, ReadQuery, observation_bytes,
             };
             let at = now();
             let observation = HostObservation {
@@ -1859,16 +1988,27 @@ mod tests {
             assert!(runtime.resolve_read(&ctx, &wider, &query).is_err());
             query.independent_host_identity = [0x33; 32];
             assert!(runtime.resolve_read(&ctx, cat, &query).is_err());
-            assert!(view
-                .tools
-                .iter()
-                .all(|tool| matches!(tool.availability, Availability::Candidate)));
-            assert!(runtime
-                .workspace_for_member(ids.master, cat, ids.terminal_grant, ids.resource, now())
-                .is_err());
-            assert!(runtime
-                .workspace_for_member(Uuid::new_v4(), cat, HOST_FACTS_GRANT, ids.resource, now())
-                .is_err());
+            assert!(
+                view.tools
+                    .iter()
+                    .all(|tool| matches!(tool.availability, Availability::Candidate))
+            );
+            assert!(
+                runtime
+                    .workspace_for_member(ids.master, cat, ids.terminal_grant, ids.resource, now())
+                    .is_err()
+            );
+            assert!(
+                runtime
+                    .workspace_for_member(
+                        Uuid::new_v4(),
+                        cat,
+                        HOST_FACTS_GRANT,
+                        ids.resource,
+                        now()
+                    )
+                    .is_err()
+            );
         });
     }
 
@@ -1908,11 +2048,13 @@ mod tests {
             };
             assert!(apply(&grant, rollback).unwrap());
             let legacy = view();
-            assert!(legacy
-                .tools
-                .iter()
-                .any(|t| t.operation == OperationKind::HostFacts
-                    && matches!(t.availability, Availability::PolicyBlocked)));
+            assert!(
+                legacy
+                    .tools
+                    .iter()
+                    .any(|t| t.operation == OperationKind::HostFacts
+                        && matches!(t.availability, Availability::PolicyBlocked))
+            );
             let upgrade = HostFactsChange {
                 request: Uuid::new_v4(),
                 revision: 2,
@@ -1983,10 +2125,12 @@ mod tests {
             assert_eq!(view().fence, legacy.fence);
             assert!(apply(&grant, upgrade).unwrap());
             let restored = view();
-            assert!(restored
-                .tools
-                .iter()
-                .all(|t| matches!(t.availability, Availability::Candidate)));
+            assert!(
+                restored
+                    .tools
+                    .iter()
+                    .all(|t| matches!(t.availability, Availability::Candidate))
+            );
             assert_eq!(
                 serde_json::to_value(&initial.tools).unwrap(),
                 serde_json::to_value(&restored.tools).unwrap()
@@ -1997,14 +2141,16 @@ mod tests {
                 ..upgrade
             };
             assert!(apply(&grant, again).is_err());
-            assert!(!apply(
-                &grant,
-                HostFactsChange {
-                    request: Uuid::new_v4(),
-                    ..again
-                }
-            )
-            .unwrap());
+            assert!(
+                !apply(
+                    &grant,
+                    HostFactsChange {
+                        request: Uuid::new_v4(),
+                        ..again
+                    }
+                )
+                .unwrap()
+            );
             assert_eq!(view().fence, restored.fence);
         });
     }
@@ -2040,7 +2186,10 @@ mod tests {
         .unwrap();
         let ent = comm_store.get_entitlements().unwrap().unwrap();
         assert_eq!(ent.ship_id, ids.ship);
-        assert_eq!(ent.plan_tier, arcum_domain::entitlements::PlanTier::BaseLocal);
+        assert_eq!(
+            ent.plan_tier,
+            arcum_domain::entitlements::PlanTier::BaseLocal
+        );
         assert_eq!(ent.cloud_storage_quota_bytes, 0);
         assert_eq!(ent.inventory_limit, 5);
         assert_eq!(ent.inventory_used, 1);
@@ -2052,10 +2201,18 @@ mod tests {
         // Simulate legacy install missing commercial in bridge.json and admin.json.
         let mut legacy_bridge = bridge.clone();
         legacy_bridge.as_object_mut().unwrap().remove("commercial");
-        write_private(&state.join("bridge.json"), legacy_bridge.to_string().as_bytes()).unwrap();
+        write_private(
+            &state.join("bridge.json"),
+            legacy_bridge.to_string().as_bytes(),
+        )
+        .unwrap();
         let mut legacy_admin = admin.clone();
         legacy_admin["sources"] = serde_json::json!([]);
-        write_private(&state.join("admin.json"), legacy_admin.to_string().as_bytes()).unwrap();
+        write_private(
+            &state.join("admin.json"),
+            legacy_admin.to_string().as_bytes(),
+        )
+        .unwrap();
 
         // Re-running startup migration restores both mounts idempotently.
         ensure_local_commercial_mounted(&state, &ids).unwrap();
@@ -2097,13 +2254,23 @@ mod tests {
         assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
 
         // Distinct store identity compared to db-ship and db-commercial
-        assert_ne!(bridge["vault"]["route"]["identity"], bridge["route"]["identity"]);
-        assert_ne!(bridge["vault"]["route"]["identity"], bridge["commercial"]["route"]["identity"]);
+        assert_ne!(
+            bridge["vault"]["route"]["identity"],
+            bridge["route"]["identity"]
+        );
+        assert_ne!(
+            bridge["vault"]["route"]["identity"],
+            bridge["commercial"]["route"]["identity"]
+        );
 
         // Simulate legacy install without db-vault or vault.key or bridge.json vault mount
         let mut legacy_bridge = bridge.clone();
         legacy_bridge.as_object_mut().unwrap().remove("vault");
-        write_private(&state.join("bridge.json"), legacy_bridge.to_string().as_bytes()).unwrap();
+        write_private(
+            &state.join("bridge.json"),
+            legacy_bridge.to_string().as_bytes(),
+        )
+        .unwrap();
         fs::remove_dir_all(state.join("db-vault")).unwrap();
         fs::remove_file(state.join("vault.key")).unwrap();
 
@@ -2111,7 +2278,11 @@ mod tests {
         let migrated = read_admin_json(&state.join("bridge.json")).unwrap();
         assert!(migrated.get("vault").is_some());
         assert_eq!(
-            fs::metadata(state.join("vault.key")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(state.join("vault.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o600
         );
         // Second call is idempotent
@@ -2142,14 +2313,27 @@ mod tests {
         assert_eq!(blobs_meta.permissions().mode() & 0o777, 0o700);
 
         // Distinct store identity compared to db-ship, db-commercial, and db-vault
-        assert_ne!(bridge["radio"]["route"]["identity"], bridge["route"]["identity"]);
-        assert_ne!(bridge["radio"]["route"]["identity"], bridge["commercial"]["route"]["identity"]);
-        assert_ne!(bridge["radio"]["route"]["identity"], bridge["vault"]["route"]["identity"]);
+        assert_ne!(
+            bridge["radio"]["route"]["identity"],
+            bridge["route"]["identity"]
+        );
+        assert_ne!(
+            bridge["radio"]["route"]["identity"],
+            bridge["commercial"]["route"]["identity"]
+        );
+        assert_ne!(
+            bridge["radio"]["route"]["identity"],
+            bridge["vault"]["route"]["identity"]
+        );
 
         // Simulate legacy install without db-radio, blobs, or bridge.json radio mount
         let mut legacy_bridge = bridge.clone();
         legacy_bridge.as_object_mut().unwrap().remove("radio");
-        write_private(&state.join("bridge.json"), legacy_bridge.to_string().as_bytes()).unwrap();
+        write_private(
+            &state.join("bridge.json"),
+            legacy_bridge.to_string().as_bytes(),
+        )
+        .unwrap();
         fs::remove_dir_all(state.join("db-radio")).unwrap();
         fs::remove_dir_all(state.join("blobs")).unwrap();
 
@@ -2157,7 +2341,11 @@ mod tests {
         let migrated = read_admin_json(&state.join("bridge.json")).unwrap();
         assert!(migrated.get("radio").is_some());
         assert_eq!(
-            fs::metadata(state.join("blobs")).unwrap().permissions().mode() & 0o777,
+            fs::metadata(state.join("blobs"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
         // Second call is idempotent
@@ -2167,5 +2355,4 @@ mod tests {
 
         let _ = fs::remove_dir_all(&state);
     }
-
 }

@@ -53,7 +53,7 @@ unset AMF_PLATFORM_AUTH_CONNECTION
 case "${AMF_PLATFORM_AUTH_RACK:-0}" in
     0) ;;
     1) [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] || exit 2
-       [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] || exit 2
+       case "${AMF_PLATFORM_TEST_CASE:-mixed}" in mixed|local_cpu) ;; *) exit 2 ;; esac
        features="$features,native-auth-rack" ;;
     *) echo "invalid persistent Auth fixture selector" >&2; exit 2 ;;
 esac

@@ -159,6 +159,92 @@ fn platform_amf_client_for(
             if current.0 != ship || current.1 != pilot || current.2 != expires {
                 return Err(Failure::Denied);
             }
+            // Only the exact local inference capability uses owned async
+            // custody. Never resubmit an effect after a transport ambiguity.
+            if method == "amf/call"
+                && params.get("service").and_then(serde_json::Value::as_str)
+                    == Some("ai.local-inference")
+                && params.get("operation").and_then(serde_json::Value::as_str) == Some("ai.infer")
+            {
+                let deadline = params
+                    .get("expires")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or(Failure::InvalidRequest)?
+                    .min(expires);
+                let now = || {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()
+                        .map(|t| t.as_secs())
+                };
+                if now().is_none_or(|t| t >= deadline) {
+                    return Err(Failure::InvalidRequest);
+                }
+                let mut client =
+                    ZhipClient::connect_gateway(&socket, seed, &tenant, &app, &publisher)
+                        .map_err(|_| Failure::Unavailable)?;
+                let submitted = client.request_amf_checked(
+                    (&tenant, &app, &publisher),
+                    GatewayEnvelope {
+                        session_pin: pin,
+                        ship,
+                        pilot,
+                        expires,
+                        method: "amf/submit",
+                        params: params.clone(),
+                    },
+                );
+                drop(client);
+                match submitted {
+                    Ok(value) if value["state"] == "pending" => {}
+                    Err(GatewayFailure::Invalid) => return Err(Failure::InvalidRequest),
+                    Err(GatewayFailure::Denied) => return Err(Failure::Denied),
+                    // Unknown submission outcome: only the exact readback may
+                    // be retried, never the submission or old synchronous call.
+                    Err(GatewayFailure::Transport | GatewayFailure::Response) => {}
+                    Ok(_) => return Err(Failure::OutcomeUnknown),
+                }
+                while now().is_some_and(|t| t < deadline) {
+                    if resolve(pin).as_ref() != Some(&current) {
+                        return Err(Failure::OutcomeUnknown);
+                    }
+                    let result =
+                        ZhipClient::connect_gateway(&socket, seed, &tenant, &app, &publisher)
+                            .map_err(|_| GatewayFailure::Transport)
+                            .and_then(|mut client| {
+                                client.request_amf_checked(
+                                    (&tenant, &app, &publisher),
+                                    GatewayEnvelope {
+                                        session_pin: pin,
+                                        ship,
+                                        pilot,
+                                        expires,
+                                        method: "amf/result",
+                                        params: params.clone(),
+                                    },
+                                )
+                            });
+                    match result {
+                        Ok(value) if value["state"] == "complete" => {
+                            if resolve(pin).as_ref() != Some(&current)
+                                || now().is_none_or(|t| t >= deadline)
+                            {
+                                return Err(Failure::OutcomeUnknown);
+                            }
+                            return value
+                                .get("result")
+                                .filter(|v| v.is_object())
+                                .cloned()
+                                .ok_or(Failure::OutcomeUnknown);
+                        }
+                        Ok(value) if value["state"] == "pending" => {}
+                        Err(GatewayFailure::Transport) => {}
+                        _ => return Err(Failure::OutcomeUnknown),
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+                return Err(Failure::OutcomeUnknown);
+            }
             let uncertain = || {
                 if method == "amf/call" {
                     Failure::OutcomeUnknown
@@ -293,6 +379,85 @@ mod platform_amf_outcome_tests {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn local_inference_submits_once_then_only_polls_exact_request_even_after_lost_reply() {
+        let root = std::env::temp_dir().join(format!("zhip-owned-product-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let socket = root.join("gateway.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 15;
+        let params = serde_json::json!({"service":"ai.local-inference","operation":"ai.infer","expires":expires,"nonce":[8,9]});
+        let expected = params.clone();
+        let server = thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                write_frame(
+                    &mut stream,
+                    &serde_json::to_vec(
+                        &serde_json::json!({"ok":true,"error":"","nonce":hex::encode([9;32])}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let hs: serde_json::Value =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(hs["op"], "handshake");
+                write_frame(&mut stream, br#"{"ok":true,"error":""}"#).unwrap();
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                let body: serde_json::Value =
+                    serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    body["method"],
+                    if i == 0 { "amf/submit" } else { "amf/result" }
+                );
+                assert_eq!(body["params"], expected);
+                if i == 0 {
+                    continue;
+                } // effect may have been admitted, response lost
+                let payload = if i == 1 {
+                    serde_json::json!({"state":"pending"})
+                } else {
+                    serde_json::json!({"state":"complete","result":{"payload":[7]}})
+                };
+                write_frame(
+                    &mut stream,
+                    &serde_json::to_vec(
+                        &serde_json::json!({"ok":true,"error":"","body":payload.to_string()}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+        });
+        let resolver =
+            Arc::new(move |_: &[u8; 32]| Some(("ship-a".into(), "pilot-a".into(), expires)));
+        let factory = platform_amf_client_for(
+            socket.clone(),
+            [7; 32],
+            "tenant-a".into(),
+            "arcum.terminal.v4".into(),
+            "arcum.official".into(),
+        );
+        let upstream = factory(resolver);
+        assert_eq!(
+            upstream(&[8; 32], "ship-a", "pilot-a", expires, "amf/call", params),
+            Ok(serde_json::json!({"payload":[7]}))
+        );
+        server.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn ordinary_factory_preserves_refusal_timeout_and_post_effect_session_loss() {

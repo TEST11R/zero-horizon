@@ -9,10 +9,10 @@ use arcum_control::{
 use arcum_domain::{
     inventory::InventoryResource,
     read_wire::{self, Receipt, ResultState, SignedDispatch, SignedReply},
-    terminal_wire::{receive_open, Codec, Direction, Frame},
+    terminal_wire::{Codec, Direction, Frame, receive_open},
     typed_read::ReadRequest,
 };
-use arcum_store::ship_authority::runtime_registry::{observation_bytes, HostObservation};
+use arcum_store::ship_authority::runtime_registry::{HostObservation, observation_bytes};
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::json;
 use std::{
@@ -146,7 +146,8 @@ fn serve_file_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<()> 
             (ResultState::Failed, Vec::new())
         }
     };
-    let receipt = Receipt::new(&request.dispatch, state, &output, now()).map_err(io::Error::other)?;
+    let receipt =
+        Receipt::new(&request.dispatch, state, &output, now()).map_err(io::Error::other)?;
     let receipt_sig = cfg.device.sign(&receipt.signing_bytes()).to_bytes();
     let outcome_sig = cfg.device.sign(&receipt.outcome_signing_bytes()).to_bytes();
     let reply = SignedReply {
@@ -167,59 +168,127 @@ fn execute_file(cfg: &HostConfig, request: &SignedDispatch) -> Result<Vec<u8>, S
             body["zh_op"] = json!("file.list");
             body["path"] = json!(path);
             body["max_entries"] = json!(max_entries);
-            ("terminal.file.list", "arcum.workload.fs", "list", "terminal.workload.fs")
+            (
+                "terminal.file.list",
+                "arcum.workload.fs",
+                "list",
+                "terminal.workload.fs",
+            )
         }
         ReadRequest::FileStat { path } => {
             body["zh_op"] = json!("file.stat");
             body["path"] = json!(path);
-            ("terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs")
+            (
+                "terminal.file.read",
+                "arcum.workload.fs",
+                "read",
+                "terminal.workload.fs",
+            )
         }
-        ReadRequest::FileRead { path, offset, length } => {
+        ReadRequest::FileRead {
+            path,
+            offset,
+            length,
+        } => {
             body["zh_op"] = json!("file.read");
             body["path"] = json!(path);
             body["offset"] = json!(offset);
             body["length"] = json!(length);
-            ("terminal.file.read", "arcum.workload.fs", "read", "terminal.workload.fs")
+            (
+                "terminal.file.read",
+                "arcum.workload.fs",
+                "read",
+                "terminal.workload.fs",
+            )
         }
         ReadRequest::FileCreate { path, .. } => {
             body["zh_op"] = json!("file.write");
             body["path"] = json!(path);
             body["payload_hex"] = json!(hex::encode(&request.payload));
-            ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs")
+            (
+                "terminal.file.write",
+                "arcum.workload.fs",
+                "write",
+                "terminal.workload.fs",
+            )
         }
-        ReadRequest::FileReplace { path, expected_digest, .. } => {
+        ReadRequest::FileReplace {
+            path,
+            expected_digest,
+            ..
+        } => {
             body["zh_op"] = json!("file.replace");
             body["path"] = json!(path);
             body["payload_hex"] = json!(hex::encode(&request.payload));
             body["expected_digest"] = json!(hex::encode(expected_digest));
-            ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs")
+            (
+                "terminal.file.write",
+                "arcum.workload.fs",
+                "write",
+                "terminal.workload.fs",
+            )
         }
         ReadRequest::DirectoryCreate { path } => {
             body["zh_op"] = json!("file.mkdir");
             body["path"] = json!(path);
-            ("terminal.file.mkdir", "arcum.workload.fs", "mkdir", "terminal.workload.fs")
+            (
+                "terminal.file.mkdir",
+                "arcum.workload.fs",
+                "mkdir",
+                "terminal.workload.fs",
+            )
         }
-        ReadRequest::FileRemove { path, expected_digest, .. } => {
+        ReadRequest::FileRemove {
+            path,
+            expected_digest,
+            ..
+        } => {
             body["zh_op"] = json!("file.delete");
             body["path"] = json!(path);
             body["expected_digest"] = json!(hex::encode(expected_digest));
-            ("terminal.file.delete", "arcum.workload.fs", "delete", "terminal.workload.fs")
+            (
+                "terminal.file.delete",
+                "arcum.workload.fs",
+                "delete",
+                "terminal.workload.fs",
+            )
         }
         ReadRequest::FileMove { from, to } => {
             body["zh_op"] = json!("file.move");
             body["from"] = json!(from);
             body["to"] = json!(to);
-            ("terminal.file.write", "arcum.workload.fs", "write", "terminal.workload.fs")
+            (
+                "terminal.file.write",
+                "arcum.workload.fs",
+                "write",
+                "terminal.workload.fs",
+            )
         }
         ReadRequest::HostFacts | ReadRequest::ServerMetrics => {
             body["zh_op"] = json!("system.status");
-            ("terminal.system.status", "arcum.workload.sys", "read", "terminal.workload.sys")
+            (
+                "terminal.system.status",
+                "arcum.workload.sys",
+                "read",
+                "terminal.workload.sys",
+            )
         }
         _ => return Err("unsupported file operation".into()),
     };
-    let result = invoke(cfg, action, capability, operation, module, &body.to_string())?;
+    let result = invoke(
+        cfg,
+        action,
+        capability,
+        operation,
+        module,
+        &body.to_string(),
+    )?;
     if result.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(result.get("error").and_then(|v| v.as_str()).unwrap_or("denied").into());
+        return Err(result
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("denied")
+            .into());
     }
     if let Some(hex_bytes) = result.get("bytes_hex").and_then(|v| v.as_str()) {
         return hex::decode(hex_bytes).map_err(|e| e.to_string());
@@ -246,9 +315,15 @@ pub fn signed_observation(
     cfg: &HostConfig,
     status: &serde_json::Value,
 ) -> Result<arcum_domain::server::Observation, String> {
-    let system = status.get("system").cloned().unwrap_or_else(|| status.clone());
+    let system = status
+        .get("system")
+        .cloned()
+        .unwrap_or_else(|| status.clone());
     let metrics = arcum_domain::server::ServerMetrics {
-        uptime_seconds: system.get("uptime_seconds").and_then(|v| v.as_u64()).unwrap_or(1),
+        uptime_seconds: system
+            .get("uptime_seconds")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1),
         logical_cpu_count: system
             .get("logical_cpu_count")
             .and_then(|v| v.as_u64())
@@ -267,7 +342,10 @@ pub fn signed_observation(
             .and_then(|v| v.as_u64())
             .unwrap_or(1)
             .max(1),
-        cpu_idle_ticks: system.get("cpu_idle_ticks").and_then(|v| v.as_u64()).unwrap_or(0),
+        cpu_idle_ticks: system
+            .get("cpu_idle_ticks")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
         load_milli: [
             system
                 .get("load_milli")
@@ -321,12 +399,21 @@ fn invoke(
     input: &str,
 ) -> Result<serde_json::Value, String> {
     let invocation = invoke_bound(cfg, action, capability, operation, module, input)?;
-    serde_json::from_str(&invocation.body).or_else(|_| Ok(json!({"ok": true, "raw": invocation.body})))
+    serde_json::from_str(&invocation.body)
+        .or_else(|_| Ok(json!({"ok": true, "raw": invocation.body})))
 }
 
-fn invoke_bound(cfg: &HostConfig, action: &str, capability: &str, operation: &str, module: &str, input: &str) -> Result<Invocation, String> {
-    let mut client = ZhipClient::connect(&cfg.socket, cfg.seed, &cfg.tenant, &cfg.app, &cfg.publisher)
-        .map_err(|e| e.to_string())?;
+fn invoke_bound(
+    cfg: &HostConfig,
+    action: &str,
+    capability: &str,
+    operation: &str,
+    module: &str,
+    input: &str,
+) -> Result<Invocation, String> {
+    let mut client =
+        ZhipClient::connect(&cfg.socket, cfg.seed, &cfg.tenant, &cfg.app, &cfg.publisher)
+            .map_err(|e| e.to_string())?;
     client
         .invoke(
             &cfg.tenant,
@@ -455,7 +542,11 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
     use sha2::{Digest, Sha256};
     let mut attempt = Sha256::new();
     attempt.update(b"zh-terminal-dispatch-v1");
-    attempt.update(open.dispatch.signing_bytes().map_err(|_| io::ErrorKind::InvalidData)?);
+    attempt.update(
+        open.dispatch
+            .signing_bytes()
+            .map_err(|_| io::ErrorKind::InvalidData)?,
+    );
     attempt.update(&open.lease_signature);
     attempt.update(&open.dispatch_signature);
     let body = json!({
@@ -477,7 +568,8 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
         eprintln!("terminal v4 pty invoke: {e}");
         io::Error::other(e)
     })?;
-    let result: serde_json::Value = serde_json::from_str(&invocation.body).map_err(io::Error::other)?;
+    let result: serde_json::Value =
+        serde_json::from_str(&invocation.body).map_err(io::Error::other)?;
     let socket = result
         .get("socket")
         .and_then(|v| v.as_str())
@@ -492,12 +584,29 @@ fn serve_terminal_worker(mut stream: UnixStream, cfg: HostConfig) -> io::Result<
     // Never infer the authority pin from the peer or the application seed.
     if let Some(pin) = cfg.runtime_authority_pin {
         let verified = (|| -> io::Result<bool> {
-            let mut client = ZhipClient::connect_readback(&cfg.socket, cfg.seed, &cfg.tenant, &cfg.app, &cfg.publisher)?;
+            let mut client = ZhipClient::connect_readback(
+                &cfg.socket,
+                cfg.seed,
+                &cfg.tenant,
+                &cfg.app,
+                &cfg.publisher,
+            )?;
             let app_key = SigningKey::from_bytes(&cfg.seed).verifying_key().to_bytes();
-            client.observe_owned_exit(&pin, &cfg.tenant, &cfg.app, &cfg.publisher, &app_key, &invocation)
-        })().unwrap_or(false);
+            client.observe_owned_exit(
+                &pin,
+                &cfg.tenant,
+                &cfg.app,
+                &cfg.publisher,
+                &app_key,
+                &invocation,
+            )
+        })()
+        .unwrap_or(false);
         if verified {
-            eprintln!("terminal v4 task {}: signed owned-process exit verified; descendants/lease closure unconfirmed", invocation.task_id);
+            eprintln!(
+                "terminal v4 task {}: signed owned-process exit verified; descendants/lease closure unconfirmed",
+                invocation.task_id
+            );
         }
     }
     result
@@ -654,8 +763,10 @@ mod relay_tests {
                 idle: true,
                 ..Link::default()
             };
-            let mut worker = Link::default();
-            worker.input = io::Cursor::new(response.clone());
+            let mut worker = Link {
+                input: io::Cursor::new(response.clone()),
+                ..Link::default()
+            };
             let nonce = [7; 16];
             Codec::new(Direction::ToConnector, nonce)
                 .unwrap()

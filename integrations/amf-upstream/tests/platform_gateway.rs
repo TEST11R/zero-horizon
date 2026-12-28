@@ -1084,6 +1084,28 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     } else {
         None
     };
+    let native_auth = std::env::var("AMF_PLATFORM_NATIVE_AUTH").ok().as_deref() == Some("1");
+    #[cfg(not(feature = "native-auth"))]
+    assert!(!native_auth);
+    #[cfg(feature = "r2d2-provider")]
+    assert!(
+        !native_auth || !composed,
+        "isolated native CPU fixture does not spend metric wakes"
+    );
+    #[cfg(feature = "native-auth")]
+    let native = native_auth.then(|| native_auth_fixture::NativeFixture::new(&root));
+    #[allow(unused_mut)]
+    let mut session_identity: Arc<dyn Identity> = Arc::new(SessionAuthority);
+    #[allow(unused_mut)]
+    let mut session_pin = PIN;
+    #[allow(unused_mut)]
+    let mut session_expiry = now() + 120;
+    #[cfg(feature = "native-auth")]
+    if let Some(f) = &native {
+        session_identity = f.identity.clone();
+        session_pin = f.pin;
+        session_expiry = f.expires;
+    }
     let payload = json!({"prompt":"Once upon a time","max_tokens":8})
         .to_string()
         .into_bytes();
@@ -1180,8 +1202,8 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             }
             let binding = zero_horizon_r2d2_metric::SignedMetricBinding {
                 owner: current(),
-                session_pin: PIN,
-                identity: Arc::new(SessionAuthority),
+                session_pin,
+                identity: session_identity.clone(),
                 policy: Arc::new(Effect {
                     expected: current(),
                     manifests: vec![metric.clone()],
@@ -1229,7 +1251,7 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             port,
             zh_ids::TenantId::new(TENANT).unwrap(),
             ROUTER.into(),
-            Arc::new(SessionAuthority),
+            session_identity.clone(),
             publisher_trust,
             zero_horizon_amf_upstream::platform::LocalCpuBinding { host, manifest },
             Some(fallback_observer),
@@ -1313,8 +1335,15 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         assert!(!startup.is_finished() && Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(25));
     }
-    let session_expiry = now() + 120;
-    let status = gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry).unwrap();
+
+    let status = gateway_call(
+        &socket,
+        &session_pin,
+        "amf/status",
+        json!({}),
+        session_expiry,
+    )
+    .unwrap();
     #[cfg(feature = "r2d2-provider")]
     if let Some((bridge, grant_id, metric_payload)) = &metric_control {
         assert_eq!(status["services"].as_array().unwrap().len(), 2);
@@ -1323,11 +1352,17 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         let mut crossed = metric_req.clone();
         crossed["operation"] = json!("ai.infer");
         assert!(matches!(
-            gateway_call(&socket, &PIN, "amf/call", crossed, session_expiry),
+            gateway_call(&socket, &session_pin, "amf/call", crossed, session_expiry),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
-        let metric_result =
-            gateway_call(&socket, &PIN, "amf/call", metric_req, session_expiry).unwrap();
+        let metric_result = gateway_call(
+            &socket,
+            &session_pin,
+            "amf/call",
+            metric_req,
+            session_expiry,
+        )
+        .unwrap();
         let metric_bytes: Vec<u8> =
             serde_json::from_value(metric_result["payload"].clone()).unwrap();
         let answer: Value = serde_json::from_slice(&metric_bytes).unwrap();
@@ -1337,18 +1372,109 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         let revoked = json!({"service":zero_horizon_r2d2_metric::SERVICE,"operation":zero_horizon_r2d2_metric::OPERATION,
             "payload":metric_payload,"nonce":([87u8;16]),"revision":7,"digest":status["digest"],"expires":expires});
         assert!(matches!(
-            gateway_call(&socket, &PIN, "amf/call", revoked, session_expiry),
+            gateway_call(&socket, &session_pin, "amf/call", revoked, session_expiry),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
         assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 1);
         println!("COMPOSED-R2D2-PASS crossed-operation-and-revoked-grant-denied");
     }
     let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload,"nonce":scope.nonce,"revision":7,"digest":status["digest"],"expires":expires});
-    assert!(matches!(
-        gateway_call(&socket, &[36; 32], "amf/call", req.clone(), session_expiry),
-        Err(terminal_zhip::GatewayFailure::Denied)
-    ));
-    let result = gateway_call(&socket, &PIN, "amf/call", req.clone(), session_expiry).unwrap();
+    let asynchronous = std::env::var("AMF_PLATFORM_ASYNC").ok().as_deref() == Some("1");
+    let result = if asynchronous {
+        let poll = |session: &[u8; 32], request: Value| {
+            loop {
+                assert!(now() < expires, "owned inference poll deadline");
+                match gateway_call(
+                    &socket,
+                    session,
+                    "amf/result",
+                    request.clone(),
+                    session_expiry,
+                ) {
+                    Ok(r) if r["state"] == "pending" => {
+                        std::thread::sleep(Duration::from_millis(100))
+                    }
+                    Ok(r) => break r,
+                    // Only retrieve the same reserved result. Never retry an
+                    // ambiguous effect request.
+                    Err(terminal_zhip::GatewayFailure::Transport) => {
+                        std::thread::sleep(Duration::from_millis(100))
+                    }
+                    Err(e) => panic!("owned result refused: {e:?}"),
+                }
+            }
+        };
+        assert_eq!(
+            gateway_call(
+                &socket,
+                &[36; 32],
+                "amf/submit",
+                req.clone(),
+                session_expiry
+            )
+            .unwrap()["state"],
+            "pending"
+        );
+        assert_eq!(poll(&[36; 32], req.clone())["state"], "outcome_withheld");
+        let started = Instant::now();
+        assert_eq!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/submit",
+                req.clone(),
+                session_expiry
+            )
+            .unwrap()["state"],
+            "pending"
+        );
+        let submitted = started.elapsed();
+        assert!(
+            submitted < Duration::from_secs(3),
+            "submit blocked on effect: {submitted:?}"
+        );
+        // The exact wrong session cannot observe the valid owner's payload.
+        let refused = poll(&[36; 32], req.clone());
+        assert_eq!(refused["state"], "outcome_withheld");
+        assert!(refused.get("result").is_none());
+        let mut altered = req.clone();
+        altered["payload"] = json!(b"wrong prompt".to_vec());
+        assert!(matches!(
+            gateway_call(&socket, &session_pin, "amf/result", altered, session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        let complete = poll(&session_pin, req.clone());
+        assert_eq!(complete["state"], "complete");
+        assert!(matches!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/submit",
+                req.clone(),
+                session_expiry
+            ),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        println!(
+            "OWNED-ASYNC-SUBMIT-PASS submit={}ms result={}ms",
+            submitted.as_millis(),
+            started.elapsed().as_millis()
+        );
+        complete["result"].clone()
+    } else {
+        assert!(matches!(
+            gateway_call(&socket, &[36; 32], "amf/call", req.clone(), session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        gateway_call(
+            &socket,
+            &session_pin,
+            "amf/call",
+            req.clone(),
+            session_expiry,
+        )
+        .unwrap()
+    };
     let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
     let out: InferResult = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(out.metadata_digest, metadata);
@@ -1359,7 +1485,13 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     assert!(receipt.verify_host_managed());
     assert_eq!(receipt.attempt, 1);
     assert!(matches!(
-        gateway_call(&socket, &PIN, "amf/call", req, session_expiry),
+        gateway_call(
+            &socket,
+            &session_pin,
+            "amf/call",
+            req.clone(),
+            session_expiry
+        ),
         Err(terminal_zhip::GatewayFailure::Denied)
     ));
     // Read the existing runtime-owned verified durable snapshot independently
@@ -1391,6 +1523,17 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         assert!(record.get("session_pin").is_none() && record.get("payload").is_none());
     }
     println!("OWNED-AI-DURABLE-RESULT-PASS one-digest-one-withheld-no-replay");
+    #[cfg(feature = "native-auth")]
+    if let Some(f) = &native {
+        assert!(asynchronous, "native CPU qualification uses async");
+        f.revoke_policy();
+        assert!(matches!(
+            gateway_call(&socket, &session_pin, "amf/result", req, session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        println!("OWNED-ASYNC-NATIVE-AUTH-POLICY-REVOKED-PASS");
+    }
+
     println!(
         "PLATFORM-LOCAL-CPU-PASS bytes={} sampled={} receipt={} replay-denied",
         out.text.len(),

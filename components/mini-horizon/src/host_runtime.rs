@@ -234,6 +234,11 @@ pub struct HostRuntime {
     // Never serialized: a recovery snapshot cannot recreate a worker's
     // in-flight execution authority or claim a newly completed result.
     owned_amf_live: BTreeSet<(String, String, [u8; 32])>,
+    // Results stay only in memory; the recovered durable digest does not
+    // recreate a result or reopen an uncertain side effect.
+    owned_amf_results:
+        BTreeMap<(String, String, [u8; 32]), crate::platform_amf::OwnedGatewayResult>,
+    owned_result_check_active: bool,
     live: BTreeMap<u64, LiveTask>,
     mcp_disabled_apps: BTreeSet<(String, String)>,
     revision: u64,
@@ -281,6 +286,8 @@ impl HostRuntime {
             receipts: BTreeMap::new(),
             owned_amf: BTreeMap::new(),
             owned_amf_live: BTreeSet::new(),
+            owned_amf_results: BTreeMap::new(),
+            owned_result_check_active: false,
             live: BTreeMap::new(),
             mcp_disabled_apps: BTreeSet::new(),
             revision: 0,
@@ -1080,6 +1087,8 @@ impl HostRuntime {
         self.owned_amf.retain(|_, old| now < old.expires);
         self.owned_amf_live
             .retain(|key| self.owned_amf.contains_key(key));
+        self.owned_amf_results
+            .retain(|key, _| self.owned_amf.contains_key(key));
         if self.owned_amf.len() >= crate::platform_amf::MAX_OWNED_AMF
             || self
                 .owned_amf
@@ -1146,6 +1155,94 @@ impl HostRuntime {
             return Err(HostRuntimeError::Denied);
         }
         Ok(())
+    }
+
+    pub(crate) fn owned_amf_busy(&self) -> bool {
+        !self.owned_amf_live.is_empty() || self.owned_result_check_active
+    }
+
+    pub(crate) fn finish_async_owned_amf(
+        &mut self,
+        identity: &VerifiedApp,
+        key: [u8; 32],
+        ingress: [NonZeroU64; 4],
+        result: Option<crate::platform_amf::OwnedGatewayResult>,
+    ) -> Result<(), HostRuntimeError> {
+        let body = result
+            .as_ref()
+            .map(|r| serde_json::to_string(&r.value))
+            .transpose()
+            .map_err(|_| HostRuntimeError::Denied)?;
+        self.finish_owned_amf(identity, Some(key), ingress, body.as_deref())?;
+        if let Some(result) = result {
+            if self.owned_amf_results.len() < 32 {
+                self.owned_amf_results.insert(
+                    (
+                        identity.tenant.as_str().into(),
+                        identity.client.as_str().into(),
+                        key,
+                    ),
+                    result,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe_async_owned_amf(
+        &self,
+        identity: &VerifiedApp,
+        req: &crate::platform_amf::GatewayRequest,
+        now: u64,
+        ingress: [NonZeroU64; 4],
+    ) -> Result<crate::platform_amf::OwnedPoll, HostRuntimeError> {
+        use crate::platform_amf::{OwnedAmfState, OwnedPoll};
+        let owner = self.owner_scope(identity)?;
+        let exact = req
+            .owned_inference(owner, now, ingress, identity)
+            .map_err(|_| HostRuntimeError::Denied)?
+            .ok_or(HostRuntimeError::Denied)?;
+        let key = (exact.tenant, exact.app, exact.key);
+        let saved = self
+            .owned_amf
+            .get(&key)
+            .ok_or(HostRuntimeError::UnknownTask)?;
+        if saved.owner != owner
+            || saved.request_digest != exact.request_digest
+            || saved.ingress != ingress
+            || saved.expires != exact.expires
+            || saved.created > now
+            || now >= saved.expires
+        {
+            return Err(HostRuntimeError::Denied);
+        }
+        match &saved.state {
+            OwnedAmfState::Pending if self.owned_amf_live.contains(&key) => Ok(OwnedPoll::Pending),
+            OwnedAmfState::ResultDigest(digest) => {
+                let Some(result) = self.owned_amf_results.get(&key) else {
+                    return Ok(OwnedPoll::Withheld);
+                };
+                let body =
+                    serde_json::to_string(&result.value).map_err(|_| HostRuntimeError::Denied)?;
+                if Sha256::digest(body.as_bytes()).as_slice() != digest {
+                    return Err(HostRuntimeError::Denied);
+                }
+                Ok(OwnedPoll::Ready(result.clone()))
+            }
+            _ => Ok(OwnedPoll::Withheld),
+        }
+    }
+
+    pub(crate) fn start_owned_result_check(&mut self) -> bool {
+        if self.owned_amf_busy() {
+            return false;
+        }
+        self.owned_result_check_active = true;
+        true
+    }
+
+    pub(crate) fn end_owned_result_check(&mut self) {
+        self.owned_result_check_active = false;
     }
 
     #[allow(clippy::too_many_arguments)]

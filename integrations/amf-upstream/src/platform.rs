@@ -8,16 +8,72 @@ use mini_horizon_canonical_runtime::{
     gateway::{Destination, Identity, Node},
 };
 use mini_horizon_v2::amf_adapter::connector::ConnectorPublisherTrust;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use zh_platform::bootstrap::VerifiedApp;
 use zh_platform::contracts::TenantId;
-use zh_platform::platform_amf::{GatewayRequest, PlatformAmfGateway};
+use zh_platform::platform_amf::{
+    GatewayRequest, LiveIngress, OwnedCataloguePin, OwnedGatewayResult, PlatformAmfGateway,
+};
 
 /// First client binding. Canonical Principal's existing caller contract is
 /// Terminal-specific; do not expose it to another app or alias its grants.
 pub struct PlatformTerminalGateway {
     tenant: TenantId,
     hook: Upstream,
+    // A single existing node serializes current-session operations. A
+    // live app ingress fence is installed only for the duration of an owned
+    // request, and cleared before another request can enter the node.
+    serial: Mutex<()>,
+    owned_identity: Option<Arc<IngressIdentity>>,
+}
+
+struct IngressIdentity {
+    upstream: Arc<dyn Identity>,
+    live: Mutex<Option<LiveIngress>>,
+}
+impl IngressIdentity {
+    fn new(upstream: Arc<dyn Identity>) -> Arc<Self> {
+        Arc::new(Self {
+            upstream,
+            live: Mutex::new(None),
+        })
+    }
+    fn install(&self, check: LiveIngress) -> Option<IngressGuard<'_>> {
+        if !check() {
+            return None;
+        }
+        let mut state = self.live.lock().ok()?;
+        if state.is_some() {
+            return None;
+        }
+        *state = Some(check);
+        Some(IngressGuard(self))
+    }
+}
+struct IngressGuard<'a>(&'a IngressIdentity);
+impl Drop for IngressGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.live.lock() {
+            *state = None;
+        }
+    }
+}
+impl Identity for IngressIdentity {
+    fn resolve(
+        &self,
+        pin: &[u8; 32],
+        now: u64,
+    ) -> Option<mini_horizon_canonical_runtime::gateway::Principal> {
+        let check = self.live.lock().ok()?.clone();
+        if check.as_ref().is_some_and(|check| !check()) {
+            return None;
+        }
+        let principal = self.upstream.resolve(pin, now)?;
+        if check.as_ref().is_some_and(|check| !check()) {
+            return None;
+        }
+        Some(principal)
+    }
 }
 
 /// Trusted local model binding and its exact signed connector metadata.
@@ -57,6 +113,8 @@ impl PlatformTerminalGateway {
         observer: Option<DenialObserver>,
     ) -> Result<Self, CanonicalRuntimeError> {
         let custody = port.connector_catalogue(publisher_trust)?;
+        let guarded = IngressIdentity::new(identity);
+        let identity: Arc<dyn Identity> = guarded.clone();
         let local = Self::compose_cpu_local(&tenant, &router, identity.clone(), binding)?;
         let node = Node::new_signed(
             port,
@@ -69,6 +127,8 @@ impl PlatformTerminalGateway {
         Ok(Self {
             tenant,
             hook: bound_upstream_observed(node, Some(local), observer),
+            serial: Mutex::new(()),
+            owned_identity: Some(guarded),
         })
     }
 
@@ -115,13 +175,15 @@ impl PlatformTerminalGateway {
         router: String,
         owner_public_key: [u8; 32],
         cpu: LocalCpuBinding<'_>,
-        metric: zero_horizon_r2d2_metric::SignedMetricBinding,
+        mut metric: zero_horizon_r2d2_metric::SignedMetricBinding,
         observer: Option<DenialObserver>,
     ) -> Result<Self, CanonicalRuntimeError> {
         if metric.owner.tenant != tenant.as_str() || metric.owner.router != router {
             return Err(CanonicalRuntimeError::InvalidSnapshot);
         }
-        let identity = metric.identity.clone();
+        let guarded = IngressIdentity::new(metric.identity.clone());
+        let identity: Arc<dyn Identity> = guarded.clone();
+        metric.identity = identity.clone();
         let local = Self::compose_cpu_local(&tenant, &router, identity.clone(), cpu)?;
         let metric = zero_horizon_r2d2_metric::MetricDestination::bind_signed(metric)
             .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
@@ -142,6 +204,8 @@ impl PlatformTerminalGateway {
         Ok(Self {
             tenant,
             hook: bound_upstream_observed(node, Some(local), observer),
+            serial: Mutex::new(()),
+            owned_identity: Some(guarded),
         })
     }
 
@@ -203,6 +267,8 @@ impl PlatformTerminalGateway {
         Ok(Self {
             tenant,
             hook: bound_upstream_observed(node, None, observer),
+            serial: Mutex::new(()),
+            owned_identity: None,
         })
     }
 }
@@ -254,12 +320,10 @@ impl Destination for AiDestinations {
 
 impl PlatformAmfGateway for PlatformTerminalGateway {
     fn request(&self, app: &VerifiedApp, req: &GatewayRequest) -> Option<serde_json::Value> {
-        if app.tenant != self.tenant
-            || app.client.as_str() != "arcum.terminal.v4"
-            || app.publisher.as_str() != "arcum.official"
-        {
+        if !self.app_matches(app) {
             return None;
         }
+        let _serial = self.serial.lock().ok()?;
         // Node verifies the current principal, exact signed catalogue and
         // canonical Guard + destination authority. Terminal's app admission
         // never replaces the independent session or per-operation proof.
@@ -271,5 +335,75 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
             &req.method,
             req.params.clone(),
         )
+    }
+
+    fn request_owned(
+        &self,
+        app: &VerifiedApp,
+        req: &GatewayRequest,
+        live: LiveIngress,
+    ) -> Option<OwnedGatewayResult> {
+        if !self.app_matches(app) || req.method != "amf/call" {
+            return None;
+        }
+        let _serial = self.serial.lock().ok()?;
+        let guarded = self.owned_identity.as_ref()?;
+        let _guard = guarded.install(live.clone())?;
+        let v = (self.hook)(
+            &req.session_pin,
+            &req.ship,
+            &req.pilot,
+            req.expires,
+            "amf/owned-infer",
+            req.params.clone(),
+        )?;
+        if !live() {
+            return None;
+        }
+        let pin: OwnedCataloguePin = serde_json::from_value(v.get("owned_pin")?.clone()).ok()?;
+        let payload = v.get("payload")?.clone();
+        Some(OwnedGatewayResult {
+            value: serde_json::json!({"payload":payload}),
+            pin,
+        })
+    }
+
+    fn revalidate_owned_result(
+        &self,
+        app: &VerifiedApp,
+        req: &GatewayRequest,
+        pin: &OwnedCataloguePin,
+        live: LiveIngress,
+    ) -> bool {
+        if !self.app_matches(app) || req.method != "amf/call" {
+            return false;
+        }
+        let Ok(_serial) = self.serial.lock() else {
+            return false;
+        };
+        let Some(guarded) = self.owned_identity.as_ref() else {
+            return false;
+        };
+        let Some(_guard) = guarded.install(live.clone()) else {
+            return false;
+        };
+        (self.hook)(
+            &req.session_pin,
+            &req.ship,
+            &req.pilot,
+            req.expires,
+            "amf/owned-result-check",
+            serde_json::json!({"call":req.params,"pin":pin}),
+        )
+        .is_some()
+            && live()
+    }
+}
+
+impl PlatformTerminalGateway {
+    fn app_matches(&self, app: &VerifiedApp) -> bool {
+        app.tenant == self.tenant
+            && app.client.as_str() == "arcum.terminal.v4"
+            && app.publisher.as_str() == "arcum.official"
     }
 }

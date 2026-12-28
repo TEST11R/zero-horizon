@@ -49,7 +49,7 @@ impl GatewayRequest {
             "amf/status" => {
                 request.params.is_null() || request.params.as_object().is_some_and(|m| m.is_empty())
             }
-            "amf/call" => request.params.is_object(),
+            "amf/call" | "amf/submit" | "amf/result" => request.params.is_object(),
             _ => false,
         };
         valid.then_some(request)
@@ -163,8 +163,53 @@ impl GatewayRequest {
 /// independent destination authority before any effect. The app enrollment
 /// and gateway-admission grant are not operation authority.
 /// No reentrant call into the same HostRuntime mutex is permitted.
+/// A live ingress fence supplied only by the existing runtime-owned job.
+/// It must not hold the HostRuntime mutex when the backend invokes it.
+pub type LiveIngress = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnedCataloguePin {
+    pub tenant: String,
+    pub app_router: String,
+    pub generation: u64,
+    pub policy_revision: u64,
+    pub digest: String,
+    pub expires_at_unix: u64,
+}
+#[derive(Clone)]
+pub struct OwnedGatewayResult {
+    pub value: Value,
+    pub pin: OwnedCataloguePin,
+}
+
+pub(crate) enum OwnedPoll {
+    Pending,
+    Withheld,
+    Ready(OwnedGatewayResult),
+}
+
 pub trait PlatformAmfGateway: Send + Sync {
     fn request(&self, app: &VerifiedApp, request: &GatewayRequest) -> Option<Value>;
+    /// Defaults deny: a backend that has not composed the owned effect
+    /// fence cannot be used by asynchronous submission.
+    fn request_owned(
+        &self,
+        _: &VerifiedApp,
+        _: &GatewayRequest,
+        _: LiveIngress,
+    ) -> Option<OwnedGatewayResult> {
+        None
+    }
+    /// Fresh result readback, not effect admission or a replay.
+    fn revalidate_owned_result(
+        &self,
+        _: &VerifiedApp,
+        _: &GatewayRequest,
+        _: &OwnedCataloguePin,
+        _: LiveIngress,
+    ) -> bool {
+        false
+    }
 }
 
 /// Registries key actions by tenant and action ID. The deterministic scoped

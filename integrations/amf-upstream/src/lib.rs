@@ -220,8 +220,65 @@ fn bound_upstream_observed(
                     "digest":observed.pin.digest,"expires":observed.pin.expires_at_unix.min(expires),
                     "services":services,"guard":"required_per_call","anp_ready":false}))
             }
-            "amf/call" => {
+            // Internal owned result check is unreachable from the public
+            // GatewayRequest decoder. No effect or Guard consumption.
+            "amf/owned-result-check" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Pin {
+                    tenant: String,
+                    app_router: String,
+                    generation: u64,
+                    policy_revision: u64,
+                    digest: String,
+                    expires_at_unix: u64,
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Check {
+                    call: Request,
+                    pin: Pin,
+                }
+                let check: Check = serde_json::from_value(params).ok()?;
+                let req = check.call;
+                if local.is_none()
+                    || req.service != "ai.local-inference"
+                    || req.operation != "ai.infer"
+                    || req.expires > expires
+                    || InferRequest::decode(&req.payload).is_none()
+                    || check.pin.policy_revision != req.revision
+                    || check.pin.digest != req.digest
+                    || req.expires > check.pin.expires_at_unix
+                {
+                    return None;
+                }
+                let pin = mini_horizon_v2::amf_adapter::AmfCataloguePin {
+                    tenant: check.pin.tenant,
+                    app_router: check.pin.app_router,
+                    generation: check.pin.generation,
+                    policy_revision: check.pin.policy_revision,
+                    digest: check.pin.digest,
+                    expires_at_unix: check.pin.expires_at_unix,
+                };
+                // The worker never releases output to a caller. Perform the
+                // same canonical two-current-identity result-release check
+                // here, against its exact observed pin, once at disclosure.
+                report(
+                    node.revalidate_effect_result(&session, &pin, &req.service, req.expires),
+                    "owned-result-post",
+                    &observer,
+                )?;
+                Some(json!({"current":true}))
+            }
+            "amf/call" | "amf/owned-infer" => {
                 let req: Request = serde_json::from_value(params).ok()?;
+                if method == "amf/owned-infer"
+                    && (local.is_none()
+                        || req.service != "ai.local-inference"
+                        || req.operation != "ai.infer")
+                {
+                    return None;
+                }
                 if req.expires > expires {
                     return None;
                 }
@@ -317,27 +374,31 @@ fn bound_upstream_observed(
                     if output.caller != expected {
                         return None;
                     }
-                    // Re-resolve the same authenticated session after a slow effect.
-                    let current = report(
-                        node.revalidate_effect_result(
-                            &session,
-                            &used_pin,
-                            &req.service,
-                            req.expires,
-                        ),
-                        "post-effect",
-                        &observer,
-                    )?;
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()?
-                        .as_secs();
-                    if now >= req.expires
-                        || current.digest != req.digest
-                        || current.policy_revision != req.revision
-                        || current.generation != used_pin.generation
-                    {
-                        return None;
+                    // Synchronous disclosure checks current result authority
+                    // here. An owned worker withholds its private result until
+                    // the exact same check at actual poll disclosure.
+                    if method != "amf/owned-infer" {
+                        let current = report(
+                            node.revalidate_effect_result(
+                                &session,
+                                &used_pin,
+                                &req.service,
+                                req.expires,
+                            ),
+                            "post-effect",
+                            &observer,
+                        )?;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()?
+                            .as_secs();
+                        if now >= req.expires
+                            || current.digest != req.digest
+                            || current.policy_revision != req.revision
+                            || current.generation != used_pin.generation
+                        {
+                            return None;
+                        }
                     }
                 }
                 #[cfg(feature = "r2d2-provider")]
@@ -370,7 +431,15 @@ fn bound_upstream_observed(
                         &observer,
                     )?;
                 }
-                Some(json!({"payload":result}))
+                if method == "amf/owned-infer" {
+                    Some(json!({"payload":result,"owned_pin":{
+                        "tenant":used_pin.tenant,"app_router":used_pin.app_router,
+                        "generation":used_pin.generation,"policy_revision":used_pin.policy_revision,
+                        "digest":used_pin.digest,"expires_at_unix":used_pin.expires_at_unix
+                    }}))
+                } else {
+                    Some(json!({"payload":result}))
+                }
             }
             _ => None,
         }
