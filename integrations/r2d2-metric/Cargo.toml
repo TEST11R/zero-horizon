@@ -1,0 +1,26 @@
+[package]
+name = "zero-horizon-r2d2-metric"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace]
+
+[dependencies]
+r2d2-bridge = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e" }
+r2d2-core = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e" }
+amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4b79b000835cc84a01c6c8a5a068a22e679b6ccc" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4b79b000835cc84a01c6c8a5a068a22e679b6ccc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dev-dependencies]
+r2d2-fabric = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "4b79b000835cc84a01c6c8a5a068a22e679b6ccc" }
+amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
+amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "a71d5aa57d01c752aba6074050e9cb1c13415643" }
