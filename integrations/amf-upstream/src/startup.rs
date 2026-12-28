@@ -1,0 +1,251 @@
+//! Trusted Host OS startup composition of the existing Zero Horizon runtime.
+//! This is not a second issuer, listener, router, Guard or provider. The
+//! owner-provisioned private descriptor must already refer to an enrolled
+//! canonical SSDB table and independently trusted publisher authority.
+use crate::platform::PlatformTerminalGateway;
+use mini_horizon_canonical_runtime::{
+    SsdbCanonicalAmfPort, auth_login::LoginConfig, gateway::ConnectorCatalogue,
+};
+use serde::Deserialize;
+use std::{
+    fs::{self, File, Metadata},
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use zh_platform::{auth::hex_decode, contracts::TenantId, platform_amf::PlatformAmfGateway};
+
+const MAX_CONFIG: usize = 16 * 1024;
+const MAX_ANCHOR: usize = 32 * 1024;
+const MAX_CONNECTION: u64 = 64 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    tenant: String,
+    router: String,
+    policy_revision: u64,
+    table: String,
+    connection_file: PathBuf,
+    publisher_owner_public_key: String,
+    auth: AuthConfig,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthConfig {
+    issuer: String,
+    client_id: String,
+    redirect: String,
+    audience: String,
+    trust_anchor_der_file: PathBuf,
+}
+
+fn same_file(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
+        && a.uid() == b.uid()
+        && a.mode() == b.mode()
+        && a.nlink() == b.nlink()
+}
+
+struct PrivateFile {
+    file: File,
+    path: PathBuf,
+    initial: Metadata,
+}
+impl PrivateFile {
+    fn open(path: &Path, max: u64) -> Result<Self, &'static str> {
+        let uid = rustix::process::geteuid().as_raw();
+        if !path.is_absolute() || fs::canonicalize(path).ok().as_deref() != Some(path) {
+            return Err("trusted provisioning path denied");
+        }
+        let parent = path.parent().ok_or("trusted provisioning path denied")?;
+        let scope = fs::symlink_metadata(parent)
+            .map_err(|_| "trusted provisioning directory unavailable")?;
+        if !scope.is_dir() || scope.uid() != uid || scope.mode() & 0o7777 != 0o700 {
+            return Err("trusted provisioning requires an owner-private directory");
+        }
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|_| "trusted provisioning file unavailable")?;
+        let file = File::from(fd);
+        let initial = file
+            .metadata()
+            .map_err(|_| "trusted provisioning metadata unavailable")?;
+        if !initial.is_file()
+            || initial.uid() != uid
+            || initial.mode() & 0o7777 != 0o600
+            || initial.nlink() != 1
+            || initial.len() == 0
+            || initial.len() > max
+        {
+            return Err("trusted provisioning file identity or size denied");
+        }
+        let held = Self {
+            file,
+            path: path.to_owned(),
+            initial,
+        };
+        if !held.unchanged() {
+            return Err("trusted provisioning file changed");
+        }
+        Ok(held)
+    }
+    fn unchanged(&self) -> bool {
+        self.file
+            .metadata()
+            .ok()
+            .zip(fs::symlink_metadata(&self.path).ok())
+            .is_some_and(|(held, named)| {
+                same_file(&self.initial, &held) && same_file(&held, &named)
+            })
+    }
+    fn read(mut self, max: usize) -> Result<Vec<u8>, &'static str> {
+        let mut raw = Vec::new();
+        (&mut self.file)
+            .take(max as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| "trusted provisioning read failed")?;
+        if raw.len() > max || raw.len() as u64 != self.initial.len() || !self.unchanged() {
+            return Err("trusted provisioning file changed or oversized");
+        }
+        Ok(raw)
+    }
+}
+
+/// Build the existing platform-owned gateway before opening the runtime
+/// socket. A failed preflight never falls back to a second authority.
+pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'static str> {
+    let raw = PrivateFile::open(config_file, MAX_CONFIG as u64)?.read(MAX_CONFIG)?;
+    let config: Config =
+        serde_json::from_slice(&raw).map_err(|_| "invalid trusted platform configuration")?;
+    let tenant = TenantId::new(&config.tenant).map_err(|_| "invalid trusted tenant")?;
+    amf_contracts::Identifier::parse(&config.router).map_err(|_| "invalid trusted router")?;
+    if config.policy_revision == 0
+        || config.table.is_empty()
+        || config.table.len() > 64
+        || !config
+            .table
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    {
+        return Err("invalid trusted catalogue configuration");
+    }
+    let owner: [u8; 32] = hex_decode(&config.publisher_owner_public_key)
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or("invalid publisher owner public key")?;
+    if owner == [0; 32] {
+        return Err("invalid publisher owner public key");
+    }
+    let descriptor = PrivateFile::open(&config.connection_file, MAX_CONNECTION)?;
+    let anchor = PrivateFile::open(&config.auth.trust_anchor_der_file, MAX_ANCHOR as u64)?
+        .read(MAX_ANCHOR)?;
+    let port = Arc::new(
+        SsdbCanonicalAmfPort::open(&config.connection_file, &config.table)
+            .map_err(|_| "canonical AMF storage unavailable")?,
+    );
+    if !descriptor.unchanged() {
+        return Err("canonical AMF descriptor changed");
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock unavailable")?
+        .as_secs();
+    let expiry = now.checked_add(60).ok_or("clock unavailable")?;
+    // Current native catalogue availability is a preflight, not a signed
+    // session observation or authorization. Every real discovery and effect
+    // still requires the independently signed current catalogue and Guard.
+    let mut snapshot = port
+        .load_catalogue_snapshot(&config.tenant, &config.router, 1, now, expiry)
+        .map_err(|_| "canonical AMF catalogue unavailable")?;
+    if snapshot.policy_revision != config.policy_revision {
+        return Err("canonical AMF policy revision differs from trusted provisioning");
+    }
+    // Match Node::refresh and Node::verify_connectors: current canonical
+    // metadata, exact signed manifest, independent current publisher record.
+    // This still is not a signed-in session or an invocation grant.
+    snapshot.generation = snapshot.policy_revision;
+    let mut adapter = port.build_adapter(60);
+    adapter
+        .publish_catalogue(snapshot, now)
+        .map_err(|_| "canonical AMF catalogue rejected")?;
+    let trust = port
+        .publisher_trust(owner)
+        .map_err(|_| "publisher authority unavailable")?;
+    let custody = port
+        .connector_catalogue(trust)
+        .map_err(|_| "connector custody unavailable")?;
+    for service in adapter
+        .discover(&config.tenant, &config.router, now)
+        .map_err(|_| "canonical AMF catalogue rejected")?
+    {
+        let signed = custody
+            .current(&config.tenant, &config.router, &service.service_id)
+            .ok_or("signed connector unavailable")?;
+        adapter
+            .verify_connector_metadata(&signed, custody.as_ref(), now)
+            .map_err(|_| "current connector signature or publisher authority refused")?;
+    }
+    let login = LoginConfig {
+        issuer: config.auth.issuer,
+        client_id: config.auth.client_id,
+        redirect: config.auth.redirect,
+        audience: config.auth.audience,
+        tenant: config.tenant,
+        router: config.router.clone(),
+    };
+    let gateway = PlatformTerminalGateway::with_external_login(
+        port,
+        tenant,
+        config.router,
+        login,
+        &anchor,
+        owner,
+        None,
+    )
+    .map_err(|_| "trusted platform AMF composition refused")?;
+    Ok(Arc::new(gateway))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn only_owner_private_regular_provisioning_files() {
+        let root =
+            std::env::temp_dir().join(format!("zh-provision-fixture-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = root.join("config");
+        fs::write(&file, b"synthetic").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            PrivateFile::open(&file, 16).unwrap().read(16).unwrap(),
+            b"synthetic"
+        );
+        assert!(PrivateFile::open(&file, 3).is_err());
+        let link = root.join("link");
+        symlink(&file, &link).unwrap();
+        assert!(PrivateFile::open(&link, 16).is_err());
+        fs::remove_file(link).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(PrivateFile::open(&file, 16).is_err());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}

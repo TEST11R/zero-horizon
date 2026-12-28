@@ -42,6 +42,13 @@ case "${AMF_PLATFORM_NATIVE_AUTH:-0}" in
     1) features=platform-gateway,native-auth ;;
     *) echo "invalid native Auth selector" >&2; exit 2 ;;
 esac
+case "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" in
+    0) ;;
+    1) [ "${AMF_PLATFORM_OWNER_TRUST:-0}" = 1 ] && [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 0 ] && [ "${AMF_PLATFORM_R2D2:-0}" = 0 ] || exit 2
+       [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] || exit 2
+       features="$features,external-auth" ;;
+    *) echo "invalid external startup selector" >&2; exit 2 ;;
+esac
 case "${AMF_PLATFORM_R2D2:-0}" in
     0) ;;
     1) [ "${AMF_PLATFORM_OWNER_TRUST:-0}" = 1 ] || exit 2

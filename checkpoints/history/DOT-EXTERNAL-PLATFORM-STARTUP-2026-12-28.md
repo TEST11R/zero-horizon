@@ -1,0 +1,17 @@
+# Trusted external Auth platform startup — 2026-12-28
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+Baseline Zero Horizon 9d614dfb43b7f0e9c3a5b374348601ddd302b6be and canonical Mini Horizon V2 140fbd7fcff97527e0683e8736756ac602e7bc1b. Actual existing runtime startup via mini-horizon-runtime-amf optional binary, with owner-private trusted configuration, exact native SSDB connection descriptor, explicitly pinned HTTPS trust anchor and independently authorized signed publisher records. Canonical catalogue preflight verifies all current signed connector metadata; stale expected revision, wrong publisher owner and unsafe files fail closed. No additional routing or identity authority. Same ZHIP listener and owner-only local login begin/finish/logout, browser binding includes current endpoint enable generation; actual external request outside runtime mutex; if late generation changed, revoke custody and withhold pin. Logout remains available while disabled. Terminal distinct peer cannot call owner ops. Host OS label only. Catalogue-only startup, independent destination missing => no effects.
+
+ERA disposable ARM64 actual evidence:
+- Core 238 passed / 2 ignored, strict Clippy and optimized release; owner generation/mutex/late-revoke test and distinct peer scope test. Integrated external/R2D2 8 passed / 4 explicitly ignored, strict. Job_aef99468e04e.
+- Real compiled mini-horizon-runtime-amf process, canonical native SSDB and signed three-family catalogue, actual owner ZHIP login/logout against synthetic canonical HTTPS fixture with independently verified X25519MLKEM768; exact owner config and wrong revision/owner negative preflights, no independent destination with a current Guard grant refused, native endpoint off/on and revoked session refused. Final real test 23.72s, marker EXTERNAL-CANONICAL-STARTUP-IPC-PASS, job_aef99468e04e.
+- Existing combined actual pinned CPU and R2D2 fixture regression passed 41.54s, CPU 8 actual tokens 27 bytes and HostManaged receipt, async submit14ms/result12.152s. Same job. This existing isolated fixture used separate test effect authorization, not the catalogue-only configured startup.
+- Existing actual native canonical Arcum Auth persistent rack CPU regression job_21e0ad9a312c passed, submit14ms/result15.350s, 8 tokens 27 bytes/no replay, live policy revocation refused; combined optional strict no-deps and optimized fixture tests.
+- Exact V2 pin also moved in independently built ANP draft and R2D2 metric adapters, release tests/strict pass job_ffe94dcc7703 (R2D2 native-only fixture ignored here; actual combined provider test above). ANP_READY remains false. Old historical host/http-lab experiments are not the product startup.
+- Failure-first test-only unused import fixed; final tests pass. No deployed service or public port change.
+
+Remaining: provision and verify a real installed canonical Auth HTTPS issuer; trusted actual browser callback/app session binding; canonical independent destination grant and live local CPU/R2D2 configuration; qualified ANP data plane, actual Zero OS, signed release and rollback. Do not infer effect grants from catalogue, login, startup or app enrollment.
+
+Built optimized runtime executable SHA-256: external-only Rust 1.89 d2b7021a8a08aadc02a5f2cd1539be9abdbfdbbefdbff0117fd10cc72e7f5cfe; combined native/external Rust 1.95 e874760e7bd72fc6d560832d35686f54a907d624105989bd09d5c57ad3c4e433.

@@ -268,7 +268,92 @@ pub(crate) enum OwnedPoll {
     Ready(OwnedGatewayResult),
 }
 
+/// Owner-controlled browser login on the existing platform listener. These
+/// values contain no issuer credentials; only the local runtime owner may
+/// supply a trusted browser/Ship/Pilot binding.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerLoginBegin {
+    pub browser: [u8; 32],
+    pub expected_revision: u64,
+    pub ship: String,
+    pub pilot: String,
+    pub expires: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerLoginFinish {
+    pub browser: [u8; 32],
+    pub expected_revision: u64,
+    pub state: String,
+    pub code: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerLoginLogout {
+    pub browser: [u8; 32],
+    pub expected_revision: u64,
+    pub pin: [u8; 32],
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLoginStart {
+    pub issuer: String,
+    pub client_id: String,
+    pub redirect: String,
+    pub audience: String,
+    pub state: String,
+    pub nonce: String,
+    pub challenge: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLoginSession {
+    pub pin: [u8; 32],
+    pub ship: String,
+    pub pilot: String,
+    pub expires: u64,
+}
+
+/// Bind the browser to this exact endpoint enable generation. Old pending
+/// state cannot be consumed after an endpoint disable/re-enable transition.
+pub(crate) fn login_browser(browser: &[u8; 32], revision: u64) -> Option<[u8; 32]> {
+    if browser == &[0; 32] || revision == 0 {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"zh-amf-owner-login-v1");
+    h.update(browser);
+    h.update(revision.to_be_bytes());
+    Some(h.finalize().into())
+}
+
 pub trait PlatformAmfGateway: Send + Sync {
+    /// Optional trusted platform login custody. No application dispatch op
+    /// may call these defaults. Actual network calls run outside HostRuntime.
+    fn owner_login_begin(
+        &self,
+        _browser: [u8; 32],
+        _ship: &str,
+        _pilot: &str,
+        _expires: u64,
+        _now: u64,
+    ) -> Option<OwnerLoginStart> {
+        None
+    }
+    fn owner_login_finish(
+        &self,
+        _browser: [u8; 32],
+        _state: &str,
+        _code: &str,
+        _now: u64,
+    ) -> Option<OwnerLoginSession> {
+        None
+    }
+    fn owner_login_logout(&self, _browser: [u8; 32], _pin: &[u8; 32]) -> bool {
+        false
+    }
+
     /// Non-authoritative infrastructure diagnostics for runtime owner only.
     /// Must never block on the runtime mutex or expose session credentials.
     fn owner_diagnostics(&self) -> Option<Value> {

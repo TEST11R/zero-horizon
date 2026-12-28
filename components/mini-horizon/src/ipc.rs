@@ -419,6 +419,124 @@ fn owner_amf_status(
     result
 }
 
+/// The authenticated Unix runtime-owner peer is checked before dispatch.
+/// Never hold the HostRuntime mutex across external Auth network calls.
+fn dispatch_owner_login(
+    shared: &Arc<Mutex<HostRuntime>>,
+    request: &IpcRequest,
+    gateway: Option<&Arc<dyn PlatformAmfGateway>>,
+) -> IpcResponse {
+    let Some(gateway) = gateway else {
+        return err("platform login unavailable");
+    };
+    if request.input.len() > 8192 {
+        return err("invalid platform login request");
+    }
+    let current = |revision: u64| {
+        shared
+            .lock()
+            .ok()
+            .and_then(|runtime| {
+                runtime
+                    .platform_control_fence(platform_amf::ControlTarget::Endpoint)
+                    .ok()
+            })
+            .is_some_and(|fence| fence[0] == revision)
+    };
+    if request.op == "local_amf_login_logout" {
+        let Ok(input) = serde_json::from_str::<platform_amf::OwnerLoginLogout>(&request.input)
+        else {
+            return err("invalid platform logout");
+        };
+        let Some(browser) = platform_amf::login_browser(&input.browser, input.expected_revision)
+        else {
+            return err("invalid platform logout");
+        };
+        // Revocation of a previously admitted binding remains available
+        // while the endpoint is disabled; local custody is removed first.
+        if gateway.owner_login_logout(browser, &input.pin) {
+            return local_ok(r#"{"status":"revoked"}"#.into());
+        }
+        return err("platform logout unconfirmed");
+    }
+    let Some(now) = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+    else {
+        return err("platform clock unavailable");
+    };
+    match request.op.as_str() {
+        "local_amf_login_begin" => {
+            let Ok(input) = serde_json::from_str::<platform_amf::OwnerLoginBegin>(&request.input)
+            else {
+                return err("invalid platform login");
+            };
+            let Some(browser) =
+                platform_amf::login_browser(&input.browser, input.expected_revision)
+            else {
+                return err("invalid platform login");
+            };
+            let valid_id = |s: &str| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            };
+            if !current(input.expected_revision)
+                || !valid_id(&input.ship)
+                || !valid_id(&input.pilot)
+                || input.expires <= now
+                || input.expires > now.saturating_add(14_400)
+            {
+                return err("platform login denied");
+            }
+            let Some(start) =
+                gateway.owner_login_begin(browser, &input.ship, &input.pilot, input.expires, now)
+            else {
+                return err("platform login denied");
+            };
+            if !current(input.expected_revision) {
+                return err("platform login changed");
+            }
+            match serde_json::to_string(&start) {
+                Ok(body) => local_ok(body),
+                Err(_) => err("encode failed"),
+            }
+        }
+        "local_amf_login_finish" => {
+            let Ok(input) = serde_json::from_str::<platform_amf::OwnerLoginFinish>(&request.input)
+            else {
+                return err("invalid platform login");
+            };
+            let Some(browser) =
+                platform_amf::login_browser(&input.browser, input.expected_revision)
+            else {
+                return err("invalid platform login");
+            };
+            if !current(input.expected_revision) {
+                return err("platform login denied");
+            }
+            let Some(session) = gateway.owner_login_finish(browser, &input.state, &input.code, now)
+            else {
+                return err("platform login denied");
+            };
+            if !current(input.expected_revision) {
+                let _ = gateway.owner_login_logout(browser, &session.pin);
+                return err("platform login changed");
+            }
+            match serde_json::to_string(&session) {
+                Ok(body) => local_ok(body),
+                Err(_) => {
+                    let _ = gateway.owner_login_logout(browser, &session.pin);
+                    err("encode failed")
+                }
+            }
+        }
+        _ => err("platform login unavailable"),
+    }
+}
+
 /// Runtime-owner-only control plane for local identity and signed pairing.
 /// TerminalPeer is rejected by PeerRole::permits before this function.
 fn dispatch_local_management(
@@ -509,6 +627,12 @@ fn dispatch(
     request: IpcRequest,
     gateway: Option<&Arc<dyn PlatformAmfGateway>>,
 ) -> IpcResponse {
+    if matches!(
+        request.op.as_str(),
+        "local_amf_login_begin" | "local_amf_login_finish" | "local_amf_login_logout"
+    ) {
+        return dispatch_owner_login(shared, &request, gateway);
+    }
     if request.op.starts_with("local_") {
         return dispatch_local_management(shared, &request, gateway);
     }
@@ -1245,6 +1369,9 @@ mod local_management_peer_tests {
             "local_pair_status",
             "local_amf_status",
             "local_amf_toggle",
+            "local_amf_login_begin",
+            "local_amf_login_finish",
+            "local_amf_login_logout",
             "local_pair_issue",
             "local_pair_apply",
             "local_pair_unpair",
@@ -1259,5 +1386,164 @@ mod local_management_peer_tests {
             assert!(!PeerRole::Terminal(&peer).permits(&request));
             assert!(PeerRole::RuntimeOwner.permits(&request));
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_login_fence_tests {
+    use super::*;
+    use crate::{
+        ipc_client::empty_request,
+        platform_amf::{
+            BoundAiProviders, ControlChange, ControlTarget, OwnerLoginSession, OwnerLoginStart,
+        },
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LoginFixture {
+        shared: Arc<Mutex<HostRuntime>>,
+        browser: Mutex<Option<[u8; 32]>>,
+        finish: AtomicUsize,
+        logout: AtomicUsize,
+    }
+    impl PlatformAmfGateway for LoginFixture {
+        fn request(
+            &self,
+            _: &VerifiedApp,
+            _: &platform_amf::GatewayRequest,
+        ) -> Option<serde_json::Value> {
+            None
+        }
+        fn owner_login_begin(
+            &self,
+            browser: [u8; 32],
+            _: &str,
+            _: &str,
+            _: u64,
+            _: u64,
+        ) -> Option<OwnerLoginStart> {
+            assert!(
+                self.shared.try_lock().is_ok(),
+                "owner begin must not hold runtime mutex"
+            );
+            *self.browser.lock().unwrap() = Some(browser);
+            Some(OwnerLoginStart {
+                issuer: "https://auth.lab.invalid".into(),
+                client_id: "synthetic".into(),
+                redirect: "https://app.lab.invalid/callback".into(),
+                audience: "https://app.lab.invalid/api".into(),
+                state: "synthetic".into(),
+                nonce: "synthetic".into(),
+                challenge: "synthetic".into(),
+            })
+        }
+        fn owner_login_finish(
+            &self,
+            browser: [u8; 32],
+            _: &str,
+            _: &str,
+            now: u64,
+        ) -> Option<OwnerLoginSession> {
+            assert_eq!(*self.browser.lock().unwrap(), Some(browser));
+            self.finish.fetch_add(1, Ordering::SeqCst);
+            // Simulate actual authority changing during the network callback.
+            let mut rt = self
+                .shared
+                .try_lock()
+                .expect("runtime mutex must be released for Auth");
+            rt.change_amf_control(ControlChange {
+                target: ControlTarget::Endpoint,
+                enabled: false,
+                expected_revision: 1,
+            })
+            .unwrap();
+            rt.change_amf_control(ControlChange {
+                target: ControlTarget::Endpoint,
+                enabled: true,
+                expected_revision: 2,
+            })
+            .unwrap();
+            Some(OwnerLoginSession {
+                pin: [9; 32],
+                ship: "ship".into(),
+                pilot: "pilot".into(),
+                expires: now + 60,
+            })
+        }
+        fn owner_login_logout(&self, _: [u8; 32], pin: &[u8; 32]) -> bool {
+            assert!(
+                self.shared.try_lock().is_ok(),
+                "logout must not hold runtime mutex"
+            );
+            assert_eq!(*pin, [9; 32]);
+            self.logout.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn request(op: &str, input: serde_json::Value) -> IpcRequest {
+        let mut r = empty_request(op);
+        r.input = input.to_string();
+        r
+    }
+
+    #[test]
+    fn owner_login_generation_is_fenced_and_late_result_revoked() {
+        let dir = std::env::temp_dir().join(format!(
+            "zh-owner-login-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let worker = std::env::current_exe().unwrap();
+        let mut rt = HostRuntime::create(
+            &dir,
+            &worker,
+            [11; 32],
+            zero_workload::OperatingMode::HostOs,
+        )
+        .unwrap();
+        rt.bind_amf_controls(true, BoundAiProviders::default());
+        let shared = Arc::new(Mutex::new(rt));
+        let concrete = Arc::new(LoginFixture {
+            shared: shared.clone(),
+            browser: Mutex::new(None),
+            finish: AtomicUsize::new(0),
+            logout: AtomicUsize::new(0),
+        });
+        let gateway: Arc<dyn PlatformAmfGateway> = concrete.clone();
+        let browser = [12; 32];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let begin = request(
+            "local_amf_login_begin",
+            serde_json::json!({"browser":browser,"expected_revision":1,"ship":"ship","pilot":"pilot","expires":now+120}),
+        );
+        assert!(dispatch_owner_login(&shared, &begin, Some(&gateway)).ok);
+        let old = *concrete.browser.lock().unwrap();
+        let finish = request(
+            "local_amf_login_finish",
+            serde_json::json!({"browser":browser,"expected_revision":1,"state":"s","code":"synthetic"}),
+        );
+        let denied = dispatch_owner_login(&shared, &finish, Some(&gateway));
+        assert!(!denied.ok && denied.body.is_empty());
+        assert_eq!(concrete.finish.load(Ordering::SeqCst), 1);
+        assert_eq!(concrete.logout.load(Ordering::SeqCst), 1);
+        assert!(!dispatch_owner_login(&shared, &finish, Some(&gateway)).ok);
+        assert_eq!(concrete.finish.load(Ordering::SeqCst), 1);
+        let new_begin = request(
+            "local_amf_login_begin",
+            serde_json::json!({"browser":browser,"expected_revision":3,"ship":"ship","pilot":"pilot","expires":now+120}),
+        );
+        assert!(dispatch_owner_login(&shared, &new_begin, Some(&gateway)).ok);
+        assert_ne!(old, *concrete.browser.lock().unwrap());
+        drop(gateway);
+        drop(concrete);
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

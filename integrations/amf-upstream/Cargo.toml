@@ -9,11 +9,13 @@ publish = false
 
 [features]
 platform-gateway = ["dep:zh-platform"]
+external-auth = ["platform-gateway", "mini-horizon-canonical-runtime/external-auth", "dep:rustix"]
 native-auth = ["platform-gateway", "mini-horizon-canonical-runtime/native-auth", "dep:arcum-core", "dep:zeroize"]
 native-auth-rack = ["native-auth", "dep:arcum-store"]
 r2d2-provider = ["platform-gateway", "dep:zero-horizon-r2d2-metric", "dep:r2d2-bridge", "dep:r2d2-core", "dep:r2d2-fabric"]
 
 [dependencies]
+rustix = { version = "=1.1.6", features = ["fs", "process"], optional = true }
 zero-horizon-r2d2-metric = { path = "../r2d2-metric", optional = true }
 r2d2-bridge = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e", optional = true }
 r2d2-core = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e", optional = true }
@@ -24,8 +26,8 @@ arcum-store = { git = "https://github.com/TEST11R/arcum-auth", rev = "3e6a50db93
 zh-platform = { package = "mini-horizon-v2", path = "../../components/mini-horizon", optional = true }
 zero-workload = { path = "../../components/zero-workload" }
 amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
-mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "deb342f5531a269711529ed3594038c4044bc3e1" }
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "deb342f5531a269711529ed3594038c4044bc3e1" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "140fbd7fcff97527e0683e8736756ac602e7bc1b" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "140fbd7fcff97527e0683e8736756ac602e7bc1b" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -33,10 +35,18 @@ serde_json = "1"
 unsafe_code = "forbid"
 
 [dev-dependencies]
+base64 = "=0.22.1"
+rcgen = "=0.13.2"
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 libssdb = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4", features = ["client"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false }
 hex = "=0.4.3"
 sha2 = "=0.10.9"
-mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "deb342f5531a269711529ed3594038c4044bc3e1" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "140fbd7fcff97527e0683e8736756ac602e7bc1b" }
 amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
 amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
+
+[[bin]]
+name = "mini-horizon-runtime-amf"
+path = "src/bin/mini_horizon_runtime_amf.rs"
+required-features = ["external-auth"]

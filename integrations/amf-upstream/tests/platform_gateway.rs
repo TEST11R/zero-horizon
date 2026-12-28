@@ -55,6 +55,9 @@ mod terminal_zhip;
 #[cfg(feature = "native-auth")]
 #[path = "support/native_auth_fixture.rs"]
 mod native_auth_fixture;
+#[cfg(feature = "external-auth")]
+#[path = "support/external_startup_fixture.rs"]
+mod external_startup_fixture;
 
 const TENANT: &str = "tenant-a";
 const ROUTER: &str = "router-a";
@@ -350,6 +353,12 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
                 .compare_put(&publisher_record_key(m).unwrap(), None, &record)
                 .unwrap();
         }
+    }
+    #[cfg(feature = "external-auth")]
+    if std::env::var("AMF_PLATFORM_EXTERNAL_STARTUP").ok().as_deref() == Some("1") {
+        assert!(owner_mode && !r2d2_mode);
+        external_startup_fixture::run(&root,&connection,&worker,owner.verifying_key().to_bytes());
+        return;
     }
     let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
     // Native Auth is an explicitly selected test fixture, not a production

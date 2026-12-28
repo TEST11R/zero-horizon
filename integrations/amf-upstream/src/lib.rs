@@ -2,6 +2,8 @@
 //! No private Git dependencies enter the default Terminal build.
 use mini_horizon_canonical_runtime::gateway::{ClientCall, Denial, Node, Session};
 pub mod local;
+#[cfg(feature = "external-auth")]
+pub mod startup;
 #[cfg(feature = "platform-gateway")]
 pub mod platform;
 use serde::Deserialize;

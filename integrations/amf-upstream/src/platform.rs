@@ -29,6 +29,14 @@ pub struct PlatformTerminalGateway {
     bound_ai: BoundAiProviders,
     catalogue_readback: CatalogueReadback,
     local_readback: Option<Arc<crate::local::Local>>,
+    #[cfg(feature = "external-auth")]
+    external_login: Option<ExternalPlatformLogin>,
+}
+
+#[cfg(feature = "external-auth")]
+struct ExternalPlatformLogin {
+    custody: Arc<mini_horizon_canonical_runtime::auth_login::LoginCustody>,
+    config: mini_horizon_canonical_runtime::auth_login::LoginConfig,
 }
 
 struct IngressIdentity {
@@ -103,6 +111,45 @@ impl PlatformTerminalGateway {
         Self::new(port, tenant, router, identity, trust, destination, observer)
     }
 
+    /// Normal externally authenticated catalogue composition. The exact
+    /// issuer, root, publisher owner and native SSDB descriptor are supplied
+    /// only by trusted startup, not an application request.
+    #[cfg(feature = "external-auth")]
+    pub fn with_external_login(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        config: mini_horizon_canonical_runtime::auth_login::LoginConfig,
+        trust_anchor_der: &[u8],
+        owner_public_key: [u8; 32],
+        observer: Option<DenialObserver>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        if config.tenant != tenant.as_str() || config.router != router {
+            return Err(CanonicalRuntimeError::InvalidIdentifier);
+        }
+        let custody = mini_horizon_canonical_runtime::auth_login::LoginCustody::new_external(
+            config.clone(),
+            trust_anchor_der,
+        )
+        .ok_or(CanonicalRuntimeError::InvalidSnapshot)?;
+        let identity: Arc<dyn Identity> = Arc::new(
+            custody
+                .external_identity()
+                .ok_or(CanonicalRuntimeError::InvalidSnapshot)?,
+        );
+        let mut gateway = Self::with_owner_publisher(
+            port,
+            tenant,
+            router,
+            identity,
+            owner_public_key,
+            None,
+            observer,
+        )?;
+        gateway.external_login = Some(ExternalPlatformLogin { custody, config });
+        Ok(gateway)
+    }
+
     /// Explicit local inference destination on the same platform-owned node.
     /// The connector record is verified independently on every call. Its
     /// signed metadata digest cannot be substituted for the immutable
@@ -131,6 +178,8 @@ impl PlatformTerminalGateway {
         let catalogue_readback = Arc::new(Mutex::new(None));
         Ok(Self {
             tenant,
+            #[cfg(feature = "external-auth")]
+            external_login: None,
             hook: bound_upstream_with_readback(
                 node,
                 Some(local.clone()),
@@ -220,6 +269,8 @@ impl PlatformTerminalGateway {
         let catalogue_readback = Arc::new(Mutex::new(None));
         Ok(Self {
             tenant,
+            #[cfg(feature = "external-auth")]
+            external_login: None,
             hook: bound_upstream_with_readback(
                 node,
                 Some(local.clone()),
@@ -299,6 +350,8 @@ impl PlatformTerminalGateway {
         let catalogue_readback = Arc::new(Mutex::new(None));
         Ok(Self {
             tenant,
+            #[cfg(feature = "external-auth")]
+            external_login: None,
             hook: bound_upstream_with_readback(
                 node,
                 None,
@@ -360,6 +413,67 @@ impl Destination for AiDestinations {
 }
 
 impl PlatformAmfGateway for PlatformTerminalGateway {
+    #[cfg(feature = "external-auth")]
+    fn owner_login_begin(
+        &self,
+        browser: [u8; 32],
+        ship: &str,
+        pilot: &str,
+        expires: u64,
+        now: u64,
+    ) -> Option<zh_platform::platform_amf::OwnerLoginStart> {
+        let login = self.external_login.as_ref()?;
+        let start = login.custody.begin(
+            browser,
+            mini_horizon_canonical_runtime::gateway::Principal {
+                tenant: login.config.tenant.clone(),
+                router: login.config.router.clone(),
+                ship: ship.into(),
+                pilot: pilot.into(),
+                expires,
+            },
+            now,
+        )?;
+        Some(zh_platform::platform_amf::OwnerLoginStart {
+            issuer: login.config.issuer.clone(),
+            client_id: login.config.client_id.clone(),
+            redirect: login.config.redirect.clone(),
+            audience: login.config.audience.clone(),
+            state: start.state,
+            nonce: start.nonce,
+            challenge: start.challenge,
+        })
+    }
+    #[cfg(feature = "external-auth")]
+    fn owner_login_finish(
+        &self,
+        browser: [u8; 32],
+        state: &str,
+        code: &str,
+        now: u64,
+    ) -> Option<zh_platform::platform_amf::OwnerLoginSession> {
+        use mini_horizon_canonical_runtime::auth_session::CurrentAuthSessions;
+        let login = self.external_login.as_ref()?;
+        let pin = login.custody.finish(browser, state, code, now)?;
+        let Some(binding) = login.custody.current(&pin) else {
+            let _ = login.custody.logout(browser, &pin);
+            return None;
+        };
+        let p = binding.bound_principal();
+        Some(zh_platform::platform_amf::OwnerLoginSession {
+            pin,
+            ship: p.ship.clone(),
+            pilot: p.pilot.clone(),
+            expires: p.expires,
+        })
+    }
+    #[cfg(feature = "external-auth")]
+    fn owner_login_logout(&self, browser: [u8; 32], pin: &[u8; 32]) -> bool {
+        self.external_login
+            .as_ref()
+            .is_some_and(|login| login.custody.logout(browser, pin))
+    }
+
     fn owner_diagnostics(&self) -> Option<serde_json::Value> {
         let mut catalogue = self.catalogue_readback.lock().ok()?.clone();
         if let Some(c) = &mut catalogue {

@@ -176,6 +176,9 @@ impl OwnerIpcClient {
                 | "local_pair_unpair"
                 | "local_amf_status"
                 | "local_amf_toggle"
+                | "local_amf_login_begin"
+                | "local_amf_login_finish"
+                | "local_amf_login_logout"
         ) {
             return Err(std::io::Error::other("owner client operation denied"));
         }
