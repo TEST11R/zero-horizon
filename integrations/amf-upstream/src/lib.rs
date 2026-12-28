@@ -1,6 +1,7 @@
 //! Trusted host composition: install with NativeBridge::with_amf_upstream(upstream(node)).
 //! No private Git dependencies enter the default Terminal build.
 use mini_horizon_canonical_runtime::gateway::{Call, Node, Session};
+pub mod local;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -125,6 +126,9 @@ pub fn terminal_factory(
 }
 
 pub fn upstream(node: Node) -> Upstream {
+    bound_upstream(node, None)
+}
+fn bound_upstream(node: Node, local: Option<Arc<local::Local>>) -> Upstream {
     let service = Mutex::new(node);
     Arc::new(move |pin, ship, pilot, expires, method, params| {
         let session = Session { pin, ship, pilot };
@@ -175,19 +179,25 @@ pub fn upstream(node: Node) -> Upstream {
                 } else {
                     None
                 };
-                let result = node
-                    .dispatch(
-                        &session,
-                        &Call {
-                            pin: &observed.pin,
-                            service: &req.service,
-                            operation: &req.operation,
-                            payload: &req.payload,
-                            expires: req.expires,
-                            nonce: req.nonce,
-                        },
-                    )
-                    .ok()?;
+                // The node lock serializes dispatch and its temporary session binding.
+                if let Some(cpu) = &local {
+                    cpu.begin(*pin, inference?.1)?;
+                }
+                let result = node.dispatch(
+                    &session,
+                    &Call {
+                        pin: &observed.pin,
+                        service: &req.service,
+                        operation: &req.operation,
+                        payload: &req.payload,
+                        expires: req.expires,
+                        nonce: req.nonce,
+                    },
+                );
+                if let Some(cpu) = &local {
+                    cpu.clear()?;
+                }
+                let result = result.ok()?;
                 if let Some((limit, metadata)) = inference {
                     let output = InferResult::checked(&result, &req, limit, metadata)?;
                     let expected = mini_horizon_canonical_runtime::gateway::Principal {

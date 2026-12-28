@@ -455,3 +455,103 @@ fn local_cpu_response() {
     assert!(dest.receipt.lock().unwrap().is_some());
     assert!(hook(&[1; 32], "a", "b", expires, "amf/call", req).is_none());
 }
+
+struct ExactPolicy(CanonicalInvocationScope);
+impl AmfEffectBoundary for ExactPolicy {
+    fn authorize_effect(
+        &self,
+        pin: &AmfCataloguePin,
+        scope: &CanonicalInvocationScope,
+        e: AmfEffect,
+        now: u64,
+    ) -> Result<(), AmfEffectDenial> {
+        if *scope == self.0
+            && e == AmfEffect::Write
+            && pin.app_router == "router-a"
+            && now < scope.expires_at_unix
+        {
+            Ok(())
+        } else {
+            Err(AmfEffectDenial::Denied)
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned ARM64 llama-completion and GGUF on an immutable lab mount"]
+fn local_cpu_private_prompt() {
+    use zero_horizon_amf_upstream::local::{Host as LocalHost, LocalCpu};
+    use zero_workload::{WorkloadBinding, WorkloadRuntime};
+    for (seq, prompt, limit) in [(6u8, "Once upon a time", 8u16), (7, "The little dog", 10)] {
+        let model = LocalCpu::open(
+            std::env::var("LLM_LAB_BIN").unwrap(),
+            std::env::var("LLM_LAB_MODEL").unwrap(),
+        )
+        .unwrap();
+        let payload = json!({"prompt":prompt,"max_tokens":limit})
+            .to_string()
+            .into_bytes();
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 45;
+        let scope = CanonicalInvocationScope {
+            tenant: "tenant-a".into(),
+            caller: Host.resolve(&[1; 32], 0).unwrap().caller().unwrap(),
+            service: "ai.local-inference".into(),
+            operation: "ai.infer".into(),
+            argument_digest: amf_contracts::sha256_digest(&payload),
+            expires_at_unix: expires,
+            nonce: [seq; 16],
+            policy_revision: 7,
+        };
+        let grant = InvocationScope {
+            tenant: id(&scope.tenant),
+            caller: id(&scope.caller),
+            service: id(&scope.service),
+            operation: Identifier::parse_operation(&scope.operation).unwrap(),
+            argument_digest: scope.argument_digest.clone(),
+            expires_at_unix: expires,
+            nonce: scope.nonce,
+            policy_revision: 7,
+        };
+        let port = Arc::new(fixture_metadata(7, grant, LocalCpu::metadata_digest()));
+        let host = LocalHost {
+            model,
+            runtime: WorkloadRuntime::host_os(7),
+            binding: WorkloadBinding {
+                tenant: "tenant-a".into(),
+                app: "lab".into(),
+                publisher: "lab".into(),
+                manifest_id: LocalCpu::metadata_digest(),
+                manifest_version: "1".into(),
+                provider: "ai.local-llm".into(),
+                capability: "ai.local-inference".into(),
+                policy_generation: 7,
+                task_attempt: 1,
+            },
+            policy: Arc::new(ExactPolicy(scope)),
+        };
+        let hook =
+            host.factory(port, "router-a".into(), "a".into()).unwrap()(Arc::new(move |pin| {
+                (*pin == [1; 32]).then(|| ("a".into(), "b".into(), expires))
+            }));
+        let status = hook(&[1; 32], "a", "b", expires, "amf/status", json!({})).unwrap();
+        let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload,"nonce":vec![seq;16],"revision":7,"digest":status["digest"],"expires":expires});
+        assert!(hook(&[1; 32], "a", "wrong", expires, "amf/call", req.clone()).is_none());
+        let out = hook(&[1; 32], "a", "b", expires, "amf/call", req.clone())
+            .expect("no qualified private response");
+        let bytes: Vec<u8> = serde_json::from_value(out["payload"].clone()).unwrap();
+        let response: zero_horizon_amf_upstream::InferResult =
+            serde_json::from_slice(&bytes).unwrap();
+        assert!(!response.text.trim().is_empty() && (1..=limit).contains(&response.tokens));
+        assert_eq!(response.nonce, [seq; 16]);
+        assert!(hook(&[1; 32], "a", "b", expires, "amf/call", req).is_none());
+        eprintln!(
+            "private completion {seq}: {} bytes, {} sampled tokens",
+            response.text.len(),
+            response.tokens
+        );
+    }
+}

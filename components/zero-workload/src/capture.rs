@@ -1,5 +1,7 @@
 //! Trusted Host OS lab only. No listener, shell, arbitrary arguments or native fallback.
 use super::*;
+#[path = "local_cpu.rs"]
+pub mod local_cpu;
 use crate::CONTRACT_VERSION;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use sha2::{Digest, Sha256};
@@ -192,6 +194,15 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         request: SpawnRequest,
         end: Instant,
     ) -> Result<(Captured, Vec<u8>), WorkloadError> {
+        self.capture_input(request, end, None)
+    }
+
+    fn capture_input(
+        &mut self,
+        request: SpawnRequest,
+        end: Instant,
+        input: Option<&[u8]>,
+    ) -> Result<(Captured, Vec<u8>), WorkloadError> {
         request.validate()?;
         if self.mode() != OperatingMode::HostOs {
             return Err(WorkloadError::SilentDowngradeRejected);
@@ -205,12 +216,27 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         if Instant::now() >= end {
             return Err(WorkloadError::ExpiredDeadline);
         }
-        let start = self.spawn_host(request, None, true)?;
+        use crate::host_sys::Streams;
+        let streams = if input.is_some() {
+            Streams::Prompt
+        } else {
+            Streams::Output
+        };
+        let start = self.spawn_host(request, None, streams)?;
         let task_id = start.task.task_id;
         let mode = start.admission.mode;
         let binding = start.admission.binding.clone();
         let receipt = start.admission.fingerprint;
         let result = (|| {
+            if let Some(data) = input {
+                use std::io::Write;
+                let mut pipe = self.host.input(task_id).ok_or(WorkloadError::SpawnFailed)?;
+                nonblocking(&pipe)?;
+                // One write below Linux PIPE_BUF. Drop stdin before draining.
+                if pipe.write(data).ok() != Some(data.len()) {
+                    return Err(WorkloadError::SpawnFailed);
+                }
+            }
             let (mut out, mut err) = self.host.pipes(task_id).ok_or(WorkloadError::SpawnFailed)?;
             nonblocking(&out)?;
             nonblocking(&err)?;
@@ -260,7 +286,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
 mod tests {
     use super::*;
     use crate::{EffectClass, ResourceCeilings, WorkloadBinding};
-    fn req(bin: &str, args: &[&str]) -> SpawnRequest {
+    pub(super) fn req(bin: &str, args: &[&str]) -> SpawnRequest {
         SpawnRequest {
             contract_version: 1,
             mode: OperatingMode::HostOs,

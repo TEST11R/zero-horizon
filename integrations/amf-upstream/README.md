@@ -66,3 +66,44 @@ authority, operational R2D2, canonical remote ANP, 39443 browser
 integration and signed live activation remain open. No production
 settings or live services were modified.
 AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+## Private local CPU inference qualification
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The explicit local::Host factory requires a Host OS Workload runtime,
+trusted binding, active Terminal resolver, canonical AMF port and an
+independent destination policy. The policy must support repeated live
+checks for one invocation. The Guard consumes its grant once. The
+catalogue must publish ai.local-inference / ai.local-llm with ai.infer
+as a write operation and LocalCpu::metadata_digest() as metadata.
+Use this digest as the binding manifest ID. This factory is local-only
+and does not activate any service, settings, provider replacement or
+ZeroNative fallback.
+
+Install the exact ARM64 b13735 llama-completion and stories260K-f32.gguf
+from the AI workload evidence on a trusted immutable filesystem including
+their loader and libraries. Protect the process account from other users
+of the same UID. Hash checks cannot protect mutable paths against swaps.
+The host supplies canonical absolute LLM_LAB_BIN and LLM_LAB_MODEL paths
+to the opt-in test. SHA-256 pins and the 512 context, one CPU thread
+profile are compiled into the adapter. From this directory, run
+
+    cargo test --locked --offline --test bridge local_cpu_private_prompt -- --ignored --exact --nocapture
+
+The test uses two synthetic caller grants with different prompts and
+budgets. It prints only lengths and sampled counts. The caller supplies
+only prompt (1–380 UTF-8 bytes, nonblank, no NUL) and max_tokens (1–128)
+inside the typed payload. The input is framed for b13735 --file on an
+inherited stdin pipe. No prompt file or argv prompt is created. Successful
+results require receipt and cleanup verification, complete EOF on both
+pipes, and counters from common_perf_print. Sampled tokens include a
+possible end token. They are measured by subtracting prompt evaluations
+from sampler accepts and checked against decode runs. Ambiguous counters,
+including a one-token prompt evaluation, fail closed. The process must
+complete before both the workload deadline and grant expiry. Caller text
+and diagnostics must never be logged by the embedding.
+
+Local sandbox checks covered the pipe and measurement logic and synthetic
+AMF authorization tests. A successful run of the older fixed fixture
+does not qualify the new private-input path.

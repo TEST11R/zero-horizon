@@ -8,6 +8,13 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Streams {
+    Null,
+    Output,
+    Prompt,
+}
+
 /// Spawn an explicit executable with a bounded environment and child constraints.
 #[allow(dead_code)]
 pub fn spawn_constrained(
@@ -16,7 +23,7 @@ pub fn spawn_constrained(
     env: &BTreeMap<String, String>,
     resources: ResourceCeilings,
 ) -> io::Result<Child> {
-    spawn_constrained_in(executable, args, env, resources, None, false)
+    spawn_constrained_in(executable, args, env, resources, None, Streams::Null)
 }
 
 /// Isolated spawn with an optional per-task working directory.
@@ -26,13 +33,18 @@ pub fn spawn_constrained_in(
     env: &BTreeMap<String, String>,
     resources: ResourceCeilings,
     cwd: Option<&std::path::Path>,
-    capture: bool,
+    streams: Streams,
 ) -> io::Result<Child> {
+    let capture = streams != Streams::Null;
     let mut command = Command::new(executable);
     command
         .args(args)
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(if streams == Streams::Prompt {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(if capture {
             Stdio::piped()
         } else {
@@ -52,7 +64,18 @@ pub fn spawn_constrained_in(
     // SAFETY: pre_exec runs in the child after fork and before exec. It only
     // closes inherited FDs, sets no_new_privs and applies rlimits.
     unsafe {
-        command.pre_exec(move || constrain_child(resources));
+        command.pre_exec(move || {
+            if streams == Streams::Prompt {
+                rustix::process::setrlimit(
+                    rustix::process::Resource::Core,
+                    rustix::process::Rlimit {
+                        current: Some(0),
+                        maximum: Some(0),
+                    },
+                )?;
+            }
+            constrain_child(resources)
+        });
     }
     command.spawn()
 }

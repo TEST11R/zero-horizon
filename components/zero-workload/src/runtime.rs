@@ -153,7 +153,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             return Err(WorkloadError::StaleGeneration);
         }
         match self.config.mode {
-            OperatingMode::HostOs => self.spawn_host(request, None, false),
+            OperatingMode::HostOs => self.spawn_host(request, None, crate::host_sys::Streams::Null),
             OperatingMode::ZeroNative => self.spawn_zero(request),
         }
     }
@@ -177,7 +177,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
             return Err(WorkloadError::StaleGeneration);
         }
         match self.config.mode {
-            OperatingMode::HostOs => self.spawn_host(request, cwd, false),
+            OperatingMode::HostOs => self.spawn_host(request, cwd, crate::host_sys::Streams::Null),
             OperatingMode::ZeroNative => self.spawn_zero(request),
         }
     }
@@ -282,7 +282,7 @@ impl<A: ZeroNativeAuthority> WorkloadRuntime<A> {
         &mut self,
         request: SpawnRequest,
         cwd: Option<&std::path::Path>,
-        capture: bool,
+        capture: crate::host_sys::Streams,
     ) -> Result<SpawnResult, WorkloadError> {
         if request.required_profile == SecurityRequirement::ZeroProtected {
             return Err(WorkloadError::ZeroOnlyRejectedInHostOs);

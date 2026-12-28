@@ -95,7 +95,11 @@ impl HostOsBackend {
         request: &SpawnRequest,
         cwd: Option<&Path>,
     ) -> Result<ProcessIdentity, WorkloadError> {
-        self.launch(task_id, request, cwd, false)
+        self.launch(task_id, request, cwd, crate::host_sys::Streams::Null)
+    }
+
+    pub(crate) fn input(&mut self, task: u64) -> Option<std::process::ChildStdin> {
+        self.live.get_mut(&task)?.child.stdin.take()
     }
 
     pub(crate) fn pipes(
@@ -111,7 +115,7 @@ impl HostOsBackend {
         task_id: u64,
         request: &SpawnRequest,
         cwd: Option<&Path>,
-        capture: bool,
+        capture: crate::host_sys::Streams,
     ) -> Result<ProcessIdentity, WorkloadError> {
         self.admit(request)?;
         if let Some(cwd) = cwd {
