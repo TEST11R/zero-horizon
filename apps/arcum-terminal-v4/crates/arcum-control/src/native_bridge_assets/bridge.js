@@ -95,7 +95,7 @@ async function collectPages(path,first,load){
 function field(target,label,value){el(target).append(node('dt',label),node('dd',value));}
 function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
 function clearInventory(){if(inventoryRequest){inventoryRequest.abort();inventoryRequest=null;}inventoryData=null;selectedType='all';el('resources').replaceChildren();el('relations').replaceChildren();el('types').replaceChildren();el('boxes').replaceChildren();el('server-total').textContent='—';clearWork();}
-function clear(){el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
+function clear(){resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
 function status(text,error=false){el('status').textContent=text;el('status').className=error?'error':'';}
 function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
 function isServer(r){return r.resource_type.id==='server';}
@@ -400,16 +400,41 @@ async function refreshMcpLogs(controller){
 }
 // A separate upstream observation through the existing authenticated MCP
 // endpoint. Never fall through to local connector discovery or imply grants.
+// The initial Ship refresh calls clear() before this section runs, so state
+// is initialized on demand in the hoisted function, not a later const.
+function platformAmfState(){return refreshPlatformAmf.state??={epoch:0,expiry:null,timer:null};}
+function resetPlatformAmf(message){
+ const state=platformAmfState(),out=el('amf-catalogue-output'),button=el('amf-catalogue-refresh');
+ ++state.epoch;clearTimeout(state.timer);state.timer=null;state.expiry=null;
+ if(out)out.textContent=message;
+ if(button)button.disabled=false;
+}
+function checkPlatformAmfExpiry(){
+ const state=platformAmfState();
+ clearTimeout(state.timer);state.timer=null;
+ if(!state.expiry)return;
+ // Use both wall and monotonic time so a backwards wall-clock change
+ // cannot extend the visible lifetime. A resumed page rechecks both.
+ const remaining=Math.min(state.expiry.wall-Date.now(),state.expiry.monotonic-performance.now());
+ if(!Number.isFinite(remaining)||remaining<=0){
+  resetPlatformAmf('Platform catalogue expired. Refresh to read again. No local fallback.');
+  return;
+ }
+ const epoch=state.epoch;
+ state.timer=setTimeout(()=>{if(platformAmfState().epoch===epoch)checkPlatformAmfExpiry();},Math.min(2147483647,Math.max(1,Math.ceil(remaining))));
+}
 async function refreshPlatformAmf(){
  const out=el('amf-catalogue-output'),button=el('amf-catalogue-refresh');
  if(!out||!button)return;
+ resetPlatformAmf('Reading current signed platform catalogue…');
+ const state=platformAmfState(),epoch=state.epoch;
  button.disabled=true;
- out.textContent='Reading current signed platform catalogue…';
  try{
   const response=await fetch('/v4/mcp',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({jsonrpc:'2.0',id:'platform-catalogue',method:'amf/status',params:{}})});
   if(!response.ok)throw Error('Platform catalogue unavailable or denied');
   const reply=await response.json(),v=reply?.result;
+  if(state.epoch!==epoch)return;
   if(reply?.id!=='platform-catalogue'||reply?.jsonrpc!=='2.0'||reply?.error!==undefined||!v||
    !Number.isSafeInteger(v.revision)||v.revision<1||typeof v.digest!=='string'||!/^[a-f0-9]{64}$/.test(v.digest)||
    !Number.isSafeInteger(v.expires)||v.expires<=Math.floor(Date.now()/1000)||v.guard!=='required_per_call'||
@@ -424,11 +449,18 @@ async function refreshPlatformAmf(){
    lines.push(provider.service+' → '+provider.provider+' ['+provider.operations.join(', ')+']');
   }
   if(!v.services.length)lines.push('No platform services returned.');
+  const expiry=v.expires*1000,remaining=expiry-Date.now();
+  if(!Number.isFinite(remaining)||remaining<=0)throw Error('Platform catalogue expired');
   out.textContent=lines.join('\n');
- }catch(_){out.textContent='Platform catalogue unavailable, denied, or expired. No local fallback.';}
- finally{button.disabled=false;}
+  state.expiry={wall:expiry,monotonic:performance.now()+remaining};
+  checkPlatformAmfExpiry();
+ }catch(_){if(state.epoch===epoch)resetPlatformAmf('Platform catalogue unavailable, denied, or expired. No local fallback.');}
+ finally{if(state.epoch===epoch)button.disabled=false;}
 }
 el('amf-catalogue-refresh')?.addEventListener('click',refreshPlatformAmf);
+document.addEventListener('visibilitychange',checkPlatformAmfExpiry);
+window.addEventListener('pageshow',checkPlatformAmfExpiry);
+window.addEventListener('focus',checkPlatformAmfExpiry);
 el('mcp-logs-refresh')?.addEventListener('click',()=>refreshMcpLogs());
 el('mcp-test-btn')?.addEventListener('click',async()=>{
  const out=el('mcp-test-output');
