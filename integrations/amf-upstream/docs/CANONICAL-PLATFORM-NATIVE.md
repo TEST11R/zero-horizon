@@ -123,3 +123,31 @@ remains blocked by pre-existing warnings in unchanged libssdb/domain code;
 target-only strict Clippy also reported pre-existing provision, invoke
 signature and relay-test warnings. This does not qualify a live browser
 or HTTPS test, real effect closure, or deployment.
+
+## Independently owner-signed publisher records
+
+The platform now has an explicit composition entry using V2
+`16fbf269a80965caf4cef64d04fc8eb014b250c4`. It binds the existing canonical
+SSDB store to an independently provisioned owner verification key and reads
+current exact connector publisher records on each trust check. The application
+cannot issue these records. V2 isolated native publisher seed/restart passed
+at 100 wakes (0.30/0.98 s), including wrong signer, tamper, removal.
+
+Actual normal startup with these independent disposable owner-signed records
+passed all three families and replay checks at the unchanged 512/64/4096
+fixture limits. Effects 6479, 12896 and 11830 ms; replay denials 4245,
+6338 and 8013 ms. Explicit deletion of the exact trusted record refused
+subsequent discovery with UntrustedPublisher, and destination count stayed
+at three. Total 64.37 s. Seven ordinary integration tests, three opt-in
+ignored, strict Clippy, formatting and optimized release passed.
+
+Exact clean Terminal outcome checkpoint retest: both bridge mapping tests,
+ordinary product factory test, and optimized build passed; binary SHA-256
+cbdcc1c22de2763faac3103ad509166f540167a7e758ac867e7719cbb4fe3e90.
+The earlier full host test suite used uncommitted rustfmt traversal changes
+that were not included in source publication; the exact clean focused
+retest did not include those changes. The historical optional CPU host and
+HTTP lab compile-only checks passed; no live test was attempted.
+
+Owner pin issuance, production identity and external anti-rollback remain
+unproven. No real owner signature, deployment or production security claim.

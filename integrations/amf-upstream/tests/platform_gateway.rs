@@ -15,6 +15,7 @@ use mini_horizon_canonical_runtime::{
     SsdbCanonicalAmfPort,
     connector_custody::connector_record_key,
     gateway::{Call, Denial, Destination, Identity, Principal},
+    publisher_trust::{PublisherAuthorization, publisher_record_key},
 };
 use mini_horizon_v2::{
     amf_adapter::{
@@ -254,6 +255,14 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     let catalogue = DurableCatalogue::from_store(store.clone());
     let guard = LaboratoryGuard::from_store(store.clone());
     let manifests = signed_manifests();
+    let owner_mode = match std::env::var("AMF_PLATFORM_OWNER_TRUST").ok().as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => panic!("invalid lab publisher trust selector"),
+    };
+    // Distinct lab provisioning authority; neither the application nor the
+    // connector publisher can mint this record.
+    let owner = SigningKey::from_bytes(&[93; 32]);
     for signed in &manifests {
         let m = &signed.manifest;
         let spec = ServiceSpec {
@@ -289,27 +298,52 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         store
             .compare_put(&key, None, &signed.encode().unwrap())
             .unwrap();
+        if owner_mode {
+            let authorization = PublisherAuthorization::for_manifest(
+                m,
+                SigningKey::from_bytes(&SIGNING).verifying_key().to_bytes(),
+                m.issued_at_unix,
+                m.expires_at_unix,
+            )
+            .unwrap();
+            let record =
+                authorization.encode(owner.sign(&authorization.signing_bytes()).to_bytes());
+            store
+                .compare_put(&publisher_record_key(m).unwrap(), None, &record)
+                .unwrap();
+        }
     }
     let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
     let dest = Arc::new(Effect {
         manifests: manifests.clone(),
         called: AtomicUsize::new(0),
     });
-    let backend = Arc::new(
+    let observer: zero_horizon_amf_upstream::DenialObserver =
+        Arc::new(|phase, denial| eprintln!("canonical phase={phase} denial={denial:?}"));
+    let tenant = zh_ids::TenantId::new(TENANT).unwrap();
+    let backend = Arc::new(if owner_mode {
+        PlatformTerminalGateway::with_owner_publisher(
+            port.clone(),
+            tenant,
+            ROUTER.into(),
+            Arc::new(SessionAuthority),
+            owner.verifying_key().to_bytes(),
+            Some(dest.clone()),
+            Some(observer),
+        )
+        .unwrap()
+    } else {
         PlatformTerminalGateway::new(
             port.clone(),
-            zh_ids::TenantId::new(TENANT).unwrap(),
+            tenant,
             ROUTER.into(),
             Arc::new(SessionAuthority),
             Arc::new(Trust),
             Some(dest.clone()),
-            Some(Arc::new(|phase, denial| {
-                eprintln!("canonical phase={phase} denial={denial:?}")
-            })),
+            Some(observer),
         )
-        .unwrap(),
-    );
-
+        .unwrap()
+    });
     let mut runtime = HostRuntime::create(
         root.join("platform"),
         &worker,
@@ -571,6 +605,23 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             effect_ms,
             replay_start.elapsed().as_millis()
         );
+    }
+    if owner_mode {
+        let revoked = &manifests[0].manifest;
+        let reader = port
+            .publisher_trust(owner.verifying_key().to_bytes())
+            .unwrap();
+        assert!(reader.public_key(revoked).is_some());
+        let key = publisher_record_key(revoked).unwrap();
+        let exact = store.get(&key).unwrap().unwrap();
+        store.compare_delete(&key, &exact).unwrap();
+        assert!(reader.public_key(revoked).is_none());
+        assert!(matches!(
+            gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        println!("OWNER-PUBLISHER-PROVISIONING-AND-REVOCATION-PASS");
     }
     if let Some((stop, runner)) = manual {
         drop(stop);

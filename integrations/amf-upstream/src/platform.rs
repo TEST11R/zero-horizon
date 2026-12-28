@@ -21,6 +21,22 @@ pub struct PlatformTerminalGateway {
 }
 
 impl PlatformTerminalGateway {
+    /// Normal platform composition with owner-provisioned publisher records
+    /// in the same canonical native table. This never issues a record or
+    /// treats the application enrollment as publisher trust.
+    pub fn with_owner_publisher(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        identity: Arc<dyn Identity>,
+        owner_public_key: [u8; 32],
+        destination: Option<Arc<dyn Destination>>,
+        observer: Option<DenialObserver>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        let trust = port.publisher_trust(owner_public_key)?;
+        Self::new(port, tenant, router, identity, trust, destination, observer)
+    }
+
     /// Own the existing canonical node on the platform side. The custody
     /// constructor requires the same opened canonical SSDB table, not an
     /// arbitrary manifest from the application. No signing/grant is issued.
