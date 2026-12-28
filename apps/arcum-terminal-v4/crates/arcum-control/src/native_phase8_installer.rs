@@ -173,6 +173,109 @@ async fn binary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Run with an actual locally built connector and a private disposable
+    // fixture parent. The signer is generated in-process and never deployed.
+    #[tokio::test]
+    #[ignore = "requires a built connector artifact and private fixture directory"]
+    async fn actual_signed_installer_http_artifact_and_fail_closed() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::PermissionsExt,
+            process::{Command, Stdio},
+        };
+        use tower::ServiceExt;
+        let source = PathBuf::from(std::env::var_os("PHASE8_TEST_ARTIFACT").unwrap());
+        let parent = PathBuf::from(std::env::var_os("PHASE8_TEST_PRIVATE").unwrap());
+        let bytes = fs::read(source).unwrap();
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        let artifact = parent.join("connector-fixture");
+        assert!(!artifact.exists());
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&artifact)
+            .unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        file.write_all(&bytes).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let origin = "https://lab.invalid:39444";
+        let key = arcum_domain::generate_connector_key();
+        let mut config = InstallerConfig {
+            artifact: artifact.clone(),
+            architecture: std::env::consts::ARCH.into(),
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            signer_public_key: hex::encode(key.verifying_key().to_bytes()),
+            signature: String::new(),
+        };
+        config.signature = hex::encode(arcum_domain::sign_connector(
+            &key,
+            &manifest(
+                origin,
+                &config.architecture,
+                &config.sha256,
+                bytes.len() as u64,
+            )
+            .unwrap(),
+        ));
+        let loaded = Installer::load(&config, origin).unwrap();
+        let app = router(Some(loaded));
+        for path in ["/v4/enroll/install.sh", "/v4/enroll/agent-binary"] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let body = to_bytes(response.into_body(), MAX_ARTIFACT as usize)
+                .await
+                .unwrap();
+            if path.ends_with("agent-binary") {
+                assert_eq!(body.as_ref(), bytes.as_slice());
+            } else {
+                let script = std::str::from_utf8(&body).unwrap();
+                assert!(script.contains(&config.sha256));
+                assert!(script.contains(origin));
+                assert!(script.contains("enroll-phase8"));
+                assert!(script.contains("heartbeat"));
+                assert!(!script.contains("@SHA@"));
+                let mut child = Command::new("sh")
+                    .arg("-n")
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success());
+            }
+            let denied = router(None)
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut tampered = bytes.clone();
+        tampered[4] ^= 1;
+        fs::write(&artifact, &tampered).unwrap();
+        assert!(Installer::load(&config, origin).is_err());
+        fs::write(&artifact, &bytes).unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Installer::load(&config, origin).is_err());
+        fs::remove_file(artifact).unwrap();
+        println!("PHASE8-ACTUAL-SIGNED-INSTALLER-HTTP-PASS");
+    }
+
     #[test]
     fn exact_signature_origin_arch_and_artifact_required() {
         let bytes = b"synthetic-artifact";

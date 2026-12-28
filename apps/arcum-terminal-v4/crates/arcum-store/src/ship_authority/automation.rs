@@ -8,11 +8,90 @@ use arcum_domain::{
     entitlements::{ExecutorMode, ShipEntitlements},
     radio::{InboxItemKind, RadioInboxItem},
 };
-use serde::{de::DeserializeOwned, Serialize};
-use serde_json::{json, Value};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 const RETAIN_LOGS: usize = 100;
+
+/// Prepare the normal bounded Ship event row for inclusion in the exact
+/// enrollment transaction. Preserve the current log sequence and native
+/// allocator fence; receipt reconciliation never creates another event.
+pub(super) fn prepare_enrollment_event(
+    reader: &ShipAuthorityReader,
+    snap: &Snapshot,
+    ctx: &ShipContext,
+    request: Uuid,
+    resource: Uuid,
+    connector: Uuid,
+    generation: Uuid,
+    now: u64,
+) -> std::result::Result<(Option<(u64, u64)>, super::access::Row), StoreError> {
+    use super::access::{NativeRows, typed_row};
+    if !is_master(ctx) || ctx.ship_id() != reader.scope.tenant || request.is_nil() || now == 0 {
+        return Err(StoreError::Denied);
+    }
+    let owner = format!("@ship-event/{}", ctx.ship_id());
+    let rows = NativeRows(reader.clone()).list::<ShipEvent>(snap, &owner, "SHIP_EVENT_V1")?;
+    if rows.len() > RETAIN_LOGS {
+        return Err(StoreError::Decode);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut oldest = None;
+    let mut max_seq = 0u64;
+    for (key, stored, rev, state) in &rows {
+        let seq = state
+            .strip_prefix("SEQ:")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or(StoreError::Decode)?;
+        if key != &format!("@ship-event/{}", stored.value.id)
+            || stored.value.ship_id != ctx.ship_id()
+            || !seen.insert(seq)
+        {
+            return Err(StoreError::Decode);
+        }
+        if stored.value.id == request {
+            return Err(StoreError::Conflict);
+        }
+        max_seq = max_seq.max(seq);
+        if oldest.is_none_or(|(n, _, _, _)| seq < n) {
+            oldest = Some((seq, stored.row, stored.version, *rev));
+        }
+    }
+    let seq = max_seq.checked_add(1).ok_or(StoreError::Limit)?;
+    let (reuse, rev) = if rows.len() == RETAIN_LOGS {
+        let (_, row, version, rev) = oldest.ok_or(StoreError::Decode)?;
+        (
+            Some((row, version)),
+            rev.checked_add(1).ok_or(StoreError::Limit)?,
+        )
+    } else {
+        (None, 1)
+    };
+    let event = ShipEvent {
+        id: request,
+        ship_id: ctx.ship_id(),
+        topic: "server.enrolled".into(),
+        actor_pilot_id: ctx.user_id(),
+        actor_kind: ctx.pilot_kind(),
+        authorized_by_master_id: Some(ctx.user_id()),
+        summary: "Signed device enrolled under Master-issued token".into(),
+        payload_json: json!({"source":"signed_device_claim","resource_id":resource,
+            "connector_id":connector,"generation_id":generation,"read_only":true}),
+        created_at: now,
+    };
+    let row = typed_row(
+        format!("@ship-event/{request}"),
+        owner,
+        "SHIP_EVENT_V1",
+        "ACTIVE",
+        rev,
+        &event,
+    )?
+    .with_event_sequence(seq)?;
+    Ok((reuse, row))
+}
 
 #[derive(Debug)]
 pub enum AutomationError {
@@ -201,8 +280,14 @@ impl Tx<'_> {
         let mut entries = Vec::new();
         for r in rows {
             validate_intent_row(r.row, self.snap.next_row)?;
-            let [Scalar::Text(id), Scalar::Text(own), Scalar::Text(body), Scalar::Text(kind), Scalar::Text(state), Scalar::Integer(revision)] =
-                r.values.as_slice()
+            let [
+                Scalar::Text(id),
+                Scalar::Text(own),
+                Scalar::Text(body),
+                Scalar::Text(kind),
+                Scalar::Text(state),
+                Scalar::Integer(revision),
+            ] = r.values.as_slice()
             else {
                 return Err(StoreError::Decode.into());
             };
@@ -418,8 +503,14 @@ impl Tx<'_> {
             let owner = format!("{prefix}/{ship}");
             for r in self.query(&owner)? {
                 validate_intent_row(r.row, self.snap.next_row)?;
-                let [Scalar::Text(_), Scalar::Text(_), Scalar::Text(body), Scalar::Text(k), Scalar::Text(state), _] =
-                    r.values.as_slice()
+                let [
+                    Scalar::Text(_),
+                    Scalar::Text(_),
+                    Scalar::Text(body),
+                    Scalar::Text(k),
+                    Scalar::Text(state),
+                    _,
+                ] = r.values.as_slice()
                 else {
                     return Err(StoreError::Decode.into());
                 };

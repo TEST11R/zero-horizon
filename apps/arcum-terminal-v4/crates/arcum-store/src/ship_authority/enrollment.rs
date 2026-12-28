@@ -1205,8 +1205,16 @@ impl ShipEnrollmentStore {
         {
             return Err(StoreError::Conflict);
         }
-        // The native intent key also makes exact claim request replay a
-        // conflict, including when a caller tries to vary its key/identity.
+        // The local adapter does not enforce logical column uniqueness.
+        // Read the immutable claim intent under the same allocator CAS fence.
+        let intent_key = format!("@enroll-intent/{}", q.request);
+        let intent_owner = format!("@enroll-intent/{}", scope.tenant);
+        if rows
+            .read::<(Uuid, Uuid, Uuid)>(&snap, &intent_key, &intent_owner, "INSTALL_CLAIM_V1")?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
         let resource = Uuid::new_v4();
         let credential_expires = now
             .checked_add(PHASE8_INITIAL_ACCESS_TTL)
@@ -1261,71 +1269,84 @@ impl ShipEnrollmentStore {
             revision: 1,
         };
         token.remaining -= 1;
-        rows.commit(
+        let (event_reuse, event_row) = super::automation::prepare_enrollment_event(
+            &self.0,
             &snap,
-            vec![(
-                stored.row,
-                stored.version,
-                typed_row(
-                    format!("@phase8-token/{id}"),
-                    format!("@phase8-token/{}", scope.tenant),
-                    "PHASE8_TOKEN_V1",
-                    if token.remaining == 0 {
-                        "SPENT"
-                    } else {
-                        "OPEN"
-                    },
-                    version.checked_add(1).ok_or(StoreError::Limit)?,
-                    &token,
-                )?,
-            )],
-            vec![
-                typed_row(
-                    format!("@resource/{resource}"),
-                    format!("@resource/{}", scope.tenant),
-                    "RESOURCE_V1",
-                    "ACTIVE",
-                    1,
-                    &Resource {
-                        record,
-                        origin: Origin::BroughtIn,
-                        active: true,
-                    },
-                )?,
-                typed_row(
-                    format!("@generation/{}", active.id),
-                    generation_owner(scope.tenant, resource),
-                    "GENERATION_V1",
-                    "ACTIVE",
-                    1,
-                    &active,
-                )?,
-                typed_row(
-                    key_id,
-                    key_owner,
-                    "PHASE8_IDENTITY_V1",
-                    "ACTIVE",
-                    1,
-                    &identity,
-                )?,
-                typed_row(
-                    connector_id,
-                    connector_owner,
-                    "PHASE8_IDENTITY_V1",
-                    "ACTIVE",
-                    1,
-                    &identity,
-                )?,
-                typed_row(
-                    format!("@enroll-intent/{}", q.request),
-                    format!("@enroll-intent/{}", scope.tenant),
-                    "INSTALL_CLAIM_V1",
-                    "COMMITTED",
-                    1,
-                    &(id, resource, active.id),
-                )?,
-            ],
+            &ctx,
+            q.request,
+            resource,
+            q.connector,
+            active.id,
+            now,
         )?;
+        let mut updates = vec![(
+            stored.row,
+            stored.version,
+            typed_row(
+                format!("@phase8-token/{id}"),
+                format!("@phase8-token/{}", scope.tenant),
+                "PHASE8_TOKEN_V1",
+                if token.remaining == 0 {
+                    "SPENT"
+                } else {
+                    "OPEN"
+                },
+                version.checked_add(1).ok_or(StoreError::Limit)?,
+                &token,
+            )?,
+        )];
+        let mut inserts = vec![
+            typed_row(
+                format!("@resource/{resource}"),
+                format!("@resource/{}", scope.tenant),
+                "RESOURCE_V1",
+                "ACTIVE",
+                1,
+                &Resource {
+                    record,
+                    origin: Origin::BroughtIn,
+                    active: true,
+                },
+            )?,
+            typed_row(
+                format!("@generation/{}", active.id),
+                generation_owner(scope.tenant, resource),
+                "GENERATION_V1",
+                "ACTIVE",
+                1,
+                &active,
+            )?,
+            typed_row(
+                key_id,
+                key_owner,
+                "PHASE8_IDENTITY_V1",
+                "ACTIVE",
+                1,
+                &identity,
+            )?,
+            typed_row(
+                connector_id,
+                connector_owner,
+                "PHASE8_IDENTITY_V1",
+                "ACTIVE",
+                1,
+                &identity,
+            )?,
+            typed_row(
+                intent_key,
+                intent_owner,
+                "INSTALL_CLAIM_V1",
+                "COMMITTED",
+                1,
+                &(id, resource, active.id),
+            )?,
+        ];
+        if let Some((row, version)) = event_reuse {
+            updates.push((row, version, event_row));
+        } else {
+            inserts.push(event_row);
+        }
+        rows.commit(&snap, updates, inserts)?;
         Ok(receipt)
     }
 

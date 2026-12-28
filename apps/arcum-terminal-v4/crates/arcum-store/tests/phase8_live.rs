@@ -7,6 +7,7 @@ use arcum_store::{
     route_registry::RouteRegistry,
     ship_authority::{
         MEMBERSHIP_TABLE, ShipAuthorityReader,
+        automation::ShipAutomationStore,
         bootstrap::{Bootstrap, initialize_empty_ship_lab},
         enrollment::ShipEnrollmentStore,
         runtime_registry::{Catalog, ShipRuntimeRegistry},
@@ -30,6 +31,7 @@ struct Fixture {
     ship: Uuid,
     user: Uuid,
     store: ShipEnrollmentStore,
+    automation: ShipAutomationStore,
     runtime: ShipRuntimeRegistry,
     ctx: arcum_domain::ship::ShipContext,
 }
@@ -69,10 +71,12 @@ fn fixture(dir: &Path, now: u64) -> Fixture {
     let ctx = reader.memberships(r.scope).unwrap().select(user).unwrap();
     let store = ShipEnrollmentStore::open(&routes, r.scope, &connection).unwrap();
     let runtime = ShipRuntimeRegistry::open(&routes, r.scope, &connection).unwrap();
+    let automation = ShipAutomationStore::open(&routes, r.scope, &connection).unwrap();
     Fixture {
         ship,
         user,
         store,
+        automation,
         runtime,
         ctx,
     }
@@ -87,6 +91,7 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
         ship,
         user,
         store,
+        automation,
         runtime,
         ctx,
     } = fixture(&scratch.0.join("primary"), now);
@@ -161,6 +166,23 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
             .redeem_phase8_install(claim!(token.clone(), &first_key), now)
             .is_err()
     );
+    let mut replay = claim!(token.clone(), &second_key);
+    replay.request = first.request;
+    replay.signature =
+        arcum_domain::sign_connector(&second_key, &replay.signing_bytes().unwrap()).to_vec();
+    assert!(store.redeem_phase8_install(replay, now).is_err());
+    let events = automation.list_events(&ctx, 100).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, first.request);
+    assert_eq!(events[0].topic, "server.enrolled");
+    assert_eq!(events[0].actor_pilot_id, user);
+    assert_eq!(events[0].authorized_by_master_id, Some(user));
+    assert_eq!(events[0].payload_json["source"], "signed_device_claim");
+    assert_eq!(
+        events[0].payload_json["resource_id"],
+        a.resource.to_string()
+    );
+    assert_eq!(events[0].payload_json["read_only"], true);
     let mut crossed = claim!(token.clone(), &second_key);
     crossed.existing_resource = Some(Uuid::new_v4());
     crossed.signature =
@@ -171,6 +193,14 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
         .unwrap();
     assert_ne!(b.resource, a.resource);
     assert_ne!(b.receipt.public_key, a.receipt.public_key);
+    assert_eq!(automation.list_events(&ctx, 100).unwrap().len(), 2);
+    assert!(
+        other
+            .automation
+            .list_events(&other.ctx, 100)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         store
             .redeem_phase8_install(claim!(token, &third_key), now)
@@ -311,4 +341,54 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
     println!(
         "PHASE8-LOCAL-DURABLE-BULK-PASS token100 cap, distinct identities, read-only ceilings, replay/expiry/excess/other Ship refused, revoked observation denied"
     );
+}
+
+#[test]
+fn native_phase8_event_rollover() {
+    let scratch =
+        Scratch(std::env::temp_dir().join(format!("phase8-retention-{}", Uuid::new_v4())));
+    fs::create_dir(&scratch.0).unwrap();
+    let now = 1_800_000_000;
+    let Fixture {
+        store,
+        automation,
+        ctx,
+        ..
+    } = fixture(&scratch.0.join("ship"), now);
+    let mut oldest = None;
+    for n in 0..100 {
+        let e = automation
+            .append_event(
+                &ctx,
+                "server.fixture",
+                "synthetic retention",
+                serde_json::json!({"n":n}),
+                now,
+            )
+            .unwrap();
+        if n == 0 {
+            oldest = Some(e.id);
+        }
+    }
+    assert_eq!(automation.list_events(&ctx, 100).unwrap().len(), 100);
+    let key = arcum_domain::generate_connector_key();
+    let token = store.issue_phase8_install(&ctx, 1, now + 600, now).unwrap();
+    let mut q = InstallClaim {
+        token,
+        name: "retention-agent".into(),
+        existing_resource: None,
+        request: Uuid::new_v4(),
+        generation_id: Uuid::new_v4(),
+        connector: Uuid::new_v4(),
+        public_key: key.verifying_key().to_bytes(),
+        signature: vec![],
+    };
+    q.signature = arcum_domain::sign_connector(&key, &q.signing_bytes().unwrap()).to_vec();
+    let receipt = store.redeem_phase8_install(q.clone(), now).unwrap();
+    let events = automation.list_events(&ctx, 100).unwrap();
+    assert_eq!(events.len(), 100);
+    assert_eq!(events[0].id, q.request);
+    assert!(!events.iter().any(|e| Some(e.id) == oldest));
+    assert_eq!(store.phase8_install_receipt(q, now).unwrap(), receipt);
+    assert_eq!(automation.list_events(&ctx, 100).unwrap(), events);
 }

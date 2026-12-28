@@ -8,11 +8,11 @@ use arcum_domain::{
         self as ca, Client, DelegatedGrant, Delegation, Grant, McpProof, McpSession, Subject,
         Target,
     },
-    execution_authority::{operation_digest, Capability},
+    execution_authority::{Capability, operation_digest},
     inventory::InventoryResource,
     organization::{CollectionKind, Organization},
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 const MAX_BODY: usize = 4096;
 pub(super) struct Stored<T> {
@@ -25,7 +25,7 @@ pub(super) struct Row {
     owner: String,
     body: String,
     kind: &'static str,
-    state: &'static str,
+    state: String,
     revision: i64,
 }
 fn revision(n: u64) -> Result<i64, StoreError> {
@@ -51,18 +51,26 @@ pub(super) fn typed_row<T: Serialize>(
         owner,
         body,
         kind,
-        state,
+        state: state.into(),
         revision: revision(rev)?,
     })
 }
 impl Row {
+    /// Log sequence is computed only by the internal bounded event retention.
+    pub(super) fn with_event_sequence(mut self, sequence: u64) -> Result<Self, StoreError> {
+        if self.kind != "SHIP_EVENT_V1" || sequence == 0 {
+            return Err(StoreError::Contract);
+        }
+        self.state = format!("SEQ:{sequence}");
+        Ok(self)
+    }
     fn refs(&self) -> [ScalarRef<'_>; 6] {
         [
             ScalarRef::Text(&self.id),
             ScalarRef::Text(&self.owner),
             ScalarRef::Text(&self.body),
             ScalarRef::Text(self.kind),
-            ScalarRef::Text(self.state),
+            ScalarRef::Text(&self.state),
             ScalarRef::Integer(self.revision),
         ]
     }
@@ -71,11 +79,7 @@ fn engine(e: libssdb::client::Error) -> StoreError {
     StoreError::Engine(e.to_string())
 }
 pub(super) fn active_text(active: bool) -> &'static str {
-    if active {
-        "ACTIVE"
-    } else {
-        "REVOKED"
-    }
+    if active { "ACTIVE" } else { "REVOKED" }
 }
 pub(super) fn decode<T: DeserializeOwned>(
     values: &[Scalar],
@@ -83,8 +87,14 @@ pub(super) fn decode<T: DeserializeOwned>(
     owner: &str,
     kind: &str,
 ) -> Result<(String, T, u64, String), StoreError> {
-    let [Scalar::Text(key), Scalar::Text(own), Scalar::Text(body), Scalar::Text(k), Scalar::Text(state), Scalar::Integer(rev)] =
-        values
+    let [
+        Scalar::Text(key),
+        Scalar::Text(own),
+        Scalar::Text(body),
+        Scalar::Text(k),
+        Scalar::Text(state),
+        Scalar::Integer(rev),
+    ] = values
     else {
         return Err(StoreError::Decode);
     };
@@ -337,7 +347,7 @@ impl NativeRows {
                 owner: scope.tenant.to_string(),
                 body: next.to_string(),
                 kind: "FENCE",
-                state: "ACTIVE",
+                state: "ACTIVE".into(),
                 revision: revision(scope.policy_revision)?,
             },
         ));
@@ -624,7 +634,7 @@ impl ShipAccessStore {
     }
     /// Current native allocator fence for the trusted scoped registry loader.
     pub fn authority_fence(&self, context: &ShipContext) -> Result<u64, StoreError> {
-        let snap = self.0 .0.snapshot(self.0 .0.scope)?;
+        let snap = self.0.0.snapshot(self.0.0.scope)?;
         snap.domain
             .revalidate(context)
             .map_err(|_| StoreError::Denied)?;
@@ -639,7 +649,7 @@ impl ShipAccessStore {
         id: Uuid,
         may_inspect_others: bool,
     ) -> Result<(Grant, u64), StoreError> {
-        let snap = self.0 .0.snapshot(self.0 .0.scope)?;
+        let snap = self.0.0.snapshot(self.0.0.scope)?;
         snap.domain
             .revalidate(context)
             .map_err(|_| StoreError::Denied)?;
@@ -663,8 +673,8 @@ impl ShipAccessStore {
     }
     /// Current member grants only. Scope and policy are checked again at use.
     pub fn own_grants(&self, ctx: &ShipContext, now: u64) -> Result<(Vec<Grant>, u64), StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         snap.domain
             .revalidate(ctx)
             .map_err(|_| StoreError::Denied)?;
@@ -679,7 +689,7 @@ impl ShipAccessStore {
         user: Uuid,
         now: u64,
     ) -> Result<(Vec<Grant>, u64, Uuid), StoreError> {
-        let snap = self.0 .0.snapshot(self.0 .0.scope)?;
+        let snap = self.0.0.snapshot(self.0.0.scope)?;
         let ctx = snap.domain.select(user).map_err(|_| StoreError::Denied)?;
         let grants = self.own_grants_at(&snap, &ctx, now)?;
         self.0.recheck(&snap)?;
@@ -694,7 +704,7 @@ impl ShipAccessStore {
         ctx: &ShipContext,
         now: u64,
     ) -> Result<Vec<Grant>, StoreError> {
-        let scope = self.0 .0.scope;
+        let scope = self.0.0.scope;
         let rows =
             self.0
                 .list::<GrantRecord>(snap, &format!("@grant/{}", scope.tenant), "GRANT_V1")?;
@@ -741,7 +751,7 @@ impl ShipAccessStore {
         if id.is_nil() {
             return Err(StoreError::Denied);
         }
-        let ship = self.0 .0.scope.tenant;
+        let ship = self.0.0.scope.tenant;
         let (r, rev, state) = self
             .0
             .read::<GrantRecord>(
@@ -778,7 +788,7 @@ impl ShipAccessStore {
         if id.is_nil() {
             return Err(StoreError::Denied);
         }
-        let ship = self.0 .0.scope.tenant;
+        let ship = self.0.0.scope.tenant;
         let (r, rev, state) = self
             .0
             .read::<DelegationRecord>(
@@ -813,7 +823,7 @@ impl ShipAccessStore {
         if id.is_nil() {
             return Err(StoreError::Denied);
         }
-        let ship = self.0 .0.scope.tenant;
+        let ship = self.0.0.scope.tenant;
         let (r, rev, state) = self
             .0
             .read::<McpSession>(
@@ -846,7 +856,7 @@ impl ShipAccessStore {
         ctx: &ShipContext,
         resources: &[InventoryResource],
     ) -> Result<Organization, StoreError> {
-        super::organization::ShipOrganizationStore(self.0 .0.clone()).load_at(snap, ctx, resources)
+        super::organization::ShipOrganizationStore(self.0.0.clone()).load_at(snap, ctx, resources)
     }
     pub fn issue_member_grant(
         &self,
@@ -858,8 +868,8 @@ impl ShipAccessStore {
         request: GrantRequest,
         now: u64,
     ) -> Result<Grant, StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         if snap.fence_version != expected_fence {
             return Err(StoreError::Conflict);
         }
@@ -930,8 +940,8 @@ impl ShipAccessStore {
         expected_revision: u64,
         now: u64,
     ) -> Result<(), StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         if snap.fence_version != expected_fence {
             return Err(StoreError::Conflict);
         }
@@ -979,8 +989,8 @@ impl ShipAccessStore {
         may_delegate: bool,
         now: u64,
     ) -> Result<(Delegation, Vec<Grant>), StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         if snap.fence_version != expected_fence {
             return Err(StoreError::Conflict);
         }
@@ -1057,8 +1067,8 @@ impl ShipAccessStore {
         expected_revision: u64,
         may_manage_others: bool,
     ) -> Result<(), StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         if snap.fence_version != expected_fence {
             return Err(StoreError::Conflict);
         }
@@ -1106,8 +1116,8 @@ impl ShipAccessStore {
         proof: McpProof<'_>,
         now: u64,
     ) -> Result<(), StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         if snap.fence_version != expected_fence {
             return Err(StoreError::Conflict);
         }
@@ -1158,8 +1168,8 @@ impl ShipAccessStore {
         request: Uuid,
         may_manage_others: bool,
     ) -> Result<(), StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         if snap.fence_version != expected_fence {
             return Err(StoreError::Conflict);
         }
@@ -1208,8 +1218,8 @@ impl ShipAccessStore {
         context: &ShipContext,
         request: Uuid,
     ) -> Result<Option<(Uuid, String, u64)>, StoreError> {
-        let scope = self.0 .0.scope;
-        let snap = self.0 .0.snapshot(scope)?;
+        let scope = self.0.0.scope;
+        let snap = self.0.0.snapshot(scope)?;
         snap.domain
             .revalidate(context)
             .map_err(|_| StoreError::Denied)?;
