@@ -2,6 +2,8 @@
 //! with Zero Horizon's real local pairing/configuration authority. No data
 //! plane, release permission, application execution or alternative router.
 pub mod checkpoint;
+#[cfg(target_os = "linux")]
+pub mod owner;
 
 use anp_core::{
     control_lifecycle::Event,

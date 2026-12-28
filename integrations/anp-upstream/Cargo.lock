@@ -1320,6 +1320,9 @@ dependencies = [
  "mini-horizon-v2",
  "rcgen",
  "rustls",
+ "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "zero-workload",
 ]

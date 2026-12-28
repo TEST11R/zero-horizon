@@ -40,6 +40,15 @@ use zero_horizon_anp_upstream::checkpoint::*;
 use zh_platform::durable::{DurableStore, FileDurableStore, PublisherBoundWitness};
 #[test]
 fn restore_signed_peers_through_zero_store() {
+    exercise(None);
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn owner_activation_checks_live_node_and_master() {
+    exercise(Some(false));
+    exercise(Some(true));
+}
+fn exercise(owner: Option<bool>) {
     let local = EndpointId::from_pinned_bytes([8; 48]);
     let auth = LocalAuthentication::from_authenticated_local_operator(local);
     let operator = Authentication::LocalOperator(&auth);
@@ -103,7 +112,7 @@ fn restore_signed_peers_through_zero_store() {
 
     let role = Destination::Node(endpoint);
     let at = At(100);
-    let prepare = |key: u8, floor: u64, master: bool| {
+    let inputs = || {
         let mut signers = SignerSet::new();
         signers.enroll(enrollment.clone()).unwrap();
         let mut policy = LocalPolicy::new();
@@ -127,6 +136,10 @@ fn restore_signed_peers_through_zero_store() {
                 At(100).now(),
             )
             .unwrap();
+        (signers, policy, scope, id)
+    };
+    let prepare = |key: u8, floor: u64, master: bool| {
+        let (signers, policy, scope, id) = inputs();
         let request = AccessRequest {
             capability_id: id,
             audience: endpoint,
@@ -215,7 +228,9 @@ fn restore_signed_peers_through_zero_store() {
     let open = || slot(false, false).restore(prepare(9, 0, false));
     assert!(open().is_err());
     let mut store = FileDurableStore::open(&dir).unwrap();
-    let initial = prepare(9, 0, false).enrollment_row().unwrap();
+    let initial = prepare(9, 0, owner.unwrap_or(false))
+        .enrollment_row()
+        .unwrap();
     let row = store.put(SLOT, 1, &initial).unwrap();
     store.checkpoint().unwrap();
     drop(store);
@@ -226,6 +241,130 @@ fn restore_signed_peers_through_zero_store() {
         sequence: 1,
         digest: row.digest,
     });
+    #[cfg(target_os = "linux")]
+    if let Some(master) = owner {
+        use std::os::unix::fs::PermissionsExt;
+        use zero_horizon_anp_upstream::owner::OwnerActivation;
+        use zero_workload::OperatingMode;
+        use zh_platform::{anp_topology::DraftTopologyFence, host_runtime::HostRuntime};
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let worker = std::env::current_exe().unwrap();
+        let mut host =
+            HostRuntime::create(dir.join("host"), &worker, [91; 32], OperatingMode::HostOs)
+                .unwrap();
+        let local_node = host.local_node_id();
+        let (fence, destination) = if master {
+            host.record_arcum_installation_detected().unwrap();
+            host.record_arcum_configuration_validated().unwrap();
+            (
+                DraftTopologyFence::arcum_master(&host, now, now + 60000).unwrap(),
+                "arcum-master".to_owned(),
+            )
+        } else {
+            let other =
+                HostRuntime::create(dir.join("other"), &worker, [92; 32], OperatingMode::HostOs)
+                    .unwrap();
+            let key = host.local_node_public_key();
+            let invitation = host
+                .issue_local_group_invitation("lab-group", &local_node, 1, now + 120000)
+                .unwrap();
+            host.apply_local_group_invitation(&invitation, key).unwrap();
+            let signed = host
+                .issue_local_group_invitation("lab-group", &other.local_node_id(), 1, now + 120000)
+                .unwrap();
+            (
+                DraftTopologyFence::local_peer(
+                    &host,
+                    &signed,
+                    key,
+                    other.local_node_public_key(),
+                    now,
+                )
+                .unwrap(),
+                other.local_node_id(),
+            )
+        };
+        let runtime = Arc::new(Mutex::new(host));
+        let profile = dir.join("owner.json");
+        let activate = |advert: &[u8], revoked: bool| {
+            let (mut signers, policy, _, _) = inputs();
+            if revoked {
+                signers.revoke(oid(n)).unwrap();
+            }
+            OwnerActivation {
+                runtime: runtime.clone(),
+                fence: fence.clone(),
+                profile: profile.clone(),
+                local,
+                enrollment: enrollment.clone(),
+                signers,
+                policy,
+                slot: slot(false, false),
+            }
+            .activate(&[9; 32], advert, operator, &at)
+        };
+        let hex = |id: EndpointId| {
+            id.as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        let cfg = serde_json::json!({"version":1,"local_node":local_node,"destination":destination,
+    "local_pin":hex(local),"remote_pin":hex(endpoint),"signer":oid(n).as_bytes(),"capability":oid(n+10).as_bytes(),
+    "address":addr(443),"minimum_sequence":0,"publisher":"lab-node","generation":3,
+    "witness_public_key":slot(false,false).witness_public_key,"valid_from_ms":now,"expires_ms":now+60000});
+        let one = record(1, 443, a, b, n);
+        assert!(activate(&one, false).is_err());
+        fs::write(&profile, cfg.to_string()).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(activate(&one, false).is_err());
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+        for (field, value) in [
+            ("destination", serde_json::json!("other")),
+            ("generation", serde_json::json!(4)),
+            ("expires_ms", serde_json::json!(now)),
+            ("witness_public_key", serde_json::json!(vec![1; 32])),
+            ("ready", serde_json::json!(true)),
+        ] {
+            let mut bad = cfg.clone();
+            bad[field] = value;
+            fs::write(&profile, bad.to_string()).unwrap();
+            assert!(activate(&one, false).is_err());
+        }
+        fs::write(&profile, cfg.to_string()).unwrap();
+        assert!(activate(&one, true).is_err());
+        let mut bad = one.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(activate(&bad, false).is_err());
+        let active = activate(&one, false).unwrap();
+        assert_eq!(active.observe(operator, &at).unwrap().sequence, 1);
+        fs::remove_file(&profile).unwrap();
+        assert!(active.observe(operator, &at).is_err());
+        fs::write(&profile, cfg.to_string()).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(activate(&one, false).is_err());
+        let mut next = activate(&record(2, 443, a, b, n), false).unwrap();
+        assert_eq!(next.observe(operator, &at).unwrap().sequence, 2);
+        if !master {
+            runtime
+                .lock()
+                .unwrap()
+                .record_arcum_installation_detected()
+                .unwrap();
+            assert!(next.observe(operator, &at).is_err());
+        } else {
+            next.revoke_capability(oid(n + 10)).unwrap();
+            assert!(next.observe(operator, &at).is_err());
+            assert!(activate(&record(3, 443, a, b, n), false).is_err());
+        }
+        assert!(remote_transport().is_err());
+        fs::remove_dir_all(dir).unwrap();
+        return;
+    }
     let mut live = open().unwrap();
     assert!(slot(true, false).restore(prepare(9, 0, false)).is_err());
     let mut wrong = slot(false, false);
