@@ -107,3 +107,35 @@ and diagnostics must never be logged by the embedding.
 Local sandbox checks covered the pipe and measurement logic and synthetic
 AMF authorization tests. A successful run of the older fixed fixture
 does not qualify the new private-input path.
+
+### Native reusable private-prompt response (ERA)
+
+Exact source 37c1a593e1b4bf311fbb587da3e5437b43001e4e, tree
+c3bcc1dba3f4bf131a68d11f3cbe9d4bf976ad19, independently fetched and
+tested on ERA ARM64, Rust 1.89, locked offline. Both network and mount
+namespaces were private; the existing independently verified model and
+binary directory was bind-mounted read-only in the disposable namespace.
+No production mount or service was changed.
+
+    cargo test --locked --offline --test bridge local_cpu_private_prompt -- --ignored --exact --nocapture
+
+PASS: two different synthetic authorized prompts returned 27 and 36
+bytes respectively, with 8 and 10 sampled tokens measured from the
+actual pinned runtime, not the requested budget substituted for
+measurement. Requests were conveyed via the private input pipe, and
+wrong pilot and grant replay were refused. The real caller-bound result
+was released through existing AMF and receipt-checked Host OS Workload.
+Additional regression: 49 Workload tests, five ordinary AMF tests and
+strict all-target Clippy for both crates passed. The real two-prompt
+test took 0.46 seconds for the isolated test run.
+
+This is a reusable bounded prompt path for the exact qualified local CPU
+test-model profile, not arbitrary-model support, protected ZeroNative
+inference, a browser or signed production activation. No prompt
+or output content is published. AI work, NOT RELEASE, not independently
+reviewed by a human specialist.
+
+Evidence log SHA-256:
+- Native two-prompt test: 1f326401f84a4a250f71a187ce1eadc017758dcb4ea2a98635ab07a2db461746
+- Workload regression: 075b0bbbe844f1b1fe5090c58f81de7c424fd3ca6f3ce6273c670110511eade5
+- AMF regression: 6ea688c113f1c6ed5da7f08f5a34be6e0ce11f3ec1b0272f41a02651c0165f6d
