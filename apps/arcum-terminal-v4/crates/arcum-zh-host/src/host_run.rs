@@ -513,7 +513,7 @@ mod platform_amf_outcome_tests {
 
     #[test]
     #[ignore = "requires the disposable real integrated platform fixture"]
-    fn actual_zero_horizon_owned_metric_client() {
+    fn actual_zero_horizon_owned_ai_client() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
         let root = PathBuf::from(std::env::var_os("ZH_AMF_CLIENT_FIXTURE_ROOT").unwrap())
             .canonicalize()
@@ -522,7 +522,15 @@ mod platform_amf_outcome_tests {
             fs::read_to_string(root.join("fixture-marker")).unwrap(),
             "AMF_PLATFORM_NATIVE_V1\n"
         );
-        let input = root.join("trusted-startup/terminal-client-request.json");
+        let kind = std::env::var("ZH_AMF_CLIENT_FIXTURE_KIND").unwrap();
+        let (service, operation) = match kind.as_str() {
+            "metric" => ("ai.distributed-intelligence", "metric.calc"),
+            "cpu" => ("ai.local-inference", "ai.infer"),
+            _ => panic!("unknown owned AI fixture"),
+        };
+        let input = root.join(format!(
+            "trusted-startup/terminal-client-{kind}-request.json"
+        ));
         let meta = fs::symlink_metadata(&input).unwrap();
         assert!(meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o777 == 0o600);
         let raw = fs::read(&input).unwrap();
@@ -531,8 +539,8 @@ mod platform_amf_outcome_tests {
         let pin: [u8; 32] = serde_json::from_value(v["pin"].clone()).unwrap();
         let expires = v["expires"].as_u64().unwrap();
         let request = v["request"].clone();
-        assert_eq!(request["service"], "ai.distributed-intelligence");
-        assert_eq!(request["operation"], "metric.calc");
+        assert_eq!(request["service"], service);
+        assert_eq!(request["operation"], operation);
         let socket = root.join("external-platform.sock");
         assert!(
             fs::symlink_metadata(&socket)
@@ -551,10 +559,12 @@ mod platform_amf_outcome_tests {
             (*seen == pin).then(|| ("ship-a".into(), "pilot-a".into(), expires))
         }));
         let result = upstream(&pin, "ship-a", "pilot-a", expires, "amf/call", request)
-            .expect("actual Terminal host refused metric");
+            .expect("actual Terminal host refused owned AI call");
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let output = root.join("trusted-startup/terminal-client-result.json");
+        let output = root.join(format!(
+            "trusted-startup/terminal-client-{kind}-result.json"
+        ));
         let mut out = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -564,7 +574,7 @@ mod platform_amf_outcome_tests {
         out.write_all(&serde_json::to_vec(&result).unwrap())
             .unwrap();
         out.sync_all().unwrap();
-        println!("REAL-TERMINAL-OWNED-METRIC-CLIENT-PASS");
+        println!("REAL-TERMINAL-OWNED-AI-CLIENT-PASS kind={kind}");
     }
 
     #[test]

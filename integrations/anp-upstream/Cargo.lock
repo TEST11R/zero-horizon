@@ -528,10 +528,11 @@ dependencies = [
 [[package]]
 name = "mini-horizon-anp-adapter"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009#af7842368fb62d47cfbfa83829db6373bf803009"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=0b0654c1af2db528f29f07c96bacfa0bb1ce3e70#0b0654c1af2db528f29f07c96bacfa0bb1ce3e70"
 dependencies = [
  "anp-core 0.1.0 (git+https://github.com/TEST11R/arcum-protocol-build?rev=55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7)",
  "anp-transport-quic",
+ "aws-lc-rs",
  "mh-anp",
  "mh-profile",
 ]
@@ -1314,10 +1315,14 @@ dependencies = [
  "anp-core 0.1.0 (git+https://github.com/TEST11R/arcum-protocol-build?rev=55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7)",
  "anp-keys-aws-lc",
  "anp-transport-quic",
+ "aws-lc-rs",
  "mini-horizon-anp-adapter",
  "mini-horizon-v2",
  "rcgen",
  "rustls",
+ "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "zero-workload",
 ]

@@ -577,6 +577,57 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     );
 }
 
+fn real_terminal_call(
+    data: &Path,
+    session: &platform_amf::OwnerLoginSession,
+    attempt: &Value,
+    kind: &str,
+) -> Option<Value> {
+    let binary = PathBuf::from(std::env::var_os("AMF_PLATFORM_REAL_TERMINAL_TEST_BIN")?)
+        .canonicalize()
+        .unwrap();
+    assert!(binary.is_file());
+    assert!(matches!(kind, "cpu" | "metric"));
+    let raw = fs::read(&binary).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&raw)),
+        std::env::var("AMF_PLATFORM_REAL_TERMINAL_TEST_SHA").unwrap()
+    );
+    let root = data.parent().unwrap();
+    let input = root.join(format!(
+        "trusted-startup/terminal-client-{kind}-request.json"
+    ));
+    private(
+        &input,
+        &serde_json::to_vec(
+            &json!({"pin":session.pin,"expires":session.expires,"request":attempt}),
+        )
+        .unwrap(),
+    );
+    assert!(
+        Command::new(binary)
+            .args([
+                "host_run::platform_amf_outcome_tests::actual_zero_horizon_owned_ai_client",
+                "--ignored",
+                "--exact",
+                "--nocapture"
+            ])
+            .env("ZH_AMF_CLIENT_FIXTURE_ROOT", root)
+            .env("ZH_AMF_CLIENT_FIXTURE_KIND", kind)
+            .status()
+            .unwrap()
+            .success()
+    );
+    Some(
+        serde_json::from_slice(
+            &fs::read(root.join(format!(
+                "trusted-startup/terminal-client-{kind}-result.json"
+            )))
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+}
 fn external_cpu(
     socket: &Path,
     data: &Path,
@@ -675,6 +726,29 @@ fn external_cpu(
         .lock()
         .unwrap()
         .insert(resource.clone(), mode != "denied");
+    if mode == "allowed"
+        && let Some(result) = real_terminal_call(data, session, &attempt, "cpu")
+    {
+        let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
+        let output: zero_horizon_amf_upstream::InferResult =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output.tokens, 8);
+        assert!(
+            output
+                .workload_receipt
+                .as_ref()
+                .is_some_and(|r| r.verify_host_managed())
+        );
+        assert!(
+            gateway_call(socket, &session.pin, "amf/submit", attempt, session.expires).is_err()
+        );
+        println!(
+            "ACTUAL-TERMINAL-TO-ZERO-LOCAL-CPU-PASS pinned model tokens={} bytes={} receipt, replay refused",
+            output.tokens,
+            output.text.len()
+        );
+        return;
+    }
     let effect_before = fixture.effect_calls.load(Ordering::SeqCst);
     let submit_at = now();
     println!(
@@ -907,41 +981,8 @@ fn external_metric(
         .unwrap()
         .insert(resource, mode != "denied");
     if mode == "allowed"
-        && let Some(binary) = std::env::var_os("AMF_PLATFORM_REAL_TERMINAL_TEST_BIN")
+        && let Some(result) = real_terminal_call(data, session, &attempt, "metric")
     {
-        let binary = PathBuf::from(binary).canonicalize().unwrap();
-        assert!(binary.is_file());
-        let raw = fs::read(&binary).unwrap();
-        assert_eq!(
-            hex::encode(Sha256::digest(&raw)),
-            std::env::var("AMF_PLATFORM_REAL_TERMINAL_TEST_SHA").unwrap()
-        );
-        let root = data.parent().unwrap();
-        let input = root.join("trusted-startup/terminal-client-request.json");
-        private(
-            &input,
-            &serde_json::to_vec(
-                &json!({"pin":session.pin,"expires":session.expires,"request":attempt}),
-            )
-            .unwrap(),
-        );
-        assert!(
-            Command::new(binary)
-                .args([
-                    "host_run::platform_amf_outcome_tests::actual_zero_horizon_owned_metric_client",
-                    "--ignored",
-                    "--exact",
-                    "--nocapture"
-                ])
-                .env("ZH_AMF_CLIENT_FIXTURE_ROOT", root)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let result: Value = serde_json::from_slice(
-            &fs::read(root.join("trusted-startup/terminal-client-result.json")).unwrap(),
-        )
-        .unwrap();
         let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
         let answer = zero_horizon_r2d2_metric::check_answer(
             &payload,
