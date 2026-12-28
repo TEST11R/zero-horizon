@@ -33,6 +33,7 @@ dependencies = [
  "axum",
  "ed25519-dalek",
  "hex",
+ "libssdb",
  "rustix",
  "serde",
  "serde_json",

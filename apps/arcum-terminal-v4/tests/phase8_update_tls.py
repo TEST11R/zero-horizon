@@ -37,7 +37,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         try:
             conn.request(self.command,self.path,data if data else None,headers)
             result=conn.getresponse();body=result.read()
-            statuses.append((self.path,result.status))
+            statuses.append((self.path.split("?",1)[0],result.status))
             self.send_response(result.status)
             for k,v in result.getheaders():
                 if k.lower() not in ("connection","content-length","transfer-encoding","server","date"):self.send_header(k,v)
@@ -138,9 +138,9 @@ try:
     # channel until the platform transport is independently bound.
     probe=subprocess.run([device/"arcum-enroll","probe-uplink",device],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
     assert probe.returncode!=0 and b"Bridge unavailable (HTTP 503)" in probe.stderr
-    assert statuses[-1][0].startswith("/v4/agent/ws?") and statuses[-1][1]==503
+    assert statuses[-1][0]=="/v4/agent/ws" and statuses[-1][1]==503
     assert not probe.stdout
-    print("PHASE8-ENROLLED-UPLINK-UNBOUND-PASS")
+    print("PHASE8-ENROLLED-UPLINK-UNAVAILABLE-PASS")
     # Optional independently built third artifact tests the local updater's
     # retained rollback refusal. The fixture does not issue a new C manifest,
     # run a service manager, or archive/delete the previous recovery image.
@@ -169,7 +169,7 @@ try:
     print("PHASE8-ACTUAL-SIGNED-UPDATE-REVOKED-REFUSED-PASS")
     revoked_probe=subprocess.run([device/"arcum-enroll","probe-uplink",device],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
     assert revoked_probe.returncode!=0 and b"Bridge refused request (HTTP 403)" in revoked_probe.stderr
-    assert statuses[-1][0].startswith("/v4/agent/ws?") and statuses[-1][1]==403
+    assert statuses[-1][0]=="/v4/agent/ws" and statuses[-1][1]==403
     assert not revoked_probe.stdout
     print("PHASE8-REVOKED-UPLINK-REFUSED-PASS")
 finally:

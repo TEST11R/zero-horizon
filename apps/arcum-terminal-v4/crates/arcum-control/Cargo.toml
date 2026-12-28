@@ -31,6 +31,7 @@ rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+libssdb = { workspace = true }
 arcum-updater = { path = "../arcum-updater" }
 ed25519-dalek = { workspace = true }
 
