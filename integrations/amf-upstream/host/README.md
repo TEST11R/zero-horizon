@@ -263,3 +263,32 @@ Local x86-64 checks covered both host variants, typed scope, synthetic
 policy withdrawal, fail-closed preflight and Python syntax. The integrated
 native HTTPS model run requires the isolated ARM64 environment. Earlier
 direct model tests are separate evidence.
+
+### ARM64 ERA stage and regression checkpoint
+
+Exact source afc7464afb2c59e1e429743a1e9b996e946124dd, tree
+28b99c0b6f35b9754f9f03e83ed6bc9c52dfef22, independently fetched on
+ERA. Rust 1.89 locked offline ARM64 optimized stage succeeded with
+amf-cpu-lab. Staged arcum-zh-host SHA-256
+53c8e7fa5927dc4e5454f271633e62a3797c9cf504ef41e3d957bfccb2ae42c4.
+The unchanged tracked launcher and TLS proxy matched their build
+receipt SHA-256, respectively
+038cc06d202e672c25bc206cf0b9f1952a58c7e6b9a51cecf844f6440f7867ad
+and f51d23c719e873c9be7e3519081c421e0cc2224913eb964d2a069061ae8e9001.
+Build receipt explicitly recorded release_signed=false and
+activation_authorized=false. The separate pinned Mini Horizon V2
+checkout 4b79b000835cc84a01c6c8a5a068a22e679b6ccc was verified clean.
+
+14 host tests passed, one native issuer fixture ignored. These included
+exact typed caller, policy withdrawal, and existing Terminal regression.
+Advisory Clippy passed with four existing shared-code warnings; strict
+Clippy is not claimed for the host crate.
+
+The dedicated isolated native HTTPS fixture invocation was refused
+before execution by the registered Fleet's command review. No
+network test issued a request and no real HTTPS CPU response is
+claimed. This is not a product runtime failure. Do not circumvent that
+denial or treat the staged binary as approved for live use. The earlier
+actual private-prompt AMF/Workload hook qualification remains separate
+verified evidence. No live services, policies or panels were changed.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
