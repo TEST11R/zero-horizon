@@ -1,4 +1,6 @@
 """Real Bridge assets in Chromium with intercepted disposable HTTP fixtures."""
+import hashlib
+import json
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
@@ -6,6 +8,7 @@ assets = Path(__file__).resolve().parents[1] / "crates/arcum-control/src/native_
 origin = "https://bridge.invalid"
 ship = "11111111-1111-4111-8111-111111111111"
 provider = "22222222-2222-4222-8222-222222222222"
+calls = []
 rows = []
 writes = []
 role = "Master"
@@ -19,16 +22,42 @@ def respond(route):
     if path in ("/v4/bridge", "/v4/bridge.js", "/v4/bridge.css"):
         return route.fulfill(path=assets / (path.split("/")[-1] if "." in path else "bridge.html"))
     if path == "/v4/ship/bootstrap":
-        return route.fulfill(json=dict(ship=ship, role=role, grants=[], fence=1))
+        return route.fulfill(json=dict(ship=ship, pilot_id=ship, role=role, grants=[], fence=1))
     if path == "/v4/gateway/catalog":
-        return route.fulfill(json=dict(ship=ship, registered=rows, platform_status="unavailable"))
+        return route.fulfill(json=dict(ship=ship, registered=rows, pilot=ship, platform_status="current", platform=dict(guard="required_per_call", revision=7, digest="a"*64, expires=2100000000, services=[dict(service="ai.local-inference", provider="ai.local-llm", operations=["health", "ai.infer"])] )))
+    if path == "/v4/gateway/providers/" + provider + "/test":
+        assert req.post_data_json["probe"]["operation"] == "health"
+        return route.fulfill(json={"payload": []})
+    if path == "/v4/gateway/invoke":
+        body = req.post_data_json
+        calls.append(body)
+        assert body["expected"] == dict(ship=ship, pilot=ship, revision=1)
+        params = body["params"]
+        assert json.loads(bytes(params["payload"])) == dict(prompt="Hello", max_tokens=12)
+        if len(calls) == 1:
+            return route.fulfill(status=403, json=dict(error="approval_required", approval_id=provider))
+        if len(calls) == 2:
+            assert body["approval_id"] == provider and params == calls[0]["params"]
+        result = dict(nonce=params["nonce"] if len(calls)==2 else [0]*16,
+                      request_digest=hashlib.sha256(bytes(params["payload"])).hexdigest(),
+                      caller="fixture", metadata_digest="b"*64, tokens=3, text="Fixture response",
+                      workload_receipt=dict(mode="host_managed_not_fully_activated", task_id=5, attempt=1,
+                                            artifact_metadata_digest="c"*64, admission=[1]*32, execution=[2]*32))
+        return route.fulfill(json=dict(payload=list(json.dumps(result).encode())))
     if path == "/v4/gateway/providers":
         assert req.method == "POST" and req.headers["origin"] == origin
-        assert req.post_data_json == dict(expected_ship=ship, provider="local_llm", name="Lab")
+        if req.post_data_json["provider"] != "local_llm":
+            kind = req.post_data_json["provider"]
+            assert req.post_data_json == dict(expected_ship=ship, expected_pilot=ship, provider=kind, name="External", secret_value="fixture-only")
+            writes.append(kind)
+            binding = dict(id=provider, ship=ship, enabled=True, revision=1, kind=kind)
+            rows[:] = [dict(binding=binding, name="External", has_vault_secret=True)]
+            return route.fulfill(status=201, json=dict(binding=binding, has_vault_secret=True, canonical_activation="not_granted_by_registration"))
+        assert req.post_data_json == dict(expected_ship=ship, expected_pilot=ship, provider="local_llm", name="Lab")
         writes.append(req.method)
         binding = dict(id=provider, ship=ship, enabled=True, revision=1, kind="local_llm")
         rows.append(dict(binding=binding, name="<b>Lab</b>", has_vault_secret=False))
-        return route.fulfill(status=201, json=dict(binding=binding, canonical_activation="not_granted_by_registration"))
+        return route.fulfill(status=201, json=dict(binding=binding, has_vault_secret=False, canonical_activation="not_granted_by_registration"))
     if path == "/v4/gateway/providers/" + provider:
         assert req.method == "DELETE" and req.headers["origin"] == origin
         writes.append(req.method)
@@ -51,9 +80,29 @@ with sync_playwright() as pw:
     page.get_by_text("Register local LLM", exact=True).click()
     expect(page.locator("#providers-status")).to_contain_text("Change verified")
     expect(page.locator("#providers-list")).to_contain_text("<b>Lab</b>")
+    page.get_by_text("Test provider", exact=True).click()
+    expect(page.locator("#providers-list")).to_contain_text("Health is unverified")
+    for step in range(2):
+        page.locator("#providers-read").click()
+        page.get_by_label("Local prompt").fill("Hello")
+        page.get_by_text("Run local inference", exact=True).click()
+        if step == 0:
+            page.get_by_text("Submit approved request", exact=True).click()
+            expect(page.locator("#providers-list")).to_contain_text("Fixture response")
+        else:
+            expect(page.locator("#providers-list")).to_contain_text("No verified result")
+            expect(page.locator("#providers-list")).not_to_contain_text("Fixture response")
     page.once("dialog", lambda dialog: dialog.accept())
     page.get_by_text("Disable binding", exact=True).click()
     expect(page.locator("#providers-list")).to_contain_text("Disabled · revision 2")
+    for kind in ["open_ai", "hugging_face"]:
+        page.locator("#providers-kind").select_option(kind)
+        page.locator("#providers-name").fill("External")
+        page.locator("#providers-key").fill("fixture-only")
+        page.get_by_text("Register with Vault", exact=True).click()
+        expect(page.locator("#providers-list")).to_contain_text(kind)
+        expect(page.locator("#providers-key")).to_have_value("")
+        expect(page.locator("#providers-list")).not_to_contain_text("fixture-only")
     rows[0]["binding"]["ship"] = provider
     page.locator("#providers-read").click()
     expect(page.locator("#providers-status")).to_contain_text("unavailable")
@@ -65,6 +114,6 @@ with sync_playwright() as pw:
     page.locator("#providers-read").click()
     expect(page.locator("#providers-status")).to_contain_text("0 registered")
     expect(page.locator("#providers-add")).to_be_hidden()
-    assert writes == ["POST", "DELETE"] and not errors, errors
+    assert writes == ["POST", "DELETE", "open_ai", "hugging_face"] and not errors, errors
     browser.close()
     print("Gateway bindings browser passed")

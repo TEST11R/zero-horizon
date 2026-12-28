@@ -95,7 +95,7 @@ async function collectPages(path,first,load){
 function field(target,label,value){el(target).append(node('dt',label),node('dd',value));}
 function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
 function clearInventory(){if(inventoryRequest){inventoryRequest.abort();inventoryRequest=null;}inventoryData=null;selectedType='all';el('resources').replaceChildren();el('relations').replaceChildren();el('types').replaceChildren();el('boxes').replaceChildren();el('server-total').textContent='—';clearWork();}
-function clear(){resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
+function clear(){resetBindings.pilot=null;resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
 function status(text,error=false){el('status').textContent=text;el('status').className=error?'error':'';}
 function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
 function isServer(r){return r.resource_type.id==='server';}
@@ -168,7 +168,7 @@ async function refreshJobs(announce=false){
  }
 }
 function showOrders(v){el('orders').replaceChildren();for(const o of v.orders){const tr=node('tr');const currency=String.fromCharCode(...o.currency);for(const t of [o.id,o.term,o.amount_minor+' '+currency,date(o.starts),date(o.ends),o.state,o.budget_held?'Held':'Not held'])tr.append(node('td',t));el('orders').append(tr);}el('orders-state').textContent=v.orders.length?v.orders.length+' own acquisitions':'No own acquisitions recorded.';}
-async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;el('enroll-open').hidden=s.role!=='Master';el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
+async function refresh(){const seq=++gen;++invGen;if(refreshRequest)refreshRequest.abort();jobsRequest?.abort();const controller=new AbortController();refreshRequest=controller;clear();el('reload').disabled=true;status('Loading Ship…');try{const s=await get('/v4/ship/bootstrap',{controller});if(seq!==gen)return;if(!uuid(s.ship))throw Error('Invalid Ship identity');shipId=s.ship;resetBindings.pilot=s.pilot_id;el('enroll-open').hidden=s.role!=='Master';el('ship-mode').textContent=s.mode||'Unknown';el('ship-name').textContent='SHIP '+s.ship.slice(0,8).toUpperCase();el('hero-name').textContent=el('ship-name').textContent;const pilotKind=s.pilot_kind==='AiAgent'?'AI Agent':'Human';const shipsList=Array.isArray(s.ships)&&s.ships.length?s.ships:[s.ship];el('ship-role').textContent=s.role+' ('+pilotKind+') · '+s.ship+(shipsList.length>1?' · '+shipsList.length+' Ships':'');field('ship','Ship',s.ship);field('ship','Rank',s.role);field('ship','Pilot type',pilotKind);if(s.pilot_id)field('ship','Pilot ID',s.pilot_id);field('ship','Ships in session',shipsList.join(', '));field('ship','Membership revision',s.membership_revision);field('ship','Policy revision',s.policy_revision);
  if(!Array.isArray(s.grants)||!Number.isSafeInteger(s.fence)||s.fence<=0)throw Error('Invalid Ship authority view');const available=s.grants.filter(x=>x.capability==='InventoryRead'&&uuid(x.id));for(const a of available){const o=node('option',grantTitle(a));o.value=a.id;el('grant').append(o);}el('grant').disabled=!available.length;status('Ship loaded');await inventory();if(seq!==gen)return;
  await refreshJobs();
  if(seq!==gen)return;try{const ent=await get('/v4/ship/entitlements',{controller});if(seq!==gen)return;if(ent.ship_id===shipId){const tierNames={base_local:'Base / Local',standard_10g:'Standard (10 GB)',level3_pro_50g:'Level 3 Pro (50 GB)'};const execNames={local_direct:'Local / Direct (IP 1 -> IP 2)',level3_backend_executor:'Level 3 Backend Server Executors'};const fmtB=b=>b>=1073741824?(b/1073741824).toFixed(b%1073741824?1:0)+' GB':b>=1048576?(b/1048576).toFixed(1)+' MB':b>=1024?(b/1024).toFixed(1)+' KB':b+' B';field('ship','Plan',tierNames[ent.plan_tier]||ent.plan_tier);field('ship','Cloud storage',fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes));field('ship','Inventory',ent.inventory_used+' / '+ent.inventory_limit);field('ship','Executor tier',execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed);if(el('term-plan'))el('term-plan').textContent=tierNames[ent.plan_tier]||ent.plan_tier;if(el('term-storage'))el('term-storage').textContent=fmtB(ent.cloud_storage_used_bytes)+' / '+fmtB(ent.cloud_storage_quota_bytes);if(el('term-inventory'))el('term-inventory').textContent=ent.inventory_used+' / '+ent.inventory_limit;if(el('term-executor'))el('term-executor').textContent=execNames[ent.executor_mode_allowed]||ent.executor_mode_allowed;}}catch(_){}
@@ -856,6 +856,7 @@ function resetBindings(message=''){
  el('providers-status').textContent=message;
  el('providers-add').hidden=true;
  el('providers-add').reset();
+ resetProviderKey();
  el('providers-read').disabled=false;
  return state;
 }
@@ -874,17 +875,19 @@ async function shipBindings(change){
   if(change){
    const remove=change.id!==undefined;
    if(remove&&!uuid(change.id))throw Error();
-   const r=await fetch('/v4/gateway/providers'+(remove?'/'+change.id:''),{
+   const request=fetch('/v4/gateway/providers'+(remove?'/'+change.id:''),{
     method:remove?'DELETE':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
     signal:controller.signal,headers:{'Content-Type':'application/json'},
-    body:remove?undefined:JSON.stringify({expected_ship:ship,provider:'local_llm',name:change.name})
+    body:remove?undefined:JSON.stringify({expected_ship:ship,expected_pilot:resetBindings.pilot,provider:change.kind,name:change.name,secret_value:change.secret})
    });
+   delete change.secret;
+   const r=await request;
    if(!current())return;
    if(r.status!==(remove?204:201))throw Error();
    if(!remove){
     const result=await r.json();
     if(!current())return;
-    if(result.binding?.ship!==ship||result.binding.kind!=='local_llm'||!uuid(result.binding.id)
+    if(result.binding?.ship!==ship||result.binding.kind!==change.kind||result.has_vault_secret!==(change.kind!=='local_llm')||!uuid(result.binding.id)
        ||result.canonical_activation!=='not_granted_by_registration')throw Error();
     change.id=result.binding.id;
    }
@@ -892,7 +895,7 @@ async function shipBindings(change){
   }
   const c=await get('/v4/gateway/catalog',{controller});
   if(!current())return;
-  if(c.ship!==ship||!Array.isArray(c.registered))throw Error();
+  if(c.ship!==ship||!uuid(c.pilot)||c.pilot!==resetBindings.pilot||!Array.isArray(c.registered))throw Error();
   const ids=new Set(),rows=document.createDocumentFragment();
   for(const {binding:b,name,has_vault_secret:vault} of c.registered){
    if(b.ship!==ship||!uuid(b.id)||ids.has(b.id)||typeof name!=='string'||typeof vault!=='boolean'
@@ -908,9 +911,10 @@ async function shipBindings(change){
     });
     row.append(' ',button);
    }
+   if(b.enabled&&uuid(c.pilot)&&vault===(b.kind!=='local_llm'))providerActions(row,c,b,current,controller,master);
    rows.append(row);
   }
-  if(change&&!c.registered.some(({binding:b})=>b.id===change.id&&(change.name?b.kind==='local_llm':!b.enabled)))throw Error();
+  if(change&&!c.registered.some(({binding:b})=>b.id===change.id&&(change.name?b.kind===change.kind:!b.enabled)))throw Error();
   el('providers-list').replaceChildren(rows);
   el('providers-status').textContent=(saved?'Change verified. ':'')+ids.size+' registered on this Ship.';
   el('providers-add').hidden=!master;
@@ -925,5 +929,124 @@ el('providers-read').addEventListener('click',()=>shipBindings());
 el('providers-add').addEventListener('submit',e=>{
  e.preventDefault();
  const name=el('providers-name').value.trim();
- if(name&&!e.currentTarget.hidden)shipBindings({ship:shipId,name});
+ const kind=el('providers-kind').value;
+ const secret=kind==='local_llm'?undefined:el('providers-key').value;
+ el('providers-key').value='';
+ if(kind!=='local_llm'&&(!secret||!/^[!-~]{1,4096}$/.test(secret)||!isSecureContext||location.protocol!=='https:')){
+  el('providers-status').textContent='A valid Vault key and HTTPS are required.';
+  return;
+ }
+ if(name&&!e.currentTarget.hidden)shipBindings({ship:shipId,name,kind,secret});
 });
+
+function resetProviderKey(){
+ const local=el('providers-kind').value==='local_llm',key=el('providers-key');
+ key.value='';
+ key.disabled=local;
+ key.required=!local;
+ el('providers-key-wrap').hidden=local;
+ el('providers-submit').textContent=local?'Register local LLM':'Register with Vault';
+}
+el('providers-kind').addEventListener('change',resetProviderKey);
+window.addEventListener('pagehide',()=>resetBindings());
+const gatewayBytes=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(x=>Number.isInteger(x)&&x>=0&&x<=255);
+async function receiptText(reply,params,limit){
+ const bytes=reply.payload;
+ if(!bytes?.length||bytes.length>8192||!gatewayBytes(bytes,bytes.length))throw Error();
+ const r=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bytes)));
+ const hash=await crypto.subtle.digest('SHA-256',Uint8Array.from(params.payload));
+ const digest=Array.from(new Uint8Array(hash),x=>x.toString(16).padStart(2,'0')).join('');
+ const proof=r.workload_receipt;
+ if(JSON.stringify(r.nonce)!==JSON.stringify(params.nonce)||r.request_digest!==digest||
+    !Number.isInteger(r.tokens)||r.tokens<1||r.tokens>limit||typeof r.text!=='string'||!r.text.trim()||
+    new TextEncoder().encode(r.text).length>4096||r.text.includes('\0')||
+    !/^[a-f0-9]{64}$/.test(r.metadata_digest)||!r.caller||
+    proof?.mode!=='host_managed_not_fully_activated'||!(proof.task_id>0&&proof.attempt>0)||
+    !/^[a-f0-9]{64}$/.test(proof.artifact_metadata_digest)||
+    ![proof.admission,proof.execution].every(v=>gatewayBytes(v,32)&&v.some(Boolean)))throw Error();
+ return r.text+'\n'+r.tokens+' measured tokens · Host-managed receipt · request '+digest;
+}
+function providerActions(row,c,b,current,controller,master){
+ const p=c.platform,now=()=>Math.floor(Date.now()/1000);
+ const provider={local_llm:'ai.local-llm',open_ai:'ai.openai',hugging_face:'ai.huggingface'}[b.kind];
+ const out=node('pre','No qualified operation in the current catalogue.','mcp-output');
+ out.setAttribute('role','status');
+ row.append(out);
+ if(c.platform_status!=='current'||p?.guard!=='required_per_call'||!Number.isSafeInteger(p.revision)||p.revision<1||
+    !Number.isSafeInteger(p.expires)||p.expires<=now()||!/^[a-f0-9]{64}$/.test(p.digest)||!Array.isArray(p.services))return;
+ const services=p.services.filter(s=>s.provider===provider);
+ if(services.length!==1)return;
+ const {service,operations}=services[0];
+ const health=master&&operations.find(op=>op==='health'||op==='provider.health');
+ const infer=b.kind==='local_llm'&&service==='ai.local-inference'&&operations.includes('ai.infer');
+ if(!health&&!infer)return;
+ const expected={ship:c.ship,pilot:c.pilot,revision:b.revision};
+ const prompt=node('textarea'),limit=node('input'),buttons=[];
+ prompt.placeholder='Prompt for the local model';
+ prompt.maxLength=2048;
+ limit.type='number';limit.min='1';limit.max='128';limit.value='12';
+ out.textContent=service+' · catalogue '+p.revision+' · expires '+new Date(p.expires*1000).toISOString();
+ function button(label,op){
+  const control=node('button',label);
+  control.type='button';
+  control.addEventListener('click',()=>send(op));
+  buttons.push(control);
+  row.append(control);
+ }
+ if(health)button('Test provider',health);
+ if(infer){
+  const label=node('label','Local prompt'),count=node('label','Maximum tokens');
+  label.append(prompt);count.append(limit);row.append(label,count);
+  button('Run local inference','ai.infer');
+ }
+ let pending=null,busy=false;
+ function expire(){
+  if(!current())return;
+  const remaining=(pending?.params.expires??p.expires)-now();
+  if(remaining>0){timer=setTimeout(expire,Math.min(remaining*1000,2147483647));return;}
+  pending=null;prompt.value='';buttons.forEach(x=>x.disabled=true);
+  out.textContent='Expired. Read Ship providers again.';
+ }
+ let timer;
+ controller.signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+ expire();
+ async function send(operation){
+  if(!current()||busy||now()>=p.expires)return;
+  const test=operation!=='ai.infer',max_tokens=pending?.limit??Number(limit.value);
+  if(!test&&!pending&&(!prompt.value.trim()||new TextEncoder().encode(prompt.value).length>2048||
+     prompt.value.includes('\0')||!Number.isInteger(max_tokens)||max_tokens<1||max_tokens>128)){
+   out.textContent='Enter a prompt up to 2048 bytes and a token limit from 1 to 128.';return;
+  }
+  const payload=Array.from(new TextEncoder().encode(JSON.stringify(test?{}:{prompt:prompt.value,max_tokens})));
+  if(payload.length>4096){out.textContent='Encoded prompt exceeds 4096 bytes.';return;}
+  const params=pending?.params??{service,operation,payload,revision:p.revision,digest:p.digest,
+   expires:Math.min(p.expires,now()+120),nonce:Array.from(crypto.getRandomValues(new Uint8Array(16)))};
+  if(now()>=params.expires||params.operation!==operation)return;
+  if(!test)prompt.value='';
+  const body=test?{expected,probe:params}:{expected,provider_id:b.id,params,approval_id:pending?.id};
+  busy=true;buttons.forEach(x=>x.disabled=true);
+  out.textContent='Waiting for canonical AMF…';
+  const timeout=setTimeout(()=>{if(current())resetBindings('Outcome unknown. Check activity before retrying.');},125000);
+  try{
+   const response=await fetch(test?'/v4/gateway/providers/'+b.id+'/test':'/v4/gateway/invoke',{
+    method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',signal:controller.signal,
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+   const result=await response.json();
+   if(!current()||now()>=params.expires)throw Error();
+   if(!test&&!pending&&response.status===403&&result.error==='approval_required'&&uuid(result.approval_id)){
+    pending={id:result.approval_id,params,limit:max_tokens};
+    prompt.disabled=limit.disabled=true;
+    const retry=buttons.at(-1);
+    retry.textContent='Submit approved request';retry.disabled=false;
+    out.textContent='Awaiting Master approval '+pending.id+'. Submit only after approval.';
+    busy=false;clearTimeout(timer);expire();return;
+   }
+   if(!response.ok)throw Error();
+   const message=test?'AMF probe returned. Health is unverified.':await receiptText(result,params,max_tokens);
+   if(current()&&now()<params.expires)out.textContent=message;
+   else throw Error();
+  }catch{
+   if(current())out.textContent='No verified result. Check activity before retrying.';
+  }finally{clearTimeout(timeout);}
+ }
+}
