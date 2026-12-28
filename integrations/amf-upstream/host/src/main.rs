@@ -101,13 +101,16 @@ fn prepare() -> Result<host_run::HostAmfBuilder, String> {
         }
         // No production destination policy has been supplied by this host
         // binary. Guard authorization alone is insufficient to invoke a tool.
-        Ok(zero_horizon_amf_upstream::terminal_factory(
+        let factory = zero_horizon_amf_upstream::terminal_factory(
             port,
             tenant,
             router,
             ship.to_string(),
             None,
-        ))
+        );
+        Ok(Box::new(move |resolver| {
+            arcum_control::native_bridge::legacy_amf_upstream(factory(resolver))
+        }))
     }))
 }
 

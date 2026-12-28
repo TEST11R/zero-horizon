@@ -1,6 +1,6 @@
 use crate::provision::{load_keys, provision};
 use crate::runtime::{
-    invoke_system_status, signed_observation, HostConfig, HostFileRuntime, HostTerminalRuntime,
+    HostConfig, HostFileRuntime, HostTerminalRuntime, invoke_system_status, signed_observation,
 };
 use std::{
     env, fs,
@@ -133,26 +133,66 @@ pub(crate) fn run(amf: Option<HostAmfBuilder>) -> Result<(), String> {
 }
 
 fn platform_amf_client(cfg: &HostConfig) -> arcum_control::native_runtime::AmfFactory {
-    use crate::zhip::{GatewayEnvelope, ZhipClient};
-    let socket = cfg.socket.clone();
-    let seed = cfg.seed;
-    let tenant = cfg.tenant.clone();
-    let app = cfg.app.clone();
-    let publisher = cfg.publisher.clone();
-    Box::new(move |resolve| Arc::new(move |pin, ship, pilot, expires, method, params| {
-        // Local verified session check, NOT a replacement for the platform's
-        // independent identity resolution and exact canonical operation grant.
-        let current = resolve(pin)?;
-        if current.0 != ship || current.1 != pilot || current.2 != expires {
-            return None;
-        }
-        let mut client = ZhipClient::connect_gateway(&socket, seed, &tenant, &app, &publisher).ok()?;
-        let value = client.request_amf((&tenant, &app, &publisher), GatewayEnvelope {
-            session_pin: pin, ship, pilot, expires, method, params,
-        })?;
-        if resolve(pin)? != current { return None; }
-        Some(value)
-    }))
+    platform_amf_client_for(
+        cfg.socket.clone(),
+        cfg.seed,
+        cfg.tenant.clone(),
+        cfg.app.clone(),
+        cfg.publisher.clone(),
+    )
+}
+
+fn platform_amf_client_for(
+    socket: PathBuf,
+    seed: [u8; 32],
+    tenant: String,
+    app: String,
+    publisher: String,
+) -> arcum_control::native_runtime::AmfFactory {
+    use crate::zhip::{GatewayEnvelope, GatewayFailure, ZhipClient};
+    use arcum_control::native_bridge::AmfUpstreamError as Failure;
+    Box::new(move |resolve| {
+        Arc::new(move |pin, ship, pilot, expires, method, params| {
+            // Local verified session check, NOT a replacement for the platform's
+            // independent identity resolution and exact canonical operation grant.
+            let current = resolve(pin).ok_or(Failure::Denied)?;
+            if current.0 != ship || current.1 != pilot || current.2 != expires {
+                return Err(Failure::Denied);
+            }
+            let uncertain = || {
+                if method == "amf/call" {
+                    Failure::OutcomeUnknown
+                } else {
+                    Failure::Unavailable
+                }
+            };
+            let mut client = ZhipClient::connect_gateway(&socket, seed, &tenant, &app, &publisher)
+                .map_err(|_| Failure::Unavailable)?;
+            let value = client
+                .request_amf_checked(
+                    (&tenant, &app, &publisher),
+                    GatewayEnvelope {
+                        session_pin: pin,
+                        ship,
+                        pilot,
+                        expires,
+                        method,
+                        params,
+                    },
+                )
+                .map_err(|error| match error {
+                    GatewayFailure::Invalid => Failure::InvalidRequest,
+                    GatewayFailure::Denied => Failure::Denied,
+                    GatewayFailure::Transport | GatewayFailure::Response => uncertain(),
+                })?;
+            // The effect may already have completed, but never disclose a result
+            // to an expired or changed session or treat that as a safe retry.
+            if resolve(pin).as_ref() != Some(&current) {
+                return Err(uncertain());
+            }
+            Ok(value)
+        })
+    })
 }
 
 fn publish_observations(cfg: HostConfig, bind: String) {
@@ -243,4 +283,119 @@ fn enrolled_resource(
 #[allow(dead_code)]
 fn _bind_check(bind: &str) -> Option<SocketAddr> {
     bind.parse().ok()
+}
+
+#[cfg(test)]
+mod platform_amf_outcome_tests {
+    use super::*;
+    use crate::zhip::{read_frame, write_frame};
+    use arcum_control::native_bridge::AmfUpstreamError;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn ordinary_factory_preserves_refusal_timeout_and_post_effect_session_loss() {
+        for scenario in 0..3 {
+            let root = std::env::temp_dir().join(format!(
+                "zhip-product-outcome-{}-{scenario}",
+                std::process::id()
+            ));
+            fs::create_dir(&root).unwrap();
+            let socket = root.join("gateway.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(8)))
+                    .unwrap();
+                write_frame(
+                    &mut stream,
+                    &serde_json::to_vec(
+                        &serde_json::json!({"ok":true,"error":"","nonce":hex::encode([9;32])}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let handshake: serde_json::Value =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(handshake["op"], "handshake");
+                write_frame(&mut stream, br#"{"ok":true,"error":""}"#).unwrap();
+                let wire: serde_json::Value =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(wire["op"], "platform_amf_v1");
+                assert_eq!(wire["idempotency_key"], 0);
+                let body: serde_json::Value =
+                    serde_json::from_str(wire["input"].as_str().unwrap()).unwrap();
+                assert_eq!(body["method"], "amf/call");
+                let effects = if scenario == 0 {
+                    write_frame(&mut stream, br#"{"ok":false,"error":"denied"}"#).unwrap();
+                    0
+                } else if scenario == 1 {
+                    // One counted synthetic effect; no response before the
+                    // signed request's short deadline. Never retry this call.
+                    thread::sleep(Duration::from_secs(4));
+                    1
+                } else {
+                    write_frame(
+                        &mut stream,
+                        br#"{"ok":true,"error":"","body":"{\"payload\":[7]}"}"#,
+                    )
+                    .unwrap();
+                    1
+                };
+                assert!(
+                    read_frame(&mut stream).is_err(),
+                    "no second request on original connection"
+                );
+                listener.set_nonblocking(true).unwrap();
+                assert!(
+                    matches!(listener.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
+                    "no retry connection"
+                );
+                effects
+            });
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let expires = now + 60;
+            let checks = Arc::new(AtomicUsize::new(0));
+            let resolver = Arc::new(move |_: &[u8; 32]| {
+                let n = checks.fetch_add(1, Ordering::SeqCst);
+                if scenario == 2 && n > 0 {
+                    None
+                } else {
+                    Some(("ship-a".into(), "pilot-a".into(), expires))
+                }
+            });
+            let factory = platform_amf_client_for(
+                socket.clone(),
+                [7; 32],
+                "tenant-a".into(),
+                "arcum.terminal.v4".into(),
+                "arcum.official".into(),
+            );
+            let upstream = factory(resolver);
+            let result = upstream(
+                &[8; 32],
+                "ship-a",
+                "pilot-a",
+                expires,
+                "amf/call",
+                serde_json::json!({"service":"fixture","expires":now+3}),
+            );
+            assert_eq!(
+                result,
+                Err(if scenario == 0 {
+                    AmfUpstreamError::Denied
+                } else {
+                    AmfUpstreamError::OutcomeUnknown
+                })
+            );
+            assert_eq!(server.join().unwrap(), if scenario == 0 { 0 } else { 1 });
+            fs::remove_file(socket).unwrap();
+            fs::remove_dir(root).unwrap();
+        }
+    }
 }

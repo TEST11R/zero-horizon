@@ -4,16 +4,16 @@
 mod provision;
 use amf_contracts::{Identifier, InvocationScope};
 use amf_core::{
+    ServiceRecord,
     durable::DurableCatalogue,
     durable_services::DurableServiceRegistry,
     services::{ServiceKind, ServiceSpec},
-    ServiceRecord,
 };
 use amf_storage::MemoryKvStore;
 use mh_amf::LaboratoryGuard;
 use mini_horizon_canonical_runtime::{
-    gateway::{Call, Denial, Destination, Principal},
     SsdbCanonicalAmfPort,
+    gateway::{Call, Denial, Destination, Principal},
 };
 use mini_horizon_v2::amf_adapter::{
     AmfCataloguePin, AmfEffect, AmfEffectBoundary, AmfEffectDenial, CanonicalInvocationScope,
@@ -61,8 +61,10 @@ impl AmfEffectBoundary for Host {
         effect: AmfEffect,
         _: u64,
     ) -> Result<(), AmfEffectDenial> {
-        if effect != AmfEffect::Read || scope.service != "inventory"
-            || scope.operation != "tools/call:lookup" {
+        if effect != AmfEffect::Read
+            || scope.service != "inventory"
+            || scope.operation != "tools/call:lookup"
+        {
             return Err(AmfEffectDenial::Denied);
         }
         Ok(())
@@ -120,7 +122,9 @@ async fn main() {
         &dir.join("bridge.json"),
         None,
         None,
-        factory,
+        Box::new(move |resolver| {
+            arcum_control::native_bridge::legacy_amf_upstream(factory(resolver))
+        }),
     )
     .await
     .unwrap();

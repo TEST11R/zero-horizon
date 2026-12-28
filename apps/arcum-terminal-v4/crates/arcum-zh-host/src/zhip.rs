@@ -46,7 +46,7 @@ struct IpcResponse {
     result: Option<u64>,
 }
 
-fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
     if payload.len() > MAX_FRAME {
         return Err(std::io::Error::other("frame too large"));
     }
@@ -60,7 +60,7 @@ fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> std::io::Result<()> {
     stream.flush()
 }
 
-fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
     let mut header = [0u8; 10];
     stream.read_exact(&mut header)?;
     if &header[..4] != MAGIC || header[4] != VERSION {
@@ -344,16 +344,6 @@ impl ZhipClient {
             publisher,
             Some(std::time::Duration::from_secs(5)),
         )
-    }
-
-    /// Client only: never issues the gateway grant, opens a listener, or
-    /// dispatches a local connector when the platform refuses the request.
-    pub(crate) fn request_amf(
-        &mut self,
-        scope: (&str, &str, &str),
-        request: GatewayEnvelope<'_>,
-    ) -> Option<serde_json::Value> {
-        self.request_amf_checked(scope, request).ok()
     }
 
     /// Distinguish an explicit platform refusal from a transport failure.
@@ -739,7 +729,7 @@ mod platform_gateway_client_tests {
                 "arcum.official",
             )
             .unwrap();
-            let result = client.request_amf(
+            let result = client.request_amf_checked(
                 ("tenant-a", "arcum.terminal.v4", "arcum.official"),
                 GatewayEnvelope {
                     session_pin: &[8; 32],
@@ -752,7 +742,11 @@ mod platform_gateway_client_tests {
             );
             assert_eq!(
                 result,
-                allowed.then_some(serde_json::json!({"payload":[7]}))
+                if allowed {
+                    Ok(serde_json::json!({"payload":[7]}))
+                } else {
+                    Err(GatewayFailure::Denied)
+                }
             );
             drop(client);
             server.join().unwrap();

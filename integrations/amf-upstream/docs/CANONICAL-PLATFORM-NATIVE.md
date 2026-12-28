@@ -100,3 +100,26 @@ Platform component tests: 233 passed, two ignored; strict Clippy and
 optimized runtime/worker builds passed. Actual stock startup refuses
 unprovisioned enablement before creating any path. Real Arcum Auth,
 publisher provisioning, actual destinations and deployment remain open.
+
+## Terminal product Gateway outcome contract
+
+The product factory now uses the checked platform client exactly once.
+Refused responses (-32003) mean the platform released no result, not a
+guarantee that no side effect occurred. An unavailable connection or
+discovery (-32005) is distinct from an unknown operation outcome (-32004).
+Transport/malformed response after submission or loss of the current
+session after receiving a result is outcome-unknown. Neither the product
+path nor the explicitly selected legacy lab adapter retries or falls back.
+All refusal, unavailable and unknown response bodies advertise retryable
+false; no raw credential or backend error is returned.
+
+Actual disposable Unix socket regression used the ordinary host factory:
+explicit refusal with zero synthetic effects, a single counted effect
+followed by a bounded no-response timeout, and a single effect followed by
+local session loss. No second request or retry connection was observed.
+The JSON-RPC mapping tests passed (2), the host binary unit suite passed
+(14), and the optimized host build passed. Whole Terminal strict Clippy
+remains blocked by pre-existing warnings in unchanged libssdb/domain code;
+target-only strict Clippy also reported pre-existing provision, invoke
+signature and relay-test warnings. This does not qualify a live browser
+or HTTPS test, real effect closure, or deployment.

@@ -13,8 +13,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use zero_horizon_amf_upstream::{
-    local::{Host, LocalCpu},
     InferRequest, Upstream,
+    local::{Host, LocalCpu},
 };
 use zero_workload::{WorkloadBinding, WorkloadRuntime};
 
@@ -216,7 +216,9 @@ pub fn prepare(
     let factory = host
         .factory(port, router.into(), ship.to_string())
         .map_err(|_| "CPU lab unavailable")?;
-    Ok(Box::new(move |resolver| typed(factory(resolver), permit)))
+    Ok(Box::new(move |resolver| {
+        arcum_control::native_bridge::legacy_amf_upstream(typed(factory(resolver), permit))
+    }))
 }
 
 #[cfg(test)]
@@ -224,10 +226,10 @@ mod tests {
     use super::*;
     use amf_contracts::{Identifier, InvocationScope};
     use amf_core::{
+        ServiceRecord,
         durable::DurableCatalogue,
         durable_services::DurableServiceRegistry,
         services::{ServiceKind, ServiceSpec},
-        ServiceRecord,
     };
     use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};

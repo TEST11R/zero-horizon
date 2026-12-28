@@ -3,26 +3,26 @@
 //! identity is an in-process extension, never a header or query parameter.
 use arcum_domain::{
     common_authority::{Issuer, Target},
-    execution_authority::{operation_digest, Capability},
+    execution_authority::{Capability, operation_digest},
     inventory::{InventoryResource, RelationRule, ResourceRelation, ResourceType},
     ship::{PilotKind, ShipContext, ShipRole},
-    typed_read::{ReadRequest, ReadTool, MAX_FILE_CREATE},
+    typed_read::{MAX_FILE_CREATE, ReadRequest, ReadTool},
 };
 use arcum_store::{
+    StoreError,
     commercial::ship::ShipCommercial,
     ship_authority::{
         leases::JobSummary,
         runtime_registry::{Catalog, ShipRuntimeRegistry},
         workspace::Workspace,
     },
-    StoreError,
 };
 use axum::{
+    Extension, Json, Router,
     extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -96,11 +96,45 @@ struct FileAccess {
 const FILE_OPERATION_SLOTS: usize = 4;
 
 /// Trusted host composition only. Session pins never come from JSON.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AmfUpstreamError {
+    InvalidRequest,
+    Denied,
+    Unavailable,
+    OutcomeUnknown,
+}
+
 pub type AmfUpstream = Arc<
+    dyn Fn(
+            &[u8; 32],
+            &str,
+            &str,
+            u64,
+            &str,
+            serde_json::Value,
+        ) -> Result<serde_json::Value, AmfUpstreamError>
+        + Send
+        + Sync,
+>;
+
+/// Explicit historical lab composition only. Its optional response cannot
+/// prove whether a mutating request ran, so never classify None as a known
+/// non-effect or retry it. The normal platform path returns typed outcomes.
+pub type LegacyAmfUpstream = Arc<
     dyn Fn(&[u8; 32], &str, &str, u64, &str, serde_json::Value) -> Option<serde_json::Value>
         + Send
         + Sync,
 >;
+
+pub fn legacy_amf_upstream(upstream: LegacyAmfUpstream) -> AmfUpstream {
+    Arc::new(move |pin, ship, pilot, expires, method, params| {
+        upstream(pin, ship, pilot, expires, method, params).ok_or(if method == "amf/call" {
+            AmfUpstreamError::OutcomeUnknown
+        } else {
+            AmfUpstreamError::Unavailable
+        })
+    })
+}
 
 fn amf_rpc(
     upstream: Option<&AmfUpstream>,
@@ -114,8 +148,28 @@ fn amf_rpc(
         return jsonrpc_err(req.id, -32003, "AMF unavailable", None);
     };
     match upstream(pin, ship, pilot, expires, &req.method, req.params) {
-        Some(result) => jsonrpc_ok(req.id, result),
-        None => jsonrpc_err(req.id, -32003, "AMF denied or unavailable", None),
+        Ok(result) => jsonrpc_ok(req.id, result),
+        Err(AmfUpstreamError::InvalidRequest) => {
+            jsonrpc_err(req.id, -32602, "Invalid AMF request", None)
+        }
+        Err(AmfUpstreamError::Denied) => jsonrpc_err(
+            req.id,
+            -32003,
+            "AMF request refused; no result released",
+            Some(serde_json::json!({"outcome":"refused","retryable":false})),
+        ),
+        Err(AmfUpstreamError::Unavailable) => jsonrpc_err(
+            req.id,
+            -32005,
+            "AMF unavailable before submission or during discovery",
+            Some(serde_json::json!({"outcome":"unavailable","retryable":false})),
+        ),
+        Err(AmfUpstreamError::OutcomeUnknown) => jsonrpc_err(
+            req.id,
+            -32004,
+            "AMF operation outcome unknown; do not retry automatically",
+            Some(serde_json::json!({"outcome":"unknown","retryable":false})),
+        ),
     }
 }
 
@@ -725,7 +779,6 @@ async fn workspace(
     Ok(private(result))
 }
 
-
 #[derive(Serialize)]
 struct ConnectorTemplatesView {
     templates: Vec<arcum_domain::connectors::ConnectorTemplate>,
@@ -1049,7 +1102,6 @@ async fn create_connector_tool(
     Ok(r)
 }
 
-
 #[derive(Serialize)]
 struct McpDiscoveryView {
     #[serde(rename = "protocolVersion")]
@@ -1371,8 +1423,8 @@ async fn mcp_rpc(
                         created_at: n,
                     };
                     let _ = store.record_invocation_log(&ctx, &log);
-                    let text = serde_json::to_string(&structured)
-                        .unwrap_or_else(|_| "{}".to_string());
+                    let text =
+                        serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_string());
                     return Ok(jsonrpc_ok(
                         req.id,
                         serde_json::json!({
@@ -1501,9 +1553,24 @@ async fn mcp_rpc(
                 if ctx.pilot_kind() == PilotKind::AiAgent {
                     let lower = tool.name.to_ascii_lowercase();
                     let risky = [
-                        "delete", "remove", "destroy", "drop", "write", "update", "create",
-                        "deploy", "mutate", "disable", "revoke", "terminate", "restart",
-                        "stop", "exec", "transfer", "purge", "kill",
+                        "delete",
+                        "remove",
+                        "destroy",
+                        "drop",
+                        "write",
+                        "update",
+                        "create",
+                        "deploy",
+                        "mutate",
+                        "disable",
+                        "revoke",
+                        "terminate",
+                        "restart",
+                        "stop",
+                        "exec",
+                        "transfer",
+                        "purge",
+                        "kill",
                     ]
                     .iter()
                     .any(|word| lower.contains(word));
@@ -1518,7 +1585,7 @@ async fn mcp_rpc(
                                         -32602,
                                         "Invalid approval_id",
                                         None,
-                                    ))
+                                    ));
                                 }
                             },
                         };
@@ -1544,7 +1611,7 @@ async fn mcp_rpc(
                                     -32003,
                                     "Master approval required",
                                     Some(data),
-                                ))
+                                ));
                             }
                         }
                     }
@@ -2262,8 +2329,10 @@ async fn transfer_file(
                 .validate_payload(&request.payload)
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
         }
-        let destination_before = authorize_file(&bridge, account.clone(), &empty, StatusCode::FORBIDDEN)?;
-        let source_before = authorize_file(&bridge, account.clone(), &source, StatusCode::FORBIDDEN)?;
+        let destination_before =
+            authorize_file(&bridge, account.clone(), &empty, StatusCode::FORBIDDEN)?;
+        let source_before =
+            authorize_file(&bridge, account.clone(), &source, StatusCode::FORBIDDEN)?;
         if source_before.context != destination_before.context {
             return Err(StatusCode::CONFLICT);
         }
@@ -2275,7 +2344,8 @@ async fn transfer_file(
                     path: request.source.path.clone(),
                 },
             );
-            let stat_before = authorize_file(&bridge, account.clone(), &stat, StatusCode::FORBIDDEN)?;
+            let stat_before =
+                authorize_file(&bridge, account.clone(), &stat, StatusCode::FORBIDDEN)?;
             if stat_before.context != source_before.context
                 || stat_before.device != source_before.device
                 || stat_before.workspace.resource != source_before.workspace.resource
@@ -2299,7 +2369,8 @@ async fn transfer_file(
                     expected_identity: Some(snapshot.identity),
                 },
             );
-            let remove_before = authorize_file(&bridge, account.clone(), &remove, StatusCode::FORBIDDEN)?;
+            let remove_before =
+                authorize_file(&bridge, account.clone(), &remove, StatusCode::FORBIDDEN)?;
             if remove_before.context != source_before.context
                 || remove_before.device != source_before.device
                 || remove_before.workspace.resource != source_before.workspace.resource
@@ -2322,8 +2393,12 @@ async fn transfer_file(
             return Err(StatusCode::CONFLICT);
         }
         let destination = create(read.bytes);
-        let destination_current =
-            authorize_file(&bridge, account.clone(), &destination, StatusCode::FORBIDDEN)?;
+        let destination_current = authorize_file(
+            &bridge,
+            account.clone(),
+            &destination,
+            StatusCode::FORBIDDEN,
+        )?;
         if !destination_before.matches(&destination_current) {
             return Err(StatusCode::CONFLICT);
         }
@@ -2522,7 +2597,6 @@ fn detach_exact<T>(
     entries.remove(&id)
 }
 
-
 // ---- Phase 5: Radio (Timeline, Chats, Inbox) & Content-Addressed Cloud Blobs ----
 
 #[derive(Deserialize)]
@@ -2584,10 +2658,7 @@ fn default_blob_content_type() -> String {
 }
 
 fn decode_base64_std(input: &str) -> Result<Vec<u8>, ()> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.len() % 4 != 0 {
         return Err(());
     }
@@ -2630,12 +2701,7 @@ fn decode_base64_std(input: &str) -> Result<Vec<u8>, ()> {
 }
 
 fn radio_json_response(code: StatusCode, body: serde_json::Value) -> Response {
-    (
-        code,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(body),
-    )
-        .into_response()
+    (code, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
 async fn list_radio_timeline(
@@ -2645,7 +2711,10 @@ async fn list_radio_timeline(
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let radio = state
+            .radio
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let ctx = state.registry.select_member(a.user).map_err(status)?;
         let posts = radio.list_posts(query.scope).map_err(status)?;
         if now().is_none_or(|n| n >= a.expires) {
@@ -2786,7 +2855,10 @@ async fn list_radio_inbox(
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let radio = state
+            .radio
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let ctx = state.registry.select_member(a.user).map_err(status)?;
         let items = radio.list_inbox_items(ctx.user_id()).map_err(status)?;
         let unread_count = items.iter().filter(|i| !i.read).count();
@@ -2861,7 +2933,10 @@ async fn mark_radio_inbox_read(
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     let result = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let radio = state
+            .radio
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let ctx = state.registry.select_member(a.user).map_err(status)?;
         if now().is_none_or(|n| n >= a.expires) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -2917,7 +2992,10 @@ async fn get_ship_blob(
 ) -> Result<Response, StatusCode> {
     let a = account(auth)?;
     let (record, bytes) = tokio::task::spawn_blocking(move || {
-        let radio = state.radio.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let radio = state
+            .radio
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let ctx = state.registry.select_member(a.user).map_err(status)?;
         if now().is_none_or(|n| n >= a.expires) {
             return Err(StatusCode::UNAUTHORIZED);
@@ -3034,7 +3112,6 @@ async fn create_ship_blob(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     Ok(result)
 }
-
 
 #[cfg(test)]
 #[test]
@@ -3361,8 +3438,11 @@ mod amf_upstream_tests {
         };
         let deny: AmfUpstream = Arc::new(|pin, ship, pilot, expiry, method, _| {
             assert_eq!(pin, &[1; 32]);
-            assert_eq!((ship, pilot, expiry, method), ("ship", "pilot", 22, "amf/call"));
-            None
+            assert_eq!(
+                (ship, pilot, expiry, method),
+                ("ship", "pilot", 22, "amf/call")
+            );
+            Err(AmfUpstreamError::Denied)
         });
         for (hook, pin) in [
             (None, Some(&[1; 32])),
@@ -3374,5 +3454,39 @@ mod amf_upstream_tests {
             assert_eq!(response["error"]["code"], -32003);
             assert!(response.get("result").is_none());
         }
+    }
+
+    #[test]
+    fn typed_amf_outcomes_are_distinct_and_never_offer_retry() {
+        for (error, code, label) in [
+            (AmfUpstreamError::Denied, -32003, "refused"),
+            (AmfUpstreamError::Unavailable, -32005, "unavailable"),
+            (AmfUpstreamError::OutcomeUnknown, -32004, "unknown"),
+        ] {
+            let hook: AmfUpstream = Arc::new(move |_, _, _, _, _, _| Err(error));
+            let response = amf_rpc(
+                Some(&hook),
+                Some(&[1; 32]),
+                "ship",
+                "pilot",
+                22,
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: serde_json::json!(17),
+                    method: "amf/call".into(),
+                    params: serde_json::json!({}),
+                },
+            );
+            assert_eq!(response["error"]["code"], code);
+            assert_eq!(response["error"]["data"]["outcome"], label);
+            assert_eq!(response["error"]["data"]["retryable"], false);
+            assert!(response.get("result").is_none());
+        }
+        let legacy: LegacyAmfUpstream = Arc::new(|_, _, _, _, _, _| None);
+        let hook = legacy_amf_upstream(legacy);
+        assert_eq!(
+            hook(&[1; 32], "s", "p", 22, "amf/call", serde_json::json!({})),
+            Err(AmfUpstreamError::OutcomeUnknown)
+        );
     }
 }
