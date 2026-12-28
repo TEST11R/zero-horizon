@@ -43,7 +43,7 @@ struct TlsFixture {
     challenge: Arc<Mutex<Option<(String, String)>>>,
     stop: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
-    effect: Arc<Mutex<Option<(String, bool)>>>,
+    effect: Arc<Mutex<std::collections::BTreeMap<String, bool>>>,
     effect_calls: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -79,7 +79,8 @@ fn fixture() -> TlsFixture {
     let stopping = stop.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
-    let effect: Arc<Mutex<Option<(String, bool)>>> = Arc::new(Mutex::new(None));
+    let effect: Arc<Mutex<std::collections::BTreeMap<String, bool>>> =
+        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
     let effect_policy = effect.clone();
     let effect_calls = Arc::new(AtomicUsize::new(0));
     let counted_effect = effect_calls.clone();
@@ -88,7 +89,24 @@ fn fixture() -> TlsFixture {
         let config = Arc::new(config);
         let mut issued = false;
         let mut revoked = false;
-        let deadline = Instant::now() + Duration::from_secs(90);
+        // Its independent fixture lifetime must cover the whole two-provider
+        // scenario, not just one provider. The shell keeps the actual test
+        // strictly bounded at 180 seconds. This is not a runtime policy.
+        let started = Instant::now();
+        let deadline = started
+            + Duration::from_secs(
+                if std::env::var("AMF_PLATFORM_EXTERNAL_CPU").ok().as_deref() == Some("1")
+                    && std::env::var("AMF_PLATFORM_EXTERNAL_METRIC")
+                        .ok()
+                        .as_deref()
+                        == Some("1")
+                {
+                    180
+                } else {
+                    90
+                },
+            );
+        let mut ordinal = 0u32;
         while !stopping.load(Ordering::SeqCst) && Instant::now() < deadline {
             let stream = match listener.accept() {
                 Ok((s, _)) => s,
@@ -195,10 +213,7 @@ fn fixture() -> TlsFixture {
                         assert_eq!(action, "amf.destination.write");
                         counted_effect.fetch_add(1, Ordering::SeqCst);
                         let policy = effect_policy.lock().unwrap();
-                        let decision = !revoked
-                            && policy
-                                .as_ref()
-                                .is_some_and(|(expected, allow)| expected == res && *allow);
+                        let decision = !revoked && policy.get(res).copied() == Some(true);
                         eprintln!("synthetic destination authority allowed={decision}");
                         decision
                     };
@@ -219,8 +234,17 @@ fn fixture() -> TlsFixture {
             tls.write_all(head.as_bytes()).unwrap();
             tls.write_all(&body).unwrap();
             tls.flush().unwrap();
+            ordinal += 1;
+            eprintln!(
+                "synthetic issuer flushed response ordinal={ordinal} elapsed_seconds={}",
+                started.elapsed().as_secs()
+            );
         }
-        assert!(revoked);
+        assert!(
+            revoked,
+            "synthetic issuer stopped before logout (elapsed seconds={})",
+            started.elapsed().as_secs()
+        );
     });
     TlsFixture {
         issuer,
@@ -620,7 +644,11 @@ fn external_cpu(
     let mode = std::env::var("AMF_PLATFORM_EXTERNAL_CPU_CASE").unwrap_or_else(|_| "allowed".into());
     assert!(matches!(mode.as_str(), "allowed" | "denied" | "revoked"));
     let (attempt, resource) = request([85; 16]);
-    *fixture.effect.lock().unwrap() = Some((resource.clone(), mode != "denied"));
+    fixture
+        .effect
+        .lock()
+        .unwrap()
+        .insert(resource.clone(), mode != "denied");
     let effect_before = fixture.effect_calls.load(Ordering::SeqCst);
     let submit_at = now();
     println!(
@@ -741,7 +769,7 @@ fn external_cpu(
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            *fixture.effect.lock().unwrap() = Some((resource, false));
+            fixture.effect.lock().unwrap().insert(resource, false);
             match poll(attempt) {
                 Err(terminal_zhip::GatewayFailure::Denied) => {}
                 Ok(value) => {
@@ -847,7 +875,11 @@ fn external_metric(
     let mode =
         std::env::var("AMF_PLATFORM_EXTERNAL_METRIC_CASE").unwrap_or_else(|_| "allowed".into());
     assert!(matches!(mode.as_str(), "allowed" | "denied" | "revoked"));
-    *fixture.effect.lock().unwrap() = Some((resource, mode != "denied"));
+    fixture
+        .effect
+        .lock()
+        .unwrap()
+        .insert(resource, mode != "denied");
     assert_eq!(
         gateway_call(
             socket,

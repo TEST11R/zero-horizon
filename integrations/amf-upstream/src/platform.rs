@@ -144,12 +144,19 @@ impl mini_horizon_v2::amf_adapter::AmfEffectBoundary for ExternalEffectPolicy {
             .clone()
             .ok_or(AmfEffectDenial::Denied)?;
         if !live() {
+            eprintln!("external effect refusal=ingress-before");
             return Err(AmfEffectDenial::Stale);
         }
-        self.custody
+        if self
+            .custody
             .authorize_external_destination(&session, pin, scope, effect, now)
-            .ok_or(AmfEffectDenial::Denied)?;
+            .is_none()
+        {
+            eprintln!("external effect refusal=current-destination-authority");
+            return Err(AmfEffectDenial::Denied);
+        }
         if !live() {
+            eprintln!("external effect refusal=ingress-after");
             return Err(AmfEffectDenial::Stale);
         }
         Ok(())
