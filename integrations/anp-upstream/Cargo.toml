@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
+anp-transport-quic = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7", features=["diagnostics"] }
 anp-keys-aws-lc = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7" }
 serde={version="=1.0.230",default-features=false,features=["derive","std"]}
 serde_json={version="=1.0.154",default-features=false,features=["std"]}
@@ -21,7 +22,6 @@ tokio={version="1",default-features=false,features=["time"]}
 
 [dev-dependencies]
 zero-workload = {path="../../components/zero-workload"}
-anp-transport-quic = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7", features=["diagnostics"] }
 rcgen={version="0.14",default-features=false,features=["aws_lc_rs"]}
 rustls={version="0.23",default-features=false,features=["aws_lc_rs","std"]}
 tokio={version="1",default-features=false,features=["macros","rt-multi-thread","time","sync"]}

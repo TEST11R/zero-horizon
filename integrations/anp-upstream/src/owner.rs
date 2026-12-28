@@ -28,6 +28,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 struct Profile {
     version: u8,
+    #[serde(default)]
+    accept_paired_control: bool,
     local_node: String,
     destination: String,
     local_pin: String,
@@ -97,6 +99,7 @@ pub struct OwnerActivation {
 
 /// Keep the original fence and peer control together across the handshake.
 pub struct ActivePeer {
+    accept_paired_control: bool,
     runtime: Arc<Mutex<HostRuntime>>,
     fence: DraftTopologyFence,
     pins: PinnedRoute,
@@ -184,6 +187,10 @@ impl OwnerActivation {
         .map_err(ControlError::Discovery)?;
         let rt = runtime.clone();
         let boot = fence.clone();
+        let accept_paired_control = cfg.accept_paired_control;
+        if accept_paired_control && fence.kind() != DraftRouteKind::LocalPeer {
+            return Err(ControlError::Route);
+        }
         let authority = slot.authority;
         let deadline = std::time::Instant::now()
             .checked_add(std::time::Duration::from_millis(cfg.expires_ms - now))
@@ -209,6 +216,7 @@ impl OwnerActivation {
             .admit(role, advert, auth, clock)
             .map_err(ControlError::Discovery)?;
         let active = ActivePeer {
+            accept_paired_control,
             runtime,
             fence,
             pins: PinnedRoute { local, remote },
@@ -280,5 +288,85 @@ impl<P: KeyProvider + Send + Sync + 'static> ActiveSession<'_, P> {
         clock: &impl Clock,
     ) -> Result<(Frame, Event), ControlError> {
         self.inner.receive(&self.owner.peers, auth, clock).await
+    }
+}
+
+use anp_transport_quic::{DraftIdentity, TlsCredentials};
+use draft_quic::{DraftReceiver, ReceiverMode};
+
+/// Single-use, explicitly enabled, loopback-only paired node receiver.
+/// A configured Arcum uplink never makes Zero a master or accepts callers.
+pub struct PairedReceiver<'a, P> {
+    owner: &'a ActivePeer,
+    receiver: DraftReceiver<P>,
+}
+impl ActivePeer {
+    pub fn bind_paired<P: KeyProvider + Send + Sync + 'static>(
+        &self,
+        auth: Authentication<'_>,
+        clock: &impl Clock,
+        identity: Arc<DraftIdentity<P>>,
+        tls: TlsCredentials,
+    ) -> Result<PairedReceiver<'_, P>, ControlError> {
+        if !self.accept_paired_control
+            || self.fence.kind() != DraftRouteKind::LocalPeer
+            || self.role != Destination::Node(self.pins.remote)
+        {
+            return Err(ControlError::Route);
+        }
+        self.observe(auth, clock)?;
+        let receiver = DraftReceiver::bind(
+            ReceiverMode::Node,
+            &self.peers,
+            self.pins.remote,
+            auth,
+            clock,
+            identity,
+            tls,
+        )
+        .map_err(ControlError::Backend)?;
+        Ok(PairedReceiver {
+            owner: self,
+            receiver,
+        })
+    }
+}
+impl<'a, P: KeyProvider + Send + Sync + 'static> PairedReceiver<'a, P> {
+    pub fn address(
+        &self,
+        auth: Authentication<'_>,
+        clock: &impl Clock,
+    ) -> Result<SocketAddr, ControlError> {
+        self.owner.observe(auth, clock)?;
+        Ok(self
+            .receiver
+            .status(&self.owner.peers, auth, clock)
+            .map_err(ControlError::Backend)?
+            .bound)
+    }
+    pub async fn accept(
+        self,
+        auth: Authentication<'_>,
+        clock: &impl Clock,
+    ) -> Result<ActiveSession<'a, P>, ControlError> {
+        let owner = self.owner;
+        self.address(auth, clock)?;
+        let mut inner = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.receiver.accept(&owner.peers, auth, clock),
+        )
+        .await
+        .map_err(|_| ControlError::Timeout)?
+        .map_err(ControlError::Backend)?;
+        if let Err(e) = owner.observe(auth, clock) {
+            inner.close();
+            return Err(e);
+        }
+        let inner = OwnedDraftControl {
+            runtime: owner.runtime.clone(),
+            fence: owner.fence.clone(),
+            inner,
+        };
+        Ok(ActiveSession { owner, inner })
     }
 }
