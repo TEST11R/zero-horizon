@@ -19,6 +19,7 @@ arcum-store = { path = "../arcum-store" }
 hex = { workspace = true }
 libc = "=0.2.191"
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 uuid = { workspace = true }
 
 [features]

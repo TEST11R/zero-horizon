@@ -527,12 +527,101 @@ fn agent_event(path: &Path, k: &SigningKey, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+const MAX_AGENT_BINARY: usize = 64 * 1024 * 1024;
+
+fn artifact_sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+fn valid_sha(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// Explicit update of the already-enrolled user-owned connector. The signed
+/// installer pins the downloaded image. Check that exact image, original
+/// origin/key/ceiling and current heartbeat before atomic replacement.
+/// No re-enrollment, key mutation, automatic rollback or privilege change.
+fn update_self(path: &Path, url: &str, expected: &str, key: &SigningKey) -> io::Result<()> {
+    if !origin(url) || !valid_sha(expected) {
+        return Err(bad());
+    }
+    let candidate = read(&std::env::current_exe()?, MAX_AGENT_BINARY)?;
+    if artifact_sha(&candidate) != expected {
+        return Err(bad());
+    }
+    let original_state = read(&path.join("enrolled.json"), 4096)?;
+    let e: Enrollment = serde_json::from_slice(&original_state).map_err(|_| bad())?;
+    let at = now()?;
+    if e.origin != url
+        || e.receipt.public_key != key.verifying_key().to_bytes()
+        || !e.receipt.ceiling.valid()
+        || !e.receipt.ceiling.read_only
+        || e.expires_at.is_none_or(|expiry| at >= expiry)
+    {
+        return Err(bad());
+    }
+    let binary = path.join("arcum-enroll");
+    let old = read(&binary, MAX_AGENT_BINARY)?;
+    // Exact current authority must accept the candidate's device identity.
+    observe(path, key, true)?;
+    if artifact_sha(&old) == expected {
+        println!("Current signed agent is already installed.");
+        return Ok(());
+    }
+    // One bounded offline rollback image; no overwrite of existing custody.
+    let rollback = path.join("arcum-enroll.rollback");
+    match read(&rollback, MAX_AGENT_BINARY) {
+        Ok(retained) if retained == old => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Existing offline rollback retained; archive it before updating.",
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => create(&rollback, &old)?,
+        Err(e) => return Err(e),
+    }
+    let staged = path.join(format!("agent-update-{}", Uuid::new_v4()));
+    let result = (|| {
+        create(&staged, &candidate)?;
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o700))?;
+        File::open(&staged)?.sync_all()?;
+        if read(&path.join("enrolled.json"), 4096)? != original_state
+            || read(&binary, MAX_AGENT_BINARY)? != old
+            || read(&rollback, MAX_AGENT_BINARY)? != old
+        {
+            return Err(bad());
+        }
+        fs::rename(&staged, &binary)?;
+        File::open(path)?.sync_all()?;
+        if artifact_sha(&read(&binary, MAX_AGENT_BINARY)?) != expected {
+            return Err(bad());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result?;
+    println!(
+        "Signed agent updated; enrollment unchanged. Previous image retained offline for authorized recovery."
+    );
+    Ok(())
+}
+
 fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() < 2 {
         return Err(bad());
     }
     let path = PathBuf::from(&args[1]);
+    let enrolling = matches!(args[0].as_str(), "enroll" | "enroll-phase8");
+    if !enrolling && !path.exists() {
+        return Err(bad());
+    }
     dir(&path)?;
     let lock = OpenOptions::new()
         .read(true)
@@ -550,13 +639,22 @@ fn run() -> io::Result<()> {
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(bad());
     }
-    let k = key(&path)?;
+    let k = if enrolling {
+        key(&path)?
+    } else {
+        SigningKey::from_bytes(
+            &read(&path.join("device.key"), 32)?
+                .try_into()
+                .map_err(|_| bad())?,
+        )
+    };
     match args.as_slice() {
         [cmd, _, url] if cmd == "enroll" => enroll(&path, url, &k, false),
         [cmd, _, url] if cmd == "enroll-phase8" => enroll(&path, url, &k, true),
         [cmd, _] if cmd == "observe" => observe(&path, &k, false),
         [cmd, _] if cmd == "heartbeat" => observe(&path, &k, true),
         [cmd, _, name] if cmd == "agent-event" => agent_event(&path, &k, name),
+        [cmd, _, url, expected] if cmd == "update-self" => update_self(&path, url, expected, &k),
         [cmd, _] if cmd == "status" => {
             let e: Enrollment = serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?)
                 .map_err(|_| bad())?;
@@ -643,5 +741,15 @@ mod response_tests {
         );
         assert!(checked_response(b"body\n202".to_vec(), true, "agent-event").is_err());
         assert!(checked_response(b"\n204".to_vec(), true, "agent-event").is_err());
+    }
+    #[test]
+    fn update_hash_is_exact_sha256_and_lowercase() {
+        assert_eq!(
+            artifact_sha(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(valid_sha(&"ab".repeat(32)));
+        assert!(!valid_sha(&"AB".repeat(32)));
+        assert!(!valid_sha("bad"));
     }
 }

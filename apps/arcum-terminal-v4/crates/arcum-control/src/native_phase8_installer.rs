@@ -87,7 +87,12 @@ origin='@ORIGIN@'
 expected='@SHA@'
 arch='@ARCH@'
 [ "$(uname -m)" = "$arch" ] || { echo 'Installer architecture does not match this host.' >&2; exit 1; }
-[ "$#" -eq 0 ] || { echo 'Run the installer with the enrollment token on stdin, not command-line arguments.' >&2; exit 2; }
+mode=enroll
+case "$#" in
+    0) ;;
+    1) [ "$1" = "--update" ] || { echo 'Use --update or enter enrollment token on stdin.' >&2; exit 2; }; mode=update ;;
+    *) echo 'Do not pass enrollment tokens on the command line.' >&2; exit 2 ;;
+esac
 state="${XDG_STATE_HOME:-$HOME/.local/state}/arcum-terminal-v4"
 case "$state" in /*) ;; *) exit 2;; esac
 case "$state" in *[!a-zA-Z0-9_./-]*|*'/../'*|*'/./'*) echo 'Unsafe agent state directory.' >&2; exit 2;; esac
@@ -98,6 +103,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
 curl --disable --proto '=https' --noproxy '*' --fail --silent --show-error --connect-timeout 5 --max-time 120 --max-filesize 67108864 --output "$tmp/arcum-enroll" "$origin/v4/enroll/agent-binary"
 printf '%s  %s\n' "$expected" "$tmp/arcum-enroll" | sha256sum -c - >/dev/null
+if [ "$mode" = update ]; then
+    [ -f "$state/enrolled.json" ] && [ ! -L "$state/enrolled.json" ] || { echo 'No current enrollment to update.' >&2; exit 2; }
+    chmod 700 "$tmp/arcum-enroll"
+    "$tmp/arcum-enroll" update-self "$state" "$origin" "$expected"
+    exit 0
+fi
 if [ -e "$state/arcum-enroll" ]; then
     [ ! -L "$state/arcum-enroll" ] && [ -f "$state/arcum-enroll" ] || exit 2
     [ "$(sha256sum < "$state/arcum-enroll" | cut -d' ' -f1)" = "$expected" ] || { echo 'Existing agent binary differs; use an authorized update.' >&2; exit 2; }
