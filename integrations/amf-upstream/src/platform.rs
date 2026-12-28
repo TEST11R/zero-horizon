@@ -56,6 +56,28 @@ impl PlatformTerminalGateway {
         binding: LocalCpuBinding<'_>,
         observer: Option<DenialObserver>,
     ) -> Result<Self, CanonicalRuntimeError> {
+        let custody = port.connector_catalogue(publisher_trust)?;
+        let local = Self::compose_cpu_local(&tenant, &router, identity.clone(), binding)?;
+        let node = Node::new_signed(
+            port,
+            tenant.as_str().to_owned(),
+            router,
+            Some(identity),
+            Some(local.clone()),
+            custody,
+        );
+        Ok(Self {
+            tenant,
+            hook: bound_upstream_observed(node, Some(local), observer),
+        })
+    }
+
+    fn compose_cpu_local(
+        tenant: &TenantId,
+        router: &str,
+        identity: Arc<dyn Identity>,
+        binding: LocalCpuBinding<'_>,
+    ) -> Result<Arc<crate::local::Local>, CanonicalRuntimeError> {
         use mini_horizon_v2::amf_adapter::{AmfEffect, connector::ConnectorFamily};
         let LocalCpuBinding { host, manifest } = binding;
         if manifest.tenant.as_str() != tenant.as_str()
@@ -74,21 +96,47 @@ impl PlatformTerminalGateway {
         let metadata = manifest
             .metadata_digest()
             .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
-        let custody = port.connector_catalogue(publisher_trust)?;
-        let local = host
-            .compose(
-                tenant.as_str().to_owned(),
-                router.clone(),
-                metadata,
-                identity.clone(),
-            )
+        host.compose(
+            tenant.as_str().to_owned(),
+            router.to_owned(),
+            metadata,
+            identity,
+        )
+        .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)
+    }
+
+    /// Both independently governed AI providers on one existing canonical
+    /// Node. The metric binding supplies the shared live identity. No
+    /// fallback, new routing authority or grant is created.
+    #[cfg(feature = "r2d2-provider")]
+    pub fn with_local_cpu_and_r2d2(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        owner_public_key: [u8; 32],
+        cpu: LocalCpuBinding<'_>,
+        metric: zero_horizon_r2d2_metric::SignedMetricBinding,
+        observer: Option<DenialObserver>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        if metric.owner.tenant != tenant.as_str() || metric.owner.router != router {
+            return Err(CanonicalRuntimeError::InvalidSnapshot);
+        }
+        let identity = metric.identity.clone();
+        let local = Self::compose_cpu_local(&tenant, &router, identity.clone(), cpu)?;
+        let metric = zero_horizon_r2d2_metric::MetricDestination::bind_signed(metric)
             .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
+        let trust = port.publisher_trust(owner_public_key)?;
+        let custody = port.connector_catalogue(trust)?;
+        let destination = Arc::new(AiDestinations {
+            cpu: local.clone(),
+            metric,
+        });
         let node = Node::new_signed(
             port,
             tenant.as_str().to_owned(),
             router,
             Some(identity),
-            Some(local.clone()),
+            Some(destination),
             custody,
         );
         Ok(Self {
@@ -156,6 +204,51 @@ impl PlatformTerminalGateway {
             tenant,
             hook: bound_upstream_observed(node, None, observer),
         })
+    }
+}
+
+#[cfg(feature = "r2d2-provider")]
+struct AiDestinations {
+    cpu: Arc<crate::local::Local>,
+    metric: Arc<zero_horizon_r2d2_metric::MetricDestination>,
+}
+
+#[cfg(feature = "r2d2-provider")]
+impl AiDestinations {
+    fn select(&self, service: &str, operation: &str) -> Option<&dyn Destination> {
+        match (service, operation) {
+            ("ai.local-inference", "ai.infer") => Some(self.cpu.as_ref()),
+            (zero_horizon_r2d2_metric::SERVICE, zero_horizon_r2d2_metric::OPERATION) => {
+                Some(self.metric.as_ref())
+            }
+            _ => None,
+        }
+    }
+}
+#[cfg(feature = "r2d2-provider")]
+impl mini_horizon_v2::amf_adapter::AmfEffectBoundary for AiDestinations {
+    fn authorize_effect(
+        &self,
+        pin: &mini_horizon_v2::amf_adapter::AmfCataloguePin,
+        scope: &mini_horizon_v2::amf_adapter::CanonicalInvocationScope,
+        effect: mini_horizon_v2::amf_adapter::AmfEffect,
+        now: u64,
+    ) -> Result<(), mini_horizon_v2::amf_adapter::AmfEffectDenial> {
+        self.select(&scope.service, &scope.operation)
+            .ok_or(mini_horizon_v2::amf_adapter::AmfEffectDenial::Denied)?
+            .authorize_effect(pin, scope, effect, now)
+    }
+}
+#[cfg(feature = "r2d2-provider")]
+impl Destination for AiDestinations {
+    fn execute(
+        &self,
+        principal: &mini_horizon_canonical_runtime::gateway::Principal,
+        call: &mini_horizon_canonical_runtime::gateway::Call<'_>,
+    ) -> Result<Vec<u8>, mini_horizon_canonical_runtime::gateway::Denial> {
+        self.select(call.service, call.operation)
+            .ok_or(mini_horizon_canonical_runtime::gateway::Denial::Destination)?
+            .execute(principal, call)
     }
 }
 

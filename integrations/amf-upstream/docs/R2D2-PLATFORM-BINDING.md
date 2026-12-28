@@ -11,3 +11,9 @@ ERA isolated lab evidence (2026-12-28, no production data or services):
 - No GitHub Actions. No live panel or OS changes. No Zero-protected execution, external connector, neural inference, multi-host ANP or production credential qualification claimed.
 
 Remaining: support local CPU and R2D2 simultaneously on the one canonical node, full app UI and administrator controls; the existing synchronous local inference path sometimes exceeds the established read deadline even after a single effect. Use owned workload admission/result lifecycle for slow workloads, not a retry or an expanded authority window.
+
+## Both local AI providers on one canonical Node
+
+Successor to b43d3b853d835b2bcd470cc090d691668ab76a2e. Explicit shared current identity, current owner-signed catalogue and exact service/operation provider selection. Local preflight now applies only to actual inference. No fallback, no new router or grant.
+
+Actual native SSDB disposable ERA run job_8b8cdb82f2ff: one metric effect (mean 5), crossed operation and newly revoked independent R2D2 grant denied, actual pinned ARM64 llama model then generated 8 tokens/27 bytes with HostManaged execution receipt and replay denial. One existing normal ZHIP listener; 32.87s full fixture. Identity fixture is synthetic (persistent Auth metric separately verified in predecessor). Offline locked default 5, R2D2 7, combined native Auth + R2D2 7 ordinary tests, strict all-target Clippy and optimized releases passed job_c59b5f9d86f4. No GitHub Actions/deployment. Slow real persistent Auth/local AI response still needs owned asynchronous result lifecycle; panel settings/remote ANP and independent security qualification remain open.

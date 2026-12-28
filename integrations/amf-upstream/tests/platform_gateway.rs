@@ -1020,6 +1020,70 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             &owner_record.encode(owner.sign(&owner_record.signing_bytes()).to_bytes()),
         )
         .unwrap();
+    #[cfg(feature = "r2d2-provider")]
+    let composed = std::env::var("AMF_PLATFORM_R2D2").ok().as_deref() == Some("1");
+    #[cfg(feature = "r2d2-provider")]
+    let metric_fixture = if composed {
+        let mut metric = signed.clone();
+        metric.manifest.service_id = zero_horizon_r2d2_metric::SERVICE.into();
+        metric.manifest.provider_id = "ai.r2d2".into();
+        metric.manifest.operations =
+            [(zero_horizon_r2d2_metric::OPERATION.into(), AmfEffect::Write)].into();
+        metric.manifest.max_payload_bytes = 1024;
+        metric.manifest.max_result_bytes = 1024;
+        metric.signature = SigningKey::from_bytes(&SIGNING)
+            .sign(&metric.manifest.signing_bytes().unwrap())
+            .to_bytes();
+        let m = &metric.manifest;
+        DurableServiceRegistry::from_store(store.clone())
+            .register(
+                &ServiceSpec {
+                    service_id: id(&m.service_id),
+                    kind: ServiceKind::Custom,
+                    tenant_id: id(TENANT),
+                    app_router_id: id(ROUTER),
+                    operations: m.operations.keys().cloned().collect(),
+                    write_operations: m.operations.keys().cloned().collect(),
+                    max_payload_bytes: 1024,
+                    max_result_bytes: 1024,
+                },
+                7,
+            )
+            .unwrap();
+        DurableCatalogue::from_store(store.clone())
+            .publish_metadata(&ServiceRecord {
+                tenant: id(TENANT),
+                service: id(&m.service_id),
+                provider: id(&m.provider_id),
+                revision: 7,
+                metadata_digest: m.metadata_digest().unwrap(),
+            })
+            .unwrap();
+        store
+            .compare_put(
+                &connector_record_key(TENANT, ROUTER, &m.service_id).unwrap(),
+                None,
+                &metric.encode().unwrap(),
+            )
+            .unwrap();
+        let auth = PublisherAuthorization::for_manifest(
+            m,
+            SigningKey::from_bytes(&SIGNING).verifying_key().to_bytes(),
+            m.issued_at_unix,
+            m.expires_at_unix,
+        )
+        .unwrap();
+        store
+            .compare_put(
+                &publisher_record_key(m).unwrap(),
+                None,
+                &auth.encode(owner.sign(&auth.signing_bytes()).to_bytes()),
+            )
+            .unwrap();
+        Some(metric)
+    } else {
+        None
+    };
     let payload = json!({"prompt":"Once upon a time","max_tokens":8})
         .to_string()
         .into_bytes();
@@ -1067,9 +1131,99 @@ fn actual_platform_local_cpu_with_signed_manifest() {
         },
         policy: Arc::new(ExactLocalPolicy(scope.clone())),
     };
+    #[cfg(feature = "r2d2-provider")]
+    let mut metric_control = None;
     let publisher_trust = port
         .publisher_trust(owner.verifying_key().to_bytes())
         .unwrap();
+    let fallback_observer: zero_horizon_amf_upstream::DenialObserver =
+        Arc::new(|phase, denial| eprintln!("local canonical phase={phase} denial={denial:?}"));
+    #[cfg(feature = "r2d2-provider")]
+    let backend = {
+        if let Some(metric) = metric_fixture {
+            use mini_horizon_canonical_runtime::gateway::Observation;
+            let mut adapter = port.build_adapter(60);
+            let at = now();
+            let pin = port
+                .refresh_catalogue(&mut adapter, TENANT, ROUTER, 7, at, 60)
+                .unwrap();
+            let descriptors = adapter.discover(TENANT, ROUTER, at).unwrap();
+            let mut bridge = r2d2_bridge::HBridge::new(b"disposable-composed-platform");
+            bridge.register_worker(Box::new(r2d2_fabric::MetricCalcDroid::new(
+                "meter", "node", 1,
+            )));
+            let grant = bridge
+                .issue_grant(
+                    &[r2d2_core::WorkerCapability::new(
+                        zero_horizon_r2d2_metric::OPERATION,
+                    )],
+                    60,
+                )
+                .unwrap();
+            let grant_id = grant.id.clone();
+            let bridge = Arc::new(std::sync::Mutex::new(bridge));
+            let metric_payload = br#"{"samples":[1,10,4]}"#.to_vec();
+            for nonce in [[86; 16], [87; 16]] {
+                LaboratoryGuard::from_store(store.clone())
+                    .insert(&mh_amf::grant_for(InvocationScope {
+                        tenant: id(TENANT),
+                        caller: id(&current().caller().unwrap()),
+                        service: id(zero_horizon_r2d2_metric::SERVICE),
+                        operation: Identifier::parse_operation(zero_horizon_r2d2_metric::OPERATION)
+                            .unwrap(),
+                        argument_digest: amf_contracts::sha256_digest(&metric_payload),
+                        expires_at_unix: expires,
+                        nonce,
+                        policy_revision: 7,
+                    }))
+                    .unwrap();
+            }
+            let binding = zero_horizon_r2d2_metric::SignedMetricBinding {
+                owner: current(),
+                session_pin: PIN,
+                identity: Arc::new(SessionAuthority),
+                policy: Arc::new(Effect {
+                    expected: current(),
+                    manifests: vec![metric.clone()],
+                    called: AtomicUsize::new(0),
+                }),
+                bridge: bridge.clone(),
+                grant,
+                manifest: metric.manifest,
+                catalogue: Observation {
+                    pin,
+                    services: descriptors,
+                },
+            };
+            metric_control = Some((bridge, grant_id, metric_payload));
+            Arc::new(
+                PlatformTerminalGateway::with_local_cpu_and_r2d2(
+                    port,
+                    zh_ids::TenantId::new(TENANT).unwrap(),
+                    ROUTER.into(),
+                    owner.verifying_key().to_bytes(),
+                    zero_horizon_amf_upstream::platform::LocalCpuBinding { host, manifest },
+                    binding,
+                    Some(fallback_observer),
+                )
+                .unwrap(),
+            )
+        } else {
+            Arc::new(
+                PlatformTerminalGateway::with_local_cpu(
+                    port,
+                    zh_ids::TenantId::new(TENANT).unwrap(),
+                    ROUTER.into(),
+                    Arc::new(SessionAuthority),
+                    publisher_trust,
+                    zero_horizon_amf_upstream::platform::LocalCpuBinding { host, manifest },
+                    Some(fallback_observer),
+                )
+                .unwrap(),
+            )
+        }
+    };
+    #[cfg(not(feature = "r2d2-provider"))]
     let backend = Arc::new(
         PlatformTerminalGateway::with_local_cpu(
             port,
@@ -1078,9 +1232,7 @@ fn actual_platform_local_cpu_with_signed_manifest() {
             Arc::new(SessionAuthority),
             publisher_trust,
             zero_horizon_amf_upstream::platform::LocalCpuBinding { host, manifest },
-            Some(Arc::new(|phase, denial| {
-                eprintln!("local canonical phase={phase} denial={denial:?}")
-            })),
+            Some(fallback_observer),
         )
         .unwrap(),
     );
@@ -1163,6 +1315,34 @@ fn actual_platform_local_cpu_with_signed_manifest() {
     }
     let session_expiry = now() + 120;
     let status = gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry).unwrap();
+    #[cfg(feature = "r2d2-provider")]
+    if let Some((bridge, grant_id, metric_payload)) = &metric_control {
+        assert_eq!(status["services"].as_array().unwrap().len(), 2);
+        let metric_req = json!({"service":zero_horizon_r2d2_metric::SERVICE,"operation":zero_horizon_r2d2_metric::OPERATION,
+            "payload":metric_payload,"nonce":([86u8;16]),"revision":7,"digest":status["digest"],"expires":expires});
+        let mut crossed = metric_req.clone();
+        crossed["operation"] = json!("ai.infer");
+        assert!(matches!(
+            gateway_call(&socket, &PIN, "amf/call", crossed, session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        let metric_result =
+            gateway_call(&socket, &PIN, "amf/call", metric_req, session_expiry).unwrap();
+        let metric_bytes: Vec<u8> =
+            serde_json::from_value(metric_result["payload"].clone()).unwrap();
+        let answer: Value = serde_json::from_slice(&metric_bytes).unwrap();
+        assert_eq!(answer["mean"], 5);
+        assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 1);
+        bridge.lock().unwrap().revoke_grant(grant_id);
+        let revoked = json!({"service":zero_horizon_r2d2_metric::SERVICE,"operation":zero_horizon_r2d2_metric::OPERATION,
+            "payload":metric_payload,"nonce":([87u8;16]),"revision":7,"digest":status["digest"],"expires":expires});
+        assert!(matches!(
+            gateway_call(&socket, &PIN, "amf/call", revoked, session_expiry),
+            Err(terminal_zhip::GatewayFailure::Denied)
+        ));
+        assert_eq!(bridge.lock().unwrap().fabric().total_executions(), 1);
+        println!("COMPOSED-R2D2-PASS crossed-operation-and-revoked-grant-denied");
+    }
     let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload,"nonce":scope.nonce,"revision":7,"digest":status["digest"],"expires":expires});
     assert!(matches!(
         gateway_call(&socket, &[36; 32], "amf/call", req.clone(), session_expiry),

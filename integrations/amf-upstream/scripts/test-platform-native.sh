@@ -45,7 +45,7 @@ esac
 case "${AMF_PLATFORM_R2D2:-0}" in
     0) ;;
     1) [ "${AMF_PLATFORM_OWNER_TRUST:-0}" = 1 ] || exit 2
-       [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] || exit 2
+       case "${AMF_PLATFORM_TEST_CASE:-mixed}" in mixed|local_cpu) ;; *) exit 2 ;; esac
        features="$features,r2d2-provider" ;;
     *) echo "invalid R2D2 fixture selector" >&2; exit 2 ;;
 esac

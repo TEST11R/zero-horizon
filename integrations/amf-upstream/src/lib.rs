@@ -285,8 +285,7 @@ fn bound_upstream_observed(
                         None
                     };
                     // The node lock serializes the temporary local lab binding.
-                    if let Some(cpu) = &local {
-                        let metadata = &inference.as_ref().ok_or(Denial::Destination)?.1;
+                    if let (Some(cpu), Some((_, metadata))) = (&local, &inference) {
                         cpu.begin(*pin, metadata).ok_or(Denial::Destination)?;
                         local_started = true;
                     }
