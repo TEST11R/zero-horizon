@@ -95,12 +95,12 @@ async function collectPages(path,first,load){
 function field(target,label,value){el(target).append(node('dt',label),node('dd',value));}
 function clearWork(){clearTimeout(observationTimer);observationTimer=null;workspaceRequest?.abort();workspaceRequest=null;clearFileManager();++workGen;selected=null;workspaceData=null;el('server-tabs').hidden=true;el('observation').hidden=true;el('observation').replaceChildren();el('server-related').parentElement.hidden=false;el('workspace-tab-note').replaceChildren();delete el('workspace-tab-note').dataset.inventoryModule;el('resource-detail').hidden=false;el('tools').hidden=false;clearTimeout(expiryTimer);el('resource-detail').replaceChildren();el('tools').replaceChildren();el('resource-jobs').replaceChildren();el('resource-jobs-refresh').hidden=true;el('resource-jobs-state').textContent='';el('server-related').replaceChildren();el('workspace-title').textContent='Select a resource';el('workspace-state').textContent='Only operations registered for the selected type are shown.';}
 function clearInventory(){if(inventoryRequest){inventoryRequest.abort();inventoryRequest=null;}inventoryData=null;selectedType='all';el('resources').replaceChildren();el('relations').replaceChildren();el('types').replaceChildren();el('boxes').replaceChildren();el('server-total').textContent='—';clearWork();}
-function clear(){resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
+function clear(){resetBindings();resetPlatformAmf('No current platform catalogue. Refresh to read.');el('enroll-open').hidden=true;clearEnrollment();el('enroll-panel').hidden=true;shipId=null;clearInventory();jobData=[];el('ship').replaceChildren();el('grant').replaceChildren();el('grant').disabled=true;el('jobs').replaceChildren();el('orders').replaceChildren();el('orders-state').textContent='';el('inventory-state').textContent='';el('jobs-state').textContent='';}
 function status(text,error=false){el('status').textContent=text;el('status').className=error?'error':'';}
 function grantTitle(g){let t=g.target;return (typeof t==='string'?t:t.Resource?'Resource '+t.Resource:t.Group?'Group '+t.Group.id:'Scoped')+' · '+date(g.expires);}
 function isServer(r){return r.resource_type.id==='server';}
 function closeMenu(){if(menu){menu.remove();menu=null;}}
-function navigate(p){closeMenu();page=p;el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],gateway:['Gateway','Connectors, encrypted Vault credentials, MCP / API Gateway, and per-Pilot grants.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace for servers, subscription plans, and commercial acquisition records.'],radio:['Radio','Timeline broadcasts, Ship chats, Pilot inbox, and content-addressed Cloud Blobs.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();}
+function navigate(p){resetBindings();closeMenu();page=p;el('server-summary').hidden=p!=='servers';document.body.dataset.page=p;for(const b of document.querySelectorAll('#pages button')){b.classList.toggle('selected',b.dataset.page===p);b.setAttribute('aria-current',b.dataset.page===p?'page':'false');}const names={bridge:['Bridge','Your command center for infrastructure.'],gateway:['Gateway','Connectors, encrypted Vault credentials, MCP / API Gateway, and per-Pilot grants.'],inventory:['Universal Inventory','Find and organize every visible resource aboard your Ship.'],servers:['Servers','Monitor and manage compute resources aboard your Ship.'],terminal:['The Terminal','Marketplace for servers, subscription plans, and commercial acquisition records.'],radio:['Radio','Timeline broadcasts, Ship chats, Pilot inbox, and content-addressed Cloud Blobs.'],ships:['Ships','Your authenticated Ship membership.'],activity:['Activity','Your recorded operations.']};el('page-title').textContent=names[p][0];el('page-description').textContent=names[p][1];el('inventory-title').textContent=p==='servers'?'Server inventory':'Inventory boxes';selectedType='all';if(selected&&p==='servers'&&!inventoryData?.resources.some(r=>r.id===selected&&isServer(r)))clearWork();renderTypes();renderResources();}
 function renderTypes(){el('server-total').textContent=inventoryData?inventoryData.resources.filter(isServer).length:'—';el('types').replaceChildren();el('boxes').replaceChildren();if(!inventoryData)return;const counts=new Map();for(const r of inventoryData.resources)counts.set(key(r),(counts.get(key(r))||0)+1);for(const [t,count] of [['all',inventoryData.resources.length],...counts.entries()]){const name=t==='all'?'All resources':t;const select=()=>{selectedType=t;renderTypes();renderResources();};const b=node('button',name+' · '+count,t===selectedType?'selected':'');b.type='button';b.setAttribute('aria-pressed',String(t===selectedType));b.addEventListener('click',select);el('types').append(b);if(t!=='all'){const box=node('button',undefined,'box-type'+(t===selectedType?' selected':''));box.append(node('span','▧','cube'),node('strong',t.split(' / ')[0]),node('span',count+' resources','meta'));box.addEventListener('click',select);el('boxes').append(box);}}}
 function quickActions(r,wrap){closeMenu();const m=node('div',undefined,'quick-menu');menu=m;m.append(node('strong',r.name),node('p',key(r),'meta'),node('h3','WORKSPACE'));const open=node('button','↗ Open workspace');open.addEventListener('click',()=>{closeMenu();workspace(r);});m.append(open);for(const {tab:t,label,id} of modulesFor(r)){const b=node('button',label);b.dataset.inventoryModule=id;b.addEventListener('click',()=>{closeMenu();workspace(r,t);el('workspace-title').scrollIntoView({block:'nearest'});});m.append(b);}const copy=node('button','▧ Copy resource name');copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(r.name);copy.textContent='Copied';}catch(e){copy.textContent='Clipboard unavailable';}});m.append(copy);if(isServer(r)&&!el('enroll-open').hidden){const renew=node('button','Renew access token');renew.addEventListener('click',()=>{closeMenu();el('enroll-open').click();el('enroll-target').value=r.id;});m.append(renew);}wrap.append(m);}
 function renderResources(){closeMenu();el('resources').replaceChildren();if(!inventoryData)return;const q=el('search').value.trim().toLowerCase();const rows=inventoryData.resources.filter(r=>(page!=='servers'||isServer(r))&&(selectedType==='all'||key(r)===selectedType)&&(!q||(r.name+' '+key(r)).toLowerCase().includes(q)));for(const r of rows){const wrap=node('div',undefined,'resource-wrap'+(selected===r.id?' selected':''));const card=node('button',undefined,'resource');card.type='button';card.setAttribute('aria-pressed',String(selected===r.id));card.append(node('span','▥','cube'),node('strong',r.name),node('div',key(r),'meta'),node('div','Revision '+r.revision,'meta'));card.addEventListener('click',()=>workspace(r));const quick=node('button','…','quick');quick.setAttribute('aria-label','Quick options for '+r.name);quick.addEventListener('click',e=>{e.stopPropagation();quickActions(r,wrap);});wrap.append(card,quick);el('resources').append(wrap);}if(!rows.length)el('resources').append(node('p','No matching visible resources.'));}
@@ -846,3 +846,84 @@ el('radio-blob-form')?.addEventListener('submit',async e=>{
  },10000);
  signing();
 })();
+
+// Ship-local bindings only. Never infer runtime availability from registration.
+function resetBindings(message=''){
+ const state=resetBindings.state??={epoch:0};
+ state.epoch++;
+ state.controller?.abort();
+ el('providers-list').replaceChildren();
+ el('providers-status').textContent=message;
+ el('providers-add').hidden=true;
+ el('providers-add').reset();
+ el('providers-read').disabled=false;
+ return state;
+}
+async function shipBindings(change){
+ const ship=shipId;
+ if(!uuid(ship)||page!=='gateway')return;
+ const master=!el('enroll-open').hidden;
+ if(change&&(!master||change.ship!==ship))return;
+ const state=resetBindings('Reading Ship bindings…'),epoch=state.epoch;
+ const current=()=>state.epoch===epoch&&shipId===ship&&page==='gateway';
+ const controller=state.controller=new AbortController();
+ el('providers-read').disabled=true;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ let saved=false;
+ try{
+  if(change){
+   const remove=change.id!==undefined;
+   if(remove&&!uuid(change.id))throw Error();
+   const r=await fetch('/v4/gateway/providers'+(remove?'/'+change.id:''),{
+    method:remove?'DELETE':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+    signal:controller.signal,headers:{'Content-Type':'application/json'},
+    body:remove?undefined:JSON.stringify({expected_ship:ship,provider:'local_llm',name:change.name})
+   });
+   if(!current())return;
+   if(r.status!==(remove?204:201))throw Error();
+   if(!remove){
+    const result=await r.json();
+    if(!current())return;
+    if(result.binding?.ship!==ship||result.binding.kind!=='local_llm'||!uuid(result.binding.id)
+       ||result.canonical_activation!=='not_granted_by_registration')throw Error();
+    change.id=result.binding.id;
+   }
+   saved=true;
+  }
+  const c=await get('/v4/gateway/catalog',{controller});
+  if(!current())return;
+  if(c.ship!==ship||!Array.isArray(c.registered))throw Error();
+  const ids=new Set(),rows=document.createDocumentFragment();
+  for(const {binding:b,name,has_vault_secret:vault} of c.registered){
+   if(b.ship!==ship||!uuid(b.id)||ids.has(b.id)||typeof name!=='string'||typeof vault!=='boolean'
+      ||typeof b.enabled!=='boolean'||!Number.isSafeInteger(b.revision)||b.revision<1
+      ||!['local_llm','open_ai','hugging_face'].includes(b.kind))throw Error();
+   ids.add(b.id);
+   const row=node('li',name+' · '+b.kind+' · '+(b.enabled?'Enabled':'Disabled')+' · revision '+b.revision+(vault?' · Vault linked':''));
+   if(master&&b.enabled){
+    const button=node('button','Disable binding');
+    button.type='button';
+    button.addEventListener('click',()=>{
+     if(current()&&confirm('Disable this Ship binding?'))shipBindings({ship,id:b.id});
+    });
+    row.append(' ',button);
+   }
+   rows.append(row);
+  }
+  if(change&&!c.registered.some(({binding:b})=>b.id===change.id&&(change.name?b.kind==='local_llm':!b.enabled)))throw Error();
+  el('providers-list').replaceChildren(rows);
+  el('providers-status').textContent=(saved?'Change verified. ':'')+ids.size+' registered on this Ship.';
+  el('providers-add').hidden=!master;
+ }catch{
+  if(current())resetBindings(change?'Change unconfirmed. Read bindings before retrying.':'Ship bindings unavailable. Refresh your session or check access.');
+ }finally{
+  clearTimeout(timer);
+  if(current())el('providers-read').disabled=false;
+ }
+}
+el('providers-read').addEventListener('click',()=>shipBindings());
+el('providers-add').addEventListener('submit',e=>{
+ e.preventDefault();
+ const name=el('providers-name').value.trim();
+ if(name&&!e.currentTarget.hidden)shipBindings({ship:shipId,name});
+});

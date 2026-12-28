@@ -144,6 +144,7 @@ pub(super) async fn catalog(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderRequest {
+    expected_ship: Option<Uuid>,
     name: String,
     provider: GatewayProviderKind,
     secret_value: Option<String>,
@@ -159,6 +160,7 @@ pub(super) async fn register(
     let result=tokio::task::spawn_blocking(move||{
         let ctx=current(&s,&a)?;
         if ctx.role()!=ShipRole::Master{return Err(StatusCode::FORBIDDEN);}
+        if q.expected_ship.is_some_and(|id| id != ctx.ship_id()){return Err(StatusCode::CONFLICT);}
         let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let store=s.connectors.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let (source,transport,endpoint)=match q.provider {
