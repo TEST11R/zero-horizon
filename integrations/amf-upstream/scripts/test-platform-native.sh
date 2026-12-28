@@ -14,9 +14,15 @@ case "$expected$worker_sha" in *[!0-9a-f]*) exit 2 ;; esac
 umask 077
 dir=$(mktemp -d "${TMPDIR:-/tmp}/amf-platform-native.XXXXXXXX")
 db="$dir/db"
+authdb="$dir/auth-db"
 cli="$dir/ssdb-cli"
 pid=
+authpid=
 cleanup() {
+    if [ -n "$authpid" ]; then
+        timeout 15 "$cli" stop "$authdb" >/dev/null 2>&1 || kill "$authpid" 2>/dev/null || true
+        wait "$authpid" 2>/dev/null || true
+    fi
     if [ -n "$pid" ]; then
         timeout 15 "$cli" stop "$db" >/dev/null 2>&1 || kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
@@ -36,7 +42,20 @@ case "${AMF_PLATFORM_NATIVE_AUTH:-0}" in
     1) features=platform-gateway,native-auth ;;
     *) echo "invalid native Auth selector" >&2; exit 2 ;;
 esac
-timeout 180 cargo test --locked --offline --features "$features" --test platform_gateway --no-run
+unset AMF_PLATFORM_AUTH_CONNECTION
+case "${AMF_PLATFORM_AUTH_RACK:-0}" in
+    0) ;;
+    1) [ "${AMF_PLATFORM_NATIVE_AUTH:-0}" = 1 ] || exit 2
+       [ "${AMF_PLATFORM_TEST_CASE:-mixed}" = mixed ] || exit 2
+       features="$features,native-auth-rack" ;;
+    *) echo "invalid persistent Auth fixture selector" >&2; exit 2 ;;
+esac
+case "${AMF_PLATFORM_TEST_PROFILE:-debug}" in
+    debug) set -- ;;
+    release) set -- --release ;;
+    *) echo "invalid test profile" >&2; exit 2 ;;
+esac
+timeout 180 cargo test "$@" --locked --offline --features "$features" --test platform_gateway --no-run
 timeout 30 "$cli" init "$db" >/dev/null
 # Explicit bounded budget solely for three-family synthetic integration.
 # The cumulative test exposed native scan rejection even at 2048; retain 512.
@@ -52,14 +71,39 @@ until [ -S "$db/apps/amfplatform/nsoe.sock" ]; do
     i=$((i+1))
     sleep 0.1
 done
+if [ "${AMF_PLATFORM_AUTH_RACK:-0}" = 1 ]; then
+    # Separate disposable, bounded integration enrollment. The original
+    # 30-wake Auth persistence gate is independently tested in Arcum Auth;
+    # this one window covers tenant provisioning plus multiple AMF calls.
+    # Never alter the enrolled production or existing AMF rack policy.
+    timeout 30 "$cli" init "$authdb" >/dev/null
+    authconnection=$(timeout 30 "$cli" enroll "$authdb" arcauth private wake_maximum=512 records=64)
+    timeout 30 "$cli" policy "$authdb" arcauth request_bytes=8192 output_bytes=8192 >/dev/null
+    case "$(realpath "$authconnection")" in "$authdb"/*) ;; *) exit 1;; esac
+    "$cli" serve "$authdb" > "$dir/auth-engine.log" 2>&1 &
+    authpid=$!
+    i=0
+    until [ -S "$authdb/apps/arcauth/nsoe.sock" ]; do
+        kill -0 "$authpid" 2>/dev/null && [ "$i" -lt 150 ] || { echo "disposable Auth SSDB failed to start" >&2; exit 1; }
+        i=$((i+1))
+        sleep 0.1
+    done
+    export AMF_PLATFORM_AUTH_CONNECTION="$authconnection"
+fi
 case "${AMF_PLATFORM_TEST_CASE:-mixed}" in
     mixed) test_name=actual_platform_ipc_signed_three_families_and_current_scope ;;
     local_cpu) test_name=actual_platform_local_cpu_with_signed_manifest ;;
     *) echo "invalid native platform test selector" >&2; exit 2 ;;
 esac
 AMF_PLATFORM_LAB_ROOT="$dir" AMF_PLATFORM_LAB_CONNECTION="$connection" AMF_PLATFORM_LAB_WORKER="$worker" AMF_PLATFORM_LAB_WORKER_SHA="$worker_sha" \
-    timeout 180 cargo test --locked --offline --features "$features" --test platform_gateway "$test_name" -- --ignored --exact --nocapture
+    timeout 180 cargo test "$@" --locked --offline --features "$features" --test platform_gateway "$test_name" -- --ignored --exact --nocapture
 timeout 20 "$cli" stop "$db" >/dev/null
 wait "$pid"
 pid=
 test ! -S "$db/apps/amfplatform/nsoe.sock"
+if [ -n "$authpid" ]; then
+    timeout 20 "$cli" stop "$authdb" >/dev/null
+    wait "$authpid"
+    authpid=
+    test ! -S "$authdb/apps/arcauth/nsoe.sock"
+fi

@@ -10,15 +10,17 @@ publish = false
 [features]
 platform-gateway = ["dep:zh-platform"]
 native-auth = ["platform-gateway", "mini-horizon-canonical-runtime/native-auth", "dep:arcum-core", "dep:zeroize"]
+native-auth-rack = ["native-auth", "dep:arcum-store"]
 
 [dependencies]
-arcum-core = { git = "https://github.com/TEST11R/arcum-auth", rev = "53c4c02fe4728c4f08ee721618b5a9ddc42cd5bb", optional = true }
+arcum-core = { git = "https://github.com/TEST11R/arcum-auth", rev = "3e6a50db93b90d0cf4be65fd185073a313152e52", optional = true }
 zeroize = { version = "=1.8.2", optional = true }
+arcum-store = { git = "https://github.com/TEST11R/arcum-auth", rev = "3e6a50db93b90d0cf4be65fd185073a313152e52", optional = true }
 zh-platform = { package = "mini-horizon-v2", path = "../../components/mini-horizon", optional = true }
 zero-workload = { path = "../../components/zero-workload" }
 amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
-mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "1c20029e2c71a73fc5de56df513807229d720bd9" }
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "1c20029e2c71a73fc5de56df513807229d720bd9" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "32756a52aed07bde6b08dc2025d14c59abe8c5f4" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "32756a52aed07bde6b08dc2025d14c59abe8c5f4" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -30,6 +32,6 @@ libssdb = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727f
 ed25519-dalek = { version = "=2.2.0", default-features = false }
 hex = "=0.4.3"
 sha2 = "=0.10.9"
-mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "1c20029e2c71a73fc5de56df513807229d720bd9" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "32756a52aed07bde6b08dc2025d14c59abe8c5f4" }
 amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
 amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }

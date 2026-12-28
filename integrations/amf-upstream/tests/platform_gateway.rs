@@ -47,6 +47,7 @@ use zh_platform::{
 #[allow(dead_code, clippy::too_many_arguments)]
 // Rust 1.95 flags the pre-existing imported Terminal nonce parity syntax.
 // Preserve that client source and its check; this allowance is test-module only.
+#[allow(unknown_lints)] // Rust 1.89 does not know the newer test-only lint.
 #[allow(clippy::manual_is_multiple_of)]
 #[path = "../../../apps/arcum-terminal-v4/crates/arcum-zh-host/src/zhip.rs"]
 mod terminal_zhip;
@@ -335,7 +336,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         "native Auth fixture requires the explicit feature"
     );
     #[cfg(feature = "native-auth")]
-    let native = native_auth.then(native_auth_fixture::NativeFixture::new);
+    let native = native_auth.then(|| native_auth_fixture::NativeFixture::new(&root));
     assert!(
         !native_auth || owner_mode,
         "native Auth requires owner publisher trust"
@@ -344,10 +345,13 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     let mut session_identity: Arc<dyn Identity> = Arc::new(SessionAuthority);
     #[allow(unused_mut)]
     let mut expected = current();
+    #[allow(unused_mut)]
+    let mut session_pin = PIN;
     #[cfg(feature = "native-auth")]
     if let Some(fixture) = &native {
         session_identity = fixture.identity.clone();
         expected.expires = fixture.expires;
+        session_pin = fixture.pin;
     }
     let dest = Arc::new(Effect {
         expected: expected.clone(),
@@ -510,7 +514,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     ));
     assert_eq!(dest.called.load(Ordering::SeqCst), 0);
     // One client discovery pin; every operation still reloads canonical state on the platform.
-    let status = gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry)
+    let status = gateway_call(&socket, &session_pin, "amf/status", json!({}), session_expiry)
             .unwrap_or_else(|failure| {
                 eprintln!("status failure class: {:?}",failure);
                 let at = now();
@@ -533,7 +537,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
                     .and_then(|mut c| {
                         let mut req=zh_platform::ipc_client::empty_request(platform_amf::IPC_OP);
                         req.action=platform_amf::action_for(APP);req.capability=platform_amf::CAPABILITY.into();req.operation=platform_amf::OPERATION.into();
-                        req.input=json!({"session_pin":PIN,"ship":"ship-a","pilot":"pilot-a","expires":session_expiry,"method":"amf/status","params":{}}).to_string();
+                        req.input=json!({"session_pin":session_pin,"ship":"ship-a","pilot":"pilot-a","expires":session_expiry,"method":"amf/status","params":{}}).to_string();
                         c.call(req).map(|r|(r.ok,r.error))
                     });
                 eprintln!("signed status diagnostic: {:?}", result);
@@ -541,15 +545,40 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             });
     assert_eq!(status["anp_ready"], false);
     assert_eq!(status["services"].as_array().unwrap().len(), 3);
-    let only_platform = match std::env::var("AMF_PLATFORM_TEST_FAMILY").ok().as_deref() {
-        None | Some("all") => false,
-        Some("platform") => true,
+    let selected_family = match std::env::var("AMF_PLATFORM_TEST_FAMILY").ok().as_deref() {
+        None | Some("all") => None,
+        Some("platform") => Some(ConnectorFamily::Platform),
+        Some("infrastructure") => Some(ConnectorFamily::Infrastructure),
+        Some("ai") => Some(ConnectorFamily::AiProvider),
         _ => panic!("invalid synthetic family selector"),
     };
+    // Each independent native Auth fixture tests one connector family within
+    // its existing 30 logical-wake window. Do not silently raise the budget.
+    assert!(
+        !native_auth || selected_family.is_some(),
+        "native Auth requires one family per independent fixture"
+    );
+    let phase = match std::env::var("AMF_PLATFORM_TEST_PHASE").ok().as_deref() {
+        None | Some("full") => "full",
+        Some("operation") => "operation",
+        Some("membership") => "membership",
+        _ => panic!("invalid fixture phase"),
+    };
+    assert!(
+        phase == "full" || native_auth,
+        "split phases are native Auth qualification only"
+    );
+    assert!(
+        !native_auth || selected_family != Some(ConnectorFamily::AiProvider) || phase != "full",
+        "AI post-effect checks and membership lifecycle must use independent existing wake windows"
+    );
     let mut expected_count = 0;
     for (i, signed) in manifests.iter().enumerate() {
+        if phase == "membership" {
+            continue;
+        }
         let m = &signed.manifest;
-        if only_platform && m.family != ConnectorFamily::Platform {
+        if selected_family.is_some_and(|family| family != m.family) {
             continue;
         }
         let operation = m.operations.keys().next().unwrap();
@@ -575,49 +604,55 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         let req = json!({"service":m.service_id,"operation":operation,"payload":payload,
             "revision":7,"digest":status["digest"],"nonce":nonce,"expires":expires});
         let when = Instant::now();
-        let result = gateway_call(&socket, &PIN, "amf/call", req.clone(), session_expiry)
-            .unwrap_or_else(|failure| {
-                let raw = store.scan_prefix("services/");
-                eprintln!(
-                    "dispatch diagnostic: raw scan {}",
-                    match raw {
-                        Ok(_) => "ok",
-                        Err(amf_storage::StoreError::Conflict) => "conflict/rejected",
-                        Err(amf_storage::StoreError::Indeterminate) => "indeterminate",
-                        Err(amf_storage::StoreError::Capacity) => "capacity",
-                        Err(amf_storage::StoreError::Corrupt) => "corrupt",
-                        Err(amf_storage::StoreError::Backend(ref detail))
-                            if detail.contains("queue is full") =>
-                            "listener busy",
-                        Err(amf_storage::StoreError::Backend(_)) => "other backend error",
-                        Err(_) => "other storage error",
-                    }
-                );
-                // Read-only diagnostic on the same synthetic enrolled table.
-                // Do not retry the failed operation or change its authorization.
-                if let Ok(raw_session) = libssdb::client::Session::open(&connection)
-                    .and_then(|s| s.bind("amf-platform-lab"))
-                {
-                    let endpoint = raw_session.endpoint();
-                    eprintln!(
-                        "native limits: records={} output_bytes={} request_bytes={}",
-                        endpoint.records, endpoint.output_bytes, endpoint.request_bytes
-                    );
-                    for (probe, rows) in [(211, 1), (212, 8), (213, 64)] {
-                        let result = raw_session.projection_page([probe; 16], &[0, 1], None, rows);
-                        eprintln!(
-                            "native projection rows={rows}: {:?}",
-                            result.map(|page| (page.rows.len(), page.next_after.is_some()))
-                        );
-                    }
+        let result = gateway_call(
+            &socket,
+            &session_pin,
+            "amf/call",
+            req.clone(),
+            session_expiry,
+        )
+        .unwrap_or_else(|failure| {
+            let raw = store.scan_prefix("services/");
+            eprintln!(
+                "dispatch diagnostic: raw scan {}",
+                match raw {
+                    Ok(_) => "ok",
+                    Err(amf_storage::StoreError::Conflict) => "conflict/rejected",
+                    Err(amf_storage::StoreError::Indeterminate) => "indeterminate",
+                    Err(amf_storage::StoreError::Capacity) => "capacity",
+                    Err(amf_storage::StoreError::Corrupt) => "corrupt",
+                    Err(amf_storage::StoreError::Backend(ref detail))
+                        if detail.contains("queue is full") =>
+                        "listener busy",
+                    Err(amf_storage::StoreError::Backend(_)) => "other backend error",
+                    Err(_) => "other storage error",
                 }
-                panic!(
-                    "canonical signed call: {:?}; effect count={}; elapsed={}ms",
-                    failure,
-                    dest.called.load(Ordering::SeqCst),
-                    when.elapsed().as_millis()
-                )
-            });
+            );
+            // Read-only diagnostic on the same synthetic enrolled table.
+            // Do not retry the failed operation or change its authorization.
+            if let Ok(raw_session) =
+                libssdb::client::Session::open(&connection).and_then(|s| s.bind("amf-platform-lab"))
+            {
+                let endpoint = raw_session.endpoint();
+                eprintln!(
+                    "native limits: records={} output_bytes={} request_bytes={}",
+                    endpoint.records, endpoint.output_bytes, endpoint.request_bytes
+                );
+                for (probe, rows) in [(211, 1), (212, 8), (213, 64)] {
+                    let result = raw_session.projection_page([probe; 16], &[0, 1], None, rows);
+                    eprintln!(
+                        "native projection rows={rows}: {:?}",
+                        result.map(|page| (page.rows.len(), page.next_after.is_some()))
+                    );
+                }
+            }
+            panic!(
+                "canonical signed call: {:?}; effect count={}; elapsed={}ms",
+                failure,
+                dest.called.load(Ordering::SeqCst),
+                when.elapsed().as_millis()
+            )
+        });
         if m.family == ConnectorFamily::AiProvider {
             let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
             let infer: Value = serde_json::from_slice(&bytes).unwrap();
@@ -631,7 +666,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         let effect_ms = when.elapsed().as_millis();
         let replay_start = Instant::now();
         assert!(matches!(
-            gateway_call(&socket, &PIN, "amf/call", req, session_expiry),
+            gateway_call(&socket, &session_pin, "amf/call", req, session_expiry),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
         assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
@@ -643,17 +678,38 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         );
     }
     #[cfg(feature = "native-auth")]
-    if let Some(fixture) = &native {
+    if let Some(fixture) = native.as_ref().filter(|_| phase != "operation") {
         fixture.revoke_policy();
         assert!(matches!(
-            gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry),
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/status",
+                json!({}),
+                session_expiry
+            ),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
         fixture.renew_policy();
-        assert!(gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry).is_ok());
+        assert!(
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/status",
+                json!({}),
+                session_expiry
+            )
+            .is_ok()
+        );
         fixture.revoke_token();
         assert!(matches!(
-            gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry),
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/status",
+                json!({}),
+                session_expiry
+            ),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
         assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
@@ -670,7 +726,13 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         store.compare_delete(&key, &exact).unwrap();
         assert!(reader.public_key(revoked).is_none());
         assert!(matches!(
-            gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry),
+            gateway_call(
+                &socket,
+                &session_pin,
+                "amf/status",
+                json!({}),
+                session_expiry
+            ),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
         assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
@@ -680,8 +742,17 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         drop(stop);
         runner.join().unwrap();
     }
-    assert_eq!(expected_count, if only_platform { 1 } else { 3 });
-    println!("PLATFORM-SIGNED-CANONICAL-NATIVE-PASS effects={expected_count}");
+    assert_eq!(
+        expected_count,
+        if phase == "membership" {
+            0
+        } else if selected_family.is_some() {
+            1
+        } else {
+            3
+        }
+    );
+    println!("PLATFORM-SIGNED-CANONICAL-NATIVE-PASS phase={phase} effects={expected_count}");
 }
 
 struct ExactLocalPolicy(CanonicalInvocationScope);

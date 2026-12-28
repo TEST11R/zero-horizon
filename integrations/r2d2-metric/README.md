@@ -61,3 +61,31 @@ or panel settings were changed.
 This checkpoint also preserves the separately tested ARM64 CPU host
 staging evidence from d0987bf493d551a46a38eb938cf44da20c5120da.
 AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+## Signed single-node provider destination (2026-12-28)
+
+The default library now exposes a trusted MetricDestination bound to an exact
+current signed manifest and catalogue observation, a live session, independent
+effect policy, exclusive H-Bridge and scoped R2D2 governance grant. It does not
+construct its own Node or listener. The older standalone Provider fixture is
+explicitly opt-in with `--features legacy-fixture`; default builds cannot
+instantiate that legacy Node through this library. This is an embedded
+deterministic provider destination, not a complete neural or distributed
+execution runtime, and the existing platform listener still requires explicit
+trusted composition and enrolled provider authority.
+
+Pinned R2D2 b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e, AMF
+438372e5575727fbe212f33ef7aef908ac63fab4 and V2
+32756a52aed07bde6b08dc2025d14c59abe8c5f4. Actual ARM64 Rust 1.89
+two legacy tests under explicit feature, strict all-target lint with and
+without feature, optimized default build passed. The default opt-in native
+test used an actual disposable SSDB table, owner-signed publisher record,
+current signed connector catalogue and canonical Guard, one existing Node,
+and the real R2D2 H-Bridge/ALPHA/OMEGA/Nano Droid metric worker. It rejected
+wrong provider binding, returned integer mean 5 of [1,10,4], checked the
+governance audit head, refused replay, independently revoked grant and
+withdrawn publisher, and executed exactly one metric. Final default native
+test passed in 13.38s. No real credentials, neural inference, deployed
+panel change, or production provider enrollment. The test uses its own
+bounded disposable native enrollment. Run
+`sh scripts/test-native-r2d2-signed.sh` with the verified SSDB binary and hash.

@@ -1,46 +1,84 @@
-//! Disposable native Auth login and current membership for the existing
-//! one-listener platform fixture. No live accounts, no production enrollment.
-use super::{PIN, ROUTER, TENANT, current, now};
-use arcum_core::{Authority, Class, CreatePrincipal, Effect, FileRack, Role};
+//! Disposable native Auth and actual platform login custody for the existing
+//! one-listener fixture. No live accounts, no production enrollment.
+use super::{ROUTER, TENANT, current, now};
+use arcum_core::{Authority, Class, CreatePrincipal, Effect, FileRack, Rack, Role};
 use mini_horizon_canonical_runtime::{
-    gateway::Identity,
-    native_auth::{AuthSessionBinding, CurrentAuthSessions, NativeAuthIdentity, SESSION_ACTION},
+    gateway::{Identity, Principal},
+    native_auth::{LoginConfig, NativeAuthIdentity, NativeLoginCustody, SESSION_ACTION},
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use zeroize::Zeroizing;
 
 const AUD: &str = "https://terminal-lab.invalid/identity";
 const REDIRECT: &str = "https://terminal-lab.invalid/callback";
-const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+const BROWSER: [u8; 32] = [61; 32];
 
-struct FixtureBinding(AuthSessionBinding);
-impl CurrentAuthSessions for FixtureBinding {
-    fn current(&self, pin: &[u8; 32]) -> Option<AuthSessionBinding> {
-        (*pin == PIN).then(|| self.0.clone())
+struct TimedIdentity(NativeAuthIdentity);
+impl Identity for TimedIdentity {
+    fn resolve(&self, pin: &[u8; 32], now: u64) -> Option<Principal> {
+        let when = std::time::Instant::now();
+        let result = self.0.resolve(pin, now);
+        println!(
+            "NATIVE-AUTH-RESOLVE allowed={} elapsed={}ms",
+            result.is_some(),
+            when.elapsed().as_millis()
+        );
+        result
     }
 }
 
 pub struct NativeFixture {
     pub identity: Arc<dyn Identity>,
+    pub pin: [u8; 32],
     pub expires: u64,
     authority: Arc<Mutex<Authority>>,
+    custody: Arc<NativeLoginCustody>,
     owner: Zeroizing<String>,
-    token: Zeroizing<String>,
     policy_id: String,
     subject_selector: String,
     resource: String,
 }
 
+fn test_rack(root: &Path) -> Box<dyn Rack> {
+    let mode = std::env::var("AMF_PLATFORM_AUTH_RACK").unwrap_or_else(|_| "0".into());
+    match (
+        mode.as_str(),
+        std::env::var_os("AMF_PLATFORM_AUTH_CONNECTION"),
+    ) {
+        ("0", None) => Box::new(FileRack::memory()),
+        ("1", Some(connection)) => {
+            let connection = std::path::PathBuf::from(connection);
+            assert!(connection.is_absolute());
+            assert!(
+                connection
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(root.canonicalize().unwrap().join("auth-db"))
+            );
+            #[cfg(feature = "native-auth-rack")]
+            {
+                Box::new(arcum_store::SsdbRack::open(connection).unwrap())
+            }
+            #[cfg(not(feature = "native-auth-rack"))]
+            {
+                panic!("persistent Auth fixture requires native-auth-rack")
+            }
+        }
+        _ => panic!("persistent Auth fixture selector/connection mismatch"),
+    }
+}
+
 impl NativeFixture {
-    pub fn new() -> Self {
-        let mut auth =
-            Authority::new(Box::new(FileRack::memory()), [57; 32], "auth-lab.invalid").unwrap();
-        let root = auth
+    pub fn new(root: &Path) -> Self {
+        let mut auth = Authority::new(test_rack(root), [57; 32], "auth-lab.invalid").unwrap();
+        let root_token = auth
             .bootstrap("lab-root", "Synthetic-root-password-82")
             .unwrap();
         auth.open_tenant(
-            &root.access_token,
+            &root_token.access_token,
             TENANT,
             "tenant-owner",
             "Synthetic-owner-password-82",
@@ -73,35 +111,8 @@ impl NativeFixture {
                 true,
             )
             .unwrap();
-        let resources = vec![AUD.into()];
-        let code = auth
-            .authorize_code(
-                &login.access_token,
-                &client.client_id,
-                REDIRECT,
-                CHALLENGE,
-                &["openid".into()],
-                true,
-                "native-fixture",
-                &resources,
-                &[],
-            )
-            .unwrap();
-        let issued = auth
-            .redeem_code(
-                &client.client_id,
-                None,
-                &code.code,
-                REDIRECT,
-                VERIFIER,
-                &resources,
-                None,
-                &[],
-            )
-            .unwrap();
-        let expires = now() + 90;
         let mut principal = current();
-        principal.expires = expires;
+        principal.expires = now() + 90;
         let resource = principal.caller().unwrap();
         let subject_selector = format!("id:{}", member.principal.id);
         let policy = auth
@@ -113,31 +124,78 @@ impl NativeFixture {
                 &resource,
             )
             .unwrap();
-        let token = Zeroizing::new(issued.access_token);
-        let binding =
-            AuthSessionBinding::new(PIN, 1, principal, member.principal.id, token.clone()).unwrap();
+
         let authority = Arc::new(Mutex::new(auth));
-        let identity = Arc::new(
-            NativeAuthIdentity::new(
-                authority.clone(),
-                Arc::new(FixtureBinding(binding)),
-                TENANT.into(),
-                ROUTER.into(),
-                AUD.into(),
+        let custody = NativeLoginCustody::new(
+            authority.clone(),
+            LoginConfig {
+                issuer: "https://auth-lab.invalid".into(),
+                client_id: client.client_id.clone(),
+                redirect: REDIRECT.into(),
+                audience: AUD.into(),
+                tenant: TENANT.into(),
+                router: ROUTER.into(),
+            },
+        )
+        .unwrap();
+        let when = std::time::Instant::now();
+        let started = custody.begin(BROWSER, principal.clone(), now()).unwrap();
+        let code = authority
+            .lock()
+            .unwrap()
+            .authorize_code(
+                &login.access_token,
+                &client.client_id,
+                REDIRECT,
+                &started.challenge,
+                &["openid".into()],
+                true,
+                &started.nonce,
+                &[AUD.into()],
+                &[],
             )
-            .unwrap(),
+            .unwrap();
+        assert!(
+            custody
+                .finish([62; 32], &started.state, &code.code, now())
+                .is_none()
+        );
+        let pin = custody
+            .finish(BROWSER, &started.state, &code.code, now())
+            .unwrap();
+        assert!(
+            custody
+                .finish(BROWSER, &started.state, &code.code, now())
+                .is_none()
+        );
+        let identity = NativeAuthIdentity::new(
+            authority.clone(),
+            custody.clone(),
+            TENANT.into(),
+            ROUTER.into(),
+            AUD.into(),
+        )
+        .unwrap();
+        // finish already completed the canonical membership checks. The
+        // first real platform request below checks current authority again;
+        // don't consume two extra logical wakes merely to duplicate test setup.
+        println!(
+            "NATIVE-AUTH-PLATFORM-LOGIN-CUSTODY-PASS elapsed={}ms",
+            when.elapsed().as_millis()
         );
         Self {
-            identity,
-            expires,
+            identity: Arc::new(TimedIdentity(identity)),
+            pin,
+            expires: principal.expires,
             authority,
+            custody,
             owner: Zeroizing::new(owner.access_token),
-            token,
             policy_id: policy.id,
             subject_selector,
             resource,
         }
     }
+
     pub fn revoke_policy(&self) {
         self.authority
             .lock()
@@ -159,10 +217,8 @@ impl NativeFixture {
             .unwrap();
     }
     pub fn revoke_token(&self) {
-        self.authority
-            .lock()
-            .unwrap()
-            .revoke_token(&self.owner, &self.token)
-            .unwrap();
+        assert!(!self.custody.logout([62; 32], &self.pin));
+        assert!(self.custody.logout(BROWSER, &self.pin));
+        assert!(!self.custody.logout(BROWSER, &self.pin));
     }
 }

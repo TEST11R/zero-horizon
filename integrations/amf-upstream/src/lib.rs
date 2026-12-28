@@ -295,15 +295,24 @@ fn bound_upstream_observed(
                         return None;
                     }
                     // Re-resolve the same authenticated session after a slow effect.
-                    let current = report(node.observe(&session), "post-effect", &observer)?;
+                    let current = report(
+                        node.revalidate_effect_result(
+                            &session,
+                            &used_pin,
+                            &req.service,
+                            req.expires,
+                        ),
+                        "post-effect",
+                        &observer,
+                    )?;
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .ok()?
                         .as_secs();
                     if now >= req.expires
-                        || current.pin.digest != req.digest
-                        || current.pin.policy_revision != req.revision
-                        || current.pin.generation != used_pin.generation
+                        || current.digest != req.digest
+                        || current.policy_revision != req.revision
+                        || current.generation != used_pin.generation
                     {
                         return None;
                     }
