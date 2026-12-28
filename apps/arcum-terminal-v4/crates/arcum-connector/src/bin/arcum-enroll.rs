@@ -128,12 +128,15 @@ fn checked_response(mut bytes: Vec<u8>, transfer_ok: bool, endpoint: &str) -> io
         + u16::from(trailer[2] - b'0') * 10
         + u16::from(trailer[3] - b'0');
     let expected = match endpoint {
-        "claim" | "phase8-exchange" | "phase8-status" => 200,
-        "observe" | "heartbeat" => 204,
-        "agent-event" => 202,
+        "claim" | "phase8-exchange" | "phase8-status" => Some(200),
+        "observe" | "heartbeat" => Some(204),
+        "agent-event" => Some(202),
+        // No remote workload binding is qualified yet. Never treat a
+        // response to a readiness probe as authorization or work.
+        "agent-poll" => None,
         _ => return Err(bad()),
     };
-    if !transfer_ok || code != expected {
+    if !transfer_ok || expected != Some(code) {
         let message = match code {
             403 => "Bridge refused request (HTTP 403)",
             409 => "Bridge reported conflict (HTTP 409)",
@@ -527,6 +530,99 @@ fn agent_event(path: &Path, k: &SigningKey, name: &str) -> io::Result<()> {
     Ok(())
 }
 
+// One explicit availability probe using the enrolled device's existing
+// signed scope. No commands, leases, returned payload or automatic retry.
+fn probe_uplink(path: &Path, k: &SigningKey) -> io::Result<()> {
+    use arcum_domain::{execution_authority::Capability, server::AgentPoll};
+    let e: Enrollment =
+        serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?).map_err(|_| bad())?;
+    let at = now()?;
+    if !origin(&e.origin)
+        || !e.receipt.ceiling.valid()
+        || !e.receipt.ceiling.read_only
+        || !e
+            .receipt
+            .ceiling
+            .capabilities
+            .contains(&Capability::InventoryRead)
+        || e.expires_at.is_none_or(|expiry| expiry <= at)
+        || e.receipt.public_key != k.verifying_key().to_bytes()
+    {
+        return Err(bad());
+    }
+    let mut proof = AgentPoll {
+        id: Uuid::new_v4(),
+        ship: e.ship,
+        resource: e.resource,
+        connector: e.receipt.connector,
+        generation: e.receipt.generation,
+        observed_at: at,
+        signature: vec![],
+    };
+    proof.signature = sign_connector(k, &proof.signing_bytes().ok_or_else(bad)?).to_vec();
+    // Every interpolated query field is a UUID, integer or lowercase hex.
+    // Supply the fixed HTTPS URL through curl's stdin config rather than
+    // exposing the ephemeral signed query in a child process argument.
+    let url = format!(
+        "{}/v4/agent/ws?id={}&ship={}&resource={}&connector={}&generation={}&observed_at={}&signature={}",
+        e.origin,
+        proof.id,
+        proof.ship,
+        proof.resource,
+        proof.connector,
+        proof.generation,
+        proof.observed_at,
+        hex::encode(&proof.signature)
+    );
+    let mut c = Command::new("/usr/bin/curl")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "C")
+        .args([
+            "--disable",
+            "--proto",
+            "=https",
+            "--noproxy",
+            "*",
+            "--silent",
+            "--fail",
+            "--write-out",
+            "\n%{http_code}",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "20",
+            "--max-filesize",
+            "8192",
+            "--globoff",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = (|| {
+        let config = format!("url = \"{url}\"\n");
+        c.stdin
+            .take()
+            .ok_or_else(bad)?
+            .write_all(config.as_bytes())?;
+        let mut bytes = Vec::new();
+        c.stdout
+            .take()
+            .ok_or_else(bad)?
+            .take((MAX_REPLY + STATUS_TRAILER + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        checked_response(bytes, c.wait()?.success(), "agent-poll").map(|_| ())
+    })();
+    if result.is_err() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    result
+}
+
 const MAX_AGENT_BINARY: usize = 64 * 1024 * 1024;
 
 fn artifact_sha(bytes: &[u8]) -> String {
@@ -654,6 +750,7 @@ fn run() -> io::Result<()> {
         [cmd, _] if cmd == "observe" => observe(&path, &k, false),
         [cmd, _] if cmd == "heartbeat" => observe(&path, &k, true),
         [cmd, _, name] if cmd == "agent-event" => agent_event(&path, &k, name),
+        [cmd, _] if cmd == "probe-uplink" => probe_uplink(&path, &k),
         [cmd, _, url, expected] if cmd == "update-self" => update_self(&path, url, expected, &k),
         [cmd, _] if cmd == "status" => {
             let e: Enrollment = serde_json::from_slice(&read(&path.join("enrolled.json"), 4096)?)
@@ -741,6 +838,25 @@ mod response_tests {
         );
         assert!(checked_response(b"body\n202".to_vec(), true, "agent-event").is_err());
         assert!(checked_response(b"\n204".to_vec(), true, "agent-event").is_err());
+    }
+    #[test]
+    fn uplink_probe_never_treats_a_reply_as_work_or_authority() {
+        for frame in [
+            b"\n200".as_slice(),
+            b"\n204",
+            b"body\n200",
+            b"\n302",
+            b"\n403",
+            b"\n503",
+        ] {
+            assert!(checked_response(frame.to_vec(), true, "agent-poll").is_err());
+        }
+        assert_eq!(
+            checked_response(b"private-response\n503".to_vec(), false, "agent-poll")
+                .unwrap_err()
+                .to_string(),
+            "Bridge unavailable (HTTP 503)"
+        );
     }
     #[test]
     fn update_hash_is_exact_sha256_and_lowercase() {

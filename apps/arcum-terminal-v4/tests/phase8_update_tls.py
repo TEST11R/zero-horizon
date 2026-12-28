@@ -134,6 +134,13 @@ try:
     heartbeat=subprocess.run([device/"arcum-enroll","heartbeat",device],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30)
     assert heartbeat.returncode==0 and statuses[before:]==[("/v4/agent/heartbeat",204)]
     print("PHASE8-INSTALLED-B-HEARTBEAT-PASS")
+    # A valid device is authenticated, but cannot establish a workload
+    # channel until the platform transport is independently bound.
+    probe=subprocess.run([device/"arcum-enroll","probe-uplink",device],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+    assert probe.returncode!=0 and b"Bridge unavailable (HTTP 503)" in probe.stderr
+    assert statuses[-1][0].startswith("/v4/agent/ws?") and statuses[-1][1]==503
+    assert not probe.stdout
+    print("PHASE8-ENROLLED-UPLINK-UNBOUND-PASS")
     # Optional independently built third artifact tests the local updater's
     # retained rollback refusal. The fixture does not issue a new C manifest,
     # run a service manager, or archive/delete the previous recovery image.
@@ -160,6 +167,11 @@ try:
     assert (device/"enrolled.json").read_bytes()==original_record and (device/"device.key").read_bytes()==original_key and rb.read_bytes()==old_bytes
     assert hashlib.sha256((device/"arcum-enroll").read_bytes()).digest()==hashlib.sha256(connector.read_bytes()).digest()
     print("PHASE8-ACTUAL-SIGNED-UPDATE-REVOKED-REFUSED-PASS")
+    revoked_probe=subprocess.run([device/"arcum-enroll","probe-uplink",device],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+    assert revoked_probe.returncode!=0 and b"Bridge refused request (HTTP 403)" in revoked_probe.stderr
+    assert statuses[-1][0].startswith("/v4/agent/ws?") and statuses[-1][1]==403
+    assert not revoked_probe.stdout
+    print("PHASE8-REVOKED-UPLINK-REFUSED-PASS")
 finally:
     lab.terminate()
     try:lab.wait(timeout=5)
