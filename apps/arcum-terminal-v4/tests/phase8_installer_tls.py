@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import ssl
+import secrets
 import subprocess
 import sys
 import threading
@@ -39,7 +40,7 @@ class Proxy(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length",str(len(body)));self.end_headers()
             self.wfile.write(body)
         finally:conn.close()
-    do_GET=do_POST=forward
+    do_GET=do_POST=do_DELETE=forward
 
 tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(root/"cert.pem",root/"key.pem")
@@ -99,14 +100,88 @@ try:
     status,raw=request("GET","/v4/events?topic=server.enrolled")
     events=json.loads(raw)["events"]
     assert status==200 and any(e["id"]==identity["receipt"]["request"] for e in events)
+    identity_path="/v4/enroll/identity/"+identity["resource"]
+    assert request("GET",identity_path,auth=False)[0]==401
+    status,raw=request("GET",identity_path)
+    view=json.loads(raw)
+    assert status==200 and view["ship"]==ship and view["resource"]==identity["resource"]
+    assert view["generation_id"]==identity["receipt"]["generation_id"] and view["active"] and view["read_only"]
+    assert "public_key" not in view and "token" not in view
+    prior=identity
+    status,raw=request("POST","/v4/enroll/renew-token",{"expected_ship":ship,"resource":prior["resource"],"generation":prior["receipt"]["generation_id"],"expires_at":int(time.time())+300})
+    assert status==200,status
+    renew=json.loads(raw)
+    assert renew["renewal"] and renew["count"]==1
+    renewed=subprocess.run(["sh",installer],input=(renew["token"]+"\n").encode(),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120)
+    assert renewed.returncode==0,f"renewal installer exit {renewed.returncode}"
+    identity=json.loads((device/"enrolled.json").read_text())
+    assert identity["resource"]==prior["resource"] and identity["ship"]==prior["ship"]
+    for field in ("connector","public_key","ceiling"):
+        assert identity["receipt"][field]==prior["receipt"][field]
+    assert identity["receipt"]["generation"]==prior["receipt"]["generation"]+1
+    assert identity["receipt"]["generation_id"]!=prior["receipt"]["generation_id"]
+    status,raw=request("GET",identity_path)
+    view=json.loads(raw)
+    assert status==200 and view["generation_id"]==identity["receipt"]["generation_id"] and view["active"]
+    assert request("POST","/v4/enroll/revoke",{"resource":prior["resource"],"generation":prior["receipt"]["generation_id"],"request":str(uuid.uuid4())})[0] in (403,409)
+    status,raw=request("GET","/v4/events?topic=server.enrollment_renewed")
+    assert status==200 and len(json.loads(raw)["events"])==1
+    print("PHASE8-ACTUAL-TLS-BOUND-RENEWAL-PASS")
     status,raw=request("POST","/v4/enroll/revoke",{"resource":identity["resource"],"generation":identity["receipt"]["generation_id"],"request":str(uuid.uuid4())})
     assert status==204
+    status,raw=request("GET",identity_path)
+    retired=json.loads(raw)
+    assert status==200 and retired["generation_id"]==view["generation_id"] and not retired["active"]
+    assert request("POST","/v4/enroll/renew-token",{"expected_ship":ship,"resource":identity["resource"],"generation":identity["receipt"]["generation_id"],"expires_at":int(time.time())+300})[0] in (403,409)
     status,raw=request("GET","/v4/events?topic=server.enrollment_revoked")
     assert status==200 and len(json.loads(raw)["events"])==1
     time.sleep(2)
     assert subprocess.run([device/"arcum-enroll","heartbeat",device],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30).returncode!=0
     assert [v for p,v in statuses if p=="/v4/agent/heartbeat"][-1]==403
     print("PHASE8-ACTUAL-TLS-INSTALL-ENROLL-HEARTBEAT-REVOKE-PASS")
+    # Actual authenticated native Gateway and separate local Vault adapter:
+    # no canonical upstream configured, so none of these probes may execute.
+    ids=json.loads((state/"ids.json").read_text())
+    assert request("GET","/v4/gateway/catalog",auth=False)[0]==401
+    status,raw=request("GET","/v4/gateway/catalog")
+    assert status==200 and json.loads(raw)["platform_status"]=="unavailable"
+    expected={}
+    for kind,name in [("open_ai","OpenAI disposable"),("hugging_face","HF disposable")]:
+        key="lab-"+secrets.token_hex(24)
+        body={"expected_ship":ship,"expected_pilot":ids["master"],"provider":kind,"name":name,"secret_value":key}
+        stale=dict(body,expected_ship=str(uuid.uuid4()))
+        assert request("POST","/v4/gateway/providers",stale)[0]==409
+        status,raw=request("POST","/v4/gateway/providers",body)
+        assert status==201,status
+        v=json.loads(raw)
+        assert v["has_vault_secret"] and v["canonical_activation"]=="not_granted_by_registration"
+        assert key.encode() not in raw
+        binding=v["binding"]
+        ident=binding["id"]
+        exp={"ship":ship,"pilot":ids["master"],"revision":binding["revision"]}
+        status,raw=request("GET","/v4/gateway/catalog")
+        assert status==200 and key.encode() not in raw
+        assert any(e["binding"]["id"]==ident and e["has_vault_secret"] for e in json.loads(raw)["registered"])
+        assert request("POST","/v4/gateway/providers/"+ident+"/test",{"expected":dict(exp,revision=99)})[0]==409
+        assert request("POST","/v4/gateway/providers/"+ident+"/test",{"expected":exp})[0] in (403,503)
+        assert request("DELETE","/v4/gateway/providers/"+ident)[0]==204
+        status,raw=request("GET","/v4/gateway/catalog")
+        assert status==200 and any(e["binding"]["id"]==ident and not e["binding"]["enabled"] for e in json.loads(raw)["registered"])
+        assert request("POST","/v4/gateway/providers/"+ident+"/test",{"expected":exp})[0]==403
+        expected[name+" credential"]=key
+    # Read through independent VaultStore against persisted state; do not
+    # print the synthetic key or place it on argv.
+    lab.terminate();lab.wait(timeout=5)
+    verified=subprocess.run([fixture,state,"verify-vault"],input=json.dumps(expected).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+    assert verified.returncode==0,"independent Vault readback failed"
+    assert b"PHASE8-INDEPENDENT-DURABLE-VAULT-READBACK-PASS" in verified.stdout
+    for path in [state/"db-ship",state/"db-vault"]:
+        for p in path.rglob("*"):
+            if p.is_file() and not p.is_symlink() and p.stat().st_size<=16*1024*1024:
+                data=p.read_bytes()
+                assert all(key.encode() not in data for key in expected.values()),"plaintext test credential in durable files"
+    print("PHASE8-ACTUAL-GATEWAY-VAULT-FAIL-CLOSED-PASS")
+
 finally:
     lab.terminate()
     try:lab.wait(timeout=5)

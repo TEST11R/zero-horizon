@@ -855,6 +855,7 @@ function resetBulkEnrollment(close=false){
  const state=bulkState();state.epoch++;state.controller?.abort();state.controller=null;clearTimeout(state.timer);
  el('phase8-token').value='';el('phase8-install-command').textContent='';el('phase8-token-result').hidden=true;
  el('phase8-enroll-result').textContent='';el('phase8-enroll-form').querySelector('button[type=submit]').disabled=false;
+ resetIdentityView();
  if(close)el('phase8-enroll-panel').hidden=true;
 }
 function bulkAllowed(){return uuid(shipId)&&!el('enroll-open').hidden&&(page==='servers'||page==='inventory');}
@@ -862,6 +863,10 @@ function updateBulkEnrollment(){el('phase8-enroll-open').hidden=!bulkAllowed();i
 el('phase8-enroll-open').addEventListener('click',()=>{
  if(!bulkAllowed())return;
  resetBulkEnrollment();el('phase8-enroll-panel').hidden=false;el('phase8-enroll-panel').scrollIntoView({block:'start'});
+ const select=el('phase8-revoke-resource');select.replaceChildren();
+ const blank=node('option','Select a server');blank.value='';select.append(blank);
+ for(const r of inventoryData?.resources.filter(isServer)||[]){const o=node('option',r.name);o.value=r.id;select.append(o);}
+
 });
 el('phase8-enroll-close').addEventListener('click',()=>resetBulkEnrollment(true));
 el('phase8-enroll-form').addEventListener('submit',async e=>{
@@ -1102,3 +1107,70 @@ function providerActions(row,c,b,current,controller,master){
   }finally{clearTimeout(timeout);}
  }
 }
+
+
+// Exact current Phase 8 generation metadata. Never infer authority from a
+// resource name, cached inventory card or previous status response.
+function resetIdentityView(){
+ const state=resetIdentityView.state??={epoch:0,controller:null,value:null};state.epoch++;
+ state.controller?.abort();state.controller=null;state.value=null;
+ el('phase8-revoke').hidden=true;el('phase8-renew').hidden=true;el('phase8-identity-result').textContent='';
+ return state;
+}
+async function readEnrollmentIdentity(revoke=false){
+ if(!bulkAllowed()||el('phase8-enroll-panel').hidden)return;
+ const ship=shipId,resource=el('phase8-revoke-resource').value;
+ if(!uuid(resource))return;
+ const previous=resetIdentityView.state?.value;
+ if(revoke&&(!previous?.active||previous.ship!==ship||previous.resource!==resource||!confirm('Revoke this exact enrolled identity?')))return;
+ const state=resetIdentityView(),epoch=state.epoch,controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden&&resource===el('phase8-revoke-resource').value;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ try{
+  if(revoke){
+   const r=await fetch('/v4/enroll/revoke',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+     headers:{'Content-Type':'application/json'},body:JSON.stringify({resource,generation:previous.generation_id,request:crypto.randomUUID()}),signal:controller.signal});
+   if(!current())return;
+   if(r.status!==204)throw Error('Revocation refused or unconfirmed.');
+  }
+  const v=await get('/v4/enroll/identity/'+resource,{controller});
+  if(!current())return;
+  if(v.ship!==ship||v.resource!==resource||!uuid(v.generation_id)||!Number.isSafeInteger(v.generation)||v.generation<1||
+      typeof v.active!=='boolean'||typeof v.expired!=='boolean'||v.read_only!==true||!Number.isSafeInteger(v.expires_at))throw Error('Identity evidence unavailable.');
+  if(revoke&&(v.active||v.generation_id!==previous.generation_id))throw Error('Revocation unconfirmed.');
+  state.value=v;
+  el('phase8-identity-result').textContent=(revoke?'Revocation verified. ':'')+'Generation '+v.generation+' · '+(v.active?(v.expired?'Expired':'Active'):'Revoked')+' · read-only';
+  el('phase8-revoke').hidden=!v.active;el('phase8-renew').hidden=!v.active;
+ }catch(err){if(current())el('phase8-identity-result').textContent=err.name==='AbortError'?'Identity outcome unknown. Read again before acting.':err.message;}
+ finally{clearTimeout(timer);}
+}
+el('phase8-revoke-resource').addEventListener('change',resetIdentityView);
+el('phase8-identity-read').addEventListener('click',()=>readEnrollmentIdentity());
+el('phase8-revoke').addEventListener('click',()=>readEnrollmentIdentity(true));
+
+el('phase8-renew').addEventListener('click',async()=>{
+ const v=resetIdentityView.state?.value;
+ if(!bulkAllowed()||!v?.active||v.ship!==shipId||v.resource!==el('phase8-revoke-resource').value)return;
+ const ship=shipId,resource=v.resource,generation=v.generation_id;
+ resetBulkEnrollment();
+ const state=bulkState(),epoch=state.epoch,controller=state.controller=new AbortController();
+ const current=()=>state.epoch===epoch&&shipId===ship&&bulkAllowed()&&!el('phase8-enroll-panel').hidden&&el('phase8-revoke-resource').value===resource;
+ const expires_at=Math.floor(Date.now()/1000)+600;
+ const timer=setTimeout(()=>controller.abort(),READ_TIMEOUT_MS);
+ el('phase8-enroll-result').textContent='Minting exact read-only renewal…';
+ try{
+  const response=await fetch('/v4/enroll/renew-token',{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({expected_ship:ship,resource,generation,expires_at}),signal:controller.signal});
+  if(!current())return;
+  if(!response.ok)throw Error('Renewal request refused ('+response.status+').');
+  const j=await response.json();
+  if(!current())return;
+  if(j.renewal!==true||j.count!==1||j.expires_at!==expires_at||j.initial_permissions!=='read-only'||!(/^[a-f0-9-]{36}\.[a-f0-9]{64}$/).test(j.token))throw Error('Invalid renewal result.');
+  el('phase8-token').value=j.token;
+  el('phase8-install-command').textContent="curl --fail --proto '=https' --output arcum-install.sh "+location.origin+"/v4/enroll/install.sh && sh arcum-install.sh";
+  el('phase8-token-result').hidden=false;
+  el('phase8-enroll-result').textContent='Renew only on the same enrolled device; its permanent identity and read-only scope stay unchanged. Token expires '+date(expires_at)+'.';
+  state.timer=setTimeout(()=>{if(current()){resetBulkEnrollment();el('phase8-enroll-result').textContent='Renewal token expired.';}},Math.max(0,expires_at*1000-Date.now()));
+ }catch(err){if(current())el('phase8-enroll-result').textContent=err.name==='AbortError'?'Renewal issuance unconfirmed. Read identity before retrying.':err.message;}
+ finally{clearTimeout(timer);}
+});

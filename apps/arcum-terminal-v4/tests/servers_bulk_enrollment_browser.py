@@ -9,8 +9,14 @@ ship="11111111-1111-4111-8111-111111111111"
 synthetic="22222222-2222-4222-8222-222222222222."+"0"*64
 role="Master"
 writes=[]
+revokes=[]
+renewals=[]
+resource="33333333-3333-4333-8333-333333333333"
+generation="44444444-4444-4444-8444-444444444444"
+active=True
 errors=[]
 def respond(route):
+    global active
     req=route.request
     path=req.url[len(origin):]
     if path in ("/v4/bridge","/v4/bridge.js","/v4/bridge.css"):
@@ -23,6 +29,19 @@ def respond(route):
         assert data["expected_ship"]==ship and data["count"]==100
         writes.append(data["count"])
         return route.fulfill(json=dict(token=synthetic,count=data["count"],expires_at=data["expires_at"],initial_permissions="read-only"))
+    if path=="/v4/enroll/identity/"+resource:
+        return route.fulfill(json=dict(ship=ship,resource=resource,generation_id=generation,generation=1,active=active,expires_at=2100000000,read_only=True,expired=False))
+    if path=="/v4/enroll/renew-token":
+        data=req.post_data_json
+        assert req.method=="POST" and data["resource"]==resource and data["generation"]==generation and data["expected_ship"]==ship
+        renewals.append(resource)
+        return route.fulfill(json=dict(token=synthetic,count=1,expires_at=data["expires_at"],initial_permissions="read-only",renewal=True))
+    if path=="/v4/enroll/revoke":
+        assert req.method=="POST" and req.headers["origin"]==origin
+        data=req.post_data_json
+        assert data["resource"]==resource and data["generation"]==generation and data["request"]
+        revokes.append(data["resource"]);active=False
+        return route.fulfill(status=204)
     return route.fulfill(status=403)
 
 with sync_playwright() as pw:
@@ -49,6 +68,23 @@ with sync_playwright() as pw:
     expect(page.locator("#phase8-token")).to_have_value(synthetic)
     command=page.locator("#phase8-install-command").text_content()
     assert synthetic not in command and "/v4/enroll/install.sh" in command
+    # Inventory discovery is already covered by existing native fixtures;
+    # provide its selected synthetic resource for this exact consent flow.
+    page.evaluate("(id)=>{const o=document.createElement('option');o.value=id;o.textContent='Fixture server';document.getElementById('phase8-revoke-resource').append(o);}",resource)
+    page.locator("#phase8-revoke-resource").select_option(resource)
+    page.locator("#phase8-identity-read").click()
+    expect(page.locator("#phase8-identity-result")).to_contain_text("Generation 1 · Active")
+    page.locator("#phase8-renew").click()
+    expect(page.locator("#phase8-enroll-result")).to_contain_text("Renew only on the same enrolled device")
+    expect(page.locator("#phase8-token")).to_have_value(synthetic)
+    assert synthetic not in page.locator("#phase8-install-command").text_content()
+    page.locator("#phase8-identity-read").click()
+    expect(page.locator("#phase8-identity-result")).to_contain_text("Generation 1 · Active")
+    page.once("dialog",lambda d:d.accept())
+    page.locator("#phase8-revoke").click()
+    expect(page.locator("#phase8-identity-result")).to_contain_text("Revocation verified")
+    expect(page.locator("#phase8-revoke")).to_be_hidden()
+
     page.locator('#pages [data-page="terminal"]').click()
     expect(page.locator("#phase8-enroll-panel")).to_be_hidden()
     expect(page.locator("#phase8-token")).to_have_value("")
@@ -57,6 +93,6 @@ with sync_playwright() as pw:
     expect(page.locator("#ship-role")).to_contain_text("Pilot (")
     page.locator('#pages [data-page="inventory"]').click()
     expect(page.locator("#phase8-enroll-open")).to_be_hidden()
-    assert writes==[100] and not errors,errors
+    assert writes==[100] and revokes==[resource] and renewals==[resource] and not errors,errors
     browser.close()
     print("PHASE8-BULK-ENROLLMENT-BROWSER-FIXTURE-PASS")

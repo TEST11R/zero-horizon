@@ -275,9 +275,14 @@ fn enroll(path: &Path, url: &str, k: &SigningKey, phase8: bool) -> io::Result<()
                 .to_str()
                 .map_err(|_| bad())?
                 .to_owned();
-            if phase8 && existing_resource.is_some() {
-                return Err(bad());
-            }
+            let connector = if phase8 {
+                existing
+                    .as_ref()
+                    .map(|e| e.receipt.connector)
+                    .unwrap_or_else(Uuid::new_v4)
+            } else {
+                Uuid::new_v4()
+            };
             let pnd = Pending {
                 phase8,
                 origin: url.into(),
@@ -286,7 +291,7 @@ fn enroll(path: &Path, url: &str, k: &SigningKey, phase8: bool) -> io::Result<()
                 existing_resource,
                 request: Uuid::new_v4(),
                 generation_id: Uuid::new_v4(),
-                connector: Uuid::new_v4(),
+                connector,
             };
             create(&p, &serde_json::to_vec(&pnd).map_err(|_| bad())?)?;
             (pnd, true)
@@ -333,6 +338,7 @@ fn enroll(path: &Path, url: &str, k: &SigningKey, phase8: bool) -> io::Result<()
         || r.receipt.connector != q.connector
         || r.receipt.public_key != public
         || !r.receipt.ceiling.valid()
+        || (phase8 && !r.receipt.ceiling.read_only)
         || r.expires_at <= now()?
         || r.ship.is_nil()
         || r.resource.is_nil()

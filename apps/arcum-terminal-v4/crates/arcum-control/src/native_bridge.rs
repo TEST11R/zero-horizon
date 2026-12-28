@@ -334,6 +334,8 @@ impl NativeBridge {
                 "/v4/enroll/tokens",
                 post(phase8_install_token).layer(axum::extract::DefaultBodyLimit::max(1024)),
             )
+            .route("/v4/enroll/identity/{resource}",get(phase8_identity_view))
+            .route("/v4/enroll/renew-token",post(phase8_renew_token).layer(axum::extract::DefaultBodyLimit::max(1024)))
             .route(
                 "/v4/enroll/revoke",
                 post(phase8_revoke).layer(axum::extract::DefaultBodyLimit::max(1024)),
@@ -2045,6 +2047,60 @@ async fn phase8_install_token(
     );
     Ok(response)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phase8RenewRequest{
+    expected_ship:Uuid,
+    resource:Uuid,
+    generation:Uuid,
+    expires_at:u64,
+}
+async fn phase8_renew_token(
+    State(s):State<Arc<NativeBridge>>,
+    auth:Option<Extension<VerifiedAccount>>,
+    headers:HeaderMap,
+    Json(q):Json<Phase8RenewRequest>,
+)->Result<Response,StatusCode>{
+    let a=account(auth)?;
+    let (store,origin)=s.install_tokens.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut origins=headers.get_all(header::ORIGIN).iter();
+    if origins.next().and_then(|v|v.to_str().ok())!=Some(origin.as_str())||origins.next().is_some(){return Err(StatusCode::FORBIDDEN);}
+    let store=store.clone();
+    let result=tokio::task::spawn_blocking(move||{
+        let ctx=s.registry.select_member(a.user).map_err(status)?;
+        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n>=a.expires || a.active_ship_id!=Some(ctx.ship_id()) || !a.ships.contains(&ctx.ship_id()){
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if q.expected_ship!=ctx.ship_id(){return Err(StatusCode::CONFLICT);}
+        let token=store.issue_phase8_renewal(&ctx,q.resource,q.generation,q.expires_at,n).map_err(status)?;
+        Ok::<_,StatusCode>(serde_json::json!({"token":token,"count":1,"expires_at":q.expires_at,"initial_permissions":"read-only","renewal":true}))
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut response=Json(result).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn phase8_identity_view(
+    State(s):State<Arc<NativeBridge>>,
+    auth:Option<Extension<VerifiedAccount>>,
+    axum::extract::Path(resource):axum::extract::Path<Uuid>,
+)->Result<Response,StatusCode>{
+    let a=account(auth)?;
+    let store=s.install_tokens.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?.0.clone();
+    let view=tokio::task::spawn_blocking(move||{
+        let ctx=s.registry.select_member(a.user).map_err(status)?;
+        let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        if n>=a.expires || a.active_ship_id!=Some(ctx.ship_id()) || !a.ships.contains(&ctx.ship_id()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        store.phase8_identity_view(&ctx,resource,n).map_err(status)
+    }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
+    let mut response=Json(view).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Phase8RevokeRequest {

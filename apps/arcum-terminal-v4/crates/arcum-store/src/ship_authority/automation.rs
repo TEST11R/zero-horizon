@@ -18,6 +18,7 @@ const RETAIN_LOGS: usize = 100;
 pub(super) enum EnrollmentEventKind {
     Enrolled,
     Revoked,
+    Renewed,
 }
 /// Prepare the normal bounded Ship event row for inclusion in the exact
 /// enrollment or revocation transaction. Preserve the current log sequence
@@ -80,6 +81,11 @@ pub(super) fn prepare_enrollment_event(
             "server.enrolled",
             "Signed device enrolled under Master-issued token",
             "signed_device_claim",
+        ),
+        EnrollmentEventKind::Renewed => (
+            "server.enrollment_renewed",
+            "Signed device renewed its read-only generation under Master-issued token",
+            "signed_device_renewal",
         ),
         EnrollmentEventKind::Revoked => (
             "server.enrollment_revoked",

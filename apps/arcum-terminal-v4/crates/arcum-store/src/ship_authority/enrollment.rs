@@ -725,10 +725,21 @@ impl ShipEnrollmentStore {
             {
                 return Err(StoreError::Denied);
             }
-            (
-                self.latest(&snap, resource)?.map(|g| g.value.generation),
-                rev,
-            )
+            let latest = self.latest(&snap, resource)?;
+            if let Some(g) = &latest {
+                if rows
+                    .read::<Phase8Identity>(
+                        &snap,
+                        &format!("@phase8-connector/{}", g.value.connector),
+                        &format!("@phase8-connector/{}", scope.tenant),
+                        "PHASE8_IDENTITY_V1",
+                    )?
+                    .is_some()
+                {
+                    return Err(StoreError::Denied);
+                }
+            }
+            (latest.map(|g| g.value.generation), rev)
         } else {
             (None, 1)
         };
@@ -1048,6 +1059,16 @@ struct Phase8InstallToken {
     expires_at: u64,
     limit: u16,
     remaining: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<Phase8Renewal>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Phase8Renewal {
+    resource: Uuid,
+    generation: Uuid,
+    connector: Uuid,
+    public_key: [u8; 32],
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1062,6 +1083,18 @@ struct Phase8Identity {
     claim_digest: [u8; 32],
     credential_expires: u64,
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Phase8IdentityView {
+    pub ship: Uuid,
+    pub resource: Uuid,
+    pub generation_id: Uuid,
+    pub generation: u64,
+    pub active: bool,
+    pub expires_at: u64,
+    pub read_only: bool,
+    pub expired: bool,
+}
+
 pub fn phase8_token_bounds(count: u16, expires_at: u64, now: u64) -> bool {
     (1..=PHASE8_MAX_SERVERS).contains(&count)
         && expires_at
@@ -1080,6 +1113,29 @@ impl ShipEnrollmentStore {
         expires_at: u64,
         now: u64,
     ) -> Result<String, StoreError> {
+        self.issue_phase8_token(ctx, count, expires_at, now, None)
+    }
+    /// Explicit Master grant for a new read-only credential of the same
+    /// permanent resource, connector and device key. Revoked identities
+    /// cannot be resurrected by renewal.
+    pub fn issue_phase8_renewal(
+        &self,
+        ctx: &ShipContext,
+        resource: Uuid,
+        generation: Uuid,
+        expires_at: u64,
+        now: u64,
+    ) -> Result<String, StoreError> {
+        self.issue_phase8_token(ctx, 1, expires_at, now, Some((resource, generation)))
+    }
+    fn issue_phase8_token(
+        &self,
+        ctx: &ShipContext,
+        count: u16,
+        expires_at: u64,
+        now: u64,
+        target: Option<(Uuid, Uuid)>,
+    ) -> Result<String, StoreError> {
         use super::access::{NativeRows, typed_row};
         if !phase8_token_bounds(count, expires_at, now) {
             return Err(StoreError::Denied);
@@ -1089,6 +1145,48 @@ impl ShipEnrollmentStore {
         snap.domain
             .require_master(ctx)
             .map_err(|_| StoreError::Denied)?;
+        let rows = NativeRows(self.0.clone());
+        let renewal = if let Some((resource, generation)) = target {
+            if count != 1 || resource.is_nil() || generation.is_nil() {
+                return Err(StoreError::Denied);
+            }
+            let g = self
+                .latest(&snap, resource)?
+                .ok_or(StoreError::Denied)?
+                .value;
+            let identity = rows
+                .read::<Phase8Identity>(
+                    &snap,
+                    &format!("@phase8-connector/{}", g.connector),
+                    &format!("@phase8-connector/{}", scope.tenant),
+                    "PHASE8_IDENTITY_V1",
+                )?
+                .ok_or(StoreError::Denied)?
+                .0
+                .value;
+            if !g.active
+                || !g.ceiling.read_only
+                || g.id != generation
+                || g.resource != resource
+                || g.ship != scope.tenant
+                || identity.resource != resource
+                || identity.ship != scope.tenant
+                || identity.generation != generation
+                || identity.connector != g.connector
+                || identity.public_key != g.public_key
+                || g.expires_at != Some(identity.credential_expires)
+            {
+                return Err(StoreError::Denied);
+            }
+            Some(Phase8Renewal {
+                resource,
+                generation,
+                connector: g.connector,
+                public_key: g.public_key,
+            })
+        } else {
+            None
+        };
         let id = Uuid::new_v4();
         let secret = arcum_domain::random_secret();
         let token = Phase8InstallToken {
@@ -1102,6 +1200,7 @@ impl ShipEnrollmentStore {
             expires_at,
             limit: count,
             remaining: count,
+            renewal,
         };
         NativeRows(self.0.clone()).commit(
             &snap,
@@ -1135,9 +1234,6 @@ impl ShipEnrollmentStore {
             enrollment::InstallReceipt, execution_authority::operation_digest,
             inventory::ResourceType,
         };
-        if q.existing_resource.is_some() {
-            return Err(StoreError::Denied);
-        }
         let (id, secret) = arcum_domain::parse_token(&q.token).ok_or(StoreError::Denied)?;
         let bytes = q.signing_bytes().ok_or(StoreError::Denied)?;
         let sig: [u8; 64] = q
@@ -1182,6 +1278,210 @@ impl ShipEnrollmentStore {
             || ctx.membership_revision() != token.membership_revision
             || ctx.policy_revision() != token.policy_revision
         {
+            return Err(StoreError::Denied);
+        }
+        if let Some(renewal) = token.renewal.clone() {
+            if token.limit != 1
+                || token.remaining != 1
+                || q.existing_resource != Some(renewal.resource)
+                || q.connector != renewal.connector
+                || q.public_key != renewal.public_key
+            {
+                return Err(StoreError::Denied);
+            }
+            let resource = renewal.resource;
+            let old = self.latest(&snap, resource)?.ok_or(StoreError::Denied)?;
+            let mut retired = old.value;
+            if !retired.active
+                || !retired.ceiling.read_only
+                || retired.ship != scope.tenant
+                || retired.resource != resource
+                || retired.id != renewal.generation
+                || retired.connector != renewal.connector
+                || retired.public_key != renewal.public_key
+                || q.generation_id == retired.id
+            {
+                return Err(StoreError::Denied);
+            }
+            let key_id = format!(
+                "@phase8-key/{}",
+                hex::encode(operation_digest(&q.public_key))
+            );
+            let key_owner = format!("@phase8-key/{}", scope.tenant);
+            let connector_id = format!("@phase8-connector/{}", q.connector);
+            let connector_owner = format!("@phase8-connector/{}", scope.tenant);
+            let (key, key_rev, key_state) = rows
+                .read::<Phase8Identity>(&snap, &key_id, &key_owner, "PHASE8_IDENTITY_V1")?
+                .ok_or(StoreError::Denied)?;
+            let (conn, conn_rev, conn_state) = rows
+                .read::<Phase8Identity>(
+                    &snap,
+                    &connector_id,
+                    &connector_owner,
+                    "PHASE8_IDENTITY_V1",
+                )?
+                .ok_or(StoreError::Denied)?;
+            if key.value != conn.value
+                || key_rev != conn_rev
+                || key_state != "ACTIVE"
+                || conn_state != "ACTIVE"
+                || key.value.ship != scope.tenant
+                || key.value.resource != resource
+                || key.value.generation != retired.id
+                || key.value.connector != retired.connector
+                || key.value.public_key != retired.public_key
+                || retired.expires_at != Some(key.value.credential_expires)
+            {
+                return Err(StoreError::Denied);
+            }
+            let intent_key = format!("@enroll-intent/{}", q.request);
+            let intent_owner = format!("@enroll-intent/{}", scope.tenant);
+            if rows
+                .read::<(Uuid, Uuid, Uuid)>(&snap, &intent_key, &intent_owner, "INSTALL_CLAIM_V1")?
+                .is_some()
+                || rows
+                    .read::<Generation>(
+                        &snap,
+                        &format!("@generation/{}", q.generation_id),
+                        &generation_owner(scope.tenant, resource),
+                        "GENERATION_V1",
+                    )?
+                    .is_some()
+            {
+                return Err(StoreError::Conflict);
+            }
+            let credential_expires = now
+                .checked_add(PHASE8_INITIAL_ACCESS_TTL)
+                .filter(|n| *n <= i64::MAX as u64)
+                .ok_or(StoreError::Limit)?;
+            let active = Generation {
+                id: q.generation_id,
+                ship: scope.tenant,
+                resource,
+                connector: q.connector,
+                public_key: q.public_key,
+                generation: retired.generation.checked_add(1).ok_or(StoreError::Limit)?,
+                revision: 1,
+                ceiling: retired.ceiling.clone(),
+                active: true,
+                expires_at: Some(credential_expires),
+                install_token: None,
+            };
+            retired.active = false;
+            retired.revision = retired.revision.checked_add(1).ok_or(StoreError::Limit)?;
+            let identity = Phase8Identity {
+                token: id,
+                ship: scope.tenant,
+                resource,
+                generation: active.id,
+                connector: q.connector,
+                public_key: q.public_key,
+                request: q.request,
+                claim_digest: operation_digest(&bytes),
+                credential_expires,
+            };
+            token.remaining = 0;
+            let next_rev = key_rev.checked_add(1).ok_or(StoreError::Limit)?;
+            let (event_reuse, event_row) = super::automation::prepare_enrollment_event(
+                &self.0,
+                &snap,
+                &ctx,
+                q.request,
+                resource,
+                q.connector,
+                active.id,
+                now,
+                super::automation::EnrollmentEventKind::Renewed,
+            )?;
+            let mut updates = vec![
+                (
+                    stored.row,
+                    stored.version,
+                    typed_row(
+                        format!("@phase8-token/{id}"),
+                        format!("@phase8-token/{}", scope.tenant),
+                        "PHASE8_TOKEN_V1",
+                        "SPENT",
+                        version.checked_add(1).ok_or(StoreError::Limit)?,
+                        &token,
+                    )?,
+                ),
+                (
+                    old.row,
+                    old.version,
+                    typed_row(
+                        format!("@generation/{}", retired.id),
+                        generation_owner(scope.tenant, resource),
+                        "GENERATION_V1",
+                        "RETIRED",
+                        retired.revision,
+                        &retired,
+                    )?,
+                ),
+                (
+                    key.row,
+                    key.version,
+                    typed_row(
+                        key_id,
+                        key_owner,
+                        "PHASE8_IDENTITY_V1",
+                        "ACTIVE",
+                        next_rev,
+                        &identity,
+                    )?,
+                ),
+                (
+                    conn.row,
+                    conn.version,
+                    typed_row(
+                        connector_id,
+                        connector_owner,
+                        "PHASE8_IDENTITY_V1",
+                        "ACTIVE",
+                        next_rev,
+                        &identity,
+                    )?,
+                ),
+            ];
+            let mut inserts = vec![
+                typed_row(
+                    format!("@generation/{}", active.id),
+                    generation_owner(scope.tenant, resource),
+                    "GENERATION_V1",
+                    "ACTIVE",
+                    1,
+                    &active,
+                )?,
+                typed_row(
+                    intent_key,
+                    intent_owner,
+                    "INSTALL_CLAIM_V1",
+                    "COMMITTED",
+                    1,
+                    &(id, resource, active.id),
+                )?,
+            ];
+            if let Some((row, version)) = event_reuse {
+                updates.push((row, version, event_row));
+            } else {
+                inserts.push(event_row);
+            }
+            rows.commit(&snap, updates, inserts)?;
+            return Ok(InstallReceipt {
+                ship: scope.tenant,
+                resource,
+                expires_at: credential_expires,
+                receipt: ClaimReceipt {
+                    request: q.request,
+                    generation_id: active.id,
+                    generation: active.generation,
+                    connector: active.connector,
+                    public_key: active.public_key,
+                    ceiling: active.ceiling,
+                },
+            });
+        }
+        if q.existing_resource.is_some() {
             return Err(StoreError::Denied);
         }
         let key_id = format!(
@@ -1360,9 +1660,6 @@ impl ShipEnrollmentStore {
     ) -> Result<arcum_domain::enrollment::InstallReceipt, StoreError> {
         use super::access::NativeRows;
         use arcum_domain::{enrollment::InstallReceipt, execution_authority::operation_digest};
-        if q.existing_resource.is_some() {
-            return Err(StoreError::Denied);
-        }
         let (id, secret) = arcum_domain::parse_token(&q.token).ok_or(StoreError::Denied)?;
         let bytes = q.signing_bytes().ok_or(StoreError::Denied)?;
         let signature: [u8; 64] = q
@@ -1386,6 +1683,7 @@ impl ShipEnrollmentStore {
             .0
             .value;
         if token.id != id
+            || q.existing_resource != token.renewal.as_ref().map(|r| r.resource)
             || token.ship != scope.tenant
             || token.expires_at <= now
             || token.policy_revision != scope.policy_revision
@@ -1447,7 +1745,7 @@ impl ShipEnrollmentStore {
             .active_generation(&snap, identity.resource)?
             .ok_or(StoreError::Denied)?;
         if g.id != identity.generation
-            || g.generation != 1
+            || g.generation == 0
             || g.connector != identity.connector
             || g.public_key != identity.public_key
             || g.expires_at != Some(identity.credential_expires)
@@ -1468,6 +1766,62 @@ impl ShipEnrollmentStore {
                 public_key: g.public_key,
                 ceiling: g.ceiling,
             },
+        })
+    }
+
+    /// Current metadata for the exact Phase 8 identity, no key or token.
+    pub fn phase8_identity_view(
+        &self,
+        ctx: &ShipContext,
+        resource: Uuid,
+        now: u64,
+    ) -> Result<Phase8IdentityView, StoreError> {
+        use super::access::NativeRows;
+        if resource.is_nil() || now == 0 {
+            return Err(StoreError::Denied);
+        }
+        let scope = self.0.scope;
+        let snap = self.0.snapshot(scope)?;
+        snap.domain
+            .require_master(ctx)
+            .map_err(|_| StoreError::Denied)?;
+        let rows = NativeRows(self.0.clone());
+        let g = self
+            .latest(&snap, resource)?
+            .ok_or(StoreError::Missing)?
+            .value;
+        let identity = rows
+            .read::<Phase8Identity>(
+                &snap,
+                &format!("@phase8-connector/{}", g.connector),
+                &format!("@phase8-connector/{}", scope.tenant),
+                "PHASE8_IDENTITY_V1",
+            )?
+            .ok_or(StoreError::Missing)?
+            .0
+            .value;
+        if g.resource != resource
+            || g.ship != scope.tenant
+            || identity.ship != scope.tenant
+            || identity.resource != resource
+            || identity.generation != g.id
+            || identity.connector != g.connector
+            || identity.public_key != g.public_key
+            || g.expires_at != Some(identity.credential_expires)
+            || !g.ceiling.read_only
+        {
+            return Err(StoreError::Denied);
+        }
+        rows.recheck(&snap)?;
+        Ok(Phase8IdentityView {
+            ship: scope.tenant,
+            resource,
+            generation_id: g.id,
+            generation: g.generation,
+            active: g.active,
+            expires_at: identity.credential_expires,
+            read_only: true,
+            expired: now >= identity.credential_expires,
         })
     }
 

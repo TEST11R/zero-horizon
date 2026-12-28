@@ -315,6 +315,15 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
             )
             .is_err()
     );
+    let view = store.phase8_identity_view(&ctx, a.resource, now).unwrap();
+    assert!(view.active && view.read_only && !view.expired);
+    assert_eq!(view.generation_id, a.receipt.generation_id);
+    assert!(
+        other
+            .store
+            .phase8_identity_view(&other.ctx, a.resource, now)
+            .is_err()
+    );
     let revoke_request = Uuid::new_v4();
     store
         .revoke_phase8_install(
@@ -341,6 +350,16 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
     assert_eq!(events[0].id, revoke_request);
     assert_eq!(events[0].topic, "server.enrollment_revoked");
     assert_eq!(events[0].payload_json["source"], "master_revocation");
+    let revoked = store.phase8_identity_view(&ctx, a.resource, now).unwrap();
+    assert!(!revoked.active);
+    assert_eq!(revoked.generation_id, view.generation_id);
+    assert!(
+        store
+            .phase8_identity_view(&ctx, b.resource, now + 31 * 86400)
+            .unwrap()
+            .expired
+    );
+
     assert_eq!(
         events[0].payload_json["resource_id"],
         a.resource.to_string()
@@ -848,4 +867,113 @@ fn native_phase8_full_100_device_cohort() {
         }
     }
     println!("PHASE8-FULL-100-DEVICE-COHORT-PASS");
+}
+
+#[test]
+fn native_phase8_bound_renewal_preserves_identity() {
+    let scratch = Scratch(std::env::temp_dir().join(format!("phase8-renewal-{}", Uuid::new_v4())));
+    fs::create_dir(&scratch.0).unwrap();
+    let now = 1_800_000_000;
+    let Fixture {
+        ship,
+        store,
+        automation,
+        ctx,
+        ..
+    } = fixture(&scratch.0.join("ship"), now);
+    let key = arcum_domain::generate_connector_key();
+    let wrong_key = arcum_domain::generate_connector_key();
+    let mut initial = InstallClaim {
+        token: store.issue_phase8_install(&ctx, 1, now + 600, now).unwrap(),
+        name: "renewal-fixture".into(),
+        existing_resource: None,
+        request: Uuid::new_v4(),
+        generation_id: Uuid::new_v4(),
+        connector: Uuid::new_v4(),
+        public_key: key.verifying_key().to_bytes(),
+        signature: vec![],
+    };
+    initial.signature =
+        arcum_domain::sign_connector(&key, &initial.signing_bytes().unwrap()).to_vec();
+    let a = store.redeem_phase8_install(initial.clone(), now).unwrap();
+    assert!(
+        store
+            .issue_install(&ctx, Some(a.resource), true, true, now + 600, now)
+            .is_err()
+    );
+    let t = a.expires_at + 1;
+    assert!(
+        store
+            .phase8_identity_view(&ctx, a.resource, t)
+            .unwrap()
+            .expired
+    );
+    let renewed_token = store
+        .issue_phase8_renewal(&ctx, a.resource, a.receipt.generation_id, t + 600, t)
+        .unwrap();
+    let mut q = InstallClaim {
+        token: renewed_token,
+        name: "new-name-ignored".into(),
+        existing_resource: Some(a.resource),
+        request: Uuid::new_v4(),
+        generation_id: Uuid::new_v4(),
+        connector: a.receipt.connector,
+        public_key: a.receipt.public_key,
+        signature: vec![],
+    };
+    q.signature = arcum_domain::sign_connector(&key, &q.signing_bytes().unwrap()).to_vec();
+    let mut wrong = q.clone();
+    wrong.public_key = wrong_key.verifying_key().to_bytes();
+    wrong.signature =
+        arcum_domain::sign_connector(&wrong_key, &wrong.signing_bytes().unwrap()).to_vec();
+    assert!(store.redeem_phase8_install(wrong, t).is_err());
+    let mut wrong = q.clone();
+    wrong.existing_resource = None;
+    wrong.signature = arcum_domain::sign_connector(&key, &wrong.signing_bytes().unwrap()).to_vec();
+    assert!(store.redeem_phase8_install(wrong, t).is_err());
+    let mut wrong = q.clone();
+    wrong.generation_id = a.receipt.generation_id;
+    wrong.signature = arcum_domain::sign_connector(&key, &wrong.signing_bytes().unwrap()).to_vec();
+    assert!(store.redeem_phase8_install(wrong, t).is_err());
+    let mut wrong = q.clone();
+    wrong.token = store.issue_phase8_install(&ctx, 1, t + 600, t).unwrap();
+    wrong.signature = arcum_domain::sign_connector(&key, &wrong.signing_bytes().unwrap()).to_vec();
+    assert!(store.redeem_phase8_install(wrong, t).is_err());
+    let b = store.redeem_phase8_install(q.clone(), t).unwrap();
+    assert_eq!(a.ship, ship);
+    assert_eq!(a.resource, b.resource);
+    assert_eq!(a.receipt.connector, b.receipt.connector);
+    assert_eq!(a.receipt.public_key, b.receipt.public_key);
+    assert_eq!(a.receipt.generation + 1, b.receipt.generation);
+    assert_ne!(a.receipt.generation_id, b.receipt.generation_id);
+    assert_eq!(a.receipt.ceiling, b.receipt.ceiling);
+    assert_eq!(b.expires_at, t + 30 * 86400);
+    assert!(store.redeem_phase8_install(q.clone(), t).is_err());
+    assert_eq!(store.phase8_install_receipt(q, t).unwrap(), b);
+    assert!(store.phase8_install_receipt(initial, t).is_err());
+    assert!(
+        store
+            .issue_phase8_renewal(&ctx, a.resource, a.receipt.generation_id, t + 600, t)
+            .is_err()
+    );
+    assert!(
+        store
+            .revoke_phase8_install(&ctx, a.resource, a.receipt.generation_id, Uuid::new_v4(), t)
+            .is_err()
+    );
+    assert_eq!(
+        automation.list_events(&ctx, 100).unwrap()[0].topic,
+        "server.enrollment_renewed"
+    );
+    store
+        .revoke_phase8_install(&ctx, b.resource, b.receipt.generation_id, Uuid::new_v4(), t)
+        .unwrap();
+    assert!(
+        store
+            .issue_phase8_renewal(&ctx, b.resource, b.receipt.generation_id, t + 600, t)
+            .is_err()
+    );
+    let events = automation.list_events(&ctx, 100).unwrap();
+    assert_eq!(events.len(), 3);
+    println!("PHASE8-EXACT-BOUND-RENEWAL-PASS");
 }

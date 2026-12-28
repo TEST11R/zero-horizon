@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 arcum-domain = { path = "../../../apps/arcum-terminal-v4/crates/arcum-domain" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.6", features = ["net"] }
+
 [dev-dependencies]
 ed25519-dalek = "2"
 uuid = { version = "1", features = ["v4"] }

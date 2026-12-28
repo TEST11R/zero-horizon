@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+#[cfg(target_os = "linux")]
+pub mod platform;
+
 use arcum_domain::{
     execution_authority::{CurrentAuthority, operation_digest, verify_exact_lease},
     read_wire::{self, SignedDispatch, SignedReply},
@@ -108,14 +111,30 @@ impl Write for Channel {
 fn now() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
-fn checked(request: &SignedDispatch, s: &Snapshot, channel: &Channel) -> Option<()> {
+fn checked(
+    request: &SignedDispatch,
+    s: &Snapshot,
+    channel: &Channel,
+    expected_digest: [u8; 32],
+) -> Option<()> {
+    verify_for_peer(request, s, &channel.peer, expected_digest)?;
+    channel.remaining().ok()?;
+    Some(())
+}
+
+fn verify_for_peer(
+    request: &SignedDispatch,
+    s: &Snapshot,
+    peer: &Peer,
+    expected_digest: [u8; 32],
+) -> Option<()> {
     let d = &request.dispatch;
     let b = &d.lease.binding;
     let p = &s.peer;
     let n = now()?;
     if !matches!(d.operation, ReadRequest::FileRead { .. })
         || !request.payload.is_empty()
-        || p != &channel.peer
+        || p != peer
         || p.ship != *b.ship.as_bytes()
         || p.resource != *b.resource.as_bytes()
         || p.connector != *b.connector.as_bytes()
@@ -124,14 +143,13 @@ fn checked(request: &SignedDispatch, s: &Snapshot, channel: &Channel) -> Option<
         || p.device_key == s.dispatch_key
         || p.device_key == s.authority.issuer_public_key
         || d.claimed_at > n
-        || operation_digest(&d.operation.canonical_bytes().ok()?) != b.operation_digest
+        || expected_digest != b.operation_digest
     {
         return None;
     }
     let (lease, dispatch) = request.signatures().ok()?;
     verify_exact_lease(&d.lease, &lease, &s.authority, n).ok()?;
     verify_execution_outcome(&s.dispatch_key, &d.signing_bytes().ok()?, &dispatch).ok()?;
-    channel.remaining().ok()?;
     Some(())
 }
 
@@ -142,9 +160,24 @@ pub fn exchange(
     channel: Option<BoundStream>,
     request: &SignedDispatch,
 ) -> Result<SignedReply, Failure> {
-    let BoundStream(mut io) = channel.ok_or(Failure::Unbound)?;
+    let channel = channel.ok_or(Failure::Unbound)?;
+    let parameters = request
+        .dispatch
+        .operation
+        .canonical_bytes()
+        .map_err(|_| Failure::Denied)?;
+    exchange_checked(custody, channel, request, operation_digest(&parameters))
+}
+
+fn exchange_checked(
+    custody: &mut impl Custody,
+    channel: BoundStream,
+    request: &SignedDispatch,
+    expected_digest: [u8; 32],
+) -> Result<SignedReply, Failure> {
+    let BoundStream(mut io) = channel;
     let initial = custody.current(request).ok_or(Failure::Denied)?;
-    checked(request, &initial, &io).ok_or(Failure::Denied)?;
+    checked(request, &initial, &io, expected_digest).ok_or(Failure::Denied)?;
     let mut frame = Vec::new();
     read_wire::send_dispatch(&mut frame, request).map_err(|_| Failure::Denied)?;
     let ttl = SystemTime::UNIX_EPOCH
@@ -168,7 +201,7 @@ pub fn exchange(
         Some(s)
     };
     let before = live().ok_or(Failure::Uncertain)?;
-    checked(request, &before, &io).ok_or(Failure::Uncertain)?;
+    checked(request, &before, &io, expected_digest).ok_or(Failure::Uncertain)?;
     io.write_all(&frame).map_err(|_| Failure::Uncertain)?;
     io.stream
         .shutdown(Shutdown::Write)
@@ -178,7 +211,7 @@ pub fn exchange(
         return Err(Failure::Uncertain);
     }
     let after = live().ok_or(Failure::Uncertain)?;
-    checked(request, &after, &io).ok_or(Failure::Uncertain)?;
+    checked(request, &after, &io, expected_digest).ok_or(Failure::Uncertain)?;
     reply
         .verify(
             &request.dispatch,
