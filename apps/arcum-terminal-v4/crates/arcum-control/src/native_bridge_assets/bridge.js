@@ -1100,8 +1100,23 @@ function providerActions(row,c,b,current,controller,master){
    }
    if(!response.ok)throw Error();
    const message=test?'AMF probe returned. Health is unverified.':await receiptText(result,params,max_tokens);
-   if(current()&&now()<params.expires)out.textContent=message;
-   else throw Error();
+   if(!current()||now()>=params.expires)throw Error();
+   if(test){
+    // A probe response without independent health evidence is not a
+    // qualified success; require an explicit catalogue refresh.
+    out.textContent=message+' Read Ship providers again before a new action.';
+    return;
+   }
+   // Only a verified receipt permits a fresh, explicitly entered action.
+   // Never reuse an approval, nonce or payload, and never auto-resubmit.
+   pending=null;busy=false;prompt.disabled=limit.disabled=false;
+   buttons.at(-1).textContent='Run local inference';
+   clearTimeout(timer);
+   if(now()<p.expires){
+    buttons.forEach(x=>x.disabled=false);
+    out.textContent=message;
+    timer=setTimeout(expire,Math.min((p.expires-now())*1000,2147483647));
+   }else expire();
   }catch{
    if(current())out.textContent='No verified result. Check activity before retrying.';
   }finally{clearTimeout(timeout);}

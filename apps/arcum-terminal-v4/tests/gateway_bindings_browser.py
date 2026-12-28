@@ -39,7 +39,9 @@ def respond(route):
             return route.fulfill(status=403, json=dict(error="approval_required", approval_id=provider))
         if len(calls) == 2:
             assert body["approval_id"] == provider and params == calls[0]["params"]
-        result = dict(nonce=params["nonce"] if len(calls)==2 else [0]*16,
+        if len(calls) == 3:
+            assert not body.get("approval_id") and params["nonce"] != calls[1]["params"]["nonce"]
+        result = dict(nonce=params["nonce"] if len(calls) in (2, 3) else [0]*16,
                       request_digest=hashlib.sha256(bytes(params["payload"])).hexdigest(),
                       caller="fixture", metadata_digest="b"*64, tokens=3, text="Fixture response",
                       workload_receipt=dict(mode="host_managed_not_fully_activated", task_id=5, attempt=1,
@@ -83,16 +85,25 @@ with sync_playwright() as pw:
     expect(page.locator("#providers-list")).to_contain_text("<b>Lab</b>")
     page.get_by_text("Test provider", exact=True).click()
     expect(page.locator("#providers-list")).to_contain_text("Health is unverified")
-    for step in range(2):
-        page.locator("#providers-read").click()
-        page.get_by_label("Local prompt").fill("Hello")
-        page.get_by_text("Run local inference", exact=True).click()
-        if step == 0:
-            page.get_by_text("Submit approved request", exact=True).click()
-            expect(page.locator("#providers-list")).to_contain_text("Fixture response")
-        else:
-            expect(page.locator("#providers-list")).to_contain_text("No verified result")
-            expect(page.locator("#providers-list")).not_to_contain_text("Fixture response")
+    expect(page.locator("#providers-list")).to_contain_text("Read Ship providers again")
+    page.locator("#providers-read").click()
+    page.get_by_label("Local prompt").fill("Hello")
+    page.get_by_text("Run local inference", exact=True).click()
+    page.get_by_text("Submit approved request", exact=True).click()
+    expect(page.locator("#providers-list")).to_contain_text("Fixture response")
+    expect(page.get_by_label("Local prompt")).to_be_enabled()
+    expect(page.get_by_label("Local prompt")).to_have_value("")
+    # Fresh second action without refreshing; requires new explicit prompt.
+    page.get_by_label("Local prompt").fill("Hello")
+    page.get_by_text("Run local inference", exact=True).click()
+    expect(page.locator("#providers-list")).to_contain_text("Fixture response")
+    assert len(calls) == 3
+    page.get_by_label("Local prompt").fill("Hello")
+    page.get_by_text("Run local inference", exact=True).click()
+    expect(page.locator("#providers-list")).to_contain_text("No verified result")
+    expect(page.locator("#providers-list")).not_to_contain_text("Fixture response")
+    expect(page.get_by_text("Run local inference", exact=True)).to_be_disabled()
+    assert len(calls) == 4
     page.once("dialog", lambda dialog: dialog.accept())
     page.get_by_text("Disable binding", exact=True).click()
     expect(page.locator("#providers-list")).to_contain_text("Disabled · revision 2")
