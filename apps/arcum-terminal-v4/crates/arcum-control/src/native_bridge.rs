@@ -2004,6 +2004,7 @@ async fn install_token(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Phase8TokenRequest {
+    expected_ship: Option<Uuid>,
     count: u16,
     expires_at: u64,
 }
@@ -2029,6 +2030,7 @@ async fn phase8_install_token(
         let ctx=s.registry.select_member(a.user).map_err(status)?;
         let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         if n>=a.expires{return Err(StatusCode::UNAUTHORIZED);}
+        if q.expected_ship.is_some_and(|id|id!=ctx.ship_id()){return Err(StatusCode::CONFLICT);}
         if !arcum_store::ship_authority::enrollment::phase8_token_bounds(q.count,q.expires_at,n){
             return Err(StatusCode::BAD_REQUEST);
         }

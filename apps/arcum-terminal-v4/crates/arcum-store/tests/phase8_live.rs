@@ -315,15 +315,36 @@ fn native_phase8_bulk_read_only_identity_and_revocation() {
             )
             .is_err()
     );
+    let revoke_request = Uuid::new_v4();
     store
         .revoke_phase8_install(
             &ctx,
             a.resource,
             a.receipt.generation_id,
-            Uuid::new_v4(),
+            revoke_request,
             now,
         )
         .unwrap();
+    assert!(
+        store
+            .revoke_phase8_install(
+                &ctx,
+                a.resource,
+                a.receipt.generation_id,
+                revoke_request,
+                now
+            )
+            .is_err()
+    );
+    let events = automation.list_events(&ctx, 100).unwrap();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].id, revoke_request);
+    assert_eq!(events[0].topic, "server.enrollment_revoked");
+    assert_eq!(events[0].payload_json["source"], "master_revocation");
+    assert_eq!(
+        events[0].payload_json["resource_id"],
+        a.resource.to_string()
+    );
     assert!(
         runtime
             .verify_server_observation(user, &cat, &sample, now)
@@ -391,4 +412,440 @@ fn native_phase8_event_rollover() {
     assert!(!events.iter().any(|e| Some(e.id) == oldest));
     assert_eq!(store.phase8_install_receipt(q, now).unwrap(), receipt);
     assert_eq!(automation.list_events(&ctx, 100).unwrap(), events);
+}
+
+#[test]
+fn native_phase8_agent_receipt_does_not_close_job() {
+    use arcum_domain::{
+        common_authority::{ExecutionPolicy, Issuer, Target},
+        execution_authority::{Lease, Mode},
+        inventory::ResourceType,
+        read_wire::{Receipt, ResultState, SignedReply},
+        typed_read::{OperationKind, ReadRequest, ReadTool},
+    };
+    use arcum_store::ship_authority::{
+        access::{GrantManager, GrantRequest, ShipAccessStore},
+        leases::Phase,
+        operating_policy::ShipPolicyStore,
+        runtime_registry::{
+            HostObservation, ReadQuery, RegistryGrant, RuntimeBinding, observation_bytes,
+        },
+    };
+    let scratch = Scratch(std::env::temp_dir().join(format!("phase8-receipt-{}", Uuid::new_v4())));
+    fs::create_dir(&scratch.0).unwrap();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let uid = Uuid::new_v4;
+    let ship = uid();
+    let user = uid();
+    let connection =
+        provision_local(&scratch.0.join("db-ship"), "ship", &[(MEMBERSHIP_TABLE, 6)]).unwrap();
+    let ep = Endpoint::read(&connection).unwrap();
+    let r = RackRoute {
+        scope: ScopeKey {
+            tenant: ship,
+            purpose: Purpose::TenantAuthority,
+            policy_revision: 1,
+        },
+        visibility: Visibility::Private,
+        protection: Protection::Protected,
+        identity: RackIdentity::from_endpoint(&ep),
+    };
+    let routes = RouteRegistry::validate(vec![r]).unwrap();
+    initialize_empty_ship_lab(
+        &routes,
+        r.scope,
+        &connection,
+        Bootstrap {
+            master: user,
+            membership: uid(),
+            visibility_grant: uid(),
+            reason: uid(),
+            now: now(),
+            visibility_expires: now() + 3600,
+        },
+        true,
+    )
+    .unwrap();
+    // An explicitly disposable test-only Ship uses the normal policy API.
+    let go_mode = |mut route: RackRoute, mode| {
+        let routes = RouteRegistry::validate(vec![route]).unwrap();
+        let ctx = ShipAuthorityReader::open(&routes, route.scope, &connection)
+            .unwrap()
+            .memberships(route.scope)
+            .unwrap()
+            .select(user)
+            .unwrap();
+        let p = ShipPolicyStore::open(&routes, route.scope, &connection).unwrap();
+        let (policy, fence) = p.load(&ctx).unwrap();
+        assert_eq!(policy.mode, Mode::Locked);
+        route.scope = p
+            .set_mode(&ctx, fence, uid(), mode, uid(), true, now())
+            .unwrap()
+            .scope;
+        route
+    };
+    let r = go_mode(r, Mode::Ready);
+    let routes = RouteRegistry::validate(vec![r]).unwrap();
+    let ctx = ShipAuthorityReader::open(&routes, r.scope, &connection)
+        .unwrap()
+        .memberships(r.scope)
+        .unwrap()
+        .select(user)
+        .unwrap();
+    let access = ShipAccessStore::open(&routes, r.scope, &connection).unwrap();
+    let runtime = ShipRuntimeRegistry::open(&routes, r.scope, &connection).unwrap();
+    let enroll = ShipEnrollmentStore::open(&routes, r.scope, &connection).unwrap();
+    let device = arcum_domain::generate_connector_key();
+    let issuer_key = arcum_domain::generate_connector_key();
+    let token = enroll
+        .issue_phase8_install(&ctx, 1, now() + 600, now())
+        .unwrap();
+    let mut c = InstallClaim {
+        token,
+        name: "receipt-lab".into(),
+        existing_resource: None,
+        request: uid(),
+        generation_id: uid(),
+        connector: uid(),
+        public_key: device.verifying_key().to_bytes(),
+        signature: vec![],
+    };
+    c.signature = arcum_domain::sign_connector(&device, &c.signing_bytes().unwrap()).to_vec();
+    let registered = enroll.redeem_phase8_install(c, now()).unwrap();
+    let rid = registered.resource;
+    let connector = registered.receipt.connector;
+    let generation = registered.receipt.generation;
+    let capability = Capability::FilesRead;
+    let resource_type = ResourceType {
+        id: "server".into(),
+        version: 1,
+    };
+    let types = HashSet::from([resource_type.clone()]);
+    let relations = HashSet::new();
+    let tools = [ReadTool {
+        id: uid(),
+        resource_type,
+        version: 1,
+        adapter: uid(),
+        adapter_version: 1,
+        kind: OperationKind::DirectoryList,
+        active: true,
+    }];
+    let issuers = [Issuer {
+        id: uid(),
+        ship,
+        generation: 1,
+        public_key: issuer_key.verifying_key().to_bytes(),
+        expires: now() + 600,
+        active: true,
+    }];
+    let cat = Catalog {
+        types: &types,
+        relations: &relations,
+        tools: &tools,
+        issuers: &issuers,
+    };
+    let (inventory, fence) = runtime.inventory_snapshot(&ctx, &cat).unwrap();
+    let resource = inventory
+        .into_iter()
+        .find(|r| r.record.id == rid)
+        .unwrap()
+        .record;
+    let host_identity = [35; 32];
+    let registry_grant = RegistryGrant {
+        id: uid(),
+        ship,
+        membership: ctx.membership_id(),
+        membership_revision: ctx.membership_revision(),
+        policy_revision: ctx.policy_revision(),
+        resource: Some(rid),
+        revision: 1,
+        expires: now() + 600,
+        active: true,
+    };
+    runtime
+        .put_binding(
+            &ctx,
+            fence,
+            &registry_grant,
+            &cat,
+            uid(),
+            RuntimeBinding {
+                id: uid(),
+                ship,
+                resource: rid,
+                revision: 1,
+                resource_revision: resource.revision,
+                connector,
+                generation,
+                host_identity,
+                issuer: issuers[0].clone(),
+                active: true,
+                policies: vec![ExecutionPolicy {
+                    ship,
+                    resource: rid,
+                    capability,
+                    revision: 1,
+                    policy_revision: ctx.policy_revision(),
+                    max_lease_seconds: 120,
+                    concurrency_limit: 1,
+                    maintenance_allowed: false,
+                    active: true,
+                }],
+            },
+            None,
+            now(),
+        )
+        .unwrap();
+    let manager = GrantManager {
+        id: uid(),
+        ship,
+        membership: ctx.membership_id(),
+        membership_revision: ctx.membership_revision(),
+        policy_revision: ctx.policy_revision(),
+        revision: 1,
+        target: Target::Ship,
+        capabilities: vec![capability],
+        expires: now() + 600,
+        active: true,
+    };
+    let grant = access
+        .issue_member_grant(
+            &ctx,
+            access.authority_fence(&ctx).unwrap(),
+            &manager,
+            &[resource],
+            uid(),
+            GrantRequest {
+                id: uid(),
+                user,
+                target: Target::Resource(rid),
+                capability,
+                expires: now() + 480,
+            },
+            now(),
+        )
+        .unwrap();
+    let operation = ReadRequest::DirectoryList {
+        path: None,
+        max_entries: 8,
+    };
+    let job = uid();
+    let resolve = || {
+        let t = now();
+        let host = HostObservation {
+            id: uid(),
+            ship,
+            resource: rid,
+            connector,
+            generation,
+            host_identity,
+            observed_at: t,
+            expires: t + 120,
+        };
+        let sig = arcum_domain::sign_connector(&device, &observation_bytes(&host));
+        runtime
+            .resolve_operation(
+                &ctx,
+                &cat,
+                &ReadQuery {
+                    resource: rid,
+                    tool: tools[0].id,
+                    grant: grant.id,
+                    job,
+                    operation: &operation,
+                    observation: &host,
+                    observation_signature: &sig,
+                    independent_host_identity: host_identity,
+                    allocation: None,
+                    now: t,
+                },
+            )
+            .unwrap()
+    };
+    let (_, sig) = resolve()
+        .admit_member_signed(&ctx, |current, issued_at| {
+            let lease = Lease {
+                binding: current.binding.clone(),
+                nonce: uid(),
+                issued_at,
+                expires_at: current.valid_until.min(issued_at + 90),
+            };
+            let signature = arcum_domain::sign_connector(&issuer_key, &lease.signing_bytes());
+            Ok::<_, arcum_store::StoreError>((lease, signature))
+        })
+        .unwrap();
+    let d = resolve().claim_member(&ctx, uid(), &sig).unwrap();
+    let ls = runtime.lease_store();
+    let before = ls.inspect(&ctx, job, false).unwrap().0;
+    assert_eq!(before.phase, Phase::DispatchClaimed);
+    // Synthetic signed response to an actual durable dispatch; no remote
+    // worker closure is simulated or asserted.
+    let output = b"[]".to_vec();
+    let receipt = Receipt::new(&d, ResultState::Succeeded, &output, now()).unwrap();
+    let reply = SignedReply {
+        receipt_signature: arcum_domain::sign_connector(&device, &receipt.signing_bytes()).to_vec(),
+        outcome_signature: arcum_domain::sign_connector(&device, &receipt.outcome_signing_bytes())
+            .to_vec(),
+        receipt,
+        output,
+    };
+    let mut forged = reply.clone();
+    forged.outcome_signature[0] ^= 1;
+    assert!(ls.record_agent_read_reply(&forged, now()).is_err());
+    let mut changed = reply.clone();
+    changed.output.push(b' ');
+    assert!(ls.record_agent_read_reply(&changed, now()).is_err());
+    ls.record_agent_read_reply(&reply, now()).unwrap();
+    assert!(ls.record_agent_read_reply(&reply, now()).is_err());
+    assert!(ls.confirm_read_reply(uid(), &reply, false, now()).is_err());
+    assert_eq!(ls.inspect(&ctx, job, false).unwrap().0, before);
+    enroll
+        .revoke_phase8_install(&ctx, rid, registered.receipt.generation_id, uid(), now())
+        .unwrap();
+    assert!(ls.record_agent_read_reply(&reply, now()).is_err());
+    println!("PHASE8-DURABLE-CLAIM-SIGNED-RECEIPT-NO-CLOSURE-PASS");
+}
+
+#[test]
+#[ignore = "large disposable local durable cohort"]
+fn native_phase8_full_100_device_cohort() {
+    use arcum_domain::server::{AgentHeartbeat, DiskMetrics, Observation, ServerMetrics};
+    let scratch = Scratch(std::env::temp_dir().join(format!("phase8-cohort-{}", Uuid::new_v4())));
+    fs::create_dir(&scratch.0).unwrap();
+    let now = 1_800_000_000;
+    let Fixture {
+        ship,
+        user,
+        store,
+        automation,
+        runtime,
+        ctx,
+    } = fixture(&scratch.0.join("ship"), now);
+    let token = store
+        .issue_phase8_install(&ctx, 100, now + 600, now)
+        .unwrap();
+    let mut resources = HashSet::new();
+    let mut connectors = HashSet::new();
+    let mut keys = HashSet::new();
+    let mut selected = Vec::new();
+    for n in 0..101 {
+        let key = arcum_domain::generate_connector_key();
+        let mut q = InstallClaim {
+            token: token.clone(),
+            name: format!("cohort-{n:03}"),
+            existing_resource: None,
+            request: Uuid::new_v4(),
+            generation_id: Uuid::new_v4(),
+            connector: Uuid::new_v4(),
+            public_key: key.verifying_key().to_bytes(),
+            signature: vec![],
+        };
+        q.signature = arcum_domain::sign_connector(&key, &q.signing_bytes().unwrap()).to_vec();
+        let result = store.redeem_phase8_install(q, now);
+        if n == 100 {
+            assert!(result.is_err());
+            break;
+        }
+        let a = result.unwrap_or_else(|e| panic!("seat {} failed: {e:?}", n + 1));
+        assert_eq!(a.ship, ship);
+        assert!(a.receipt.ceiling.read_only);
+        assert!(
+            !a.receipt
+                .ceiling
+                .capabilities
+                .contains(&Capability::FilesWrite)
+        );
+        assert!(resources.insert(a.resource));
+        assert!(connectors.insert(a.receipt.connector));
+        assert!(keys.insert(a.receipt.public_key));
+        if n == 0 || n == 99 {
+            selected.push((key, a));
+        }
+        if n % 10 == 9 {
+            println!("cohort seats {} verified", n + 1);
+        }
+    }
+    assert_eq!(resources.len(), 100);
+    assert_eq!(automation.list_events(&ctx, 100).unwrap().len(), 100);
+    let types = HashSet::from([arcum_domain::inventory::ResourceType {
+        id: "server".into(),
+        version: 1,
+    }]);
+    let rel = HashSet::new();
+    let cat = Catalog {
+        types: &types,
+        relations: &rel,
+        tools: &[],
+        issuers: &[],
+    };
+    let (inventory, _) = runtime.inventory_snapshot(&ctx, &cat).unwrap();
+    assert_eq!(inventory.len(), 100);
+    for (key, a) in &selected {
+        for t in [now, now + 30] {
+            let mut observation = Observation {
+                ship,
+                resource: a.resource,
+                connector: a.receipt.connector,
+                generation: a.receipt.generation,
+                observed_at: t,
+                kernel: "cohort".into(),
+                architecture: "fixture".into(),
+                metrics: ServerMetrics {
+                    uptime_seconds: 42 + (t - now),
+                    logical_cpu_count: 2,
+                    memory_total_bytes: 100,
+                    memory_available_bytes: 40,
+                    cpu_total_ticks: 100,
+                    cpu_idle_ticks: 50,
+                    load_milli: [0; 3],
+                },
+                signature: vec![],
+            };
+            observation.signature =
+                arcum_domain::sign_connector(key, &observation.signing_bytes().unwrap()).to_vec();
+            let mut heartbeat = AgentHeartbeat {
+                observation,
+                disk: DiskMetrics {
+                    total_bytes: 1000,
+                    available_bytes: 200,
+                },
+                signature: vec![],
+            };
+            heartbeat.signature =
+                arcum_domain::sign_connector(key, &heartbeat.signing_bytes().unwrap()).to_vec();
+            runtime
+                .verify_agent_heartbeat(user, &cat, &heartbeat, t)
+                .unwrap();
+            let mut changed = heartbeat.clone();
+            changed.disk.available_bytes += 1;
+            assert!(
+                runtime
+                    .verify_agent_heartbeat(user, &cat, &changed, t)
+                    .is_err()
+            );
+            if a.resource == selected[1].1.resource && t == now + 30 {
+                store
+                    .revoke_phase8_install(
+                        &ctx,
+                        a.resource,
+                        a.receipt.generation_id,
+                        Uuid::new_v4(),
+                        t,
+                    )
+                    .unwrap();
+                assert!(
+                    runtime
+                        .verify_agent_heartbeat(user, &cat, &heartbeat, t)
+                        .is_err()
+                );
+            }
+        }
+    }
+    println!("PHASE8-FULL-100-DEVICE-COHORT-PASS");
 }

@@ -137,13 +137,15 @@ pub(super) async fn catalog(
         }
         let canonical=upstream(&s,&a,&ctx,"amf/status",json!({})).ok().filter(|c|now().is_some_and(|n|catalogue_current(c,n)));
         if now().is_none_or(|n|n>=a.expires){return Err(StatusCode::UNAUTHORIZED);}
-        Ok::<_,StatusCode>(json!({"ship":ctx.ship_id(),"registered":registered,"templates":arcum_domain::connectors::builtin_connector_templates(),"platform_status":if canonical.is_some(){"current"}else{"unavailable"},"platform":canonical}))
+        Ok::<_,StatusCode>(json!({"ship":ctx.ship_id(),"pilot":ctx.user_id(),"registered":registered,"templates":arcum_domain::connectors::builtin_connector_templates(),"platform_status":if canonical.is_some(){"current"}else{"unavailable"},"platform":canonical}))
     }).await.map_err(|_|StatusCode::SERVICE_UNAVAILABLE)??;
     Ok(private(result))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ProviderRequest {
+    expected_ship: Option<Uuid>,
+    expected_pilot: Option<Uuid>,
     name: String,
     provider: GatewayProviderKind,
     secret_value: Option<String>,
@@ -159,6 +161,7 @@ pub(super) async fn register(
     let result=tokio::task::spawn_blocking(move||{
         let ctx=current(&s,&a)?;
         if ctx.role()!=ShipRole::Master{return Err(StatusCode::FORBIDDEN);}
+        if q.expected_ship.is_some_and(|id| id != ctx.ship_id()) || q.expected_pilot.is_some_and(|id| id != ctx.user_id()){return Err(StatusCode::CONFLICT);}
         let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let store=s.connectors.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let (source,transport,endpoint)=match q.provider {
@@ -191,7 +194,28 @@ pub(super) async fn register(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ExpectedBinding {
+    ship: Uuid,
+    pilot: Uuid,
+    revision: u64,
+}
+fn check_scope(
+    expected: Option<&ExpectedBinding>,
+    ctx: &arcum_domain::ship::ShipContext,
+    binding: &GatewayProviderBinding,
+) -> Result<(), StatusCode> {
+    if expected.is_some_and(|e| {
+        e.ship != ctx.ship_id() || e.pilot != ctx.user_id() || e.revision != binding.revision
+    }) {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct InvokeRequest {
+    expected: Option<ExpectedBinding>,
     provider_id: Uuid,
     params: Value,
     approval_id: Option<Uuid>,
@@ -199,6 +223,7 @@ pub(super) struct InvokeRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TestRequest {
+    expected: Option<ExpectedBinding>,
     probe: Option<Value>,
 }
 fn bound_record(
@@ -250,6 +275,7 @@ pub(super) async fn invoke(
     tokio::task::spawn_blocking(move || {
         let ctx = current(&s, &a)?;
         let (binding, _) = bound_record(&s, &ctx, q.provider_id)?;
+        check_scope(q.expected.as_ref(), &ctx, &binding)?;
         let canonical = match upstream(&s, &a, &ctx, "amf/status", json!({})) {
             Ok(v) => v,
             Err(e) => return Ok(error(e)),
@@ -285,8 +311,18 @@ pub(super) async fn invoke(
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        let deadline = q.params["expires"].as_u64().ok_or(StatusCode::BAD_REQUEST)?;
         match upstream(&s, &a, &ctx, "amf/call", q.params) {
-            Ok(v) => Ok(private(v)),
+            Ok(v) => {
+                let still_current = current(&s, &a).and_then(|live| {
+                    let (b, _) = bound_record(&s, &live, q.provider_id)?;
+                    Ok(b.ship == binding.ship && b.revision == binding.revision && b.kind == binding.kind)
+                });
+                if still_current != Ok(true) || now().is_none_or(|n| n >= deadline) {
+                    return Ok(error(AmfUpstreamError::OutcomeUnknown));
+                }
+                Ok(private(v))
+            }
             Err(e) => Ok(error(e)),
         }
     })
@@ -306,6 +342,7 @@ pub(super) async fn test_provider(
         let ctx=current(&s,&a)?;
         if ctx.role()!=ShipRole::Master{return Err(StatusCode::FORBIDDEN);}
         let (binding,_)=bound_record(&s,&ctx,id)?;
+        check_scope(q.expected.as_ref(), &ctx, &binding)?;
         let canonical=match upstream(&s,&a,&ctx,"amf/status",json!({})){Ok(v)=>v,Err(e)=>return Ok(error(e))};
         let n=now().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let Some(probe)=q.probe else {

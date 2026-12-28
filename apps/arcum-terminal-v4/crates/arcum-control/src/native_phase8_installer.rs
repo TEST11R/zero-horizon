@@ -104,7 +104,22 @@ if [ -e "$state/arcum-enroll" ]; then
 else
     install -m 700 "$tmp/arcum-enroll" "$state/arcum-enroll"
 fi
-"$state/arcum-enroll" enroll-phase8 "$state" "$origin"
+if [ -t 0 ]; then
+    tty_hidden=0
+    restore_input() { if [ "$tty_hidden" = 1 ]; then stty echo <&0 || :; fi; }
+    trap 'restore_input; rm -rf -- "$tmp"' EXIT HUP INT TERM
+    printf 'Enrollment token: ' >&2
+    stty -echo <&0
+    tty_hidden=1
+    if ! IFS= read -r token; then restore_input; exit 2; fi
+    restore_input
+    tty_hidden=0
+    printf '\n' >&2
+    printf '%s\n' "$token" | "$state/arcum-enroll" enroll-phase8 "$state" "$origin"
+    unset token
+else
+    "$state/arcum-enroll" enroll-phase8 "$state" "$origin"
+fi
 "$state/arcum-enroll" heartbeat "$state"
 echo 'Enrollment and initial signed heartbeat verified.'
 # Do not promote a read-only enrollment into root authority. A user-owned

@@ -1278,6 +1278,7 @@ impl ShipEnrollmentStore {
             q.connector,
             active.id,
             now,
+            super::automation::EnrollmentEventKind::Enrolled,
         )?;
         let mut updates = vec![(
             stored.row,
@@ -1512,31 +1513,53 @@ impl ShipEnrollmentStore {
         {
             return Err(StoreError::Denied);
         }
+        let intent_key = format!("@enroll-intent/{request}");
+        let intent_owner = format!("@enroll-intent/{}", scope.tenant);
+        if rows
+            .read::<(Uuid, Uuid, Uuid)>(&snap, &intent_key, &intent_owner, "REVOKE_GENERATION_V1")?
+            .is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+        let (event_reuse, event_row) = super::automation::prepare_enrollment_event(
+            &self.0,
+            &snap,
+            ctx,
+            request,
+            resource,
+            g.connector,
+            generation,
+            now,
+            super::automation::EnrollmentEventKind::Revoked,
+        )?;
         g.active = false;
         g.revision = g.revision.checked_add(1).ok_or(StoreError::Limit)?;
-        rows.commit(
-            &snap,
-            vec![(
-                stored.row,
-                stored.version,
-                typed_row(
-                    format!("@generation/{}", g.id),
-                    generation_owner(scope.tenant, resource),
-                    "GENERATION_V1",
-                    "RETIRED",
-                    g.revision,
-                    &g,
-                )?,
-            )],
-            vec![typed_row(
-                format!("@enroll-intent/{request}"),
-                format!("@enroll-intent/{}", scope.tenant),
-                "REVOKE_GENERATION_V1",
-                "COMMITTED",
-                scope.policy_revision,
-                &(ctx.user_id(), resource, generation),
-            )?],
-        )
+        let mut updates = vec![(
+            stored.row,
+            stored.version,
+            typed_row(
+                format!("@generation/{}", g.id),
+                generation_owner(scope.tenant, resource),
+                "GENERATION_V1",
+                "RETIRED",
+                g.revision,
+                &g,
+            )?,
+        )];
+        let mut inserts = vec![typed_row(
+            intent_key,
+            intent_owner,
+            "REVOKE_GENERATION_V1",
+            "COMMITTED",
+            scope.policy_revision,
+            &(ctx.user_id(), resource, generation),
+        )?];
+        if let Some((row, version)) = event_reuse {
+            updates.push((row, version, event_row));
+        } else {
+            inserts.push(event_row);
+        }
+        rows.commit(&snap, updates, inserts)
     }
 }
 #[cfg(test)]

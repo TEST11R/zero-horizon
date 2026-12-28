@@ -1150,7 +1150,6 @@ pub(super) async fn record_existing_mutations(
             "/v4/ship/files/move" => Some("file.moved"),
             "/v4/ship/blobs" => Some("blob.uploaded"),
             "/v4/ship/install-token" | "/v4/enroll/tokens" => Some("server.enrollment_requested"),
-            "/v4/enroll/revoke" => Some("server.enrollment_revoked"),
             "/v4/gateway/providers" => Some("connector.gateway_provider_registered"),
             "/v4/ship/console/open" => Some("server.console_opened"),
             "/v4/radio/timeline" => Some("radio.timeline_posted"),

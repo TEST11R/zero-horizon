@@ -14,9 +14,14 @@ use std::collections::HashMap;
 
 const RETAIN_LOGS: usize = 100;
 
+#[derive(Clone, Copy)]
+pub(super) enum EnrollmentEventKind {
+    Enrolled,
+    Revoked,
+}
 /// Prepare the normal bounded Ship event row for inclusion in the exact
-/// enrollment transaction. Preserve the current log sequence and native
-/// allocator fence; receipt reconciliation never creates another event.
+/// enrollment or revocation transaction. Preserve the current log sequence
+/// and native allocator fence; receipt reconciliation never appends.
 pub(super) fn prepare_enrollment_event(
     reader: &ShipAuthorityReader,
     snap: &Snapshot,
@@ -26,6 +31,7 @@ pub(super) fn prepare_enrollment_event(
     connector: Uuid,
     generation: Uuid,
     now: u64,
+    event_kind: EnrollmentEventKind,
 ) -> std::result::Result<(Option<(u64, u64)>, super::access::Row), StoreError> {
     use super::access::{NativeRows, typed_row};
     if !is_master(ctx) || ctx.ship_id() != reader.scope.tenant || request.is_nil() || now == 0 {
@@ -69,15 +75,27 @@ pub(super) fn prepare_enrollment_event(
     } else {
         (None, 1)
     };
+    let (topic, summary, source) = match event_kind {
+        EnrollmentEventKind::Enrolled => (
+            "server.enrolled",
+            "Signed device enrolled under Master-issued token",
+            "signed_device_claim",
+        ),
+        EnrollmentEventKind::Revoked => (
+            "server.enrollment_revoked",
+            "Master revoked exact enrolled device generation",
+            "master_revocation",
+        ),
+    };
     let event = ShipEvent {
         id: request,
         ship_id: ctx.ship_id(),
-        topic: "server.enrolled".into(),
+        topic: topic.into(),
         actor_pilot_id: ctx.user_id(),
         actor_kind: ctx.pilot_kind(),
         authorized_by_master_id: Some(ctx.user_id()),
-        summary: "Signed device enrolled under Master-issued token".into(),
-        payload_json: json!({"source":"signed_device_claim","resource_id":resource,
+        summary: summary.into(),
+        payload_json: json!({"source":source,"resource_id":resource,
             "connector_id":connector,"generation_id":generation,"read_only":true}),
         created_at: now,
     };
