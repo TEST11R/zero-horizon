@@ -31,6 +31,14 @@ struct Config {
     connection_file: PathBuf,
     publisher_owner_public_key: String,
     auth: AuthConfig,
+    #[serde(default)]
+    local_cpu: Option<LocalCpuConfig>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalCpuConfig {
+    binary: PathBuf,
+    model: PathBuf,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +197,7 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
     let custody = port
         .connector_catalogue(trust)
         .map_err(|_| "connector custody unavailable")?;
+    let mut cpu_manifest = None;
     for service in adapter
         .discover(&config.tenant, &config.router, now)
         .map_err(|_| "canonical AMF catalogue rejected")?
@@ -199,6 +208,9 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
         adapter
             .verify_connector_metadata(&signed, custody.as_ref(), now)
             .map_err(|_| "current connector signature or publisher authority refused")?;
+        if service.service_id == "ai.local-inference" {
+            cpu_manifest = Some(signed.manifest);
+        }
     }
     let login = LoginConfig {
         issuer: config.auth.issuer,
@@ -208,15 +220,50 @@ pub fn prepare(config_file: &Path) -> Result<Arc<dyn PlatformAmfGateway>, &'stat
         tenant: config.tenant,
         router: config.router.clone(),
     };
-    let gateway = PlatformTerminalGateway::with_external_login(
-        port,
-        tenant,
-        config.router,
-        login,
-        &anchor,
-        owner,
-        None,
-    )
+    let gateway = if let Some(cpu) = config.local_cpu {
+        let manifest = cpu_manifest
+            .as_ref()
+            .ok_or("signed local CPU connector unavailable")?;
+        // The trusted launcher fixes both paths; the workload's existing
+        // pinned artifact and runtime checks are repeated before execution.
+        if !cpu.binary.is_absolute()
+            || !cpu.model.is_absolute()
+            || fs::canonicalize(&cpu.binary).ok().as_ref() != Some(&cpu.binary)
+            || fs::canonicalize(&cpu.model).ok().as_ref() != Some(&cpu.model)
+        {
+            return Err("pinned local CPU artifact path denied");
+        }
+        let model = crate::local::LocalCpu::open(
+            cpu.binary
+                .to_str()
+                .ok_or("invalid CPU artifact path")?
+                .to_owned(),
+            cpu.model
+                .to_str()
+                .ok_or("invalid CPU model path")?
+                .to_owned(),
+        )
+        .map_err(|_| "pinned local CPU artifact qualification refused")?;
+        PlatformTerminalGateway::with_external_local_cpu(
+            port,
+            tenant,
+            config.router,
+            login,
+            &anchor,
+            owner,
+            crate::platform::ExternalLocalCpuBinding { model, manifest },
+        )
+    } else {
+        PlatformTerminalGateway::with_external_login(
+            port,
+            tenant,
+            config.router,
+            login,
+            &anchor,
+            owner,
+            None,
+        )
+    }
     .map_err(|_| "trusted platform AMF composition refused")?;
     Ok(Arc::new(gateway))
 }

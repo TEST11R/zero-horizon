@@ -1469,7 +1469,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "mh-amf"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=140fbd7fcff97527e0683e8736756ac602e7bc1b#140fbd7fcff97527e0683e8736756ac602e7bc1b"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009#af7842368fb62d47cfbfa83829db6373bf803009"
 dependencies = [
  "amf-contracts",
  "amf-core",
@@ -1503,7 +1503,7 @@ dependencies = [
 [[package]]
 name = "mini-horizon-canonical-runtime"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=140fbd7fcff97527e0683e8736756ac602e7bc1b#140fbd7fcff97527e0683e8736756ac602e7bc1b"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009#af7842368fb62d47cfbfa83829db6373bf803009"
 dependencies = [
  "amf-contracts",
  "amf-core",
@@ -1514,7 +1514,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "mh-amf",
- "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=140fbd7fcff97527e0683e8736756ac602e7bc1b)",
+ "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009)",
  "p256",
  "rustls",
  "serde",
@@ -1540,7 +1540,7 @@ dependencies = [
 [[package]]
 name = "mini-horizon-v2"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=140fbd7fcff97527e0683e8736756ac602e7bc1b#140fbd7fcff97527e0683e8736756ac602e7bc1b"
+source = "git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009#af7842368fb62d47cfbfa83829db6373bf803009"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "rustix",
@@ -2919,7 +2919,7 @@ dependencies = [
  "mh-amf",
  "mini-horizon-canonical-runtime",
  "mini-horizon-v2 0.1.0",
- "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=140fbd7fcff97527e0683e8736756ac602e7bc1b)",
+ "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009)",
  "r2d2-bridge",
  "r2d2-core",
  "r2d2-fabric",
@@ -2940,7 +2940,7 @@ version = "0.1.0"
 dependencies = [
  "amf-contracts",
  "mini-horizon-canonical-runtime",
- "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=140fbd7fcff97527e0683e8736756ac602e7bc1b)",
+ "mini-horizon-v2 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=af7842368fb62d47cfbfa83829db6373bf803009)",
  "r2d2-bridge",
  "r2d2-core",
  "serde",

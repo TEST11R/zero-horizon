@@ -37,6 +37,114 @@ pub struct PlatformTerminalGateway {
 struct ExternalPlatformLogin {
     custody: Arc<mini_horizon_canonical_runtime::auth_login::LoginCustody>,
     config: mini_horizon_canonical_runtime::auth_login::LoginConfig,
+    effect: Option<Arc<ExternalEffectPolicy>>,
+}
+
+#[cfg(feature = "external-auth")]
+struct ExternalEffectPolicy {
+    custody: Arc<mini_horizon_canonical_runtime::auth_login::LoginCustody>,
+    active: Mutex<Option<([u8; 32], LiveIngress)>>,
+}
+#[cfg(feature = "external-auth")]
+struct ExternalEffectGuard<'a>(&'a ExternalEffectPolicy);
+#[cfg(feature = "external-auth")]
+impl Drop for ExternalEffectGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active.lock() {
+            *active = None;
+        }
+    }
+}
+#[cfg(feature = "external-auth")]
+impl ExternalEffectPolicy {
+    fn install(&self, pin: [u8; 32], live: LiveIngress) -> Option<ExternalEffectGuard<'_>> {
+        if pin == [0; 32] || !live() {
+            return None;
+        }
+        let mut active = self.active.lock().ok()?;
+        if active.is_some() {
+            return None;
+        }
+        *active = Some((pin, live));
+        Some(ExternalEffectGuard(self))
+    }
+
+    fn release(
+        &self,
+        req: &GatewayRequest,
+        pin: &OwnedCataloguePin,
+        live: LiveIngress,
+    ) -> Option<()> {
+        use mini_horizon_canonical_runtime::auth_session::CurrentAuthSessions;
+        use mini_horizon_v2::amf_adapter::{
+            AmfCataloguePin, AmfEffect, AmfEffectBoundary, CanonicalInvocationScope,
+        };
+        let _guard = self.install(req.session_pin, live)?;
+        let call: crate::Request = serde_json::from_value(req.params.clone()).ok()?;
+        if call.service != "ai.local-inference"
+            || call.operation != "ai.infer"
+            || call.digest != pin.digest
+            || call.revision != pin.policy_revision
+            || call.expires > req.expires
+            || call.expires > pin.expires_at_unix
+        {
+            return None;
+        }
+        let identity = self.custody.current(&req.session_pin)?;
+        let p = identity.bound_principal();
+        let scope = CanonicalInvocationScope {
+            tenant: p.tenant.clone(),
+            caller: p.caller().ok()?,
+            service: call.service,
+            operation: call.operation,
+            argument_digest: amf_contracts::sha256_digest(&call.payload),
+            expires_at_unix: call.expires,
+            nonce: call.nonce,
+            policy_revision: call.revision,
+        };
+        let catalogue = AmfCataloguePin {
+            tenant: pin.tenant.clone(),
+            app_router: pin.app_router.clone(),
+            generation: pin.generation,
+            policy_revision: pin.policy_revision,
+            digest: pin.digest.clone(),
+            expires_at_unix: pin.expires_at_unix,
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        self.authorize_effect(&catalogue, &scope, AmfEffect::Write, now)
+            .ok()
+    }
+}
+#[cfg(feature = "external-auth")]
+impl mini_horizon_v2::amf_adapter::AmfEffectBoundary for ExternalEffectPolicy {
+    fn authorize_effect(
+        &self,
+        pin: &mini_horizon_v2::amf_adapter::AmfCataloguePin,
+        scope: &mini_horizon_v2::amf_adapter::CanonicalInvocationScope,
+        effect: mini_horizon_v2::amf_adapter::AmfEffect,
+        now: u64,
+    ) -> Result<(), mini_horizon_v2::amf_adapter::AmfEffectDenial> {
+        use mini_horizon_v2::amf_adapter::AmfEffectDenial;
+        let (session, live) = self
+            .active
+            .lock()
+            .map_err(|_| AmfEffectDenial::Unavailable)?
+            .clone()
+            .ok_or(AmfEffectDenial::Denied)?;
+        if !live() {
+            return Err(AmfEffectDenial::Stale);
+        }
+        self.custody
+            .authorize_external_destination(&session, pin, scope, effect, now)
+            .ok_or(AmfEffectDenial::Denied)?;
+        if !live() {
+            return Err(AmfEffectDenial::Stale);
+        }
+        Ok(())
+    }
 }
 
 struct IngressIdentity {
@@ -89,6 +197,12 @@ impl Identity for IngressIdentity {
 }
 
 /// Trusted local model binding and its exact signed connector metadata.
+#[cfg(feature = "external-auth")]
+pub struct ExternalLocalCpuBinding<'a> {
+    pub model: crate::local::LocalCpu,
+    pub manifest: &'a mini_horizon_v2::amf_adapter::connector::ConnectorManifest,
+}
+
 pub struct LocalCpuBinding<'a> {
     pub host: crate::local::Host,
     pub manifest: &'a mini_horizon_v2::amf_adapter::connector::ConnectorManifest,
@@ -146,7 +260,76 @@ impl PlatformTerminalGateway {
             None,
             observer,
         )?;
-        gateway.external_login = Some(ExternalPlatformLogin { custody, config });
+        gateway.external_login = Some(ExternalPlatformLogin {
+            custody,
+            config,
+            effect: None,
+        });
+        Ok(gateway)
+    }
+
+    /// Explicit trusted, pinned CPU provider on the same platform-owned
+    /// node. The independent destination grant is external canonical Auth;
+    /// no ownership or capability is provisioned by this constructor.
+    #[cfg(feature = "external-auth")]
+    pub fn with_external_local_cpu(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        config: mini_horizon_canonical_runtime::auth_login::LoginConfig,
+        trust_anchor_der: &[u8],
+        owner_public_key: [u8; 32],
+        binding: ExternalLocalCpuBinding<'_>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        if config.tenant != tenant.as_str() || config.router != router {
+            return Err(CanonicalRuntimeError::InvalidIdentifier);
+        }
+        let custody = mini_horizon_canonical_runtime::auth_login::LoginCustody::new_external(
+            config.clone(),
+            trust_anchor_der,
+        )
+        .ok_or(CanonicalRuntimeError::InvalidSnapshot)?;
+        let identity: Arc<dyn Identity> = Arc::new(
+            custody
+                .external_identity()
+                .ok_or(CanonicalRuntimeError::InvalidSnapshot)?,
+        );
+        let effect = Arc::new(ExternalEffectPolicy {
+            custody: custody.clone(),
+            active: Mutex::new(None),
+        });
+        let manifest = binding.manifest;
+        let host = crate::local::Host {
+            model: binding.model,
+            runtime: zero_workload::WorkloadRuntime::host_os(manifest.policy_revision),
+            binding: zero_workload::WorkloadBinding {
+                tenant: tenant.as_str().into(),
+                app: "arcum.terminal.v4".into(),
+                publisher: "arcum.official".into(),
+                manifest_id: crate::local::LocalCpu::metadata_digest(),
+                manifest_version: "1".into(),
+                provider: "ai.local-llm".into(),
+                capability: "ai.local-inference".into(),
+                policy_generation: manifest.policy_revision,
+                task_attempt: 1,
+            },
+            policy: effect.clone(),
+        };
+        let trust = port.publisher_trust(owner_public_key)?;
+        let mut gateway = Self::with_local_cpu(
+            port,
+            tenant,
+            router,
+            identity,
+            trust,
+            LocalCpuBinding { host, manifest },
+            None,
+        )?;
+        gateway.external_login = Some(ExternalPlatformLogin {
+            custody,
+            config,
+            effect: Some(effect),
+        });
         Ok(gateway)
     }
 
@@ -503,6 +686,25 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
             return None;
         }
         let _serial = self.serial.lock().ok()?;
+        #[cfg(feature = "external-auth")]
+        if self
+            .external_login
+            .as_ref()
+            .is_some_and(|l| l.effect.is_some())
+            && req.method == "amf/call"
+            && (req
+                .params
+                .get("service")
+                .and_then(serde_json::Value::as_str)
+                == Some("ai.local-inference")
+                || req
+                    .params
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("ai.infer"))
+        {
+            return None; // use only platform-owned inference receipt flow
+        }
         // Node verifies the current principal, exact signed catalogue and
         // canonical Guard + destination authority. Terminal's app admission
         // never replaces the independent session or per-operation proof.
@@ -528,6 +730,11 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
         let _serial = self.serial.lock().ok()?;
         let guarded = self.owned_identity.as_ref()?;
         let _guard = guarded.install(live.clone())?;
+        #[cfg(feature = "external-auth")]
+        let _effect = match self.external_login.as_ref().and_then(|l| l.effect.as_ref()) {
+            Some(policy) => Some(policy.install(req.session_pin, live.clone())?),
+            None => None,
+        };
         let v = (self.hook)(
             &req.session_pin,
             &req.ship,
@@ -566,7 +773,7 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
         let Some(_guard) = guarded.install(live.clone()) else {
             return false;
         };
-        (self.hook)(
+        let current = (self.hook)(
             &req.session_pin,
             &req.ship,
             &req.pilot,
@@ -575,7 +782,18 @@ impl PlatformAmfGateway for PlatformTerminalGateway {
             serde_json::json!({"call":req.params,"pin":pin}),
         )
         .is_some()
-            && live()
+            && live();
+        if !current {
+            return false;
+        }
+        #[cfg(feature = "external-auth")]
+        if let Some(policy) = self.external_login.as_ref().and_then(|l| l.effect.as_ref()) {
+            // Current identity/catalogue/publisher is necessary but not
+            // sufficient: the independent destination grant must also
+            // still be authorized at the actual output disclosure.
+            return policy.release(req, pin, live.clone()).is_some() && live();
+        }
+        true
     }
 }
 

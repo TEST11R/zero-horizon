@@ -31,6 +31,8 @@ struct TlsFixture {
     challenge: Arc<Mutex<Option<(String, String)>>>,
     stop: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
+    effect: Arc<Mutex<Option<(String, bool)>>>,
+    effect_calls: Arc<AtomicUsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for TlsFixture {
@@ -65,6 +67,10 @@ fn fixture() -> TlsFixture {
     let stopping = stop.clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
+    let effect: Arc<Mutex<Option<(String, bool)>>> = Arc::new(Mutex::new(None));
+    let effect_policy = effect.clone();
+    let effect_calls = Arc::new(AtomicUsize::new(0));
+    let counted_effect = effect_calls.clone();
     let thread = std::thread::spawn(move || {
         let signer = SigningKey::from_bytes(&[97; 32]);
         let config = Arc::new(config);
@@ -164,12 +170,25 @@ fn fixture() -> TlsFixture {
                 }
                 "POST /v1/authorize/current-membership HTTP/1.1" => {
                     assert!(issued && bearer && resource);
-                    assert_eq!(
-                        req,
-                        json!({"tenant":TENANT,"subject":"prn-external-fixture","audience":AUD,"action":"terminal.session.resolve","resource":current().caller().unwrap()})
-                    );
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    json!({"decision":{"id":"current","effect":if revoked{"deny"}else{"allow"},"reason":"fixture","policy_version":"p1","action":"terminal.session.resolve","resource":current().caller().unwrap(),"tenant":TENANT,"obligations":[],"cache_ms":0},"expires_at_unix":now()+120})
+                    assert_eq!(req["tenant"], TENANT);
+                    assert_eq!(req["subject"], "prn-external-fixture");
+                    assert_eq!(req["audience"], AUD);
+                    let action = req["action"].as_str().unwrap();
+                    let res = req["resource"].as_str().unwrap();
+                    let allowed = if action == "terminal.session.resolve" {
+                        assert_eq!(res, current().caller().unwrap());
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        !revoked
+                    } else {
+                        assert_eq!(action, "amf.destination.write");
+                        counted_effect.fetch_add(1, Ordering::SeqCst);
+                        let policy = effect_policy.lock().unwrap();
+                        !revoked
+                            && policy
+                                .as_ref()
+                                .is_some_and(|(expected, allow)| expected == res && *allow)
+                    };
+                    json!({"decision":{"id":"current","effect":if allowed{"allow"}else{"deny"},"reason":"fixture","policy_version":"p1","action":action,"resource":res,"tenant":TENANT,"obligations":[],"cache_ms":0},"expires_at_unix":now()+120})
                 }
                 "POST /v1/oauth/logout HTTP/1.1" => {
                     assert!(issued && !revoked && bearer && resource);
@@ -195,6 +214,8 @@ fn fixture() -> TlsFixture {
         challenge,
         stop,
         calls,
+        effect,
+        effect_calls,
         thread: Some(thread),
     }
 }
@@ -222,11 +243,18 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     let config = trusted.join("config.json");
     let anchor = trusted.join("auth.der");
     private(&anchor, &fixture.anchor);
-    let provisioning = json!({
+    let cpu_mode = std::env::var("AMF_PLATFORM_EXTERNAL_CPU").ok().as_deref() == Some("1");
+    let mut provisioning = json!({
         "tenant":TENANT,"router":ROUTER,"policy_revision":7,"table":"amf-platform-lab",
         "connection_file":connection.canonicalize().unwrap(),"publisher_owner_public_key":hex::encode(owner_key),
         "auth":{"issuer":fixture.issuer,"client_id":CLIENT,"redirect":CALLBACK,"audience":AUD,"trust_anchor_der_file":anchor}
     });
+    if cpu_mode {
+        provisioning["local_cpu"] = json!({
+            "binary":PathBuf::from(std::env::var("LLM_LAB_BIN").unwrap()).canonicalize().unwrap(),
+            "model":PathBuf::from(std::env::var("LLM_LAB_MODEL").unwrap()).canonicalize().unwrap()
+        });
+    }
     private(&config, &serde_json::to_vec(&provisioning).unwrap());
     let data = root.join("external-platform");
     let mut runtime =
@@ -429,6 +457,9 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         .is_ok()
     );
     assert!(gateway_call(&socket, &[25; 32], "amf/status", json!({}), now() + 30).is_err());
+    if cpu_mode {
+        external_cpu(&socket, &data, connection, &session, &fixture);
+    }
     let logout = owner(
         &socket,
         "local_amf_login_logout",
@@ -437,6 +468,196 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     assert!(logout.ok, "canonical logout failed");
     assert!(gateway_call(&socket, &session.pin, "amf/status", json!({}), now() + 30).is_err());
     println!(
-        "EXTERNAL-CANONICAL-STARTUP-IPC-PASS signed catalogue, hybrid TLS, owner login and logout; catalogue-only, no effect authority"
+        "EXTERNAL-CANONICAL-STARTUP-IPC-PASS signed catalogue, hybrid TLS, owner login and logout"
     );
+}
+
+fn external_cpu(
+    socket: &Path,
+    data: &Path,
+    connection: &Path,
+    session: &platform_amf::OwnerLoginSession,
+    fixture: &TlsFixture,
+) {
+    use mini_horizon_canonical_runtime::external_destination::destination_policy_resource;
+    use mini_horizon_v2::amf_adapter::{AmfCataloguePin, AmfEffect, CanonicalInvocationScope};
+    use zh_platform::durable::{DurableStore, FileDurableStore};
+    let status = gateway_call(
+        socket,
+        &session.pin,
+        "amf/status",
+        json!({}),
+        session.expires.min(now() + 60),
+    )
+    .unwrap();
+    let control = owner(socket, "local_amf_status", json!({}));
+    let control: Value = serde_json::from_str(&control.body).unwrap();
+    assert_eq!(control["local-llm"]["effective"], true);
+    assert_eq!(control["r2d2"]["bound"], false);
+    let revision = status["revision"].as_u64().unwrap();
+    let expires = status["expires"]
+        .as_u64()
+        .unwrap()
+        .min(session.expires)
+        .min(now() + 45)
+        - 1;
+    let pin = AmfCataloguePin {
+        tenant: TENANT.into(),
+        app_router: ROUTER.into(),
+        generation: revision,
+        policy_revision: revision,
+        digest: status["digest"].as_str().unwrap().into(),
+        expires_at_unix: status["expires"].as_u64().unwrap(),
+    };
+    let payload = json!({"prompt":"Once upon a time","max_tokens":8})
+        .to_string()
+        .into_bytes();
+    let store: Arc<dyn KvStore> =
+        Arc::new(SsdbKvStore::open_table(connection, "amf-platform-lab").unwrap());
+    let guard = LaboratoryGuard::from_store(store);
+    let request = |nonce: [u8; 16]| {
+        let scope = CanonicalInvocationScope {
+            tenant: TENANT.into(),
+            caller: current().caller().unwrap(),
+            service: "ai.local-inference".into(),
+            operation: "ai.infer".into(),
+            argument_digest: amf_contracts::sha256_digest(&payload),
+            expires_at_unix: expires,
+            nonce,
+            policy_revision: revision,
+        };
+        let policy = destination_policy_resource(&pin, &scope, AmfEffect::Write).unwrap();
+        guard
+            .insert(&mh_amf::grant_for(InvocationScope {
+                tenant: id(TENANT),
+                caller: id(&scope.caller),
+                service: id(&scope.service),
+                operation: Identifier::parse_operation(&scope.operation).unwrap(),
+                argument_digest: scope.argument_digest.clone(),
+                expires_at_unix: expires,
+                nonce,
+                policy_revision: revision,
+            }))
+            .unwrap();
+        (
+            json!({"service":scope.service,"operation":scope.operation,"payload":payload,"revision":revision,
+            "digest":pin.digest,"nonce":nonce,"expires":expires}),
+            policy.resource,
+        )
+    };
+    let mode = std::env::var("AMF_PLATFORM_EXTERNAL_CPU_CASE").unwrap_or_else(|_| "allowed".into());
+    assert!(matches!(mode.as_str(), "allowed" | "denied" | "revoked"));
+    let (attempt, resource) = request([85; 16]);
+    *fixture.effect.lock().unwrap() = Some((resource.clone(), mode != "denied"));
+    let poll = |req: Value| {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        loop {
+            assert!(Instant::now() < deadline, "owned CPU result deadline");
+            match gateway_call(
+                socket,
+                &session.pin,
+                "amf/result",
+                req.clone(),
+                session.expires,
+            ) {
+                Ok(v) if v["state"] == "pending" => std::thread::sleep(Duration::from_millis(100)),
+                other => break other,
+            }
+        }
+    };
+    assert_eq!(
+        gateway_call(
+            socket,
+            &session.pin,
+            "amf/submit",
+            attempt.clone(),
+            session.expires
+        )
+        .unwrap()["state"],
+        "pending"
+    );
+    match mode.as_str() {
+        "denied" => {
+            let result = poll(attempt).unwrap();
+            assert_eq!(result["state"], "outcome_withheld");
+            assert!(result.get("result").is_none());
+            assert!(fixture.effect_calls.load(Ordering::SeqCst) > 0);
+            println!("EXTERNAL-LOCAL-CPU-DENIED-PASS independent destination policy denied");
+        }
+        "allowed" => {
+            let result = poll(attempt.clone()).unwrap();
+            assert_eq!(result["state"], "complete");
+            let bytes: Vec<u8> =
+                serde_json::from_value(result["result"]["payload"].clone()).unwrap();
+            let output: zero_horizon_amf_upstream::InferResult =
+                serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output.tokens, 8);
+            assert!(
+                output
+                    .workload_receipt
+                    .as_ref()
+                    .is_some_and(|r| r.verify_host_managed())
+            );
+            assert!(
+                gateway_call(socket, &session.pin, "amf/submit", attempt, session.expires).is_err()
+            );
+            println!(
+                "EXTERNAL-LOCAL-CPU-ALLOW-PASS actual pinned model tokens={} bytes={} receipt",
+                output.tokens,
+                output.text.len()
+            );
+        }
+        "revoked" => {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "actual CPU completion digest deadline"
+                );
+                // The store keeps an in-memory snapshot; reopen to observe the
+                // other process's committed result, without writing anything.
+                if let Ok(Some(snapshot)) = FileDurableStore::open(data.join("durable"))
+                    .and_then(|store| store.get("runtime.snapshot"))
+                {
+                    let state: Value = serde_json::from_slice(&snapshot.payload).unwrap();
+                    if let Some(records) = state["owned_amf"].as_array() {
+                        assert!(
+                            !records.iter().any(|r| r["state"] == "OutcomeWithheld"),
+                            "CPU outcome withheld before requested revocation"
+                        );
+                        if records
+                            .iter()
+                            .any(|r| r["state"].get("ResultDigest").is_some())
+                        {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            *fixture.effect.lock().unwrap() = Some((resource, false));
+            match poll(attempt) {
+                Err(terminal_zhip::GatewayFailure::Denied) => {}
+                Ok(value) => {
+                    assert_ne!(value["state"], "complete");
+                    assert!(value.get("result").is_none());
+                }
+                Err(error) => panic!("unexpected result refusal: {error:?}"),
+            }
+            assert!(
+                gateway_call(
+                    socket,
+                    &session.pin,
+                    "amf/status",
+                    json!({}),
+                    session.expires.min(now() + 10)
+                )
+                .is_ok()
+            );
+            println!(
+                "EXTERNAL-LOCAL-CPU-REVOKE-PASS actual digest persisted; independent destination revoked before disclosure; membership still current"
+            );
+        }
+        _ => unreachable!(),
+    }
 }
