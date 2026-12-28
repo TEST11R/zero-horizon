@@ -246,3 +246,6 @@ fn valid_frame_without_eof_stays_unresolved() {
     worker.join().unwrap();
     assert!(l.used && !l.committed);
 }
+
+#[cfg(target_os = "linux")]
+mod platform;
