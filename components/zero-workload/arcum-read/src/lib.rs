@@ -49,6 +49,9 @@ pub struct Snapshot {
 /// storage or missing current authority. Never infer closure from EOF.
 pub trait Custody {
     /// Resolve the current exact job, enrollment, grant and generation.
+    /// Also read back the exact completed attempt before disclosure: a
+    /// committed outcome does not make its grant reusable or override
+    /// revocation. Return None on any unavailable or stale authority.
     fn current(&self, request: &SignedDispatch) -> Option<Snapshot>;
     /// Atomically compare the live snapshot and exact claimed request/revision,
     /// consume the lease nonce once durably, and bind the independent observer.
@@ -190,17 +193,7 @@ fn exchange_checked(
     if !custody.consume_once(request, &initial) {
         return Err(Failure::Uncertain);
     }
-    let live = || -> Option<Snapshot> {
-        let s = custody.current(request)?;
-        if s.peer != initial.peer
-            || s.dispatch_key != initial.dispatch_key
-            || s.authority.issuer_public_key != initial.authority.issuer_public_key
-        {
-            return None;
-        }
-        Some(s)
-    };
-    let before = live().ok_or(Failure::Uncertain)?;
+    let before = current_same(custody, request, &initial).ok_or(Failure::Uncertain)?;
     checked(request, &before, &io, expected_digest).ok_or(Failure::Uncertain)?;
     io.write_all(&frame).map_err(|_| Failure::Uncertain)?;
     io.stream
@@ -210,7 +203,7 @@ fn exchange_checked(
     if !matches!(io.read(&mut [0]), Ok(0)) {
         return Err(Failure::Uncertain);
     }
-    let after = live().ok_or(Failure::Uncertain)?;
+    let after = current_same(custody, request, &initial).ok_or(Failure::Uncertain)?;
     checked(request, &after, &io, expected_digest).ok_or(Failure::Uncertain)?;
     reply
         .verify(
@@ -219,14 +212,33 @@ fn exchange_checked(
             now().ok_or(Failure::Uncertain)?,
         )
         .map_err(|_| Failure::Uncertain)?;
-    if io.remaining().is_err()
-        || !custody.commit_closed(request, &after, &reply)
-        || io.remaining().is_err()
-        || now().is_none_or(|n| n >= request.dispatch.lease.expires_at)
-    {
+    if io.remaining().is_err() || !custody.commit_closed(request, &after, &reply) {
+        return Err(Failure::Uncertain);
+    }
+    // A durable closure is not a release grant. Exact current authorization
+    // can change during the commit even when socket provenance is unchanged.
+    // Revalidate once at disclosure, never retry the consumed operation.
+    let disclosure = current_same(custody, request, &initial).ok_or(Failure::Uncertain)?;
+    checked(request, &disclosure, &io, expected_digest).ok_or(Failure::Uncertain)?;
+    if io.remaining().is_err() || now().is_none_or(|n| n >= request.dispatch.lease.expires_at) {
         return Err(Failure::Uncertain);
     }
     Ok(reply)
+}
+
+fn current_same(
+    custody: &impl Custody,
+    request: &SignedDispatch,
+    initial: &Snapshot,
+) -> Option<Snapshot> {
+    let current = custody.current(request)?;
+    if current.peer != initial.peer
+        || current.dispatch_key != initial.dispatch_key
+        || current.authority.issuer_public_key != initial.authority.issuer_public_key
+    {
+        return None;
+    }
+    Some(current)
 }
 
 #[cfg(test)]

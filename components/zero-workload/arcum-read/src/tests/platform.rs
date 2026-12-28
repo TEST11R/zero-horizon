@@ -225,3 +225,21 @@ fn no_disclosure_on_missing_closure_or_lost_readback() {
         assert_eq!(h.lab.committed, withdraw);
     }
 }
+
+#[test]
+fn current_grant_lost_after_commit_even_when_provenance_unchanged() {
+    let (mut host, request, remote) = provision();
+    host.lab.revoke_at_commit = true;
+    let original = host.pin.clone();
+    let worker = std::thread::spawn(move || respond(remote, ""));
+    let result = read(&mut host, &request, BUDGET);
+    worker.join().unwrap();
+    assert!(host.lab.used && host.lab.committed);
+    assert!(host.pin == original);
+    assert!(matches!(result, Err(Failure::Uncertain)));
+    assert!(host.socket.is_none(), "one-shot stream consumed");
+    assert!(matches!(
+        read(&mut host, &request, BUDGET),
+        Err(Failure::Denied)
+    ));
+}

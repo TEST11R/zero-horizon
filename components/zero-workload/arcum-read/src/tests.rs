@@ -12,6 +12,7 @@ struct Lab {
     closed: bool,
     committed: bool,
     revoke: bool,
+    revoke_at_commit: bool,
 }
 impl Custody for Lab {
     fn current(&self, _: &SignedDispatch) -> Option<Snapshot> {
@@ -34,6 +35,9 @@ impl Custody for Lab {
     }
     fn commit_closed(&mut self, _: &SignedDispatch, _: &Snapshot, _: &SignedReply) -> bool {
         self.committed = self.closed;
+        if self.committed && self.revoke_at_commit {
+            self.snapshot.authority.active = false;
+        }
         self.committed
     }
 }
@@ -117,6 +121,7 @@ fn fixture() -> (Lab, SignedDispatch) {
             closed: true,
             committed: false,
             revoke: false,
+            revoke_at_commit: false,
         },
         SignedDispatch {
             dispatch,
@@ -249,3 +254,15 @@ fn valid_frame_without_eof_stays_unresolved() {
 
 #[cfg(target_os = "linux")]
 mod platform;
+
+#[test]
+fn current_grant_lost_after_durable_commit_withholds_result() {
+    let (mut lab, request) = fixture();
+    lab.revoke_at_commit = true;
+    let (channel, remote) = pair(&lab);
+    let worker = std::thread::spawn(move || respond(remote, ""));
+    let result = exchange(&mut lab, Some(channel), &request);
+    worker.join().unwrap();
+    assert!(lab.used && lab.committed);
+    assert!(matches!(result, Err(Failure::Uncertain)));
+}
