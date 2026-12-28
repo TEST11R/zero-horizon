@@ -327,6 +327,25 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     }
     #[cfg(not(feature = "r2d2-provider"))]
     assert!(!metric_mode);
+    let explicit_modes = std::env::var("AMF_PLATFORM_EXPLICIT_MODES").ok().as_deref() == Some("1");
+    if explicit_modes {
+        provisioning["provider_modes"] = json!({
+            "local_llm": if cpu_mode {json!({"mode":"local_zero_workload","context_tokens":512,"threads":1})} else {json!({"mode":"disabled"})},
+            "r2d2": if metric_mode {json!({"mode":"embedded"})} else {json!({"mode":"disabled"})}
+        });
+        // Disabled means not bound at startup; invalid dormant artifact
+        // paths must not be opened or silently used.
+        if !cpu_mode {
+            provisioning["local_cpu"] =
+                json!({"binary":"/nonexistent/lab-model-bin","model":"/nonexistent/lab-model"});
+        }
+        if !metric_mode {
+            provisioning["r2d2"] = json!({
+                "connection_file":"/nonexistent/lab-r2d2.connection","table":"r2d2-governance",
+                "governance_key_file":"/nonexistent/lab-r2d2.key","grant_id":"missing","ship":"ship-a","pilot":"pilot-a"
+            });
+        }
+    }
     private(&config, &serde_json::to_vec(&provisioning).unwrap());
     let data = root.join("external-platform");
     let mut runtime =
@@ -438,6 +457,13 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         }
         assert!(child.0.try_wait().unwrap().is_none() && Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(25));
+    }
+    if explicit_modes {
+        let control = owner(&socket, "local_amf_status", json!({}));
+        let status: Value = serde_json::from_str(&control.body).unwrap();
+        assert_eq!(status["local-llm"]["bound"], cpu_mode);
+        assert_eq!(status["r2d2"]["bound"], metric_mode);
+        println!("EXPLICIT-OWNER-MODES-PASS actual bound CPU={cpu_mode} R2D2={metric_mode}");
     }
     let browser = [42u8; 32];
     let start = owner(
@@ -880,6 +906,62 @@ fn external_metric(
         .lock()
         .unwrap()
         .insert(resource, mode != "denied");
+    if mode == "allowed"
+        && let Some(binary) = std::env::var_os("AMF_PLATFORM_REAL_TERMINAL_TEST_BIN")
+    {
+        let binary = PathBuf::from(binary).canonicalize().unwrap();
+        assert!(binary.is_file());
+        let raw = fs::read(&binary).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            std::env::var("AMF_PLATFORM_REAL_TERMINAL_TEST_SHA").unwrap()
+        );
+        let root = data.parent().unwrap();
+        let input = root.join("trusted-startup/terminal-client-request.json");
+        private(
+            &input,
+            &serde_json::to_vec(
+                &json!({"pin":session.pin,"expires":session.expires,"request":attempt}),
+            )
+            .unwrap(),
+        );
+        assert!(
+            Command::new(binary)
+                .args([
+                    "host_run::platform_amf_outcome_tests::actual_zero_horizon_owned_metric_client",
+                    "--ignored",
+                    "--exact",
+                    "--nocapture"
+                ])
+                .env("ZH_AMF_CLIENT_FIXTURE_ROOT", root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let result: Value = serde_json::from_slice(
+            &fs::read(root.join("trusted-startup/terminal-client-result.json")).unwrap(),
+        )
+        .unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
+        let answer = zero_horizon_r2d2_metric::check_answer(
+            &payload,
+            &bytes,
+            &scope.caller,
+            scope.nonce,
+            expires,
+            &pin,
+        )
+        .unwrap();
+        assert_eq!(answer.mean, 4);
+        assert_eq!(native.current().unwrap().version, 3);
+        assert!(
+            gateway_call(socket, &session.pin, "amf/submit", attempt, session.expires).is_err()
+        );
+        println!(
+            "ACTUAL-TERMINAL-TO-ZERO-DURABLE-R2D2-PASS real host factory, real native mean4 and replay refusal"
+        );
+        return;
+    }
     assert_eq!(
         gateway_call(
             socket,

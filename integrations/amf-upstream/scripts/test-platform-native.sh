@@ -75,6 +75,26 @@ case "${AMF_PLATFORM_TEST_PROFILE:-debug}" in
     release) set -- --release ;;
     *) echo "invalid test profile" >&2; exit 2 ;;
 esac
+if [ "${AMF_PLATFORM_REAL_TERMINAL_CLIENT:-0}" = 1 ]; then
+    [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] || exit 2
+    (cd "$root/../../apps/arcum-terminal-v4" &&
+     timeout 180 cargo test --release --offline --locked -p arcum-zh-host --bin arcum-zh-host --no-run --message-format=json) > "$dir/terminal-test.json"
+    terminal_test=$(python3 - "$dir/terminal-test.json" <<'PYCODE'
+import json,sys
+paths=[]
+for line in open(sys.argv[1]):
+ try: v=json.loads(line)
+ except ValueError: continue
+ if v.get("reason")=="compiler-artifact" and v.get("target",{}).get("name")=="arcum-zh-host" and v.get("profile",{}).get("test") and v.get("executable"):
+  paths.append(v["executable"])
+assert len(paths)==1
+print(paths[0])
+PYCODE
+    )
+    export AMF_PLATFORM_REAL_TERMINAL_TEST_BIN="$terminal_test"
+    AMF_PLATFORM_REAL_TERMINAL_TEST_SHA=$(sha256sum < "$terminal_test" | cut -d ' ' -f 1)
+    export AMF_PLATFORM_REAL_TERMINAL_TEST_SHA
+fi
 timeout 180 cargo test "$@" --locked --offline --features "$features" --test platform_gateway --no-run
 timeout 30 "$cli" init "$db" >/dev/null
 # Explicit bounded budget solely for three-family synthetic integration.

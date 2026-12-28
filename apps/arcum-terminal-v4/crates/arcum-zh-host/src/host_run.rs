@@ -512,6 +512,62 @@ mod platform_amf_outcome_tests {
     }
 
     #[test]
+    #[ignore = "requires the disposable real integrated platform fixture"]
+    fn actual_zero_horizon_owned_metric_client() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let root = PathBuf::from(std::env::var_os("ZH_AMF_CLIENT_FIXTURE_ROOT").unwrap())
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("fixture-marker")).unwrap(),
+            "AMF_PLATFORM_NATIVE_V1\n"
+        );
+        let input = root.join("trusted-startup/terminal-client-request.json");
+        let meta = fs::symlink_metadata(&input).unwrap();
+        assert!(meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o777 == 0o600);
+        let raw = fs::read(&input).unwrap();
+        assert!(raw.len() <= 32 * 1024);
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let pin: [u8; 32] = serde_json::from_value(v["pin"].clone()).unwrap();
+        let expires = v["expires"].as_u64().unwrap();
+        let request = v["request"].clone();
+        assert_eq!(request["service"], "ai.distributed-intelligence");
+        assert_eq!(request["operation"], "metric.calc");
+        let socket = root.join("external-platform.sock");
+        assert!(
+            fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        let factory = platform_amf_client_for(
+            socket,
+            [61; 32],
+            "tenant-a".into(),
+            "arcum.terminal.v4".into(),
+            "arcum.official".into(),
+        );
+        let upstream = factory(Arc::new(move |seen: &[u8; 32]| {
+            (*seen == pin).then(|| ("ship-a".into(), "pilot-a".into(), expires))
+        }));
+        let result = upstream(&pin, "ship-a", "pilot-a", expires, "amf/call", request)
+            .expect("actual Terminal host refused metric");
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let output = root.join("trusted-startup/terminal-client-result.json");
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(output)
+            .unwrap();
+        out.write_all(&serde_json::to_vec(&result).unwrap())
+            .unwrap();
+        out.sync_all().unwrap();
+        println!("REAL-TERMINAL-OWNED-METRIC-CLIENT-PASS");
+    }
+
+    #[test]
     fn ordinary_factory_preserves_refusal_timeout_and_post_effect_session_loss() {
         for scenario in 0..3 {
             let root = std::env::temp_dir().join(format!(
