@@ -1,0 +1,15 @@
+[package]
+name = "zero-workload-arcum-read"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace]
+
+[dependencies]
+arcum-domain = { path = "../../../apps/arcum-terminal-v4/crates/arcum-domain" }
+
+[dev-dependencies]
+ed25519-dalek = "2"
+uuid = { version = "1", features = ["v4"] }
