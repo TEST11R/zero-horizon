@@ -13,3 +13,7 @@ This consolidation retains Zero parent 287ef61c72551ca18d32417761143adf2bb680ef 
 - job_0125a081feaa: consolidated AMF external-auth with and without R2D2 and host-only strict Clippy all-target checks passed. The host-only check explicitly uses --no-deps to avoid unrelated pre-existing private dependency lint failures, not blanket workspace qualification.
 
 No live panel or service was changed. No remote effects, production witness, independent hardware anti-rollback, production Auth, browser or Zero OS qualification are asserted. ANP_READY remains false pending canonical production gates. The real client IPC proof is not a browser acceptance test.
+
+## Canonical owner-controlled peer exchange (additional integration)
+
+ERA job_1d116ab0daa3: exact Codex 9fb01e82b4a78619a102869ed6e2cd087bb5692d merged on 211dc9c8a5eadf47850a930ce12a4a43c2e0340e. Rust 1.89, locked Serde 1.0.230, V2 0b0654c. Four optimized integration tests passed, including the actual loopback paired-node and distinct master control exchanges, durable owner profile/witness custody, duplicate rejection, live revocation, witness outage and fresh-process replay refusal; strict all-target Clippy passed. Owner paired receivers require explicit paired-control enable and cannot become a master. This is lab-only canonical QUIC control, not permission to dispatch application effects or a production independent witness. ANP_READY remains false.
