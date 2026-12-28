@@ -97,6 +97,36 @@ impl PlatformTerminalGateway {
         })
     }
 
+    /// Optional application-independent governed R2D2 metric destination
+    /// on the existing platform-owned canonical Node. No new listener or
+    /// provider authority is minted here; binding requires independent
+    /// governance, exact current manifest/catalogue and live session.
+    #[cfg(feature = "r2d2-provider")]
+    pub fn with_r2d2_metric(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        owner_public_key: [u8; 32],
+        binding: zero_horizon_r2d2_metric::SignedMetricBinding,
+        observer: Option<DenialObserver>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        if binding.owner.tenant != tenant.as_str() || binding.owner.router != router {
+            return Err(CanonicalRuntimeError::InvalidSnapshot);
+        }
+        let identity = binding.identity.clone();
+        let destination = zero_horizon_r2d2_metric::MetricDestination::bind_signed(binding)
+            .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
+        Self::with_owner_publisher(
+            port,
+            tenant,
+            router,
+            identity,
+            owner_public_key,
+            Some(destination),
+            observer,
+        )
+    }
+
     /// Own the existing canonical node on the platform side. The custody
     /// constructor requires the same opened canonical SSDB table, not an
     /// arbitrary manifest from the application. No signing/grant is issued.

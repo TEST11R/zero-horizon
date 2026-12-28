@@ -15,8 +15,8 @@ legacy-fixture = []
 r2d2-bridge = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e" }
 r2d2-core = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e" }
 amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
-mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "32756a52aed07bde6b08dc2025d14c59abe8c5f4" }
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "32756a52aed07bde6b08dc2025d14c59abe8c5f4" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "deb342f5531a269711529ed3594038c4044bc3e1" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "deb342f5531a269711529ed3594038c4044bc3e1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -26,6 +26,6 @@ unsafe_code = "forbid"
 [dev-dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false }
 r2d2-fabric = { git = "https://github.com/TEST11R/r2d2", rev = "b4630aa6b6ddad1c3085d6dd483e37d244ba8f8e" }
-mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "32756a52aed07bde6b08dc2025d14c59abe8c5f4" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "deb342f5531a269711529ed3594038c4044bc3e1" }
 amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
 amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }

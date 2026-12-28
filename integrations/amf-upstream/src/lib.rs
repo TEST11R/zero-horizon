@@ -234,11 +234,35 @@ fn bound_upstream_observed(
                     expires: req.expires,
                     nonce: req.nonce,
                 };
+                #[cfg(feature = "r2d2-provider")]
+                let metric = req.service == zero_horizon_r2d2_metric::SERVICE
+                    || req.operation == zero_horizon_r2d2_metric::OPERATION;
+                #[cfg(feature = "r2d2-provider")]
+                if metric
+                    && (req.service != zero_horizon_r2d2_metric::SERVICE
+                        || req.operation != zero_horizon_r2d2_metric::OPERATION)
+                {
+                    return None;
+                }
                 let mut local_started = false;
                 // Typed preflight consumes the dispatch's own just-refreshed
                 // canonical observation, not a separate redundant SSDB read.
                 // The node retains its final Guard/effect identity refresh.
                 let result = node.dispatch_checked(&session, &call, |observed| {
+                    #[cfg(feature = "r2d2-provider")]
+                    if metric
+                        && !observed.services.iter().any(|s| {
+                            s.service_id == zero_horizon_r2d2_metric::SERVICE
+                                && s.provider_id == "ai.r2d2"
+                                && s.operations.iter().any(|op| {
+                                    op.name == zero_horizon_r2d2_metric::OPERATION
+                                        && op.effect
+                                            == mini_horizon_v2::amf_adapter::AmfEffect::Write
+                                })
+                        })
+                    {
+                        return Err(Denial::Destination);
+                    }
                     let inference = if req.operation == "ai.infer" {
                         let input =
                             InferRequest::decode(&req.payload).ok_or(Denial::Destination)?;
@@ -316,6 +340,36 @@ fn bound_upstream_observed(
                     {
                         return None;
                     }
+                }
+                #[cfg(feature = "r2d2-provider")]
+                if metric {
+                    let caller = mini_horizon_canonical_runtime::gateway::Principal {
+                        tenant: used_pin.tenant.clone(),
+                        router: used_pin.app_router.clone(),
+                        ship: ship.into(),
+                        pilot: pilot.into(),
+                        expires,
+                    }
+                    .caller()
+                    .ok()?;
+                    zero_horizon_r2d2_metric::check_answer(
+                        &req.payload,
+                        &result,
+                        &caller,
+                        req.nonce,
+                        req.expires,
+                        &used_pin,
+                    )?;
+                    report(
+                        node.revalidate_effect_result(
+                            &session,
+                            &used_pin,
+                            &req.service,
+                            req.expires,
+                        ),
+                        "r2d2-post-effect",
+                        &observer,
+                    )?;
                 }
                 Some(json!({"payload":result}))
             }

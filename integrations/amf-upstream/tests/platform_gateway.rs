@@ -263,7 +263,36 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     let services = DurableServiceRegistry::from_store(store.clone());
     let catalogue = DurableCatalogue::from_store(store.clone());
     let guard = LaboratoryGuard::from_store(store.clone());
-    let manifests = signed_manifests();
+    let r2d2_mode = match std::env::var("AMF_PLATFORM_R2D2").ok().as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        _ => panic!("invalid R2D2 fixture selector"),
+    };
+    #[allow(unused_mut)]
+    let mut manifests = signed_manifests();
+    #[cfg(not(feature = "r2d2-provider"))]
+    assert!(
+        !r2d2_mode,
+        "R2D2 fixture requires explicit provider feature"
+    );
+    #[cfg(feature = "r2d2-provider")]
+    if r2d2_mode {
+        let mut metric = manifests
+            .iter()
+            .find(|m| m.manifest.family == ConnectorFamily::AiProvider)
+            .unwrap()
+            .clone();
+        metric.manifest.service_id = zero_horizon_r2d2_metric::SERVICE.into();
+        metric.manifest.provider_id = "ai.r2d2".into();
+        metric.manifest.operations =
+            [(zero_horizon_r2d2_metric::OPERATION.into(), AmfEffect::Write)].into();
+        metric.manifest.max_payload_bytes = 1024;
+        metric.manifest.max_result_bytes = 1024;
+        metric.signature = SigningKey::from_bytes(&SIGNING)
+            .sign(&metric.manifest.signing_bytes().unwrap())
+            .to_bytes();
+        manifests = vec![metric];
+    }
     let owner_mode = match std::env::var("AMF_PLATFORM_OWNER_TRUST").ok().as_deref() {
         None | Some("0") => false,
         Some("1") => true,
@@ -361,7 +390,74 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     let observer: zero_horizon_amf_upstream::DenialObserver =
         Arc::new(|phase, denial| eprintln!("canonical phase={phase} denial={denial:?}"));
     let tenant = zh_ids::TenantId::new(TENANT).unwrap();
-    let backend = Arc::new(if owner_mode {
+    assert!(
+        !r2d2_mode || owner_mode,
+        "R2D2 fixture requires independent owner trust"
+    );
+    #[allow(unused_mut)]
+    let mut r2d2_backend: Option<PlatformTerminalGateway> = None;
+    #[cfg(feature = "r2d2-provider")]
+    let mut r2d2_bridge = None;
+    #[cfg(feature = "r2d2-provider")]
+    if r2d2_mode {
+        use mini_horizon_canonical_runtime::gateway::Observation;
+        use zero_horizon_r2d2_metric::SignedMetricBinding;
+        let mut adapter = port.build_adapter(60);
+        let at = now();
+        let catalogue_pin = port
+            .refresh_catalogue(&mut adapter, TENANT, ROUTER, 7, at, 60)
+            .unwrap();
+        let descriptors = adapter.discover(TENANT, ROUTER, at).unwrap();
+        let mut bridge = r2d2_bridge::HBridge::new(b"disposable-platform-r2d2");
+        bridge.register_worker(Box::new(r2d2_fabric::MetricCalcDroid::new(
+            "meter", "node", 1,
+        )));
+        let grant = bridge
+            .issue_grant(
+                &[r2d2_core::WorkerCapability::new(
+                    zero_horizon_r2d2_metric::OPERATION,
+                )],
+                60,
+            )
+            .unwrap();
+        let grant_id = grant.id.clone();
+        let bridge = Arc::new(std::sync::Mutex::new(bridge));
+        let binding = SignedMetricBinding {
+            owner: expected.clone(),
+            session_pin,
+            identity: session_identity.clone(),
+            policy: dest.clone(),
+            bridge: bridge.clone(),
+            grant,
+            manifest: manifests[0].manifest.clone(),
+            catalogue: Observation {
+                pin: catalogue_pin,
+                services: descriptors,
+            },
+        };
+        r2d2_backend = Some(
+            PlatformTerminalGateway::with_r2d2_metric(
+                port.clone(),
+                tenant.clone(),
+                ROUTER.into(),
+                owner.verifying_key().to_bytes(),
+                binding,
+                Some(observer.clone()),
+            )
+            .unwrap(),
+        );
+        r2d2_bridge = Some((bridge, grant_id));
+    }
+    let effect_count = || {
+        #[cfg(feature = "r2d2-provider")]
+        if let Some((bridge, _)) = &r2d2_bridge {
+            return bridge.lock().unwrap().fabric().total_executions() as usize;
+        }
+        dest.called.load(Ordering::SeqCst)
+    };
+    let backend = Arc::new(if let Some(provider) = r2d2_backend {
+        provider
+    } else if owner_mode {
         PlatformTerminalGateway::with_owner_publisher(
             port.clone(),
             tenant,
@@ -512,7 +608,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         gateway_call(&socket, &[36; 32], "amf/status", json!({}), session_expiry),
         Err(terminal_zhip::GatewayFailure::Denied)
     ));
-    assert_eq!(dest.called.load(Ordering::SeqCst), 0);
+    assert_eq!(effect_count(), 0);
     // One client discovery pin; every operation still reloads canonical state on the platform.
     let status = gateway_call(&socket, &session_pin, "amf/status", json!({}), session_expiry)
             .unwrap_or_else(|failure| {
@@ -544,7 +640,10 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
                 panic!("signed status");
             });
     assert_eq!(status["anp_ready"], false);
-    assert_eq!(status["services"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        status["services"].as_array().unwrap().len(),
+        manifests.len()
+    );
     let selected_family = match std::env::var("AMF_PLATFORM_TEST_FAMILY").ok().as_deref() {
         None | Some("all") => None,
         Some("platform") => Some(ConnectorFamily::Platform),
@@ -561,6 +660,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     let phase = match std::env::var("AMF_PLATFORM_TEST_PHASE").ok().as_deref() {
         None | Some("full") => "full",
         Some("operation") => "operation",
+        Some("effect-only") => "effect-only",
         Some("membership") => "membership",
         _ => panic!("invalid fixture phase"),
     };
@@ -572,6 +672,10 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         !native_auth || selected_family != Some(ConnectorFamily::AiProvider) || phase != "full",
         "AI post-effect checks and membership lifecycle must use independent existing wake windows"
     );
+    assert!(
+        phase != "effect-only" || (native_auth && r2d2_mode),
+        "effect-only is the independent persistent R2D2 fixture"
+    );
     let mut expected_count = 0;
     for (i, signed) in manifests.iter().enumerate() {
         if phase == "membership" {
@@ -582,7 +686,9 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             continue;
         }
         let operation = m.operations.keys().next().unwrap();
-        let payload = if m.family == ConnectorFamily::AiProvider {
+        let payload = if operation == "metric.calc" {
+            br#"{"samples":[1,10,4]}"#.to_vec()
+        } else if operation == "ai.infer" {
             br#"{"prompt":"fixture","max_tokens":2}"#.to_vec()
         } else {
             b"{}".to_vec()
@@ -649,11 +755,23 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             panic!(
                 "canonical signed call: {:?}; effect count={}; elapsed={}ms",
                 failure,
-                dest.called.load(Ordering::SeqCst),
+                effect_count(),
                 when.elapsed().as_millis()
             )
         });
-        if m.family == ConnectorFamily::AiProvider {
+        if operation == "metric.calc" {
+            let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
+            let answer: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(answer["mean"], 5);
+            assert_eq!(answer["sample_count"], 3);
+            #[cfg(feature = "r2d2-provider")]
+            if let Some((bridge, _)) = &r2d2_bridge {
+                assert_eq!(
+                    answer["audit_head"],
+                    bridge.lock().unwrap().governance().ledger().head_hash()
+                );
+            }
+        } else if operation == "ai.infer" {
             let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
             let infer: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(infer["metadata_digest"], m.metadata_digest().unwrap());
@@ -662,14 +780,47 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             assert_eq!(result["payload"], json!([123, 125]));
         }
         expected_count += 1;
-        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        assert_eq!(effect_count(), expected_count);
+        #[cfg(feature = "r2d2-provider")]
+        let metric_request = req.clone();
         let effect_ms = when.elapsed().as_millis();
+        if phase == "effect-only" {
+            println!("SIGNED-PLATFORM-R2D2-PERSISTENT-EFFECT-PASS effect={effect_ms}ms");
+            continue;
+        }
         let replay_start = Instant::now();
         assert!(matches!(
             gateway_call(&socket, &session_pin, "amf/call", req, session_expiry),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
-        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        assert_eq!(effect_count(), expected_count);
+        #[cfg(feature = "r2d2-provider")]
+        if let Some((bridge, grant_id)) = &r2d2_bridge {
+            bridge.lock().unwrap().revoke_grant(grant_id);
+            let next_nonce = [99; 16];
+            let fresh_expiry = status["expires"].as_u64().unwrap().min(now() + 30) - 1;
+            guard
+                .insert(&mh_amf::grant_for(InvocationScope {
+                    tenant: id(TENANT),
+                    caller: id(&current().caller().unwrap()),
+                    service: id(&m.service_id),
+                    operation: Identifier::parse_operation(operation).unwrap(),
+                    argument_digest: amf_contracts::sha256_digest(&payload),
+                    expires_at_unix: fresh_expiry,
+                    nonce: next_nonce,
+                    policy_revision: 7,
+                }))
+                .unwrap();
+            let mut revoked = metric_request;
+            revoked["nonce"] = json!(next_nonce);
+            revoked["expires"] = json!(fresh_expiry);
+            assert!(matches!(
+                gateway_call(&socket, &session_pin, "amf/call", revoked, session_expiry),
+                Err(terminal_zhip::GatewayFailure::Denied)
+            ));
+            assert_eq!(effect_count(), expected_count);
+            println!("R2D2-PLATFORM-INDEPENDENT-GOVERNANCE-REVOKED-PASS");
+        }
         println!(
             "SIGNED-PLATFORM-FAMILY-{}-PASS effect={}ms replay-denied={}ms",
             i + 1,
@@ -678,7 +829,10 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
         );
     }
     #[cfg(feature = "native-auth")]
-    if let Some(fixture) = native.as_ref().filter(|_| phase != "operation") {
+    if let Some(fixture) = native
+        .as_ref()
+        .filter(|_| phase == "full" || phase == "membership")
+    {
         fixture.revoke_policy();
         assert!(matches!(
             gateway_call(
@@ -712,7 +866,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             ),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
-        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        assert_eq!(effect_count(), expected_count);
         println!("NATIVE-AUTH-MEMBERSHIP-AND-REVOCATION-PASS");
     }
     if owner_mode && !native_auth {
@@ -735,7 +889,7 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
             ),
             Err(terminal_zhip::GatewayFailure::Denied)
         ));
-        assert_eq!(dest.called.load(Ordering::SeqCst), expected_count);
+        assert_eq!(effect_count(), expected_count);
         println!("OWNER-PUBLISHER-PROVISIONING-AND-REVOCATION-PASS");
     }
     if let Some((stop, runner)) = manual {

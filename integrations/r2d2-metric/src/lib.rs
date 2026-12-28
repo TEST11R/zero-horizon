@@ -49,6 +49,56 @@ pub struct Answer {
     pub audit_head: String,
     pub request: [u8; 32],
 }
+/// Strict typed response verification for the existing platform Gateway.
+pub fn check_answer(
+    payload: &[u8],
+    bytes: &[u8],
+    caller: &str,
+    nonce: [u8; 16],
+    expires: u64,
+    pin: &AmfCataloguePin,
+) -> Option<Answer> {
+    let input = decode(payload).ok()?;
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let answer: Answer = serde_json::from_slice(bytes).ok()?;
+    let digest = sha256_digest(payload);
+    let expected = metric_fingerprint(caller, &digest, nonce, expires, pin).ok()?;
+    let mean =
+        input.samples.iter().map(|v| i64::from(*v)).sum::<i64>() / input.samples.len() as i64;
+    (answer.request == expected
+        && answer.sample_count == input.samples.len()
+        && answer.mean == mean
+        && answer.audit_head.len() == 64
+        && answer
+            .audit_head
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(answer)
+}
+
+fn metric_fingerprint(
+    caller: &str,
+    argument_digest: &str,
+    nonce: [u8; 16],
+    expires: u64,
+    pin: &AmfCataloguePin,
+) -> Result<[u8; 32], Denial> {
+    Ok(r2d2_core::sha256::sha256(
+        &serde_json::to_vec(&(
+            "ai.r2d2/metric.calc/v1",
+            caller,
+            argument_digest,
+            nonce,
+            expires,
+            &pin.digest,
+            pin.policy_revision,
+        ))
+        .map_err(|_| Denial::Destination)?,
+    ))
+}
+
 fn now() -> Result<u64, Denial> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -159,18 +209,13 @@ impl Destination for MetricDestination {
             self.authorize_effect(c.pin, &scope, AmfEffect::Write, at)
                 .map_err(|_| Denial::Destination)
         };
-        let fingerprint = r2d2_core::sha256::sha256(
-            &serde_json::to_vec(&(
-                "ai.r2d2/metric.calc/v1",
-                &scope.caller,
-                &scope.argument_digest,
-                scope.nonce,
-                scope.expires_at_unix,
-                &c.pin.digest,
-                scope.policy_revision,
-            ))
-            .map_err(|_| Denial::Destination)?,
-        );
+        let fingerprint = metric_fingerprint(
+            &scope.caller,
+            &scope.argument_digest,
+            scope.nonce,
+            scope.expires_at_unix,
+            c.pin,
+        )?;
         live()?;
         let result = {
             let mut bridge = self.bridge.try_lock().map_err(|_| Denial::Offline)?;
