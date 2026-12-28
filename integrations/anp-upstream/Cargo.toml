@@ -1,0 +1,26 @@
+[package]
+name = "zero-horizon-anp-upstream"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace]
+
+[dependencies]
+zh-platform = { package="mini-horizon-v2", path="../../components/mini-horizon" }
+mini-horizon-anp-adapter = { git="https://github.com/TEST11R/mini-horizon-v2", rev="deb342f5531a269711529ed3594038c4044bc3e1", features=["draft-quic"] }
+anp-core = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7" }
+
+tokio={version="1",default-features=false,features=["time"]}
+
+[dev-dependencies]
+zero-workload = {path="../../components/zero-workload"}
+anp-transport-quic = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7", features=["diagnostics"] }
+anp-keys-aws-lc = { git="https://github.com/TEST11R/arcum-protocol-build", rev="55ee28ca5fd86043597c435e3f8d1b4ceb2bfdf7" }
+rcgen={version="0.14",default-features=false,features=["aws_lc_rs"]}
+rustls={version="0.23",default-features=false,features=["aws_lc_rs","std"]}
+tokio={version="1",default-features=false,features=["macros","rt-multi-thread","time","sync"]}
+
+[lints.rust]
+unsafe_code="forbid"

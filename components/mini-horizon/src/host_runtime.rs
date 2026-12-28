@@ -244,6 +244,8 @@ pub struct HostRuntime {
     amf_controls: crate::platform_amf::AmfControls,
     amf_backend_bound: bool,
     amf_bound_ai: crate::platform_amf::BoundAiProviders,
+    // Boot-local diagnostic association identity, never persisted.
+    anp_boot_nonce: [u8; 16],
     live: BTreeMap<u64, LiveTask>,
     mcp_disabled_apps: BTreeSet<(String, String)>,
     revision: u64,
@@ -276,6 +278,16 @@ impl HostRuntime {
         let terminal_workspace = std::fs::canonicalize(&data_dir)
             .map_err(|_| HostRuntimeError::Io)?
             .join("workspaces/default");
+        let mut anp_boot_nonce = [0u8; 16];
+        {
+            use std::io::Read as _;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut anp_boot_nonce))
+                .map_err(|_| HostRuntimeError::Io)?;
+        }
+        if anp_boot_nonce == [0; 16] {
+            return Err(HostRuntimeError::Denied);
+        }
         let mut runtime = Self {
             data_dir,
             terminal_workspace,
@@ -296,6 +308,7 @@ impl HostRuntime {
             amf_controls: Default::default(),
             amf_backend_bound: false,
             amf_bound_ai: Default::default(),
+            anp_boot_nonce,
             live: BTreeMap::new(),
             mcp_disabled_apps: BTreeSet::new(),
             revision: 0,
@@ -358,6 +371,10 @@ impl HostRuntime {
 
     pub fn local_node_public_key(&self) -> [u8; 32] {
         self.auth.public_key_bytes()
+    }
+
+    pub(crate) fn anp_boot_nonce(&self) -> [u8; 16] {
+        self.anp_boot_nonce
     }
 
     pub fn local_node_id(&self) -> String {
