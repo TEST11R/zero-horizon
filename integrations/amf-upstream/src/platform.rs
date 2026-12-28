@@ -20,6 +20,12 @@ pub struct PlatformTerminalGateway {
     hook: Upstream,
 }
 
+/// Trusted local model binding and its exact signed connector metadata.
+pub struct LocalCpuBinding<'a> {
+    pub host: crate::local::Host,
+    pub manifest: &'a mini_horizon_v2::amf_adapter::connector::ConnectorManifest,
+}
+
 impl PlatformTerminalGateway {
     /// Normal platform composition with owner-provisioned publisher records
     /// in the same canonical native table. This never issues a record or
@@ -35,6 +41,60 @@ impl PlatformTerminalGateway {
     ) -> Result<Self, CanonicalRuntimeError> {
         let trust = port.publisher_trust(owner_public_key)?;
         Self::new(port, tenant, router, identity, trust, destination, observer)
+    }
+
+    /// Explicit local inference destination on the same platform-owned node.
+    /// The connector record is verified independently on every call. Its
+    /// signed metadata digest cannot be substituted for the immutable
+    /// Zero Workload model/artifact metadata pin.
+    pub fn with_local_cpu(
+        port: Arc<SsdbCanonicalAmfPort>,
+        tenant: TenantId,
+        router: String,
+        identity: Arc<dyn Identity>,
+        publisher_trust: Arc<dyn ConnectorPublisherTrust + Send + Sync>,
+        binding: LocalCpuBinding<'_>,
+        observer: Option<DenialObserver>,
+    ) -> Result<Self, CanonicalRuntimeError> {
+        use mini_horizon_v2::amf_adapter::{AmfEffect, connector::ConnectorFamily};
+        let LocalCpuBinding { host, manifest } = binding;
+        if manifest.tenant.as_str() != tenant.as_str()
+            || manifest.app_router != router
+            || manifest.service_id != "ai.local-inference"
+            || manifest.provider_id != "ai.local-llm"
+            || manifest.family != ConnectorFamily::AiProvider
+            || manifest.operations.get("ai.infer") != Some(&AmfEffect::Write)
+            || host.binding.tenant != tenant.as_str()
+            || host.binding.app != "arcum.terminal.v4"
+            || host.binding.publisher != "arcum.official"
+            || host.binding.policy_generation != manifest.policy_revision
+        {
+            return Err(CanonicalRuntimeError::InvalidSnapshot);
+        }
+        let metadata = manifest
+            .metadata_digest()
+            .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
+        let custody = port.connector_catalogue(publisher_trust)?;
+        let local = host
+            .compose(
+                tenant.as_str().to_owned(),
+                router.clone(),
+                metadata,
+                identity.clone(),
+            )
+            .map_err(|_| CanonicalRuntimeError::InvalidSnapshot)?;
+        let node = Node::new_signed(
+            port,
+            tenant.as_str().to_owned(),
+            router,
+            Some(identity),
+            Some(local.clone()),
+            custody,
+        );
+        Ok(Self {
+            tenant,
+            hook: bound_upstream_observed(node, Some(local), observer),
+        })
     }
 
     /// Own the existing canonical node on the platform side. The custody

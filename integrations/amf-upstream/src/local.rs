@@ -23,11 +23,51 @@ pub(super) struct Local {
     host: Mutex<(WorkloadRuntime, WorkloadBinding)>,
     model: LocalCpu,
     policy: Arc<dyn AmfEffectBoundary>,
-    identity: Arc<TerminalIdentity>,
+    identity: Arc<dyn Identity>,
+    tenant: String,
+    router: String,
+    connector_metadata: String,
     active: Mutex<Option<[u8; 32]>>,
 }
 
 impl Host {
+    /// Compose the existing worker with an independently supplied identity.
+    /// Workload artifact metadata and signed connector metadata are distinct
+    /// pins; neither may be inferred from an incoming request.
+    pub(super) fn compose(
+        self,
+        tenant: String,
+        router: String,
+        connector_metadata: String,
+        identity: Arc<dyn Identity>,
+    ) -> Result<Arc<Local>, Denial> {
+        self.binding.validate().map_err(|_| Denial::Destination)?;
+        if self.runtime.mode() != OperatingMode::HostOs
+            || self.runtime.policy_generation() != self.binding.policy_generation
+            || self.binding.tenant != tenant
+            || self.binding.manifest_id != LocalCpu::metadata_digest()
+            || self.binding.provider != "ai.local-llm"
+            || self.binding.capability != "ai.local-inference"
+            || connector_metadata.len() != 64
+            || !connector_metadata
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Denial::Destination);
+        }
+        Ok(Arc::new(Local {
+            identity,
+            tenant,
+            router,
+            connector_metadata,
+            model: self.model,
+            policy: self.policy,
+            host: Mutex::new((self.runtime, self.binding)),
+            active: Mutex::new(None),
+        }))
+    }
+
+    /// Historical opt-in local host composition. No product or live fallback.
     pub fn factory(
         self,
         port: Arc<SsdbCanonicalAmfPort>,
@@ -43,7 +83,7 @@ impl Host {
         {
             return Err(Denial::Destination);
         }
-        Ok(Box::new(move |resolve_session| {
+        Ok(Box::new(move |resolve_session| -> Upstream {
             let tenant = self.binding.tenant.clone();
             let identity = Arc::new(TerminalIdentity {
                 tenant: tenant.clone(),
@@ -51,13 +91,14 @@ impl Host {
                 ship,
                 resolve_session,
             });
-            let dest = Arc::new(Local {
-                identity: identity.clone(),
-                model: self.model,
-                policy: self.policy,
-                host: Mutex::new((self.runtime, self.binding)),
-                active: Mutex::new(None),
-            });
+            let Ok(dest) = self.compose(
+                tenant.clone(),
+                router.clone(),
+                LocalCpu::metadata_digest(),
+                identity.clone(),
+            ) else {
+                return Arc::new(|_, _, _, _, _, _| None);
+            };
             bound_upstream(
                 Node::new(port, tenant, router, Some(identity), Some(dest.clone())),
                 Some(dest),
@@ -67,7 +108,7 @@ impl Host {
 }
 impl Local {
     pub(super) fn begin(&self, pin: [u8; 32], metadata: &str) -> Option<()> {
-        if metadata != LocalCpu::metadata_digest() {
+        if metadata != self.connector_metadata {
             return None;
         }
         let mut active = self.active.lock().ok()?;
@@ -92,9 +133,9 @@ impl AmfEffectBoundary for Local {
         if e != AmfEffect::Write
             || s.service != "ai.local-inference"
             || s.operation != "ai.infer"
-            || s.tenant != self.identity.tenant
+            || s.tenant != self.tenant
             || pin.tenant != s.tenant
-            || pin.app_router != self.identity.router
+            || pin.app_router != self.router
             || pin.policy_revision != s.policy_revision
             || now >= s.expires_at_unix
             || now >= pin.expires_at_unix
@@ -158,7 +199,26 @@ impl Destination for Local {
             )
             .map_err(|_| Denial::Destination)?;
         let text = std::str::from_utf8(output.stdout()).map_err(|_| Denial::Destination)?;
-        let result=json!({"text":text,"tokens":tokens,"nonce":scope.nonce,"request_digest":scope.argument_digest,"metadata_digest":LocalCpu::metadata_digest(),"caller":scope.caller}).to_string().into_bytes();
+        // capture_input already verifies exact successful process closure.
+        // Expose only the actual host-managed observation fingerprints, not
+        // a fabricated receipt or a claim of Zero OS protection.
+        let status = output.status();
+        status
+            .admission
+            .verify_fingerprint()
+            .map_err(|_| Denial::Destination)?;
+        let execution = status.execution.as_ref().ok_or(Denial::Destination)?;
+        if status.mode != OperatingMode::HostOs
+            || status.profile != zero_workload::SecurityProfile::HostManaged
+            || status.cleanup != zero_workload::CleanupStatus::Complete
+            || status.exit != (zero_workload::ExitState::Exited { code: 0 })
+            || status.admission.binding.manifest_id != LocalCpu::metadata_digest()
+            || execution.task != status.task
+            || execution.admission != status.admission.fingerprint
+        {
+            return Err(Denial::Destination);
+        }
+        let result=json!({"text":text,"tokens":tokens,"nonce":scope.nonce,"request_digest":scope.argument_digest,"metadata_digest":self.connector_metadata,"caller":scope.caller,"workload_receipt":{"task_id":status.task.task_id,"attempt":status.task.attempt,"admission":status.admission.fingerprint.0,"execution":execution.fingerprint.0,"artifact_metadata_digest":LocalCpu::metadata_digest(),"mode":"host_managed_not_fully_activated"}}).to_string().into_bytes();
         if result.len() > 8192 || !live() {
             return Err(Denial::Destination);
         }

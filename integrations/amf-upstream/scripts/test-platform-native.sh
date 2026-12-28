@@ -47,8 +47,13 @@ until [ -S "$db/apps/amfplatform/nsoe.sock" ]; do
     i=$((i+1))
     sleep 0.1
 done
+case "${AMF_PLATFORM_TEST_CASE:-mixed}" in
+    mixed) test_name=actual_platform_ipc_signed_three_families_and_current_scope ;;
+    local_cpu) test_name=actual_platform_local_cpu_with_signed_manifest ;;
+    *) echo "invalid native platform test selector" >&2; exit 2 ;;
+esac
 AMF_PLATFORM_LAB_ROOT="$dir" AMF_PLATFORM_LAB_CONNECTION="$connection" AMF_PLATFORM_LAB_WORKER="$worker" AMF_PLATFORM_LAB_WORKER_SHA="$worker_sha" \
-    timeout 180 cargo test --locked --offline --features platform-gateway --test platform_gateway actual_platform_ipc_signed_three_families_and_current_scope -- --ignored --exact --nocapture
+    timeout 180 cargo test --locked --offline --features platform-gateway --test platform_gateway "$test_name" -- --ignored --exact --nocapture
 timeout 20 "$cli" stop "$db" >/dev/null
 wait "$pid"
 pid=

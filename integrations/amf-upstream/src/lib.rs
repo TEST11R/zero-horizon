@@ -38,6 +38,45 @@ pub struct InferResult {
     pub caller: String,
     pub request_digest: String,
     pub metadata_digest: String,
+    /// Host-managed evidence from the actual Zero Workload capture, not a
+    /// Zero-native attestation. Synthetic external destinations omit this.
+    #[serde(default)]
+    pub workload_receipt: Option<InferenceReceipt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceReceipt {
+    pub task_id: u64,
+    pub attempt: u64,
+    pub admission: [u8; 32],
+    pub execution: [u8; 32],
+    pub artifact_metadata_digest: String,
+    pub mode: String,
+}
+
+impl InferenceReceipt {
+    pub fn verify_host_managed(&self) -> bool {
+        use zero_workload::{OperatingMode, ReceiptFingerprint, SecurityProfile, TaskIdentity};
+        self.mode == "host_managed_not_fully_activated"
+            && self.task_id != 0
+            && self.attempt != 0
+            && self.admission != [0; 32]
+            && self.artifact_metadata_digest == local::LocalCpu::metadata_digest()
+            && self.execution
+                == zero_workload::receipt::execution_fingerprint(
+                    TaskIdentity {
+                        task_id: self.task_id,
+                        attempt: self.attempt,
+                    },
+                    OperatingMode::HostOs,
+                    SecurityProfile::HostManaged,
+                    ReceiptFingerprint(self.admission),
+                    0,
+                    1,
+                )
+                .0
+    }
 }
 
 impl InferResult {
@@ -235,6 +274,14 @@ fn bound_upstream_observed(
                 let (result, inference, used_pin) = report(result, "dispatch", &observer)?;
                 if let Some((limit, metadata)) = inference {
                     let output = InferResult::checked(&result, &req, limit, &metadata)?;
+                    if local.is_some()
+                        && !output
+                            .workload_receipt
+                            .as_ref()
+                            .is_some_and(InferenceReceipt::verify_host_managed)
+                    {
+                        return None;
+                    }
                     let expected = mini_horizon_canonical_runtime::gateway::Principal {
                         tenant: used_pin.tenant.clone(),
                         router: used_pin.app_router.clone(),

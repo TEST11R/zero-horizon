@@ -151,3 +151,29 @@ HTTP lab compile-only checks passed; no live test was attempted.
 
 Owner pin issuance, production identity and external anti-rollback remain
 unproven. No real owner signature, deployment or production security claim.
+
+## Actual local CPU model through owner-trusted signed platform AMF
+
+The same normal platform listener now composes the existing LocalCpu Zero
+Workload destination with independently supplied current session identity,
+owner-signed publisher custody and exact signed inference connector metadata.
+The connector manifest digest and the actual pinned model/worker metadata
+digest are distinct checks. No Terminal-side dispatcher is introduced.
+
+Actual ERA disposable native test `actual_platform_local_cpu_with_signed_manifest`
+used the already-qualified llama-completion b13735 and tiny stories260K
+GGUF, both verified against the existing compiled hashes. The same native
+512/64/4096 limits apply. One locally generated inference returned 27 bytes
+and eight measured sampled tokens, with Host-managed execution fingerprint
+`c429618ebb887bf21af74d14fad49b68b81ee7070e53d333bc271b37223fca0f`.
+The fixture rejected a wrong session before the call, verified the exact
+connector/prompt digest, nonce and actual Zero Workload admission/execution
+fingerprints, and rejected exact replay. Test elapsed 7.85 s; no prompt,
+model output or diagnostic text was logged. Seven ordinary tests and
+strict Clippy, formatting and optimized release passed.
+
+This is real local CPU inference with synthetic enrolled account/policy
+and owner trust record in an isolated Host OS fixture, not a production
+Auth integration, native Zero OS protection, signed hardware attestation,
+GPU qualification, or live Terminal browser result. The Workload receipt
+is an actual host-managed observation fingerprint, not an owner signature.

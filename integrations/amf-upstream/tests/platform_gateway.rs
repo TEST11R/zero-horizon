@@ -630,3 +630,285 @@ fn actual_platform_ipc_signed_three_families_and_current_scope() {
     assert_eq!(expected_count, if only_platform { 1 } else { 3 });
     println!("PLATFORM-SIGNED-CANONICAL-NATIVE-PASS effects={expected_count}");
 }
+
+struct ExactLocalPolicy(CanonicalInvocationScope);
+impl AmfEffectBoundary for ExactLocalPolicy {
+    fn authorize_effect(
+        &self,
+        pin: &AmfCataloguePin,
+        scope: &CanonicalInvocationScope,
+        e: AmfEffect,
+        at: u64,
+    ) -> Result<(), AmfEffectDenial> {
+        if *scope == self.0
+            && pin.tenant == TENANT
+            && pin.app_router == ROUTER
+            && pin.policy_revision == scope.policy_revision
+            && e == AmfEffect::Write
+            && at < scope.expires_at_unix
+        {
+            Ok(())
+        } else {
+            Err(AmfEffectDenial::Denied)
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires isolated native SSDB and the pinned read-only ARM64 local model artifacts"]
+fn actual_platform_local_cpu_with_signed_manifest() {
+    use zero_horizon_amf_upstream::{
+        InferResult,
+        local::{Host as LocalHost, LocalCpu},
+    };
+    use zero_workload::{WorkloadBinding, WorkloadRuntime};
+    let root = PathBuf::from(std::env::var_os("AMF_PLATFORM_LAB_ROOT").unwrap());
+    let connection = PathBuf::from(std::env::var_os("AMF_PLATFORM_LAB_CONNECTION").unwrap());
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("amf-platform-native.")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("fixture-marker")).unwrap(),
+        "AMF_PLATFORM_NATIVE_V1
+"
+    );
+    assert!(
+        connection
+            .canonicalize()
+            .unwrap()
+            .starts_with(root.canonicalize().unwrap().join("db"))
+    );
+    let worker = PathBuf::from(std::env::var_os("AMF_PLATFORM_LAB_WORKER").unwrap());
+    assert!(worker.is_absolute());
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(&worker).unwrap())),
+        std::env::var("AMF_PLATFORM_LAB_WORKER_SHA").unwrap()
+    );
+    let signed = signed_manifests()
+        .into_iter()
+        .find(|s| s.manifest.family == ConnectorFamily::AiProvider)
+        .unwrap();
+    let manifest = &signed.manifest;
+    let metadata = manifest.metadata_digest().unwrap();
+    assert_ne!(metadata, LocalCpu::metadata_digest());
+    let store: Arc<dyn KvStore> =
+        Arc::new(SsdbKvStore::open_table(&connection, "amf-platform-lab").unwrap());
+    DurableServiceRegistry::from_store(store.clone())
+        .register(
+            &ServiceSpec {
+                service_id: id("ai.local-inference"),
+                kind: ServiceKind::Custom,
+                tenant_id: id(TENANT),
+                app_router_id: id(ROUTER),
+                operations: vec!["ai.infer".into()],
+                write_operations: vec!["ai.infer".into()],
+                max_payload_bytes: 4096,
+                max_result_bytes: 8192,
+            },
+            7,
+        )
+        .unwrap();
+    DurableCatalogue::from_store(store.clone())
+        .publish_metadata(&ServiceRecord {
+            tenant: id(TENANT),
+            service: id("ai.local-inference"),
+            provider: id("ai.local-llm"),
+            revision: 7,
+            metadata_digest: metadata.clone(),
+        })
+        .unwrap();
+    store
+        .compare_put(
+            &connector_record_key(TENANT, ROUTER, "ai.local-inference").unwrap(),
+            None,
+            &signed.encode().unwrap(),
+        )
+        .unwrap();
+    let owner = SigningKey::from_bytes(&[93; 32]);
+    let owner_record = PublisherAuthorization::for_manifest(
+        manifest,
+        SigningKey::from_bytes(&SIGNING).verifying_key().to_bytes(),
+        manifest.issued_at_unix,
+        manifest.expires_at_unix,
+    )
+    .unwrap();
+    store
+        .compare_put(
+            &publisher_record_key(manifest).unwrap(),
+            None,
+            &owner_record.encode(owner.sign(&owner_record.signing_bytes()).to_bytes()),
+        )
+        .unwrap();
+    let payload = json!({"prompt":"Once upon a time","max_tokens":8})
+        .to_string()
+        .into_bytes();
+    let expires = now() + 45;
+    let scope = CanonicalInvocationScope {
+        tenant: TENANT.into(),
+        caller: current().caller().unwrap(),
+        service: "ai.local-inference".into(),
+        operation: "ai.infer".into(),
+        argument_digest: amf_contracts::sha256_digest(&payload),
+        expires_at_unix: expires,
+        nonce: [85; 16],
+        policy_revision: 7,
+    };
+    LaboratoryGuard::from_store(store.clone())
+        .insert(&mh_amf::grant_for(InvocationScope {
+            tenant: id(TENANT),
+            caller: id(&scope.caller),
+            service: id(&scope.service),
+            operation: Identifier::parse_operation(&scope.operation).unwrap(),
+            argument_digest: scope.argument_digest.clone(),
+            expires_at_unix: expires,
+            nonce: scope.nonce,
+            policy_revision: 7,
+        }))
+        .unwrap();
+    let port = Arc::new(SsdbCanonicalAmfPort::open(&connection, "amf-platform-lab").unwrap());
+    let host = LocalHost {
+        model: LocalCpu::open(
+            std::env::var("LLM_LAB_BIN").unwrap(),
+            std::env::var("LLM_LAB_MODEL").unwrap(),
+        )
+        .unwrap(),
+        runtime: WorkloadRuntime::host_os(7),
+        binding: WorkloadBinding {
+            tenant: TENANT.into(),
+            app: APP.into(),
+            publisher: PUBLISHER.into(),
+            manifest_id: LocalCpu::metadata_digest(),
+            manifest_version: "1".into(),
+            provider: "ai.local-llm".into(),
+            capability: "ai.local-inference".into(),
+            policy_generation: 7,
+            task_attempt: 1,
+        },
+        policy: Arc::new(ExactLocalPolicy(scope.clone())),
+    };
+    let publisher_trust = port
+        .publisher_trust(owner.verifying_key().to_bytes())
+        .unwrap();
+    let backend = Arc::new(
+        PlatformTerminalGateway::with_local_cpu(
+            port,
+            zh_ids::TenantId::new(TENANT).unwrap(),
+            ROUTER.into(),
+            Arc::new(SessionAuthority),
+            publisher_trust,
+            zero_horizon_amf_upstream::platform::LocalCpuBinding { host, manifest },
+            Some(Arc::new(|phase, denial| {
+                eprintln!("local canonical phase={phase} denial={denial:?}")
+            })),
+        )
+        .unwrap(),
+    );
+    let mut runtime = HostRuntime::create(
+        root.join("platform"),
+        &worker,
+        [9; 32],
+        zero_workload::OperatingMode::HostOs,
+    )
+    .unwrap();
+    let tenant = zh_ids::TenantId::new(TENANT).unwrap();
+    let app = zh_ids::ClientId::new(APP).unwrap();
+    let publisher = zh_ids::PublisherId::new(PUBLISHER).unwrap();
+    let signer = LocalEd25519Authority::from_seed([9; 32]);
+    let enrollment = signer.sign_enrollment(&tenant, &app, &publisher, public_from_seed(&SEED));
+    let identity = runtime
+        .enroll_signed(
+            &enrollment,
+            platform_amf::CAPABILITY,
+            platform_amf::OPERATION,
+        )
+        .unwrap();
+    runtime
+        .register_capability_provider(
+            &tenant,
+            platform_amf::CAPABILITY,
+            platform_amf::PROVIDER,
+            platform_amf::OPERATION,
+        )
+        .unwrap();
+    let action = platform_amf::action_for(APP);
+    runtime
+        .register_action(
+            &tenant,
+            &app,
+            &publisher,
+            &action,
+            platform_amf::CAPABILITY,
+            None,
+        )
+        .unwrap();
+    runtime
+        .issue_grant(
+            &identity,
+            &action,
+            platform_amf::CAPABILITY,
+            platform_amf::OPERATION,
+            None,
+        )
+        .unwrap();
+    drop(runtime);
+    let socket = root.join("platform.sock");
+    let status_path = root.join("platform-status.json");
+    let args = vec![
+        "--mode=host-os".into(),
+        "--platform-amf=enabled".into(),
+        "--seed-byte=9".into(),
+        "--data-dir".into(),
+        root.join("platform").display().to_string(),
+        "--socket".into(),
+        socket.display().to_string(),
+        "--worker".into(),
+        worker.display().to_string(),
+        "--status-file".into(),
+        status_path.display().to_string(),
+    ];
+    let startup = std::thread::spawn(move || {
+        zh_platform::runtime_startup::run_with_platform_amf(args, Some(backend))
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(bytes) = fs::read(&status_path) {
+            let status: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status["platform_amf_state"], "bound");
+            assert_eq!(status["fully_zero_activated"], false);
+            break;
+        }
+        assert!(!startup.is_finished() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let session_expiry = now() + 120;
+    let status = gateway_call(&socket, &PIN, "amf/status", json!({}), session_expiry).unwrap();
+    let req = json!({"service":"ai.local-inference","operation":"ai.infer","payload":payload,"nonce":scope.nonce,"revision":7,"digest":status["digest"],"expires":expires});
+    assert!(matches!(
+        gateway_call(&socket, &[36; 32], "amf/call", req.clone(), session_expiry),
+        Err(terminal_zhip::GatewayFailure::Denied)
+    ));
+    let result = gateway_call(&socket, &PIN, "amf/call", req.clone(), session_expiry).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
+    let out: InferResult = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(out.metadata_digest, metadata);
+    assert_eq!(out.nonce, scope.nonce);
+    assert_eq!(out.request_digest, scope.argument_digest);
+    assert!(!out.text.trim().is_empty() && (1..=8).contains(&out.tokens));
+    let receipt = out.workload_receipt.as_ref().unwrap();
+    assert!(receipt.verify_host_managed());
+    assert_eq!(receipt.attempt, 1);
+    assert!(matches!(
+        gateway_call(&socket, &PIN, "amf/call", req, session_expiry),
+        Err(terminal_zhip::GatewayFailure::Denied)
+    ));
+    println!(
+        "PLATFORM-LOCAL-CPU-PASS bytes={} sampled={} receipt={} replay-denied",
+        out.text.len(),
+        out.tokens,
+        hex::encode(receipt.execution)
+    );
+    drop(startup); // isolated test executable exits; no live process.
+}
