@@ -541,13 +541,16 @@ mod platform_amf_outcome_tests {
         let request = v["request"].clone();
         assert_eq!(request["service"], service);
         assert_eq!(request["operation"], operation);
-        let socket = root.join("external-platform.sock");
-        assert!(
-            fs::symlink_metadata(&socket)
-                .unwrap()
-                .file_type()
-                .is_socket()
-        );
+        // The combined browser fixture uses the panel's actual socket name.
+        // Only the two exact disposable runtime names are accepted.
+        let socket_name = v["socket"].as_str().unwrap();
+        assert!(matches!(
+            socket_name,
+            "external-platform.sock" | "mini-horizon.sock"
+        ));
+        let socket = root.join(socket_name);
+        let socket_meta = fs::symlink_metadata(&socket).unwrap();
+        assert!(socket_meta.file_type().is_socket() && socket_meta.uid() == meta.uid());
         let factory = platform_amf_client_for(
             socket,
             [61; 32],

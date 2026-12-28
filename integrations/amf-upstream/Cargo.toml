@@ -26,8 +26,8 @@ arcum-store = { git = "https://github.com/TEST11R/arcum-auth", rev = "3e6a50db93
 zh-platform = { package = "mini-horizon-v2", path = "../../components/mini-horizon", optional = true }
 zero-workload = { path = "../../components/zero-workload" }
 amf-contracts = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
-mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "0b0654c1af2db528f29f07c96bacfa0bb1ce3e70" }
-mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "0b0654c1af2db528f29f07c96bacfa0bb1ce3e70" }
+mini-horizon-v2 = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "860730bcbc04c9da29f9540f6034c2b61342864e" }
+mini-horizon-canonical-runtime = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "860730bcbc04c9da29f9540f6034c2b61342864e" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -42,7 +42,7 @@ libssdb = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727f
 ed25519-dalek = { version = "=2.2.0", default-features = false }
 hex = "=0.4.3"
 sha2 = "=0.10.9"
-mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "0b0654c1af2db528f29f07c96bacfa0bb1ce3e70" }
+mh-amf = { git = "https://github.com/TEST11R/mini-horizon-v2", rev = "860730bcbc04c9da29f9540f6034c2b61342864e" }
 amf-core = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
 amf-storage = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4" }
 

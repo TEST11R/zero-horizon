@@ -1,7 +1,8 @@
 """Disposable Chromium acceptance for the Zero HTTPS owner panel.
 
-Run with Python Playwright, Chromium and OpenSSL. The executable standing in
-for local-pair supplies synthetic owner readbacks. No service, existing
+Run with Python Playwright, Chromium and OpenSSL. The default mode uses a
+synthetic local-pair command. --native is only for the external startup lab.
+--stock DIR uses compiled unbound runtime and owner CLI binaries from DIR. No service, existing
 browser profile, installed Zero binaries or real owner credentials are used.
 AI work, NOT RELEASE, not independently reviewed by a human specialist.
 """
@@ -75,13 +76,23 @@ def initial():
     return data
 
 
-def prepare(root):
+def prepare(root, native_cli=None):
     (root / "bin").mkdir()
     cli = root / "bin" / "zero-horizon"
-    cli.write_text("#!" + sys.executable + "\n" + Path(__file__).read_text())
-    cli.chmod(0o700)
-    (root / "bin" / "mini-horizon-local-pair").symlink_to(cli)
-    (root / "fixture.json").write_text(json.dumps(initial()))
+    if native_cli is None:
+        cli.write_text("#!" + sys.executable + "\n" + Path(__file__).read_text())
+        cli.chmod(0o700)
+        (root / "bin" / "mini-horizon-local-pair").symlink_to(cli)
+        (root / "fixture.json").write_text(json.dumps(initial()))
+    else:
+        shutil.copyfile(PANEL.with_name("zero-horizon"), cli)
+        pair = root / "bin" / "mini-horizon-local-pair"
+        shutil.copyfile(native_cli, pair)
+        cli.chmod(0o700)
+        pair.chmod(0o700)
+        # Only utilities needed by the existing zero-horizon local-pair route.
+        for name in ("bash", "env", "stat", "id", "getent", "awk"):
+            (root / "bin" / name).symlink_to(shutil.which(name))
     (root / "panel-admin.token").write_text(secrets.token_hex(32))
     (root / "panel-admin.token").chmod(0o600)
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
@@ -95,9 +106,9 @@ def prepare(root):
 
 
 @contextmanager
-def serve(root, port):
+def serve(root, port, run=None):
     env = {"HOME": str(root), "PATH": str(root / "bin"), "ZERO_HORIZON_PREFIX": str(root),
-           "ZERO_HORIZON_RUN_DIR": str(root / "run"), "ZERO_HORIZON_DATA_DIR": str(root)}
+           "ZERO_HORIZON_RUN_DIR": str(run or root / "run"), "ZERO_HORIZON_DATA_DIR": str(root)}
     with (root / "launch.log").open("w") as log:
         proc = subprocess.Popen([sys.executable, PANEL, "--bind", "127.0.0.1",
                                  "--port", str(port), "--config", root / "empty"],
@@ -277,23 +288,192 @@ def exercise(root, browser, port):
     context.close()
 
 
+def native_exercise(root, browser, port, lab, pid, bound):
+    """The fixture owns the runtime. This function never installs a backend."""
+    from playwright.sync_api import expect
+    import struct
+    sock = lab / "mini-horizon.sock"
+    report = json.loads((lab / "external-platform-status.json").read_text())
+    assert report["pid"] == pid and report["socket"] == str(sock)
+    assert report["platform_amf_state"] == ("bound" if bound else "disabled")
+    assert report["fully_zero_activated"] is False
+    assert lab.stat().st_mode & 0o777 == 0o700 and lab.stat().st_uid == os.geteuid()
+    assert sock.is_socket() and not sock.is_symlink() and sock.stat().st_uid == os.geteuid()
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(2)
+        conn.connect(str(sock))
+        peer, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        assert peer == pid and uid == os.geteuid()
+
+    targets = ("endpoint", "local-llm", "r2d2")
+    pair = root / "bin" / "mini-horizon-local-pair"
+
+    def read():
+        raw = subprocess.check_output([pair, sock, "amf-status"], timeout=5,
+                                      stderr=subprocess.DEVNULL, env={"HOME": str(root)})
+        status = json.loads(raw)
+        assert status["anp_ready"] is False
+        assert status["routing"]["remote_data_plane_ready"] is False
+        assert status["authority"] == "runtime_owner_only"
+        assert all(status[k]["bound"] is bound for k in targets)
+        return {k: status[k] for k in targets}
+
+    start = read()
+    origin = "https://127.0.0.1:" + str(port)
+    ctx = browser.new_context(service_workers="block")
+    ctx.route("**/*", lambda route: route.continue_() if
+              route.request.url.startswith(origin + "/") else route.abort())
+    page = ctx.new_page()
+    page.set_default_timeout(7500)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(e.name))
+
+    def visit(area):
+        with page.expect_response(origin + NATIVE) as result:
+            page.locator('nav [data-v="' + area + '"]').click()
+        assert result.value.status == 200
+        status = result.value.json()
+        assert read() == {k: status[k] for k in targets}
+        return status
+
+    def change(target, enabled):
+        before = read()
+        assert before[target]["enabled"] is not enabled
+        button = page.locator('[data-native="' + target + '"]')
+        expect(button).to_have_text("Enable" if enabled else "Disable")
+        with page.expect_response(origin + TOGGLE) as result:
+            button.click()
+        assert result.value.status == 200
+        expected = json.loads(json.dumps(before))
+        expected[target]["revision"] += 1
+        expected[target]["enabled"] = enabled
+        for k in targets:
+            expected[k]["effective"] = expected[k]["enabled"] and expected["endpoint"]["enabled"]
+        assert read() == expected == {k: result.value.json()[k] for k in targets}
+        expect(button).to_have_text("Disable" if enabled else "Enable")
+        return before[target]["revision"]
+
+    def post(body, csrf):
+        return page.evaluate("""async ([body,csrf]) => {
+            const headers={'Content-Type':'application/json'};
+            if (csrf) headers['X-ZH-Native-Control']='1';
+            return (await fetch('/api/runtime-effective/toggle',
+              {method:'POST', headers, body:JSON.stringify(body)})).status;
+        }""", [body, csrf])
+
+    try:
+        with serve(root, port, lab):
+            page.goto(origin)
+            body = dict(target="r2d2", enabled=not bound, expected_revision=start["r2d2"]["revision"])
+            assert post(body, True) == 401
+            page.locator("#t").fill((root / "panel-admin.token").read_text())
+            page.locator("#t").press("Enter")
+            expect(page.locator('nav [data-v="fabric"]')).to_be_visible()
+            assert post(body, False) == 403
+            visit("fabric")
+            expect(page.locator("#native-catalogue-details")).to_contain_text("ANP_READY=false")
+            if not bound:
+                visit("ai")
+                for k in targets:
+                    expect(page.locator('[data-native="' + k + '"]')).to_be_disabled()
+                assert post(body, True) == 403 and read() == start
+                print("PASS stock compiled owner IPC denies unbound providers")
+                assert not errors, errors
+                return
+            assert all(start[k]["effective"] for k in targets)
+            expect(page.locator("#native-catalogue-details")).to_contain_text("not current permission")
+            status = visit("ai")
+            diagnostics = status["diagnostics"]
+            assert diagnostics["catalogue"] and diagnostics["r2d2"]["durable_governance"] is True
+            for label in ("Context: 512", "threads: 1", "metric.calc", "current grant required"):
+                expect(page.locator("#native-ai-details")).to_contain_text(label)
+            for target in ("r2d2", "local-llm"):
+                old = change(target, False)
+                frozen = read()
+                assert post(dict(target=target, enabled=True, expected_revision=old), True) == 409
+                assert read() == frozen
+                change(target, True)
+            visit("fabric")
+            change("endpoint", False)
+            visit("ai")
+            for k in targets[1:]:
+                expect(page.locator("#native-state-" + k)).to_contain_text("Withheld")
+            visit("fabric")
+            change("endpoint", True)
+            page.reload()
+            visit("ai")
+            final = read()
+            for k in targets:
+                assert final[k] == start[k] | {"revision": start[k]["revision"] + 2}
+            print("PASS native browser owner controls, exact revisions and independent CLI readback")
+    finally:
+        ctx.close()
+    assert not errors, errors
+
+
+@contextmanager
+def runtime_fixture(options, root):
+    if options.native:
+        lab = Path(os.environ["AMF_PLATFORM_LAB_ROOT"]).resolve(strict=True)
+        assert lab.name.startswith("amf-platform-native.")
+        assert (lab / "fixture-marker").read_text() == "AMF_PLATFORM_NATIVE_V1\n"
+        binary = lab / "owner-cli"
+        assert not binary.is_symlink()
+        with binary.open("rb") as stream:
+            assert stream.read(4) == b"\x7fELF"
+        assert hashlib.sha256(binary.read_bytes()).hexdigest() == os.environ["AMF_PLATFORM_PANEL_CLI_SHA"]
+        yield binary, lab, int(os.environ["AMF_PLATFORM_PANEL_PID"]), True
+    elif options.stock:
+        lab = root / "stock"
+        lab.mkdir(mode=0o700)
+        binary = options.stock.resolve() / "mini-horizon-local-pair"
+        runtime = binary.with_name("mini-horizon-runtime")
+        status = lab / "external-platform-status.json"
+        proc = subprocess.Popen([runtime, "--mode=host-os", "--data-dir", lab / "data",
+                                 "--socket", lab / "mini-horizon.sock", "--worker", binary,
+                                 "--seed-byte=9", "--status-file", status],
+                                cwd=lab, env={"HOME": str(lab)})
+        try:
+            for _ in range(150):
+                if status.exists() and (lab / "mini-horizon.sock").is_socket():
+                    break
+                assert proc.poll() is None
+                time.sleep(.05)
+            yield binary, lab, proc.pid, False
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+    else:
+        yield None, None, None, False
+
+
 def main():
     from playwright.sync_api import sync_playwright
     if not __debug__:
         raise RuntimeError("Assertions must be enabled")
+    import argparse
+    parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_true")
+    mode.add_argument("--stock", type=Path)
+    options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="zh-owner-ui-") as tmp, sync_playwright() as pw:
         root = Path(tmp)
-        pin = prepare(root)
-        with socket.socket() as reserve:
-            reserve.bind(("127.0.0.1", 0))
-            port = reserve.getsockname()[1]
-        browser = pw.chromium.launch(headless=True, chromium_sandbox=True,
-            executable_path=shutil.which("chromium"), args=["--ignore-certificate-errors-spki-list=" + pin])
-        try:
-            print("Chromium", browser.version)
-            exercise(root, browser, port)
-        finally:
-            browser.close()
+        with runtime_fixture(options, root) as (binary, lab, pid, bound):
+            pin = prepare(root, binary)
+            with socket.socket() as reserve:
+                reserve.bind(("127.0.0.1", 0))
+                port = reserve.getsockname()[1]
+            browser = pw.chromium.launch(headless=True, chromium_sandbox=True,
+                executable_path=shutil.which("chromium"), args=["--ignore-certificate-errors-spki-list=" + pin])
+            try:
+                print("Chromium", browser.version)
+                if binary:
+                    native_exercise(root, browser, port, lab, pid, bound)
+                else:
+                    exercise(root, browser, port)
+            finally:
+                browser.close()
 
 
 if __name__ == "__main__":

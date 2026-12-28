@@ -391,7 +391,13 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
         )
         .unwrap();
     drop(runtime);
-    let socket = root.join("external-platform.sock");
+    let panel_browser = std::env::var("AMF_PLATFORM_PANEL_BROWSER").as_deref() == Ok("1");
+    let socket = if panel_browser {
+        assert!(cpu_mode && metric_mode);
+        root.join("mini-horizon.sock")
+    } else {
+        root.join("external-platform.sock")
+    };
     let status = root.join("external-platform-status.json");
     let bin = env!("CARGO_BIN_EXE_mini-horizon-runtime-amf");
     for (name, field, value) in [
@@ -565,6 +571,59 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     if cpu_mode {
         external_cpu(&socket, &data, connection, &session, &fixture);
     }
+    if panel_browser {
+        // Refresh an actual signed-in catalogue observation before opening
+        // the separate owner-panel browser. The browser gets no login fixture,
+        // SSDB handles, model paths, provider credentials or gateway session.
+        assert!(
+            gateway_call(
+                &socket,
+                &session.pin,
+                "amf/status",
+                json!({}),
+                session.expires.min(now() + 30)
+            )
+            .is_ok()
+        );
+        let read = || {
+            let reply = owner(&socket, "local_amf_status", json!({}));
+            assert!(reply.ok);
+            serde_json::from_str::<Value>(&reply.body).unwrap()
+        };
+        let before = read();
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/panel_owner_browser.py");
+        let mut command = Command::new("timeout");
+        command
+            .env_clear()
+            .args(["-k", "5", "90", "python3"])
+            .arg(script)
+            .arg("--native")
+            .env("AMF_PLATFORM_LAB_ROOT", root)
+            .env("AMF_PLATFORM_PANEL_PID", child.0.id().to_string())
+            .env(
+                "AMF_PLATFORM_PANEL_CLI_SHA",
+                std::env::var("AMF_PLATFORM_PANEL_CLI_SHA").unwrap(),
+            );
+        for key in ["PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        assert!(command.status().unwrap().success(), "owner browser failed");
+        assert!(child.0.try_wait().unwrap().is_none());
+        let after = read();
+        assert_eq!(after["anp_ready"], false);
+        for target in ["endpoint", "local-llm", "r2d2"] {
+            assert_eq!(after[target]["bound"], true);
+            assert_eq!(after[target]["effective"], true);
+            assert_eq!(
+                after[target]["revision"],
+                before[target]["revision"].as_u64().unwrap() + 2
+            );
+        }
+        println!("NATIVE-OWNER-BROWSER-PASS three independently verified revision pairs");
+    }
     let logout = owner(
         &socket,
         "local_amf_login_logout",
@@ -572,12 +631,20 @@ pub(super) fn run(root: &Path, connection: &Path, worker: &Path, owner_key: [u8;
     );
     assert!(logout.ok, "canonical logout failed");
     assert!(gateway_call(&socket, &session.pin, "amf/status", json!({}), now() + 30).is_err());
+    if panel_browser {
+        let reply = owner(&socket, "local_amf_status", json!({}));
+        assert!(reply.ok);
+        let value: Value = serde_json::from_str(&reply.body).unwrap();
+        assert!(value["diagnostics"]["catalogue"].is_null());
+        println!("NATIVE-OWNER-BROWSER-LOGOUT-PASS signed observation cleared");
+    }
     println!(
         "EXTERNAL-CANONICAL-STARTUP-IPC-PASS signed catalogue, hybrid TLS, owner login and logout"
     );
 }
 
 fn real_terminal_call(
+    socket: &Path,
     data: &Path,
     session: &platform_amf::OwnerLoginSession,
     attempt: &Value,
@@ -594,13 +661,19 @@ fn real_terminal_call(
         std::env::var("AMF_PLATFORM_REAL_TERMINAL_TEST_SHA").unwrap()
     );
     let root = data.parent().unwrap();
+    assert_eq!(socket.parent(), Some(root));
+    let socket_name = socket.file_name().and_then(|n| n.to_str()).unwrap();
+    assert!(matches!(
+        socket_name,
+        "external-platform.sock" | "mini-horizon.sock"
+    ));
     let input = root.join(format!(
         "trusted-startup/terminal-client-{kind}-request.json"
     ));
     private(
         &input,
         &serde_json::to_vec(
-            &json!({"pin":session.pin,"expires":session.expires,"request":attempt}),
+            &json!({"pin":session.pin,"expires":session.expires,"request":attempt,"socket":socket_name}),
         )
         .unwrap(),
     );
@@ -727,7 +800,7 @@ fn external_cpu(
         .unwrap()
         .insert(resource.clone(), mode != "denied");
     if mode == "allowed"
-        && let Some(result) = real_terminal_call(data, session, &attempt, "cpu")
+        && let Some(result) = real_terminal_call(socket, data, session, &attempt, "cpu")
     {
         let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
         let output: zero_horizon_amf_upstream::InferResult =
@@ -981,7 +1054,7 @@ fn external_metric(
         .unwrap()
         .insert(resource, mode != "denied");
     if mode == "allowed"
-        && let Some(result) = real_terminal_call(data, session, &attempt, "metric")
+        && let Some(result) = real_terminal_call(socket, data, session, &attempt, "metric")
     {
         let bytes: Vec<u8> = serde_json::from_value(result["payload"].clone()).unwrap();
         let answer = zero_horizon_r2d2_metric::check_answer(

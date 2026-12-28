@@ -75,6 +75,38 @@ case "${AMF_PLATFORM_TEST_PROFILE:-debug}" in
     release) set -- --release ;;
     *) echo "invalid test profile" >&2; exit 2 ;;
 esac
+# Optional browser gate uses the same private mixed-fixture child.
+# No installation or caller-supplied owner CLI. The default stays headless.
+platform_limit=180
+unset AMF_PLATFORM_PANEL_CLI_SHA
+case "${AMF_PLATFORM_PANEL_BROWSER:-0}" in
+    0) ;;
+    1)
+        [ "${AMF_PLATFORM_EXTERNAL_STARTUP:-0}" = 1 ] &&
+        [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] &&
+        [ "${AMF_PLATFORM_EXTERNAL_CPU:-0}" = 1 ] || exit 2
+        python3 -c 'from playwright.sync_api import sync_playwright'
+        timeout 180 cargo build "$@" --locked --offline --manifest-path "$root/../../components/mini-horizon/Cargo.toml" \
+            --bin mini-horizon-local-pair --message-format=json > "$dir/owner-build.json"
+        owner_cli=$(python3 - "$dir/owner-build.json" <<'PYCODE'
+import json, sys
+with open(sys.argv[1]) as stream:
+    messages = [json.loads(line) for line in stream]
+paths = [m["executable"] for m in messages if m.get("reason") == "compiler-artifact"
+         and m["target"]["name"] == "mini-horizon-local-pair" and m.get("executable")]
+if len(paths) != 1:
+    raise SystemExit("missing or ambiguous owner executable")
+print(paths[0])
+PYCODE
+        )
+        cp -- "$owner_cli" "$dir/owner-cli"
+        chmod 700 "$dir/owner-cli"
+        AMF_PLATFORM_PANEL_CLI_SHA=$(sha256sum < "$dir/owner-cli" | cut -d ' ' -f1)
+        export AMF_PLATFORM_PANEL_CLI_SHA
+        platform_limit=285
+        ;;
+    *) echo "invalid browser selector" >&2; exit 2 ;;
+esac
 if [ "${AMF_PLATFORM_REAL_TERMINAL_CLIENT:-0}" = 1 ]; then
     [ "${AMF_PLATFORM_EXTERNAL_METRIC:-0}" = 1 ] || exit 2
     (cd "$root/../../apps/arcum-terminal-v4" &&
@@ -139,7 +171,7 @@ case "${AMF_PLATFORM_TEST_CASE:-mixed}" in
     *) echo "invalid native platform test selector" >&2; exit 2 ;;
 esac
 AMF_PLATFORM_LAB_ROOT="$dir" AMF_PLATFORM_LAB_CONNECTION="$connection" AMF_PLATFORM_LAB_WORKER="$worker" AMF_PLATFORM_LAB_WORKER_SHA="$worker_sha" \
-    timeout 180 cargo test "$@" --locked --offline --features "$features" --test platform_gateway "$test_name" -- --ignored --exact --nocapture
+    timeout "$platform_limit" cargo test "$@" --locked --offline --features "$features" --test platform_gateway "$test_name" -- --ignored --exact --nocapture
 timeout 20 "$cli" stop "$db" >/dev/null
 wait "$pid"
 pid=
