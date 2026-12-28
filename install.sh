@@ -40,9 +40,10 @@ usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
                   [--no-systemd] [--skip-deps] [--repo-dir DIR] [--branch BRANCH]
                   [--panel-port PORT] [--no-panel]
 Build-only staging (no install, enrollment, signing or service start):
-  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf
+  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf|platform-owned-amf
              --stage-terminal-host NEW_DIR --terminal-build-target TARGET_DIR
-AMF variant is only available through explicit build-only staging.
+AMF variants are only available through explicit build-only staging.
+platform-owned-amf stages the native AMF runtime, Terminal application client and owner panel without activation.
 The HTTPS web panel listens on port 39443 by default (existing Zero panel port).
 Its admin token is stored in DATA_DIR/panel-admin.token (never printed).
 EOF
@@ -85,8 +86,8 @@ done
 # Explicit build-only variant selection precedes all dependency installation,
 # privilege elevation, configuration, enrollment or systemd work.
 case "$TERMINAL_HOST_VARIANT" in
-  default|amf) ;;
-  *) echo "install.sh: invalid --terminal-host-variant (expected default or amf)" >&2; exit 2 ;;
+  default|amf|platform-owned-amf) ;;
+  *) echo "install.sh: invalid --terminal-host-variant (expected default, amf or platform-owned-amf)" >&2; exit 2 ;;
 esac
 if [ -n "$STAGE_TERMINAL_HOST" ]; then
   [ -n "$REPO_DIR" ] && [ -n "$TERMINAL_BUILD_TARGET" ] || {
