@@ -1854,6 +1854,26 @@ mod tests {
     }
 
     #[test]
+    fn fresh_audit_budget_proves_single_ledger_insufficient_without_mutation() {
+        use super::segmented::minimum_fresh_audit_budget;
+        let budget = minimum_fresh_audit_budget(20_635_145).unwrap();
+        assert_eq!(budget.segments, 5);
+        assert_eq!(budget.chunks, 2519);
+        assert_eq!(budget.minimum_stage_steps, 423);
+        assert_eq!(budget.minimum_witness_reads, 3379);
+        assert_eq!(budget.minimum_audit_events, 13516);
+        assert_eq!(budget.minimum_fresh_ledgers, 2);
+        assert_eq!(
+            minimum_fresh_audit_budget(CHUNK * 2 + 19)
+                .unwrap()
+                .minimum_audit_events,
+            44
+        );
+        assert!(minimum_fresh_audit_budget(0).is_err());
+        assert!(minimum_fresh_audit_budget(MAX_PAYLOAD_BYTES + 1).is_err());
+    }
+
+    #[test]
     #[ignore = "requires exact qualified canonical GRID CLI; disposable offline segmented lab only"]
     fn actual_segmented_native_restart_resume_and_generation_refusal() {
         use super::segmented::{Progress, SegmentedImport, recover};
@@ -2131,6 +2151,12 @@ mod tests {
                 .unwrap()
         };
         let (first, pin) = write("stage.json", &plan);
+        let budget = call("budget", &first, &pin);
+        assert!(budget.status.success());
+        assert!(String::from_utf8_lossy(&budget.stdout).contains("minimum_audit_events=44"));
+        assert!(String::from_utf8_lossy(&budget.stdout).contains("requires_rollover=false"));
+        assert!(!call("budget", &first, &"0".repeat(64)).status.success());
+        assert!(publication.read(1, &mut Requests::new()).unwrap().is_none());
         assert!(!call("finish", &first, &pin).status.success());
         assert!(!call("stage", &first, &"0".repeat(64)).status.success());
         let result = call("stage", &first, &pin);

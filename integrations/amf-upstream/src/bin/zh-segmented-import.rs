@@ -14,6 +14,7 @@ mod operator {
         segmented::{
             Progress, SEGMENT_BYTES, SegmentedImport,
             journal::SegmentedRuntimeDurable,
+            minimum_fresh_audit_budget,
             owner_config::{
                 MAX_CONFIG, Mount, hex32, open_mount, open_runtime_store, read_empty_expected,
                 read_expected,
@@ -222,13 +223,13 @@ mod operator {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if args.len() != 3 {
             return Err(
-                "usage: zh-segmented-import stage|finish|verify|rotate-stage|rotate-finish ABSOLUTE_PLAN SHA256",
+                "usage: zh-segmented-import stage|finish|verify|budget|rotate-stage|rotate-finish ABSOLUTE_PLAN SHA256",
             );
         }
         let mode = args[0].to_str().ok_or("invalid import mode")?;
         if !matches!(
             mode,
-            "stage" | "finish" | "verify" | "rotate-stage" | "rotate-finish"
+            "stage" | "finish" | "verify" | "budget" | "rotate-stage" | "rotate-finish"
         ) {
             return Err("invalid import mode");
         }
@@ -265,6 +266,21 @@ mod operator {
             || record.payload.len().div_ceil(SEGMENT_BYTES) != plan.segments.len()
         {
             return Err("segmented source or independently pinned witness refused");
+        }
+        if mode == "budget" {
+            let budget = minimum_fresh_audit_budget(record.payload.len())
+                .map_err(|_| "native audit budget input refused")?;
+            println!(
+                "SEGMENTED_AUDIT_BUDGET segments={} chunks={} minimum_stage_steps={} minimum_witness_reads={} minimum_audit_events={} minimum_fresh_ledgers={} requires_rollover={}; planning only, no runtime or native writes",
+                budget.segments,
+                budget.chunks,
+                budget.minimum_stage_steps,
+                budget.minimum_witness_reads,
+                budget.minimum_audit_events,
+                budget.minimum_fresh_ledgers,
+                budget.minimum_fresh_ledgers > 1,
+            );
+            return Ok(());
         }
         let (session, pin_w) = open_mount(&plan.witness)?;
         let authority = NativeWitnessStore::new(

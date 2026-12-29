@@ -16,6 +16,56 @@ use std::collections::HashSet;
 use zh_platform::durable::{DurableRecord, PublisherBoundWitness, SsdbWitnessPublisher};
 
 pub const SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SEGMENT_STAGE_ROWS: usize = 6;
+
+/// Planning only. The pinned ordinary canonical GRID profile records four
+/// audit events per admitted witness read (real native test); its ledger
+/// maximum is 8192 including the baseline. This is not an admission grant.
+/// Additional checks, existing audit entries, smaller pages, or interruptions
+/// only increase the required authority capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshAuditBudget {
+    pub segments: usize,
+    pub chunks: usize,
+    pub minimum_stage_steps: usize,
+    pub minimum_witness_reads: usize,
+    pub minimum_audit_events: usize,
+    pub minimum_fresh_ledgers: usize,
+}
+
+pub const CANONICAL_ORDINARY_AUDIT_MAXIMUM: usize = 8192;
+const CANONICAL_ORDINARY_EVENTS_PER_READ: usize = 4;
+
+pub fn minimum_fresh_audit_budget(payload_bytes: usize) -> Result<FreshAuditBudget, SnapshotError> {
+    if payload_bytes == 0 || payload_bytes > MAX_PAYLOAD_BYTES {
+        return Err(SnapshotError::Limit);
+    }
+    let mut remaining = payload_bytes;
+    let mut segments = 0;
+    let mut chunks = 0;
+    let mut minimum_stage_steps = 0;
+    while remaining > 0 {
+        let len = remaining.min(SEGMENT_BYTES);
+        let count = len.div_ceil(CHUNK);
+        chunks += count;
+        minimum_stage_steps += count.div_ceil(MAX_SEGMENT_STAGE_ROWS);
+        segments += 1;
+        remaining -= len;
+    }
+    // Begin once, two witness checks per initially empty segment observation,
+    // one before each inserted chunk, two per staged step, three on finish.
+    let minimum_witness_reads = chunks + 2 * minimum_stage_steps + 2 * segments + 4;
+    let minimum_audit_events = minimum_witness_reads * CANONICAL_ORDINARY_EVENTS_PER_READ;
+    Ok(FreshAuditBudget {
+        segments,
+        chunks,
+        minimum_stage_steps,
+        minimum_witness_reads,
+        minimum_audit_events,
+        minimum_fresh_ledgers: minimum_audit_events.div_ceil(CANONICAL_ORDINARY_AUDIT_MAXIMUM - 1),
+    })
+}
+
 const MAX_SEGMENTS: usize = MAX_PAYLOAD_BYTES.div_ceil(SEGMENT_BYTES);
 const MANIFEST_KEY: &str = "@zh-segmented/manifest/v1";
 const FORMAT: &str = "zh-segmented-grid-v1";
@@ -186,7 +236,7 @@ fn max_rows(r: &NativeSnapshot) -> usize {
     let e = r.session.endpoint();
     ((e.output_bytes as usize).saturating_sub(64) / (CHUNK + 256))
         .min(e.records as usize)
-        .min(6)
+        .min(MAX_SEGMENT_STAGE_ROWS)
 }
 fn key(revision: u64, index: usize, chunk: usize) -> String {
     format!("@zh-segmented/v1/{revision}/{index}/{chunk}")
