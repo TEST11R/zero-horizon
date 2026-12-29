@@ -14,6 +14,12 @@
 # AI work, NOT RELEASE, not independently reviewed by a human specialist.
 set -euo pipefail
 
+# Exclusive diagnostic mode. Never fall through into install or service management.
+if [[ ${1:-} == --phase8-lab-preflight ]]; then
+  shift
+  exec /usr/bin/python3 -IB "$(dirname -- "${BASH_SOURCE[0]}")/scripts/lab/verify-phase8-lab.py" --preflight "$@"
+fi
+
 PREFIX=/usr/local
 DATA_DIR=/var/lib/zero-horizon
 RUN_DIR=/run/zero-horizon
@@ -39,6 +45,8 @@ usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
                   [--mode auto|zero-os|host-os] [--cp167-socket PATH]
                   [--no-systemd] [--skip-deps] [--repo-dir DIR] [--branch BRANCH]
                   [--panel-port PORT] [--no-panel]
+ERA read-only guard: bash install.sh --phase8-lab-preflight [--help]
+
 Build-only staging (no install, enrollment, signing or service start):
   install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf|platform-owned-amf
              --stage-terminal-host NEW_DIR --terminal-build-target TARGET_DIR
@@ -100,6 +108,14 @@ fi
 if [ "$TERMINAL_HOST_VARIANT" != default ] || [ -n "$TERMINAL_BUILD_TARGET" ]; then
   echo "install.sh: AMF variant and variant target options require explicit build-only staging; normal install remains the standard host" >&2
   exit 2
+fi
+
+# An ordinary reinstall would bypass the outstanding ERA recovery gates.
+# Build-only staging above cannot replace an installed executable.
+if [[ -e /var/backups/zero-horizon-phase8-pre-20261229-054717 ||
+      -e /data/zeromium-build/candidates/phase8-cpu-only-91e7818 ]]; then
+  echo 'ERA lab install blocked pending recovery and activation approval. Use --phase8-lab-preflight.' >&2
+  exit 1
 fi
 
 case "$PANEL_PORT" in

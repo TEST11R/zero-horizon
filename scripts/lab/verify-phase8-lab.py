@@ -119,7 +119,144 @@ def stage(source, parent, public=PUBLIC):
         os.close(out)
 
 
+
+# The requested build and the currently signed build remain separate.
+REQUESTED = "496f5450cc87c2e70d9056e110915ec34380540e013dda2f7950d087562a59d1"
+CANDIDATE = "/data/zeromium-build/candidates/phase8-cpu-only-91e7818"
+BACKUP = "/var/backups/zero-horizon-phase8-pre-20261229-054717"
+BACKUP_PIN = "0b403532603e83ae91f3ae8a3fdbe59f9bc81315cef9734124029ec945c7966c"
+
+
+def private_dir(path):
+    fd = directory(path)
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        os.close(fd)
+        raise ValueError("private directory required")
+    return fd
+
+
+def file_hash(root, name, limit):
+    parts = name.split("/")
+    require(all(p not in ("", ".", "..") for p in parts))
+    fd = os.dup(root)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        raw = os.open(parts[-1], os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, dir_fd=fd)
+        with os.fdopen(raw, "rb") as f:
+            st = os.fstat(raw)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and 0 < st.st_size <= limit)
+            h = hashlib.sha256()
+            left = st.st_size
+            while left:
+                chunk = f.read(min(left, 1024 * 1024))
+                require(chunk)
+                h.update(chunk)
+                left -= len(chunk)
+            require(not f.read(1) and os.fstat(raw).st_ctime_ns == st.st_ctime_ns)
+            return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def rollback_inventory(path, pin):
+    fd = private_dir(path)
+    try:
+        raw = read(fd, "SHA256SUMS", 16384)
+        require(digest(raw) == pin)
+        seen = set()
+        for line in raw.decode("ascii").splitlines():
+            expected, name = line.split("  ", 1)
+            require(name not in seen and len(seen) < 64)
+            seen.add(name)
+            limit = 512 << 20 if name == "zero-horizon.online.tar" else 64 << 20
+            require(file_hash(fd, name, limit) == expected)
+        require({"zero-horizon.online.tar", "bin/zero-ssdb-running-executable",
+                 "bin/zero-horizon-running-executable", "systemd/zero-horizon.service"} <= seen)
+        return len(seen)
+    finally:
+        os.close(fd)
+
+
+def candidate_check(path):
+    fd = directory(path)
+    try:
+        require(digest(read(fd, "SHA256SUMS", 4096)) == REQUESTED)
+        if SIG not in os.listdir(fd):
+            return "signature missing"
+        if MANIFEST != REQUESTED:
+            return "fresh signature pin requires independent verification"
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            verify(fd, Path(tmp), PUBLIC)
+        return "signature and files verified, lab only"
+    finally:
+        os.close(fd)
+
+
+def config_check(args):
+    require(args.config and args.config_sha256)
+    path = Path(args.config)
+    fd = private_dir(path.parent)
+    try:
+        st = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        require(st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o600)
+        require(file_hash(fd, path.name, 65536) == args.config_sha256)
+        return "digest matched, runtime --check-amf still required"
+    finally:
+        os.close(fd)
+
+
+def native_check(args):
+    import runpy
+    require(args.native_dir and args.evidence_sha256 and args.origin_sha256
+            and args.application and args.generation and args.source_epoch)
+    evidence = runpy.run_path(str(Path(__file__).resolve().with_name("ssdb-evidence.py")))
+    original = os.open(".", DIR)
+    try:
+        fd = private_dir(args.native_dir)
+        try:
+            os.fchdir(fd)
+            evidence["check"](args.evidence_sha256, args.origin_sha256, args.application,
+                              args.generation, args.source_epoch)
+        finally:
+            os.close(fd)
+    finally:
+        os.fchdir(original)
+        os.close(original)
+    return "intake matched, independent native recovery unqualified"
+
+
+def preflight(argv):
+    import argparse
+    p = argparse.ArgumentParser(description="ERA lab diagnostics only. No activation.")
+    for arg in ("config", "config-sha256", "native-dir", "evidence-sha256",
+                "origin-sha256", "application"):
+        p.add_argument("--" + arg)
+    p.add_argument("--generation", type=int)
+    p.add_argument("--source-epoch", type=int)
+    args = p.parse_args(argv)
+    checks = [
+        ("candidate", lambda: candidate_check(CANDIDATE)),
+        ("configuration", lambda: config_check(args)),
+        ("native SSDB", lambda: native_check(args)),
+        ("online rollback files", lambda: f"{rollback_inventory(BACKUP, BACKUP_PIN)} hashes matched"),
+    ]
+    for label, check in checks:
+        try:
+            result = check()
+        except (ValueError, OSError, subprocess.SubprocessError):
+            result = "missing or refused"
+        print(label, result, sep=" — ")
+    # The existing native intake verifies metadata only. No combination of
+    # flags can assert a current restore witness or authorize a service stop.
+    sys.exit("BLOCKED: native recovery and consistent rollback not qualified. No changes made.")
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--preflight"]:
+        preflight(sys.argv[2:])
     if len(sys.argv) != 4 or sys.argv[1] != "--era-lab-only":
         sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT")
     try:
