@@ -316,13 +316,22 @@ pub fn open_ordinary_recovery(
     if witness.enrollment_generation != current.generation {
         return Err(Refusal::Recovery);
     }
-    let Connections {
-        ship,
-        admin,
-        commercial,
-        vault: _,
-        radio,
-    } = open(root, current)?;
+    // Keep all mount, host and key integrity checks. Do not load a Vault
+    // session signer just to discard it during ordinary recovery.
+    let mounts = validate(root, current)?;
+    let [ship, admin, commercial, radio] = selection::select(
+        &mounts,
+        |(_, ep)| matches!(ep.profile, Profile::Private),
+        |(path, expected)| {
+            let opened = Session::open(path).map_err(|_| Refusal::Session)?;
+            same_endpoint(expected, opened.endpoint())?;
+            Ok(opened)
+        },
+        Refusal::Descriptor,
+    )?;
+    if validate(root, current)? != mounts {
+        return Err(Refusal::Descriptor);
+    }
     let ordinary = OrdinaryConnections {
         ship,
         admin,
@@ -493,3 +502,4 @@ mod tests {
 }
 
 pub mod migration;
+mod selection;
