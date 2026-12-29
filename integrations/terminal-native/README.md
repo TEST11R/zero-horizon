@@ -33,7 +33,7 @@ Run `bash check-pagination.sh` in a trusted offline build with the pinned
 dependency available. This compile-only probe checks both Session method
 shapes. Success alone cannot establish correct engine semantics.
 
-Pinned canonical GRID revision: `2e42809b6bc81d92618fc3add7f74e2e6f01724f` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
+Previous canonical GRID revision: `2e42809b6bc81d92618fc3add7f74e2e6f01724f` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
 
 ERA ARM64 offline Rust 1.89: 147 canonical regression tests passed (initial parallel graph-walk assertion passed alone and in the full serial intake suite), strict workspace Clippy, format, public docs and optimized release passed. Final real Unix-engine focused test passed. This integration crate was validated against the exact recovered canonical source via a disposable local path dependency: five boundary tests, strict Clippy and the two-method pagination compile probe passed. This historical compile probe used the exact recovered local source; the separate native build below now resolves the published canonical git pin with a locked manifest. Full serving remains gated; no live changes.
 
@@ -91,3 +91,60 @@ native host executable, stale-evidence refusal and critical serving refusal.
 Strict Clippy passed for the boundary; the legacy domain/control crates retain
 their existing separate lint findings. The production Terminal state, trusted
 owner witness provisioning and critical Vault release are not qualified.
+
+## Offline ordinary staging
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+`migration::stage_table` is a trusted host library operation. No installer or
+live launcher calls it. It requires an immutable private legacy source, an
+independently enrolled disposable native destination held exclusively offline,
+and current independent approval for the exact Transfer. The trusted caller
+must bind source descriptor and table digests, unchanged host identity,
+destination mounts, full-table visibility, schema compatibility, fresh table
+witnesses and the named ordinary lane. Never calculate trust from the data
+being restored. The authorization callback must reject expired, revoked,
+consumed or incomplete authority. Native engine authorization remains required.
+
+Only one compact canonical legacy table of 1–16 rows up to 64 KiB is accepted.
+GRID sets each new version to the next rack generation. All input versions
+must already match it. Mixed versions, references, noncanonical or duplicate
+rows, oversized batches and unsupported scalar types are refused. Do not
+manufacture generations or replay updates to force a match. No Vault lane
+exists. The pinned GUARDIAN rewrap quorum does not grant credential access.
+
+The target must be empty. The signed snapshot check and commit are separate
+operations, so exclusive writer fencing is mandatory. The one atomic insert
+is followed by independent signed readback of row IDs, versions, values and
+exhaustion at the acknowledged generation. Any uncertainty after submission
+quarantines the stage. Never automatically retry or publish it. Require new
+independent witnesses before any further staging. Preserve the original.
+
+Run only the disposable test with verified ARCUM_SSDB_BIN and ARCUM_SSDB_SHA256
+using `cargo test --release --test native_recovery migration_only -- --ignored --exact`.
+It uses synthetic credentials and exercises the Ship lane. Its test-only
+authorization closure is not an owner approval implementation. Actual legacy
+state generally needs a canonical version-preserving typed importer. The
+native ciphertext backup restore API cannot ingest these JSON tables.
+
+## Historical reconciliation
+
+The native manifests and separate native lock now pin GRID
+`a1bad442dc705457b856f17a1f7124bac0dcef78` on `work/ordinary-history-proof-20261229`.
+Use `migration::reconcile_table` under the same independent approval,
+full visibility and exclusive custody as staging. This path performs zero writes.
+It compares the complete small ordinary table (up to 16 rows), including
+mixed row versions, against a freshly authorized single-generation projection
+and fences it again after comparison. A missing, additional, stale or changed
+row refuses the proof. A reference must match exactly and its target must be
+present at that version in the same table, rack and epoch. Cross-table or
+unresolved links are deliberately unsupported. No target authority is inferred.
+The write path still rejects all references and incompatible versions.
+
+GRID's native authenticated restore preserves snapshot bytes, including row
+versions. It requires a higher epoch and a distinct key. The native regression
+test `history_restore` establishes that the original serial reference no
+longer resolves locally after this restore. Reissuing it would change the
+record. Legacy JSON has no authenticated native recovery point, replay
+ledger or authorized epoch-transition certificate. No import or activation
+authority is created by matching the rows. Vault remains closed.
