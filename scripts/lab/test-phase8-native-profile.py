@@ -37,6 +37,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in v["NATIVE_FILES"] - {"build-receipt.json"}:
         (source / name).write_bytes(("synthetic-test-only:" + name).encode())
     receipt = {"mode":"platform-owned-native-grid","canonical_grid_revision":GRID,
+               "commit":"a"*40,"tree":"b"*40,
+               "launcher_sha256":{name:digest((source/name).read_bytes()) for name in v["NATIVE_LAUNCHERS"]},
                "release_signed":False,"activation_authorized":False,"anp_production_ready":False,
                "artifacts":{name:{"sha256":digest((source/name).read_bytes())} for name in v["NATIVE_ARTIFACTS"]}}
     receipt["artifacts"]["mini-horizon-runtime-amf"]["features"]=["external-auth","native-durable"]
@@ -67,5 +69,7 @@ with tempfile.TemporaryDirectory() as tmp:
     receipt["activation_authorized"]=True;m2,s2=sign();reject(lambda:native(m2,s2))
     receipt["activation_authorized"]=False
     receipt["artifacts"]["ssdb"]["sha256"]="0"*64;m2,s2=sign();reject(lambda:native(m2,s2))
+    receipt["artifacts"]["ssdb"]["sha256"]=digest((source/"ssdb").read_bytes())
+    receipt["launcher_sha256"]["zero-horizon-panel"]="0"*64;m2,s2=sign();reject(lambda:native(m2,s2))
     assert not list(root.glob(".pending-*"))
     print("NATIVE-PROFILE-SIGNATURE-PASS exact Ed25519 signature and checksums; profile, tamper, missing/extra, wrong features, receipt and activation refusal")

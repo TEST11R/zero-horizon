@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+"""Build an unsigned native-grid lab package from a completed stage.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+No signing, service management, activation, or private key access.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import stat
+
+v = runpy.run_path(str(Path(__file__).resolve().with_name("verify-phase8-lab.py")))
+require = v["require"]
+directory = v["directory"]
+read = v["read"]
+digest = v["digest"]
+
+
+def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin):
+    require(v["valid_git_pin"](commit) and v["valid_git_pin"](tree))
+    require(v["valid_pin"](receipt_pin) and v["valid_pin"](log_pin))
+    stage, log, status, output = map(Path, (stage, log, status, output))
+    require(all(p.is_absolute() and ".." not in p.parts for p in (stage, log, status, output)))
+    require(output.parent.resolve(strict=True) == output.parent)
+    require(not output.exists() and not output.is_symlink())
+    require(output.parent != stage and not output.is_relative_to(stage))
+    parent = directory(output.parent)
+    stagefd = None
+    binfd = None
+    created = False
+    try:
+        stagefd = directory(stage)
+        parent_info = os.fstat(parent)
+        require(parent_info.st_uid == os.geteuid() and stat.S_IMODE(parent_info.st_mode) == 0o700)
+        require(set(os.listdir(stagefd)) == {"bin", "build-receipt.json"})
+        binfd = os.open("bin", v["DIR"], dir_fd=stagefd)
+        require(set(os.listdir(binfd)) == v["NATIVE_EXEC"])
+        receipt_bytes = read(stagefd, "build-receipt.json", 65536)
+        require(digest(receipt_bytes) == receipt_pin)
+        receipt = json.loads(receipt_bytes)
+        require(isinstance(receipt, dict))
+        require(receipt.get("commit") == commit and receipt.get("tree") == tree)
+        for evidence, expected_hash in ((status, None), (log, log_pin)):
+            fd = directory(evidence.parent)
+            try:
+                body = read(fd, evidence.name, 4 << 20)
+            finally:
+                os.close(fd)
+            if expected_hash is None:
+                require(body == b"STAGE_EXIT=0\n")
+            else:
+                require(digest(body) == expected_hash)
+                build_log = body
+        # The private destination is dedicated and exclusive. Nothing is
+        # executable until the independently signed profile is verified.
+        os.mkdir(output.name, mode=0o700, dir_fd=parent)
+        created = True
+        observed = {}
+        for name in sorted(v["NATIVE_EXEC"]):
+            data = read(binfd, name, 32 << 20)
+            target = output / name
+            with target.open("xb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            target.chmod(0o400)
+            observed[name] = digest(data)
+        v["verify_native_receipt"](receipt, observed)
+        for name, data in (("build-receipt.json", receipt_bytes), ("build.log", build_log)):
+            with (output / name).open("xb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            (output / name).chmod(0o400)
+            observed[name] = digest(data)
+        require(set(observed) == v["NATIVE_FILES"])
+        manifest = "".join(observed[name] + "  " + name + "\n" for name in sorted(observed)).encode("ascii")
+        with (output / "SHA256SUMS").open("xb") as f:
+            f.write(manifest)
+            f.flush()
+            os.fsync(f.fileno())
+        (output / "SHA256SUMS").chmod(0o400)
+        result = directory(output)
+        try:
+            os.fsync(result)
+        finally:
+            os.close(result)
+        os.fsync(parent)
+        return digest(manifest)
+    except BaseException:
+        if created:
+            shutil.rmtree(output)
+        raise
+    finally:
+        if binfd is not None:
+            os.close(binfd)
+        if stagefd is not None:
+            os.close(stagefd)
+        os.close(parent)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", required=True)
+    parser.add_argument("--build-log", required=True)
+    parser.add_argument("--stage-status", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--tree", required=True)
+    parser.add_argument("--receipt-sha256", required=True)
+    parser.add_argument("--log-sha256", required=True)
+    args = parser.parse_args()
+    os.umask(0o077)
+    pin = prepare(args.stage, args.build_log, args.stage_status, args.output,
+                  args.commit, args.tree, args.receipt_sha256, args.log_sha256)
+    print("UNSIGNED_BUILD_ONLY", pin)
+
+
+if __name__ == "__main__":
+    main()

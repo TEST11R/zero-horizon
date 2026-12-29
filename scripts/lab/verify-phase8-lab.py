@@ -27,10 +27,11 @@ FILES = EXEC | set("STATUS build.log build.sh clients.log clients.sh modes.log".
 # A distinct explicit profile for the canonical recovery build. A legacy
 # manifest cannot be reinterpreted as this profile or vice versa.
 NATIVE_EXEC = EXEC | {"ssdb", "zh-t4-worker", "verify-phase8-lab.py"}
-NATIVE_FILES = NATIVE_EXEC | (FILES - EXEC) | {"build-receipt.json"}
+NATIVE_FILES = NATIVE_EXEC | {"build-receipt.json", "build.log"}
 NATIVE_ARTIFACTS = set("""arcum-zh-host zh-t4-worker ssdb mini-horizon-app-install
 mini-horizon-host mini-horizon-local-pair mini-horizon-mcp
 mini-horizon-runtime-amf zh-module-worker""".split())
+NATIVE_LAUNCHERS = NATIVE_EXEC - NATIVE_ARTIFACTS
 PUBLIC = "/var/lib/zeromium-lab/checkpoints/grok/owner-key-LAB/owner-ed25519.pub"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
@@ -74,6 +75,34 @@ def valid_pin(pin):
     return isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)
 
 
+def valid_git_pin(pin):
+    return isinstance(pin, str) and len(pin) == 40 and all(c in "0123456789abcdef" for c in pin)
+
+
+def verify_native_receipt(receipt, observed):
+    """Verify build-only custody; neither this nor a lab signature grants activation."""
+    require(isinstance(receipt, dict) and receipt.get("mode") == "platform-owned-native-grid"
+            and valid_git_pin(receipt.get("commit")) and valid_git_pin(receipt.get("tree"))
+            and receipt.get("canonical_grid_revision") == "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+            and receipt.get("release_signed") is False
+            and receipt.get("activation_authorized") is False
+            and receipt.get("anp_production_ready") is False)
+    require(set(observed) >= NATIVE_EXEC)
+    artifacts = receipt.get("artifacts")
+    require(isinstance(artifacts, dict) and set(artifacts) == NATIVE_ARTIFACTS)
+    for name, record in artifacts.items():
+        require(isinstance(record, dict) and record.get("sha256") == observed[name])
+    launchers = receipt.get("launcher_sha256")
+    require(isinstance(launchers, dict) and set(launchers) == NATIVE_LAUNCHERS)
+    require(all(launchers[name] == observed[name] for name in NATIVE_LAUNCHERS))
+    require(artifacts["mini-horizon-runtime-amf"].get("features") == ["external-auth", "native-durable"])
+    require(artifacts["arcum-zh-host"].get("features") == ["native-grid"]
+            and artifacts["zh-t4-worker"].get("features") == ["native-grid"])
+    require(artifacts["ssdb"].get("source_revision") == receipt["canonical_grid_revision"]
+            and artifacts["ssdb"].get("source_tree") == "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+            and valid_pin(artifacts["ssdb"].get("build_evidence_sha256")))
+
+
 def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
     require(profile in ("legacy", "native-grid"))
@@ -115,24 +144,7 @@ def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, 
         path.chmod(0o500 if name in executable else 0o400)
         observed[name] = digest(data)
     if profile == "native-grid":
-        # The signed receipt prevents accidental selection of a local or
-        # embedded/R2D2 build. No receipt can authorize live activation.
-        receipt = json.loads((dst / "build-receipt.json").read_text())
-        require(isinstance(receipt, dict) and receipt.get("mode") == "platform-owned-native-grid"
-                and receipt.get("canonical_grid_revision") == "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
-                and receipt.get("release_signed") is False
-                and receipt.get("activation_authorized") is False
-                and receipt.get("anp_production_ready") is False)
-        artifacts = receipt.get("artifacts")
-        require(isinstance(artifacts, dict) and set(artifacts) == NATIVE_ARTIFACTS)
-        for name, record in artifacts.items():
-            require(isinstance(record, dict) and record.get("sha256") == observed[name])
-        require(artifacts["mini-horizon-runtime-amf"].get("features") == ["external-auth", "native-durable"])
-        require(artifacts["arcum-zh-host"].get("features") == ["native-grid"]
-                and artifacts["zh-t4-worker"].get("features") == ["native-grid"])
-        require(artifacts["ssdb"].get("source_revision") == receipt["canonical_grid_revision"]
-                and artifacts["ssdb"].get("source_tree") == "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
-                and valid_pin(artifacts["ssdb"].get("build_evidence_sha256")))
+        verify_native_receipt(json.loads((dst / "build-receipt.json").read_text()), observed)
     subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
                    cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
 
