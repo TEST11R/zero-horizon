@@ -253,6 +253,9 @@ struct PrivateFile {
 }
 impl PrivateFile {
     fn open(path: &Path, max: u64) -> Result<Self, &'static str> {
+        Self::open_with_empty(path, max, false)
+    }
+    fn open_with_empty(path: &Path, max: u64, allow_empty: bool) -> Result<Self, &'static str> {
         let uid = rustix::process::geteuid().as_raw();
         if !path.is_absolute() || fs::canonicalize(path).ok().as_deref() != Some(path) {
             return Err("trusted provisioning path denied");
@@ -280,7 +283,7 @@ impl PrivateFile {
             || initial.uid() != uid
             || initial.mode() & 0o7777 != 0o600
             || initial.nlink() != 1
-            || initial.len() == 0
+            || (!allow_empty && initial.len() == 0)
             || initial.len() > max
         {
             return Err("trusted provisioning file identity or size denied");
@@ -790,6 +793,155 @@ pub fn prepare_recovered_runtime(
         store: Box::new(store),
         expected_local_public_key: local_public_key,
     })
+}
+
+#[cfg(feature = "native-durable")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialNativeImportConfig {
+    format: String,
+    recovery_config_sha256: String,
+    source_backup_directory: PathBuf,
+    snapshot_sha256: String,
+    floor_sha256: String,
+    empty_log_sha256: String,
+    max_steps: u16,
+    steps_per_window: u8,
+    window_seconds: u16,
+    permit_finalize: bool,
+}
+#[cfg(feature = "native-durable")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeImportOutcome {
+    Staged { observed_chunks: usize, ready: bool },
+    Published { revision: u64, sequence: u64 },
+}
+
+/// Explicit offline migration only. No listener, no new witness or grant,
+/// no write to the original backup, no automatic retry on refusal.
+#[cfg(feature = "native-durable")]
+pub fn import_checkpointed_native(
+    recovery_path: &Path,
+    recovery_digest: &str,
+    source_path: &Path,
+    source_digest: &str,
+    finalize: bool,
+) -> Result<NativeImportOutcome, &'static str> {
+    use crate::native_snapshot::{ImportProgress, NativeSnapshot, NativeWitnessStore};
+    use zh_platform::durable::{
+        MAX_PAYLOAD_BYTES, SsdbWitnessPublisher, recover_checkpointed_runtime_record,
+    };
+    let raw = read_expected(source_path, MAX_CONFIG, source_digest)?;
+    let plan: InitialNativeImportConfig =
+        serde_json::from_slice(&raw).map_err(|_| "invalid native import configuration")?;
+    if plan.format != "zh-native-initial-import-v1"
+        || plan.recovery_config_sha256 != recovery_digest
+        || !(1..=4096).contains(&plan.max_steps)
+        || !(1..=4).contains(&plan.steps_per_window)
+        || !(61..=120).contains(&plan.window_seconds)
+        || (finalize && !plan.permit_finalize)
+    {
+        return Err("native import plan refused");
+    }
+    // The source is an authenticated checkpointed backup, not a serving data
+    // directory. The exact frame, floor and zero-length append log are pinned.
+    let root = &plan.source_backup_directory;
+    let snapshot = read_expected(
+        &root.join("snapshot"),
+        MAX_PAYLOAD_BYTES + 56,
+        &plan.snapshot_sha256,
+    )?;
+    let floor = read_expected(&root.join("floor"), 64, &plan.floor_sha256)?;
+    let log = PrivateFile::open_with_empty(&root.join("append.log"), 0, true)?.read(0)?;
+    if amf_contracts::sha256_digest(&log) != plan.empty_log_sha256 {
+        return Err("native import log digest refused");
+    }
+    let record = recover_checkpointed_runtime_record(&snapshot, &floor, &log)
+        .map_err(|_| "native import checkpoint refused")?;
+    drop(snapshot);
+    let raw = read_expected(recovery_path, MAX_CONFIG, recovery_digest)?;
+    let config: NativeRecoveryConfig =
+        serde_json::from_slice(&raw).map_err(|_| "invalid native recovery configuration")?;
+    if config.format != "zh-native-durable-v1"
+        || config.publisher.is_empty()
+        || config.enrollment_generation == 0
+        || config.data.connection_file == config.witness.connection_file
+    {
+        return Err("native import target scope refused");
+    }
+    let local_public_key: [u8; 32] = hex_decode(&config.local_public_key)
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or("native import local key pin refused")?;
+    if local_public_key == [0; 32] {
+        return Err("native import local key pin refused");
+    }
+    let (data, data_pin) = open_recovery_mount(&config.data)?;
+    let (witness, witness_pin) = open_recovery_mount(&config.witness)?;
+    let native =
+        NativeSnapshot::new(data, &data_pin).map_err(|_| "native import target scope refused")?;
+    let authority = NativeWitnessStore::new(
+        witness,
+        &witness_pin,
+        config.publisher,
+        config.enrollment_generation,
+    )
+    .map_err(|_| "native import witness scope refused")?;
+    let current = authority
+        .read_witness()
+        .map_err(|_| "native import source authority unavailable")?
+        .ok_or("native import source authority missing")?;
+    let mut import = native
+        .begin_initial_import(&authority, &record, current)
+        .map_err(|_| "native import source or target refused")?;
+    let mut count = 0;
+    let mut ready = false;
+    let mut recent = std::collections::VecDeque::<std::time::Instant>::new();
+    let window = std::time::Duration::from_secs(u64::from(plan.window_seconds));
+    for _ in 0..plan.max_steps {
+        loop {
+            let now = std::time::Instant::now();
+            while recent
+                .front()
+                .is_some_and(|v| now.duration_since(*v) >= window)
+            {
+                recent.pop_front();
+            }
+            if recent.len() < usize::from(plan.steps_per_window) {
+                recent.push_back(now);
+                break;
+            }
+            let first = *recent.front().ok_or("native import pacing refused")?;
+            std::thread::sleep(window.saturating_sub(now.duration_since(first)));
+        }
+        match import
+            .advance()
+            .map_err(|_| "native import step refused; close and explicitly reconcile")?
+        {
+            ImportProgress::Observed { chunks } | ImportProgress::Staged { chunks } => {
+                count = chunks
+            }
+            ImportProgress::Ready => {
+                ready = true;
+                count = import.verified_chunks();
+                break;
+            }
+        }
+    }
+    if ready && finalize {
+        let witness = import
+            .finish()
+            .map_err(|_| "native initial publication refused; do not retry automatically")?;
+        Ok(NativeImportOutcome::Published {
+            revision: witness.revision,
+            sequence: witness.sequence,
+        })
+    } else {
+        Ok(NativeImportOutcome::Staged {
+            observed_chunks: count,
+            ready,
+        })
+    }
 }
 
 fn write_new_candidate(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {

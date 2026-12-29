@@ -4,7 +4,63 @@ use std::{path::PathBuf, process::ExitCode};
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("--trusted-amf-config") {
+    let first = args.next();
+    if matches!(
+        first.as_deref(),
+        Some("--native-import-stage" | "--native-import-finish")
+    ) {
+        #[cfg(feature = "native-durable")]
+        {
+            use zero_horizon_amf_upstream::startup::{
+                NativeImportOutcome, import_checkpointed_native,
+            };
+            let finalize = first.as_deref() == Some("--native-import-finish");
+            let rest: Vec<String> = args.collect();
+            let [ref recovery, ref recovery_sha, ref source, ref source_sha] = rest[..] else {
+                eprintln!(
+                    "usage: --native-import-stage|--native-import-finish RECOVERY_CONFIG RECOVERY_SHA SOURCE_CONFIG SOURCE_SHA"
+                );
+                return ExitCode::from(2);
+            };
+            return match import_checkpointed_native(
+                &PathBuf::from(recovery),
+                recovery_sha,
+                &PathBuf::from(source),
+                source_sha,
+                finalize,
+            ) {
+                Ok(NativeImportOutcome::Staged {
+                    observed_chunks,
+                    ready,
+                }) => {
+                    println!(
+                        "Native import staged: verified_chunks={observed_chunks} ready={ready} head_not_published=true"
+                    );
+                    if ready {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(3)
+                    }
+                }
+                Ok(NativeImportOutcome::Published { revision, sequence }) => {
+                    println!(
+                        "Native import verified and published head: revision={revision} sequence={sequence}; no runtime started"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Native initial import refused: {e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        #[cfg(not(feature = "native-durable"))]
+        {
+            eprintln!("native import support is not compiled");
+            return ExitCode::from(1);
+        }
+    }
+    if first.as_deref() != Some("--trusted-amf-config") {
         eprintln!(
             "usage: mini-horizon-runtime-amf --trusted-amf-config PRIVATE_FILE [--check-amf | existing runtime arguments with --platform-amf enabled]"
         );

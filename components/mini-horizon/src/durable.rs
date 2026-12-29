@@ -426,6 +426,42 @@ impl DurableStore for FileDurableStore {
     }
 }
 
+/// Recover one exact runtime record from an already checkpointed, immutable
+/// backup. This parser has no filesystem or mutation side effects. The
+/// caller must independently authenticate all three exact source files and
+/// the returned record before provisioning a new native placement.
+pub fn recover_checkpointed_runtime_record(
+    snapshot: &[u8],
+    floor: &[u8],
+    append_log: &[u8],
+) -> Result<DurableRecord, DurableError> {
+    if !append_log.is_empty() {
+        return Err(DurableError::Tampered);
+    }
+    let floor = std::str::from_utf8(floor)
+        .map_err(|_| DurableError::Tampered)?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| DurableError::Tampered)?;
+    let (sequence, payload) = decode_frame(snapshot)?;
+    if sequence == 0 || sequence != floor {
+        return Err(DurableError::RolledBack);
+    }
+    let disk: BTreeMap<String, ReadRecord> =
+        serde_json::from_slice(&payload).map_err(|_| DurableError::Tampered)?;
+    let mut records: BTreeMap<String, DurableRecord> =
+        disk.into_iter().map(|(k, r)| (k, r.0)).collect();
+    verify_records(&records)?;
+    if records.len() != 1 {
+        return Err(DurableError::Tampered);
+    }
+    let record = records.remove(SNAPSHOT_KEY).ok_or(DurableError::Missing)?;
+    if record.sequence != sequence || record.key != SNAPSHOT_KEY {
+        return Err(DurableError::Tampered);
+    }
+    Ok(record)
+}
+
 pub fn persist_snapshot<S: DurableStore + ?Sized>(
     store: &mut S,
     revision: u64,
@@ -574,4 +610,62 @@ fn read_floor(path: &Path) -> Result<u64, DurableError> {
     text.trim()
         .parse::<u64>()
         .map_err(|_| DurableError::Tampered)
+}
+
+#[cfg(test)]
+mod checkpointed_import_tests {
+    use super::*;
+    #[test]
+    fn exact_checkpoint_import_preserves_legacy_and_compact_payloads() {
+        let mut mem = MemoryDurableStore::default();
+        let payload = format!("{{\"state\":\"{}\"}}", "x".repeat(128));
+        let record = mem.put(SNAPSHOT_KEY, 18_942, payload.as_bytes()).unwrap();
+        let legacy = serde_json::to_vec(&BTreeMap::from([(SNAPSHOT_KEY, &record)])).unwrap();
+        let compact =
+            serde_json::to_vec(&BTreeMap::from([(SNAPSHOT_KEY, disk_record(&record))])).unwrap();
+        for body in [legacy, compact] {
+            let frame = encode_frame(record.sequence, &body).unwrap();
+            assert_eq!(
+                recover_checkpointed_runtime_record(&frame, b"1", b""),
+                Ok(record.clone())
+            );
+            assert_eq!(
+                recover_checkpointed_runtime_record(&frame, b"2", b""),
+                Err(DurableError::RolledBack)
+            );
+            assert_eq!(
+                recover_checkpointed_runtime_record(&frame, b"1", b"uncheckpointed"),
+                Err(DurableError::Tampered)
+            );
+            let mut corrupt = frame.clone();
+            let last = corrupt.len() - 1;
+            corrupt[last] ^= 1;
+            assert_eq!(
+                recover_checkpointed_runtime_record(&corrupt, b"1", b""),
+                Err(DurableError::Tampered)
+            );
+        }
+    }
+    #[test]
+    fn checkpoint_import_refuses_extra_or_mismatched_record() {
+        let mut mem = MemoryDurableStore::default();
+        let other = mem.put("other", 1, b"not runtime").unwrap();
+        let body = serde_json::to_vec(&BTreeMap::from([(SNAPSHOT_KEY, &other)])).unwrap();
+        let frame = encode_frame(1, &body).unwrap();
+        assert_eq!(
+            recover_checkpointed_runtime_record(&frame, b"1", b""),
+            Err(DurableError::Tampered)
+        );
+        let record = mem.put(SNAPSHOT_KEY, 1, b"state").unwrap();
+        let body = serde_json::to_vec(&BTreeMap::from([
+            (SNAPSHOT_KEY, &record),
+            ("other", &other),
+        ]))
+        .unwrap();
+        let frame = encode_frame(2, &body).unwrap();
+        assert_eq!(
+            recover_checkpointed_runtime_record(&frame, b"2", b""),
+            Err(DurableError::Tampered)
+        );
+    }
 }

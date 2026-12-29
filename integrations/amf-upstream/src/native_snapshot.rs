@@ -1163,6 +1163,10 @@ impl InitialImport<'_> {
             .min(ep.records as usize)
             .min(8)
     }
+    pub fn verified_chunks(&self) -> usize {
+        self.index
+    }
+
     /// One bounded observation or staging step. Any refusal is sticky for
     /// this importer. The caller must not automatically repeat a failed step.
     pub fn advance(&mut self) -> Result<ImportProgress, SnapshotError> {
@@ -2647,5 +2651,191 @@ mod tests {
         assert!(ColdReadPace::new(16, 60).is_err());
         assert!(ColdReadPace::new(16, 121).is_err());
         assert!(ColdReadPace::new(16, 61).is_ok());
+    }
+    #[cfg(feature = "external-auth")]
+    #[test]
+    #[ignore = "requires canonical GRID CLI; disposable owner-pinned checkpoint import"]
+    fn native_owner_pinned_checkpoint_operator_import() {
+        use crate::startup::import_checkpointed_native;
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use zh_platform::durable::{FileDurableStore, PublisherBoundWitness, SsdbWitnessPublisher};
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("zhs-ownerimport-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        for (app, table) in [("runtime", "snapshot"), ("witness", "current")] {
+            cli(
+                &bin,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &bin,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let descriptor = db.join("apps/runtime/connection");
+        let wd = db.join("apps/witness/connection");
+        let socket = Endpoint::read(&descriptor).unwrap().socket;
+        let ws = Endpoint::read(&wd).unwrap().socket;
+        let bind = || {
+            Session::open(&descriptor)
+                .unwrap()
+                .bind("snapshot")
+                .unwrap()
+        };
+        let wb = || Session::open(&wd).unwrap().bind("current").unwrap();
+        let ep = bind().endpoint().clone();
+        let wep = wb().endpoint().clone();
+        start(&mut lab, &bin, &db, &socket);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&ws).is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let backup = root.join("checkpoint-source");
+        fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
+        let mut source = FileDurableStore::open(&backup).unwrap();
+        let payload: Vec<u8> = (0..(CHUNK * 2 + 19)).map(|i| (i % 251) as u8).collect();
+        let record = source.put(KEY, 18_942, &payload).unwrap();
+        source.checkpoint().unwrap();
+        drop(source);
+        for name in ["snapshot", "floor", "append.log"] {
+            fs::set_permissions(backup.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let hashes = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+        let before = [
+            hashes(&backup.join("snapshot")),
+            hashes(&backup.join("floor")),
+            hashes(&backup.join("append.log")),
+        ];
+        let mut owner =
+            NativeWitnessStore::new(wb(), &wep, "lab.checkpoint.operator".into(), 7).unwrap();
+        let current = PublisherBoundWitness {
+            publisher: "lab.checkpoint.operator".into(),
+            generation: 7,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        owner.initialize(&current).unwrap();
+        let write_cfg = |name: &str, v: &serde_json::Value| {
+            let p = root.join(name);
+            let bytes = serde_json::to_vec(v).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+            let sha = format!("{:x}", Sha256::digest(&bytes));
+            (p, sha)
+        };
+        let (recovery, recovery_sha) = write_cfg(
+            "recovery.json",
+            &serde_json::json!({
+                "format":"zh-native-durable-v1","publisher":current.publisher,
+                "enrollment_generation":7,"local_public_key":hex::encode(zh_platform::auth::public_from_seed(&[23u8;32])),
+                "data":{"connection_file":descriptor,"connection_sha256":hashes(&descriptor),"table":"snapshot"},
+                "witness":{"connection_file":wd,"connection_sha256":hashes(&wd),"table":"current"}
+            }),
+        );
+        let mut plan = serde_json::json!({"format":"zh-native-initial-import-v1","recovery_config_sha256":recovery_sha,
+            "source_backup_directory":backup,"snapshot_sha256":before[0],"floor_sha256":before[1],"empty_log_sha256":before[2],
+            "max_steps":8,"steps_per_window":4,"window_seconds":61,"permit_finalize":false});
+        let (stage, stage_sha) = write_cfg("stage.json", &plan);
+        let mut wrong = plan.clone();
+        wrong["snapshot_sha256"] = serde_json::Value::String("0".repeat(64));
+        let (wrong_path, wrong_sha) = write_cfg("wrong-source.json", &wrong);
+        assert!(
+            import_checkpointed_native(&recovery, &recovery_sha, &wrong_path, &wrong_sha, false)
+                .is_err()
+        );
+        assert!(
+            import_checkpointed_native(&recovery, &recovery_sha, &stage, &"0".repeat(64), false)
+                .is_err()
+        );
+        assert!(
+            import_checkpointed_native(&recovery, &recovery_sha, &stage, &stage_sha, true).is_err()
+        );
+        let import_bin = PathBuf::from(
+            std::env::var_os("ARCUM_IMPORT_BIN").expect("qualified actual import CLI"),
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&import_bin).unwrap())),
+            std::env::var("ARCUM_IMPORT_BIN_SHA256").unwrap()
+        );
+        let output = Command::new(&import_bin)
+            .arg("--native-import-stage")
+            .arg(&recovery)
+            .arg(&recovery_sha)
+            .arg(&stage)
+            .arg(&stage_sha)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "actual stage CLI refused: {}",
+            output.status
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("verified_chunks=3 ready=true head_not_published=true")
+        );
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        assert!(native.head(&mut Requests::new()).unwrap().is_none());
+        plan["permit_finalize"] = serde_json::Value::Bool(true);
+        let (finish, finish_sha) = write_cfg("finish.json", &plan);
+        let output = Command::new(&import_bin)
+            .arg("--native-import-finish")
+            .arg(&recovery)
+            .arg(&recovery_sha)
+            .arg(&finish)
+            .arg(&finish_sha)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "actual finish CLI refused: {}",
+            output.status
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!(
+            "revision=18942 sequence={}; no runtime started",
+            record.sequence
+        )));
+        let (v, h) = native.head(&mut Requests::new()).unwrap().unwrap();
+        assert!(native.recover(h.witness(v)).is_ok_and(|r| r == record));
+        assert_eq!(owner.read_witness().unwrap(), Some(current));
+        assert_eq!(
+            [
+                hashes(&backup.join("snapshot")),
+                hashes(&backup.join("floor")),
+                hashes(&backup.join("append.log"))
+            ],
+            before
+        );
+        println!(
+            "NATIVE-OWNER-PINNED-IMPORT-PASS exact backup/floor/empty log, staged head absent, explicit finalize, source bytes unchanged"
+        );
     }
 }
