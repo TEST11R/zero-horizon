@@ -43,8 +43,10 @@ with tempfile.TemporaryDirectory() as tmp:
                "artifacts":{name:{"sha256":digest((source/name).read_bytes())} for name in v["NATIVE_ARTIFACTS"]}}
     receipt["artifacts"]["mini-horizon-runtime-amf"]["features"]=["external-auth","native-durable"]
     receipt["artifacts"]["zh-segmented-import"]["features"]=["external-auth","native-durable"]
+    receipt["terminal_grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
     for name in ("arcum-zh-host","zh-t4-worker"):
         receipt["artifacts"][name]["features"]=["native-grid"]
+        receipt["artifacts"][name]["grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
     receipt["artifacts"]["ssdb"]["source_revision"]=GRID
     receipt["artifacts"]["ssdb"]["source_tree"]="5a81d9b94b60434992d8c502dadcd757aef6ae2f"
     receipt["artifacts"]["ssdb"]["build_evidence_sha256"]="1"*64
@@ -67,6 +69,10 @@ with tempfile.TemporaryDirectory() as tmp:
     receipt["artifacts"]["mini-horizon-runtime-amf"]["features"]=["external-auth","r2d2-provider"]
     m2,s2=sign();reject(lambda:native(m2,s2))
     receipt["artifacts"]["mini-horizon-runtime-amf"]["features"]=["external-auth","native-durable"]
+    receipt["terminal_grid_client_revision"]=GRID;m2,s2=sign();reject(lambda:native(m2,s2))
+    receipt["terminal_grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
+    receipt["artifacts"]["zh-t4-worker"]["grid_client_revision"]=GRID;m2,s2=sign();reject(lambda:native(m2,s2))
+    receipt["artifacts"]["zh-t4-worker"]["grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
     receipt["activation_authorized"]=True;m2,s2=sign();reject(lambda:native(m2,s2))
     receipt["activation_authorized"]=False
     receipt["artifacts"]["ssdb"]["sha256"]="0"*64;m2,s2=sign();reject(lambda:native(m2,s2))

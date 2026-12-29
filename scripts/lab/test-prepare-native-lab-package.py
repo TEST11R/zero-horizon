@@ -30,8 +30,10 @@ with tempfile.TemporaryDirectory() as tmp:
         "launcher_sha256":{name:digest((bins/name).read_bytes()) for name in v["NATIVE_LAUNCHERS"]}}
     receipt["artifacts"]["mini-horizon-runtime-amf"]["features"]=["external-auth","native-durable"]
     receipt["artifacts"]["zh-segmented-import"]["features"]=["external-auth","native-durable"]
+    receipt["terminal_grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
     for name in ("arcum-zh-host","zh-t4-worker"):
         receipt["artifacts"][name]["features"]=["native-grid"]
+        receipt["artifacts"][name]["grid_client_revision"]=v["NATIVE_HISTORY_CLIENT"]
     receipt["artifacts"]["ssdb"].update(source_revision=receipt["canonical_grid_revision"],
         source_tree="5a81d9b94b60434992d8c502dadcd757aef6ae2f",build_evidence_sha256="1"*64)
     rp=stage/"build-receipt.json"; rp.write_text(json.dumps(receipt))

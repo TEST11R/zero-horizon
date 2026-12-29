@@ -32,6 +32,7 @@ NATIVE_ARTIFACTS = set("""arcum-zh-host zh-t4-worker ssdb mini-horizon-app-insta
 mini-horizon-host mini-horizon-local-pair mini-horizon-mcp
 mini-horizon-runtime-amf zh-module-worker zh-segmented-import""".split())
 NATIVE_LAUNCHERS = NATIVE_EXEC - NATIVE_ARTIFACTS
+NATIVE_HISTORY_CLIENT = "a1bad442dc705457b856f17a1f7124bac0dcef78"
 PUBLIC = "/var/lib/zeromium-lab/checkpoints/grok/owner-key-LAB/owner-ed25519.pub"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
@@ -84,6 +85,7 @@ def verify_native_receipt(receipt, observed):
     require(isinstance(receipt, dict) and receipt.get("mode") == "platform-owned-native-grid"
             and valid_git_pin(receipt.get("commit")) and valid_git_pin(receipt.get("tree"))
             and receipt.get("canonical_grid_revision") == "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+            and receipt.get("terminal_grid_client_revision") == NATIVE_HISTORY_CLIENT
             and receipt.get("release_signed") is False
             and receipt.get("activation_authorized") is False
             and receipt.get("anp_production_ready") is False)
@@ -97,8 +99,9 @@ def verify_native_receipt(receipt, observed):
     require(all(launchers[name] == observed[name] for name in NATIVE_LAUNCHERS))
     require(all(artifacts[name].get("features") == ["external-auth", "native-durable"]
                 for name in ("mini-horizon-runtime-amf", "zh-segmented-import")))
-    require(artifacts["arcum-zh-host"].get("features") == ["native-grid"]
-            and artifacts["zh-t4-worker"].get("features") == ["native-grid"])
+    require(all(artifacts[name].get("features") == ["native-grid"]
+                and artifacts[name].get("grid_client_revision") == NATIVE_HISTORY_CLIENT
+                for name in ("arcum-zh-host", "zh-t4-worker")))
     require(artifacts["ssdb"].get("source_revision") == receipt["canonical_grid_revision"]
             and artifacts["ssdb"].get("source_tree") == "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
             and valid_pin(artifacts["ssdb"].get("build_evidence_sha256")))
