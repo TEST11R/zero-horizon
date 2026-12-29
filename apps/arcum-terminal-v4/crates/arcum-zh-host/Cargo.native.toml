@@ -7,6 +7,9 @@ publish.workspace = true
 rust-version.workspace = true
 description = "Zero Horizon host-mode launcher for real Arcum Terminal V4 User and Admin surfaces"
 
+# The sole example, phase8_install_lab, requires bundled libssdb provisioning.
+autoexamples = false
+
 [[bin]]
 name = "arcum-zh-host"
 path = "src/main.rs"
