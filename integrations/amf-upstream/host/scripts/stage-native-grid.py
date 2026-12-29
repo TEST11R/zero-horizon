@@ -23,6 +23,11 @@ def git(source, *args):
 
 
 GRID_REVISION = "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+WITNESSED_GRID_REVISION = "feb8a6a4d1d66f9e7a914f0d2aee5bcb59f51335"
+WITNESSED_GRID_TREE = "5801423e0f4ef8d4becdcfd3173b09f97869be6d"
+WITNESSED_GRID_BINARY = "1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5"
+WITNESSED_MIGRATION_LOG = "15ef4d314d1ca1196e406d274614431352587fafdb6e5339b94b6072effe3def"
+
 GRID_HISTORY_CLIENT_REVISION = "a1bad442dc705457b856f17a1f7124bac0dcef78"
 GRID_REPOSITORY = "https://github.com/TEST11R/ssdb-grid"
 
@@ -49,7 +54,7 @@ def verify_grid_client(manifest, lockfile, revision, *, workspace=False):
 
 
 
-def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin):
+def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin, *, mode="platform-owned-native-grid"):
     """CPU-only canonical GRID staging. No local store, signing or activation."""
     assert isinstance(ssdb_pin, str) and len(ssdb_pin) == 64
     assert all(c in "0123456789abcdef" for c in ssdb_pin)
@@ -62,8 +67,17 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     assert hashlib.sha256(proof_bytes).hexdigest()==evidence_pin and len(proof_bytes)<=65536
     engine_proof=json.loads(proof_bytes)
     assert isinstance(engine_proof,dict) and engine_proof.get("format")=="ssdb-native-build-v1"
-    assert engine_proof.get("source_revision")==GRID_REVISION
-    assert engine_proof.get("source_tree")=="5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    assert mode in ("platform-owned-native-grid","platform-owned-native-witnessed-grid")
+    witnessed = mode == "platform-owned-native-witnessed-grid"
+    revision = WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
+    expected_tree = WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    assert engine_proof.get("source_revision")==revision
+    assert engine_proof.get("source_tree")==expected_tree
+    if witnessed:
+        assert ssdb_pin == WITNESSED_GRID_BINARY
+        assert engine_proof.get("witnessed_migration_native_qualified") is True
+        assert engine_proof.get("migration_test_log_sha256")==WITNESSED_MIGRATION_LOG
+
     assert engine_proof.get("binary_sha256")==ssdb_pin
     assert engine_proof.get("strict_clippy") is True and engine_proof.get("release_verified") is True
     assert isinstance(engine_proof.get("tests_passed"),int) and engine_proof["tests_passed"]>=148
@@ -138,7 +152,9 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
                 "grid_client_revision": GRID_HISTORY_CLIENT_REVISION,"sha256":sha(artifact)}
     assert sha(ssdb)==ssdb_pin
     assert sha(evidence)==evidence_pin
-    built["ssdb"]=ssdb,{"source_revision":GRID_REVISION,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
+    built["ssdb"]=ssdb,{"source_revision":revision,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
+    if witnessed:
+        built["ssdb"][1].update(witnessed_migration_native_qualified=True, migration_test_log_sha256=WITNESSED_MIGRATION_LOG)
     assert git(source,"rev-parse","HEAD")==commit
     assert git(source,"rev-parse","HEAD^{tree}")==tree
     assert not git(source,"status","--porcelain")
@@ -157,8 +173,8 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         body=subprocess.check_output(["git","-C",str(source),"show","HEAD:"+relative])
         dest=bin_dir/name;dest.write_bytes(body);dest.chmod(0o755);scripts[name]=sha(dest)
     receipt={"label":"AI work, NOT RELEASE, not independently reviewed by a human specialist",
-        "mode":"platform-owned-native-grid","commit":commit,"tree":tree,
-        "canonical_grid_revision":GRID_REVISION,
+        "mode":mode,"commit":commit,"tree":tree,
+        "canonical_grid_revision":revision,
         "terminal_grid_client_revision":GRID_HISTORY_CLIENT_REVISION,
         "artifacts":{name:record for name,(_,record) in built.items()},
         "launcher_sha256":scripts,"release_signed":False,"activation_authorized":False,
@@ -171,7 +187,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid",))
+    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid"))
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--native-ssdb", required=True, type=Path)
@@ -190,12 +206,18 @@ def main():
     tree = git(source, "rev-parse", "HEAD^{tree}")
     target.mkdir(parents=True, exist_ok=True)
     marker = target / ".zh-terminal-host-mode"
+    # Both explicit native engine evidence profiles compile the exact same
+    # CPU-only Rust features and client revisions. External engine bytes
+    # are copied by receipt pin, not built in this target. Preserve the
+    # original compile-mode marker; no other variant can reuse it.
+    compile_mode = "platform-owned-native-grid"
+
     try:
         with marker.open("x") as out:
-            out.write(args.mode + "\n")
+            out.write(compile_mode + "\n")
     except FileExistsError:
-        assert marker.read_text().strip() == args.mode, "refuse cross-variant target reuse"
-    stage_platform_native(source,target,stage,commit,tree,args.native_ssdb,args.native_ssdb_sha256,args.native_ssdb_evidence,args.native_ssdb_evidence_sha256)
+        assert marker.read_text().strip() == compile_mode, "refuse cross-variant target reuse"
+    stage_platform_native(source,target,stage,commit,tree,args.native_ssdb,args.native_ssdb_sha256,args.native_ssdb_evidence,args.native_ssdb_evidence_sha256,mode=args.mode)
 
 
 if __name__ == "__main__":

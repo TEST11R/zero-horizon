@@ -1,0 +1,69 @@
+"""Synthetic lab signature over actual qualified witnessed GRID binary.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+"""
+import hashlib, json, os, runpy, shutil, stat, subprocess, tempfile
+from pathlib import Path
+
+v=runpy.run_path(str(Path(__file__).resolve().with_name("verify-phase8-lab.py")))
+p=runpy.run_path(str(Path(__file__).resolve().with_name("prepare-native-lab-package.py")))
+digest=lambda data:hashlib.sha256(data).hexdigest()
+engine=Path(os.environ["ARCUM_WITNESSED_ENGINE"])
+assert engine.is_absolute() and digest(engine.read_bytes())==v["WITNESSED_GRID_BINARY"]
+
+def reject(call):
+    try:
+        call()
+    except (ValueError,OSError,subprocess.SubprocessError):
+        return
+    raise AssertionError("witnessed profile accepted a mismatched custody input")
+
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    key=root/"fixture.key";pub=root/"fixture.pub"
+    subprocess.run(["/usr/bin/openssl","genpkey","-algorithm","ED25519","-out",str(key)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    subprocess.run(["/usr/bin/openssl","pkey","-in",str(key),"-pubout","-out",str(pub)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    der=subprocess.check_output(["/usr/bin/openssl","pkey","-pubin","-in",str(pub),"-outform","DER"])
+    v["verify"].__globals__["KEY"]=digest(pub.read_bytes())
+    v["verify"].__globals__["RAW_KEY"]=digest(der[-32:])
+    stage=root/"stage";stage.mkdir();bins=stage/"bin";bins.mkdir()
+    for name in v["NATIVE_EXEC"]:
+        (bins/name).write_bytes(("fixture:"+name).encode())
+    shutil.copyfile(engine,bins/"ssdb")
+    observed={name:digest((bins/name).read_bytes()) for name in v["NATIVE_EXEC"]}
+    receipt={"mode":"platform-owned-native-witnessed-grid","commit":"a"*40,"tree":"b"*40,
+        "canonical_grid_revision":v["WITNESSED_GRID_REVISION"],"terminal_grid_client_revision":v["NATIVE_HISTORY_CLIENT"],
+        "release_signed":False,"activation_authorized":False,"anp_production_ready":False,
+        "artifacts":{n:{"sha256":observed[n]} for n in v["NATIVE_ARTIFACTS"]},
+        "launcher_sha256":{n:observed[n] for n in v["NATIVE_LAUNCHERS"]}}
+    for n in ("mini-horizon-runtime-amf","zh-segmented-import"):
+        receipt["artifacts"][n]["features"]=["external-auth","native-durable"]
+    for n in ("arcum-zh-host","zh-t4-worker"):
+        receipt["artifacts"][n].update(features=["native-grid"],grid_client_revision=v["NATIVE_HISTORY_CLIENT"])
+    receipt["artifacts"]["ssdb"].update(source_revision=v["WITNESSED_GRID_REVISION"],source_tree=v["WITNESSED_GRID_TREE"],
+        build_evidence_sha256="1"*64,witnessed_migration_native_qualified=True,migration_test_log_sha256=v["WITNESSED_MIGRATION_LOG"])
+    rp=stage/"build-receipt.json";rp.write_text(json.dumps(receipt))
+    log=root/"build.log";log.write_text("synthetic signature, actual qualified engine bytes\n")
+    status=root/"stage.status";status.write_text("STAGE_EXIT=0\n")
+    out=root/"unsigned"
+    args=(stage,log,status,out,"a"*40,"b"*40,digest(rp.read_bytes()),digest(log.read_bytes()))
+    reject(lambda:p["prepare"](*args))
+    assert not out.exists()
+    manifest_pin=p["prepare"](*args,profile="native-witnessed-grid")
+    assert all(stat.S_IMODE((out/n).stat().st_mode)==0o600 for n in v["NATIVE_FILES"]|{"SHA256SUMS"})
+    assert not (out/v["SIG"]).exists()
+    subprocess.run(["/usr/bin/openssl","pkeyutl","-sign","-inkey",str(key),"-rawin","-in",str(out/"SHA256SUMS"),"-out",str(out/v["SIG"])],check=True)
+    sig_pin=digest((out/v["SIG"]).read_bytes())
+    reject(lambda:v["stage"](out,root,pub,manifest_pin=manifest_pin,signature_pin=sig_pin,profile="native-grid"))
+    dst=v["stage"](out,root,pub,manifest_pin=manifest_pin,signature_pin=sig_pin,profile="native-witnessed-grid")
+    assert digest((dst/"ssdb").read_bytes())==v["WITNESSED_GRID_BINARY"]
+    # Same signed-candidate gate; explicit engine, source tree and witnessed
+    # migration evidence remain distinct from the older native profile.
+    verify=v["verify_native_receipt"]
+    verify(receipt,observed,"native-witnessed-grid")
+    reject(lambda:verify(receipt,observed,"native-grid"))
+    rec=receipt["artifacts"]["ssdb"]
+    original=rec["source_tree"];rec["source_tree"]="0"*40;reject(lambda:verify(receipt,observed,"native-witnessed-grid"));rec["source_tree"]=original
+    original=rec["migration_test_log_sha256"];rec["migration_test_log_sha256"]="0"*64;reject(lambda:verify(receipt,observed,"native-witnessed-grid"));rec["migration_test_log_sha256"]=original
+    receipt["activation_authorized"]=True;reject(lambda:verify(receipt,observed,"native-witnessed-grid"));receipt["activation_authorized"]=False
+    bad=dict(observed);bad["ssdb"]="0"*64;reject(lambda:verify(receipt,bad,"native-witnessed-grid"))
+    print("WITNESSED_NATIVE_PROFILE_PASS actual engine exact pin, unsigned inert writable package, synthetic signature, old profile and altered custody refused")

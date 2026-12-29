@@ -33,6 +33,11 @@ mini-horizon-host mini-horizon-local-pair mini-horizon-mcp
 mini-horizon-runtime-amf zh-module-worker zh-segmented-import""".split())
 NATIVE_LAUNCHERS = NATIVE_EXEC - NATIVE_ARTIFACTS
 NATIVE_HISTORY_CLIENT = "a1bad442dc705457b856f17a1f7124bac0dcef78"
+WITNESSED_GRID_REVISION = "feb8a6a4d1d66f9e7a914f0d2aee5bcb59f51335"
+WITNESSED_GRID_TREE = "5801423e0f4ef8d4becdcfd3173b09f97869be6d"
+WITNESSED_GRID_BINARY = "1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5"
+WITNESSED_MIGRATION_LOG = "15ef4d314d1ca1196e406d274614431352587fafdb6e5339b94b6072effe3def"
+
 PUBLIC = "/var/lib/zeromium-lab/checkpoints/grok/owner-key-LAB/owner-ed25519.pub"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
@@ -80,11 +85,16 @@ def valid_git_pin(pin):
     return isinstance(pin, str) and len(pin) == 40 and all(c in "0123456789abcdef" for c in pin)
 
 
-def verify_native_receipt(receipt, observed):
+def verify_native_receipt(receipt, observed, profile="native-grid"):
     """Verify build-only custody; neither this nor a lab signature grants activation."""
-    require(isinstance(receipt, dict) and receipt.get("mode") == "platform-owned-native-grid"
+    require(profile in ("native-grid", "native-witnessed-grid"))
+    witnessed = profile == "native-witnessed-grid"
+    mode = "platform-owned-native-witnessed-grid" if witnessed else "platform-owned-native-grid"
+    revision = WITNESSED_GRID_REVISION if witnessed else "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+    tree = WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    require(isinstance(receipt, dict) and receipt.get("mode") == mode
             and valid_git_pin(receipt.get("commit")) and valid_git_pin(receipt.get("tree"))
-            and receipt.get("canonical_grid_revision") == "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+            and receipt.get("canonical_grid_revision") == revision
             and receipt.get("terminal_grid_client_revision") == NATIVE_HISTORY_CLIENT
             and receipt.get("release_signed") is False
             and receipt.get("activation_authorized") is False
@@ -103,15 +113,20 @@ def verify_native_receipt(receipt, observed):
                 and artifacts[name].get("grid_client_revision") == NATIVE_HISTORY_CLIENT
                 for name in ("arcum-zh-host", "zh-t4-worker")))
     require(artifacts["ssdb"].get("source_revision") == receipt["canonical_grid_revision"]
-            and artifacts["ssdb"].get("source_tree") == "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+            and artifacts["ssdb"].get("source_tree") == tree
             and valid_pin(artifacts["ssdb"].get("build_evidence_sha256")))
+    if witnessed:
+        require(observed["ssdb"] == WITNESSED_GRID_BINARY
+                and artifacts["ssdb"].get("witnessed_migration_native_qualified") is True
+                and artifacts["ssdb"].get("migration_test_log_sha256") == WITNESSED_MIGRATION_LOG)
+
 
 
 def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
-    require(profile in ("legacy", "native-grid"))
-    files = NATIVE_FILES if profile == "native-grid" else FILES
-    executable = NATIVE_EXEC if profile == "native-grid" else EXEC
+    require(profile in ("legacy", "native-grid","native-witnessed-grid"))
+    files = NATIVE_FILES if profile in ("native-grid","native-witnessed-grid") else FILES
+    executable = NATIVE_EXEC if profile in ("native-grid","native-witnessed-grid") else EXEC
     names = set(os.listdir(src))
     required = files | {SIG, "SHA256SUMS"}
     # Unsigned annotations are never copied or interpreted.
@@ -147,8 +162,8 @@ def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, 
         require(path.read_bytes() == data)
         path.chmod(0o500 if name in executable else 0o400)
         observed[name] = digest(data)
-    if profile == "native-grid":
-        verify_native_receipt(json.loads((dst / "build-receipt.json").read_text()), observed)
+    if profile in ("native-grid","native-witnessed-grid"):
+        verify_native_receipt(json.loads((dst / "build-receipt.json").read_text()), observed,profile)
     subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
                    cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
 
@@ -453,8 +468,11 @@ if __name__ == "__main__":
         elif len(sys.argv) == 6 and sys.argv[1] == "--era-native-lab-pinned":
             print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4],
                         signature_pin=sys.argv[5], profile="native-grid"))
+        elif len(sys.argv) == 6 and sys.argv[1] == "--era-witnessed-native-lab-pinned":
+            print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4],
+                        signature_pin=sys.argv[5], profile="native-witnessed-grid"))
         else:
             sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT or "
-                     "--era-lab-pinned|--era-native-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
+                     "--era-lab-pinned|--era-native-lab-pinned|--era-witnessed-native-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
     except (OSError, ValueError, subprocess.SubprocessError):
         sys.exit("lab verification refused")

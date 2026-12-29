@@ -1,0 +1,7 @@
+# Phase 8 — explicit witnessed native engine package profile
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The new build-only platform-owned-native-witnessed-grid and verifier native-witnessed-grid profiles pin the exact canonical repeated-migration engine feb8a6a4d1d66f9e7a914f0d2aee5bcb59f51335, tree 5801423e0f4ef8d4becdcfd3173b09f97869be6d and actual optimized ARM64 binary SHA-256 1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5. The actual migration regression log must match. Existing native-grid and legacy profiles remain distinct. Exact CPU compilation features and pinned AMF/history client revisions are shared; external engine bytes separately pinned. The unsigned package is inert and owner-writable, never locked; verification requires exact signed manifest/public key and explicit profile. No activation authority.
+
+Tests passed: actual new engine in synthetic signed candidate, wrong profile/pin/tree/evidence/activation refusal, unsigned writable/inert package; previous native profile and unsigned package regressions; existing real signed 76c52a1 copy/tamper/symlink/release refusal; existing build-only route test. Full-size native recovery remains running and new actual integrated stage requires complete engine build evidence and release qualification. No release, signing with actual owner key, or live change.
