@@ -1,0 +1,9 @@
+# Phase 8 — actual Zero Horizon staged recovery across native witness migration
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+The actual optimized `zh-segmented-import` CLI staged a three-chunk checkpoint with canonical native GRID, left the manifest unpublished, stopped the disposable engine, migrated the actual witness through independently signed source-terminal and destination-baseline FileWitness checkpoints, published and started the independently pinned new route, refused the outdated owner plan and explicitly used refreshed exact descriptor pins. `finish` preserved the existing 61-second authority pacing and `verify` recovered the exact original durable checkpoint. Source snapshot/floor/log digests remained unchanged. No new runtime or live activation was performed.
+
+Actual native test `actual_segmented_operator_witness_rollover_before_publication` passed 1/1, 65.97 seconds; strict native lib/tests Clippy passed. Test log SHA-256 d496ffd09d52fadbe306d6e80cee5454f2f396c6e49dce8eb1d1116b41e544a8; Clippy d7bf9e0c5b97b537bf860c8a039e4e80e63e07a2eeaad72e1a28bb5cc0ddd63a. Exact engine SHA-256 1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5 from canonical SSDB feb8a6a; isolated synthetic recorder helper SHA-256 f82b377be96ce0257122494b8c46831f040f3e3077d8c60a77fd0990bda9d3de published at fe3fe5a4496f143023b4f419f8b4224cdcba4295; actual Zero operator f8c90b8688896a682a2fb11fe128ce62e98e6edb005cb8b700ff147ea411b796; test binary 225d0b660f8e6bfd8f966262cb3db020181d49eaf066b08e95a26076e4e381e5.
+
+The existing serving engine pin and previously unsigned package are unchanged. This is actual small-scale cross-project recovery, not full-size qualification. Remaining gates include repeated rollover at full 20.6 MB scale, actual independent live RECORDER/Vault/consistent backup and signed integrated package. No authority, page, request or wake limit was increased.

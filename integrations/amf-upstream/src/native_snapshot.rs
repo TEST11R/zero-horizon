@@ -2071,6 +2071,306 @@ mod tests {
 
     #[cfg(feature = "external-auth")]
     #[test]
+    #[ignore = "requires exact canonical witnessed migration engine, independent synthetic recorder fixture, and actual segmented CLI"]
+    fn actual_segmented_operator_witness_rollover_before_publication() {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use zh_platform::durable::{FileDurableStore, PublisherBoundWitness};
+        let engine = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").unwrap());
+        let operator = PathBuf::from(std::env::var_os("ARCUM_SEGMENTED_BIN").unwrap());
+        let recorder = PathBuf::from(std::env::var_os("ARCUM_LAB_RECORDER_BIN").unwrap());
+        let hashes = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+        for (p, key) in [
+            (&engine, "ARCUM_SSDB_SHA256"),
+            (&operator, "ARCUM_SEGMENTED_BIN_SHA256"),
+            (&recorder, "ARCUM_LAB_RECORDER_SHA256"),
+        ] {
+            assert_eq!(hashes(p), std::env::var(key).unwrap());
+        }
+        let root = PathBuf::from(format!(
+            "/var/tmp/zhs-witnessed-rollover-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("fixture-only"))
+            .unwrap()
+            .write_all(b"zero-horizon disposable synthetic witness fixture v1\n")
+            .unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&engine, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+        ] {
+            cli(
+                &engine,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &engine,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let descriptor = |app: &str| db.join("apps").join(app).join("connection");
+        let bind =
+            |app: &str, table: &str| Session::open(descriptor(app)).unwrap().bind(table).unwrap();
+        let await_socket = |socket: &Path, lab: &mut Lab| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while UnixStream::connect(socket).is_err() {
+                assert!(
+                    lab.child.as_mut().unwrap().try_wait().unwrap().is_none()
+                        && Instant::now() < deadline,
+                    "synthetic native listener unavailable"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let stop = |lab: &mut Lab| {
+            cli(&engine, &["stop", dbs]);
+            let mut child = lab.child.take().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success());
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("synthetic native engine failed to stop");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let run = |args: &[&str]| Command::new(&engine).args(args).output().unwrap();
+        let run_ok = |args: &[&str]| {
+            let out = run(args);
+            assert!(
+                out.status.success(),
+                "native migration step refused: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let field = |text: &str, key: &str| {
+            text.split_whitespace()
+                .find_map(|w| w.strip_prefix(key))
+                .unwrap()
+                .to_owned()
+        };
+        let call_recorder = |mode: &str, slot: &str, source: &str, migration: &str, pin: &str| {
+            let out = Command::new(&recorder)
+                .args(["synthetic_recorder_step", "--ignored", "--nocapture"])
+                .env("ARCUM_LAB_RECORDER_ROOT", &root)
+                .env("ARCUM_LAB_RECORDER_MODE", mode)
+                .env("ARCUM_LAB_RECORDER_SLOT", slot)
+                .env("ARCUM_LAB_SOURCE", source)
+                .env("ARCUM_LAB_MIGRATION", migration)
+                .env("ARCUM_LAB_PLAN_PIN", pin)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "independent synthetic RECORDER refused"
+            );
+            let out = String::from_utf8(out.stdout).unwrap();
+            assert!(out.contains("SYNTHETIC_RECORDER_OK"));
+            (field(&out, "signer="), field(&out, "public="))
+        };
+        let wep = bind("witness", "current").endpoint().clone();
+        start(&mut lab, &engine, &db, &wep.socket);
+        await_socket(&bind("manifest", "snapshot").endpoint().socket, &mut lab);
+        await_socket(&bind("segment", "snapshot").endpoint().socket, &mut lab);
+        let backup = root.join("checkpoint");
+        fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
+        let mut local = FileDurableStore::open(&backup).unwrap();
+        let payload = (0..CHUNK * 2 + 19)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let record = local.put(KEY, 18943, &payload).unwrap();
+        local.checkpoint().unwrap();
+        drop(local);
+        for name in ["snapshot", "floor", "append.log"] {
+            fs::set_permissions(backup.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let old = [
+            hashes(&backup.join("snapshot")),
+            hashes(&backup.join("floor")),
+            hashes(&backup.join("append.log")),
+        ];
+        let expected = PublisherBoundWitness {
+            publisher: "lab.rollover.operator".into(),
+            generation: 7,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        let mut authority = NativeWitnessStore::new(
+            bind("witness", "current"),
+            &wep,
+            expected.publisher.clone(),
+            7,
+        )
+        .unwrap();
+        authority.initialize(&expected).unwrap();
+        drop(authority);
+        stop(&mut lab);
+        let (signer, public) = call_recorder("source", "original", "witness", "", "");
+        let witness_dir = root.join("recorders/original/witness");
+        start(&mut lab, &engine, &db, &wep.socket);
+        let mount = |app: &str, table: &str| {
+            let p = descriptor(app);
+            serde_json::json!({"connection_file":p,"connection_sha256":hashes(&p),"table":table})
+        };
+        let mut plan = serde_json::json!({"format":"zh-native-segmented-import-v1","publisher":expected.publisher,
+            "enrollment_generation":7,"expected_sequence":record.sequence,"expected_digest":hex::encode(record.digest),
+            "source_backup_directory":backup,"snapshot_sha256":old[0],"floor_sha256":old[1],"empty_log_sha256":old[2],
+            "witness":mount("witness","current"),"publication":mount("manifest","snapshot"),"segments":[mount("segment","snapshot")],
+            "max_steps":2,"steps_per_window":4,"window_seconds":61,"permit_finalize":false});
+        let write = |name: &str, value: &serde_json::Value| {
+            let p = root.join(name);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)
+                .unwrap()
+                .write_all(&serde_json::to_vec(value).unwrap())
+                .unwrap();
+            let sha = hashes(&p);
+            (p, sha)
+        };
+        let call = |mode: &str, path: &Path, pin: &str| {
+            Command::new(&operator)
+                .args([mode, path.to_str().unwrap(), pin])
+                .output()
+                .unwrap()
+        };
+        let (first, first_pin) = write("initial-plan.json", &plan);
+        let before = call("stage", &first, &first_pin);
+        assert!(
+            before.status.success(),
+            "{}",
+            String::from_utf8_lossy(&before.stderr)
+        );
+        assert!(String::from_utf8_lossy(&before.stdout).contains("head_not_published=true"));
+        let pep = bind("manifest", "snapshot").endpoint().clone();
+        let publication = NativeSnapshot::new(bind("manifest", "snapshot"), &pep).unwrap();
+        assert!(publication.read(1, &mut Requests::new()).unwrap().is_none());
+        drop(publication);
+        stop(&mut lab);
+        call_recorder("source", "original", "witness", "", "");
+        let prepared = run_ok(&[
+            "migration-prepare",
+            dbs,
+            "witness",
+            "rollover",
+            witness_dir.to_str().unwrap(),
+            &signer,
+            &public,
+        ]);
+        let pin = field(&prepared, "plan_sha256=");
+        run_ok(&["migration-step", dbs, "rollover", &pin, "fence"]);
+        assert!(
+            !run(&["migration-step", dbs, "rollover", &pin, "restore"])
+                .status
+                .success()
+        );
+        call_recorder("terminal", "original", "", "rollover", &pin);
+        run_ok(&["migration-step", dbs, "rollover", &pin, "restore"]);
+        let (next_signer, next_public) = call_recorder("destination", "next", "", "rollover", &pin);
+        let next_dir = root.join("recorders/next/witness");
+        let stage = run_ok(&[
+            "migration-register-stage",
+            dbs,
+            "rollover",
+            &pin,
+            "witness-next",
+            next_dir.to_str().unwrap(),
+            &next_signer,
+            &next_public,
+        ]);
+        let route = field(&stage, "route_sha256=");
+        run_ok(&[
+            "migration-register-publish",
+            dbs,
+            "rollover",
+            &pin,
+            "witness-next",
+            &route,
+        ]);
+        lab.child = Some(
+            Command::new(&engine)
+                .args(["serve-routed", dbs, &format!("witness-next={route}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    fs::File::create(root.join("routed-engine.log")).unwrap(),
+                ))
+                .spawn()
+                .unwrap(),
+        );
+        await_socket(&bind("witness-next", "current").endpoint().socket, &mut lab);
+        await_socket(&bind("manifest", "snapshot").endpoint().socket, &mut lab);
+        await_socket(&bind("segment", "snapshot").endpoint().socket, &mut lab);
+        assert!(!db.join("apps/witness/nsoe.sock").exists());
+        assert!(!call("stage", &first, &first_pin).status.success());
+        plan["witness"] = mount("witness-next", "current");
+        plan["publication"] = mount("manifest", "snapshot");
+        plan["segments"] = serde_json::json!([mount("segment", "snapshot")]);
+        plan["max_steps"] = 4.into();
+        plan["permit_finalize"] = true.into();
+        let (second, second_pin) = write("owner-repinned-plan.json", &plan);
+        let finish = call("finish", &second, &second_pin);
+        assert!(
+            finish.status.success(),
+            "{}",
+            String::from_utf8_lossy(&finish.stderr)
+        );
+        let stdout = String::from_utf8(finish.stdout).unwrap();
+        assert!(stdout.contains("SEGMENTED_PUBLISHED"));
+        plan["manifest_pin"] = field(&stdout, "manifest_sha256=").into();
+        let (verify, verify_pin) = write("verify-plan.json", &plan);
+        let result = call("verify", &verify, &verify_pin);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("SEGMENTED_VERIFIED"));
+        assert_eq!(
+            [
+                hashes(&backup.join("snapshot")),
+                hashes(&backup.join("floor")),
+                hashes(&backup.join("append.log"))
+            ],
+            old
+        );
+        stop(&mut lab);
+        println!(
+            "NATIVE_SEGMENTED_WITNESS_ROLLOVER_PASS actual CLI staged data preserved across independently witnessed native route move, old plan rejected, refreshed plan publishes and verifies exact checkpoint"
+        );
+    }
+
+    #[cfg(feature = "external-auth")]
+    #[test]
     #[ignore = "requires pinned native segmented CLI and disposable canonical GRID"]
     fn actual_segmented_operator_cli_stage_finish_verify() {
         use std::io::Write;
