@@ -91,6 +91,8 @@ struct Plan {
     current: Current,
     ordinary: OrdinaryRecoveryWitness,
     keys: KeyPins,
+    #[serde(default)]
+    migration: Option<zh_terminal_native::migration::report::Audit>,
 }
 fn read_plan() -> Result<Plan, String> {
     let path = env::var("ZH_T4_NATIVE_RECOVERY_CONFIG")
@@ -153,10 +155,33 @@ pub fn preflight(state: &Path) -> Result<HostIds, String> {
         return Err("native Terminal identity generation refused".into());
     }
     let _keys = keys(state, &plan.keys)?;
-    let _ordinary = open_ordinary_recovery(state, &plan.current, &plan.ordinary, || {
+    let ordinary = open_ordinary_recovery(state, &plan.current, &plan.ordinary, || {
         *Uuid::new_v4().as_bytes()
     })
     .map_err(|_| "native Terminal ordinary recovery refused")?;
+    if let Some(audit) = &plan.migration {
+        if env::var("ZH_T4_STORE_MODE").as_deref() != Ok("native-preflight") {
+            return Err("migration evidence is preflight-only".into());
+        }
+        let digest = env::var("ZH_T4_NATIVE_RECOVERY_SHA256").map_err(|_| "missing plan pin")?;
+        let report = audit
+            .inspect(state, &plan.current, &plan.ordinary, &ordinary, || {
+                *Uuid::new_v4().as_bytes()
+            })
+            .map_err(|_| "migration proof refused: check freshness, complete coverage, source pins and native read authority")?;
+        // Reopen the exact independently pinned plan before disclosing metadata.
+        read_plan()?;
+        audit.check_time().map_err(|_| "expired migration proof")?;
+        println!("{}", serde_json::json!({
+            "format":"zh-terminal-migration-report-v1",
+            "provenance":"operator-pinned recovery plan, independent signature not assessed",
+            "plan_sha256":digest, "activation_authorized":false,
+            "vault":"closed", "ordinary":&report
+        }));
+        if !report.all_exact {
+            return Err("migration incomplete: inspect ordinary table outcomes; do not activate".into());
+        }
+    }
     Ok(ids)
 }
 /// Full serving is intentionally not admitted by ordinary recovery alone.

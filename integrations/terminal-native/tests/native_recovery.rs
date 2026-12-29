@@ -110,19 +110,168 @@ fn stamp(session: &Session, next: &mut impl FnMut() -> [u8; 16]) -> Vec<TableGen
 #[test]
 #[ignore = "requires exact qualified canonical GRID CLI in isolated lab"]
 fn ordinary_generation_recovery_after_sigkill() {
-    recovery_case(false, false);
+    recovery_case(false, false, None);
 }
 #[test]
 #[ignore = "requires exact canonical GRID and actual native Terminal host binaries"]
 fn native_host_preflight_after_sigkill() {
-    recovery_case(true, false);
+    recovery_case(true, false, None);
 }
 #[test]
 #[ignore = "requires isolated canonical engine"]
 fn migration_only() {
-    recovery_case(false, true);
+    recovery_case(false, true, None);
 }
-fn recovery_case(native_host: bool, migration: bool) {
+#[test]
+#[ignore = "requires disposable native GRID"]
+fn replica_report() {
+    recovery_case(false, false, Some(false));
+}
+#[test]
+#[ignore = "requires disposable native GRID and independently built host"]
+fn replica_host_report() {
+    recovery_case(false, false, Some(true));
+}
+
+fn reports(
+    host: &Path,
+    root: &Path,
+    current: &Current,
+    connections: &zh_terminal_native::Connections,
+    next: &mut impl FnMut() -> [u8; 16],
+    with_host: bool,
+) {
+    use zh_terminal_native::migration::report::Audit;
+    let legacy = root.join("legacy");
+    fs::DirBuilder::new().mode(0o700).create(&legacy).unwrap();
+    for name in ["ids.json", "host-identity"] {
+        put(&legacy.join(name), &fs::read(host.join(name)).unwrap());
+    }
+    let mut pins = Vec::new();
+    let mut ship_fixture = None;
+    for (lane, session) in [
+        ("ship", &connections.ship),
+        ("admin", &connections.admin),
+        ("commercial", &connections.commercial),
+        ("radio", &connections.radio),
+    ] {
+        let endpoint = session.endpoint();
+        let table = &endpoint.tables[0];
+        let dir = legacy.join(format!("db-{lane}")).join("apps").join(lane);
+        let tables = dir.join("tables");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&tables)
+            .unwrap();
+        let connection=put(&dir.join("connection"),&serde_json::to_vec(&json!({"format":"ZH-LOCAL-SSDB-1","profile":"private","data_dir":dir,
+            "tables":[{"name":table.name,"id":table.id,"columns":table.columns,"revision":table.revision}]})).unwrap());
+        let a = session
+            .insert(
+                next(),
+                7,
+                &[ScalarRef::Text("secret-fixture-A"), ScalarRef::Integer(71)],
+            )
+            .unwrap();
+        let b = session
+            .insert(
+                next(),
+                11,
+                &[ScalarRef::Text("secret-fixture-B"), ScalarRef::Integer(88)],
+            )
+            .unwrap();
+        let path = tables.join(format!("{}.json", table.name));
+        let data = format!(
+            r#"{{"rows":{{"7":{{"version":{a},"values":[{{"Text":"secret-fixture-A"}},{{"Integer":71}}]}},"11":{{"version":{b},"values":[{{"Text":"secret-fixture-B"}},{{"Integer":88}}]}}}}}}"#
+        );
+        let digest = put(&path, data.as_bytes());
+        pins.push(json!({"lane":lane,"table":table.name,"connection":connection,"data":digest}));
+        if lane == "ship" {
+            ship_fixture = Some((path, data, a));
+        }
+    }
+    let ordinary = OrdinaryRecoveryWitness {
+        enrollment_generation: 1,
+        ship: stamp(&connections.ship, next),
+        admin: stamp(&connections.admin, next),
+        commercial: stamp(&connections.commercial, next),
+        radio: stamp(&connections.radio, next),
+    };
+    let live = open_ordinary_recovery(host, current, &ordinary, &mut *next).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut spec = json!({"source":legacy,"issued":now,"expires":now+300,"tables":pins});
+    let keys = json!({"device":put(&host.join("device.seed"),&[11;32]),"issuer":put(&host.join("issuer.seed"),&[12;32]),
+    "dispatch":put(&host.join("dispatch.seed"),&[13;32]),"admin":put(&host.join("admin.seed"),&[14;32])});
+    let invoke = |spec: &Value, ok: bool| {
+        if !with_host {
+            return;
+        }
+        let bin = PathBuf::from(std::env::var_os("ARCUM_NATIVE_HOST_BIN").unwrap());
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_NATIVE_HOST_SHA256").unwrap()
+        );
+        let plan = json!({"format":"zh-terminal-native-recovery-v1","current":current,"ordinary":ordinary,"keys":keys,"migration":spec});
+        let path = host.join(format!("replica-{ok}.json"));
+        let hash = put(&path, &serde_json::to_vec(&plan).unwrap());
+        let sha: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        let output = Command::new(bin)
+            .env("ZH_T4_STORE_MODE", "native-preflight")
+            .env("ZH_T4_STATE", host)
+            .env("ZH_T4_NATIVE_RECOVERY_CONFIG", path)
+            .env("ZH_T4_NATIVE_RECOVERY_SHA256", sha)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), ok);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["activation_authorized"], false);
+        assert_eq!(value["ordinary"]["all_exact"], ok);
+        assert!(!value.to_string().contains("secret-fixture"));
+    };
+    let audit: Audit = serde_json::from_value(spec.clone()).unwrap();
+    let exact = audit
+        .inspect(host, current, &ordinary, &live, &mut *next)
+        .unwrap();
+    assert!(exact.all_exact);
+    invoke(&spec, true);
+    let (path, original, version) = ship_fixture.unwrap();
+    let ep = live.ship.endpoint();
+    let link=format!(r#"{{"Reference":{{"building":{:?},"flat":{:?},"epoch":{},"table":{},"row":7,"version":{version}}}}}"#,ep.building,ep.flat,ep.epoch,ep.tables[0].id).replace(' ',"");
+    let data = original.replace(r#"{"Integer":88}"#, &link);
+    fs::write(&path, data.as_bytes()).unwrap();
+    assert!(audit
+        .inspect(host, current, &ordinary, &live, &mut *next)
+        .is_err());
+    let pin: Digest32 = Sha256::digest(data.as_bytes()).into();
+    spec["tables"][0]["data"] = json!(pin);
+    let mixed: Audit = serde_json::from_value(spec.clone()).unwrap();
+    let result = serde_json::to_value(
+        mixed
+            .inspect(host, current, &ordinary, &live, &mut *next)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["all_exact"], false);
+    assert_eq!(result["tables"][0]["reference_count"], 1);
+    assert_eq!(
+        result["tables"][0]["comparison"],
+        "reference_or_comparison_refused"
+    );
+    assert!(!result.to_string().contains("secret-fixture"));
+    invoke(&spec, false);
+    spec["expires"] = json!(now);
+    assert!(serde_json::from_value::<Audit>(spec)
+        .unwrap()
+        .check_time()
+        .is_err());
+    assert_eq!(fs::read(path).unwrap(), data.as_bytes());
+    assert_eq!(stamp(&live.ship, next), ordinary.ship);
+}
+
+fn recovery_case(native_host: bool, migration: bool, report: Option<bool>) {
     let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified lab CLI"));
     let expected = std::env::var("ARCUM_SSDB_SHA256").expect("qualified lab binary digest");
     let actual = Sha256::digest(fs::read(&bin).unwrap());
@@ -203,6 +352,10 @@ fn recovery_case(native_host: bool, migration: bool) {
     };
     start(&mut lab, &bin, &db);
     let connections = open(&host, &current).unwrap();
+    if let Some(with_host) = report {
+        reports(&host, &root, &current, &connections, &mut next, with_host);
+        return;
+    }
     if migration {
         use zh_terminal_native::migration::{stage_table, Failure, Lane, Transfer};
         let witness = OrdinaryRecoveryWitness {
