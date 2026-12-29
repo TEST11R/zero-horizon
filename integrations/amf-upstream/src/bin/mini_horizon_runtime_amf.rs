@@ -14,6 +14,8 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let args: Vec<String> = args.collect();
+    #[cfg(feature = "native-durable")]
+    let mut args = args;
     if args
         .first()
         .is_some_and(|arg| arg == "--stage-amf-preferences")
@@ -54,6 +56,29 @@ fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(feature = "native-durable")]
+    let (recovery_path, recovery_digest) = {
+        if args.first().map(String::as_str) != Some("--trusted-native-recovery-config")
+            || args.len() < 3
+        {
+            eprintln!(
+                "native-durable build requires trusted recovery config and independent digest"
+            );
+            return ExitCode::from(2);
+        }
+        let config_path = PathBuf::from(&args[1]);
+        let digest = args[2].clone();
+        drop(args.drain(..3));
+        (config_path, digest)
+    };
+    #[cfg(not(feature = "native-durable"))]
+    if args.iter().any(|a| {
+        a == "--trusted-native-recovery-config"
+            || a.starts_with("--trusted-native-recovery-config=")
+    }) {
+        eprintln!("native recovery support is not compiled; refusing local fallback");
+        return ExitCode::from(1);
+    }
     let check = args.as_slice() == ["--check-amf"];
     let enabled = args
         .windows(2)
@@ -63,6 +88,17 @@ fn main() -> ExitCode {
         eprintln!("explicit platform AMF enable selection required");
         return ExitCode::from(2);
     }
+    #[cfg(feature = "native-durable")]
+    let recovered = match zero_horizon_amf_upstream::startup::prepare_recovered_runtime(
+        &recovery_path,
+        &recovery_digest,
+    ) {
+        Ok(recovered) => recovered,
+        Err(error) => {
+            eprintln!("native recovery startup refused: {error}");
+            return ExitCode::from(1);
+        }
+    };
     let gateway = match zero_horizon_amf_upstream::startup::prepare(&path) {
         Ok(gateway) => gateway,
         Err(error) => {
@@ -71,10 +107,25 @@ fn main() -> ExitCode {
         }
     };
     if check {
+        #[cfg(feature = "native-durable")]
+        println!(
+            "Native recovery snapshot and separate authority Rack preflight passed; live seed and activation remain separately gated."
+        );
         println!(
             "Canonical AMF catalogue and external Auth configuration preflight passed; no authenticated session or effect qualified."
         );
         return ExitCode::SUCCESS;
     }
-    zh_platform::runtime_startup::run_with_platform_amf(args, Some(gateway))
+    #[cfg(feature = "native-durable")]
+    {
+        zh_platform::runtime_startup::run_with_platform_amf_and_recovered_store(
+            args,
+            Some(gateway),
+            recovered,
+        )
+    }
+    #[cfg(not(feature = "native-durable"))]
+    {
+        zh_platform::runtime_startup::run_with_platform_amf(args, Some(gateway))
+    }
 }

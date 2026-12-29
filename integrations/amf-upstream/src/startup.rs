@@ -668,6 +668,113 @@ fn read_expected(path: &Path, max: usize, digest: &str) -> Result<Vec<u8>, &'sta
     Ok(raw)
 }
 
+// Native state is selected only by an owner-pinned private configuration.
+// These are distinct, already enrolled Racks of the same canonical engine;
+// no schema, key, data or witness is created during startup.
+#[cfg(feature = "native-durable")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRecoveryMount {
+    connection_file: PathBuf,
+    connection_sha256: String,
+    table: String,
+}
+#[cfg(feature = "native-durable")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeRecoveryConfig {
+    format: String,
+    publisher: String,
+    enrollment_generation: u64,
+    local_public_key: String,
+    data: NativeRecoveryMount,
+    witness: NativeRecoveryMount,
+}
+
+#[cfg(feature = "native-durable")]
+fn open_recovery_mount(
+    mount: &NativeRecoveryMount,
+) -> Result<(libssdb::client::Session, libssdb::client::Endpoint), &'static str> {
+    use libssdb::client::{Endpoint, Session};
+    let descriptor = PrivateFile::open(&mount.connection_file, MAX_CONNECTION)?;
+    let raw = descriptor.read(MAX_CONNECTION as usize)?;
+    if mount.connection_sha256.len() != 64
+        || amf_contracts::sha256_digest(&raw) != mount.connection_sha256
+    {
+        return Err("native recovery descriptor digest refused");
+    }
+    let ep =
+        Endpoint::read(&mount.connection_file).map_err(|_| "native recovery descriptor refused")?;
+    let key = PrivateFile::open(&ep.key, 32)?;
+    if key.initial.len() != 32 {
+        return Err("native recovery key refused");
+    }
+    let opened =
+        Session::open(&mount.connection_file).map_err(|_| "native recovery session refused")?;
+    if opened.endpoint() != &ep
+        || !key.unchanged()
+        || read_expected(
+            &mount.connection_file,
+            MAX_CONNECTION as usize,
+            &mount.connection_sha256,
+        )? != raw
+    {
+        return Err("native recovery descriptor or key changed");
+    }
+    let bound = opened
+        .bind(&mount.table)
+        .map_err(|_| "native recovery table refused")?;
+    let pinned = bound.endpoint().clone();
+    Ok((bound, pinned))
+}
+
+#[cfg(feature = "native-durable")]
+pub fn prepare_recovered_runtime(
+    path: &Path,
+    expected_digest: &str,
+) -> Result<zh_platform::runtime_startup::RecoveredRuntime, &'static str> {
+    use crate::native_snapshot::{NativeRuntimeDurable, NativeSnapshot, NativeWitnessStore};
+    let raw = read_expected(path, MAX_CONFIG, expected_digest)?;
+    let config: NativeRecoveryConfig =
+        serde_json::from_slice(&raw).map_err(|_| "invalid native recovery configuration")?;
+    if config.format != "zh-native-durable-v1"
+        || config.publisher.is_empty()
+        || config.enrollment_generation == 0
+        || config.data.connection_file == config.witness.connection_file
+    {
+        return Err("native recovery scope refused");
+    }
+    let local_public_key: [u8; 32] = hex_decode(&config.local_public_key)
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or("invalid recovered local key pin")?;
+    if local_public_key == [0; 32] {
+        return Err("invalid recovered local key pin");
+    }
+    let (data, data_pin) = open_recovery_mount(&config.data)?;
+    let (witness, witness_pin) = open_recovery_mount(&config.witness)?;
+    let native =
+        NativeSnapshot::new(data, &data_pin).map_err(|_| "native snapshot scope refused")?;
+    let authority = NativeWitnessStore::new(
+        witness,
+        &witness_pin,
+        config.publisher.clone(),
+        config.enrollment_generation,
+    )
+    .map_err(|_| "native witness scope refused")?;
+    let store = NativeRuntimeDurable::open_paired(
+        native,
+        authority,
+        config.publisher,
+        config.enrollment_generation,
+    )
+    .map_err(|_| "native recovery witness or snapshot refused")?;
+    Ok(zh_platform::runtime_startup::RecoveredRuntime {
+        store: Box::new(store),
+        expected_local_public_key: local_public_key,
+    })
+}
+
 fn write_new_candidate(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     use std::io::Write;
     let parent = path.parent().ok_or("candidate path refused")?;

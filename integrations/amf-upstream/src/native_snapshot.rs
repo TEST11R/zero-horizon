@@ -1189,15 +1189,73 @@ mod tests {
         assert!(owner.publish_witness(&first).is_err());
         let native = NativeSnapshot::new(bind(), &ep).unwrap();
         assert_eq!(native.recover(receipt), Err(SnapshotError::Stale));
-        let store =
-            NativeRuntimeDurable::open_paired(native, owner, "zero.runtime.lab".into(), 7).unwrap();
+        #[cfg(feature = "external-auth")]
+        let store: Box<dyn zh_platform::durable::DurableStore + Send> = {
+            drop((native, owner));
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let public = zh_platform::auth::public_from_seed(&seed);
+            let config = serde_json::json!({
+                "format":"zh-native-durable-v1","publisher":"zero.runtime.lab",
+                "enrollment_generation":7,"local_public_key":hex::encode(public),
+                "data":{"connection_file":descriptor,
+                    "connection_sha256":format!("{:x}",Sha256::digest(fs::read(&descriptor).unwrap())),
+                    "table":"snapshot"},
+                "witness":{"connection_file":witness_descriptor,
+                    "connection_sha256":format!("{:x}",Sha256::digest(fs::read(&witness_descriptor).unwrap())),
+                    "table":"current"}
+            });
+            let config_path = root.join("native-recovery.json");
+            let bytes = serde_json::to_vec(&config).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&config_path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+            assert!(
+                crate::startup::prepare_recovered_runtime(&config_path, &"0".repeat(64)).is_err()
+            );
+            let mut wrong = config;
+            wrong["data"]["connection_sha256"] = serde_json::Value::String("0".repeat(64));
+            let wrong_path = root.join("wrong-native-recovery.json");
+            let wrong_bytes = serde_json::to_vec(&wrong).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&wrong_path)
+                .unwrap()
+                .write_all(&wrong_bytes)
+                .unwrap();
+            assert!(
+                crate::startup::prepare_recovered_runtime(
+                    &wrong_path,
+                    &format!("{:x}", Sha256::digest(&wrong_bytes))
+                )
+                .is_err()
+            );
+            let recovered = crate::startup::prepare_recovered_runtime(
+                &config_path,
+                &format!("{:x}", Sha256::digest(&bytes)),
+            )
+            .unwrap();
+            assert_eq!(recovered.expected_local_public_key, public);
+            recovered.store
+        };
+        #[cfg(not(feature = "external-auth"))]
+        let store: Box<dyn zh_platform::durable::DurableStore + Send> = Box::new(
+            NativeRuntimeDurable::open_paired(native, owner, "zero.runtime.lab".into(), 7).unwrap(),
+        );
         let restarted = root.join("native-restart");
         let runtime = HostRuntime::create_with_recovered_store(
             &restarted,
             "/usr/bin/true",
             seed,
             OperatingMode::HostOs,
-            Box::new(store),
+            store,
         )
         .unwrap();
         assert_eq!(
