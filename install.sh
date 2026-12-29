@@ -42,6 +42,8 @@ NATIVE_SSDB=""
 NATIVE_SSDB_SHA256=""
 NATIVE_SSDB_EVIDENCE=""
 NATIVE_SSDB_EVIDENCE_SHA256=""
+NATIVE_LEGACY_STAGE=""
+NATIVE_LEGACY_STAGE_SHA256=""
 
 usage() {
   cat <<'EOF'
@@ -52,10 +54,11 @@ usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
 ERA read-only guard: bash install.sh --phase8-lab-preflight [--help]
 
 Build-only staging (no install, enrollment, signing or service start):
-  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid
+  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid|platform-owned-native-witnessed-legacy-grid
              --stage-terminal-host NEW_DIR --terminal-build-target TARGET_DIR
 Native GRID staging additionally requires --native-ssdb PATH --native-ssdb-sha256 SHA
              --native-ssdb-evidence PATH --native-ssdb-evidence-sha256 SHA
+Legacy witnessed staging also requires --native-legacy-stage PATH --native-legacy-stage-sha256 SHA
 AMF variants are only available through explicit build-only staging.
 platform-owned-amf stages the existing AMF runtime, Terminal application client and owner panel without activation.
 Native GRID variants stage CPU-only native durable runtime, canonical Terminal host/worker, engine and verifier; no activation.
@@ -101,6 +104,10 @@ while [ $# -gt 0 ]; do
     --native-ssdb-evidence=*) NATIVE_SSDB_EVIDENCE=${1#*=}; shift ;;
     --native-ssdb-evidence-sha256) need_value "$@"; NATIVE_SSDB_EVIDENCE_SHA256=$2; shift 2 ;;
     --native-ssdb-evidence-sha256=*) NATIVE_SSDB_EVIDENCE_SHA256=${1#*=}; shift ;;
+    --native-legacy-stage) need_value "$@"; NATIVE_LEGACY_STAGE=$2; shift 2 ;;
+    --native-legacy-stage=*) NATIVE_LEGACY_STAGE=${1#*=}; shift ;;
+    --native-legacy-stage-sha256) need_value "$@"; NATIVE_LEGACY_STAGE_SHA256=$2; shift 2 ;;
+    --native-legacy-stage-sha256=*) NATIVE_LEGACY_STAGE_SHA256=${1#*=}; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "install.sh: unknown option $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -109,7 +116,7 @@ done
 # Explicit build-only variant selection precedes all dependency installation,
 # privilege elevation, configuration, enrollment or systemd work.
 case "$TERMINAL_HOST_VARIANT" in
-  default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid) ;;
+  default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid|platform-owned-native-witnessed-legacy-grid) ;;
   *) echo "install.sh: invalid --terminal-host-variant (expected default, amf, platform-owned-amf, or an explicit native GRID variant)" >&2; exit 2 ;;
 esac
 if [ -n "$STAGE_TERMINAL_HOST" ]; then
@@ -117,25 +124,38 @@ if [ -n "$STAGE_TERMINAL_HOST" ]; then
     echo "install.sh: staging requires --repo-dir and --terminal-build-target" >&2; exit 2;
   }
   stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-terminal-host.py"
-  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ]; then
+  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ]; then
     stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-native-grid.py"
   fi
   [ -f "$stage_helper" ] || { echo "install.sh: verified host staging helper not found" >&2; exit 2; }
-  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ]; then
+  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ]; then
     [ -n "$NATIVE_SSDB" ] && [ -n "$NATIVE_SSDB_SHA256" ] && [ -n "$NATIVE_SSDB_EVIDENCE" ] && [ -n "$NATIVE_SSDB_EVIDENCE_SHA256" ] || {
       echo "install.sh: native staging requires exact engine and independent build-evidence pins" >&2; exit 2;
+    }
+    if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ]; then
+      [ -n "$NATIVE_LEGACY_STAGE" ] && [ -n "$NATIVE_LEGACY_STAGE_SHA256" ] || {
+        echo "install.sh: legacy staging requires exact adoption CLI and hash" >&2; exit 2;
+      }
+      exec python3 "$stage_helper" --source "$REPO_DIR" --mode "$TERMINAL_HOST_VARIANT" \
+        --target "$TERMINAL_BUILD_TARGET" --stage "$STAGE_TERMINAL_HOST" \
+        --native-ssdb "$NATIVE_SSDB" --native-ssdb-sha256 "$NATIVE_SSDB_SHA256" \
+        --native-ssdb-evidence "$NATIVE_SSDB_EVIDENCE" --native-ssdb-evidence-sha256 "$NATIVE_SSDB_EVIDENCE_SHA256" \
+        --native-legacy-stage "$NATIVE_LEGACY_STAGE" --native-legacy-stage-sha256 "$NATIVE_LEGACY_STAGE_SHA256"
+    fi
+    [ -z "$NATIVE_LEGACY_STAGE$NATIVE_LEGACY_STAGE_SHA256" ] || {
+      echo "install.sh: legacy CLI requires legacy build-only staging" >&2; exit 2;
     }
     exec python3 "$stage_helper" --source "$REPO_DIR" --mode "$TERMINAL_HOST_VARIANT" \
       --target "$TERMINAL_BUILD_TARGET" --stage "$STAGE_TERMINAL_HOST" \
       --native-ssdb "$NATIVE_SSDB" --native-ssdb-sha256 "$NATIVE_SSDB_SHA256" \
       --native-ssdb-evidence "$NATIVE_SSDB_EVIDENCE" --native-ssdb-evidence-sha256 "$NATIVE_SSDB_EVIDENCE_SHA256"
   fi
-  [ -z "$NATIVE_SSDB$NATIVE_SSDB_SHA256$NATIVE_SSDB_EVIDENCE$NATIVE_SSDB_EVIDENCE_SHA256" ] || {
+  [ -z "$NATIVE_SSDB$NATIVE_SSDB_SHA256$NATIVE_SSDB_EVIDENCE$NATIVE_SSDB_EVIDENCE_SHA256$NATIVE_LEGACY_STAGE$NATIVE_LEGACY_STAGE_SHA256" ] || {
     echo "install.sh: native engine options require native build-only staging" >&2; exit 2;
   }
   exec python3 "$stage_helper" --source "$REPO_DIR" --mode "$TERMINAL_HOST_VARIANT"       --target "$TERMINAL_BUILD_TARGET" --stage "$STAGE_TERMINAL_HOST"
 fi
-if [ "$TERMINAL_HOST_VARIANT" != default ] || [ -n "$TERMINAL_BUILD_TARGET$NATIVE_SSDB$NATIVE_SSDB_SHA256$NATIVE_SSDB_EVIDENCE$NATIVE_SSDB_EVIDENCE_SHA256" ]; then
+if [ "$TERMINAL_HOST_VARIANT" != default ] || [ -n "$TERMINAL_BUILD_TARGET$NATIVE_SSDB$NATIVE_SSDB_SHA256$NATIVE_SSDB_EVIDENCE$NATIVE_SSDB_EVIDENCE_SHA256$NATIVE_LEGACY_STAGE$NATIVE_LEGACY_STAGE_SHA256" ]; then
   echo "install.sh: AMF variant and variant target options require explicit build-only staging; normal install remains the standard host" >&2
   exit 2
 fi
@@ -713,3 +733,4 @@ elif [ -s "$RUN_DIR/status.json" ]; then
 else
   echo "  activation: pending (runtime not started yet). Check with: $PREFIX/bin/zero-horizon status"
 fi
+

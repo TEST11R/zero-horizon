@@ -35,6 +35,23 @@ STARTUP_REGRESSION_LOG = "72cf3d558d286c10686a8a6dbf67f934aa20544f6768f72d1e864f
 STARTUP_PEER_LOG = "5007eacb1a6c782b23263a766f153949829859d514d7604ec7eb0c9554b76568"
 STARTUP_ENGINE_EVIDENCE = "3697ba16fdb258f81a7f6a1cf9947da04085d617a04d433c67d4e1c51b220edd"
 
+
+# Explicit legacy adoption profile. These pins are generated only from the
+# independently verified final ERA build/evidence, never a candidate's claims.
+LEGACY_GRID_REVISION = "726fc3574f07c7b256f01f90c49b3c397281012f"
+LEGACY_GRID_TREE = "c98cc6b9d880321a67cf9dc9f597590d023084c2"
+LEGACY_GRID_BINARY = "2ebffc785cae8ed440236faf74904cc4ca1e0faf06f2c97f86dc784c74473b1e"
+LEGACY_STAGE_BINARY = "108c08a7a2d62c2a315bce4ad656a4f47bd9683c26b836b399b258469a1acba1"
+LEGACY_ENGINE_EVIDENCE = "60efc05c8ede669c3720f66f448ba28d60f67df7e631149d534fe7dd0ec9de07"
+LEGACY_ROUTE_LOG = "f1ec3330a19848cc052f9ecd5608665924b0efbb30256b551ec76428064c1d1a"
+LEGACY_ADOPTION_LOG = "f1ec3330a19848cc052f9ecd5608665924b0efbb30256b551ec76428064c1d1a"
+LEGACY_EXPORT_LOG = "fbeb758875448c43b13cb33b69fb0944f687d62c869e86c8bc05901aed36600b"
+LEGACY_FULL_TEST_LOG = "cd378b314e0a0c86013e8e82264754026f9b23b973522e835d2749ae4aa797e3"
+LEGACY_TESTS = 395
+STARTUP_FIXED_FULL_SIZE_LOG = "49371ef381165a45f7f211d03bbad2673ed913186d5b89a3f83190d526116f09"
+
+LEGACY_VALIDATOR_MANIFEST = "23a43977e6baa2ba72daf0683bb832061a5497a8fd3db7b981847184a3d392f4"
+LEGACY_VALIDATOR_LOCK = "1dc883f29cee564ce0b782421a14341ec1c827d59e3d9b61a8a9cc51816d7377"
 GRID_HISTORY_CLIENT_REVISION = "a1bad442dc705457b856f17a1f7124bac0dcef78"
 GRID_REPOSITORY = "https://github.com/TEST11R/ssdb-grid"
 
@@ -61,7 +78,7 @@ def verify_grid_client(manifest, lockfile, revision, *, workspace=False):
 
 
 
-def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin, *, mode="platform-owned-native-grid"):
+def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin, *, mode="platform-owned-native-grid", legacy_stage=None, legacy_stage_pin=None):
     """CPU-only canonical GRID staging. No local store, signing or activation."""
     assert isinstance(ssdb_pin, str) and len(ssdb_pin) == 64
     assert all(c in "0123456789abcdef" for c in ssdb_pin)
@@ -75,14 +92,15 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     engine_proof=json.loads(proof_bytes)
     assert isinstance(engine_proof,dict) and engine_proof.get("format")=="ssdb-native-build-v1"
     assert mode in ("platform-owned-native-grid","platform-owned-native-witnessed-grid",
-                    "platform-owned-native-witnessed-startup-grid")
+                    "platform-owned-native-witnessed-startup-grid", "platform-owned-native-witnessed-legacy-grid")
+    legacy = mode == "platform-owned-native-witnessed-legacy-grid"
     startup = mode == "platform-owned-native-witnessed-startup-grid"
     witnessed = mode != "platform-owned-native-grid"
-    revision = STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
-    expected_tree = STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    revision = LEGACY_GRID_REVISION if legacy else STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
+    expected_tree = LEGACY_GRID_TREE if legacy else STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
     assert engine_proof.get("source_revision")==revision
     assert engine_proof.get("source_tree")==expected_tree
-    if witnessed:
+    if witnessed and not legacy:
         assert ssdb_pin == (STARTUP_GRID_BINARY if startup else WITNESSED_GRID_BINARY)
         assert engine_proof.get("witnessed_migration_native_qualified") is True
         assert engine_proof.get("migration_test_log_sha256") == (STARTUP_MIGRATION_LOG if startup else WITNESSED_MIGRATION_LOG)
@@ -95,6 +113,25 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         assert engine_proof.get("migration_test_payload_bytes") == 65555
         assert engine_proof.get("full_size_verified") is False
 
+    if legacy:
+        assert evidence_pin == LEGACY_ENGINE_EVIDENCE and ssdb_pin == LEGACY_GRID_BINARY
+        assert legacy_stage is not None and legacy_stage.is_absolute() and legacy_stage.resolve(strict=True) == legacy_stage
+        assert legacy_stage.is_file() and not legacy_stage.is_symlink()
+        assert legacy_stage_pin == LEGACY_STAGE_BINARY and sha(legacy_stage) == legacy_stage_pin
+        assert engine_proof.get("legacy_stage_binary_sha256") == legacy_stage_pin
+        assert engine_proof.get("tests_passed") == LEGACY_TESTS
+        assert engine_proof.get("full_test_log_sha256") == LEGACY_FULL_TEST_LOG
+        assert engine_proof.get("legacy_route_qualified") is True
+        assert engine_proof.get("ordinary_route_fixture_only") is True and engine_proof.get("actual_live_legacy_replica_adopted") is False
+        assert engine_proof.get("critical_vault_qualified") is False and engine_proof.get("activation_authorized") is False
+        assert engine_proof.get("release_signed") is False
+        assert engine_proof.get("legacy_route_test_log_sha256") == LEGACY_ROUTE_LOG
+        assert engine_proof.get("legacy_adoption_cli_test_log_sha256") == LEGACY_ADOPTION_LOG
+        assert engine_proof.get("legacy_export_test_log_sha256") == LEGACY_EXPORT_LOG
+        assert engine_proof.get("full_size_verified") is False
+        assert engine_proof.get("startup_fixed_full_size_log_sha256") == STARTUP_FIXED_FULL_SIZE_LOG
+    else:
+        assert legacy_stage is None and legacy_stage_pin is None
     assert engine_proof.get("binary_sha256")==ssdb_pin
     assert engine_proof.get("strict_clippy") is True and engine_proof.get("release_verified") is True
     assert isinstance(engine_proof.get("tests_passed"),int) and engine_proof["tests_passed"]>=148
@@ -167,10 +204,46 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
                 "manifest_sha256":sha(native_manifest),"host_manifest_sha256":sha(native_host_manifest),
                 "lock_sha256":sha(native_lock),"features":["native-grid"],
                 "grid_client_revision": GRID_HISTORY_CLIENT_REVISION,"sha256":sha(artifact)}
+    if legacy:
+        # Standalone native configuration validator is built from its own
+        # exact locked integration crate, with no network or fallback client.
+        validator_manifest = source / "integrations/terminal-native/Cargo.toml"
+        validator_lock = validator_manifest.with_name("Cargo.lock")
+        assert sha(validator_manifest) == LEGACY_VALIDATOR_MANIFEST and sha(validator_lock) == LEGACY_VALIDATOR_LOCK
+        dep = tomllib.loads(validator_manifest.read_text())["dependencies"]["libssdb"]
+        assert dep["git"] == GRID_REPOSITORY and dep["rev"] == GRID_HISTORY_CLIENT_REVISION
+        client_sources = [p["source"] for p in tomllib.loads(validator_lock.read_text())["package"] if p["name"] == "libssdb"]
+        assert client_sources == [f"git+{GRID_REPOSITORY}?rev={GRID_HISTORY_CLIENT_REVISION}#{GRID_HISTORY_CLIENT_REVISION}"]
+        command = ["cargo", "build", "--locked", "--offline", "--release",
+                   "--manifest-path", str(validator_manifest), "--target-dir", str(target),
+                   "--package", "zh-terminal-native", "--bin", "validate_staged_configuration",
+                   "--bin", "probe_ordinary_recovery", "--message-format=json"]
+        result = subprocess.run(command, cwd=source, capture_output=True, text=True, timeout=240)
+        if result.returncode:
+            raise RuntimeError("selected native configuration validator build failed: " + result.stderr[-2000:])
+        names = {"validate_staged_configuration", "probe_ordinary_recovery"}
+        found = {}
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            name = event.get("target", {}).get("name")
+            if event.get("reason") != "compiler-artifact" or not event.get("executable") or name not in names:
+                continue
+            assert "zh-terminal-native" in event["package_id"] and name not in found
+            artifact = Path(event["executable"]).resolve(strict=True)
+            assert artifact.is_relative_to(target) and artifact.name == name
+            found[name] = artifact, {"package_id": event["package_id"],
+                "manifest": "integrations/terminal-native/Cargo.toml", "manifest_sha256": sha(validator_manifest),
+                "lock_sha256": sha(validator_lock), "grid_client_revision": GRID_HISTORY_CLIENT_REVISION,
+                "sha256": sha(artifact)}
+        assert set(found) == names and not set(built).intersection(found)
+        built.update(found)
     assert sha(ssdb)==ssdb_pin
     assert sha(evidence)==evidence_pin
     built["ssdb"]=ssdb,{"source_revision":revision,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
-    if witnessed:
+    if witnessed and not legacy:
         built["ssdb"][1].update(witnessed_migration_native_qualified=True,
                                 migration_test_log_sha256=STARTUP_MIGRATION_LOG if startup else WITNESSED_MIGRATION_LOG)
     if startup:
@@ -178,6 +251,17 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
                                 startup_test_log_sha256=STARTUP_REGRESSION_LOG,
                                 peer_failure_test_log_sha256=STARTUP_PEER_LOG,
                                 migration_test_payload_bytes=65555, full_size_verified=False)
+    if legacy:
+        assert sha(legacy_stage) == LEGACY_STAGE_BINARY
+        built["ssdb"][1].update(legacy_route_qualified=True, ordinary_route_fixture_only=True,
+                                actual_live_legacy_replica_adopted=False, critical_vault_qualified=False,
+                                legacy_route_test_log_sha256=LEGACY_ROUTE_LOG,
+                                legacy_adoption_cli_test_log_sha256=LEGACY_ADOPTION_LOG,
+                                legacy_export_test_log_sha256=LEGACY_EXPORT_LOG,
+                                full_test_log_sha256=LEGACY_FULL_TEST_LOG, tests_passed=LEGACY_TESTS,
+                                full_size_verified=False, startup_fixed_full_size_log_sha256=STARTUP_FIXED_FULL_SIZE_LOG)
+        built["ssdb-legacy-stage"] = legacy_stage, {"source_revision": revision, "source_tree": expected_tree,
+            "build_evidence_sha256": evidence_pin, "sha256": LEGACY_STAGE_BINARY}
     assert git(source,"rev-parse","HEAD")==commit
     assert git(source,"rev-parse","HEAD^{tree}")==tree
     assert not git(source,"status","--porcelain")
@@ -188,11 +272,17 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         dest=bin_dir/name;shutil.copyfile(artifact,dest);dest.chmod(0o755)
         assert sha(dest)==record["sha256"]
     scripts={}
-    for name,relative in [
+    launchers = [
         ("zero-horizon-terminal-v4","scripts/zero-horizon-terminal-v4"),
         ("zero-horizon-tls-proxy","scripts/zero-horizon-tls-proxy"),
         ("zero-horizon-panel","scripts/zero-horizon-panel"),
-        ("verify-phase8-lab.py","scripts/lab/verify-phase8-lab.py")]:
+        ("verify-phase8-lab.py","scripts/lab/verify-phase8-lab.py")]
+    if legacy:
+        launchers += [("prepare-phase8-legacy-replica.py","scripts/lab/prepare-phase8-legacy-replica.py"),
+                      ("verify-phase8-legacy-replica.py","scripts/lab/verify-phase8-legacy-replica.py"),
+                      ("stage-phase8-legacy-native-config.py","scripts/lab/stage-phase8-legacy-native-config.py"),
+                      ("prepare-phase8-legacy-native-plan.py","scripts/lab/prepare-phase8-legacy-native-plan.py")]
+    for name,relative in launchers:
         body=subprocess.check_output(["git","-C",str(source),"show","HEAD:"+relative])
         dest=bin_dir/name;dest.write_bytes(body);dest.chmod(0o755);scripts[name]=sha(dest)
     receipt={"label":"AI work, NOT RELEASE, not independently reviewed by a human specialist",
@@ -210,13 +300,15 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid","platform-owned-native-witnessed-startup-grid"))
+    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid","platform-owned-native-witnessed-startup-grid","platform-owned-native-witnessed-legacy-grid"))
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--native-ssdb", required=True, type=Path)
     parser.add_argument("--native-ssdb-sha256", required=True)
     parser.add_argument("--native-ssdb-evidence", required=True, type=Path)
     parser.add_argument("--native-ssdb-evidence-sha256", required=True)
+    parser.add_argument("--native-legacy-stage", type=Path)
+    parser.add_argument("--native-legacy-stage-sha256")
     args = parser.parse_args()
     assert os.geteuid() != 0, "do not run build/staging as root"
     source = args.source.resolve(strict=True)
@@ -240,7 +332,7 @@ def main():
             out.write(compile_mode + "\n")
     except FileExistsError:
         assert marker.read_text().strip() == compile_mode, "refuse cross-variant target reuse"
-    stage_platform_native(source,target,stage,commit,tree,args.native_ssdb,args.native_ssdb_sha256,args.native_ssdb_evidence,args.native_ssdb_evidence_sha256,mode=args.mode)
+    stage_platform_native(source,target,stage,commit,tree,args.native_ssdb,args.native_ssdb_sha256,args.native_ssdb_evidence,args.native_ssdb_evidence_sha256,mode=args.mode,legacy_stage=args.native_legacy_stage,legacy_stage_pin=args.native_legacy_stage_sha256)
 
 
 if __name__ == "__main__":
@@ -248,3 +340,4 @@ if __name__ == "__main__":
         raise SystemExit("optimized Python is unsupported for checked staging")
     os.umask(0o077)
     main()
+

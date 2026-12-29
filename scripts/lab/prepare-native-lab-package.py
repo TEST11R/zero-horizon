@@ -20,7 +20,10 @@ digest = v["digest"]
 
 
 def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, profile="native-grid"):
-    require(profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid"))
+    require(profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid"))
+    legacy = profile == "native-witnessed-legacy-grid"
+    executables = v["LEGACY_EXEC"] if legacy else v["NATIVE_EXEC"]
+    files = v["LEGACY_FILES"] if legacy else v["NATIVE_FILES"]
     require(v["valid_git_pin"](commit) and v["valid_git_pin"](tree))
     require(v["valid_pin"](receipt_pin) and v["valid_pin"](log_pin))
     stage, log, status, output = map(Path, (stage, log, status, output))
@@ -38,7 +41,7 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
         require(parent_info.st_uid == os.geteuid() and stat.S_IMODE(parent_info.st_mode) == 0o700)
         require(set(os.listdir(stagefd)) == {"bin", "build-receipt.json"})
         binfd = os.open("bin", v["DIR"], dir_fd=stagefd)
-        require(set(os.listdir(binfd)) == v["NATIVE_EXEC"])
+        require(set(os.listdir(binfd)) == executables)
         receipt_bytes = read(stagefd, "build-receipt.json", 65536)
         require(digest(receipt_bytes) == receipt_pin)
         receipt = json.loads(receipt_bytes)
@@ -60,14 +63,14 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
         os.mkdir(output.name, mode=0o700, dir_fd=parent)
         created = True
         observed = {}
-        for name in sorted(v["NATIVE_EXEC"]):
+        for name in sorted(executables):
             data = read(binfd, name, 32 << 20)
             target = output / name
             with target.open("xb") as f:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            target.chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid") else 0o400)
+            target.chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid") else 0o400)
             observed[name] = digest(data)
         v["verify_native_receipt"](receipt, observed,profile)
         for name, data in (("build-receipt.json", receipt_bytes), ("build.log", build_log)):
@@ -75,15 +78,15 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            (output / name).chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid") else 0o400)
+            (output / name).chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid") else 0o400)
             observed[name] = digest(data)
-        require(set(observed) == v["NATIVE_FILES"])
+        require(set(observed) == files)
         manifest = "".join(observed[name] + "  " + name + "\n" for name in sorted(observed)).encode("ascii")
         with (output / "SHA256SUMS").open("xb") as f:
             f.write(manifest)
             f.flush()
             os.fsync(f.fileno())
-        (output / "SHA256SUMS").chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid") else 0o400)
+        (output / "SHA256SUMS").chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid") else 0o400)
         result = directory(output)
         try:
             os.fsync(result)
@@ -113,7 +116,7 @@ def main():
     parser.add_argument("--tree", required=True)
     parser.add_argument("--receipt-sha256", required=True)
     parser.add_argument("--log-sha256", required=True)
-    parser.add_argument("--profile", choices=("native-grid","native-witnessed-grid","native-witnessed-startup-grid"),default="native-grid")
+    parser.add_argument("--profile", choices=("native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid"),default="native-grid")
     args = parser.parse_args()
     os.umask(0o077)
     pin = prepare(args.stage, args.build_log, args.stage_status, args.output,
@@ -123,3 +126,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
