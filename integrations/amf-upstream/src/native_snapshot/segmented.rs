@@ -350,6 +350,60 @@ pub struct SegmentedImport<'a> {
     phase: Phase,
     failure: Option<FailureContext>,
 }
+/// Non-serializable continuation from a successful, still-unpublished import.
+/// Its private fields cannot be reconstructed from a caller-supplied progress
+/// counter or an untrusted file. A process restart must use normal begin,
+/// which observes every staged row again.
+pub struct SuspendedImport {
+    expected: PublisherBoundWitness,
+    manifest: Manifest,
+    publication_generation: u64,
+    index: usize,
+    chunk: usize,
+    generation: Option<u64>,
+    phase: Phase,
+}
+
+impl SuspendedImport {
+    fn failure_inconsistent(&self) -> bool {
+        let count = self.manifest.segments.len();
+        if self.phase == Phase::Poisoned
+            || self.index > count
+            || (self.phase == Phase::Ready) != (self.index == count)
+        {
+            return true;
+        }
+        if self.index == count {
+            self.chunk != 0 || self.generation.is_some()
+        } else {
+            self.chunk > self.manifest.segments[self.index].length.div_ceil(CHUNK)
+                || (self.chunk != 0 && self.generation.is_none())
+        }
+    }
+}
+
+fn same_rack_after_policy_refresh(old: &Scope, new: &Scope) -> bool {
+    let mut old = old.clone();
+    if new.policy_epoch <= old.policy_epoch {
+        return false;
+    }
+    old.policy_epoch = new.policy_epoch;
+    old == *new
+}
+
+fn same_witness_after_rollover(old: &Scope, new: &Scope) -> bool {
+    old.building == new.building
+        && old.flat == new.flat
+        && old.reception == new.reception
+        && old.table == new.table
+        && old.schema == new.schema
+        && old.epoch.checked_add(1) == Some(new.epoch)
+        && new.policy_epoch > old.policy_epoch
+        && old.principal != new.principal
+        && old.read != new.read
+        && old.write != new.write
+}
+
 impl<'a> SegmentedImport<'a> {
     pub fn begin(
         authority: &'a NativeWitnessStore,
@@ -410,6 +464,129 @@ impl<'a> SegmentedImport<'a> {
             failure: None,
         })
     }
+    /// Pause at a successfully verified operation boundary for an explicit
+    /// offline owner-controlled native witness migration. No publication,
+    /// no serialization, and no continuation after uncertainty.
+    pub fn suspend_for_witness_rollover(self) -> Result<SuspendedImport, SnapshotError> {
+        if self.phase == Phase::Poisoned || self.failure.is_some() {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        Ok(SuspendedImport {
+            expected: self.expected,
+            manifest: self.manifest,
+            publication_generation: self.publication_generation,
+            index: self.index,
+            chunk: self.chunk,
+            generation: self.generation,
+            phase: self.phase,
+        })
+    }
+
+    /// Rebind a still-in-memory, unpublished continuation to owner-pinned
+    /// native sessions after the trusted canonical migration coordinator has
+    /// independently qualified the witness rollover. This does not establish
+    /// migration authority itself. Data Racks and publication must retain
+    /// exact identities, keys, schemas, grants and generations; the new
+    /// witness must retain its logical Rack and advance its key epoch exactly.
+    /// Re-observe current authority and all previously verified generation
+    /// fences. Subsequent advance and finish still perform their normal
+    /// authority checks. If the operator/process died or a write was
+    /// uncertain, the caller must use ordinary begin, not this continuation.
+    pub fn resume_after_witness_rollover(
+        progress: SuspendedImport,
+        authority: &'a NativeWitnessStore,
+        publication: &'a NativeSnapshot,
+        racks: &'a [NativeSnapshot],
+        record: &'a DurableRecord,
+    ) -> Result<Self, SnapshotError> {
+        Head::from_record(record)?;
+        let (w, p, rs) = scopes(authority, publication, racks)?;
+        let old = &progress.manifest;
+        if !same_witness_after_rollover(&old.witness, &w)
+            || !same_rack_after_policy_refresh(&old.publication, &p)
+            || rs.len() != old.segments.len()
+            || old.revision != record.revision
+            || old.sequence != record.sequence
+            || old.record_digest != record.digest
+            || old.length != record.payload.len()
+            || progress.expected.sequence != record.sequence
+            || progress.expected.digest != record.digest
+            || progress.failure_inconsistent()
+        {
+            return Err(SnapshotError::Scope);
+        }
+        for (index, ((seg, scope), bytes)) in old
+            .segments
+            .iter()
+            .zip(&rs)
+            .zip(record.payload.chunks(SEGMENT_BYTES))
+            .enumerate()
+        {
+            if !same_rack_after_policy_refresh(&seg.scope, scope)
+                || seg.length != bytes.len()
+                || seg.digest != segment_digest(index, bytes)
+                || seg.offset != index * SEGMENT_BYTES
+                || scope.policy_epoch != w.policy_epoch
+            {
+                return Err(SnapshotError::Scope);
+            }
+        }
+        if p.policy_epoch != w.policy_epoch {
+            return Err(SnapshotError::Scope);
+        }
+        // A committed publication is never repinned by this path.
+        current(authority, &progress.expected)?;
+        let mut req = Requests::new();
+        if empty(publication, &mut req)? != progress.publication_generation {
+            return Err(SnapshotError::Stale);
+        }
+        for (i, rack) in racks.iter().enumerate() {
+            let generation = if i < progress.index {
+                Some(old.segments[i].generation)
+            } else if i == progress.index {
+                progress.generation
+            } else {
+                None
+            };
+            if let Some(generation) = generation {
+                current(authority, &progress.expected)?;
+                let view = rack
+                    .session
+                    .projection_snapshot(req.next()?)
+                    .map_err(|_| SnapshotError::Unavailable)?;
+                if view.generation() != generation || view.schema_revision() != rs[i].schema {
+                    return Err(SnapshotError::Stale);
+                }
+                view.verify_current(req.next()?)
+                    .map_err(|_| SnapshotError::Stale)?;
+                current(authority, &progress.expected)?;
+            }
+        }
+        current(authority, &progress.expected)?;
+        let mut manifest = progress.manifest;
+        manifest.witness = w.clone();
+        manifest.publication = p.clone();
+        for (seg, scope) in manifest.segments.iter_mut().zip(&rs) {
+            seg.scope = scope.clone();
+        }
+        manifest.validate(&progress.expected, &w, &p, &rs, false)?;
+        manifest.bytes()?;
+        Ok(Self {
+            authority,
+            publication,
+            racks,
+            record,
+            expected: progress.expected,
+            manifest,
+            publication_generation: progress.publication_generation,
+            index: progress.index,
+            chunk: progress.chunk,
+            generation: progress.generation,
+            phase: progress.phase,
+            failure: None,
+        })
+    }
+
     fn done_segment(&mut self, generation: u64) -> Progress {
         self.manifest.segments[self.index].generation = generation;
         self.index += 1;
