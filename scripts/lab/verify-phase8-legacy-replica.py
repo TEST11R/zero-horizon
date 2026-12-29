@@ -74,7 +74,7 @@ def stamp(s):
 
 
 def read_pinned(root, name, expected, limit=MAX_FILE):
-    require(pin(expected))
+    require(expected is None or pin(expected))
     parts = name.split("/")
     require(all(p not in ("", ".", "..") for p in parts))
     fd = os.dup(root)
@@ -93,7 +93,7 @@ def read_pinned(root, name, expected, limit=MAX_FILE):
             data = f.read(limit + 1)
             require(len(data) == before.st_size and stamp(os.fstat(raw)) == stamp(before)
                     and stamp(os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)) == stamp(before)
-                    and digest(data) == expected)
+                    and (expected is None or digest(data) == expected))
             return data
     finally:
         os.close(fd)
@@ -190,8 +190,7 @@ def parse_rows(raw, columns):
     return sorted(rows, key=lambda row: row["id"])
 
 
-def verify_replica(replica, raw, sig, public_bytes, key_pin, now_ms=None):
-    verify_signature(raw, sig, public_bytes, key_pin)
+def _inspect_replica(replica, raw, now_ms=None):
     manifest = strict_json(raw)
     exact(manifest, ("format", "origin_root", "generation", "issued_ms", "expires_ms", "files"))
     require(manifest["format"] == "zh-terminal-legacy-replica-v1" and uint(manifest["generation"])
@@ -293,6 +292,39 @@ def verify_replica(replica, raw, sig, public_bytes, key_pin, now_ms=None):
                 "lanes": result, "serving_authorized": False}
     finally:
         os.close(fd)
+
+
+def verify_replica(replica, raw, sig, public_bytes, key_pin, now_ms=None):
+    verify_signature(raw, sig, public_bytes, key_pin)
+    return _inspect_replica(replica, raw, now_ms=now_ms)
+
+
+def prepare_unsigned_manifest(replica, origin, generation, *, ttl_seconds=900, now_ms=None):
+    """Build a signable proposal from an already quiescent private replica.
+    No signature, normalized data export or serving authority is issued.
+    """
+    path_parts(origin)
+    path_parts(str(replica))
+    require(Path(replica) != Path(origin) and Path(origin) not in Path(replica).parents
+            and Path(replica) not in Path(origin).parents
+            and uint(generation) and type(ttl_seconds) is int and 1 <= ttl_seconds <= 900)
+    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    fd = directory(replica)
+    try:
+        private_directory(fd)
+        files = {name: digest(read_pinned(fd, name, None)) for name in sorted(required_files())}
+    finally:
+        os.close(fd)
+    manifest = {"format": "zh-terminal-legacy-replica-v1", "origin_root": origin, "generation": generation,
+                "issued_ms": now_ms, "expires_ms": now_ms + ttl_seconds * 1000, "files": files}
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    # Refuse bad/partial/crossed replica before seeking the independent owner
+    # signature. The inspected data is discarded; unsigned helpers never
+    # write a normalized native wire or permit any activation.
+    checked = _inspect_replica(replica, raw, now_ms=now_ms)
+    counts = {lane: data["row_count"] if lane == "vault" else sum(len(t["rows"]) for t in data["tables"])
+              for lane, data in checked["lanes"].items()}
+    return raw, counts
 
 
 def read_external(path, limit):

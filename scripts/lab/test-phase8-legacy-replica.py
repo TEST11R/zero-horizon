@@ -242,5 +242,36 @@ class ReplicaTest(unittest.TestCase):
         signature.write_bytes(bytes([sig[0]^1])+sig[1:])
         run("verify",*args,ok=False)
 
+    def test_unsigned_prepare_then_independent_signature(self):
+        raw,counts=m.prepare_unsigned_manifest(self.replica,self.origin,4,ttl_seconds=60,now_ms=self.now)
+        self.assertEqual(counts,{"ship":80,"admin":14,"commercial":2,"radio":1,"vault":1})
+        manifest=json.loads(raw)
+        self.assertEqual(manifest["files"],self.manifest()["files"])
+        src=self.root/"prepared.manifest"
+        m.write_private_bytes(src,raw,self.replica,self.origin)
+        sig=self.root/"prepared.sig"
+        subprocess.run(["/usr/bin/openssl","pkeyutl","-sign","-inkey",str(self.key),"-rawin","-in",str(src),"-out",str(sig)],
+                       check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        self.assertEqual(m.verify_replica(self.replica,raw,sig.read_bytes(),self.pub,self.pin,now_ms=self.now)["manifest_sha256"],m.digest(raw))
+        with self.assertRaises(ValueError):
+            m.prepare_unsigned_manifest(self.replica,"/crossed-origin",4,now_ms=self.now)
+        with self.assertRaises(ValueError):
+            m.prepare_unsigned_manifest(self.replica,self.origin,5,now_ms=self.now)
+
+    def test_actual_prepare_command_unsigned_only(self):
+        manifest=self.root/"cli.manifest"
+        p=subprocess.run(["/usr/bin/python3","-I",str(Path(__file__).with_name("prepare-phase8-legacy-replica.py")),
+                          "--replica",str(self.replica),"--origin",self.origin,"--generation","4",
+                          "--manifest",str(manifest),"--ttl-seconds","60"],
+                         capture_output=True,text=True,timeout=10)
+        self.assertEqual(p.returncode,0,p.stderr)
+        info=json.loads(p.stdout)
+        self.assertEqual(info["status"],"unsigned-manifest")
+        self.assertEqual(info["manifest_sha256"],m.digest(manifest.read_bytes()))
+        self.assertTrue(info["signature_required"])
+        self.assertFalse(info["serving_authorized"])
+        self.assertEqual(manifest.stat().st_mode & 0o777,0o600)
+        self.assertFalse((self.root/"cli.manifest.sig").exists())
+
 if __name__=="__main__":
     unittest.main(verbosity=2)
