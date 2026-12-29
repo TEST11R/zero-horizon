@@ -1590,3 +1590,175 @@ fn native_current_claimed_file_authority_for(write: bool, terminal: bool) {
         "PASS SSDB claimed snapshot; substituted dispatch, forged lease and cancelled job denied"
     );
 }
+
+#[test]
+fn native_gateway_vault_reference_survives_sigkill() {
+    use arcum_domain::connectors::{ConnectorRecord, ConnectorSource, ConnectorTransport};
+    use arcum_store::route_registry::RouteRegistry;
+    use arcum_store::ship_authority::{
+        connectors::{GatewayProviderKind, ShipConnectorStore},
+        ShipAuthorityReader, FENCE_ID, MEMBERSHIP_COLUMNS, MEMBERSHIP_TABLE,
+    };
+    use std::os::unix::net::UnixStream;
+    // This uses only synthetic reference metadata. It never creates, reads,
+    // or substitutes a critical Vault secret, and never contacts a provider.
+    let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("ARCUM_SSDB_BIN"));
+    let parent = PathBuf::from(std::env::var_os("ARCUM_MAP_LAB").unwrap())
+        .join(format!("gw-{}", &Uuid::new_v4().simple().to_string()[..12]));
+    fs::create_dir(&parent).unwrap();
+    let db = parent.join("db");
+    let dbs = db.to_str().unwrap();
+    run(&bin, &["init", dbs]);
+    let mut args = vec![
+        "enroll".to_string(),
+        dbs.into(),
+        "ship".into(),
+        "private".into(),
+    ];
+    args.extend(ENROLL_POLICY.iter().map(|(k, v)| format!("{k}={v}")));
+    run(&bin, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut table = vec!["table", dbs, "ship", "create", MEMBERSHIP_TABLE];
+    table.extend(MEMBERSHIP_COLUMNS);
+    run(&bin, &table);
+    let connection = db.join("apps/ship/connection");
+    let ep = Endpoint::read(&connection).unwrap();
+    let mut engine = Engine {
+        bin: bin.clone(),
+        db: db.clone(),
+        process: None,
+    };
+    let launch = |engine: &mut Engine| {
+        engine.process = Some(
+            Command::new(&bin)
+                .args(["serve", dbs])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    fs::File::create(parent.join("engine.log")).unwrap(),
+                ))
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(engine
+                .process
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none());
+            if UnixStream::connect(&ep.socket).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    launch(&mut engine);
+    let ship = Uuid::new_v4();
+    let master = Uuid::new_v4();
+    let pilot = Uuid::new_v4();
+    let ra = route(ship, &ep);
+    let registry = RouteRegistry::validate(vec![ra]).unwrap();
+    let session = Session::open(&connection)
+        .unwrap()
+        .bind(MEMBERSHIP_TABLE)
+        .unwrap();
+    let owner = ship.to_string();
+    for (row, user, role) in [(2, master, "MASTER"), (3, pilot, "PILOT")] {
+        let id = Uuid::new_v4().to_string();
+        let user = user.to_string();
+        session
+            .insert(
+                *Uuid::new_v4().as_bytes(),
+                row,
+                &[
+                    ScalarRef::Text(&id),
+                    ScalarRef::Text(&owner),
+                    ScalarRef::Text(&user),
+                    ScalarRef::Text(role),
+                    ScalarRef::Text("ACTIVE"),
+                    ScalarRef::Integer(1),
+                ],
+            )
+            .unwrap();
+    }
+    session
+        .insert(
+            *Uuid::new_v4().as_bytes(),
+            1,
+            &[
+                ScalarRef::Text(FENCE_ID),
+                ScalarRef::Text(&owner),
+                ScalarRef::Text("4"),
+                ScalarRef::Text("FENCE"),
+                ScalarRef::Text("ACTIVE"),
+                ScalarRef::Integer(1),
+            ],
+        )
+        .unwrap();
+    let reader = ShipAuthorityReader::open(&registry, ra.scope, &connection).unwrap();
+    let members = reader.memberships(ra.scope).unwrap();
+    let master_ctx = members.select(master).unwrap();
+    let pilot_ctx = members.select(pilot).unwrap();
+    let source = ShipConnectorStore::open(&registry, ra.scope, &connection).unwrap();
+    let record = ConnectorRecord {
+        id: Uuid::new_v4(),
+        ship_id: ship,
+        name: "Lab metadata".into(),
+        source: ConnectorSource::Custom,
+        provider: "openai".into(),
+        transport: ConnectorTransport::OpenAiCompatible,
+        endpoint_url: "https://fixture.invalid/v1".into(),
+        secret_ref_id: Some(Uuid::new_v4()),
+        enabled: false,
+        created_at: 1,
+        updated_at: 1,
+    };
+    assert!(source
+        .register_gateway_provider(&pilot_ctx, &record, GatewayProviderKind::OpenAi)
+        .is_err());
+    let binding = source
+        .register_gateway_provider(&master_ctx, &record, GatewayProviderKind::OpenAi)
+        .unwrap();
+    assert!(binding.enabled);
+    assert_eq!(
+        source.list_connectors(&master_ctx).unwrap(),
+        [record.clone()]
+    );
+    drop((source, reader, session));
+    // Actual process death, not a clean stop of the disposable engine.
+    let mut child = engine.process.take().unwrap();
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    launch(&mut engine);
+    let reader = ShipAuthorityReader::open(&registry, ra.scope, &connection).unwrap();
+    let ctx = reader
+        .memberships(ra.scope)
+        .unwrap()
+        .select(master)
+        .unwrap();
+    let recovered = ShipConnectorStore::open(&registry, ra.scope, &connection).unwrap();
+    let found = recovered
+        .gateway_provider(&ctx, binding.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, binding.id);
+    assert_eq!(found.ship, ship);
+    assert_eq!(found.kind, GatewayProviderKind::OpenAi);
+    assert!(found.enabled);
+    assert_eq!(found.revision, 1);
+    // Reference survives, and cannot activate the legacy executor.
+    assert_eq!(recovered.list_connectors(&ctx).unwrap(), [record.clone()]);
+    recovered
+        .disable_gateway_provider(&ctx, binding.id)
+        .unwrap();
+    let disabled = recovered
+        .gateway_provider(&ctx, binding.id)
+        .unwrap()
+        .unwrap();
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.revision, 2);
+    assert_eq!(recovered.list_connectors(&ctx).unwrap(), [record]);
+    println!("PASS native Gateway reference survived SIGKILL; pilot denied, legacy connector disabled, revision advanced");
+}
