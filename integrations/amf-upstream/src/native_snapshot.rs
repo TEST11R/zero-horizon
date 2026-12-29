@@ -206,17 +206,54 @@ impl NativeSnapshot {
         Ok(Some((version, Head::decode(&bytes)?)))
     }
     fn read_chunks(&self, h: Head, req: &mut Requests) -> Result<Vec<u8>, SnapshotError> {
+        // The existing signed projection route pages physical rows without
+        // rescanning preceding revisions. Pin one generation for the whole
+        // read and verify it again before returning any payload.
+        let ep = self.session.endpoint();
+        let max_rows = ((ep.output_bytes as usize).saturating_sub(64) / (CHUNK + 256))
+            .max(1)
+            .min(ep.records as usize)
+            .min(64);
+        if max_rows == 0 {
+            return Err(SnapshotError::Limit);
+        }
+        let snapshot = self
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
         let mut out = Vec::with_capacity(h.len);
-        for i in 0..h.chunks() {
-            let Some((_, key, value)) = self.read(h.row(i)?, req)? else {
+        let mut index = 0;
+        let mut after = h.row(0)?.checked_sub(1).ok_or(SnapshotError::Malformed)?;
+        while index < h.chunks() {
+            let wanted = (h.chunks() - index).min(max_rows);
+            let page = snapshot
+                .page(req.next()?, &[0, 1], Some(after), wanted as u8)
+                .map_err(|_| SnapshotError::Unavailable)?;
+            if page.rows.len() != wanted {
                 return Err(SnapshotError::Missing);
-            };
-            let expected = (h.len - out.len()).min(CHUNK);
-            if key != h.chunk_key(i) || value.len() != expected {
+            }
+            for row in page.rows {
+                if row.row != h.row(index)? || row.version == 0 {
+                    return Err(SnapshotError::Malformed);
+                }
+                let [Scalar::Text(key), Scalar::Bytes(value)] = row.values.as_slice() else {
+                    return Err(SnapshotError::Malformed);
+                };
+                let expected = (h.len - out.len()).min(CHUNK);
+                if key != &h.chunk_key(index) || value.len() != expected {
+                    return Err(SnapshotError::Malformed);
+                }
+                out.extend_from_slice(value);
+                after = row.row;
+                index += 1;
+            }
+            if index < h.chunks() && page.next_after != Some(after) {
                 return Err(SnapshotError::Malformed);
             }
-            out.extend_from_slice(&value);
         }
+        snapshot
+            .verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
         if out.len() != h.len || record_digest(h.revision, h.sequence, &out) != h.digest {
             return Err(SnapshotError::Malformed);
         }
@@ -1267,6 +1304,72 @@ mod tests {
         drop(runtime);
         println!(
             "HOST-PERSISTENT-WITNESS-SIGKILL-PASS native separate Rack witness and platform state recovered; old witness publication refused"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires qualified canonical GRID CLI; synthetic multi-page recovery"]
+    fn native_snapshot_recovers_across_projection_pages() {
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        let expected = std::env::var("ARCUM_SSDB_SHA256").unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            expected
+        );
+        let root = std::env::temp_dir().join(format!("zhs-pages-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        cli(
+            &bin,
+            &[
+                "enroll",
+                dbs,
+                "runtime",
+                "private",
+                "wake_maximum=100",
+                "records=64",
+                "request_bytes=16384",
+                "output_bytes=65536",
+            ],
+        );
+        cli(
+            &bin,
+            &[
+                "table", dbs, "runtime", "create", "snapshot", "!text", "bytes",
+            ],
+        );
+        let descriptor = db.join("apps/runtime/connection");
+        let socket = Endpoint::read(&descriptor).unwrap().socket;
+        let bind = || {
+            Session::open(&descriptor)
+                .unwrap()
+                .bind("snapshot")
+                .unwrap()
+        };
+        let ep = bind().endpoint().clone();
+        start(&mut lab, &bin, &db, &socket);
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        let mut memory = MemoryDurableStore::default();
+        // Eight full physical chunks require more than one page at the
+        // original 65536-byte output limit. Every chunk remains checked.
+        let record = memory.put(KEY, 1, &vec![0x42; CHUNK * 7 + 75]).unwrap();
+        let witness = native.initialize(&record).unwrap();
+        assert_eq!(native.recover(witness), Ok(record.clone()));
+        drop(native);
+        let mut child = lab.child.take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        start(&mut lab, &bin, &db, &socket);
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        assert_eq!(native.recover(witness), Ok(record));
+        println!(
+            "NATIVE-PAGED-RECOVERY-PASS eight chunks, unchanged signed output and wake limits"
         );
     }
 }
