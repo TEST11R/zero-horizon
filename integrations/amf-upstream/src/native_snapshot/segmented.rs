@@ -1,0 +1,681 @@
+//! Explicit offline segmented recovery using pre-enrolled Racks of one GRID.
+//! AI work, NOT RELEASE, not independently reviewed by a human specialist.
+//! No provisioning, new database, new authority, automatic retry or serving.
+use super::{
+    CHUNK, Head, KEY, MAX_PAYLOAD_BYTES, NativeSnapshot, NativeWitnessStore, Requests,
+    SnapshotError, record_digest,
+};
+use libssdb::client::{Endpoint, Profile, Scalar, ScalarRef};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use zh_platform::durable::{DurableRecord, PublisherBoundWitness, SsdbWitnessPublisher};
+
+pub const SEGMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SEGMENTS: usize = MAX_PAYLOAD_BYTES.div_ceil(SEGMENT_BYTES);
+const MANIFEST_KEY: &str = "@zh-segmented/manifest/v1";
+const FORMAT: &str = "zh-segmented-grid-v1";
+const MAX_MANIFEST: usize = 12_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    building: [u8; 16],
+    flat: [u8; 16],
+    principal: [u8; 16],
+    reception: [u8; 16],
+    epoch: u64,
+    policy_epoch: u64,
+    table: u64,
+    schema: u64,
+    read: [u8; 16],
+    write: [u8; 16],
+}
+impl Scope {
+    fn from_endpoint(e: &Endpoint) -> Result<Self, SnapshotError> {
+        if e.profile != Profile::Private {
+            return Err(SnapshotError::Scope);
+        }
+        let b = e
+            .tables
+            .iter()
+            .find(|t| t.id == e.table && t.columns == 2 && t.revision > 0)
+            .ok_or(SnapshotError::Scope)?;
+        Ok(Self {
+            building: e.building,
+            flat: e.flat,
+            principal: e.principal,
+            reception: e.reception,
+            epoch: e.epoch,
+            policy_epoch: e.policy_epoch,
+            table: e.table,
+            schema: b.revision,
+            read: e.read_delegation,
+            write: e.write_delegation,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Segment {
+    scope: Scope,
+    offset: usize,
+    length: usize,
+    digest: [u8; 32],
+    generation: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: String,
+    publisher: String,
+    enrollment_generation: u64,
+    revision: u64,
+    sequence: u64,
+    length: usize,
+    record_digest: [u8; 32],
+    witness: Scope,
+    publication: Scope,
+    segments: Vec<Segment>,
+}
+fn segment_digest(index: usize, bytes: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"ZHSG-SEGMENT-001");
+    h.update((index as u64).to_be_bytes());
+    h.update((bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+    h.finalize().into()
+}
+fn scopes(
+    authority: &NativeWitnessStore,
+    publication: &NativeSnapshot,
+    racks: &[NativeSnapshot],
+) -> Result<(Scope, Scope, Vec<Scope>), SnapshotError> {
+    let w = Scope::from_endpoint(authority.cell.session.endpoint())?;
+    let p = Scope::from_endpoint(publication.session.endpoint())?;
+    let rs = racks
+        .iter()
+        .map(|r| Scope::from_endpoint(r.session.endpoint()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut flats = HashSet::new();
+    let mut principals = HashSet::new();
+    for s in std::iter::once(&w)
+        .chain(std::iter::once(&p))
+        .chain(rs.iter())
+    {
+        if s.building != w.building || !flats.insert(s.flat) || !principals.insert(s.principal) {
+            return Err(SnapshotError::Scope);
+        }
+    }
+    Ok((w, p, rs))
+}
+fn current(
+    authority: &NativeWitnessStore,
+    expected: &PublisherBoundWitness,
+) -> Result<(), SnapshotError> {
+    if authority
+        .read_witness()
+        .map_err(|_| SnapshotError::Scope)?
+        .as_ref()
+        != Some(expected)
+    {
+        return Err(SnapshotError::Scope);
+    }
+    Ok(())
+}
+impl Manifest {
+    fn validate(
+        &self,
+        expected: &PublisherBoundWitness,
+        w: &Scope,
+        p: &Scope,
+        rs: &[Scope],
+        published: bool,
+    ) -> Result<(), SnapshotError> {
+        if self.format != FORMAT
+            || self.publisher != expected.publisher
+            || self.enrollment_generation != expected.generation
+            || self.revision == 0
+            || self.sequence != expected.sequence
+            || self.record_digest != expected.digest
+            || self.length == 0
+            || self.length > MAX_PAYLOAD_BYTES
+            || &self.witness != w
+            || &self.publication != p
+            || self.segments.len() != self.length.div_ceil(SEGMENT_BYTES)
+            || self.segments.len() > MAX_SEGMENTS
+            || self.segments.len() != rs.len()
+        {
+            return Err(SnapshotError::Scope);
+        }
+        let mut offset = 0usize;
+        for (s, pin) in self.segments.iter().zip(rs) {
+            let len = self
+                .length
+                .checked_sub(offset)
+                .ok_or(SnapshotError::Malformed)?
+                .min(SEGMENT_BYTES);
+            if &s.scope != pin
+                || s.offset != offset
+                || len == 0
+                || s.length != len
+                || (published && s.generation == 0)
+            {
+                return Err(SnapshotError::Malformed);
+            }
+            offset += len;
+        }
+        if offset != self.length {
+            return Err(SnapshotError::Malformed);
+        }
+        Ok(())
+    }
+    fn bytes(&self) -> Result<Vec<u8>, SnapshotError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| SnapshotError::Malformed)?;
+        if bytes.len() > MAX_MANIFEST {
+            return Err(SnapshotError::Limit);
+        }
+        Ok(bytes)
+    }
+}
+fn max_rows(r: &NativeSnapshot) -> usize {
+    let e = r.session.endpoint();
+    ((e.output_bytes as usize).saturating_sub(64) / (CHUNK + 256))
+        .min(e.records as usize)
+        .min(6)
+}
+fn key(revision: u64, index: usize, chunk: usize) -> String {
+    format!("@zh-segmented/v1/{revision}/{index}/{chunk}")
+}
+fn exact_chunk(
+    segment: &Segment,
+    revision: u64,
+    index: usize,
+    chunk: usize,
+    row: u64,
+    version: u64,
+    values: &[Scalar],
+) -> Result<Vec<u8>, SnapshotError> {
+    let offset = chunk.checked_mul(CHUNK).ok_or(SnapshotError::Limit)?;
+    if offset >= segment.length || row != chunk as u64 + 1 || version == 0 {
+        return Err(SnapshotError::Malformed);
+    }
+    let [Scalar::Text(k), Scalar::Bytes(bytes)] = values else {
+        return Err(SnapshotError::Malformed);
+    };
+    if k != &key(revision, index, chunk) || bytes.len() != (segment.length - offset).min(CHUNK) {
+        return Err(SnapshotError::Malformed);
+    }
+    Ok(bytes.clone())
+}
+fn empty(r: &NativeSnapshot, req: &mut Requests) -> Result<u64, SnapshotError> {
+    let view = r
+        .session
+        .projection_snapshot(req.next()?)
+        .map_err(|_| SnapshotError::Unavailable)?;
+    let page = view
+        .page(req.next()?, &[0, 1], None, 1)
+        .map_err(|_| SnapshotError::Unavailable)?;
+    if !page.rows.is_empty() || page.next_after.is_some() {
+        return Err(SnapshotError::Stale);
+    }
+    view.verify_current(req.next()?)
+        .map_err(|_| SnapshotError::Stale)?;
+    Ok(view.generation())
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Observed,
+    Staged,
+    SegmentComplete,
+    Ready,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Observe,
+    Stage,
+    Ready,
+    Poisoned,
+}
+
+/// Each call is one bounded page or batch. Caller must pace calls under the
+/// original canonical authority window; a refusal is sticky, never retried.
+pub struct SegmentedImport<'a> {
+    authority: &'a NativeWitnessStore,
+    publication: &'a NativeSnapshot,
+    racks: &'a [NativeSnapshot],
+    record: &'a DurableRecord,
+    expected: PublisherBoundWitness,
+    manifest: Manifest,
+    publication_generation: u64,
+    index: usize,
+    chunk: usize,
+    generation: Option<u64>,
+    phase: Phase,
+}
+impl<'a> SegmentedImport<'a> {
+    pub fn begin(
+        authority: &'a NativeWitnessStore,
+        publication: &'a NativeSnapshot,
+        racks: &'a [NativeSnapshot],
+        record: &'a DurableRecord,
+        expected: PublisherBoundWitness,
+    ) -> Result<Self, SnapshotError> {
+        Head::from_record(record)?;
+        let (w, p, rs) = scopes(authority, publication, racks)?;
+        if racks.len() != record.payload.len().div_ceil(SEGMENT_BYTES)
+            || record.digest != expected.digest
+            || record.sequence != expected.sequence
+        {
+            return Err(SnapshotError::Scope);
+        }
+        current(authority, &expected)?;
+        let segments = record
+            .payload
+            .chunks(SEGMENT_BYTES)
+            .zip(&rs)
+            .enumerate()
+            .map(|(i, (bytes, scope))| Segment {
+                scope: scope.clone(),
+                offset: i * SEGMENT_BYTES,
+                length: bytes.len(),
+                digest: segment_digest(i, bytes),
+                generation: 0,
+            })
+            .collect();
+        let manifest = Manifest {
+            format: FORMAT.into(),
+            publisher: expected.publisher.clone(),
+            enrollment_generation: expected.generation,
+            revision: record.revision,
+            sequence: record.sequence,
+            length: record.payload.len(),
+            record_digest: record.digest,
+            witness: w.clone(),
+            publication: p.clone(),
+            segments,
+        };
+        manifest.validate(&expected, &w, &p, &rs, false)?;
+        manifest.bytes()?;
+        let publication_generation = empty(publication, &mut Requests::new())?;
+        Ok(Self {
+            authority,
+            publication,
+            racks,
+            record,
+            expected,
+            manifest,
+            publication_generation,
+            index: 0,
+            chunk: 0,
+            generation: None,
+            phase: Phase::Observe,
+        })
+    }
+    fn done_segment(&mut self, generation: u64) -> Progress {
+        self.manifest.segments[self.index].generation = generation;
+        self.index += 1;
+        self.chunk = 0;
+        self.generation = None;
+        self.phase = if self.index == self.racks.len() {
+            Phase::Ready
+        } else {
+            Phase::Observe
+        };
+        if self.phase == Phase::Ready {
+            Progress::Ready
+        } else {
+            Progress::SegmentComplete
+        }
+    }
+    pub fn advance(&mut self) -> Result<Progress, SnapshotError> {
+        let result = self.advance_inner();
+        if result.is_err() {
+            self.phase = Phase::Poisoned
+        }
+        result
+    }
+    fn advance_inner(&mut self) -> Result<Progress, SnapshotError> {
+        if self.phase == Phase::Poisoned {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        if self.phase == Phase::Ready {
+            return Ok(Progress::Ready);
+        }
+        current(self.authority, &self.expected)?;
+        let rack = &self.racks[self.index];
+        let seg = &self.manifest.segments[self.index];
+        let count = seg.length.div_ceil(CHUNK);
+        let max = max_rows(rack);
+        if max == 0 {
+            return Err(SnapshotError::Limit);
+        }
+        let mut req = Requests::new();
+        let view = rack
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if view.schema_revision() != seg.scope.schema
+            || self.generation.is_some_and(|g| g != view.generation())
+        {
+            return Err(SnapshotError::Stale);
+        }
+        self.generation = Some(view.generation());
+        let start = self.chunk;
+        let after = if start == 0 { None } else { Some(start as u64) };
+        let end = (start + max).min(count);
+        if self.phase == Phase::Observe {
+            let page = view
+                .page(req.next()?, &[0, 1], after, max as u8)
+                .map_err(|_| SnapshotError::Unavailable)?;
+            for row in &page.rows {
+                let n = self.chunk;
+                let data = exact_chunk(
+                    seg,
+                    self.manifest.revision,
+                    self.index,
+                    n,
+                    row.row,
+                    row.version,
+                    &row.values,
+                )?;
+                let a = seg.offset + n * CHUNK;
+                if self.record.payload.get(a..a + data.len()) != Some(data.as_slice()) {
+                    return Err(SnapshotError::Malformed);
+                }
+                self.chunk += 1;
+            }
+            if page.next_after.is_some_and(|next| {
+                page.rows.is_empty() || next != self.chunk as u64 || self.chunk > count
+            }) {
+                return Err(SnapshotError::Malformed);
+            }
+            view.verify_current(req.next()?)
+                .map_err(|_| SnapshotError::Stale)?;
+            current(self.authority, &self.expected)?;
+            if page.next_after.is_none() {
+                if self.chunk == count {
+                    return Ok(self.done_segment(view.generation()));
+                }
+                self.phase = Phase::Stage;
+            }
+            return Ok(Progress::Observed);
+        }
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        let mut generation = view.generation();
+        for chunk in start..end {
+            current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
+            let a = seg.offset + chunk * CHUNK;
+            let b = (a + CHUNK).min(seg.offset + seg.length);
+            let k = key(self.manifest.revision, self.index, chunk);
+            let got = rack
+                .session
+                .insert(
+                    req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                    chunk as u64 + 1,
+                    &[
+                        ScalarRef::Text(&k),
+                        ScalarRef::Bytes(&self.record.payload[a..b]),
+                    ],
+                )
+                .map_err(|_| SnapshotError::WriteUnknown)?;
+            if generation.checked_add(1) != Some(got) {
+                return Err(SnapshotError::WriteUnknown);
+            }
+            generation = got;
+        }
+        let now = rack
+            .session
+            .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if now.generation() != generation || now.schema_revision() != seg.scope.schema {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let page = now
+            .page(
+                req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                &[0, 1],
+                after,
+                max as u8,
+            )
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if page.rows.len() != end - start {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        // A full canonical projection page can carry a cursor at exact EOF.
+        // Verify the signed empty tail before accepting newly staged rows.
+        if let Some(cursor) = page.next_after {
+            if cursor != end as u64 {
+                return Err(SnapshotError::WriteUnknown);
+            }
+            let tail = now
+                .page(
+                    req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                    &[0, 1],
+                    Some(cursor),
+                    1,
+                )
+                .map_err(|_| SnapshotError::WriteUnknown)?;
+            if !tail.rows.is_empty() || tail.next_after.is_some() {
+                return Err(SnapshotError::WriteUnknown);
+            }
+        }
+        for (chunk, row) in (start..end).zip(page.rows) {
+            let data = exact_chunk(
+                seg,
+                self.manifest.revision,
+                self.index,
+                chunk,
+                row.row,
+                row.version,
+                &row.values,
+            )
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+            let a = seg.offset + chunk * CHUNK;
+            if self.record.payload.get(a..a + data.len()) != Some(data.as_slice()) {
+                return Err(SnapshotError::WriteUnknown);
+            }
+        }
+        now.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
+        self.chunk = end;
+        self.generation = Some(generation);
+        if end == count {
+            return Ok(self.done_segment(generation));
+        }
+        Ok(Progress::Staged)
+    }
+    /// Final manifest is the only publication point. Any uncertain write
+    /// requires explicit recovery, not an automatic retry.
+    pub fn finish(self) -> Result<[u8; 32], SnapshotError> {
+        if self.phase != Phase::Ready {
+            return Err(SnapshotError::Missing);
+        }
+        let (w, p, rs) = scopes(self.authority, self.publication, self.racks)?;
+        self.manifest.validate(&self.expected, &w, &p, &rs, true)?;
+        let mut req = Requests::new();
+        current(self.authority, &self.expected)?;
+        verify_generations(&self.manifest, self.racks, &mut req)?;
+        if empty(self.publication, &mut req)? != self.publication_generation {
+            return Err(SnapshotError::Stale);
+        }
+        current(self.authority, &self.expected)?;
+        let bytes = self.manifest.bytes()?;
+        let got = self
+            .publication
+            .session
+            .insert(
+                req.next()?,
+                1,
+                &[ScalarRef::Text(MANIFEST_KEY), ScalarRef::Bytes(&bytes)],
+            )
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if self.publication_generation.checked_add(1) != Some(got) {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let view = self
+            .publication
+            .session
+            .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        let (_, k, data) = self
+            .publication
+            .read(1, &mut req)
+            .map_err(|_| SnapshotError::WriteUnknown)?
+            .ok_or(SnapshotError::WriteUnknown)?;
+        if view.generation() != got
+            || view.schema_revision() != p.schema
+            || k != MANIFEST_KEY
+            || data != bytes
+        {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        verify_generations(&self.manifest, self.racks, &mut req)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        view.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
+        Ok(Sha256::digest(bytes).into())
+    }
+}
+fn verify_generations(
+    m: &Manifest,
+    racks: &[NativeSnapshot],
+    req: &mut Requests,
+) -> Result<(), SnapshotError> {
+    for (s, r) in m.segments.iter().zip(racks) {
+        let view = r
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if view.generation() != s.generation || view.schema_revision() != s.scope.schema {
+            return Err(SnapshotError::Stale);
+        }
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+    }
+    Ok(())
+}
+
+/// Read only an explicit manifest digest under the independent current witness.
+/// Never returns partial data or treats the storage manifest as authority.
+pub fn recover(
+    authority: &NativeWitnessStore,
+    publication: &NativeSnapshot,
+    racks: &[NativeSnapshot],
+    expected: &PublisherBoundWitness,
+    manifest_pin: [u8; 32],
+    pace: Option<super::ColdReadPace>,
+) -> Result<DurableRecord, SnapshotError> {
+    let (w, p, rs) = scopes(authority, publication, racks)?;
+    current(authority, expected)?;
+    let mut req = Requests::cold(pace);
+    let pubview = publication
+        .session
+        .projection_snapshot(req.next()?)
+        .map_err(|_| SnapshotError::Unavailable)?;
+    let page = pubview
+        .page(req.next()?, &[0, 1], None, 2)
+        .map_err(|_| SnapshotError::Unavailable)?;
+    if page.rows.len() != 1
+        || page.next_after.is_some()
+        || page.rows[0].row != 1
+        || page.rows[0].version == 0
+    {
+        return Err(SnapshotError::Malformed);
+    }
+    let [Scalar::Text(k), Scalar::Bytes(bytes)] = page.rows[0].values.as_slice() else {
+        return Err(SnapshotError::Malformed);
+    };
+    if k != MANIFEST_KEY
+        || bytes.len() > MAX_MANIFEST
+        || <[u8; 32]>::from(Sha256::digest(bytes)) != manifest_pin
+    {
+        return Err(SnapshotError::Malformed);
+    }
+    let m: Manifest = serde_json::from_slice(bytes).map_err(|_| SnapshotError::Malformed)?;
+    m.validate(expected, &w, &p, &rs, true)?;
+    if m.bytes()? != *bytes || pubview.schema_revision() != p.schema {
+        return Err(SnapshotError::Malformed);
+    }
+    let mut payload = Vec::with_capacity(m.length);
+    for (index, (segment, rack)) in m.segments.iter().zip(racks).enumerate() {
+        let view = rack
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if view.generation() != segment.generation || view.schema_revision() != segment.scope.schema
+        {
+            return Err(SnapshotError::Stale);
+        }
+        let max = max_rows(rack);
+        if max == 0 {
+            return Err(SnapshotError::Limit);
+        }
+        let count = segment.length.div_ceil(CHUNK);
+        let mut chunk = 0;
+        while chunk < count {
+            let after = if chunk == 0 { None } else { Some(chunk as u64) };
+            let wanted = (count - chunk).min(max);
+            let page = view
+                .page(req.next()?, &[0, 1], after, wanted as u8)
+                .map_err(|_| SnapshotError::Unavailable)?;
+            if page.rows.len() != wanted {
+                return Err(SnapshotError::Missing);
+            }
+            for row in page.rows {
+                let data = exact_chunk(
+                    segment,
+                    m.revision,
+                    index,
+                    chunk,
+                    row.row,
+                    row.version,
+                    &row.values,
+                )?;
+                payload.extend_from_slice(&data);
+                chunk += 1;
+            }
+            if chunk < count {
+                if page.next_after != Some(chunk as u64) {
+                    return Err(SnapshotError::Malformed);
+                }
+            } else if let Some(cursor) = page.next_after {
+                if cursor != chunk as u64 {
+                    return Err(SnapshotError::Malformed);
+                }
+                let tail = view
+                    .page(req.next()?, &[0, 1], Some(cursor), 1)
+                    .map_err(|_| SnapshotError::Unavailable)?;
+                if !tail.rows.is_empty() || tail.next_after.is_some() {
+                    return Err(SnapshotError::Malformed);
+                }
+            }
+        }
+        if payload.len() != segment.offset + segment.length
+            || segment_digest(index, &payload[segment.offset..]) != segment.digest
+        {
+            return Err(SnapshotError::Malformed);
+        }
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        current(authority, expected)?;
+    }
+    verify_generations(&m, racks, &mut req)?;
+    pubview
+        .verify_current(req.next()?)
+        .map_err(|_| SnapshotError::Stale)?;
+    current(authority, expected)?;
+    if record_digest(m.revision, m.sequence, &payload) != m.record_digest {
+        return Err(SnapshotError::Malformed);
+    }
+    Ok(DurableRecord {
+        key: KEY.into(),
+        revision: m.revision,
+        sequence: m.sequence,
+        digest: m.record_digest,
+        payload,
+    })
+}

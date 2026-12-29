@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::Read};
 use zh_platform::durable::{DurableRecord, MAX_PAYLOAD_BYTES};
 
+pub mod segmented;
+
 const KEY: &str = "runtime.snapshot";
 const HEAD: &str = "@zh-snapshot/head/v1";
 const MAGIC: &[u8; 8] = b"ZHNSDB01";
@@ -1674,6 +1676,152 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    #[ignore = "requires exact qualified canonical GRID CLI; disposable offline segmented lab only"]
+    fn actual_segmented_native_restart_resume_and_generation_refusal() {
+        use super::segmented::{Progress, SegmentedImport, recover};
+        use zh_platform::durable::PublisherBoundWitness;
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("zhs-segmented-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+        ] {
+            cli(
+                &bin,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &bin,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let bind = |app: &str, table: &str| {
+            Session::open(db.join("apps").join(app).join("connection"))
+                .unwrap()
+                .bind(table)
+                .unwrap()
+        };
+        let wep = bind("witness", "current").endpoint().clone();
+        let pep = bind("manifest", "snapshot").endpoint().clone();
+        let sep = bind("segment", "snapshot").endpoint().clone();
+        let open = || {
+            (
+                NativeWitnessStore::new(
+                    bind("witness", "current"),
+                    &wep,
+                    "lab.segmented.operator".into(),
+                    7,
+                )
+                .unwrap(),
+                NativeSnapshot::new(bind("manifest", "snapshot"), &pep).unwrap(),
+                vec![NativeSnapshot::new(bind("segment", "snapshot"), &sep).unwrap()],
+            )
+        };
+        let await_other = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for ep in [&pep, &sep] {
+                while UnixStream::connect(&ep.socket).is_err() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        start(&mut lab, &bin, &db, &wep.socket);
+        await_other();
+        let payload = (0..CHUNK * 9 + 17)
+            .map(|n| (n % 251) as u8)
+            .collect::<Vec<_>>();
+        let record = DurableRecord {
+            key: KEY.into(),
+            revision: 18942,
+            sequence: 19001,
+            digest: record_digest(18942, 19001, &payload),
+            payload,
+        };
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.operator".into(),
+            generation: 7,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        let (mut authority, publication, racks) = open();
+        authority.initialize(&expected).unwrap();
+        assert!(
+            SegmentedImport::begin(&authority, &publication, &[], &record, expected.clone())
+                .is_err()
+        );
+        let mut import =
+            SegmentedImport::begin(&authority, &publication, &racks, &record, expected.clone())
+                .unwrap();
+        assert_eq!(import.advance(), Ok(Progress::Observed));
+        assert_eq!(import.advance(), Ok(Progress::Staged));
+        assert!(publication.read(1, &mut Requests::new()).unwrap().is_none());
+        drop(import);
+        drop(racks);
+        drop(publication);
+        drop(authority);
+        let mut child = lab.child.take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        start(&mut lab, &bin, &db, &wep.socket);
+        await_other();
+        std::thread::sleep(Duration::from_secs(61));
+        let (authority, publication, racks) = open();
+        let mut resumed =
+            SegmentedImport::begin(&authority, &publication, &racks, &record, expected.clone())
+                .unwrap();
+        for _ in 0..16 {
+            if resumed.advance().unwrap() == Progress::Ready {
+                break;
+            }
+        }
+        let pin = resumed.finish().unwrap();
+        assert_eq!(
+            recover(&authority, &publication, &racks, &expected, pin, None).unwrap(),
+            record
+        );
+        assert!(recover(&authority, &publication, &racks, &expected, [0; 32], None).is_err());
+        assert!(
+            SegmentedImport::begin(&authority, &publication, &racks, &record, expected.clone())
+                .is_err()
+        );
+        racks[0]
+            .session
+            .insert(
+                Requests::new().next().unwrap(),
+                999,
+                &[ScalarRef::Text("@unexpected"), ScalarRef::Bytes(b"changed")],
+            )
+            .unwrap();
+        assert!(recover(&authority, &publication, &racks, &expected, pin, None).is_err());
+        println!(
+            "NATIVE-SEGMENTED-PASS actual three Rack import, no premature publication, SIGKILL resume, exact record, wrong pin and changed generation refused"
+        );
     }
 
     #[test]
