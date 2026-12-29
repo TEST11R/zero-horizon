@@ -315,54 +315,44 @@ pub fn signed_observation(
     cfg: &HostConfig,
     status: &serde_json::Value,
 ) -> Result<arcum_domain::server::Observation, String> {
+    // Only a successful, complete worker result may become signed evidence.
+    // A denial, raw fallback, partial sample or invalid conversion is not a
+    // heartbeat. Legitimate measured zero values are preserved.
+    if status.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("system status not successful".into());
+    }
     let system = status
         .get("system")
-        .cloned()
-        .unwrap_or_else(|| status.clone());
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "missing measured system status".to_string())?;
+    let number = |key: &str| {
+        system
+            .get(key)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "invalid measured system status".to_string())
+    };
+    let text = |key: &str| {
+        system
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| "invalid measured system status".to_string())
+    };
     let metrics = arcum_domain::server::ServerMetrics {
-        uptime_seconds: system
-            .get("uptime_seconds")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1),
-        logical_cpu_count: system
-            .get("logical_cpu_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1) as u32,
-        memory_total_bytes: system
-            .get("memory_total_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .max(1),
-        memory_available_bytes: system
-            .get("memory_available_bytes")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        cpu_total_ticks: system
-            .get("cpu_total_ticks")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .max(1),
-        cpu_idle_ticks: system
-            .get("cpu_idle_ticks")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0),
-        load_milli: [
+        uptime_seconds: number("uptime_seconds")?,
+        logical_cpu_count: u32::try_from(number("logical_cpu_count")?)
+            .map_err(|_| "invalid measured CPU count".to_string())?,
+        memory_total_bytes: number("memory_total_bytes")?,
+        memory_available_bytes: number("memory_available_bytes")?,
+        cpu_total_ticks: number("cpu_total_ticks")?,
+        cpu_idle_ticks: number("cpu_idle_ticks")?,
+        load_milli: serde_json::from_value(
             system
                 .get("load_milli")
-                .and_then(|v| v.get(0))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            system
-                .get("load_milli")
-                .and_then(|v| v.get(1))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            system
-                .get("load_milli")
-                .and_then(|v| v.get(2))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-        ],
+                .cloned()
+                .ok_or_else(|| "missing measured load".to_string())?,
+        )
+        .map_err(|_| "invalid measured load".to_string())?,
     };
     let mut observation = arcum_domain::server::Observation {
         ship: cfg.resource.ship_id,
@@ -370,16 +360,8 @@ pub fn signed_observation(
         connector: cfg.connector,
         generation: cfg.generation,
         observed_at: now(),
-        kernel: system
-            .get("kernel")
-            .and_then(|v| v.as_str())
-            .unwrap_or("linux")
-            .to_owned(),
-        architecture: system
-            .get("architecture")
-            .and_then(|v| v.as_str())
-            .unwrap_or("x86_64")
-            .to_owned(),
+        kernel: text("kernel")?,
+        architecture: text("architecture")?,
         metrics,
         signature: Vec::new(),
     };
@@ -788,3 +770,126 @@ mod relay_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod observation_integrity_tests {
+    use super::*;
+    use arcum_domain::inventory::ResourceType;
+
+    fn fixture() -> HostConfig {
+        HostConfig {
+            resource: InventoryResource {
+                id: Uuid::new_v4(),
+                ship_id: Uuid::new_v4(),
+                resource_type: ResourceType { id: "server".into(), version: 1 },
+                name: "fixture".into(),
+                revision: 1,
+            },
+            connector: Uuid::new_v4(),
+            generation: 1,
+            host_identity: [4; 32],
+            device: SigningKey::from_bytes(&[8; 32]),
+            issuer: SigningKey::from_bytes(&[9; 32]),
+            dispatch: SigningKey::from_bytes(&[10; 32]),
+            socket: PathBuf::from("/nonexistent-fixture.sock"),
+            seed: [11; 32],
+            tenant: "fixture".into(),
+            app: "arcum.terminal.v4".into(),
+            publisher: "fixture".into(),
+            workspace: PathBuf::from("/nonexistent-fixture"),
+            runtime_authority_pin: None,
+        }
+    }
+
+    fn valid_status() -> serde_json::Value {
+        json!({"ok": true, "system": {
+            "uptime_seconds": 0, "logical_cpu_count": 8,
+            "memory_total_bytes": 2048, "memory_available_bytes": 0,
+            "cpu_total_ticks": 70, "cpu_idle_ticks": 23,
+            "load_milli": [0, 1, 2], "kernel": "6.8.0-fixture",
+            "architecture": "aarch64", "memory_available_kib": 0
+        }})
+    }
+
+    #[test]
+    fn observation_requires_complete_measured_data() {
+        let cfg = fixture();
+        for failed in [json!({}), json!({"ok":false}), json!({"ok":true,"raw":"not JSON"}), json!({"ok":true,"system":{}})] {
+            assert!(signed_observation(&cfg, &failed).is_err(), "signed incomplete result");
+        }
+        for key in ["uptime_seconds", "logical_cpu_count", "memory_total_bytes", "memory_available_bytes", "cpu_total_ticks", "cpu_idle_ticks", "load_milli", "kernel", "architecture"] {
+            let mut incomplete = valid_status();
+            incomplete["system"].as_object_mut().unwrap().remove(key);
+            assert!(signed_observation(&cfg, &incomplete).is_err(), "missing field {key}");
+        }
+        for (key, value) in [
+            ("logical_cpu_count", json!(4294967297u64)), ("memory_total_bytes",json!(0)),
+            ("memory_available_bytes",json!(2049)), ("cpu_idle_ticks",json!(71)),
+            ("load_milli",json!([1,2])), ("architecture",json!("")), ("uptime_seconds",json!("0")),
+        ] {
+            let mut altered = valid_status();
+            altered["system"][key] = value;
+            assert!(signed_observation(&cfg, &altered).is_err(), "invalid field {key}");
+        }
+        let mut rejected = valid_status();
+        rejected["ok"] = json!(false);
+        assert!(signed_observation(&cfg, &rejected).is_err());
+        let observed = signed_observation(&cfg, &valid_status()).unwrap();
+        assert_eq!(observed.architecture, "aarch64");
+        assert_eq!(observed.metrics.uptime_seconds, 0);
+        assert_eq!(observed.metrics.memory_available_bytes, 0);
+        assert_eq!(observed.metrics.logical_cpu_count, 8);
+        assert_eq!(observed.metrics.load_milli, [0, 1, 2]);
+        assert_eq!(observed.signature.len(), 64);
+        use ed25519_dalek::Verifier;
+        let sig = ed25519_dalek::Signature::from_slice(&observed.signature).unwrap();
+        cfg.device.verifying_key().verify(&observed.signing_bytes().unwrap(), &sig).unwrap();
+    }
+    // Test the actual output contract from the qualified worker executable,
+    // not an independently invented success-envelope fixture.
+    #[test]
+    #[ignore = "requires an exact independently pinned disposable worker binary"]
+    fn actual_worker_observation_envelope() {
+        use sha2::{Digest, Sha256};
+        use std::{fs, os::unix::fs::DirBuilderExt, process::Command};
+        struct Lab(PathBuf);
+        impl Drop for Lab {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let worker = PathBuf::from(std::env::var_os("ARCUM_TEST_OBSERVATION_WORKER").unwrap());
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&worker).unwrap())),
+            std::env::var("ARCUM_TEST_OBSERVATION_WORKER_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("zh-observation-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let lab = Lab(root);
+        let workspace = lab.0.join("workspace");
+        let task = lab.0.join("task");
+        fs::DirBuilder::new().mode(0o700).create(&task).unwrap();
+        let invoke = |workspace: &Path| {
+            fs::write(task.join("input"), serde_json::to_vec(&json!({
+                "zh_op": "system.status", "workspace": workspace,
+            })).unwrap()).unwrap();
+            assert!(Command::new(&worker).current_dir(&task).status().unwrap().success());
+            serde_json::from_slice::<serde_json::Value>(&fs::read(task.join("result")).unwrap()).unwrap()
+        };
+        let result = invoke(&workspace);
+        assert_eq!(result["ok"], true);
+        let cfg = fixture();
+        let observation = signed_observation(&cfg, &result).unwrap();
+        assert_eq!(observation.architecture, std::env::consts::ARCH);
+        assert_eq!(observation.metrics.memory_total_bytes, result["system"]["memory_total_bytes"].as_u64().unwrap());
+        assert_eq!(observation.metrics.cpu_total_ticks, result["system"]["cpu_total_ticks"].as_u64().unwrap());
+        let worker_bytes = hex::decode(result["bytes_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&worker_bytes).unwrap(), result["system"]);
+        let denied = invoke(Path::new("/"));
+        assert_eq!(denied["ok"], false);
+        assert!(signed_observation(&cfg, &denied).is_err());
+        eprintln!("TERMINAL-MEASURED-OBSERVATION-PASS exact worker result signed; denied result refused");
+    }
+
+}
+

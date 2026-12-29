@@ -337,78 +337,153 @@ fn shell_exec(root: &Path, command: &str) -> Result<Value, String> {
     }))
 }
 
-fn meminfo_kib(mem: &str, key: &str) -> u64 {
-    for line in mem.lines() {
-        if let Some(rest) = line.strip_prefix(key) {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-        }
+// Do not manufacture plausible metrics when a provider cannot inspect the
+// host. Parse each required kernel measurement before returning success.
+fn meminfo_kib(mem: &str, key: &str) -> Result<u64, String> {
+    let mut matching = mem.lines().filter_map(|line| line.strip_prefix(key));
+    let mut parts = matching
+        .next()
+        .ok_or("missing memory measurement")?
+        .split_whitespace();
+    let value = parts.next().ok_or("missing memory measurement")?
+        .parse::<u64>().map_err(|_| "invalid memory measurement")?;
+    if parts.next() != Some("kB") || parts.next().is_some() || matching.next().is_some() {
+        return Err("invalid memory measurement".into());
     }
-    0
+    Ok(value)
 }
 
-fn system_status() -> Result<Value, String> {
-    let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
-    let uptime_seconds = uptime
-        .split_whitespace()
-        .next()
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0) as u64;
-    let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let memory_total_bytes = meminfo_kib(&mem, "MemTotal:").saturating_mul(1024);
-    let memory_available_bytes = meminfo_kib(&mem, "MemAvailable:").saturating_mul(1024);
-    let stat = fs::read_to_string("/proc/stat").unwrap_or_default();
-    let mut cpu_total_ticks = 0u64;
-    let mut cpu_idle_ticks = 0u64;
-    if let Some(line) = stat.lines().next() {
-        let nums: Vec<u64> = line
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        cpu_total_ticks = nums.iter().copied().sum();
-        cpu_idle_ticks = nums.get(3).copied().unwrap_or(0) + nums.get(4).copied().unwrap_or(0);
+fn scaled_measurement(value: &str, scale: f64) -> Result<u64, String> {
+    let measured = value.parse::<f64>().map_err(|_| "invalid numeric measurement")? * scale;
+    if !measured.is_finite() || measured < 0.0 || measured >= u64::MAX as f64 {
+        return Err("invalid numeric measurement".into());
     }
-    if cpu_total_ticks == 0 {
-        cpu_total_ticks = 1;
+    Ok(measured as u64)
+}
+
+fn measured_system_status(
+    uptime: &str,
+    mem: &str,
+    stat: &str,
+    load: &str,
+    kernel: &str,
+    architecture: &str,
+    logical_cpu_count: u32,
+) -> Result<Value, String> {
+    let uptime_seconds = scaled_measurement(
+        uptime.split_whitespace().next().ok_or("missing uptime")?, 1.0,
+    )?;
+    let memory_total_bytes = meminfo_kib(mem, "MemTotal:")?
+        .checked_mul(1024).ok_or("invalid memory total")?;
+    let memory_available_bytes = meminfo_kib(mem, "MemAvailable:")?
+        .checked_mul(1024).ok_or("invalid memory available")?;
+    let mut cpu = stat.lines().next().ok_or("missing CPU counters")?.split_whitespace();
+    if cpu.next() != Some("cpu") {
+        return Err("missing aggregate CPU counters".into());
     }
-    let load = fs::read_to_string("/proc/loadavg").unwrap_or_default();
-    let loads: Vec<u64> = load
-        .split_whitespace()
-        .take(3)
-        .map(|v| (v.parse::<f64>().unwrap_or(0.0) * 1000.0) as u64)
-        .collect();
-    let logical_cpu_count = std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(1)
-        .max(1);
-    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
-        .unwrap_or_else(|_| "linux".into())
-        .trim()
-        .chars()
-        .take(160)
-        .collect::<String>();
-    let architecture = std::env::consts::ARCH.to_string();
-    let body = json!({
+    let counters = cpu.map(str::parse::<u64>).collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid CPU counters")?;
+    if counters.len() < 5 {
+        return Err("incomplete CPU counters".into());
+    }
+    // guest and guest_nice are already included in user and nice.
+    let cpu_total_ticks = counters.iter().take(8).try_fold(0u64, |total, n| total.checked_add(*n))
+        .ok_or("CPU counter overflow")?;
+    let cpu_idle_ticks = counters[3].checked_add(counters[4]).ok_or("CPU counter overflow")?;
+    let mut loads = load.split_whitespace();
+    let load_milli = [
+        scaled_measurement(loads.next().ok_or("missing load")?, 1000.0)?,
+        scaled_measurement(loads.next().ok_or("missing load")?, 1000.0)?,
+        scaled_measurement(loads.next().ok_or("missing load")?, 1000.0)?,
+    ];
+    let kernel = kernel.trim();
+    let valid_text = |s: &str, limit| !s.trim().is_empty() && s.len() <= limit && !s.chars().any(char::is_control);
+    if logical_cpu_count == 0 || logical_cpu_count > 65536
+        || memory_total_bytes == 0 || memory_available_bytes > memory_total_bytes
+        || cpu_total_ticks == 0 || cpu_idle_ticks > cpu_total_ticks
+        || !valid_text(kernel, 160) || !valid_text(architecture, 32)
+    {
+        return Err("invalid measured system status".into());
+    }
+    Ok(json!({
         "uptime_seconds": uptime_seconds,
         "logical_cpu_count": logical_cpu_count,
-        "memory_total_bytes": memory_total_bytes.max(1),
-        "memory_available_bytes": memory_available_bytes.min(memory_total_bytes.max(1)),
+        "memory_total_bytes": memory_total_bytes,
+        "memory_available_bytes": memory_available_bytes,
         "cpu_total_ticks": cpu_total_ticks,
-        "cpu_idle_ticks": cpu_idle_ticks.min(cpu_total_ticks),
-        "load_milli": [
-            loads.first().copied().unwrap_or(0),
-            loads.get(1).copied().unwrap_or(0),
-            loads.get(2).copied().unwrap_or(0)
-        ],
+        "cpu_idle_ticks": cpu_idle_ticks,
+        "load_milli": load_milli,
         "kernel": kernel,
         "architecture": architecture,
         "memory_available_kib": memory_available_bytes / 1024
-    });
-    Ok(json!({"ok": true, "bytes_hex": hex::encode(serde_json::to_vec(&body).unwrap()), "system": body}))
+    }))
+}
+
+fn system_status() -> Result<Value, String> {
+    let uptime = fs::read_to_string("/proc/uptime").map_err(|_| "uptime unavailable")?;
+    let mem = fs::read_to_string("/proc/meminfo").map_err(|_| "memory unavailable")?;
+    let stat = fs::read_to_string("/proc/stat").map_err(|_| "CPU counters unavailable")?;
+    let load = fs::read_to_string("/proc/loadavg").map_err(|_| "load unavailable")?;
+    let cpu = std::thread::available_parallelism().map_err(|_| "CPU count unavailable")?;
+    let logical_cpu_count = u32::try_from(cpu.get()).map_err(|_| "invalid CPU count")?;
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").map_err(|_| "kernel unavailable")?;
+    let body = measured_system_status(
+        &uptime, &mem, &stat, &load, &kernel, std::env::consts::ARCH, logical_cpu_count,
+    )?;
+    let bytes = serde_json::to_vec(&body).map_err(|_| "invalid measured result")?;
+    Ok(json!({"ok": true, "bytes_hex": hex::encode(bytes), "system": body}))
+}
+
+#[cfg(test)]
+mod system_measurement_tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_or_invalid_samples_are_not_successful() {
+        let good = [
+            "0.99 0.00",
+            "MemTotal: 2 kB\nMemAvailable: 0 kB\n",
+            "cpu 10 20 30 40 5 0 0 0 99 99\n",
+            "0.00 0.50 1.00 1/2 3\n",
+            "6.8.0-fixture\n",
+            "aarch64",
+        ];
+        let parse = |v: [&str; 6], cpu| measured_system_status(v[0], v[1], v[2], v[3], v[4], v[5], cpu);
+        let status = parse(good, 8).unwrap();
+        assert_eq!(status["cpu_total_ticks"], 105);
+        assert_eq!(status["cpu_idle_ticks"], 45);
+        assert_eq!(status["memory_available_bytes"], 0);
+        assert_eq!(status["uptime_seconds"], 0);
+        assert_eq!(status["load_milli"], json!([0, 500, 1000]));
+        for i in 0..good.len() {
+            let mut missing = good;
+            missing[i] = "";
+            assert!(parse(missing, 8).is_err(), "missing source {i}");
+        }
+        for (i, bad) in [
+            (0, "NaN 0"), (0, "-1 0"),
+            (1, "MemTotal: 2 kB\n"), (1, "MemTotal: 2 kB\nMemAvailable: 3 kB\n"),
+            (1, "MemTotal: 2 B\nMemAvailable: 0 kB\n"),
+            (2, "cpu 0 0 0 0 0"), (2, "cpu 1 2 bad 4 5"), (2, "cpu0 1 2 3 4 5"),
+            (3, "0.00 0.50"), (3, "0.00 inf 0.00"), (3, "-1 0 0"),
+            (4, "foo\u{0001}"), (5, "a\u{0000}"),
+        ] {
+            let mut invalid = good;
+            invalid[i] = bad;
+            assert!(parse(invalid, 8).is_err(), "invalid source {i}");
+        }
+        assert!(parse(good, 0).is_err());
+        assert!(parse(good, 65537).is_err());
+    }
+
+    #[test]
+    fn actual_proc_measurements_form_exact_success_envelope() {
+        let result = system_status().unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["system"]["architecture"], std::env::consts::ARCH);
+        let bytes = hex::decode(result["bytes_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), result["system"]);
+    }
 }
 
 fn pty_open(cwd: &Path, workspace: &Path, cols: u16, rows: u16) -> Result<Value, String> {
