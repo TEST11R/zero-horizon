@@ -15,11 +15,14 @@ path = "src/main.rs"
 name = "zh-t4-worker"
 path = "src/bin/zh_t4_worker.rs"
 
+[features]
+native-grid = []
+
 [dependencies]
 arcum-control = { path = "../arcum-control" }
 arcum-domain = { path = "../arcum-domain" }
 arcum-store = { path = "../arcum-store" }
-libssdb = { path = "../libssdb" }
+libssdb = { workspace = true, features = ["client"] }
 ed25519-dalek = { workspace = true }
 hex = { workspace = true }
 libc = "0.2"

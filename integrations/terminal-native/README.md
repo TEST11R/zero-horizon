@@ -12,13 +12,12 @@ The caller must separately authenticate endpoint keys and engines, validate
 route scope and check current engine record generations against an independent
 rollback witness before use. An open session alone proves none of those things.
 
-The existing host keeps legacy behavior when ZH_T4_STORE_MODE is unset.
-Only local-development explicitly selects the bundled file implementation.
-Setting native or any unknown value refuses startup before provisioning.
-The canonical GRID revision below now supplies match_page and submit_paginated.
-Do not enable service startup until the five real stores and independent current
-recovery witness are wired and qualified. The existing native startup refusal
-remains in place.
+The default public Terminal build keeps its existing local-development behavior;
+it cannot select a native store. The explicit canonical build has a separate
+locked manifest and never invokes local provisioning. Native preflight opens
+only independently witnessed existing ordinary placements. Full serving is
+still refused before a listener or workspace is created because the canonical
+critical Vault release authority is not qualified.
 
 For qualification supply five synthetic provisioned engine connections for
 Ship, admin, commercial, Vault and Radio, the existing owner-controlled
@@ -36,7 +35,7 @@ shapes. Success alone cannot establish correct engine semantics.
 
 Pinned canonical GRID revision: `2e42809b6bc81d92618fc3add7f74e2e6f01724f` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
 
-ERA ARM64 offline Rust 1.89: 147 canonical regression tests passed (initial parallel graph-walk assertion passed alone and in the full serial intake suite), strict workspace Clippy, format, public docs and optimized release passed. Final real Unix-engine focused test passed. This integration crate was validated against the exact recovered canonical source via a disposable local path dependency: five boundary tests, strict Clippy and the two-method pagination compile probe passed. Git dependency resolution and whole Terminal host integration are not yet qualified; no live changes.
+ERA ARM64 offline Rust 1.89: 147 canonical regression tests passed (initial parallel graph-walk assertion passed alone and in the full serial intake suite), strict workspace Clippy, format, public docs and optimized release passed. Final real Unix-engine focused test passed. This integration crate was validated against the exact recovered canonical source via a disposable local path dependency: five boundary tests, strict Clippy and the two-method pagination compile probe passed. This historical compile probe used the exact recovered local source; the separate native build below now resolves the published canonical git pin with a locked manifest. Full serving remains gated; no live changes.
 
 The engine must apply the original filter and projection within the bound
 table and delegation. Return ordered row IDs, versions and projected values,
@@ -52,3 +51,43 @@ The follow-up canonical revision preserves the original eight-byte response fram
 ## Ordinary native recovery
 
 `open_ordinary_recovery` verifies the actual route identity against the endpoint and compares every ordinary table's exact independently current generation and schema revision twice using the canonical frozen projection observation. The witness must originate in independent trusted custody, not in the restored directory. It returns only Ship, Admin, Commercial, and Radio sessions, never a full runtime or Vault authorization. Existing native startup stays closed. With the exact local canonical source, five boundary tests, strict Clippy and a real disposable ARM64 SIGKILL/restart of the four ordinary racks passed: all four exact records survived; stale generation, invalid nonce and mismatched route were refused. Canonical Vault's ordinary path was refused, as required. Separately the existing actual Terminal product store suites (live and mapper_live, seven tests) passed against the canonical engine; the general legacy arcum-domain strict Clippy baseline has unrelated pre-existing warnings. These results do not assert installed state recovery, independent witness provisioning, native Vault, full host composition, or release.
+
+## Explicit canonical host build and preflight
+
+From the Zero Horizon checkout, build in a new private directory:
+
+```sh
+ARCUM_NATIVE_OFFLINE=1 sh apps/arcum-terminal-v4/scripts/build-native-grid.sh /var/tmp/terminal-native-build
+```
+
+The offline mode requires the exact canonical dependency in an authorized Cargo
+cache. Without offline mode Cargo uses the pinned git revision. The script
+stages the native workspace and lock separately; it does not alter the public
+local-development manifest, provision data, start a service or activate ANP.
+It builds the real host and worker with Rust 1.89.
+
+Native preflight uses these existing operator-owned inputs:
+
+- `ZH_T4_STORE_MODE=native-preflight`
+- `ZH_T4_STATE`: the exact existing private recovery directory
+- `ZH_T4_NATIVE_RECOVERY_CONFIG`: an owner-private, independently pinned JSON
+  file, format `zh-terminal-native-recovery-v1`
+- `ZH_T4_NATIVE_RECOVERY_SHA256`: the externally authenticated SHA-256 of that
+  config, not a digest derived as trust from a restored file
+
+The config contains `current` (the exact `Current` structure), `ordinary`
+(the exact independent `OrdinaryRecoveryWitness`), and `keys` (SHA-256 byte
+arrays for the existing device, issuer, dispatch and admin signing seeds).
+The host verifies those pins, identities and current native table evidence
+without creating any replacement files. Passing preflight is not authorization
+to serve. Requesting `native` serving still fails closed on the missing
+critical authority, with no local database fallback.
+
+Actual ERA results: the locked native build produced the ARM64 host and worker,
+using canonical GRID revision `2e42809b6bc81d92618fc3add7f74e2e6f01724f`;
+the existing default local host still compiled. Five boundary unit tests and
+two actual engine SIGKILL/recovery tests passed, including invocation of the
+native host executable, stale-evidence refusal and critical serving refusal.
+Strict Clippy passed for the boundary; the legacy domain/control crates retain
+their existing separate lint findings. The production Terminal state, trusted
+owner witness provisioning and critical Vault release are not qualified.

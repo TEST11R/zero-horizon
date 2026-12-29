@@ -4,6 +4,7 @@
 //! Session open does not prove engine state freshness or authorize serving.
 #![forbid(unsafe_code)]
 use libssdb::client::{Endpoint, Profile, Session};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,6 +28,8 @@ pub enum Refusal {
 type Result<T> = std::result::Result<T, Refusal>;
 pub type Digest32 = [u8; 32];
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorePin {
     pub descriptor: Digest32,
     pub route_identity: Value,
@@ -34,6 +37,8 @@ pub struct StorePin {
     pub policy_epoch: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Current {
     pub generation: u64,
     pub ids: Digest32,
@@ -72,6 +77,63 @@ fn private(path: &Path, pin: Digest32) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     file.take(1048577).read_to_end(&mut data).map_err(fail)?;
     if data.len() as u64 != m.len() || Digest32::from(Sha256::digest(&data)) != pin {
+        return Err(Refusal::Pin);
+    }
+    Ok(data)
+}
+
+/// Owner-private, pinned native launcher configuration and identities.
+/// This is a read-only admission seam, not a way to issue new credentials.
+pub fn owner_private_pinned(path: &Path, pin: Digest32, max: u64) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags};
+    let fail = |_| Refusal::File;
+    let uid = rustix::process::geteuid().as_raw();
+    if !path.is_absolute() || path.canonicalize().map_err(fail)? != path {
+        return Err(Refusal::File);
+    }
+    let parent = path.parent().ok_or(Refusal::File)?;
+    let dir = parent.symlink_metadata().map_err(fail)?;
+    if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o7777 != 0o700 {
+        return Err(Refusal::File);
+    }
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(|_| Refusal::File)?;
+    let file = fs::File::from(fd);
+    let first = file.metadata().map_err(fail)?;
+    if !first.is_file()
+        || first.uid() != uid
+        || first.mode() & 0o7777 != 0o600
+        || first.nlink() != 1
+        || !(1..=max).contains(&first.len())
+    {
+        return Err(Refusal::File);
+    }
+    let mut data = Vec::new();
+    (&file).take(max + 1).read_to_end(&mut data).map_err(fail)?;
+    let same = |m: &fs::Metadata| {
+        m.is_file()
+            && m.dev() == first.dev()
+            && m.ino() == first.ino()
+            && m.uid() == first.uid()
+            && m.mode() == first.mode()
+            && m.nlink() == 1
+            && m.len() == first.len()
+            && m.mtime() == first.mtime()
+            && m.mtime_nsec() == first.mtime_nsec()
+            && m.ctime() == first.ctime()
+            && m.ctime_nsec() == first.ctime_nsec()
+    };
+    if data.len() as u64 != first.len()
+        || !same(&file.metadata().map_err(fail)?)
+        || !same(&path.symlink_metadata().map_err(fail)?)
+    {
+        return Err(Refusal::File);
+    }
+    if Digest32::from(Sha256::digest(&data)) != pin {
         return Err(Refusal::Pin);
     }
     Ok(data)
@@ -192,13 +254,16 @@ pub fn open(root: &Path, pins: &Current) -> Result<Connections> {
 
 /// A current table stamp must be supplied by independent trusted recovery
 /// custody, never reconstructed or accepted from the directory being restored.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableGeneration {
     pub name: String,
     pub generation: u64,
     pub schema_revision: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrdinaryRecoveryWitness {
     pub enrollment_generation: u64,
     pub ship: Vec<TableGeneration>,

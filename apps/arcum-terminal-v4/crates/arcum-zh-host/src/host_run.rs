@@ -1,6 +1,6 @@
 use crate::provision::{load_keys, provision};
 use crate::runtime::{
-    HostConfig, HostFileRuntime, HostTerminalRuntime, invoke_system_status, signed_observation,
+    invoke_system_status, signed_observation, HostConfig, HostFileRuntime, HostTerminalRuntime,
 };
 use std::{
     env, fs,
@@ -24,26 +24,57 @@ pub(crate) type HostAmfBuilder = Box<
 
 // Only the bundled development store implements Terminal's pagination API.
 // Reject native requests before any workspace, identity or key creation.
+// The selected provision implementation owns the build-mode boundary.
+// The embedded AMF and default public local build remain local-development
+// only; the canonical build refuses that mode and never provisions locally.
 fn check_store_mode(mode: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    if crate::provision::NATIVE_BUILD {
+        return match mode.and_then(std::ffi::OsStr::to_str) {
+            Some("native" | "ssdb-grid" | "native-preflight") => Ok(()),
+            _ => Err(
+                "canonical Terminal build requires explicit native mode; no local provisioning"
+                    .into(),
+            ),
+        };
+    }
     match mode.and_then(std::ffi::OsStr::to_str) {
         None if mode.is_none() => Ok(()),
         Some("local-development") => Ok(()),
-        _ => Err("Terminal store unavailable: native pagination and current recovery evidence required".into()),
+        _ => Err(
+            "Terminal store unavailable: native pagination and current recovery evidence required"
+                .into(),
+        ),
     }
 }
 
 #[test]
-fn never_provision_local_for_native_or_unknown_mode() {
-    for mode in ["native", "ssdb-grid", "", "local"] {
-        assert!(check_store_mode(Some(mode.as_ref())).is_err());
+fn explicit_store_mode_cannot_cross_build_boundary() {
+    if crate::provision::NATIVE_BUILD {
+        for mode in ["local-development", "local", "", "unknown"] {
+            assert!(check_store_mode(Some(mode.as_ref())).is_err());
+        }
+        assert!(check_store_mode(None).is_err());
+        assert!(check_store_mode(Some("native-preflight".as_ref())).is_ok());
+    } else {
+        for mode in ["native", "ssdb-grid", "native-preflight", "", "local"] {
+            assert!(check_store_mode(Some(mode.as_ref())).is_err());
+        }
+        assert!(check_store_mode(None).is_ok());
+        assert!(check_store_mode(Some("local-development".as_ref())).is_ok());
     }
-    assert!(check_store_mode(None).is_ok());
-    assert!(check_store_mode(Some("local-development".as_ref())).is_ok());
 }
 
 pub(crate) fn run(amf: Option<HostAmfBuilder>) -> Result<(), String> {
-    check_store_mode(env::var_os("ZH_T4_STORE_MODE").as_deref())?;
+    let store_mode = env::var_os("ZH_T4_STORE_MODE");
+    check_store_mode(store_mode.as_deref())?;
     let state = PathBuf::from(env_or("ZH_T4_STATE", "/var/lib/zero-horizon/terminal-v4"));
+    if crate::provision::NATIVE_BUILD
+        && store_mode.as_deref() == Some(std::ffi::OsStr::new("native-preflight"))
+    {
+        crate::provision::preflight(&state)?;
+        eprintln!("native Terminal: ordinary recovery verified, critical authority still gated; no listener opened");
+        return Ok(());
+    }
     let user_bind = env_or("ZH_T4_USER_BIND", "127.0.0.1:18792");
     let admin_bind = env_or("ZH_T4_ADMIN_BIND", "127.0.0.1:18793");
     let user_origin = env_or("ZH_T4_USER_ORIGIN", "https://127.0.0.1:39444");
@@ -75,9 +106,14 @@ pub(crate) fn run(amf: Option<HostAmfBuilder>) -> Result<(), String> {
         Err(env::VarError::NotPresent) => None,
         Err(_) => return Err("invalid runtime public key configuration".into()),
     };
-    fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+    if !crate::provision::NATIVE_BUILD {
+        fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+    }
     eprintln!("arcum-zh-host: provisioning {}", state.display());
     let ids = provision(&state, &user_origin, &admin_origin, &user_bind, &admin_bind)?;
+    if crate::provision::NATIVE_BUILD {
+        fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+    }
     eprintln!("arcum-zh-host: provisioned ship");
     let keys = load_keys(&state)?;
     wait_for_seed(&seed_path)?;
@@ -327,7 +363,10 @@ fn inspection_denials_are_bounded() {
     let mut last = None;
     let start = std::time::Instant::now();
     for i in 0..=600 {
-        assert_eq!(inspection_log_due(&mut last, start + Duration::from_secs(i)), i % 300 == 0);
+        assert_eq!(
+            inspection_log_due(&mut last, start + Duration::from_secs(i)),
+            i % 300 == 0
+        );
     }
 }
 
@@ -342,7 +381,11 @@ fn publish_observations(cfg: HostConfig, bind: String) {
             }
             Err(err) => {
                 if inspection_log_due(&mut last, std::time::Instant::now()) {
-                    let reason = if err == "denied" { "denied" } else { "inspection or signing failed" };
+                    let reason = if err == "denied" {
+                        "denied"
+                    } else {
+                        "inspection or signing failed"
+                    };
                     eprintln!("arcum-zh-host: system inspection: {reason} (no observation sent, logging at most once per 300s)");
                 }
             }

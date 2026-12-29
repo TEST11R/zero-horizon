@@ -241,6 +241,12 @@ pub fn catalog(ids: &HostIds, keys: &HostKeys) -> serde_json::Value {
     })
 }
 
+// Existing bundled storage is explicitly development-only.
+pub const NATIVE_BUILD: bool = false;
+pub fn preflight(_state: &Path) -> Result<HostIds, String> {
+    Err("canonical Terminal recovery build required".into())
+}
+
 pub fn provision(
     state: &Path,
     user_origin: &str,

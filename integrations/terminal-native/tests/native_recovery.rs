@@ -110,6 +110,14 @@ fn stamp(session: &Session, next: &mut impl FnMut() -> [u8; 16]) -> Vec<TableGen
 #[test]
 #[ignore = "requires exact qualified canonical GRID CLI in isolated lab"]
 fn ordinary_generation_recovery_after_sigkill() {
+    recovery_case(false);
+}
+#[test]
+#[ignore = "requires exact canonical GRID and actual native Terminal host binaries"]
+fn native_host_preflight_after_sigkill() {
+    recovery_case(true);
+}
+fn recovery_case(native_host: bool) {
     let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified lab CLI"));
     let expected = std::env::var("ARCUM_SSDB_SHA256").expect("qualified lab binary digest");
     let actual = Sha256::digest(fs::read(&bin).unwrap());
@@ -150,13 +158,17 @@ fn ordinary_generation_recovery_after_sigkill() {
     let (radio, radio_pin) = mount(&conn("radio"));
     let (mut vault, vault_pin) = mount(&conn("vault"));
     vault["key_path"] = json!(host.join("vault.key"));
-    ship["observation_master"] = json!("fixture-master");
+    let uid = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
+    ship["observation_master"] = json!(uid(2));
     ship["commercial"] = commercial.clone();
     ship["radio"] = radio;
     ship["vault"] = vault;
-    let ids = json!({"host_identity":vec![9u8;32],"generation":1,"ship":"fixture-ship",
-        "master":"fixture-master","resource":"fixture-resource","connector":"fixture-connector",
-        "platform":"fixture-platform"});
+    let ids = json!({"host_identity":vec![9u8;32],"generation":1,"ship":uid(1),
+        "master":uid(2),"membership":uid(3),"visibility_grant":uid(4),"reason":uid(5),
+        "resource":uid(6),"resource_revision":1,"connector":uid(7),"issuer":uid(8),
+        "files_read_tool":uid(9),"files_write_tool":uid(10),"terminal_tool":uid(11),
+        "files_read_grant":uid(12),"files_write_grant":uid(13),"terminal_grant":uid(14),
+        "platform":uid(15),"operator":uid(16),"admin_grant":uid(17)});
     put(&host.join("host-identity"), &[9; 32]);
     let mut current = Current {
         generation: 1,
@@ -229,6 +241,53 @@ fn ordinary_generation_recovery_after_sigkill() {
             [Scalar::Text(label.into()), Scalar::Integer(1)]
         );
     }
+    let mut host_case = None;
+    if native_host {
+        let native_bin = PathBuf::from(
+            std::env::var_os("ARCUM_NATIVE_HOST_BIN").expect("qualified native host"),
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&native_bin).unwrap())),
+            std::env::var("ARCUM_NATIVE_HOST_SHA256").unwrap()
+        );
+        let keys = json!({"device":put(&host.join("device.seed"),&[11;32]),
+          "issuer":put(&host.join("issuer.seed"),&[12;32]),"dispatch":put(&host.join("dispatch.seed"),&[13;32]),
+          "admin":put(&host.join("admin.seed"),&[14;32])});
+        let plan_path = host.join("native-recovery-plan.json");
+        let plan = json!({"format":"zh-terminal-native-recovery-v1","current":&current,"ordinary":&witness,"keys":keys});
+        let pin = put(&plan_path, &serde_json::to_vec(&plan).unwrap());
+        let digest: String = pin.iter().map(|b| format!("{b:02x}")).collect();
+        let workspace = host.join("no-workspace-created");
+        let run_host = |mode: &str, sha: &str| {
+            Command::new(&native_bin)
+                .env("ZH_T4_STORE_MODE", mode)
+                .env("ZH_T4_STATE", &host)
+                .env("ZH_T4_NATIVE_RECOVERY_CONFIG", &plan_path)
+                .env("ZH_T4_NATIVE_RECOVERY_SHA256", sha)
+                .env("ZH_T4_WORKSPACE", &workspace)
+                .env_remove("ZH_T4_RUNTIME_PUBLIC_KEY_HEX")
+                .output()
+                .unwrap()
+        };
+        let output = run_host("native-preflight", &digest);
+        assert!(
+            output.status.success(),
+            "actual native preflight refused: {}",
+            output.status
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "ordinary recovery verified, critical authority still gated; no listener opened"
+        ));
+        assert!(!workspace.exists());
+        let bad = run_host("native-preflight", &"0".repeat(64));
+        assert!(!bad.status.success());
+        let critical = run_host("native", &digest);
+        assert!(!critical.status.success());
+        assert!(String::from_utf8_lossy(&critical.stderr)
+            .contains("critical Vault authority not qualified; no listener opened"));
+        assert!(!workspace.exists());
+        host_case = Some((native_bin, plan_path, digest, workspace));
+    }
     assert!(matches!(
         open_ordinary_recovery(&host, &current, &witness, || [0; 16]),
         Err(Refusal::Recovery)
@@ -249,6 +308,19 @@ fn ordinary_generation_recovery_after_sigkill() {
         open_ordinary_recovery(&host, &current, &witness, &mut next),
         Err(Refusal::Recovery)
     ));
+    if let Some((native_bin, plan_path, digest, workspace)) = host_case {
+        let output = Command::new(native_bin)
+            .env("ZH_T4_STORE_MODE", "native-preflight")
+            .env("ZH_T4_STATE", &host)
+            .env("ZH_T4_NATIVE_RECOVERY_CONFIG", plan_path)
+            .env("ZH_T4_NATIVE_RECOVERY_SHA256", digest)
+            .env("ZH_T4_WORKSPACE", &workspace)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!workspace.exists());
+        println!("TERMINAL-NATIVE-HOST-PREFLIGHT-PASS actual binary ordinary recovery after SIGKILL, stale and critical authority refused, no local provisioning or listener");
+    }
     // A wrong identity cannot be accepted even when the manifest and its
     // independently supplied file hash agree on that wrong route.
     current.ship_store.route_identity["principal"] = json!(vec![0u8; 16]);
