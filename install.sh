@@ -54,7 +54,7 @@ usage: install.sh [--prefix DIR] [--data-dir DIR] [--run-dir DIR]
 ERA read-only guard: bash install.sh --phase8-lab-preflight [--help]
 
 Build-only staging (no install, enrollment, signing or service start):
-  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid|platform-owned-native-witnessed-legacy-grid
+  install.sh --repo-dir CLEAN_SOURCE --terminal-host-variant default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid|platform-owned-native-witnessed-legacy-grid|platform-owned-native-witnessed-critical-fence-grid
              --stage-terminal-host NEW_DIR --terminal-build-target TARGET_DIR
 Native GRID staging additionally requires --native-ssdb PATH --native-ssdb-sha256 SHA
              --native-ssdb-evidence PATH --native-ssdb-evidence-sha256 SHA
@@ -116,7 +116,7 @@ done
 # Explicit build-only variant selection precedes all dependency installation,
 # privilege elevation, configuration, enrollment or systemd work.
 case "$TERMINAL_HOST_VARIANT" in
-  default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid|platform-owned-native-witnessed-legacy-grid) ;;
+  default|amf|platform-owned-amf|platform-owned-native-grid|platform-owned-native-witnessed-grid|platform-owned-native-witnessed-startup-grid|platform-owned-native-witnessed-legacy-grid|platform-owned-native-witnessed-critical-fence-grid) ;;
   *) echo "install.sh: invalid --terminal-host-variant (expected default, amf, platform-owned-amf, or an explicit native GRID variant)" >&2; exit 2 ;;
 esac
 if [ -n "$STAGE_TERMINAL_HOST" ]; then
@@ -124,15 +124,15 @@ if [ -n "$STAGE_TERMINAL_HOST" ]; then
     echo "install.sh: staging requires --repo-dir and --terminal-build-target" >&2; exit 2;
   }
   stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-terminal-host.py"
-  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ]; then
+  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-critical-fence-grid ]; then
     stage_helper="$REPO_DIR/integrations/amf-upstream/host/scripts/stage-native-grid.py"
   fi
   [ -f "$stage_helper" ] || { echo "install.sh: verified host staging helper not found" >&2; exit 2; }
-  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ]; then
+  if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-startup-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-critical-fence-grid ]; then
     [ -n "$NATIVE_SSDB" ] && [ -n "$NATIVE_SSDB_SHA256" ] && [ -n "$NATIVE_SSDB_EVIDENCE" ] && [ -n "$NATIVE_SSDB_EVIDENCE_SHA256" ] || {
       echo "install.sh: native staging requires exact engine and independent build-evidence pins" >&2; exit 2;
     }
-    if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ]; then
+    if [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-legacy-grid ] || [ "$TERMINAL_HOST_VARIANT" = platform-owned-native-witnessed-critical-fence-grid ]; then
       [ -n "$NATIVE_LEGACY_STAGE" ] && [ -n "$NATIVE_LEGACY_STAGE_SHA256" ] || {
         echo "install.sh: legacy staging requires exact adoption CLI and hash" >&2; exit 2;
       }
