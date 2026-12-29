@@ -15,6 +15,23 @@ export ZH_T4_APP_SEED="${ZH_T4_APP_SEED:-$DATA_DIR/apps/arcum.terminal.v4.seed}"
 export ZH_T4_MH_SOCKET="${ZH_T4_MH_SOCKET:-$RUN_DIR/mini-horizon.sock}"
 export ZH_T4_USER_ORIGIN="${ZH_T4_USER_ORIGIN:-https://${HOST_IP}:39444}"
 export ZH_T4_ADMIN_ORIGIN="${ZH_T4_ADMIN_ORIGIN:-https://${HOST_IP}:39445}"
+# Native recovery is a distinct build, not an instruction to provision a
+# local store or start TLS listeners. Full serving remains gated until the
+# canonical independent critical Vault authority is qualified.
+case "${ZH_T4_STORE_MODE-local-development}" in
+  native-preflight)
+    exec "$PREFIX/bin/arcum-zh-host"
+    ;;
+  native|ssdb-grid)
+    echo "native Terminal serving remains gated by critical Vault authority; no listener opened" >&2
+    exit 1
+    ;;
+  local-development) ;;
+  *)
+    echo "unknown Terminal storage mode; no listener opened" >&2
+    exit 2
+    ;;
+esac
 mkdir -p "$ZH_T4_STATE" "$ZH_T4_WORKSPACE"
 chmod 0700 "$ZH_T4_STATE" "$ZH_T4_WORKSPACE" || true
 exec "$PREFIX/bin/zero-horizon-tls-proxy" --cert "$CERT" --key "$KEY" \

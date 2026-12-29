@@ -6,6 +6,7 @@ controlled parent. Only the returned directory is input to subsequent package,
 rollback and owner checks. Never execute build logs/scripts or reopen the source.
 """
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -23,6 +24,13 @@ EXEC = set("""arcum-zh-host mini-horizon-app-install mini-horizon-host
 mini-horizon-local-pair mini-horizon-mcp mini-horizon-runtime-amf
 zero-horizon-panel zero-horizon-terminal-v4 zero-horizon-tls-proxy zh-module-worker""".split())
 FILES = EXEC | set("STATUS build.log build.sh clients.log clients.sh modes.log".split())
+# A distinct explicit profile for the canonical recovery build. A legacy
+# manifest cannot be reinterpreted as this profile or vice versa.
+NATIVE_EXEC = EXEC | {"ssdb", "zh-t4-worker", "verify-phase8-lab.py"}
+NATIVE_FILES = NATIVE_EXEC | (FILES - EXEC) | {"build-receipt.json"}
+NATIVE_ARTIFACTS = set("""arcum-zh-host zh-t4-worker ssdb mini-horizon-app-install
+mini-horizon-host mini-horizon-local-pair mini-horizon-mcp
+mini-horizon-runtime-amf zh-module-worker""".split())
 PUBLIC = "/var/lib/zeromium-lab/checkpoints/grok/owner-key-LAB/owner-ed25519.pub"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 
@@ -66,10 +74,13 @@ def valid_pin(pin):
     return isinstance(pin, str) and len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)
 
 
-def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE):
+def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
+    require(profile in ("legacy", "native-grid"))
+    files = NATIVE_FILES if profile == "native-grid" else FILES
+    executable = NATIVE_EXEC if profile == "native-grid" else EXEC
     names = set(os.listdir(src))
-    required = FILES | {SIG, "SHA256SUMS"}
+    required = files | {SIG, "SHA256SUMS"}
     # Unsigned annotations are never copied or interpreted.
     require(required <= names <= required | {SIG + ".b64", "SIGNATURE-NOTE.txt"})
     keydir = directory(Path(public).parent)
@@ -93,19 +104,40 @@ def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE):
                    cwd=dst, env={}, check=True, timeout=5, stdout=subprocess.DEVNULL,
                    stderr=subprocess.DEVNULL)
     lines = manifest.decode("ascii").splitlines()
-    require(len(lines) == len(FILES))
-    for name, line in zip(sorted(FILES), lines):
+    require(len(lines) == len(files))
+    observed = {}
+    for name, line in zip(sorted(files), lines):
         data = read(src, name, 32 << 20)
         require(line == digest(data) + "  " + name)
         path = dst / name
         path.write_bytes(data)
         require(path.read_bytes() == data)
-        path.chmod(0o500 if name in EXEC else 0o400)
+        path.chmod(0o500 if name in executable else 0o400)
+        observed[name] = digest(data)
+    if profile == "native-grid":
+        # The signed receipt prevents accidental selection of a local or
+        # embedded/R2D2 build. No receipt can authorize live activation.
+        receipt = json.loads((dst / "build-receipt.json").read_text())
+        require(isinstance(receipt, dict) and receipt.get("mode") == "platform-owned-native-grid"
+                and receipt.get("canonical_grid_revision") == "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+                and receipt.get("release_signed") is False
+                and receipt.get("activation_authorized") is False
+                and receipt.get("anp_production_ready") is False)
+        artifacts = receipt.get("artifacts")
+        require(isinstance(artifacts, dict) and set(artifacts) == NATIVE_ARTIFACTS)
+        for name, record in artifacts.items():
+            require(isinstance(record, dict) and record.get("sha256") == observed[name])
+        require(artifacts["mini-horizon-runtime-amf"].get("features") == ["external-auth", "native-durable"])
+        require(artifacts["arcum-zh-host"].get("features") == ["native-grid"]
+                and artifacts["zh-t4-worker"].get("features") == ["native-grid"])
+        require(artifacts["ssdb"].get("source_revision") == receipt["canonical_grid_revision"]
+                and artifacts["ssdb"].get("source_tree") == "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+                and valid_pin(artifacts["ssdb"].get("build_evidence_sha256")))
     subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
                    cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
 
 
-def stage(source, parent, public=PUBLIC, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE):
+def stage(source, parent, public=PUBLIC, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     # Both digests are supplied by independent current owner custody, not
     # derived from the candidate directory. The lab public-key pin is fixed.
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
@@ -122,7 +154,7 @@ def stage(source, parent, public=PUBLIC, *, manifest_pin=MANIFEST, signature_pin
         try:
             dst = Path(tempfile.mkdtemp(prefix=".pending-", dir=f"/proc/self/fd/{out}"))
             try:
-                verify(src, dst, public, manifest_pin=manifest_pin, signature_pin=signature_pin)
+                verify(src, dst, public, manifest_pin=manifest_pin, signature_pin=signature_pin, profile=profile)
                 final = "verified-era-lab-" + dst.name.split("-")[-1]
                 os.rename(dst.name, final, src_dir_fd=out, dst_dir_fd=out)
                 return Path(parent) / final
@@ -402,8 +434,11 @@ if __name__ == "__main__":
             print(stage(*sys.argv[2:]))
         elif len(sys.argv) == 6 and sys.argv[1] == "--era-lab-pinned":
             print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4], signature_pin=sys.argv[5]))
+        elif len(sys.argv) == 6 and sys.argv[1] == "--era-native-lab-pinned":
+            print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4],
+                        signature_pin=sys.argv[5], profile="native-grid"))
         else:
             sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT or "
-                     "--era-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
+                     "--era-lab-pinned|--era-native-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
     except (OSError, ValueError, subprocess.SubprocessError):
         sys.exit("lab verification refused")
