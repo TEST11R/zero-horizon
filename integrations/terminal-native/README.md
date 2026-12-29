@@ -34,7 +34,7 @@ Run `bash check-pagination.sh` in a trusted offline build with the pinned
 dependency available. This compile-only probe checks both Session method
 shapes. Success alone cannot establish correct engine semantics.
 
-Pinned canonical GRID revision: `e7c21aa5dca566471b6ec91f299e61f5851ae51e` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
+Pinned canonical GRID revision: `2e42809b6bc81d92618fc3add7f74e2e6f01724f` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
 
 ERA ARM64 offline Rust 1.89: 147 canonical regression tests passed (initial parallel graph-walk assertion passed alone and in the full serial intake suite), strict workspace Clippy, format, public docs and optimized release passed. Final real Unix-engine focused test passed. This integration crate was validated against the exact recovered canonical source via a disposable local path dependency: five boundary tests, strict Clippy and the two-method pagination compile probe passed. Git dependency resolution and whole Terminal host integration are not yet qualified; no live changes.
 
@@ -48,3 +48,7 @@ Never convert a truncated response into a complete result or retry uncertain
 commits. Exercise those invariants on the canonical engine before integration.
 
 The follow-up canonical revision preserves the original eight-byte response framing allowance in aggregate matches; its real Unix boundary regression and strict workspace Clippy passed.
+
+## Ordinary native recovery
+
+`open_ordinary_recovery` verifies the actual route identity against the endpoint and compares every ordinary table's exact independently current generation and schema revision twice using the canonical frozen projection observation. The witness must originate in independent trusted custody, not in the restored directory. It returns only Ship, Admin, Commercial, and Radio sessions, never a full runtime or Vault authorization. Existing native startup stays closed. With the exact local canonical source, five boundary tests, strict Clippy and a real disposable ARM64 SIGKILL/restart of the four ordinary racks passed: all four exact records survived; stale generation, invalid nonce and mismatched route were refused. Canonical Vault's ordinary path was refused, as required. Separately the existing actual Terminal product store suites (live and mapper_live, seven tests) passed against the canonical engine; the general legacy arcum-domain strict Clippy baseline has unrelated pre-existing warnings. These results do not assert installed state recovery, independent witness provisioning, native Vault, full host composition, or release.

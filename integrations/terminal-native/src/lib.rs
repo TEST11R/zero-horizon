@@ -21,6 +21,7 @@ pub enum Refusal {
     Route,
     Descriptor,
     Session,
+    Recovery,
 }
 
 type Result<T> = std::result::Result<T, Refusal>;
@@ -112,6 +113,16 @@ fn descriptor(path: &Path, pin: &StorePin, vault: bool) -> Result<Endpoint> {
     Ok(ep)
 }
 
+fn endpoint_identity(ep: &Endpoint) -> Value {
+    serde_json::json!({
+        "building": ep.building,
+        "flat": ep.flat,
+        "principal": ep.principal,
+        "epoch": ep.epoch,
+        "policy_epoch": ep.policy_epoch,
+    })
+}
+
 fn validate(root: &Path, pins: &Current) -> Result<Vec<(PathBuf, Endpoint)>> {
     let ids = identity(root, pins.ids, pins.generation)?;
     let bridge = json(&root.join("bridge.json"), pins.bridge)?;
@@ -138,7 +149,7 @@ fn validate(root: &Path, pins: &Current) -> Result<Vec<(PathBuf, Endpoint)>> {
         let path = PathBuf::from(mount["connection"].as_str().ok_or(Refusal::Route)?);
         let ep = descriptor(&path, pin, vault)?;
         if !seen.insert((ep.building, ep.flat))
-            || !pin.route_identity.is_object()
+            || pin.route_identity != endpoint_identity(&ep)
             || mount["route"]["identity"] != pin.route_identity
         {
             return Err(Refusal::Route);
@@ -177,6 +188,121 @@ pub fn open(root: &Path, pins: &Current) -> Result<Connections> {
         return Err(Refusal::Descriptor);
     }
     Ok(connections)
+}
+
+/// A current table stamp must be supplied by independent trusted recovery
+/// custody, never reconstructed or accepted from the directory being restored.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TableGeneration {
+    pub name: String,
+    pub generation: u64,
+    pub schema_revision: u64,
+}
+
+pub struct OrdinaryRecoveryWitness {
+    pub enrollment_generation: u64,
+    pub ship: Vec<TableGeneration>,
+    pub admin: Vec<TableGeneration>,
+    pub commercial: Vec<TableGeneration>,
+    pub radio: Vec<TableGeneration>,
+}
+
+/// Recovery-qualified ordinary lanes only. This is intentionally not a full
+/// Terminal runtime handle: Vault requires its separate critical authority.
+pub struct OrdinaryConnections {
+    pub ship: Session,
+    pub admin: Session,
+    pub commercial: Session,
+    pub radio: Session,
+}
+
+fn check_table_pins(session: &Session, pins: &[TableGeneration]) -> Result<()> {
+    let ep = session.endpoint();
+    if ep.profile != Profile::Private || pins.is_empty() || pins.len() != ep.tables.len() {
+        return Err(Refusal::Recovery);
+    }
+    let mut names = std::collections::HashSet::new();
+    for pin in pins {
+        if pin.generation == 0
+            || pin.schema_revision == 0
+            || !names.insert(pin.name.as_str())
+            || !ep
+                .tables
+                .iter()
+                .any(|table| table.name == pin.name && table.revision == pin.schema_revision)
+        {
+            return Err(Refusal::Recovery);
+        }
+    }
+    Ok(())
+}
+
+/// Prove the four ordinary lanes agree with independently current table pins.
+/// Call only under a quiescent, independently authenticated native engine
+/// and mount. A fresh signed reception request observes every table twice;
+/// no read is retried or refreshed after failure, and no state is written.
+/// This does not qualify Vault, release a key, or authorize a listener.
+pub fn open_ordinary_recovery(
+    root: &Path,
+    current: &Current,
+    witness: &OrdinaryRecoveryWitness,
+    mut request_id: impl FnMut() -> [u8; 16],
+) -> Result<OrdinaryConnections> {
+    if witness.enrollment_generation != current.generation {
+        return Err(Refusal::Recovery);
+    }
+    let Connections {
+        ship,
+        admin,
+        commercial,
+        vault: _,
+        radio,
+    } = open(root, current)?;
+    let ordinary = OrdinaryConnections {
+        ship,
+        admin,
+        commercial,
+        radio,
+    };
+    let lanes = [
+        (&ordinary.ship, &witness.ship),
+        (&ordinary.admin, &witness.admin),
+        (&ordinary.commercial, &witness.commercial),
+        (&ordinary.radio, &witness.radio),
+    ];
+    for (session, pins) in lanes {
+        check_table_pins(session, pins)?;
+    }
+    let mut requests = std::collections::HashSet::new();
+    for _ in 0..2 {
+        for (session, pins) in lanes {
+            for pin in pins {
+                let id = request_id();
+                if id == [0; 16] || !requests.insert(id) {
+                    return Err(Refusal::Recovery);
+                }
+                let table = session.bind(&pin.name).map_err(|_| Refusal::Recovery)?;
+                let observed = table
+                    .projection_snapshot(id)
+                    .map_err(|_| Refusal::Recovery)?;
+                if observed.generation() != pin.generation
+                    || observed.schema_revision() != pin.schema_revision
+                {
+                    return Err(Refusal::Recovery);
+                }
+            }
+        }
+    }
+    let paths = validate(root, current)?;
+    for (index, session) in [
+        (0, &ordinary.ship),
+        (1, &ordinary.admin),
+        (2, &ordinary.commercial),
+        (4, &ordinary.radio),
+    ] {
+        same_endpoint(&paths[index].1, session.endpoint())?;
+    }
+    Ok(ordinary)
 }
 
 #[cfg(test)]

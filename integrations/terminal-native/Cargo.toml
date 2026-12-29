@@ -8,6 +8,6 @@ publish = false
 [workspace]
 
 [dependencies]
-libssdb = { git = "https://github.com/TEST11R/ssdb-grid", rev = "e7c21aa5dca566471b6ec91f299e61f5851ae51e", features = ["client"] }
+libssdb = { git = "https://github.com/TEST11R/ssdb-grid", rev = "2e42809b6bc81d92618fc3add7f74e2e6f01724f", features = ["client"] }
 serde_json = "1"
 sha2 = "=0.10.9"
