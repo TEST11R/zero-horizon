@@ -2731,6 +2731,335 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "external-auth")]
+    #[test]
+    #[ignore = "requires exact runtime/worker, disposable GRID and local Unix IPC only"]
+    fn actual_segmented_runtime_normal_amf_startup_no_new_tcp() {
+        use super::segmented::{Progress, SegmentedImport};
+        use amf_contracts::Identifier;
+        use amf_core::{
+            ServiceRecord,
+            durable::DurableCatalogue,
+            durable_services::DurableServiceRegistry,
+            services::{ServiceKind, ServiceSpec},
+        };
+        use amf_storage::{KvStore, SsdbKvStore};
+        use ed25519_dalek::{Signer, SigningKey};
+        use mini_horizon_canonical_runtime::{
+            connector_custody::connector_record_key,
+            publisher_trust::{PublisherAuthorization, publisher_record_key},
+        };
+        use mini_horizon_v2::{
+            amf_adapter::{
+                AmfEffect,
+                connector::{ConnectorFamily, ConnectorManifest, SignedConnector},
+            },
+            contracts::{PublisherId, PublisherKeyId, TenantId},
+        };
+        use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::Arc};
+        use zero_workload::contract::OperatingMode;
+        use zh_platform::{
+            durable::{FileDurableStore, PublisherBoundWitness},
+            host_runtime::HostRuntime,
+            ipc_client::{OwnerIpcClient, empty_request},
+        };
+        struct RuntimeChild(Child);
+        impl Drop for RuntimeChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let engine = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified GRID"));
+        let worker =
+            PathBuf::from(std::env::var_os("ARCUM_TEST_WORKER_BIN").expect("qualified worker"));
+        let executable = PathBuf::from(
+            std::env::var_os("ARCUM_SEGMENTED_RUNTIME_BIN").expect("qualified runtime"),
+        );
+        let hashes = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+        assert_eq!(hashes(&engine), std::env::var("ARCUM_SSDB_SHA256").unwrap());
+        assert_eq!(
+            hashes(&worker),
+            std::env::var("ARCUM_TEST_WORKER_SHA256").unwrap()
+        );
+        assert_eq!(
+            hashes(&executable),
+            std::env::var("ARCUM_SEGMENTED_RUNTIME_BIN_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("zhs-seg-normal-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        let seed = [23u8; 32];
+        let old_path = root.join("historical");
+        let mut source =
+            HostRuntime::create(&old_path, &worker, seed, OperatingMode::HostOs).unwrap();
+        source.record_arcum_installation_detected().unwrap();
+        drop(source);
+        let mut source = FileDurableStore::open(old_path.join("durable")).unwrap();
+        let record = source.get(KEY).unwrap().unwrap();
+        source.checkpoint().unwrap();
+        drop(source);
+        let old_sha = hashes(&old_path.join("durable/snapshot"));
+        cli(&engine, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+            ("journal", "snapshot"),
+            ("amf", "catalogue"),
+        ] {
+            let mut enrollment = vec![
+                "enroll",
+                dbs,
+                app,
+                "private",
+                "wake_maximum=100",
+                "records=64",
+                "request_bytes=16384",
+                "output_bytes=65536",
+            ];
+            // The existing independent AMF lab fixture (native_host_ssdb.py)
+            // explicitly scopes its disposable table across random u64 row IDs.
+            // Preserve all other Rack scopes, wake and page limits.
+            if app == "amf" {
+                enrollment.extend(["first_row=1", "last_row=18446744073709551615"]);
+            }
+            cli(&engine, &enrollment);
+            cli(
+                &engine,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let desc = |app: &str| db.join("apps").join(app).join("connection");
+        let bind = |app: &str, table: &str| Session::open(desc(app)).unwrap().bind(table).unwrap();
+        let wep = bind("witness", "current").endpoint().clone();
+        let pep = bind("manifest", "snapshot").endpoint().clone();
+        let sep = bind("segment", "snapshot").endpoint().clone();
+        let jep = bind("journal", "snapshot").endpoint().clone();
+        let aep = bind("amf", "catalogue").endpoint().clone();
+        start(&mut lab, &engine, &db, &wep.socket);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for ep in [&pep, &sep, &jep, &aep] {
+            while UnixStream::connect(&ep.socket).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.normal".into(),
+            generation: 7,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        let mut authority = NativeWitnessStore::new(
+            bind("witness", "current"),
+            &wep,
+            expected.publisher.clone(),
+            7,
+        )
+        .unwrap();
+        authority.initialize(&expected).unwrap();
+        let publication = NativeSnapshot::new(bind("manifest", "snapshot"), &pep).unwrap();
+        let racks = vec![NativeSnapshot::new(bind("segment", "snapshot"), &sep).unwrap()];
+        let mut import =
+            SegmentedImport::begin(&authority, &publication, &racks, &record, expected.clone())
+                .unwrap();
+        for _ in 0..8 {
+            if import.advance().unwrap() == Progress::Ready {
+                break;
+            }
+        }
+        let manifest = import.finish().unwrap();
+        drop(authority);
+        drop(publication);
+        drop(racks);
+        // Actual native AMF metadata and independent synthetic publisher
+        // signature, not an external session or effect grant.
+        let store: Arc<dyn KvStore> =
+            Arc::new(SsdbKvStore::open_table(desc("amf"), "catalogue").unwrap());
+        // Probe the existing AMF atomic storage contract before registry retries.
+        let raw_store_probe = store.compare_put("phase8-probe", None, b"native-grid");
+        assert!(
+            raw_store_probe.is_ok(),
+            "actual AMF single atomic insert: {raw_store_probe:?}"
+        );
+        assert_eq!(
+            store.get("phase8-probe").unwrap().as_deref(),
+            Some(b"native-grid".as_slice())
+        );
+        store
+            .compare_delete("phase8-probe", b"native-grid")
+            .unwrap();
+        let services = DurableServiceRegistry::from_store(store.clone());
+        let catalogue = DurableCatalogue::from_store(store.clone());
+        let tenant = "tenant-a";
+        let router = "router-a";
+        let id = |s: &str| Identifier::parse(s).unwrap();
+        let issued = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(1);
+        let m = ConnectorManifest {
+            format: 1,
+            family: ConnectorFamily::Infrastructure,
+            publisher: PublisherId::new("lab.publisher").unwrap(),
+            key: PublisherKeyId::new("lab.key").unwrap(),
+            tenant: TenantId::new(tenant).unwrap(),
+            app_router: router.into(),
+            service_id: "inventory".into(),
+            provider_id: "ssdb-grid".into(),
+            revision: 7,
+            generation: 7,
+            policy_revision: 7,
+            issued_at_unix: issued,
+            expires_at_unix: issued + 600,
+            max_payload_bytes: 4096,
+            max_result_bytes: 8192,
+            operations: [("tools/call:lookup".into(), AmfEffect::Read)].into(),
+        };
+        let signer = SigningKey::from_bytes(&[73; 32]);
+        let owner = SigningKey::from_bytes(&[93; 32]);
+        let signed = SignedConnector {
+            signature: signer.sign(&m.signing_bytes().unwrap()).to_bytes(),
+            manifest: m.clone(),
+        };
+        services
+            .register(
+                &ServiceSpec {
+                    service_id: id(&m.service_id),
+                    kind: ServiceKind::Mcp,
+                    tenant_id: id(tenant),
+                    app_router_id: id(router),
+                    operations: m.operations.keys().cloned().collect(),
+                    write_operations: Default::default(),
+                    max_payload_bytes: m.max_payload_bytes as usize,
+                    max_result_bytes: m.max_result_bytes as usize,
+                },
+                7,
+            )
+            .unwrap();
+        catalogue
+            .publish_metadata(&ServiceRecord {
+                tenant: id(tenant),
+                service: id(&m.service_id),
+                provider: id(&m.provider_id),
+                revision: 7,
+                metadata_digest: m.metadata_digest().unwrap(),
+            })
+            .unwrap();
+        store
+            .compare_put(
+                &connector_record_key(tenant, router, &m.service_id).unwrap(),
+                None,
+                &signed.encode().unwrap(),
+            )
+            .unwrap();
+        let authz = PublisherAuthorization::for_manifest(
+            &m,
+            signer.verifying_key().to_bytes(),
+            m.issued_at_unix,
+            m.expires_at_unix,
+        )
+        .unwrap();
+        store
+            .compare_put(
+                &publisher_record_key(&m).unwrap(),
+                None,
+                &authz.encode(owner.sign(&authz.signing_bytes()).to_bytes()),
+            )
+            .unwrap();
+        let private = |p: &Path, raw: &[u8]| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(p)
+                .unwrap()
+                .write_all(raw)
+                .unwrap();
+        };
+        let cert = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
+        let anchor = root.join("auth.der");
+        private(&anchor, cert.cert.der());
+        // Deliberately no TCP listener, login or request to this fixture issuer.
+        let amf = root.join("amf.json");
+        private(&amf,&serde_json::to_vec(&serde_json::json!({"tenant":tenant,"router":router,"policy_revision":7,
+            "table":"catalogue","connection_file":desc("amf"),"publisher_owner_public_key":hex::encode(owner.verifying_key().to_bytes()),
+            "auth":{"issuer":"https://fixture.invalid","client_id":"fixture-client","redirect":"https://fixture.invalid/callback","audience":"https://fixture.invalid/api","trust_anchor_der_file":anchor}})).unwrap());
+        let mount = |app: &str, table: &str| {
+            let p = desc(app);
+            serde_json::json!({"connection_file":p,"connection_sha256":hashes(&p),"table":table})
+        };
+        let recovery = root.join("runtime.json");
+        private(&recovery,&serde_json::to_vec(&serde_json::json!({"format":"zh-native-segmented-durable-v1","publisher":expected.publisher,
+            "enrollment_generation":7,"base_sequence":record.sequence,"base_digest":hex::encode(record.digest),"manifest_sha256":hex::encode(manifest),"local_public_key":hex::encode(zh_platform::auth::public_from_seed(&seed)),
+            "witness":mount("witness","current"),"publication":mount("manifest","snapshot"),"segments":[mount("segment","snapshot")],"journal":mount("journal","snapshot"),"cold_read_pace":{"max_requests_per_window":40,"window_seconds":61}})).unwrap());
+        let seed_file = root.join("seed");
+        private(&seed_file, &seed);
+        let socket = root.join("runtime.sock");
+        let status = root.join("status.json");
+        let data = root.join("recovered");
+        std::thread::sleep(Duration::from_secs(61));
+        let child = Command::new(&executable)
+            .arg("--trusted-amf-config")
+            .arg(&amf)
+            .arg("--trusted-segmented-recovery-config")
+            .arg(&recovery)
+            .arg(hashes(&recovery))
+            .args(["--mode=host-os", "--platform-amf=enabled", "--seed-file"])
+            .arg(&seed_file)
+            .arg("--data-dir")
+            .arg(&data)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--worker")
+            .arg(&worker)
+            .arg("--status-file")
+            .arg(&status)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(
+                fs::File::create(root.join("runtime.log")).unwrap(),
+            ))
+            .spawn()
+            .unwrap();
+        let mut child = RuntimeChild(child);
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Ok(raw) = fs::read(&status) {
+                let value: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(value["platform_amf_state"], "bound");
+                assert_eq!(value["fully_zero_activated"], false);
+                break;
+            }
+            assert!(
+                child.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "actual runtime refused: {}",
+                fs::read_to_string(root.join("runtime.log")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut client = OwnerIpcClient::connect(&socket).unwrap();
+        let mut request = empty_request("local_amf_status");
+        request.input = "{}".into();
+        let response = client.call(request).unwrap();
+        assert!(response.ok);
+        let value: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(value["local-llm"]["bound"], false);
+        drop(client);
+        drop(child);
+        assert!(!data.join("durable").exists());
+        assert_eq!(hashes(&old_path.join("durable/snapshot")), old_sha);
+        println!(
+            "SEGMENTED_NORMAL_RUNTIME_IPC_PASS actual native recovered HostOS runtime and signed AMF catalogue on existing Unix listener; no new TCP or external session/effect"
+        );
+    }
+
     #[test]
     #[ignore = "requires an exact qualified canonical GRID CLI; disposable synthetic lab only"]
     fn native_snapshot_sigkill_and_stale_or_corrupt_refusal() {
