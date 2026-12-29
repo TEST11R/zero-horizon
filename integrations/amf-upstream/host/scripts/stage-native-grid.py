@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tomllib
 
 
 def sha(path):
@@ -22,6 +23,31 @@ def git(source, *args):
 
 
 GRID_REVISION = "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+GRID_HISTORY_CLIENT_REVISION = "a1bad442dc705457b856f17a1f7124bac0dcef78"
+GRID_REPOSITORY = "https://github.com/TEST11R/ssdb-grid"
+
+
+def verify_grid_client(manifest, lockfile, revision, *, workspace=False):
+    """Refuse a mismatched native client even with a valid engine receipt."""
+    document = tomllib.loads(manifest.read_text())
+    dependencies = document["workspace"]["dependencies"] if workspace else document["dependencies"]
+    dependency = dependencies["libssdb"]
+    assert dependency["git"] == GRID_REPOSITORY and dependency["rev"] == revision
+    records = [p for p in tomllib.loads(lockfile.read_text())["package"] if p["name"] == "libssdb"]
+    expected = f"git+{GRID_REPOSITORY}?rev={revision}#{revision}"
+    sources = [p["source"] for p in records]
+    if workspace:
+        assert sources == [expected]
+    else:
+        # Canonical AMF and Auth retain their independently locked transitive
+        # client packages; the direct native durable client must be exact.
+        legacy = {
+            "git+https://github.com/TEST11R/arcum-amf?rev=438372e5575727fbe212f33ef7aef908ac63fab4#438372e5575727fbe212f33ef7aef908ac63fab4",
+            "git+https://github.com/TEST11R/ssdb-grid?rev=9ea2d177fe7bde688ddfee88789c6555005ae4fd#9ea2d177fe7bde688ddfee88789c6555005ae4fd",
+        }
+        assert len(sources) == 3 and set(sources) == legacy | {expected}
+
+
 
 def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin):
     """CPU-only canonical GRID staging. No local store, signing or activation."""
@@ -53,6 +79,8 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         manifest = source / relative
         lockfile = manifest.with_name("Cargo.lock")
         assert manifest.is_file() and lockfile.is_file()
+        if package == "zero-horizon-amf-upstream":
+            verify_grid_client(manifest, lockfile, GRID_REVISION)
         cmd = ["cargo", "build", "--locked", "--offline", "--release",
                "--manifest-path", str(manifest), "--target-dir", str(target),
                "--package", package, "--message-format=json"]
@@ -93,6 +121,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     native_manifest = app / "Cargo.native.toml"
     native_host_manifest = app / "crates/arcum-zh-host/Cargo.native.toml"
     assert all(x.is_file() for x in (native_lock,native_manifest,native_host_manifest))
+    verify_grid_client(native_manifest, native_lock, GRID_HISTORY_CLIENT_REVISION, workspace=True)
     with tempfile.TemporaryDirectory(prefix=".zh-native-terminal-", dir=target.parent) as work:
         env = {**os.environ, "ARCUM_NATIVE_OFFLINE":"1", "CARGO_TARGET_DIR":str(target)}
         result = subprocess.run(["sh",str(app/"scripts/build-native-grid.sh"),str(Path(work)/"build")],
@@ -105,7 +134,8 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
             built[name]=artifact,{"package_id":"arcum-zh-host native-grid",
                 "manifest":"apps/arcum-terminal-v4/Cargo.native.toml",
                 "manifest_sha256":sha(native_manifest),"host_manifest_sha256":sha(native_host_manifest),
-                "lock_sha256":sha(native_lock),"features":["native-grid"],"sha256":sha(artifact)}
+                "lock_sha256":sha(native_lock),"features":["native-grid"],
+                "grid_client_revision": GRID_HISTORY_CLIENT_REVISION,"sha256":sha(artifact)}
     assert sha(ssdb)==ssdb_pin
     assert sha(evidence)==evidence_pin
     built["ssdb"]=ssdb,{"source_revision":GRID_REVISION,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
@@ -129,6 +159,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     receipt={"label":"AI work, NOT RELEASE, not independently reviewed by a human specialist",
         "mode":"platform-owned-native-grid","commit":commit,"tree":tree,
         "canonical_grid_revision":GRID_REVISION,
+        "terminal_grid_client_revision":GRID_HISTORY_CLIENT_REVISION,
         "artifacts":{name:record for name,(_,record) in built.items()},
         "launcher_sha256":scripts,"release_signed":False,"activation_authorized":False,
         "anp_production_ready":False}
