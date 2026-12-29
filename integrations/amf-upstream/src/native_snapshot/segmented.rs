@@ -1,6 +1,8 @@
 //! Explicit offline segmented recovery using pre-enrolled Racks of one GRID.
 //! AI work, NOT RELEASE, not independently reviewed by a human specialist.
 //! No provisioning, new database, new authority, automatic retry or serving.
+pub mod journal;
+
 use super::{
     CHUNK, Head, KEY, MAX_PAYLOAD_BYTES, NativeSnapshot, NativeWitnessStore, Requests,
     SnapshotError, record_digest,
@@ -569,6 +571,42 @@ pub fn recover(
     manifest_pin: [u8; 32],
     pace: Option<super::ColdReadPace>,
 ) -> Result<DurableRecord, SnapshotError> {
+    recover_base(
+        authority,
+        publication,
+        racks,
+        expected,
+        expected,
+        manifest_pin,
+        pace,
+    )
+    .map(|base| base.record)
+}
+
+struct RecoveredBase {
+    record: DurableRecord,
+    manifest: Manifest,
+    publication_generation: u64,
+}
+
+// Historical base is only an intermediate for the private journal
+// recovery path. The current independent authority is checked throughout.
+fn recover_base(
+    authority: &NativeWitnessStore,
+    publication: &NativeSnapshot,
+    racks: &[NativeSnapshot],
+    base: &PublisherBoundWitness,
+    expected: &PublisherBoundWitness,
+    manifest_pin: [u8; 32],
+    pace: Option<super::ColdReadPace>,
+) -> Result<RecoveredBase, SnapshotError> {
+    if base.publisher != expected.publisher
+        || base.generation != expected.generation
+        || base.sequence > expected.sequence
+        || (base.sequence == expected.sequence && base.digest != expected.digest)
+    {
+        return Err(SnapshotError::Scope);
+    }
     let (w, p, rs) = scopes(authority, publication, racks)?;
     current(authority, expected)?;
     let mut req = Requests::cold(pace);
@@ -596,7 +634,7 @@ pub fn recover(
         return Err(SnapshotError::Malformed);
     }
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| SnapshotError::Malformed)?;
-    m.validate(expected, &w, &p, &rs, true)?;
+    m.validate(base, &w, &p, &rs, true)?;
     if m.bytes()? != *bytes || pubview.schema_revision() != p.schema {
         return Err(SnapshotError::Malformed);
     }
@@ -671,11 +709,15 @@ pub fn recover(
     if record_digest(m.revision, m.sequence, &payload) != m.record_digest {
         return Err(SnapshotError::Malformed);
     }
-    Ok(DurableRecord {
-        key: KEY.into(),
-        revision: m.revision,
-        sequence: m.sequence,
-        digest: m.record_digest,
-        payload,
+    Ok(RecoveredBase {
+        record: DurableRecord {
+            key: KEY.into(),
+            revision: m.revision,
+            sequence: m.sequence,
+            digest: m.record_digest,
+            payload,
+        },
+        manifest: m,
+        publication_generation: pubview.generation(),
     })
 }

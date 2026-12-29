@@ -1996,6 +1996,187 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned canonical GRID and disposable segmented journal Racks"]
+    fn actual_segmented_runtime_journal_current_witness_and_restart() {
+        use super::segmented::{
+            Progress, SegmentedImport, journal::SegmentedRuntimeDurable, recover,
+        };
+        use zh_platform::durable::PublisherBoundWitness;
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let root =
+            std::env::temp_dir().join(format!("zhs-segmented-journal-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+            ("journal", "snapshot"),
+        ] {
+            cli(
+                &bin,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &bin,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let bind = |app: &str, table: &str| {
+            Session::open(db.join("apps").join(app).join("connection"))
+                .unwrap()
+                .bind(table)
+                .unwrap()
+        };
+        let wep = bind("witness", "current").endpoint().clone();
+        let pep = bind("manifest", "snapshot").endpoint().clone();
+        let sep = bind("segment", "snapshot").endpoint().clone();
+        let jep = bind("journal", "snapshot").endpoint().clone();
+        let open = || {
+            (
+                NativeWitnessStore::new(
+                    bind("witness", "current"),
+                    &wep,
+                    "lab.segmented.runtime".into(),
+                    7,
+                )
+                .unwrap(),
+                NativeSnapshot::new(bind("manifest", "snapshot"), &pep).unwrap(),
+                vec![NativeSnapshot::new(bind("segment", "snapshot"), &sep).unwrap()],
+                NativeSnapshot::new(bind("journal", "snapshot"), &jep).unwrap(),
+            )
+        };
+        let await_other = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for ep in [&pep, &sep, &jep] {
+                while UnixStream::connect(&ep.socket).is_err() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        start(&mut lab, &bin, &db, &wep.socket);
+        await_other();
+        let payload = (0..CHUNK * 2 + 19)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let original = DurableRecord {
+            key: KEY.into(),
+            revision: 18942,
+            sequence: 19001,
+            digest: record_digest(18942, 19001, &payload),
+            payload,
+        };
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.runtime".into(),
+            generation: 7,
+            sequence: original.sequence,
+            digest: original.digest,
+        };
+        let (mut authority, publication, racks, journal) = open();
+        authority.initialize(&expected).unwrap();
+        let mut import = SegmentedImport::begin(
+            &authority,
+            &publication,
+            &racks,
+            &original,
+            expected.clone(),
+        )
+        .unwrap();
+        for _ in 0..8 {
+            if import.advance().unwrap() == Progress::Ready {
+                break;
+            }
+        }
+        let pin = import.finish().unwrap();
+        let mut runtime = SegmentedRuntimeDurable::open(
+            authority,
+            publication,
+            racks,
+            journal,
+            expected.clone(),
+            pin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(runtime.get(KEY).unwrap().unwrap(), original);
+        let mut change = original.payload.clone();
+        change.extend_from_slice(b"first authenticated change");
+        let next = runtime.put(KEY, 18943, &change).unwrap();
+        change[21] ^= 1;
+        change.extend_from_slice(b"second authenticated change");
+        let final_record = runtime.put(KEY, 18944, &change).unwrap();
+        assert_eq!(final_record.sequence, next.sequence + 1);
+        assert_eq!(runtime.checkpoint().unwrap(), final_record.sequence);
+        assert!(runtime.put(KEY, 18944, &change).is_err());
+        drop(runtime);
+        let mut child = lab.child.take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        start(&mut lab, &bin, &db, &wep.socket);
+        await_other();
+        std::thread::sleep(Duration::from_secs(61));
+        let (authority, publication, racks, journal) = open();
+        assert!(recover(&authority, &publication, &racks, &expected, pin, None).is_err());
+        let runtime = SegmentedRuntimeDurable::open(
+            authority,
+            publication,
+            racks,
+            journal,
+            expected.clone(),
+            pin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(runtime.get(KEY).unwrap().unwrap(), final_record);
+        let outside = bind("journal", "snapshot");
+        outside
+            .insert(
+                Requests::new().next().unwrap(),
+                999,
+                &[ScalarRef::Text("@unexpected"), ScalarRef::Bytes(b"changed")],
+            )
+            .unwrap();
+        assert!(runtime.get(KEY).is_err());
+        drop(runtime);
+        let (authority, publication, racks, journal) = open();
+        assert!(
+            SegmentedRuntimeDurable::open(
+                authority,
+                publication,
+                racks,
+                journal,
+                expected,
+                pin,
+                None
+            )
+            .is_err()
+        );
+        println!(
+            "SEGMENTED_RUNTIME_JOURNAL_PASS actual post-import writes, exact current witness, historical-only base, restart and extra-row refusal"
+        );
+    }
+
+    #[test]
     #[ignore = "requires an exact qualified canonical GRID CLI; disposable synthetic lab only"]
     fn native_snapshot_sigkill_and_stale_or_corrupt_refusal() {
         let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
