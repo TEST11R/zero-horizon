@@ -47,7 +47,7 @@ process lifetimes, including a forced SIGKILL of its own disposable process
 and real restart. There were nine actual authenticated canary invocations,
 three ordinary successful clean stops, and six distinct refusal classes in
 the canary/CLI plus separate duplicate reconnect refusal.
- 
+
 - Native app seed produced two real durable rows, table 2, schema revision 2,
   generation 5, row IDs 1 and 2, versions 3 and 5. Data included mixed binary
   bytes including NUL and 255. Authenticated projection/read and independent
