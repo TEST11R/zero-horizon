@@ -27,6 +27,13 @@ WITNESSED_GRID_REVISION = "feb8a6a4d1d66f9e7a914f0d2aee5bcb59f51335"
 WITNESSED_GRID_TREE = "5801423e0f4ef8d4becdcfd3173b09f97869be6d"
 WITNESSED_GRID_BINARY = "1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5"
 WITNESSED_MIGRATION_LOG = "15ef4d314d1ca1196e406d274614431352587fafdb6e5339b94b6072effe3def"
+STARTUP_GRID_REVISION = "ab1925a85b49875a483ed7ce6bad7902a4dd3336"
+STARTUP_GRID_TREE = "83416fef4ab36bbeab89fb8189ef4e14915a83ca"
+STARTUP_GRID_BINARY = "bcd44602ba17585b8d8965798c130304b325c24643c60215cbe56c8a7260df85"
+STARTUP_MIGRATION_LOG = "d4c6a94f58abb833f15c6331565ccd6614d6b1001706249cb59f7d20ba9c1629"
+STARTUP_REGRESSION_LOG = "72cf3d558d286c10686a8a6dbf67f934aa20544f6768f72d1e864f44415b2a70"
+STARTUP_PEER_LOG = "5007eacb1a6c782b23263a766f153949829859d514d7604ec7eb0c9554b76568"
+STARTUP_ENGINE_EVIDENCE = "3697ba16fdb258f81a7f6a1cf9947da04085d617a04d433c67d4e1c51b220edd"
 
 GRID_HISTORY_CLIENT_REVISION = "a1bad442dc705457b856f17a1f7124bac0dcef78"
 GRID_REPOSITORY = "https://github.com/TEST11R/ssdb-grid"
@@ -67,16 +74,26 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     assert hashlib.sha256(proof_bytes).hexdigest()==evidence_pin and len(proof_bytes)<=65536
     engine_proof=json.loads(proof_bytes)
     assert isinstance(engine_proof,dict) and engine_proof.get("format")=="ssdb-native-build-v1"
-    assert mode in ("platform-owned-native-grid","platform-owned-native-witnessed-grid")
-    witnessed = mode == "platform-owned-native-witnessed-grid"
-    revision = WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
-    expected_tree = WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    assert mode in ("platform-owned-native-grid","platform-owned-native-witnessed-grid",
+                    "platform-owned-native-witnessed-startup-grid")
+    startup = mode == "platform-owned-native-witnessed-startup-grid"
+    witnessed = mode != "platform-owned-native-grid"
+    revision = STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
+    expected_tree = STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
     assert engine_proof.get("source_revision")==revision
     assert engine_proof.get("source_tree")==expected_tree
     if witnessed:
-        assert ssdb_pin == WITNESSED_GRID_BINARY
+        assert ssdb_pin == (STARTUP_GRID_BINARY if startup else WITNESSED_GRID_BINARY)
         assert engine_proof.get("witnessed_migration_native_qualified") is True
-        assert engine_proof.get("migration_test_log_sha256")==WITNESSED_MIGRATION_LOG
+        assert engine_proof.get("migration_test_log_sha256") == (STARTUP_MIGRATION_LOG if startup else WITNESSED_MIGRATION_LOG)
+    if startup:
+        assert evidence_pin == STARTUP_ENGINE_EVIDENCE
+        assert engine_proof.get("tests_passed") == 234
+        assert engine_proof.get("startup_regressions_passed") == 3
+        assert engine_proof.get("startup_test_log_sha256") == STARTUP_REGRESSION_LOG
+        assert engine_proof.get("peer_failure_test_log_sha256") == STARTUP_PEER_LOG
+        assert engine_proof.get("migration_test_payload_bytes") == 65555
+        assert engine_proof.get("full_size_verified") is False
 
     assert engine_proof.get("binary_sha256")==ssdb_pin
     assert engine_proof.get("strict_clippy") is True and engine_proof.get("release_verified") is True
@@ -154,7 +171,13 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     assert sha(evidence)==evidence_pin
     built["ssdb"]=ssdb,{"source_revision":revision,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
     if witnessed:
-        built["ssdb"][1].update(witnessed_migration_native_qualified=True, migration_test_log_sha256=WITNESSED_MIGRATION_LOG)
+        built["ssdb"][1].update(witnessed_migration_native_qualified=True,
+                                migration_test_log_sha256=STARTUP_MIGRATION_LOG if startup else WITNESSED_MIGRATION_LOG)
+    if startup:
+        built["ssdb"][1].update(startup_regressions_passed=3,
+                                startup_test_log_sha256=STARTUP_REGRESSION_LOG,
+                                peer_failure_test_log_sha256=STARTUP_PEER_LOG,
+                                migration_test_payload_bytes=65555, full_size_verified=False)
     assert git(source,"rev-parse","HEAD")==commit
     assert git(source,"rev-parse","HEAD^{tree}")==tree
     assert not git(source,"status","--porcelain")
@@ -187,7 +210,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid"))
+    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid","platform-owned-native-witnessed-startup-grid"))
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--native-ssdb", required=True, type=Path)

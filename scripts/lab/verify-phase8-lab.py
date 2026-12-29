@@ -37,6 +37,13 @@ WITNESSED_GRID_REVISION = "feb8a6a4d1d66f9e7a914f0d2aee5bcb59f51335"
 WITNESSED_GRID_TREE = "5801423e0f4ef8d4becdcfd3173b09f97869be6d"
 WITNESSED_GRID_BINARY = "1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5"
 WITNESSED_MIGRATION_LOG = "15ef4d314d1ca1196e406d274614431352587fafdb6e5339b94b6072effe3def"
+STARTUP_GRID_REVISION = "ab1925a85b49875a483ed7ce6bad7902a4dd3336"
+STARTUP_GRID_TREE = "83416fef4ab36bbeab89fb8189ef4e14915a83ca"
+STARTUP_GRID_BINARY = "bcd44602ba17585b8d8965798c130304b325c24643c60215cbe56c8a7260df85"
+STARTUP_MIGRATION_LOG = "d4c6a94f58abb833f15c6331565ccd6614d6b1001706249cb59f7d20ba9c1629"
+STARTUP_REGRESSION_LOG = "72cf3d558d286c10686a8a6dbf67f934aa20544f6768f72d1e864f44415b2a70"
+STARTUP_PEER_LOG = "5007eacb1a6c782b23263a766f153949829859d514d7604ec7eb0c9554b76568"
+STARTUP_ENGINE_EVIDENCE = "3697ba16fdb258f81a7f6a1cf9947da04085d617a04d433c67d4e1c51b220edd"
 
 PUBLIC = "/var/lib/zeromium-lab/checkpoints/grok/owner-key-LAB/owner-ed25519.pub"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
@@ -87,11 +94,12 @@ def valid_git_pin(pin):
 
 def verify_native_receipt(receipt, observed, profile="native-grid"):
     """Verify build-only custody; neither this nor a lab signature grants activation."""
-    require(profile in ("native-grid", "native-witnessed-grid"))
-    witnessed = profile == "native-witnessed-grid"
-    mode = "platform-owned-native-witnessed-grid" if witnessed else "platform-owned-native-grid"
-    revision = WITNESSED_GRID_REVISION if witnessed else "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
-    tree = WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    require(profile in ("native-grid", "native-witnessed-grid", "native-witnessed-startup-grid"))
+    startup = profile == "native-witnessed-startup-grid"
+    witnessed = profile != "native-grid"
+    mode = "platform-owned-native-witnessed-startup-grid" if startup else "platform-owned-native-witnessed-grid" if witnessed else "platform-owned-native-grid"
+    revision = STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+    tree = STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
     require(isinstance(receipt, dict) and receipt.get("mode") == mode
             and valid_git_pin(receipt.get("commit")) and valid_git_pin(receipt.get("tree"))
             and receipt.get("canonical_grid_revision") == revision
@@ -116,17 +124,24 @@ def verify_native_receipt(receipt, observed, profile="native-grid"):
             and artifacts["ssdb"].get("source_tree") == tree
             and valid_pin(artifacts["ssdb"].get("build_evidence_sha256")))
     if witnessed:
-        require(observed["ssdb"] == WITNESSED_GRID_BINARY
+        require(observed["ssdb"] == (STARTUP_GRID_BINARY if startup else WITNESSED_GRID_BINARY)
                 and artifacts["ssdb"].get("witnessed_migration_native_qualified") is True
-                and artifacts["ssdb"].get("migration_test_log_sha256") == WITNESSED_MIGRATION_LOG)
+                and artifacts["ssdb"].get("migration_test_log_sha256") == (STARTUP_MIGRATION_LOG if startup else WITNESSED_MIGRATION_LOG))
+    if startup:
+        require(artifacts["ssdb"].get("build_evidence_sha256") == STARTUP_ENGINE_EVIDENCE
+                and artifacts["ssdb"].get("startup_regressions_passed") == 3
+                and artifacts["ssdb"].get("startup_test_log_sha256") == STARTUP_REGRESSION_LOG
+                and artifacts["ssdb"].get("peer_failure_test_log_sha256") == STARTUP_PEER_LOG
+                and artifacts["ssdb"].get("migration_test_payload_bytes") == 65555
+                and artifacts["ssdb"].get("full_size_verified") is False)
 
 
 
 def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
-    require(profile in ("legacy", "native-grid","native-witnessed-grid"))
-    files = NATIVE_FILES if profile in ("native-grid","native-witnessed-grid") else FILES
-    executable = NATIVE_EXEC if profile in ("native-grid","native-witnessed-grid") else EXEC
+    require(profile in ("legacy", "native-grid","native-witnessed-grid","native-witnessed-startup-grid"))
+    files = NATIVE_FILES if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else FILES
+    executable = NATIVE_EXEC if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else EXEC
     names = set(os.listdir(src))
     required = files | {SIG, "SHA256SUMS"}
     # Unsigned annotations are never copied or interpreted.
@@ -162,7 +177,7 @@ def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, 
         require(path.read_bytes() == data)
         path.chmod(0o500 if name in executable else 0o400)
         observed[name] = digest(data)
-    if profile in ("native-grid","native-witnessed-grid"):
+    if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid"):
         verify_native_receipt(json.loads((dst / "build-receipt.json").read_text()), observed,profile)
     subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
                    cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
@@ -471,8 +486,11 @@ if __name__ == "__main__":
         elif len(sys.argv) == 6 and sys.argv[1] == "--era-witnessed-native-lab-pinned":
             print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4],
                         signature_pin=sys.argv[5], profile="native-witnessed-grid"))
+        elif len(sys.argv) == 6 and sys.argv[1] == "--era-witnessed-startup-lab-pinned":
+            print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4],
+                        signature_pin=sys.argv[5], profile="native-witnessed-startup-grid"))
         else:
             sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT or "
-                     "--era-lab-pinned|--era-native-lab-pinned|--era-witnessed-native-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
+                     "--era-lab-pinned|--era-native-lab-pinned|--era-witnessed-native-lab-pinned|--era-witnessed-startup-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
     except (OSError, ValueError, subprocess.SubprocessError):
         sys.exit("lab verification refused")

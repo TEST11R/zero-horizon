@@ -20,7 +20,7 @@ digest = v["digest"]
 
 
 def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, profile="native-grid"):
-    require(profile in ("native-grid","native-witnessed-grid"))
+    require(profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid"))
     require(v["valid_git_pin"](commit) and v["valid_git_pin"](tree))
     require(v["valid_pin"](receipt_pin) and v["valid_pin"](log_pin))
     stage, log, status, output = map(Path, (stage, log, status, output))
@@ -67,7 +67,7 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            target.chmod(0o600 if profile=="native-witnessed-grid" else 0o400)
+            target.chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid") else 0o400)
             observed[name] = digest(data)
         v["verify_native_receipt"](receipt, observed,profile)
         for name, data in (("build-receipt.json", receipt_bytes), ("build.log", build_log)):
@@ -75,7 +75,7 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            (output / name).chmod(0o600 if profile=="native-witnessed-grid" else 0o400)
+            (output / name).chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid") else 0o400)
             observed[name] = digest(data)
         require(set(observed) == v["NATIVE_FILES"])
         manifest = "".join(observed[name] + "  " + name + "\n" for name in sorted(observed)).encode("ascii")
@@ -83,7 +83,7 @@ def prepare(stage, log, status, output, commit, tree, receipt_pin, log_pin, *, p
             f.write(manifest)
             f.flush()
             os.fsync(f.fileno())
-        (output / "SHA256SUMS").chmod(0o600 if profile=="native-witnessed-grid" else 0o400)
+        (output / "SHA256SUMS").chmod(0o600 if profile in ("native-witnessed-grid","native-witnessed-startup-grid") else 0o400)
         result = directory(output)
         try:
             os.fsync(result)
@@ -113,7 +113,7 @@ def main():
     parser.add_argument("--tree", required=True)
     parser.add_argument("--receipt-sha256", required=True)
     parser.add_argument("--log-sha256", required=True)
-    parser.add_argument("--profile", choices=("native-grid","native-witnessed-grid"),default="native-grid")
+    parser.add_argument("--profile", choices=("native-grid","native-witnessed-grid","native-witnessed-startup-grid"),default="native-grid")
     args = parser.parse_args()
     os.umask(0o077)
     pin = prepare(args.stage, args.build_log, args.stage_status, args.output,

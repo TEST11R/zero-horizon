@@ -24,6 +24,16 @@ with tempfile.TemporaryDirectory() as tmp:
     for i in range(0,len(pins),2):
         assert subprocess.run(base+pins[:i]+pins[i+2:],capture_output=True).returncode==2
     assert subprocess.run(["bash",str(installer),"--terminal-host-variant","platform-owned-native-grid"]+pins,capture_output=True).returncode==2
+    for mode in ("platform-owned-native-witnessed-grid","platform-owned-native-witnessed-startup-grid"):
+        selected=base.copy();selected[selected.index("platform-owned-native-grid")]=mode
+        r=subprocess.run(selected+pins,capture_output=True,text=True)
+        assert r.returncode==0
+        assert json.loads(r.stdout)==["--source",str(root),"--mode",mode,
+                                      "--target",str(root/"target"),"--stage",str(root/"stage")]+pins
+        for i in range(0,len(pins),2):
+            assert subprocess.run(selected+pins[:i]+pins[i+2:],capture_output=True).returncode==2
+        assert subprocess.run(["bash",str(installer),"--terminal-host-variant",mode]+pins,capture_output=True).returncode==2
+        assert not (root/"stage").exists()
     bad=base.copy();bad[bad.index("platform-owned-native-grid")]="default"
     assert subprocess.run(bad+pins,capture_output=True).returncode==2
     print("NATIVE-STAGE-ROUTE-PASS explicit build-only mode and exact engine/evidence arguments; no install fallthrough")
