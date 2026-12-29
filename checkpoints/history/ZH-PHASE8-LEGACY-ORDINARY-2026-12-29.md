@@ -34,3 +34,9 @@ This candidate uses **ordinary engine 726fc357**, not the later critical quarant
 5. After a genuine consistent backup, signature and all gates, follow the owner's Stage 1 activation and rollback procedure; only then perform actual provider/CPU budget/logout gap checks and Stage 3. Production ANP stays closed; R2D2 out of scope.
 
 No live services, production systems, main branch or protected owner keys modified.
+
+## Qualification transcript correction (20:24 UTC)
+
+The original ordinary qualifier transcript contains a `KeyError: ZH_OFFLINE_VALIDATOR` for its separate unsigned-plan test invocation. The shell wrapper incorrectly continued after that test failure. The actual native restart, 10 signed-stage tests, package-profile fixture and 23-member manifest checks passed in the original run, but the plan result was not from that invocation. The original transcript and candidate manifest are preserved unchanged.
+
+The five exact source/test blobs were independently matched across the ordinary and latest combined commits, and the unchanged plan suite was rerun against the actual ordinary staged validator with the required environment. All 11 tests passed in 1.047s, exit 0. Corrected invocation log SHA-256 `47107dc8a1fda0aa755cd3284e125ff21281efcdf3ed5cae2b23dfb07e14eea4`; durable evidence index `d71794afb66461c0029cae6c46854f187d9281e8375da555133a0ac579d41104`. No source, old package, signature or live service changed. The subsequent critical-fence qualifier uses a separate fail-fast executable script and exports the validator environment before all tests.
