@@ -11,6 +11,7 @@ use zh_platform::durable::{DurableRecord, MAX_PAYLOAD_BYTES};
 const KEY: &str = "runtime.snapshot";
 const HEAD: &str = "@zh-snapshot/head/v1";
 const MAGIC: &[u8; 8] = b"ZHNSDB01";
+const MIGRATED_MAGIC: &[u8; 8] = b"ZHNSDB03";
 const CHUNK: usize = 8192;
 const MAX_CHUNKS: usize = MAX_PAYLOAD_BYTES.div_ceil(CHUNK);
 const HEAD_LEN: usize = 8 + 8 + 8 + 8 + 32;
@@ -59,6 +60,7 @@ struct Head {
     len: usize,
     digest: [u8; 32],
     delta: Option<DeltaHead>,
+    migrated_base: bool,
 }
 
 impl Head {
@@ -80,12 +82,15 @@ impl Head {
             len: record.payload.len(),
             digest: record.digest,
             delta: None,
+            migrated_base: false,
         })
     }
     fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(DELTA_HEAD_LEN);
         b.extend_from_slice(if self.delta.is_some() {
             DELTA_MAGIC
+        } else if self.migrated_base {
+            MIGRATED_MAGIC
         } else {
             MAGIC
         });
@@ -104,7 +109,7 @@ impl Head {
     }
     fn decode(b: &[u8]) -> Result<Self, SnapshotError> {
         let incremental = match b.len() {
-            HEAD_LEN if &b[..8] == MAGIC => false,
+            HEAD_LEN if &b[..8] == MAGIC || &b[..8] == MIGRATED_MAGIC => false,
             DELTA_HEAD_LEN if &b[..8] == DELTA_MAGIC => true,
             _ => return Err(SnapshotError::Malformed),
         };
@@ -115,6 +120,7 @@ impl Head {
             sequence: number(16),
             len: usize::try_from(number(24)).map_err(|_| SnapshotError::Limit)?,
             digest: b[32..64].try_into().expect("validated head length"),
+            migrated_base: !incremental && &b[..8] == MIGRATED_MAGIC,
             delta: if incremental {
                 Some(DeltaHead {
                     parent_revision: number(64),
@@ -179,15 +185,21 @@ impl Head {
                 .checked_add(index as u64 + 1)
                 .ok_or(SnapshotError::Limit);
         }
-        let row = self
-            .revision
+        let physical_base = if self.migrated_base { 1 } else { self.revision };
+        let row = physical_base
             .checked_mul(MAX_CHUNKS as u64)
             .and_then(|n| n.checked_add(index as u64 + 2))
             .ok_or(SnapshotError::Limit)?;
         Ok(row)
     }
     fn chunk_key(&self, index: usize) -> String {
-        let version = if self.delta.is_some() { "v2" } else { "v1" };
+        let version = if self.delta.is_some() {
+            "v2"
+        } else if self.migrated_base {
+            "v3"
+        } else {
+            "v1"
+        };
         format!("@zh-snapshot/{version}/{}/{index}", self.revision)
     }
 }
@@ -945,6 +957,343 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> zh_platform::durable:
     }
     fn floor(&self) -> u64 {
         self.current.sequence
+    }
+}
+
+/// Explicit offline import of the exact pre-existing independently witnessed
+/// record. The reserved base range is independent of the logical revision.
+/// No live runtime is opened and a partial import never publishes a head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportProgress {
+    Observed { chunks: usize },
+    Staged { chunks: usize },
+    Ready,
+}
+enum ImportPhase {
+    Observe,
+    Stage,
+    Ready,
+    Poisoned,
+}
+pub struct InitialImport<'a> {
+    native: &'a NativeSnapshot,
+    authority: &'a NativeWitnessStore,
+    record: &'a DurableRecord,
+    expected: zh_platform::durable::PublisherBoundWitness,
+    head: Head,
+    generation: u64,
+    schema_revision: u64,
+    index: usize,
+    phase: ImportPhase,
+}
+impl NativeSnapshot {
+    /// Use only a dedicated offline target and an existing, independently
+    /// qualified source witness. After an unknown mutation the previous
+    /// importer must be closed before a new explicit observation can begin.
+    pub fn begin_initial_import<'a>(
+        &'a self,
+        authority: &'a NativeWitnessStore,
+        record: &'a DurableRecord,
+        expected: zh_platform::durable::PublisherBoundWitness,
+    ) -> Result<InitialImport<'a>, SnapshotError> {
+        use zh_platform::durable::SsdbWitnessPublisher;
+        let data = self.session.endpoint();
+        let witness = authority.cell.session.endpoint();
+        if data.building != witness.building
+            || data.flat == witness.flat
+            || data.principal == witness.principal
+            || authority.publisher != expected.publisher
+            || authority.generation != expected.generation
+        {
+            return Err(SnapshotError::Scope);
+        }
+        let mut head = Head::from_record(record)?;
+        head.migrated_base = true;
+        if expected.publisher.is_empty()
+            || expected.generation == 0
+            || expected.sequence != record.sequence
+            || expected.digest != record.digest
+            || authority
+                .read_witness()
+                .map_err(|_| SnapshotError::Scope)?
+                .as_ref()
+                != Some(&expected)
+        {
+            return Err(SnapshotError::Scope);
+        }
+        let mut req = Requests::new();
+        let view = self
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if self.head(&mut req)?.is_some() {
+            return Err(SnapshotError::Stale);
+        }
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        Ok(InitialImport {
+            native: self,
+            authority,
+            record,
+            expected,
+            head,
+            generation: view.generation(),
+            schema_revision: view.schema_revision(),
+            index: 0,
+            phase: ImportPhase::Observe,
+        })
+    }
+}
+impl InitialImport<'_> {
+    fn verify_source(&self) -> Result<(), SnapshotError> {
+        use zh_platform::durable::SsdbWitnessPublisher;
+        if self
+            .authority
+            .read_witness()
+            .map_err(|_| SnapshotError::Scope)?
+            .as_ref()
+            != Some(&self.expected)
+        {
+            return Err(SnapshotError::Scope);
+        }
+        Ok(())
+    }
+    fn check_values(
+        &self,
+        index: usize,
+        row: u64,
+        version: u64,
+        values: &[Scalar],
+    ) -> Result<(), SnapshotError> {
+        if index >= self.head.chunks() || version == 0 || row != self.head.row(index)? {
+            return Err(SnapshotError::Malformed);
+        }
+        let [Scalar::Text(key), Scalar::Bytes(bytes)] = values else {
+            return Err(SnapshotError::Malformed);
+        };
+        let begin = index * CHUNK;
+        let end = (begin + CHUNK).min(self.record.payload.len());
+        if key != &self.head.chunk_key(index) || bytes != &self.record.payload[begin..end] {
+            return Err(SnapshotError::Malformed);
+        }
+        Ok(())
+    }
+    fn max_rows(&self) -> usize {
+        let ep = self.native.session.endpoint();
+        ((ep.output_bytes as usize).saturating_sub(64) / (CHUNK + 256))
+            .max(1)
+            .min(ep.records as usize)
+            .min(8)
+    }
+    /// One bounded observation or staging step. Any refusal is sticky for
+    /// this importer. The caller must not automatically repeat a failed step.
+    pub fn advance(&mut self) -> Result<ImportProgress, SnapshotError> {
+        let result = self.advance_inner();
+        if result.is_err() {
+            self.phase = ImportPhase::Poisoned;
+        }
+        result
+    }
+    fn advance_inner(&mut self) -> Result<ImportProgress, SnapshotError> {
+        self.verify_source()?;
+        let mut req = Requests::new();
+        let view = self
+            .native
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if view.generation() != self.generation || view.schema_revision() != self.schema_revision {
+            return Err(SnapshotError::Stale);
+        }
+        let max = self.max_rows();
+        if max == 0 {
+            return Err(SnapshotError::Limit);
+        }
+        match self.phase {
+            ImportPhase::Poisoned => Err(SnapshotError::WriteUnknown),
+            ImportPhase::Ready => Ok(ImportProgress::Ready),
+            ImportPhase::Observe => {
+                let after = if self.index == 0 {
+                    None
+                } else {
+                    Some(self.head.row(self.index - 1)?)
+                };
+                let page = view
+                    .page(req.next()?, &[0, 1], after, max as u8)
+                    .map_err(|_| SnapshotError::Unavailable)?;
+                for row in &page.rows {
+                    self.check_values(self.index, row.row, row.version, &row.values)?;
+                    self.index += 1;
+                }
+                if let Some(next) = page.next_after {
+                    if page.rows.is_empty()
+                        || self.index > self.head.chunks()
+                        || next != self.head.row(self.index - 1)?
+                    {
+                        return Err(SnapshotError::Malformed);
+                    }
+                } else {
+                    self.phase = if self.index == self.head.chunks() {
+                        ImportPhase::Ready
+                    } else {
+                        ImportPhase::Stage
+                    };
+                }
+                view.verify_current(req.next()?)
+                    .map_err(|_| SnapshotError::Stale)?;
+                self.verify_source()?;
+                Ok(if matches!(self.phase, ImportPhase::Ready) {
+                    ImportProgress::Ready
+                } else {
+                    ImportProgress::Observed { chunks: self.index }
+                })
+            }
+            ImportPhase::Stage => {
+                view.verify_current(req.next()?)
+                    .map_err(|_| SnapshotError::Stale)?;
+                let start = self.index;
+                let end = (start + max).min(self.head.chunks());
+                let mut generation = self.generation;
+                for i in start..end {
+                    let a = i * CHUNK;
+                    let b = (a + CHUNK).min(self.record.payload.len());
+                    self.verify_source()
+                        .map_err(|_| SnapshotError::WriteUnknown)?;
+                    let got = self
+                        .native
+                        .session
+                        .insert(
+                            req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                            self.head.row(i)?,
+                            &[
+                                ScalarRef::Text(&self.head.chunk_key(i)),
+                                ScalarRef::Bytes(&self.record.payload[a..b]),
+                            ],
+                        )
+                        .map_err(|_| SnapshotError::WriteUnknown)?;
+                    if generation.checked_add(1) != Some(got) {
+                        return Err(SnapshotError::WriteUnknown);
+                    }
+                    generation = got;
+                }
+                let view = self
+                    .native
+                    .session
+                    .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+                    .map_err(|_| SnapshotError::WriteUnknown)?;
+                if view.generation() != generation || view.schema_revision() != self.schema_revision
+                {
+                    return Err(SnapshotError::WriteUnknown);
+                }
+                let after = if start == 0 {
+                    None
+                } else {
+                    Some(self.head.row(start - 1)?)
+                };
+                let page = view
+                    .page(
+                        req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                        &[0, 1],
+                        after,
+                        max as u8,
+                    )
+                    .map_err(|_| SnapshotError::WriteUnknown)?;
+                if page.rows.len() != end - start {
+                    return Err(SnapshotError::WriteUnknown);
+                }
+                // The canonical signed projection contract emits a cursor
+                // whenever the physical page is full, even at exact EOF.
+                if let Some(after) = page.next_after {
+                    if after != self.head.row(end - 1)? {
+                        return Err(SnapshotError::WriteUnknown);
+                    }
+                    let tail = view
+                        .page(
+                            req.next().map_err(|_| SnapshotError::WriteUnknown)?,
+                            &[0, 1],
+                            Some(after),
+                            1,
+                        )
+                        .map_err(|_| SnapshotError::WriteUnknown)?;
+                    if !tail.rows.is_empty() || tail.next_after.is_some() {
+                        return Err(SnapshotError::WriteUnknown);
+                    }
+                }
+                for (i, row) in (start..end).zip(&page.rows) {
+                    self.check_values(i, row.row, row.version, &row.values)
+                        .map_err(|_| SnapshotError::WriteUnknown)?;
+                }
+                view.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+                    .map_err(|_| SnapshotError::WriteUnknown)?;
+                self.verify_source()
+                    .map_err(|_| SnapshotError::WriteUnknown)?;
+                self.generation = generation;
+                self.index = end;
+                if end == self.head.chunks() {
+                    self.phase = ImportPhase::Ready;
+                    Ok(ImportProgress::Ready)
+                } else {
+                    Ok(ImportProgress::Staged { chunks: end })
+                }
+            }
+        }
+    }
+    /// Publish only a fully verified source after a separate explicit finish.
+    /// The independent existing witness remains unchanged.
+    pub fn finish(self) -> Result<SnapshotWitness, SnapshotError> {
+        if !matches!(self.phase, ImportPhase::Ready) || self.index != self.head.chunks() {
+            return Err(SnapshotError::Missing);
+        }
+        self.verify_source()?;
+        let mut req = Requests::new();
+        let view = self
+            .native
+            .session
+            .projection_snapshot(req.next()?)
+            .map_err(|_| SnapshotError::Unavailable)?;
+        if view.generation() != self.generation
+            || view.schema_revision() != self.schema_revision
+            || self.native.head(&mut req)?.is_some()
+        {
+            return Err(SnapshotError::Stale);
+        }
+        view.verify_current(req.next()?)
+            .map_err(|_| SnapshotError::Stale)?;
+        self.verify_source()?;
+        let body = self.head.encode();
+        let got = self
+            .native
+            .session
+            .insert(
+                req.next()?,
+                1,
+                &[ScalarRef::Text(HEAD), ScalarRef::Bytes(&body)],
+            )
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if self.generation.checked_add(1) != Some(got) {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let now = self
+            .native
+            .session
+            .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        if now.generation() != got || now.schema_revision() != self.schema_revision {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        let (version, head) = self
+            .native
+            .head(&mut req)
+            .map_err(|_| SnapshotError::WriteUnknown)?
+            .ok_or(SnapshotError::WriteUnknown)?;
+        if head != self.head {
+            return Err(SnapshotError::WriteUnknown);
+        }
+        now.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        self.verify_source()
+            .map_err(|_| SnapshotError::WriteUnknown)?;
+        Ok(head.witness(version))
     }
 }
 
@@ -1993,6 +2342,178 @@ mod tests {
         assert!(native.recover(w4).is_ok_and(|record| record == r4));
         println!(
             "NATIVE-ANCHOR-SQUASH-PASS exact retained ancestor, depth one and SIGKILL recovery"
+        );
+    }
+    #[test]
+    #[ignore = "requires qualified canonical GRID CLI; dedicated offline import fixture"]
+    fn native_high_revision_initial_import_resumes_after_crash() {
+        use zh_platform::durable::PublisherBoundWitness;
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("zhs-import-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        cli(
+            &bin,
+            &[
+                "enroll",
+                dbs,
+                "runtime",
+                "private",
+                "wake_maximum=100",
+                "records=64",
+                "request_bytes=16384",
+                "output_bytes=65536",
+            ],
+        );
+        cli(
+            &bin,
+            &[
+                "table", dbs, "runtime", "create", "snapshot", "!text", "bytes",
+            ],
+        );
+        cli(
+            &bin,
+            &[
+                "enroll",
+                dbs,
+                "witness",
+                "private",
+                "wake_maximum=100",
+                "records=64",
+                "request_bytes=16384",
+                "output_bytes=65536",
+            ],
+        );
+        cli(
+            &bin,
+            &[
+                "table", dbs, "witness", "create", "current", "!text", "bytes",
+            ],
+        );
+        let descriptor = db.join("apps/runtime/connection");
+        let socket = Endpoint::read(&descriptor).unwrap().socket;
+        let bind = || {
+            Session::open(&descriptor)
+                .unwrap()
+                .bind("snapshot")
+                .unwrap()
+        };
+        let ep = bind().endpoint().clone();
+        let witness_descriptor = db.join("apps/witness/connection");
+        let witness_socket = Endpoint::read(&witness_descriptor).unwrap().socket;
+        let witness_bind = || {
+            Session::open(&witness_descriptor)
+                .unwrap()
+                .bind("current")
+                .unwrap()
+        };
+        let witness_ep = witness_bind().endpoint().clone();
+        let await_witness = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while UnixStream::connect(&witness_socket).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        start(&mut lab, &bin, &db, &socket);
+        await_witness();
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        let payload: Vec<u8> = (0..(CHUNK * 8 + 23)).map(|i| (i % 251) as u8).collect();
+        let record = DurableRecord {
+            key: KEY.into(),
+            revision: 18_942,
+            sequence: 18_942,
+            digest: record_digest(18_942, 18_942, &payload),
+            payload,
+        };
+        let expected = PublisherBoundWitness {
+            publisher: "synthetic-migration".into(),
+            generation: 1,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        let mut authority = NativeWitnessStore::new(
+            witness_bind(),
+            &witness_ep,
+            expected.publisher.clone(),
+            expected.generation,
+        )
+        .unwrap();
+        authority.initialize(&expected).unwrap();
+        let crossed =
+            NativeWitnessStore::new(bind(), &ep, expected.publisher.clone(), expected.generation)
+                .unwrap();
+        assert!(matches!(
+            native.begin_initial_import(&crossed, &record, expected.clone()),
+            Err(SnapshotError::Scope)
+        ));
+        let mut wrong = expected.clone();
+        wrong.digest[0] ^= 1;
+        assert!(matches!(
+            native.begin_initial_import(&authority, &record, wrong),
+            Err(SnapshotError::Scope)
+        ));
+        let mut import = native
+            .begin_initial_import(&authority, &record, expected.clone())
+            .unwrap();
+        assert_eq!(import.advance(), Ok(ImportProgress::Observed { chunks: 0 }));
+        let staged = import.advance();
+        assert!(
+            matches!(staged, Ok(ImportProgress::Staged { chunks: 1..=8 })),
+            "{staged:?}"
+        );
+        assert!(native.head(&mut Requests::new()).unwrap().is_none());
+        drop(import);
+        drop(authority);
+        drop(native);
+        let mut child = lab.child.take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        start(&mut lab, &bin, &db, &socket);
+        await_witness();
+        std::thread::sleep(std::time::Duration::from_secs(61));
+        let native = NativeSnapshot::new(bind(), &ep).unwrap();
+        let authority = NativeWitnessStore::new(
+            witness_bind(),
+            &witness_ep,
+            expected.publisher.clone(),
+            expected.generation,
+        )
+        .unwrap();
+        let mut import = native
+            .begin_initial_import(&authority, &record, expected.clone())
+            .unwrap();
+        assert!(matches!(
+            import.advance(),
+            Ok(ImportProgress::Observed { chunks: 1..=8 })
+        ));
+        for _ in 0..12 {
+            if import.advance().unwrap() == ImportProgress::Ready {
+                break;
+            }
+        }
+        let witness = import.finish().unwrap();
+        assert_eq!(witness.revision, 18_942);
+        assert!(native.recover(witness).is_ok_and(|r| r == record));
+        assert!(matches!(
+            native.begin_initial_import(&authority, &record, expected),
+            Err(SnapshotError::Stale)
+        ));
+        let (_, head) = native.head(&mut Requests::new()).unwrap().unwrap();
+        assert!(head.migrated_base);
+        assert_eq!(head.row(0).unwrap(), MAX_CHUNKS as u64 + 2);
+        println!(
+            "NATIVE-HIGH-REVISION-IMPORT-PASS preserved logical revision, exact prefix reconciled after SIGKILL, no premature head"
         );
     }
 }

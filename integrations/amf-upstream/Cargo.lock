@@ -1380,6 +1380,18 @@ dependencies = [
 [[package]]
 name = "libssdb"
 version = "0.1.0"
+source = "git+https://github.com/TEST11R/ssdb-grid?rev=2e42809b6bc81d92618fc3add7f74e2e6f01724f#2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+dependencies = [
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.3.4",
+ "rustix",
+ "sha2 0.10.9",
+ "zeroize",
+]
+
+[[package]]
+name = "libssdb"
+version = "0.1.0"
 source = "git+https://github.com/TEST11R/ssdb-grid?rev=9ea2d177fe7bde688ddfee88789c6555005ae4fd#9ea2d177fe7bde688ddfee88789c6555005ae4fd"
 dependencies = [
  "ed25519-dalek 3.0.0",
@@ -2950,7 +2962,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "hex",
- "libssdb 0.1.0 (git+https://github.com/TEST11R/arcum-amf?rev=438372e5575727fbe212f33ef7aef908ac63fab4)",
+ "libssdb 0.1.0 (git+https://github.com/TEST11R/ssdb-grid?rev=2e42809b6bc81d92618fc3add7f74e2e6f01724f)",
  "mh-amf 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=12df6c5990f9b4fc327400928be64093a5615405)",
  "mini-horizon-canonical-runtime 0.1.0 (git+https://github.com/TEST11R/mini-horizon-v2?rev=12df6c5990f9b4fc327400928be64093a5615405)",
  "mini-horizon-v2 0.1.0",
