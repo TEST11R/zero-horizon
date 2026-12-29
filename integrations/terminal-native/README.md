@@ -15,9 +15,10 @@ rollback witness before use. An open session alone proves none of those things.
 The existing host keeps legacy behavior when ZH_T4_STORE_MODE is unset.
 Only local-development explicitly selects the bundled file implementation.
 Setting native or any unknown value refuses startup before provisioning.
-Do not enable service startup with the native sessions until the canonical
-client supports the store's match_page and submit_paginated operations with
-their original scope and continuation semantics.
+The canonical GRID revision below now supplies match_page and submit_paginated.
+Do not enable service startup until the five real stores and independent current
+recovery witness are wired and qualified. The existing native startup refusal
+remains in place.
 
 For qualification supply five synthetic provisioned engine connections for
 Ship, admin, commercial, Vault and Radio, the existing owner-controlled
@@ -33,10 +34,9 @@ Run `bash check-pagination.sh` in a trusted offline build with the pinned
 dependency available. This compile-only probe checks both Session method
 shapes. Success alone cannot establish correct engine semantics.
 
-At 438372e5575727fbe212f33ef7aef908ac63fab4, filtered select takes a
-limit without a continuation. Projection pages omit the predicate, and
-integer range pages cannot perform the required text equality match.
-An independent count and a later select do not establish a common snapshot.
+Pinned canonical GRID revision: `14ef3273e997a7dce9cd962081d3b00a1b4000d1` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
+
+ERA ARM64 offline Rust 1.89: 147 canonical regression tests passed (initial parallel graph-walk assertion passed alone and in the full serial intake suite), strict workspace Clippy, format, public docs and optimized release passed. Final real Unix-engine focused test passed. This integration crate was validated against the exact recovered canonical source via a disposable local path dependency: five boundary tests, strict Clippy and the two-method pagination compile probe passed. Git dependency resolution and whole Terminal host integration are not yet qualified; no live changes.
 
 The engine must apply the original filter and projection within the bound
 table and delegation. Return ordered row IDs, versions and projected values,

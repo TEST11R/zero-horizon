@@ -8,6 +8,6 @@ publish = false
 [workspace]
 
 [dependencies]
-libssdb = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4", features = ["client"] }
+libssdb = { git = "https://github.com/TEST11R/ssdb-grid", rev = "14ef3273e997a7dce9cd962081d3b00a1b4000d1", features = ["client"] }
 serde_json = "1"
 sha2 = "=0.10.9"
