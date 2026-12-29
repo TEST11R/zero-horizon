@@ -1,0 +1,32 @@
+NATIVE_CLI init exit=0
+NATIVE_CLI enroll exit=0
+NATIVE_CLI table exit=0
+NATIVE_LIFETIME_STARTED 1
+NATIVE_PROBE seed {"app": "lab", "checks": [], "observation": {"epoch": 1, "generation": 5, "policy_epoch": 12, "records": 64, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_PROBE source-denials {"app": "lab", "checks": ["duplicate_create_refused", "stale_row_version_refused"], "observation": {"epoch": 1, "generation": 5, "policy_epoch": 12, "records": 64, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_CLI stop exit=0
+NATIVE_CLEAN_STOP 1
+NATIVE_CLI backup exit=0
+NATIVE_BACKUP bytes=2502 sha256=8cf4adb1ca2d109ea6862a69a289684e823c3b4fef1dbb3e3340f82fd126feb5
+NATIVE_LIFETIME_STARTED 2
+NATIVE_PROBE source {"app": "lab", "checks": [], "observation": {"epoch": 1, "generation": 5, "policy_epoch": 12, "records": 64, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_CLI stop exit=0
+NATIVE_CLEAN_STOP 2
+NATIVE_CLI policy exit=0
+NATIVE_CLI restore exit=0
+NATIVE_CLI reconnect exit=0
+NATIVE_CLI reconnect exit=1
+NATIVE_LIFETIME_STARTED 3
+NATIVE_PROBE source-policy {"app": "lab", "checks": ["stale_policy_epoch_refused"], "observation": {"epoch": 1, "generation": 5, "policy_epoch": 29, "records": 16, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_PROBE recovered-denials {"app": "recovered", "checks": ["duplicate_create_refused", "stale_row_version_refused", "stale_epoch_refused"], "observation": {"epoch": 2, "generation": 5, "policy_epoch": 29, "records": 16, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_SIGKILL_STOP 3
+NATIVE_LIFETIME_STARTED 4
+NATIVE_PROBE source {"app": "lab", "checks": [], "observation": {"epoch": 1, "generation": 5, "policy_epoch": 29, "records": 16, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_PROBE recovered-denials {"app": "recovered", "checks": ["duplicate_create_refused", "stale_row_version_refused", "stale_epoch_refused"], "observation": {"epoch": 2, "generation": 5, "policy_epoch": 29, "records": 16, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_PROBE advance-source {"app": "lab", "checks": ["stale_generation_refused"], "observation": {"epoch": 1, "generation": 6, "policy_epoch": 29, "records": 16, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 50, 0, 254], "version": 6}], "schema_revision": 2, "table": 2}}
+NATIVE_PROBE recovered {"app": "recovered", "checks": [], "observation": {"epoch": 2, "generation": 5, "policy_epoch": 29, "records": 16, "rows": [{"id": 1, "key": "recovery/generation", "value": [49, 55], "version": 3}, {"id": 2, "key": "recovery/record", "value": [115, 121, 110, 116, 104, 101, 116, 105, 99, 45, 114, 101, 115, 116, 111, 114, 101, 45, 118, 49, 0, 255], "version": 5}], "schema_revision": 2, "table": 2}}
+NATIVE_CLI stop exit=0
+NATIVE_CLEAN_STOP 4
+NATIVE_CLI restore exit=1
+STALE_BACKUP_REFUSED partial_slot=true
+HISTORICAL_SEEDED_SYNTHETIC_RESTORE_PASS native_lifetimes=4 live_candidate_qualified=false
