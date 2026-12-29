@@ -1,0 +1,68 @@
+   Compiling zh-terminal-native v0.1.0 (/data/zeromium-build/zh-legacy-config.pOD8SwnG/source/native)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.97s
+     Running unittests src/lib.rs (/data/zeromium-build/zh-legacy-config.pOD8SwnG/target/debug/deps/zh_terminal_native-de77d29ad6b17c75)
+
+running 12 tests
+test migration::tests::nonzero_versions ... ok
+test migration::tests::one_atomic_batch_only ... ok
+test migration::report::tests::mixed_reference_epochs_do_not_change_source ... ok
+test selection::tests::open_failure_stops_selection ... ok
+test selection::tests::reject_incomplete_crossed_or_downgraded_before_open ... ok
+test migration::tests::reject_duplicate_and_reference ... ok
+test tests::malformed_descriptor_reaches_native_parser ... ok
+test selection::tests::vault_signer_is_never_opened ... ok
+test tests::missing_descriptor_is_not_created ... ok
+test tests::reject_crossed_or_stale_session ... ok
+test tests::partial_identity_and_rollback ... ok
+test tests::stale_bytes_and_path_substitution ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/bin/validate_staged_configuration.rs (/data/zeromium-build/zh-legacy-config.pOD8SwnG/target/debug/deps/validate_staged_configuration-1ebbbff281a01c85)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/native_recovery.rs (/data/zeromium-build/zh-legacy-config.pOD8SwnG/target/debug/deps/native_recovery-d1523980e8e1e4fc)
+
+running 5 tests
+test migration_only ... ignored, requires isolated canonical engine
+test native_host_preflight_after_sigkill ... ignored, requires exact canonical GRID and actual native Terminal host binaries
+test ordinary_generation_recovery_after_sigkill ... ignored, requires exact qualified canonical GRID CLI in isolated lab
+test replica_host_report ... ignored, requires disposable native GRID and independently built host
+test replica_report ... ignored, requires disposable native GRID
+
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/signer_isolation.rs (/data/zeromium-build/zh-legacy-config.pOD8SwnG/target/debug/deps/signer_isolation-55e4dfe5b13a5b3f)
+
+running 1 test
+test missing_vault_signer_only_blocks_full_open ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests zh_terminal_native
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    Checking zh-terminal-native v0.1.0 (/data/zeromium-build/zh-legacy-config.pOD8SwnG/source/native)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.53s
+   Compiling zh-terminal-native v0.1.0 (/data/zeromium-build/zh-legacy-config.pOD8SwnG/source/native)
+    Finished `release` profile [optimized] target(s) in 5.03s
+.........
+----------------------------------------------------------------------
+Ran 9 tests in 1.195s
+
+OK
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/native_recovery.rs (/data/zeromium-build/zh-legacy-config.pOD8SwnG/target/debug/deps/native_recovery-d1523980e8e1e4fc)
+
+running 1 test
+test ordinary_generation_recovery_after_sigkill ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 2.72s
+
+PASS

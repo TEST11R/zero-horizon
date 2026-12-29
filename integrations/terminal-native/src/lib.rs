@@ -282,7 +282,10 @@ pub struct OrdinaryConnections {
 }
 
 fn check_table_pins(session: &Session, pins: &[TableGeneration]) -> Result<()> {
-    let ep = session.endpoint();
+    check_endpoint_table_pins(session.endpoint(), pins)
+}
+
+fn check_endpoint_table_pins(ep: &Endpoint, pins: &[TableGeneration]) -> Result<()> {
     if ep.profile != Profile::Private || pins.is_empty() || pins.len() != ep.tables.len() {
         return Err(Refusal::Recovery);
     }
@@ -499,6 +502,94 @@ mod tests {
             assert_eq!(same_endpoint(&expected, &actual), Err(Refusal::Descriptor));
         }
     }
+}
+
+/// Exact legacy table contract, authenticated separately from the descriptor.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableContract {
+    pub name: String,
+    pub id: u64,
+    pub columns: usize,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyTableContracts {
+    pub ship: Vec<TableContract>,
+    pub admin: Vec<TableContract>,
+    pub commercial: Vec<TableContract>,
+    pub vault: Vec<TableContract>,
+    pub radio: Vec<TableContract>,
+}
+
+/// Offline-only native mount admission after an independently authenticated
+/// migration plan. No Session::open, grant issuance or signer loading here.
+/// The signed ordinary table generations still require actual engine readback.
+pub fn validate_staged_configuration(
+    root: &Path,
+    current: &Current,
+    witness: &OrdinaryRecoveryWitness,
+    vault_schema_revision: u64,
+    contracts: &LegacyTableContracts,
+) -> Result<()> {
+    if witness.enrollment_generation != current.generation || vault_schema_revision == 0 {
+        return Err(Refusal::Recovery);
+    }
+    let mounts = validate(root, current)?;
+    for (index, pins) in [
+        (0, &witness.ship),
+        (1, &witness.admin),
+        (2, &witness.commercial),
+        (4, &witness.radio),
+    ] {
+        check_endpoint_table_pins(&mounts[index].1, pins)?;
+    }
+    for (index, tables) in [
+        (0, &contracts.ship),
+        (1, &contracts.admin),
+        (2, &contracts.commercial),
+        (3, &contracts.vault),
+        (4, &contracts.radio),
+    ] {
+        let ep = &mounts[index].1;
+        let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        if tables.len() != 2
+            || tables.len() != ep.tables.len()
+            || !tables.iter().all(|t| {
+                names.insert(t.name.as_str())
+                    && ids.insert(t.id)
+                    && ep.tables.iter().any(|a| {
+                        a.name == t.name
+                            && a.id == t.id
+                            && usize::from(a.columns) == t.columns
+                            && a.revision == t.revision
+                    })
+            })
+            || !tables
+                .iter()
+                .any(|t| t.name == "records" && t.columns == 2 && t.id == ep.table)
+        {
+            return Err(Refusal::Recovery);
+        }
+    }
+    let vault = &mounts[3].1;
+    if vault.profile != Profile::Vault
+        || vault.tables.len() != 2
+        || !vault.tables.iter().any(|t| t.name == "records")
+        || !vault
+            .tables
+            .iter()
+            .any(|t| t.name == "vault-v1" && t.revision == vault_schema_revision && t.columns == 6)
+    {
+        return Err(Refusal::Recovery);
+    }
+    if validate(root, current)? != mounts {
+        return Err(Refusal::Descriptor);
+    }
+    Ok(())
 }
 
 pub mod migration;
