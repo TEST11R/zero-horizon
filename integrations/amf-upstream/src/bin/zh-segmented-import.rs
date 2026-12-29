@@ -13,14 +13,16 @@ mod operator {
         ColdReadPace, NativeSnapshot, NativeWitnessStore,
         segmented::{
             Progress, SEGMENT_BYTES, SegmentedImport,
+            journal::SegmentedRuntimeDurable,
             owner_config::{
-                MAX_CONFIG, Mount, hex32, open_mount, read_empty_expected, read_expected,
+                MAX_CONFIG, Mount, hex32, open_mount, open_runtime_store, read_empty_expected,
+                read_expected,
             },
             recover,
         },
     };
     use zh_platform::durable::{
-        MAX_PAYLOAD_BYTES, PublisherBoundWitness, recover_checkpointed_runtime_record,
+        DurableStore, MAX_PAYLOAD_BYTES, PublisherBoundWitness, recover_checkpointed_runtime_record,
     };
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -55,17 +57,183 @@ mod operator {
         let log = read_empty_expected(&r.join("append.log"), &p.empty_log_sha256)?;
         recover_checkpointed_runtime_record(&snap, &floor, &log).map_err(|_| "checkpoint refused")
     }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RotationPlan {
+        format: String,
+        source_runtime_config: PathBuf,
+        source_runtime_config_sha256: String,
+        expected_revision: u64,
+        expected_sequence: u64,
+        expected_digest: String,
+        expected_local_public_key: String,
+        publication: Mount,
+        segments: Vec<Mount>,
+        journal: Mount,
+        max_steps: u16,
+        steps_per_window: u16,
+        window_seconds: u16,
+        permit_finalize: bool,
+        // Independent operator custody; not evidence of external process death.
+        offline_rotation: bool,
+    }
+
+    fn snapshot(mount: &Mount) -> Result<NativeSnapshot, &'static str> {
+        let (session, endpoint) = open_mount(mount)?;
+        NativeSnapshot::new(session, &endpoint).map_err(|_| "rotation Rack refused")
+    }
+
+    fn rotate(mode: &str, path: &std::path::Path, pin: &str) -> Result<(), &'static str> {
+        let raw = read_expected(path, MAX_CONFIG, pin)?;
+        let plan: RotationPlan =
+            serde_json::from_slice(&raw).map_err(|_| "rotation plan refused")?;
+        if plan.format != "zh-native-segmented-rotation-v1"
+            || !plan.offline_rotation
+            || plan.expected_revision == 0
+            || plan.expected_sequence == 0
+            || plan.segments.is_empty()
+            || plan.segments.len() > MAX_PAYLOAD_BYTES.div_ceil(SEGMENT_BYTES)
+            || !(1..=4096).contains(&plan.max_steps)
+            || !(1..=4).contains(&plan.steps_per_window)
+            || !(61..=120).contains(&plan.window_seconds)
+            || (mode == "rotate-finish" && !plan.permit_finalize)
+        {
+            return Err("rotation plan scope refused");
+        }
+        let config_raw = read_expected(
+            &plan.source_runtime_config,
+            MAX_CONFIG,
+            &plan.source_runtime_config_sha256,
+        )?;
+        let (mut runtime, local_key) = open_runtime_store(
+            &plan.source_runtime_config,
+            &plan.source_runtime_config_sha256,
+        )?;
+        if local_key != hex32(&plan.expected_local_public_key)? {
+            return Err("rotation local identity refused");
+        }
+        let record = runtime
+            .get("runtime.snapshot")
+            .map_err(|_| "rotation source refused")?
+            .ok_or("rotation source record absent")?;
+        if record.revision != plan.expected_revision
+            || record.sequence != plan.expected_sequence
+            || record.digest != hex32(&plan.expected_digest)?
+            || record.payload.len().div_ceil(SEGMENT_BYTES) != plan.segments.len()
+        {
+            return Err("rotation current record pin refused");
+        }
+        let publication = snapshot(&plan.publication)?;
+        let racks = plan
+            .segments
+            .iter()
+            .map(snapshot)
+            .collect::<Result<Vec<_>, _>>()?;
+        let journal = snapshot(&plan.journal)?;
+        let window = Duration::from_secs(u64::from(plan.window_seconds));
+        // Source revalidation can consume the existing native quota. Wait
+        // before beginning bounded staging. No authority or page limit raised.
+        std::thread::sleep(window);
+        let mut rotation = runtime
+            .prepare_rotation(&publication, &racks, &journal)
+            .map_err(|_| "rotation custody refused; no publication attempted")?;
+        let (complete, ready) =
+            drive(&mut rotation, plan.max_steps, plan.steps_per_window, window)?;
+        if mode == "rotate-finish" && ready {
+            // Exact owner input and source configuration must not change.
+            if read_expected(path, MAX_CONFIG, pin)? != raw
+                || read_expected(
+                    &plan.source_runtime_config,
+                    MAX_CONFIG,
+                    &plan.source_runtime_config_sha256,
+                )? != config_raw
+            {
+                return Err("rotation owner inputs changed");
+            }
+            std::thread::sleep(window);
+            SegmentedRuntimeDurable::verify_empty_rotation_journal(&journal)
+                .map_err(|_| "rotation journal no longer empty")?;
+            let manifest = rotation
+                .finish()
+                .map_err(|_| "rotation publication refused; explicitly reconcile")?;
+            SegmentedRuntimeDurable::verify_empty_rotation_journal(&journal)
+                .map_err(|_| "rotation may be published; journal changed; do not activate")?;
+            println!(
+                "SEGMENTED_ROTATION_PUBLISHED revision={} sequence={} manifest_sha256={} racks={}; no runtime started",
+                record.revision,
+                record.sequence,
+                hex(&manifest),
+                racks.len()
+            );
+        } else {
+            println!(
+                "SEGMENTED_ROTATION_STAGED complete_racks={complete} ready={ready} head_not_published=true"
+            );
+        }
+        // The old instance was closed locally by prepare_rotation. No claim
+        // that a distinct previously running service was stopped or fenced.
+        Ok(())
+    }
+
+    fn hex(bytes: &[u8; 32]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn drive(
+        import: &mut SegmentedImport<'_>,
+        max_steps: u16,
+        steps_per_window: u16,
+        window: Duration,
+    ) -> Result<(usize, bool), &'static str> {
+        let mut recent = VecDeque::<Instant>::new();
+        let mut complete = 0;
+        for _ in 0..max_steps {
+            loop {
+                let now = Instant::now();
+                while recent
+                    .front()
+                    .is_some_and(|v| now.duration_since(*v) >= window)
+                {
+                    recent.pop_front();
+                }
+                if recent.len() < usize::from(steps_per_window) {
+                    recent.push_back(now);
+                    break;
+                }
+                let first = *recent.front().ok_or("segmented pace refused")?;
+                std::thread::sleep(window.saturating_sub(now.duration_since(first)));
+            }
+            match import
+                .advance()
+                .map_err(|_| "segmented staging refused; close and explicitly reconcile")?
+            {
+                Progress::SegmentComplete => complete += 1,
+                Progress::Ready => return Ok((complete, true)),
+                _ => {}
+            }
+        }
+        Ok((complete, false))
+    }
+
     pub fn run() -> Result<(), &'static str> {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         if args.len() != 3 {
-            return Err("usage: zh-segmented-import stage|finish|verify ABSOLUTE_PLAN SHA256");
+            return Err(
+                "usage: zh-segmented-import stage|finish|verify|rotate-stage|rotate-finish ABSOLUTE_PLAN SHA256",
+            );
         }
         let mode = args[0].to_str().ok_or("invalid import mode")?;
-        if !matches!(mode, "stage" | "finish" | "verify") {
+        if !matches!(
+            mode,
+            "stage" | "finish" | "verify" | "rotate-stage" | "rotate-finish"
+        ) {
             return Err("invalid import mode");
         }
         let path = PathBuf::from(&args[1]);
         let pin = args[2].to_str().ok_or("invalid plan pin")?;
+        if matches!(mode, "rotate-stage" | "rotate-finish") {
+            return rotate(mode, &path, pin);
+        }
         let raw = read_expected(&path, MAX_CONFIG, pin)?;
         let plan: Plan = serde_json::from_slice(&raw).map_err(|_| "segmented plan refused")?;
         if plan.format != "zh-native-segmented-import-v1"
@@ -141,39 +309,9 @@ mod operator {
         let mut import =
             SegmentedImport::begin(&authority, &publication, &racks, &record, expected)
                 .map_err(|_| "segmented import scope refused")?;
-        let mut recent = VecDeque::<Instant>::new();
         let window = Duration::from_secs(u64::from(plan.window_seconds));
-        let mut complete = 0usize;
-        let mut ready = false;
-        for _ in 0..plan.max_steps {
-            loop {
-                let now = Instant::now();
-                while recent
-                    .front()
-                    .is_some_and(|v| now.duration_since(*v) >= window)
-                {
-                    recent.pop_front();
-                }
-                if recent.len() < usize::from(plan.steps_per_window) {
-                    recent.push_back(now);
-                    break;
-                }
-                let first = *recent.front().ok_or("segmented pace refused")?;
-                std::thread::sleep(window.saturating_sub(now.duration_since(first)));
-            }
-            match import
-                .advance()
-                .map_err(|_| "segmented import refused; close and explicitly reconcile")?
-            {
-                Progress::SegmentComplete => complete += 1,
-                Progress::Ready => {
-                    ready = true;
-                    complete = racks.len();
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let (complete, ready) = drive(&mut import, plan.max_steps, plan.steps_per_window, window)?;
+        let complete = if ready { racks.len() } else { complete };
         if mode == "finish" && ready {
             if read_expected(&path, MAX_CONFIG, pin)? != raw || checkpoint(&plan)? != record {
                 return Err("segmented source changed before publication");
@@ -183,10 +321,7 @@ mod operator {
             let manifest = import
                 .finish()
                 .map_err(|_| "segmented publication refused; no automatic retry")?;
-            let hex = manifest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let hex = hex(&manifest);
             println!(
                 "SEGMENTED_PUBLISHED revision={} sequence={} manifest_sha256={} racks={}; no runtime started",
                 record.revision,

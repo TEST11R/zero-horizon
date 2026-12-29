@@ -194,6 +194,19 @@ pub fn prepare_runtime(
     path: &Path,
     expected_digest: &str,
 ) -> Result<zh_platform::runtime_startup::RecoveredRuntime, &'static str> {
+    let (store, local_public_key) = open_runtime_store(path, expected_digest)?;
+    Ok(zh_platform::runtime_startup::RecoveredRuntime {
+        store: Box::new(store),
+        expected_local_public_key: local_public_key,
+    })
+}
+
+/// Resolve the same independently pinned native custody for an offline
+/// operator. Does not start a runtime or claim another process has stopped.
+pub fn open_runtime_store(
+    path: &Path,
+    expected_digest: &str,
+) -> Result<(SegmentedRuntimeDurable, [u8; 32]), &'static str> {
     let raw = read_expected(path, MAX_CONFIG, expected_digest)?;
     let config: RuntimeConfig =
         serde_json::from_slice(&raw).map_err(|_| "invalid segmented runtime configuration")?;
@@ -251,8 +264,5 @@ pub fn prepare_runtime(
     if read_expected(path, MAX_CONFIG, expected_digest)? != raw {
         return Err("segmented runtime configuration changed");
     }
-    Ok(zh_platform::runtime_startup::RecoveredRuntime {
-        store: Box::new(store),
-        expected_local_public_key: local_public_key,
-    })
+    Ok((store, local_public_key))
 }

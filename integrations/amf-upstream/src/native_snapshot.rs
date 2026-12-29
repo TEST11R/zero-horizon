@@ -2359,6 +2359,283 @@ mod tests {
 
     #[cfg(feature = "external-auth")]
     #[test]
+    #[ignore = "requires actual pinned offline rotation operator and disposable GRID Racks"]
+    fn actual_owner_pinned_rotation_operator() {
+        use super::segmented::{Progress, SegmentedImport, journal::SegmentedRuntimeDurable};
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        use zh_platform::durable::PublisherBoundWitness;
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let operator = PathBuf::from(
+            std::env::var_os("ARCUM_SEGMENTED_OPERATOR_BIN").expect("qualified operator"),
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&operator).unwrap())),
+            std::env::var("ARCUM_SEGMENTED_OPERATOR_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!(
+            "zhs-segmented-rotation-operator-{}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+            ("journal", "snapshot"),
+            ("nextmanifest", "snapshot"),
+            ("nextsegment", "snapshot"),
+            ("nextjournal", "snapshot"),
+        ] {
+            cli(
+                &bin,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &bin,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let bind = |app: &str, table: &str| {
+            Session::open(db.join("apps").join(app).join("connection"))
+                .unwrap()
+                .bind(table)
+                .unwrap()
+        };
+        let wep = bind("witness", "current").endpoint().clone();
+        let ep = |app: &str| bind(app, "snapshot").endpoint().clone();
+        let pep = ep("manifest");
+        let sep = ep("segment");
+        let jep = ep("journal");
+        let np = ep("nextmanifest");
+        let ns = ep("nextsegment");
+        let nj = ep("nextjournal");
+        start(&mut lab, &bin, &db, &wep.socket);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for e in [&pep, &sep, &jep, &np, &ns, &nj] {
+            while UnixStream::connect(&e.socket).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let witness = || {
+            NativeWitnessStore::new(
+                bind("witness", "current"),
+                &wep,
+                "lab.segmented.rotation".into(),
+                7,
+            )
+            .unwrap()
+        };
+        let rack = |app: &str, e: &Endpoint| NativeSnapshot::new(bind(app, "snapshot"), e).unwrap();
+        let payload = (0..CHUNK + 33).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let original = DurableRecord {
+            key: KEY.into(),
+            revision: 18942,
+            sequence: 19001,
+            digest: record_digest(18942, 19001, &payload),
+            payload,
+        };
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.rotation".into(),
+            generation: 7,
+            sequence: original.sequence,
+            digest: original.digest,
+        };
+        let mut authority = witness();
+        authority.initialize(&expected).unwrap();
+        let publication = rack("manifest", &pep);
+        let racks = vec![rack("segment", &sep)];
+        let journal = rack("journal", &jep);
+        let mut import = SegmentedImport::begin(
+            &authority,
+            &publication,
+            &racks,
+            &original,
+            expected.clone(),
+        )
+        .unwrap();
+        for _ in 0..8 {
+            if import.advance().unwrap() == Progress::Ready {
+                break;
+            }
+        }
+        let base_pin = import.finish().unwrap();
+        let mut runtime = SegmentedRuntimeDurable::open(
+            authority,
+            publication,
+            racks,
+            journal,
+            expected.clone(),
+            base_pin,
+            None,
+        )
+        .unwrap();
+        let mut change = original.payload.clone();
+        change.extend_from_slice(b"rotation anchor");
+        let rotated = runtime.put(KEY, 18943, &change).unwrap();
+        let next_expected = PublisherBoundWitness {
+            publisher: expected.publisher.clone(),
+            generation: 7,
+            sequence: rotated.sequence,
+            digest: rotated.digest,
+        };
+        drop(runtime);
+        let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let hash = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+        let mount = |app: &str, table: &str| {
+            let p = db.join("apps").join(app).join("connection");
+            serde_json::json!({"connection_file":p, "connection_sha256":hash(&p), "table":table})
+        };
+        let write = |path: &Path, value: &serde_json::Value| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .unwrap()
+                .write_all(&serde_json::to_vec(value).unwrap())
+                .unwrap();
+        };
+        let local_key = [19u8; 32];
+        let config = root.join("current-runtime.json");
+        write(
+            &config,
+            &serde_json::json!({
+                "format":"zh-native-segmented-durable-v1",
+                "publisher":expected.publisher,
+                "enrollment_generation":expected.generation,
+                "base_sequence":original.sequence,
+                "base_digest":hex(&original.digest),
+                "manifest_sha256":hex(&base_pin),
+                "local_public_key":hex(&local_key),
+                "witness":mount("witness","current"),
+                "publication":mount("manifest","snapshot"),
+                "segments":[mount("segment","snapshot")],
+                "journal":mount("journal","snapshot"),
+                "cold_read_pace":{"max_requests_per_window":40,"window_seconds":61}
+            }),
+        );
+        let plan = serde_json::json!({
+            "format":"zh-native-segmented-rotation-v1",
+            "source_runtime_config":config,
+            "source_runtime_config_sha256":hash(&config),
+            "expected_revision":rotated.revision,
+            "expected_sequence":rotated.sequence,
+            "expected_digest":hex(&rotated.digest),
+            "expected_local_public_key":hex(&local_key),
+            "publication":mount("nextmanifest","snapshot"),
+            "segments":[mount("nextsegment","snapshot")],
+            "journal":mount("nextjournal","snapshot"),
+            "max_steps":8,"steps_per_window":4,"window_seconds":61,
+            "permit_finalize":true,"offline_rotation":true
+        });
+        let final_plan = root.join("rotate-final.json");
+        write(&final_plan, &plan);
+        let run = |mode: &str, path: &Path, digest: &str| {
+            Command::new(&operator)
+                .args([mode])
+                .arg(path)
+                .arg(digest)
+                .output()
+                .unwrap()
+        };
+        assert!(
+            !run("rotate-finish", &final_plan, &"0".repeat(64))
+                .status
+                .success()
+        );
+        let mut refused = plan.clone();
+        refused["permit_finalize"] = false.into();
+        let refused_path = root.join("rotate-refused.json");
+        write(&refused_path, &refused);
+        assert!(
+            !run("rotate-finish", &refused_path, &hash(&refused_path))
+                .status
+                .success()
+        );
+        let mut stage_plan = plan.clone();
+        stage_plan["permit_finalize"] = false.into();
+        stage_plan["max_steps"] = 1.into();
+        let staged = root.join("rotate-stage.json");
+        write(&staged, &stage_plan);
+        std::thread::sleep(Duration::from_secs(61));
+        let out = run("rotate-stage", &staged, &hash(&staged));
+        assert!(
+            out.status.success(),
+            "stage refused: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("head_not_published=true"));
+        std::thread::sleep(Duration::from_secs(61));
+        let out = run("rotate-finish", &final_plan, &hash(&final_plan));
+        assert!(
+            out.status.success(),
+            "finish refused: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("SEGMENTED_ROTATION_PUBLISHED"));
+        let pin = text
+            .split_whitespace()
+            .find_map(|v| v.strip_prefix("manifest_sha256="))
+            .unwrap();
+        let pin = super::segmented::owner_config::hex32(pin).unwrap();
+        let publication = rack("nextmanifest", &np);
+        let racks = vec![rack("nextsegment", &ns)];
+        let journal = rack("nextjournal", &nj);
+        std::thread::sleep(Duration::from_secs(61));
+        let mut rotated_runtime = SegmentedRuntimeDurable::open(
+            witness(),
+            publication,
+            racks,
+            journal,
+            next_expected,
+            pin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rotated_runtime.get(KEY).unwrap().unwrap(), rotated);
+        change.extend_from_slice(b"new journal");
+        let final_record = rotated_runtime.put(KEY, 18944, &change).unwrap();
+        assert_eq!(final_record.sequence, rotated.sequence + 1);
+        assert_eq!(rotated_runtime.get(KEY).unwrap().unwrap(), final_record);
+        // Preserve the old Rack data; its former witness can no longer serve.
+        assert!(
+            rack("manifest", &pep)
+                .read(1, &mut Requests::new())
+                .unwrap()
+                .is_some()
+        );
+        println!(
+            "SEGMENTED_RUNTIME_ROTATION_PASS exact current checkpoint, disjoint pinned target, closed old instance and new journal write"
+        );
+        println!(
+            "SEGMENTED_ROTATION_OPERATOR_PASS stage, resume, publication, exact new-journal mutation and old-scope refusal"
+        );
+    }
+
+    #[cfg(feature = "external-auth")]
+    #[test]
     #[ignore = "requires exact runtime executable and disposable canonical segmented GRID"]
     fn actual_segmented_runtime_owner_config_and_binary_preflight() {
         use super::segmented::{

@@ -377,6 +377,14 @@ impl SegmentedRuntimeDurable {
         Ok(import)
     }
 
+    /// Read-only recheck of a proposed journal before and after offline
+    /// publication. Never creates rows or provides an activation receipt.
+    pub fn verify_empty_rotation_journal(journal: &NativeSnapshot) -> Result<(), DurableError> {
+        super::empty(journal, &mut Requests::new())
+            .map(|_| ())
+            .map_err(durable_error)
+    }
+
     fn verify_base(&self) -> Result<(), SnapshotError> {
         verify_generations(&self.base.manifest, &self.racks, &mut Requests::new())?;
         self.publication
