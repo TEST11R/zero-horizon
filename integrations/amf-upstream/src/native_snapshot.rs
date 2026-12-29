@@ -2656,6 +2656,10 @@ mod tests {
     #[test]
     #[ignore = "requires canonical GRID CLI; disposable owner-pinned checkpoint import"]
     fn native_owner_pinned_checkpoint_operator_import() {
+        owner_pinned_checkpoint_case(None);
+    }
+    #[cfg(feature = "external-auth")]
+    pub(super) fn owner_pinned_checkpoint_case(scale: Option<usize>) {
         use crate::startup::import_checkpointed_native;
         use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -2715,7 +2719,21 @@ mod tests {
         let backup = root.join("checkpoint-source");
         fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
         let mut source = FileDurableStore::open(&backup).unwrap();
-        let payload: Vec<u8> = (0..(CHUNK * 2 + 19)).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = match scale {
+            None => (0..(CHUNK * 2 + 19)).map(|i| (i % 251) as u8).collect(),
+            Some(n) => {
+                assert!((1_048_576..=20_635_145).contains(&n));
+                // Exact-size synthetic JSON, not the installed live snapshot.
+                let prefix = b"{\"synthetic\":\"";
+                let suffix = b"\"}";
+                let mut data = Vec::with_capacity(n);
+                data.extend_from_slice(prefix);
+                data.resize(n - suffix.len(), b'a');
+                data.extend_from_slice(suffix);
+                assert_eq!(data.len(), n);
+                data
+            }
+        };
         let record = source.put(KEY, 18_942, &payload).unwrap();
         source.checkpoint().unwrap();
         drop(source);
@@ -2762,7 +2780,7 @@ mod tests {
         );
         let mut plan = serde_json::json!({"format":"zh-native-initial-import-v1","recovery_config_sha256":recovery_sha,
             "source_backup_directory":backup,"snapshot_sha256":before[0],"floor_sha256":before[1],"empty_log_sha256":before[2],
-            "max_steps":8,"steps_per_window":4,"window_seconds":61,"permit_finalize":false});
+            "max_steps":if scale.is_some(){4096}else{8},"steps_per_window":4,"window_seconds":61,"permit_finalize":false});
         let (stage, stage_sha) = write_cfg("stage.json", &plan);
         let mut wrong = plan.clone();
         wrong["snapshot_sha256"] = serde_json::Value::String("0".repeat(64));
@@ -2785,25 +2803,28 @@ mod tests {
             format!("{:x}", Sha256::digest(fs::read(&import_bin).unwrap())),
             std::env::var("ARCUM_IMPORT_BIN_SHA256").unwrap()
         );
-        let output = Command::new(&import_bin)
-            .arg("--native-import-stage")
-            .arg(&recovery)
-            .arg(&recovery_sha)
-            .arg(&stage)
-            .arg(&stage_sha)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "actual stage CLI refused: {}",
-            output.status
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("verified_chunks=3 ready=true head_not_published=true")
-        );
         let native = NativeSnapshot::new(bind(), &ep).unwrap();
         assert!(native.head(&mut Requests::new()).unwrap().is_none());
+        if scale.is_none() {
+            let output = Command::new(&import_bin)
+                .arg("--native-import-stage")
+                .arg(&recovery)
+                .arg(&recovery_sha)
+                .arg(&stage)
+                .arg(&stage_sha)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "actual stage CLI refused: {}",
+                output.status
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("verified_chunks=3 ready=true head_not_published=true")
+            );
+            assert!(native.head(&mut Requests::new()).unwrap().is_none());
+        }
         plan["permit_finalize"] = serde_json::Value::Bool(true);
         let (finish, finish_sha) = write_cfg("finish.json", &plan);
         let output = Command::new(&import_bin)
@@ -2823,9 +2844,24 @@ mod tests {
             "revision=18942 sequence={}; no runtime started",
             record.sequence
         )));
-        let (v, h) = native.head(&mut Requests::new()).unwrap().unwrap();
-        assert!(native.recover(h.witness(v)).is_ok_and(|r| r == record));
-        assert_eq!(owner.read_witness().unwrap(), Some(current));
+        assert_eq!(owner.read_witness().unwrap(), Some(current.clone()));
+        if scale.is_some() {
+            // Fresh cold-recovery authority window after the last staging batch.
+            std::thread::sleep(Duration::from_secs(61));
+            let pace = ColdReadPace::new(40, 61).unwrap();
+            let store = NativeRuntimeDurable::open_paired_with_cold_read_pace(
+                native,
+                owner,
+                current.publisher.clone(),
+                current.generation,
+                Some(pace),
+            )
+            .unwrap();
+            assert!(store.get(KEY).unwrap().is_some_and(|r| r == record));
+        } else {
+            let (v, h) = native.head(&mut Requests::new()).unwrap().unwrap();
+            assert!(native.recover(h.witness(v)).is_ok_and(|r| r == record));
+        }
         assert_eq!(
             [
                 hashes(&backup.join("snapshot")),
@@ -2834,8 +2870,43 @@ mod tests {
             ],
             before
         );
-        println!(
-            "NATIVE-OWNER-PINNED-IMPORT-PASS exact backup/floor/empty log, staged head absent, explicit finalize, source bytes unchanged"
-        );
+        if let Some(n) = scale {
+            use std::os::unix::fs::MetadataExt;
+            fn allocated(p: &Path) -> u64 {
+                fs::read_dir(p)
+                    .unwrap()
+                    .map(|e| {
+                        let e = e.unwrap();
+                        let m = e.metadata().unwrap();
+                        if m.is_dir() {
+                            allocated(&e.path())
+                        } else {
+                            m.blocks() * 512
+                        }
+                    })
+                    .sum()
+            }
+            println!(
+                "NATIVE-SCALE-PASS synthetic_payload_bytes={n} native_allocated_bytes={} exact_source=true current_witness=true",
+                allocated(&db)
+            );
+        } else {
+            println!(
+                "NATIVE-OWNER-PINNED-IMPORT-PASS exact backup/floor/empty log, staged head absent, explicit finalize, source bytes unchanged"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "external-auth"))]
+mod scale_tests {
+    #[test]
+    #[ignore = "requires actual canonical GRID and import CLI; bounded synthetic scale qualification"]
+    fn native_owner_pinned_scale() {
+        let n = std::env::var("ARCUM_SCALE_IMPORT_BYTES")
+            .expect("explicit lab byte budget")
+            .parse()
+            .unwrap();
+        super::tests::owner_pinned_checkpoint_case(Some(n));
     }
 }
