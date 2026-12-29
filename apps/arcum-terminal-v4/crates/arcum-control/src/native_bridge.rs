@@ -3693,3 +3693,7 @@ mod amf_upstream_tests {
 
 #[path = "native_bridge_gateway.rs"]
 mod gateway;
+
+#[cfg(all(test, unix, not(feature = "native-grid")))]
+#[path = "native_bridge_vault_test.rs"]
+mod vault_route_tests;
