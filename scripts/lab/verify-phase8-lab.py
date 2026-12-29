@@ -305,6 +305,40 @@ def artifact_coverage():
         os.close(fd)
 
 
+WORKER_DIR = "/data/zeromium-build/candidates/phase8-worker-supplement-91e7818"
+WORKER_MANIFEST = "71367ba36c253a8e373ea36156ebbb13e02f1bdd8cdafa8a3779e5675043f572"
+
+
+def worker_coverage(candidate=CANDIDATE, supplement=WORKER_DIR):
+    """Read-only pairing, never a trust source or a replacement for verify()."""
+    import json
+    src = directory(candidate)
+    try:
+        parent = read(src, "SHA256SUMS", 4096)
+        require(digest(parent) == REQUESTED)
+        wrapper = digest(read(src, "zh-module-worker", 32 << 20))
+        require((wrapper + "  zh-module-worker").encode() in parent.splitlines())
+    finally:
+        os.close(src)
+    fd = directory(supplement)
+    try:
+        require(set(os.listdir(fd)) <= {"ROLE.json", "zh-t4-worker", "SHA256SUMS", SIG})
+        manifest = read(fd, "SHA256SUMS", 512)
+        require(digest(manifest) == WORKER_MANIFEST)
+        role = read(fd, "ROLE.json", 4096)
+        worker = digest(read(fd, "zh-t4-worker", 32 << 20))
+        require(manifest == f"{digest(role)}  ROLE.json\n{worker}  zh-t4-worker\n".encode())
+        meta = json.loads(role)
+        require(meta["base_manifest_sha256"] == REQUESTED and meta["sha256"] == worker
+                and meta["invoker_sha256"] == wrapper and meta["role"] == "terminal-worker"
+                and meta["installed_path"] == "/usr/local/bin/zh-t4-worker"
+                and meta["invoked_by"] == "/usr/local/bin/zh-module-worker")
+        return ("worker bytes paired with candidate; BLOCKED: independent lab signatures, "
+                "interpreter provenance and launch evidence required")
+    finally:
+        os.close(fd)
+
+
 def preflight(argv):
     import argparse
     p = argparse.ArgumentParser(description="ERA lab diagnostics only. No activation.")
@@ -317,6 +351,7 @@ def preflight(argv):
     checks = [
         ("candidate", lambda: candidate_check(CANDIDATE)),
         ("artifact coverage", artifact_coverage),
+        ("worker supplement", worker_coverage),
         ("configuration", lambda: config_check(args)),
         ("native SSDB", lambda: native_check(args)),
         ("online rollback files", lambda: f"{rollback_inventory(BACKUP, BACKUP_PIN)} hashes matched"),
