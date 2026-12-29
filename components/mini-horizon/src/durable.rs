@@ -426,7 +426,7 @@ impl DurableStore for FileDurableStore {
     }
 }
 
-pub fn persist_snapshot<S: DurableStore>(
+pub fn persist_snapshot<S: DurableStore + ?Sized>(
     store: &mut S,
     revision: u64,
     payload: &[u8],
@@ -436,7 +436,7 @@ pub fn persist_snapshot<S: DurableStore>(
     Ok(record)
 }
 
-pub fn load_snapshot<S: DurableStore>(store: &S) -> Result<Option<Vec<u8>>, DurableError> {
+pub fn load_snapshot<S: DurableStore + ?Sized>(store: &S) -> Result<Option<Vec<u8>>, DurableError> {
     Ok(store.get(SNAPSHOT_KEY)?.map(|record| record.payload))
 }
 

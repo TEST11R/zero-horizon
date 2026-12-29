@@ -1,6 +1,8 @@
 //! Trusted host composition: install with NativeBridge::with_amf_upstream(upstream(node)).
 //! No private Git dependencies enter the default Terminal build.
 use mini_horizon_canonical_runtime::gateway::{ClientCall, Denial, Node, Session};
+#[cfg(feature = "native-durable")]
+pub mod native_snapshot;
 pub mod local;
 #[cfg(feature = "platform-gateway")]
 pub mod platform;

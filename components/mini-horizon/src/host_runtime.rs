@@ -14,7 +14,9 @@ use crate::contracts::{
     OperationId, ProviderDescriptor, ProviderId, PublisherId, SchemaId, SupportedVersions,
     TenantId, Version,
 };
-use crate::durable::{DurableError, FileDurableStore, load_snapshot, persist_snapshot};
+use crate::durable::{
+    DurableError, DurableStore, FileDurableStore, load_snapshot, persist_snapshot,
+};
 use crate::invocation::{ActionGrantScope, ActionInvokeRequest};
 use crate::local_pairing::{LocalGroupInvitation, node_id_from_public_key};
 use crate::module_exec::{IsolatedLaunch, ModuleSupervisor};
@@ -222,7 +224,7 @@ struct LiveTask {
 pub struct HostRuntime {
     data_dir: PathBuf,
     terminal_workspace: PathBuf,
-    store: FileDurableStore,
+    store: Box<dyn DurableStore + Send>,
     auth: LocalEd25519Authority,
     catalogues: Catalogues,
     clients: ApplicationClients,
@@ -260,6 +262,29 @@ impl HostRuntime {
         auth_seed: [u8; 32],
         mode: OperatingMode,
     ) -> Result<Self, HostRuntimeError> {
+        Self::create_inner(data_dir, worker, auth_seed, mode, None)
+    }
+
+    /// Trusted composition only: restore from an already verified native
+    /// DurableStore. Missing recovered state is fatal; never fall back to a
+    /// local file store or silently initialize a replacement identity.
+    pub fn create_with_recovered_store(
+        data_dir: impl AsRef<Path>,
+        worker: impl AsRef<Path>,
+        auth_seed: [u8; 32],
+        mode: OperatingMode,
+        store: Box<dyn DurableStore + Send>,
+    ) -> Result<Self, HostRuntimeError> {
+        Self::create_inner(data_dir, worker, auth_seed, mode, Some(store))
+    }
+
+    fn create_inner(
+        data_dir: impl AsRef<Path>,
+        worker: impl AsRef<Path>,
+        auth_seed: [u8; 32],
+        mode: OperatingMode,
+        recovered: Option<Box<dyn DurableStore + Send>>,
+    ) -> Result<Self, HostRuntimeError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let restore_guard = data_dir.join(".restore-in-progress");
         match std::fs::symlink_metadata(&restore_guard) {
@@ -268,7 +293,11 @@ impl HostRuntime {
             Err(_) => return Err(HostRuntimeError::Io),
         }
         std::fs::create_dir_all(&data_dir).map_err(|_| HostRuntimeError::Io)?;
-        let store = FileDurableStore::open(data_dir.join("durable"))?;
+        let require_recovered = recovered.is_some();
+        let store: Box<dyn DurableStore + Send> = match recovered {
+            Some(store) => store,
+            None => Box::new(FileDurableStore::open(data_dir.join("durable"))?),
+        };
         let supervisor = ModuleSupervisor::new(data_dir.join("work"), worker)
             .map_err(|_| HostRuntimeError::Io)?;
         let workloads = match mode {
@@ -316,6 +345,9 @@ impl HostRuntime {
             operating_state: OperatingState::for_boot(mode, None),
         };
         runtime.restore_if_present()?;
+        if require_recovered && runtime.revision == 0 {
+            return Err(HostRuntimeError::Durable(DurableError::Missing));
+        }
         Ok(runtime)
     }
 
@@ -545,7 +577,7 @@ impl HostRuntime {
         self.revision = self.revision.saturating_add(1);
         let snapshot = self.export_snapshot();
         let payload = serde_json::to_vec(&snapshot).map_err(|_| HostRuntimeError::Io)?;
-        persist_snapshot(&mut self.store, self.revision, &payload)?;
+        persist_snapshot(self.store.as_mut(), self.revision, &payload)?;
         Ok(self.revision)
     }
 
@@ -2037,7 +2069,7 @@ impl HostRuntime {
     }
 
     fn restore_if_present(&mut self) -> Result<(), HostRuntimeError> {
-        let Some(payload) = load_snapshot(&self.store)? else {
+        let Some(payload) = load_snapshot(self.store.as_ref())? else {
             return Ok(());
         };
         let snapshot: RuntimeSnapshot = serde_json::from_slice(&payload)

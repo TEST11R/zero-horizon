@@ -7,6 +7,7 @@
 
 use crate::auth::{LocalEd25519Authority, public_from_seed};
 use crate::contracts::{ClientId, PublisherId, TenantId};
+use crate::durable::DurableStore;
 use crate::host_runtime::{HostRuntime, HostRuntimeError};
 use crate::ipc::IpcServer;
 use crate::operating_state::OperatingState;
@@ -322,6 +323,61 @@ pub fn run_with_platform_amf(
     args: impl IntoIterator<Item = String>,
     gateway: Option<Arc<dyn PlatformAmfGateway>>,
 ) -> ExitCode {
+    run_composed(args, gateway, None)
+}
+
+/// Only a trusted process composition may supply the already authenticated
+/// independent recovery store and current local identity pin. CLI options
+/// alone cannot select this path or mint a replacement seed.
+pub struct RecoveredRuntime {
+    pub store: Box<dyn DurableStore + Send>,
+    pub expected_local_public_key: [u8; 32],
+}
+
+pub fn run_with_platform_amf_and_recovered_store(
+    args: impl IntoIterator<Item = String>,
+    gateway: Option<Arc<dyn PlatformAmfGateway>>,
+    recovered: RecoveredRuntime,
+) -> ExitCode {
+    run_composed(args, gateway, Some(recovered))
+}
+
+fn recovered_seed(path: &Path, expected: [u8; 32]) -> Result<[u8; 32], String> {
+    let refuse = || "recovered runtime seed unavailable or not current".to_owned();
+    let before = fs::symlink_metadata(path).map_err(|_| refuse())?;
+    if !before.is_file() || before.len() != 32 {
+        return Err(refuse());
+    }
+    let file = fs::File::open(path).map_err(|_| refuse())?;
+    let opened = file.metadata().map_err(|_| refuse())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !opened.is_file()
+            || opened.ino() != before.ino()
+            || opened.dev() != before.dev()
+            || opened.nlink() != 1
+            || opened.mode() & 0o077 != 0
+        {
+            return Err(refuse());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(33)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refuse())?;
+    let seed: [u8; 32] = bytes.try_into().map_err(|_| refuse())?;
+    if seed == [0; 32] || expected == [0; 32] || public_from_seed(&seed) != expected {
+        return Err(refuse());
+    }
+    Ok(seed)
+}
+
+fn run_composed(
+    args: impl IntoIterator<Item = String>,
+    gateway: Option<Arc<dyn PlatformAmfGateway>>,
+    recovered: Option<RecoveredRuntime>,
+) -> ExitCode {
     let options = match parse_options(args) {
         Ok(options) => options,
         Err(message) => {
@@ -374,7 +430,18 @@ pub fn run_with_platform_amf(
     let banner = decision.message();
     println!("zero-horizon activation: {banner}");
 
-    let seed = if let Some(path) = &options.seed_file {
+    let seed = if let Some(recovered) = recovered.as_ref() {
+        if options.fixture_setup || options.seed_byte.is_some() {
+            return fail("recovered runtime refuses fixture setup or replacement seed");
+        }
+        let Some(path) = options.seed_file.as_ref() else {
+            return fail("recovered runtime requires existing seed file");
+        };
+        match recovered_seed(path, recovered.expected_local_public_key) {
+            Ok(seed) => seed,
+            Err(message) => return fail(&message),
+        }
+    } else if let Some(path) = &options.seed_file {
         match load_or_create_seed(path) {
             Ok(seed) => seed,
             Err(message) => return fail(&message),
@@ -384,9 +451,18 @@ pub fn run_with_platform_amf(
     };
 
     let runtime = match decision.mode {
-        OperatingMode::HostOs => {
-            HostRuntime::create(&options.data, &options.worker, seed, OperatingMode::HostOs)
-        }
+        OperatingMode::HostOs => match recovered {
+            Some(recovered) => HostRuntime::create_with_recovered_store(
+                &options.data,
+                &options.worker,
+                seed,
+                OperatingMode::HostOs,
+                recovered.store,
+            ),
+            None => {
+                HostRuntime::create(&options.data, &options.worker, seed, OperatingMode::HostOs)
+            }
+        },
         OperatingMode::ZeroNative => {
             return fail(
                 "Zero-native startup is disabled: the authenticated owner-side CP167 proxy is not implemented; the plaintext harness transport is test-only",
@@ -518,6 +594,34 @@ mod platform_amf_startup_tests {
             None,
         );
         assert_eq!(exit, std::process::ExitCode::from(1));
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn recovered_runtime_never_creates_a_missing_seed_or_local_store() {
+        let root =
+            std::env::temp_dir().join(format!("zh-native-start-denied-{}", std::process::id()));
+        assert!(!root.exists());
+        let seed = root.join("seed");
+        let data = root.join("state");
+        let socket = root.join("runtime.sock");
+        let exit = run_with_platform_amf_and_recovered_store(
+            vec![
+                "--mode=host-os".into(),
+                "--seed-file".into(),
+                seed.display().to_string(),
+                "--data-dir".into(),
+                data.display().to_string(),
+                "--socket".into(),
+                socket.display().to_string(),
+            ],
+            None,
+            RecoveredRuntime {
+                store: Box::new(crate::durable::MemoryDurableStore::default()),
+                expected_local_public_key: public_from_seed(&[41; 32]),
+            },
+        );
+        assert_eq!(exit, ExitCode::from(1));
         assert!(!root.exists());
     }
 }
