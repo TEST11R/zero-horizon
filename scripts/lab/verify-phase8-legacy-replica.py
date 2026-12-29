@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -287,7 +288,7 @@ def verify_replica(replica, raw, sig, public_bytes, key_pin, now_ms=None):
         for name, expected in files.items():
             read_pinned(fd, name, expected)
         return {"format": "zh-terminal-legacy-offline-export-v1", "manifest_sha256": digest(raw),
-                "enrollment_generation": manifest["generation"], "host_identity_sha256": files["host-identity"],
+                "enrollment_generation": manifest["generation"], "expires_ms": manifest["expires_ms"], "host_identity_sha256": files["host-identity"],
                 "host_identity_was_embedded": "host_identity" in ids,
                 "lanes": result, "serving_authorized": False}
     finally:
@@ -309,7 +310,7 @@ def read_external(path, limit):
         os.close(root)
 
 
-def write_export(path, export, replica, origin):
+def write_private_bytes(path, raw, replica, origin):
     path = Path(path)
     path_parts(str(path))
     require(all(path != root and root not in path.parents for root in (Path(replica), Path(origin))))
@@ -318,7 +319,6 @@ def write_export(path, export, replica, origin):
         private_directory(parent)
         fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=parent)
         with os.fdopen(fd, "wb") as f:
-            raw = json.dumps(export, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             f.write(raw)
             f.flush()
             os.fsync(fd)
@@ -327,18 +327,66 @@ def write_export(path, export, replica, origin):
         os.close(parent)
 
 
+def encode_wire(export, lane, destination_epoch):
+    """Produce the exact canonical offline staging proposal; not a signature."""
+    require(lane in ("ship", "admin", "commercial", "radio") and uint(destination_epoch)
+            and export.get("format") == "zh-terminal-legacy-offline-export-v1"
+            and export.get("serving_authorized") is False and pin(export["manifest_sha256"]))
+    data = export["lanes"][lane]
+    origin = data["identity"]
+    require(id16(origin["building"]) and id16(origin["flat"]) and uint(origin["epoch"])
+            and destination_epoch > origin["epoch"] and uint(data["source_version_floor"])
+            and uint(export["expires_ms"]))
+    out = bytearray(b"SSDBLX\x01\x00")
+    out.extend(bytes(origin["building"]))
+    out.extend(bytes(origin["flat"]))
+    out.extend(struct.pack(">QQQ", origin["epoch"], destination_epoch, data["source_version_floor"]))
+    out.extend(bytes.fromhex(export["manifest_sha256"]))
+    out.extend(struct.pack(">QH", export["expires_ms"], len(data["tables"])))
+    for table in data["tables"]:
+        out.extend(struct.pack(">QQB", table["id"], table["revision"], len(table["columns"])))
+        out.extend(bytes({"text": 1, "!text": 0x81, "integer": 2}[col] for col in table["columns"]))
+        out.extend(struct.pack(">H", len(table["rows"])))
+        for row in table["rows"]:
+            out.extend(struct.pack(">QQ", row["id"], row["version"]))
+            for col, cell in zip(table["columns"], row["values"]):
+                if col == "integer":
+                    out.extend(struct.pack(">q", cell["Integer"]))
+                else:
+                    value = cell["Text"].encode("utf-8")
+                    out.extend(struct.pack(">I", len(value)))
+                    out.extend(value)
+    require(len(out) <= 8 << 20)
+    return bytes(out)
+
+
+def write_export(path, export, replica, origin):
+    raw = json.dumps(export, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    write_private_bytes(path, raw, replica, origin)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--replica", required=True)
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--signature", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--wire-lane", choices=("ship", "admin", "commercial", "radio"))
+    parser.add_argument("--wire-epoch", type=int)
+    parser.add_argument("--wire-output")
     args = parser.parse_args()
     try:
         raw = read_external(args.manifest, MAX_FILE)
         result = verify_replica(args.replica, raw, read_external(args.signature, 64),
                                 read_external(PUBLIC, 512), RAW_KEY)
-        write_export(args.output, result, args.replica, strict_json(raw)["origin_root"])
+        origin = strict_json(raw)["origin_root"]
+        wire_requested = [args.wire_lane is not None, args.wire_epoch is not None, args.wire_output is not None]
+        require(not any(wire_requested) or all(wire_requested))
+        if all(wire_requested):
+            wire = encode_wire(result, args.wire_lane, args.wire_epoch)
+            require(args.output != args.wire_output)
+            write_private_bytes(args.wire_output, wire, args.replica, origin)
+        write_export(args.output, result, args.replica, origin)
         counts = {lane: data["row_count"] if lane == "vault" else sum(len(t["rows"]) for t in data["tables"])
                   for lane, data in result["lanes"].items()}
         print(json.dumps({"status": "verified-offline-export", "manifest_sha256": result["manifest_sha256"],

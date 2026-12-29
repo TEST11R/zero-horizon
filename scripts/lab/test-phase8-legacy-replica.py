@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 spec = importlib.util.spec_from_file_location("legacy_replica", Path(__file__).with_name("verify-phase8-legacy-replica.py"))
@@ -187,6 +188,59 @@ class ReplicaTest(unittest.TestCase):
         os.link(replacement,p)
         with self.assertRaises(ValueError):
             self.verify(raw,sig)
+
+    def test_wire_proposal(self):
+        out=self.verify()
+        wire=m.encode_wire(out,"ship",2)
+        self.assertEqual(wire[:8],b"SSDBLX\x01\x00")
+        with self.assertRaises(ValueError):
+            m.encode_wire(out,"vault",2)
+        with self.assertRaises(ValueError):
+            m.encode_wire(out,"ship",1)
+        self.assertEqual(wire,m.encode_wire(out,"ship",2))
+
+    @unittest.skipUnless(os.environ.get("SSDB_LEGACY_STAGE_BIN"), "actual canonical binary not selected")
+    def test_actual_native_stage_cli(self):
+        binary=Path(os.environ["SSDB_LEGACY_STAGE_BIN"])
+        self.assertEqual(m.digest(binary.read_bytes()),os.environ["SSDB_LEGACY_STAGE_SHA256"])
+        self.now=int(time.time()*1000)
+        out=self.verify()
+        plan=self.root/"ship.plan"
+        m.write_private_bytes(plan,m.encode_wire(out,"ship",2),self.replica,self.origin)
+        # An independently selected synthetic fixture key, never a live key.
+        key=self.root/"synthetic-rack.seed"
+        key.write_bytes(bytes([8])*32)
+        key.chmod(0o600)
+        der=subprocess.check_output(["/usr/bin/openssl","pkey","-pubin","-in",str(self.public),"-outform","DER"])
+        raw_pub=self.root/"owner.raw"
+        raw_pub.write_bytes(der[12:])
+        raw_pub.chmod(0o600)
+        signature=self.root/"stage.sig"
+        message=self.root/"stage.message"
+        def run(*args, ok=True):
+            p=subprocess.run([str(binary),*map(str,args)],capture_output=True,text=True,timeout=20)
+            if ok:
+                self.assertEqual(p.returncode,0,p.stderr)
+            else:
+                self.assertNotEqual(p.returncode,0)
+            return p.stdout.strip()
+        message.write_bytes(bytes.fromhex(run("message",plan)))
+        subprocess.run(["/usr/bin/openssl","pkeyutl","-sign","-inkey",str(self.key),"-rawin","-in",str(message),"-out",str(signature)],
+                       check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        signature.chmod(0o600)
+        stage=self.root/"canonical-stage"
+        args=(plan,stage,key,raw_pub,self.pin,signature)
+        self.assertIn("generation=36 serving_authorized=false",run("stage",*args))
+        self.assertIn("generation=36 serving_authorized=false",run("verify",*args))
+        run("stage",*args,ok=False)
+        run("verify",plan,stage,key,raw_pub,"0"*64,signature,ok=False)
+        saved=plan.read_bytes()
+        plan.write_bytes(saved+b" ")
+        run("message",plan,ok=False)
+        plan.write_bytes(saved)
+        sig=signature.read_bytes()
+        signature.write_bytes(bytes([sig[0]^1])+sig[1:])
+        run("verify",*args,ok=False)
 
 if __name__=="__main__":
     unittest.main(verbosity=2)
