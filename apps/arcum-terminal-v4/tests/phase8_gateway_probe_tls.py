@@ -1,6 +1,8 @@
 """Actual disposable native Bridge, TLS proxy and signed connector install.
 Run only in isolated net+mount namespace with disposable CA trust bundle.
 No live service or real token is accessed or printed.
+Append --vault-availability with a fresh fixture root to run only the
+synthetic bundled Vault cases within the original inventory limit.
 """
 import hashlib
 import http.client
@@ -16,6 +18,8 @@ import threading
 import time
 import uuid
 
+if not __debug__:
+    raise SystemExit("fixture requires assertions")
 root=Path(sys.argv[1]).resolve()
 fixture=Path(sys.argv[2]).resolve()
 connector=Path(sys.argv[3]).resolve()
@@ -81,6 +85,89 @@ try:
               "probe":{"service":"ai.local-inference","operation":"health","payload":[],
                        "revision":7,"digest":"ab"*32,"expires":now+30,"nonce":list(secrets.token_bytes(16))}}
         return request("POST","/v4/gateway/providers/"+b["id"]+"/test",body)
+    def invoke(b):
+        now=int(time.time())
+        body={"expected":{"ship":ship,"pilot":pilot,"revision":b["revision"]},
+              "provider_id":b["id"],"params":{"service":"ai.local-inference","operation":"ai.infer",
+              "payload":[],"revision":7,"digest":"ab"*32,"expires":now+30,"nonce":list(secrets.token_bytes(16))}}
+        return request("POST","/v4/gateway/invoke",body)
+    if sys.argv[4:] == ["--vault-availability"]:
+        # AI work, NOT RELEASE, not independently reviewed by a human specialist.
+        # Exercise both real bound_record paths. The fixture catalogue only
+        # advertises local inference, so this binding must never dispatch.
+        synthetic = secrets.token_hex(32)
+        def expect(result, code):
+            status, raw = result
+            assert status == code, status
+            assert synthetic.encode() not in raw and b"synthetic-fixture-only" not in raw
+            assert not (state/"probe-call-count").exists()
+            return raw
+
+        registered = json.loads(expect(request("POST", "/v4/gateway/providers", {
+            "expected_ship": ship, "expected_pilot": pilot, "provider": "open_ai",
+            "name": "Encrypted availability fixture", "secret_value": synthetic,
+        }), 201))
+        assert registered["has_vault_secret"] is True
+        binding = registered["binding"]
+        stale = dict(binding, revision=binding["revision"] + 1)
+        path = "/v4/gateway/providers/" + binding["id"] + "/test"
+        scope = {"ship": ship, "pilot": pilot, "revision": binding["revision"]}
+
+        def valid_envelope():
+            # Configuration can resolve without granting health or invocation.
+            body = json.loads(expect(request("POST", path, {"expected": scope}), 503))
+            assert body["configuration_resolved"] is True and body["health"] == "unqualified"
+            expect(invoke(binding), 403)
+            expect(probe(stale), 409)
+            expect(invoke(stale), 409)
+
+        valid_envelope()
+        time.sleep(5.1)  # Start faults in a fresh Vault wake window.
+        # Fault injection is confined to this new bundled-client fixture.
+        # Never modify a native GRID Rack. Restore the exact bytes after each case.
+        table = state/"db-vault/apps/vault/tables/vault-v1.json"
+        if table.resolve(strict=True) != table or not table.is_file():
+            raise RuntimeError("unexpected fixture Vault path")
+        original = table.read_bytes()
+        assert synthetic.encode() not in original
+        def replace_fixture(data):
+            import tempfile
+            with tempfile.NamedTemporaryFile(dir=table.parent, delete=False) as tmp:
+                tmp.write(data)
+            os.replace(tmp.name, table)
+
+        for fault, code in (("missing", 403), ("crossed", 403), ("corrupt", 403), ("malformed", 503)):
+            doc = json.loads(original)
+            [(index, row)] = [(k, r) for k, r in doc["rows"].items()
+                              if r["values"][2] == {"Text": "SECRET_V1"}]
+            field = row["values"][3]
+            envelope = json.loads(field["Text"])
+            assert envelope["metadata"]["ship_id"] == ship
+            if fault == "missing":
+                del doc["rows"][index]
+            else:
+                if fault == "crossed":
+                    envelope["metadata"]["ship_id"] = str(uuid.uuid4())
+                elif fault == "corrupt":
+                    ciphertext = bytearray.fromhex(envelope["ciphertext_hex"])
+                    ciphertext[0] ^= 1
+                    envelope["ciphertext_hex"] = ciphertext.hex()
+                else:
+                    envelope["tag_hex"] = "00"
+                field["Text"] = json.dumps(envelope, separators=(",", ":"))
+            try:
+                replace_fixture(json.dumps(doc).encode())
+                # Stale revision is deliberate. A bypass would reach check_scope
+                # and return 409 rather than the mapped Vault error.
+                expect(probe(stale), code)
+                expect(invoke(stale), code)
+            finally:
+                replace_fixture(original)
+        assert table.read_bytes() == original
+        expect(probe(stale), 409)
+        expect(invoke(stale), 409)
+        print("PHASE8-GATEWAY-AUTHENTICATED-AVAILABILITY-PASS")
+        sys.exit(0)
     active=register("Current lab provider")
     status,raw=probe(active)
     assert status==200 and json.loads(raw)["probe"]=="synthetic-fixture-only",status
@@ -101,12 +188,6 @@ try:
     print("PHASE8-NATIVE-GATEWAY-PROBE-FENCE-PASS")
     # The invoke route uses the same current-custody fence without removing
     # canonical AMF admission or the existing AI-Pilot approval gate.
-    def invoke(b):
-        now=int(time.time())
-        body={"expected":{"ship":ship,"pilot":pilot,"revision":b["revision"]},
-              "provider_id":b["id"],"params":{"service":"ai.local-inference","operation":"ai.infer",
-              "payload":[],"revision":7,"digest":"ab"*32,"expires":now+30,"nonce":list(secrets.token_bytes(16))}}
-        return request("POST","/v4/gateway/invoke",body)
     invoking=register("Current invocation provider")
     status,raw=invoke(invoking)
     assert status==200 and json.loads(raw)["probe"]=="synthetic-fixture-only",status
