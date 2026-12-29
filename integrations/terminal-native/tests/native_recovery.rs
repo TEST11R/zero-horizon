@@ -110,14 +110,19 @@ fn stamp(session: &Session, next: &mut impl FnMut() -> [u8; 16]) -> Vec<TableGen
 #[test]
 #[ignore = "requires exact qualified canonical GRID CLI in isolated lab"]
 fn ordinary_generation_recovery_after_sigkill() {
-    recovery_case(false);
+    recovery_case(false, false);
 }
 #[test]
 #[ignore = "requires exact canonical GRID and actual native Terminal host binaries"]
 fn native_host_preflight_after_sigkill() {
-    recovery_case(true);
+    recovery_case(true, false);
 }
-fn recovery_case(native_host: bool) {
+#[test]
+#[ignore = "requires isolated canonical engine"]
+fn migration_only() {
+    recovery_case(false, true);
+}
+fn recovery_case(native_host: bool, migration: bool) {
     let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified lab CLI"));
     let expected = std::env::var("ARCUM_SSDB_SHA256").expect("qualified lab binary digest");
     let actual = Sha256::digest(fs::read(&bin).unwrap());
@@ -198,6 +203,100 @@ fn recovery_case(native_host: bool) {
     };
     start(&mut lab, &bin, &db);
     let connections = open(&host, &current).unwrap();
+    if migration {
+        use zh_terminal_native::migration::{stage_table, Failure, Lane, Transfer};
+        let witness = OrdinaryRecoveryWitness {
+            enrollment_generation: 1,
+            ship: stamp(&connections.ship, &mut next),
+            admin: stamp(&connections.admin, &mut next),
+            commercial: stamp(&connections.commercial, &mut next),
+            radio: stamp(&connections.radio, &mut next),
+        };
+        let binding = &connections.ship.endpoint().tables[0];
+        let name = &binding.name;
+        assert_eq!(binding.columns, 2);
+        let legacy = root.join("legacy");
+        let dir = legacy.join("db-ship/apps/ship");
+        let tables = dir.join("tables");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&tables)
+            .unwrap();
+        for file in ["ids.json", "host-identity"] {
+            put(&legacy.join(file), &fs::read(host.join(file)).unwrap());
+        }
+        let source_connection = put(
+            &dir.join("connection"),
+            &serde_json::to_vec(&json!({
+                "format":"ZH-LOCAL-SSDB-1","profile":"private","data_dir":dir,
+                "tables":[{"id":1,"name":name,"columns":2,"revision":1}]
+            }))
+            .unwrap(),
+        );
+        let expected_version = witness.ship[0].generation + 1;
+        let data=br#"{"rows":{"9":{"version":1,"values":[{"Text":"synthetic"},{"Integer":75}]},"17":{"version":1,"values":[{"Text":"second"},{"Integer":11}]}}}"#;
+        let path = tables.join(format!("{name}.json"));
+        let source_table = put(&path, data);
+        let plan = Transfer {
+            source: &legacy,
+            destination: &host,
+            current: &current,
+            witness: &witness,
+            lane: Lane::Ship,
+            table: name,
+            source_connection,
+            source_table,
+        };
+        assert_eq!(
+            stage_table(&plan, |_| true, &mut next),
+            Err(Failure::Unsupported)
+        );
+        let data = std::str::from_utf8(data).unwrap().replace(
+            r#""version":1"#,
+            &format!(r#""version":{expected_version}"#),
+        );
+        fs::write(&path, data.as_bytes()).unwrap();
+        let plan = Transfer {
+            source_table: Sha256::digest(data.as_bytes()).into(),
+            ..plan
+        };
+        let mut checks = 0;
+        assert_eq!(
+            stage_table(
+                &plan,
+                |_| {
+                    checks += 1;
+                    checks == 1
+                },
+                &mut next
+            ),
+            Err(Failure::Refused)
+        );
+        assert_eq!(checks, 2);
+        let generation = stage_table(&plan, |_| true, &mut next).unwrap();
+        assert_eq!(generation, witness.ship[0].generation + 1);
+        assert_eq!(
+            stage_table(&plan, |_| true, &mut next),
+            Err(Failure::Refused)
+        );
+        let fresh = connections.ship.bind(name).unwrap();
+        for (key, label, number) in [(9, "synthetic", 75), (17, "second", 11)] {
+            let Outcome::Data { version, bytes } = fresh.read(next(), key, &[0, 1]).unwrap() else {
+                panic!("missing migrated record")
+            };
+            assert_eq!(version, expected_version);
+            assert_eq!(
+                decode_scalars(&bytes).unwrap(),
+                vec![Scalar::Text(label.into()), Scalar::Integer(number)]
+            );
+        }
+        assert!(matches!(
+            connections.vault.projection_snapshot(next()),
+            Err(Error::Profile)
+        ));
+        return;
+    }
     for (session, label) in [
         (&connections.ship, "fixture-ship"),
         (&connections.admin, "fixture-admin"),

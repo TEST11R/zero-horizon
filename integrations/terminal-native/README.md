@@ -91,3 +91,38 @@ native host executable, stale-evidence refusal and critical serving refusal.
 Strict Clippy passed for the boundary; the legacy domain/control crates retain
 their existing separate lint findings. The production Terminal state, trusted
 owner witness provisioning and critical Vault release are not qualified.
+
+## Offline ordinary staging
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+`migration::stage_table` is a trusted host library operation. No installer or
+live launcher calls it. It requires an immutable private legacy source, an
+independently enrolled disposable native destination held exclusively offline,
+and current independent approval for the exact Transfer. The trusted caller
+must bind source descriptor and table digests, unchanged host identity,
+destination mounts, full-table visibility, schema compatibility, fresh table
+witnesses and the named ordinary lane. Never calculate trust from the data
+being restored. The authorization callback must reject expired, revoked,
+consumed or incomplete authority. Native engine authorization remains required.
+
+Only one compact canonical legacy table of 1–16 rows up to 64 KiB is accepted.
+GRID sets each new version to the next rack generation. All input versions
+must already match it. Mixed versions, references, noncanonical or duplicate
+rows, oversized batches and unsupported scalar types are refused. Do not
+manufacture generations or replay updates to force a match. No Vault lane
+exists. The pinned GUARDIAN rewrap quorum does not grant credential access.
+
+The target must be empty. The signed snapshot check and commit are separate
+operations, so exclusive writer fencing is mandatory. The one atomic insert
+is followed by independent signed readback of row IDs, versions, values and
+exhaustion at the acknowledged generation. Any uncertainty after submission
+quarantines the stage. Never automatically retry or publish it. Require new
+independent witnesses before any further staging. Preserve the original.
+
+Run only the disposable test with verified ARCUM_SSDB_BIN and ARCUM_SSDB_SHA256
+using `cargo test --release --test native_recovery migration_only -- --ignored --exact`.
+It uses synthetic credentials and exercises the Ship lane. Its test-only
+authorization closure is not an owner approval implementation. Actual legacy
+state generally needs a canonical version-preserving typed importer. The
+native ciphertext backup restore API cannot ingest these JSON tables.
