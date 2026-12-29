@@ -271,6 +271,34 @@ fn reports(
     assert_eq!(stamp(&live.ship, next), ordinary.ship);
 }
 
+fn probe_cli(
+    host: &Path,
+    name: &str,
+    mounts: &Value,
+    witness: &Value,
+    expected: bool,
+) -> Option<Value> {
+    let mounts_path = host.join(format!("probe-{name}-mounts.json"));
+    let witness_path = host.join(format!("probe-{name}-witness.json"));
+    let mounts_pin = put(&mounts_path, &serde_json::to_vec(mounts).unwrap());
+    let witness_pin = put(&witness_path, &serde_json::to_vec(witness).unwrap());
+    let hex = |pin: Digest32| -> String { pin.iter().map(|b| format!("{b:02x}")).collect() };
+    let result = Command::new(env!("CARGO_BIN_EXE_probe_ordinary_recovery"))
+        .arg(&mounts_path)
+        .arg(hex(mounts_pin))
+        .arg(&witness_path)
+        .arg(hex(witness_pin))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.success(), expected, "probe case {name}");
+    if expected {
+        Some(serde_json::from_slice(&result.stdout).unwrap())
+    } else {
+        assert!(result.stdout.is_empty());
+        None
+    }
+}
+
 fn recovery_case(native_host: bool, migration: bool, report: Option<bool>) {
     let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified lab CLI"));
     let expected = std::env::var("ARCUM_SSDB_SHA256").expect("qualified lab binary digest");
@@ -563,6 +591,48 @@ fn recovery_case(native_host: bool, migration: bool, report: Option<bool>) {
             [Scalar::Text(label.into()), Scalar::Integer(1)]
         );
     }
+    // Actual read-only probe CLI against enrolled and restarted ordinary routes.
+    // This fixture retains the independent witness from before SIGKILL; the
+    // probe is not allowed to derive trusted generations from restored state.
+    let probe_mounts = json!({
+        "ship":{"connection":conn("ship"),"pin":&current.ship_store},
+        "admin":{"connection":conn("admin"),"pin":&current.admin_store},
+        "commercial":{"connection":conn("commercial"),"pin":&current.commercial_store},
+        "radio":{"connection":conn("radio"),"pin":&current.radio_store},
+    });
+    let probe_witness = serde_json::to_value(&witness).unwrap();
+    let checked = probe_cli(&host, "current", &probe_mounts, &probe_witness, true).unwrap();
+    assert_eq!(checked["mounts"], probe_mounts);
+    assert_eq!(checked["ordinary"], probe_witness);
+    assert_eq!(checked["serving_authorized"], false);
+    assert_eq!(checked["vault_session_opened"], false);
+    for (lane, session) in [
+        ("ship", &recovered.ship),
+        ("admin", &recovered.admin),
+        ("commercial", &recovered.commercial),
+        ("radio", &recovered.radio),
+    ] {
+        let mut contracts: Vec<_> = session
+            .endpoint()
+            .tables
+            .iter()
+            .map(|t| json!({"name":t.name,"id":t.id,"columns":t.columns,"revision":t.revision}))
+            .collect();
+        contracts.sort_by_key(|v| v["id"].as_u64().unwrap());
+        assert_eq!(checked["tables"][lane], json!(contracts));
+    }
+    let mut crossed = probe_mounts.clone();
+    crossed["ship"] = crossed["admin"].clone();
+    probe_cli(&host, "crossed", &crossed, &probe_witness, false);
+    let mut wrong_scope = probe_mounts.clone();
+    wrong_scope["ship"]["pin"]["route_identity"]["principal"] = json!(vec![0u8; 16]);
+    probe_cli(&host, "wrong-scope", &wrong_scope, &probe_witness, false);
+    let mut wrong_schema = probe_witness.clone();
+    wrong_schema["ship"][0]["schema_revision"] = json!(999);
+    probe_cli(&host, "wrong-schema", &probe_mounts, &wrong_schema, false);
+    let mut vault = probe_mounts.clone();
+    vault["vault"] = json!({"connection":conn("vault"),"pin":&current.vault_store});
+    probe_cli(&host, "vault-input", &vault, &probe_witness, false);
     let mut host_case = None;
     if native_host {
         let native_bin = PathBuf::from(
@@ -630,6 +700,13 @@ fn recovery_case(native_host: bool, migration: bool, report: Option<bool>) {
         open_ordinary_recovery(&host, &current, &witness, &mut next),
         Err(Refusal::Recovery)
     ));
+    probe_cli(
+        &host,
+        "stale-generation",
+        &probe_mounts,
+        &probe_witness,
+        false,
+    );
     if let Some((native_bin, plan_path, digest, workspace)) = host_case {
         let output = Command::new(native_bin)
             .env("ZH_T4_STORE_MODE", "native-preflight")

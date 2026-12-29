@@ -1,0 +1,9 @@
+   Compiling zh-terminal-native v0.1.0 (/data/zeromium-build/zh-legacy-config.pOD8SwnG/source/native)
+    Finished `release` profile [optimized] target(s) in 5.13s
+     Running tests/native_recovery.rs (/data/zeromium-build/zh-legacy-config.pOD8SwnG/target/release/deps/native_recovery-befcb97fd1a1f285)
+
+running 1 test
+test ordinary_generation_recovery_after_sigkill ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 3.06s
+

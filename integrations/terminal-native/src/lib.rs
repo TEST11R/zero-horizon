@@ -593,4 +593,5 @@ pub fn validate_staged_configuration(
 }
 
 pub mod migration;
+pub mod probe;
 mod selection;

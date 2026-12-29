@@ -35,6 +35,7 @@ def command(args):
 
 class Migration(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
         self.temp = tempfile.TemporaryDirectory(prefix="zh-native-stage-fixture-")
         self.root = Path(self.temp.name)
         self.old = self.root / "original-unavailable"
@@ -138,6 +139,14 @@ class Migration(unittest.TestCase):
             self.assertFalse((self.root/("native-"+lane)/"signer-absent").exists())
         with self.assertRaises((ValueError,OSError)):
             self.invoke()
+    def test_insecure_source_directory(self):
+        p=self.replica/"db-ship"
+        p.chmod(0o755)
+        try:
+            with self.assertRaises(ValueError): self.invoke()
+            self.assertFalse(self.dest.exists())
+        finally:
+            p.chmod(0o700)
     def test_authentication(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.invoke(invalid_sig=True)
