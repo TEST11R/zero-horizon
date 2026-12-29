@@ -30,6 +30,11 @@ cp "$app/crates/arcum-zh-host/Cargo.native.toml" "$stage/crates/arcum-zh-host/Ca
 cp "$repo/integrations/terminal-native/Cargo.toml" "$boundary/Cargo.toml"
 cp -R "$repo/integrations/terminal-native/src" "$boundary/src"
 cp -R "$repo/integrations/terminal-native/tests" "$boundary/tests"
+# zhip.rs tests include the producer contract directly from the repository layout.
+contract=components/mini-horizon/src/owned_exit.rs
+mkdir -p "$out/components/mini-horizon/src"
+cp "$repo/$contract" "$out/$contract"
+cmp "$repo/$contract" "$stage/crates/arcum-zh-host/src/../../../../../components/mini-horizon/src/owned_exit.rs"
 # The lock and exact canonical git revision determine the native dependency.
 # Existing authorized Cargo source caches can be used offline.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$out/target}"
