@@ -251,14 +251,10 @@ fn bound_record(
             .secret_ref_id
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let vault = s.vault.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        // Verify only inside trusted runtime; never pass raw secret to the
-        // app, the catalogue, a caller URL, logs or an invented connector.
-        let mut raw = vault
-            .resolve_secret(ctx.ship_id(), secret)
-            .map_err(status)?;
-        let found = !raw.is_empty();
-        raw.fill(0);
-        if !found {
+        if !vault
+            .check_secret_available(ctx.ship_id(), secret)
+            .map_err(status)?
+        {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
     }

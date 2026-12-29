@@ -116,7 +116,14 @@ fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     outer.finalize().into()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static KEYSTREAM_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn xor_keystream(k_enc: &[u8; 32], nonce: &[u8; 24], input: &[u8]) -> Vec<u8> {
+    #[cfg(test)]
+    KEYSTREAM_CALLS.with(|count| count.set(count.get() + 1));
     let mut out = Vec::with_capacity(input.len());
     let mut counter: u32 = 0;
     for chunk in input.chunks(32) {
@@ -156,14 +163,25 @@ pub fn decrypt_secret(
     ciphertext: &[u8],
     tag: &[u8; 32],
 ) -> Result<Vec<u8>, StoreError> {
+    authenticate_ciphertext(key, aad, nonce, ciphertext, tag)?;
+    let k_enc = key.enc_subkey();
+    Ok(xor_keystream(&k_enc, nonce, ciphertext))
+}
+
+fn authenticate_ciphertext(
+    key: &VaultKey,
+    aad: &[u8],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+    tag: &[u8; 32],
+) -> Result<(), StoreError> {
     let k_mac = key.mac_subkey();
     let aad_len = (aad.len() as u64).to_be_bytes();
     let expected = hmac_sha256(&k_mac, &[b"arcum-vault-tag-v1", &aad_len, aad, nonce, ciphertext]);
     if !same_hash(&expected, tag) {
         return Err(StoreError::Denied);
     }
-    let k_enc = key.enc_subkey();
-    Ok(xor_keystream(&k_enc, nonce, ciphertext))
+    Ok(())
 }
 
 fn secret_aad(ship_id: Uuid, secret_id: Uuid, kind: SecretKind) -> Vec<u8> {
@@ -177,6 +195,36 @@ struct EncryptedSecretEnvelope {
     nonce_hex: String,
     ciphertext_hex: String,
     tag_hex: String,
+}
+
+struct DecodedEnvelope {
+    aad: Vec<u8>,
+    nonce: [u8; 24],
+    ciphertext: Vec<u8>,
+    tag: [u8; 32],
+}
+
+impl DecodedEnvelope {
+    fn decode(env: &EncryptedSecretEnvelope, ship_id: Uuid, secret_id: Uuid) -> Result<Self, StoreError> {
+        let nonce_vec = hex::decode(&env.nonce_hex).map_err(|_| StoreError::Decode)?;
+        let tag_vec = hex::decode(&env.tag_hex).map_err(|_| StoreError::Decode)?;
+        let ciphertext = hex::decode(&env.ciphertext_hex).map_err(|_| StoreError::Decode)?;
+        if nonce_vec.len() != 24 || tag_vec.len() != 32 {
+            return Err(StoreError::Decode);
+        }
+        let mut nonce = [0u8; 24];
+        nonce.copy_from_slice(&nonce_vec);
+        let mut tag = [0u8; 32];
+        tag.copy_from_slice(&tag_vec);
+        let aad = secret_aad(ship_id, secret_id, env.metadata.kind);
+        Ok(Self { aad, nonce, ciphertext, tag })
+    }
+
+    fn available(&self, key: &VaultKey) -> Result<bool, StoreError> {
+        authenticate_ciphertext(key, &self.aad, &self.nonce, &self.ciphertext, &self.tag)?;
+        // V1 preserves length. Authenticate even empty ciphertext before reporting absence.
+        Ok(!self.ciphertext.is_empty())
+    }
 }
 
 #[derive(Clone)]
@@ -630,24 +678,22 @@ impl VaultStore {
         Ok(out)
     }
 
+    fn decoded_secret(&self, ship_id: Uuid, secret_id: Uuid) -> Result<DecodedEnvelope, StoreError> {
+        let env = self.read_envelope(ship_id, secret_id)?.ok_or(StoreError::Missing)?;
+        DecodedEnvelope::decode(&env, ship_id, secret_id)
+    }
+
+    /// Authenticate the current envelope without deriving the encryption subkey.
+    /// False means authenticated but empty. This grants no permission to invoke.
+    pub fn check_secret_available(&self, ship_id: Uuid, secret_id: Uuid) -> Result<bool, StoreError> {
+        self.decoded_secret(ship_id, secret_id)?.available(&self.key)
+    }
+
     /// Internal runtime helper: decrypts a secret inside the server runtime
     /// when invoking a connector (Phase 4). Never expose on HTTP read/list endpoints.
     pub fn resolve_secret(&self, ship_id: Uuid, secret_id: Uuid) -> Result<Vec<u8>, StoreError> {
-        let Some(env) = self.read_envelope(ship_id, secret_id)? else {
-            return Err(StoreError::Missing);
-        };
-        let nonce_vec = hex::decode(&env.nonce_hex).map_err(|_| StoreError::Decode)?;
-        let tag_vec = hex::decode(&env.tag_hex).map_err(|_| StoreError::Decode)?;
-        let ciphertext = hex::decode(&env.ciphertext_hex).map_err(|_| StoreError::Decode)?;
-        if nonce_vec.len() != 24 || tag_vec.len() != 32 {
-            return Err(StoreError::Decode);
-        }
-        let mut nonce = [0u8; 24];
-        nonce.copy_from_slice(&nonce_vec);
-        let mut tag = [0u8; 32];
-        tag.copy_from_slice(&tag_vec);
-        let aad = secret_aad(ship_id, secret_id, env.metadata.kind);
-        decrypt_secret(&self.key, &aad, &nonce, &ciphertext, &tag)
+        let env = self.decoded_secret(ship_id, secret_id)?;
+        decrypt_secret(&self.key, &env.aad, &env.nonce, &env.ciphertext, &env.tag)
     }
 }
 
@@ -656,6 +702,76 @@ mod tests {
     use super::*;
     #[cfg(not(feature = "native-grid"))]
     use crate::mapper::RackRoute;
+
+    #[test]
+    fn availability_authenticates_without_plaintext() {
+        let key = VaultKey::from_bytes([0x42; 32]).unwrap();
+        let ship = Uuid::new_v4();
+        let id = Uuid::new_v4();
+        let aad = secret_aad(ship, id, SecretKind::ApiKey);
+        let fixture = |input: &[u8]| {
+            let (nonce, ciphertext, tag) = encrypt_secret(&key, &aad, input);
+            EncryptedSecretEnvelope {
+                metadata: SecretMetadata {
+                    secret_id: id,
+                    ship_id: ship,
+                    label: "fixture".into(),
+                    kind: SecretKind::ApiKey,
+                    fingerprint: String::new(),
+                    masked_hint: String::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                },
+                nonce_hex: hex::encode(nonce),
+                tag_hex: hex::encode(tag),
+                ciphertext_hex: hex::encode(ciphertext),
+            }
+        };
+        let valid = fixture(b"fixture");
+        let empty = fixture(b"");
+        let calls = || KEYSTREAM_CALLS.with(std::cell::Cell::get);
+        let before = calls();
+        let check = |e: &EncryptedSecretEnvelope, s, i| {
+            DecodedEnvelope::decode(e, s, i)?.available(&key)
+        };
+        assert!(check(&valid, ship, id).unwrap());
+        assert!(!check(&empty, ship, id).unwrap());
+        for (s, i) in [(Uuid::new_v4(), id), (ship, Uuid::new_v4())] {
+            assert!(matches!(check(&valid, s, i), Err(StoreError::Denied)));
+        }
+        let mut wrong_kind = valid.clone();
+        wrong_kind.metadata.kind = SecretKind::Custom;
+        assert!(matches!(check(&wrong_kind, ship, id), Err(StoreError::Denied)));
+        for field in 0..3 {
+            let mut altered = valid.clone();
+            let value = match field {
+                0 => &mut altered.nonce_hex,
+                1 => &mut altered.tag_hex,
+                _ => &mut altered.ciphertext_hex,
+            };
+            let mut bytes = hex::decode(&*value).unwrap();
+            bytes[0] ^= 1;
+            *value = hex::encode(bytes);
+            assert!(matches!(check(&altered, ship, id), Err(StoreError::Denied)));
+        }
+        for malformed in ["00", "zz"] {
+            let mut bad = valid.clone();
+            bad.nonce_hex = malformed.into();
+            assert!(matches!(check(&bad, ship, id), Err(StoreError::Decode)));
+            let mut bad = valid.clone();
+            bad.tag_hex = malformed.into();
+            assert!(matches!(check(&bad, ship, id), Err(StoreError::Decode)));
+        }
+        let mut truncated = valid.clone();
+        truncated.ciphertext_hex.clear();
+        assert!(matches!(check(&truncated, ship, id), Err(StoreError::Denied)));
+        truncated.ciphertext_hex = "zz".into();
+        assert!(matches!(check(&truncated, ship, id), Err(StoreError::Decode)));
+        assert_eq!(calls(), before);
+        let e = DecodedEnvelope::decode(&empty, ship, id).unwrap();
+        assert!(decrypt_secret(&key, &e.aad, &e.nonce, &e.ciphertext, &e.tag).unwrap().is_empty());
+        assert_eq!(calls(), before + 1);
+    }
 
     #[test]
     fn authenticated_encryption_roundtrip_and_tamper_rejection() {
@@ -738,6 +854,18 @@ mod tests {
             fs::read_to_string(dir.join("db-vault/apps/vault/tables/vault-v1.json")).unwrap();
         assert!(!table_raw.contains("plaintext-must-never-leak"));
 
+        let before = KEYSTREAM_CALLS.with(std::cell::Cell::get);
+        assert!(store.check_secret_available(ship_id, meta.secret_id).unwrap());
+        assert!(matches!(
+            store.check_secret_available(ship_id, Uuid::new_v4()),
+            Err(StoreError::Missing)
+        ));
+        assert!(matches!(
+            store.check_secret_available(Uuid::new_v4(), meta.secret_id),
+            Err(StoreError::Denied)
+        ));
+        assert_eq!(KEYSTREAM_CALLS.with(std::cell::Cell::get), before);
+
         // Internal runtime helper decrypts cleanly
         let resolved = store.resolve_secret(ship_id, meta.secret_id).unwrap();
         assert_eq!(resolved, secret);
@@ -750,6 +878,10 @@ mod tests {
             VaultKey::from_bytes([0x11; 32]).unwrap(),
         )
         .unwrap();
+        assert!(matches!(
+            wrong_store.check_secret_available(ship_id, meta.secret_id),
+            Err(StoreError::Denied)
+        ));
         assert!(matches!(wrong_store.resolve_secret(ship_id, meta.secret_id), Err(StoreError::Denied)));
 
         let _ = fs::remove_dir_all(&dir);
