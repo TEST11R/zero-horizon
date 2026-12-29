@@ -339,6 +339,17 @@ def worker_coverage(candidate=CANDIDATE, supplement=WORKER_DIR):
         os.close(fd)
 
 
+def os_coverage():
+    import runpy
+    check = runpy.run_path(str(Path(__file__).resolve().with_name("phase8_os.py")))
+    src = directory(CANDIDATE)
+    try:
+        check["shebangs"](lambda member: read(src, member, 32 << 20))
+    finally:
+        os.close(src)
+    return check["report"]()
+
+
 def preflight(argv):
     import argparse
     p = argparse.ArgumentParser(description="ERA lab diagnostics only. No activation.")
@@ -352,6 +363,7 @@ def preflight(argv):
         ("candidate", lambda: candidate_check(CANDIDATE)),
         ("artifact coverage", artifact_coverage),
         ("worker supplement", worker_coverage),
+        ("retained OS dependencies", os_coverage),
         ("configuration", lambda: config_check(args)),
         ("native SSDB", lambda: native_check(args)),
         ("online rollback files", lambda: f"{rollback_inventory(BACKUP, BACKUP_PIN)} hashes matched"),
