@@ -26,3 +26,23 @@ Ship, Pilot, inventory, enrollment, Vault binding and audit record versions
 and deletion/revocation floors. Verify them after independent engine and host
 restart. Refuse stale snapshots even if the descriptor itself still matches.
 No real recovery is asserted by the malformed-input tests.
+
+## Native pagination qualification
+
+Run `bash check-pagination.sh` in a trusted offline build with the pinned
+dependency available. This compile-only probe checks both Session method
+shapes. Success alone cannot establish correct engine semantics.
+
+At 438372e5575727fbe212f33ef7aef908ac63fab4, filtered select takes a
+limit without a continuation. Projection pages omit the predicate, and
+integer range pages cannot perform the required text equality match.
+An independent count and a later select do not establish a common snapshot.
+
+The engine must apply the original filter and projection within the bound
+table and delegation. Return ordered row IDs, versions and projected values,
+with an exclusive, strictly advancing scan position and unambiguous exhaustion.
+Bind continuation to the same query, authority, state generation and replay
+policy. Reject stale or crossed continuations. Enforce row, byte and work
+limits server-side. A full bounded result must either fit or fail explicitly.
+Never convert a truncated response into a complete result or retry uncertain
+commits. Exercise those invariants on the canonical engine before integration.

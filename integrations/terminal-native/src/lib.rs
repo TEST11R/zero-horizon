@@ -112,7 +112,7 @@ fn descriptor(path: &Path, pin: &StorePin, vault: bool) -> Result<Endpoint> {
     Ok(ep)
 }
 
-pub fn open(root: &Path, pins: &Current) -> Result<Connections> {
+fn validate(root: &Path, pins: &Current) -> Result<Vec<(PathBuf, Endpoint)>> {
     let ids = identity(root, pins.ids, pins.generation)?;
     let bridge = json(&root.join("bridge.json"), pins.bridge)?;
     let admin = json(&root.join("admin.json"), pins.admin)?;
@@ -126,7 +126,7 @@ pub fn open(root: &Path, pins: &Current) -> Result<Connections> {
         return Err(Refusal::Route);
     }
     private(&vault_key, pins.vault_key)?;
-    let mut paths = Vec::<PathBuf>::new();
+    let mut paths = Vec::with_capacity(5);
     let mut seen = std::collections::HashSet::new();
     for (mount, pin, vault) in [
         (&bridge, &pins.ship_store, false),
@@ -143,16 +143,40 @@ pub fn open(root: &Path, pins: &Current) -> Result<Connections> {
         {
             return Err(Refusal::Route);
         }
-        paths.push(path);
+        paths.push((path, ep));
     }
-    let session = |i: usize| Session::open(&paths[i]).map_err(|_| Refusal::Session);
-    Ok(Connections {
+    Ok(paths)
+}
+
+// Compare the full endpoint, including the table, delegations, peer identity,
+// limits and policy epochs. A matching path alone does not bind the session.
+fn same_endpoint(expected: &Endpoint, actual: &Endpoint) -> Result<()> {
+    if expected != actual {
+        return Err(Refusal::Descriptor);
+    }
+    Ok(())
+}
+
+pub fn open(root: &Path, pins: &Current) -> Result<Connections> {
+    let paths = validate(root, pins)?;
+    let session = |i: usize| {
+        let (path, expected) = &paths[i];
+        let opened = Session::open(path).map_err(|_| Refusal::Session)?;
+        same_endpoint(expected, opened.endpoint())?;
+        Ok(opened)
+    };
+    let connections = Connections {
         ship: session(0)?,
         admin: session(1)?,
         commercial: session(2)?,
         vault: session(3)?,
         radio: session(4)?,
-    })
+    };
+    // Refuse mixed generations if any mount changed while opening the set.
+    if validate(root, pins)? != paths {
+        return Err(Refusal::Descriptor);
+    }
+    Ok(connections)
 }
 
 #[cfg(test)]
@@ -234,5 +258,45 @@ mod tests {
             fs::remove_file(d.join("ids.json")).unwrap();
             assert_eq!(identity(d, h, 4), Err(Refusal::File));
         });
+    }
+
+    #[test]
+    fn reject_crossed_or_stale_session() {
+        let expected = Endpoint {
+            socket: "/synthetic/socket".into(),
+            uid: 1000,
+            gid: 1000,
+            key: "/synthetic/key".into(),
+            reception: [1; 16],
+            principal: [2; 16],
+            read_delegation: [3; 16],
+            write_delegation: [4; 16],
+            building: [5; 16],
+            floor: [6; 16],
+            flat: [7; 16],
+            epoch: 8,
+            policy_epoch: 9,
+            table: 10,
+            request_bytes: 1024,
+            output_bytes: 2048,
+            records: 32,
+            profile: Profile::Private,
+            tables: vec![],
+        };
+        assert_eq!(same_endpoint(&expected, &expected), Ok(()));
+        for change in [
+            (|e: &mut Endpoint| e.epoch -= 1) as fn(&mut Endpoint),
+            |e| e.policy_epoch -= 1,
+            |e| e.flat = [8; 16],
+            |e| e.table += 1,
+            |e| e.principal = [9; 16],
+            |e| e.read_delegation = [10; 16],
+            |e| e.output_bytes += 1,
+            |e| e.profile = Profile::Vault,
+        ] {
+            let mut actual = expected.clone();
+            change(&mut actual);
+            assert_eq!(same_endpoint(&expected, &actual), Err(Refusal::Descriptor));
+        }
     }
 }
