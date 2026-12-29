@@ -54,7 +54,11 @@ mod tests {
             |v| *v != 0,
             |v| {
                 seen.push(*v);
-                if *v == 2 { Err("stale") } else { Ok(*v) }
+                if *v == 2 {
+                    Err("stale")
+                } else {
+                    Ok(*v)
+                }
             },
             "scope",
         );
