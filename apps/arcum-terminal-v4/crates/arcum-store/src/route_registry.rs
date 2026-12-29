@@ -173,6 +173,7 @@ mod tests {
         .is_err());
     }
 
+    #[cfg(not(feature = "native-grid"))]
     #[test]
     fn distinct_local_stores_register_together_without_collision() {
         let base = std::env::temp_dir().join(format!("route-reg-local-{}", Uuid::new_v4()));

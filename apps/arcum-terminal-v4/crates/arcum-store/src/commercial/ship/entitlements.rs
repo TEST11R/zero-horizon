@@ -207,7 +207,7 @@ impl ShipCommercial {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-grid")))]
 mod tests {
     use super::*;
     use crate::mapper::{Protection, Purpose, RackIdentity, RackRoute, ScopeKey, Visibility};

@@ -44,6 +44,14 @@ pub enum StoreError {
     Engine(String),
 }
 
+// The canonical build advertises its filtered Match continuation capability.
+// The historical local client retains its separate compatibility profile.
+const TERMINAL_OPTIONS: u64 = INTEGER_RANGE | PROJECTION_PAGE | NATIVE_MATCH_PAGE_OPTION;
+#[cfg(feature = "native-grid")]
+const NATIVE_MATCH_PAGE_OPTION: u64 = libssdb::FILTERED_MATCH_PAGE;
+#[cfg(not(feature = "native-grid"))]
+const NATIVE_MATCH_PAGE_OPTION: u64 = 0;
+
 pub fn terminal_contract() -> Result<libssdb::UpgradePlan, StoreError> {
     libssdb::plan(AppTarget {
         name: "arcum-terminal",
@@ -53,7 +61,7 @@ pub fn terminal_contract() -> Result<libssdb::UpgradePlan, StoreError> {
             maximum: libssdb::CONTRACT_V2,
         },
         required: READ | MUTATE | FILTER | ATOMIC_BATCH,
-        optional: INTEGER_RANGE | PROJECTION_PAGE,
+        optional: TERMINAL_OPTIONS,
     })
     .map_err(|_| StoreError::Contract)
 }
@@ -69,7 +77,7 @@ mod tests {
         assert_eq!(plan.encode_offer().len(), libssdb::OFFER_LEN);
         assert!(libssdb::supports_frozen_v1());
         assert_eq!(plan.offer.maximum, libssdb::CONTRACT_V2);
-        assert_eq!(plan.offer.optional, INTEGER_RANGE | PROJECTION_PAGE);
+        assert_eq!(plan.offer.optional, TERMINAL_OPTIONS);
     }
 }
 

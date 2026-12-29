@@ -654,6 +654,7 @@ impl VaultStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "native-grid"))]
     use crate::mapper::RackRoute;
 
     #[test]
@@ -684,6 +685,7 @@ mod tests {
         assert!(matches!(decrypt_secret(&key, b"vault-aad-v1:ship-b:secret-1:api_key", &nonce, &ciphertext, &tag), Err(StoreError::Denied)));
     }
 
+    #[cfg(not(feature = "native-grid"))]
     #[test]
     fn vault_store_encrypts_at_rest_and_rejects_wrong_key() {
         let dir = std::env::temp_dir().join(format!("arcum-vault-test-{}", Uuid::new_v4()));

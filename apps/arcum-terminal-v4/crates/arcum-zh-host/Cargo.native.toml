@@ -16,7 +16,7 @@ name = "zh-t4-worker"
 path = "src/bin/zh_t4_worker.rs"
 
 [features]
-native-grid = []
+native-grid = ["arcum-store/native-grid", "arcum-control/native-grid"]
 
 [dependencies]
 arcum-control = { path = "../arcum-control" }

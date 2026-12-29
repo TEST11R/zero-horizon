@@ -320,7 +320,7 @@ impl Directory {
         after: Option<u64>,
         limit: u8,
     ) -> Result<RowPage, StoreError> {
-        if limit == 0 {
+        if limit == 0 || limit > PAGE_ROWS {
             return Err(StoreError::Limit);
         }
         let text = if tenant == Uuid::nil() {
@@ -344,7 +344,10 @@ impl Directory {
                 after,
                 limit,
             )
-            .map_err(engine)?;
+            .map_err(|error| match error {
+                libssdb::client::Error::Rejected => StoreError::Conflict,
+                other => engine(other),
+            })?;
         let mut records = Vec::new();
         for row in page.rows {
             if let Some(record) = decode(class, &row.values)? {
@@ -967,7 +970,7 @@ fn engine(error: impl ToString) -> StoreError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-grid")))]
 mod phase7_tests {
     use super::*;
 
@@ -1064,8 +1067,8 @@ mod phase7_tests {
         let mut ids = Vec::new();
         let mut pages = 0;
         loop {
-            let page = directory.list_page(tenant, CLASS_SERVER, after, 100).unwrap();
-            assert!(page.records.len() <= 100);
+            let page = directory.list_page(tenant, CLASS_SERVER, after, PAGE_ROWS).unwrap();
+            assert!(page.records.len() <= usize::from(PAGE_ROWS));
             ids.extend(page.records.iter().map(|r| r.id));
             pages += 1;
             match page.next_after {
@@ -1073,7 +1076,7 @@ mod phase7_tests {
                 None => break,
             }
         }
-        assert_eq!(pages, 4);
+        assert_eq!(pages, 5);
         assert_eq!(ids, all.iter().map(|r| r.id).collect::<Vec<_>>());
 
         let extra = Record::new(
@@ -1087,4 +1090,220 @@ mod phase7_tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+}
+
+#[cfg(all(test, feature = "native-grid"))]
+mod native_paging_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        os::unix::{fs::DirBuilderExt, net::UnixStream},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct Lab {
+        root: PathBuf,
+        child: Option<Child>,
+    }
+
+    impl Drop for Lab {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn cli(bin: &Path, args: &[&str]) {
+        let result = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "native GRID CLI refused: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires pinned canonical GRID CLI and a disposable native Rack"]
+    fn actual_native_filtered_pages_and_tenant_scope() {
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified native GRID"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("arcum-native-pages-{}", Uuid::new_v4()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        let limits = crate::schema::ENROLL_POLICY
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>();
+        let mut enroll = vec!["enroll", dbs, "arcum-terminal", "private"];
+        enroll.extend(limits.iter().map(String::as_str));
+        cli(&bin, &enroll);
+        for table in crate::schema::TABLES {
+            let mut args = vec!["table", dbs, "arcum-terminal", "create", table.name];
+            args.extend(table.columns.iter().copied());
+            cli(&bin, &args);
+        }
+        let connection = db.join("apps/arcum-terminal/connection");
+        let socket = db.join("apps/arcum-terminal/nsoe.sock");
+        lab.child = Some(
+            Command::new(&bin)
+                .args(["serve", dbs])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while UnixStream::connect(&socket).is_err() {
+            assert!(
+                Instant::now() < deadline
+                    && lab.child.as_mut().unwrap().try_wait().unwrap().is_none()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let directory = Directory::open_read_only(&connection).unwrap();
+        let tenant = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        let session = directory.bind(CLASS_SERVER).unwrap();
+        let encoded = (0..321)
+            .map(|i| {
+                let owner = if i < 311 { tenant } else { foreign };
+                encode(&Record::new(
+                    CLASS_SERVER,
+                    Uuid::new_v4(),
+                    Some(owner),
+                    serde_json::json!({"name":format!("server-{i}"),"revoked":false}),
+                ))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let counter = counter_row(CLASS_SERVER, 323).unwrap();
+        let mut counter = refs_of(&counter);
+        pad_refs(&session, &mut counter).unwrap();
+        session
+            .commit(
+                request_id(),
+                &[Change::Insert {
+                    row: 1,
+                    values: &counter,
+                }],
+            )
+            .unwrap();
+        for (batch, chunk) in encoded.chunks(crate::schema::BATCH_LIMIT).enumerate() {
+            let values = chunk
+                .iter()
+                .map(|row| {
+                    let mut refs = refs_of(row);
+                    pad_refs(&session, &mut refs).unwrap();
+                    refs
+                })
+                .collect::<Vec<_>>();
+            let changes = values
+                .iter()
+                .enumerate()
+                .map(|(i, values)| Change::Insert {
+                    row: (batch * crate::schema::BATCH_LIMIT + i + 2) as u64,
+                    values,
+                })
+                .collect::<Vec<_>>();
+            session.commit(request_id(), &changes).unwrap();
+        }
+        // Start the explicit continuation first. A separate abandoned
+        // aggregate query can retain an identical one-shot cursor until its
+        // authority deadline; never implicitly replay or bypass that cursor.
+        assert!(matches!(
+            directory.list_capped(tenant, CLASS_SERVER, 10),
+            Err(StoreError::Limit)
+        ));
+        assert!(matches!(
+            directory.list_page(tenant, CLASS_SERVER, None, PAGE_ROWS + 1),
+            Err(StoreError::Limit)
+        ));
+        let mut after = None;
+        let mut ids = Vec::new();
+        let mut pages = 0;
+        loop {
+            let page = directory
+                .list_page(tenant, CLASS_SERVER, after, PAGE_ROWS)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "native filtered continuation page={} after={after:?}: {error:?}",
+                        pages + 1
+                    )
+                });
+            assert!(page.records.len() <= usize::from(PAGE_ROWS));
+            assert!(page.records.iter().all(|r| r.tenant_id == Some(tenant)));
+            ids.extend(page.records.iter().map(|r| r.id));
+            pages += 1;
+            if let Some(next) = page.next_after {
+                assert!(after.is_none_or(|old| next > old));
+                after = Some(next);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(pages, 6); // six physical scan windows, including a nonmatching tail
+        assert_eq!(ids.len(), 311);
+        assert_eq!(
+            ids.iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            311
+        );
+        assert!(matches!(
+            directory.list_page(tenant, CLASS_SERVER, Some(64), PAGE_ROWS),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            directory.list_page(foreign, CLASS_SERVER, Some(64), PAGE_ROWS),
+            Err(StoreError::Conflict)
+        ));
+        assert_eq!(directory.list(foreign, CLASS_SERVER).unwrap().len(), 10);
+        let extra = Record::new(
+            CLASS_SERVER,
+            Uuid::new_v4(),
+            Some(tenant),
+            serde_json::json!({"name":"extra","revoked":false}),
+        );
+        directory.put(&extra).unwrap();
+        let mut after = None;
+        let mut count = 0;
+        loop {
+            let page = directory
+                .list_page(tenant, CLASS_SERVER, after, PAGE_ROWS)
+                .unwrap();
+            count += page.records.len();
+            if let Some(next) = page.next_after {
+                after = Some(next);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(count, 312);
+        // The aggregate Match contract stays within its original limit.
+        assert!(matches!(
+            directory.list(tenant, CLASS_SERVER),
+            Err(StoreError::Limit)
+        ));
+        assert!(matches!(
+            directory.list_unscoped(CLASS_SERVER),
+            Err(StoreError::Limit)
+        ));
+        println!("TERMINAL_CANONICAL_FILTERED_PAGES_PASS records=321 tenant=311 foreign=10 page_limit=64 physical_pages=6");
+    }
 }

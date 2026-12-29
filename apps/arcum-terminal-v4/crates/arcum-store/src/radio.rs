@@ -837,7 +837,7 @@ impl RadioStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-grid")))]
 mod tests {
     use super::*;
     use crate::commercial::initialize_empty_lab_rack;

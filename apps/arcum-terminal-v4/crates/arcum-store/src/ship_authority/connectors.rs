@@ -860,7 +860,7 @@ impl ShipConnectorStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-grid")))]
 mod tests {
     use super::*;
     use crate::{

@@ -180,6 +180,7 @@ mod poll_tests {
         assert_eq!(status(revoked.unwrap_err()), StatusCode::FORBIDDEN);
     }
 
+    #[cfg(not(feature = "native-grid"))]
     #[test]
     #[ignore = "requires disposable native local durable SSDB"]
     fn native_enrolled_poll_has_verified_unbound_stage_and_revocation_does_not() {

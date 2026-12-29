@@ -7,6 +7,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [features]
+# Selects the canonical dependency contract; legacy local-fixture tests are separate.
+native-grid = []
 # Compiles the process test that drives a real `ssdb` engine. Not part of `cargo test --workspace`.
 live = []
 

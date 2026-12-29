@@ -1586,5 +1586,5 @@ fn fail_linked_transfer(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-grid")))]
 mod tests;
