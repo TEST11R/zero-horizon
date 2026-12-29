@@ -682,6 +682,13 @@ struct NativeRecoveryMount {
 #[cfg(feature = "native-durable")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ColdReadPaceConfig {
+    max_requests_per_window: u16,
+    window_seconds: u16,
+}
+#[cfg(feature = "native-durable")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NativeRecoveryConfig {
     format: String,
     publisher: String,
@@ -689,6 +696,8 @@ struct NativeRecoveryConfig {
     local_public_key: String,
     data: NativeRecoveryMount,
     witness: NativeRecoveryMount,
+    #[serde(default)]
+    cold_read_pace: Option<ColdReadPaceConfig>,
 }
 
 #[cfg(feature = "native-durable")]
@@ -733,7 +742,9 @@ pub fn prepare_recovered_runtime(
     path: &Path,
     expected_digest: &str,
 ) -> Result<zh_platform::runtime_startup::RecoveredRuntime, &'static str> {
-    use crate::native_snapshot::{NativeRuntimeDurable, NativeSnapshot, NativeWitnessStore};
+    use crate::native_snapshot::{
+        ColdReadPace, NativeRuntimeDurable, NativeSnapshot, NativeWitnessStore,
+    };
     let raw = read_expected(path, MAX_CONFIG, expected_digest)?;
     let config: NativeRecoveryConfig =
         serde_json::from_slice(&raw).map_err(|_| "invalid native recovery configuration")?;
@@ -751,6 +762,11 @@ pub fn prepare_recovered_runtime(
     if local_public_key == [0; 32] {
         return Err("invalid recovered local key pin");
     }
+    let pace = config
+        .cold_read_pace
+        .map(|p| ColdReadPace::new(p.max_requests_per_window, p.window_seconds))
+        .transpose()
+        .map_err(|_| "native recovery pacing refused")?;
     let (data, data_pin) = open_recovery_mount(&config.data)?;
     let (witness, witness_pin) = open_recovery_mount(&config.witness)?;
     let native =
@@ -762,11 +778,12 @@ pub fn prepare_recovered_runtime(
         config.enrollment_generation,
     )
     .map_err(|_| "native witness scope refused")?;
-    let store = NativeRuntimeDurable::open_paired(
+    let store = NativeRuntimeDurable::open_paired_with_cold_read_pace(
         native,
         authority,
         config.publisher,
         config.enrollment_generation,
+        pace,
     )
     .map_err(|_| "native recovery witness or snapshot refused")?;
     Ok(zh_platform::runtime_startup::RecoveredRuntime {

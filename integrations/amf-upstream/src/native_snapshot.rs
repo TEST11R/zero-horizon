@@ -214,16 +214,75 @@ fn record_digest(revision: u64, sequence: u64, payload: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Explicit cold-recovery scheduling only. This never alters a GRID
+/// delegation, request limit, or wake policy, and never retries a refusal.
+/// All clones share a monotonic request window, including the startup
+/// store's second authenticated read. A lower actual authority limit
+/// still refuses normally; this pacing is not an authorization.
+#[derive(Clone)]
+pub struct ColdReadPace {
+    inner: std::sync::Arc<std::sync::Mutex<ColdReadWindow>>,
+}
+struct ColdReadWindow {
+    max: usize,
+    window: std::time::Duration,
+    admitted: std::collections::VecDeque<std::time::Instant>,
+}
+impl ColdReadPace {
+    pub fn new(max_requests: u16, window_seconds: u16) -> Result<Self, SnapshotError> {
+        if !(16..=64).contains(&max_requests) || !(61..=120).contains(&window_seconds) {
+            return Err(SnapshotError::Limit);
+        }
+        Ok(Self {
+            inner: std::sync::Arc::new(std::sync::Mutex::new(ColdReadWindow {
+                max: usize::from(max_requests),
+                window: std::time::Duration::from_secs(u64::from(window_seconds)),
+                admitted: std::collections::VecDeque::new(),
+            })),
+        })
+    }
+    fn before_read(&self) -> Result<(), SnapshotError> {
+        let mut w = self.inner.lock().map_err(|_| SnapshotError::Unavailable)?;
+        loop {
+            let now = std::time::Instant::now();
+            while w
+                .admitted
+                .front()
+                .is_some_and(|old| now.duration_since(*old) >= w.window)
+            {
+                w.admitted.pop_front();
+            }
+            if w.admitted.len() < w.max {
+                w.admitted.push_back(now);
+                return Ok(());
+            }
+            let oldest = *w.admitted.front().ok_or(SnapshotError::Malformed)?;
+            let delay = w.window.saturating_sub(now.duration_since(oldest));
+            std::thread::sleep(delay);
+        }
+    }
+}
 struct Requests {
     used: HashSet<[u8; 16]>,
+    cold_read_pace: Option<ColdReadPace>,
 }
 impl Requests {
     fn new() -> Self {
         Self {
             used: HashSet::new(),
+            cold_read_pace: None,
+        }
+    }
+    fn cold(pace: Option<ColdReadPace>) -> Self {
+        Self {
+            used: HashSet::new(),
+            cold_read_pace: pace,
         }
     }
     fn next(&mut self) -> Result<[u8; 16], SnapshotError> {
+        if let Some(pace) = &self.cold_read_pace {
+            pace.before_read()?;
+        }
         let mut id = [0; 16];
         std::fs::File::open("/dev/urandom")
             .and_then(|mut f| f.read_exact(&mut id))
@@ -394,7 +453,14 @@ impl NativeSnapshot {
         &self,
         expected: SnapshotWitness,
     ) -> Result<(DurableRecord, u64), SnapshotError> {
-        let mut req = Requests::new();
+        self.recover_cold_observed(expected, None)
+    }
+    fn recover_cold_observed(
+        &self,
+        expected: SnapshotWitness,
+        pace: Option<ColdReadPace>,
+    ) -> Result<(DurableRecord, u64), SnapshotError> {
+        let mut req = Requests::cold(pace);
         let view = self
             .session
             .projection_snapshot(req.next()?)
@@ -782,6 +848,7 @@ pub struct NativeRuntimeDurable<W: zh_platform::durable::SsdbWitnessPublisher + 
     anchor: Head,
     anchor_record: DurableRecord,
     steps_since_anchor: u8,
+    cold_read_pace: Option<ColdReadPace>,
     poisoned: bool,
 }
 
@@ -806,6 +873,15 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> NativeRuntimeDurable<
         publisher: String,
         enrollment_generation: u64,
     ) -> Result<Self, zh_platform::durable::DurableError> {
+        Self::open_inner(native, authority, publisher, enrollment_generation, None)
+    }
+    fn open_inner(
+        native: NativeSnapshot,
+        authority: W,
+        publisher: String,
+        enrollment_generation: u64,
+        cold_read_pace: Option<ColdReadPace>,
+    ) -> Result<Self, zh_platform::durable::DurableError> {
         use zh_platform::durable::DurableError as D;
         if publisher.is_empty() || enrollment_generation == 0 {
             return Err(D::WitnessRejected);
@@ -815,15 +891,16 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> NativeRuntimeDurable<
             return Err(D::WitnessRejected);
         }
         let (version, head) = native
-            .head(&mut Requests::new())
+            .head(&mut Requests::cold(cold_read_pace.clone()))
             .map_err(durable_error)?
             .ok_or(D::Missing)?;
         let current = head.witness(version);
         if independent.sequence != current.sequence || independent.digest != current.record_digest {
             return Err(D::RolledBack);
         }
-        let (cached, placement_generation) =
-            native.recover_observed(current).map_err(durable_error)?;
+        let (cached, placement_generation) = native
+            .recover_cold_observed(current, cold_read_pace.clone())
+            .map_err(durable_error)?;
         if authority.read_witness()?.as_ref() != Some(&independent) {
             return Err(D::WitnessRejected);
         }
@@ -839,6 +916,7 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> NativeRuntimeDurable<
             anchor: head,
             anchor_record,
             steps_since_anchor: 0,
+            cold_read_pace,
             poisoned: false,
         })
     }
@@ -940,7 +1018,7 @@ impl<W: zh_platform::durable::SsdbWitnessPublisher + Send> zh_platform::durable:
         self.verify_witness()?;
         let (record, generation) = self
             .native
-            .recover_observed(self.current)
+            .recover_cold_observed(self.current, self.cold_read_pace.clone())
             .map_err(durable_error)?;
         if generation != self.placement_generation || record != self.cached {
             return Err(D::RolledBack);
@@ -1471,6 +1549,15 @@ impl NativeRuntimeDurable<NativeWitnessStore> {
         publisher: String,
         generation: u64,
     ) -> Result<Self, zh_platform::durable::DurableError> {
+        Self::open_paired_with_cold_read_pace(native, authority, publisher, generation, None)
+    }
+    pub fn open_paired_with_cold_read_pace(
+        native: NativeSnapshot,
+        authority: NativeWitnessStore,
+        publisher: String,
+        generation: u64,
+        pace: Option<ColdReadPace>,
+    ) -> Result<Self, zh_platform::durable::DurableError> {
         use zh_platform::durable::DurableError as D;
         let data = native.session.endpoint();
         let witness = authority.cell.session.endpoint();
@@ -1482,7 +1569,7 @@ impl NativeRuntimeDurable<NativeWitnessStore> {
         {
             return Err(D::WitnessRejected);
         }
-        Self::open(native, authority, publisher, generation)
+        Self::open_inner(native, authority, publisher, generation, pace)
     }
 }
 
@@ -2515,5 +2602,50 @@ mod tests {
         println!(
             "NATIVE-HIGH-REVISION-IMPORT-PASS preserved logical revision, exact prefix reconciled after SIGKILL, no premature head"
         );
+        // The same authenticated source is read through the actual runtime
+        // store, not a simulated page reader. Shared pacing spans open/get.
+        let pace = ColdReadPace::new(16, 61).unwrap();
+        let started = std::time::Instant::now();
+        let mut store = NativeRuntimeDurable::open_paired_with_cold_read_pace(
+            native,
+            authority,
+            "synthetic-migration".into(),
+            1,
+            Some(pace),
+        )
+        .unwrap();
+        assert!(store.get(KEY).unwrap().is_some_and(|r| r == record));
+        assert!(store.get(KEY).unwrap().is_some_and(|r| r == record));
+        assert!(started.elapsed() >= std::time::Duration::from_secs(60));
+        println!(
+            "NATIVE-COLD-READ-PACE-PASS full actual runtime reads across natural authority window, unchanged quota"
+        );
+        let mut next = record.payload.clone();
+        next.extend_from_slice(b"verified post-import write");
+        let saved = store.put(KEY, 18_943, &next).unwrap();
+        assert_eq!(saved.sequence, 18_943);
+        let pin = store.current;
+        drop(store);
+        let reopened = NativeSnapshot::new(bind(), &ep).unwrap();
+        assert!(reopened.recover(pin).is_ok_and(|r| r == saved));
+        let witness =
+            NativeWitnessStore::new(witness_bind(), &witness_ep, "synthetic-migration".into(), 1)
+                .unwrap();
+        use zh_platform::durable::SsdbWitnessPublisher;
+        assert_eq!(
+            witness.read_witness().unwrap().unwrap().digest,
+            saved.digest
+        );
+        println!(
+            "NATIVE-MIGRATED-WRITE-PASS post-import delta and separate current witness verified"
+        );
+    }
+    #[test]
+    fn cold_read_pace_bounds_are_explicit() {
+        assert!(ColdReadPace::new(15, 61).is_err());
+        assert!(ColdReadPace::new(65, 61).is_err());
+        assert!(ColdReadPace::new(16, 60).is_err());
+        assert!(ColdReadPace::new(16, 121).is_err());
+        assert!(ColdReadPace::new(16, 61).is_ok());
     }
 }
