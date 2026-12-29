@@ -2177,6 +2177,187 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pinned canonical GRID and disposable disjoint rotation Racks"]
+    fn actual_segmented_runtime_explicit_disjoint_rotation() {
+        use super::segmented::{Progress, SegmentedImport, journal::SegmentedRuntimeDurable};
+        use zh_platform::durable::PublisherBoundWitness;
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let root =
+            std::env::temp_dir().join(format!("zhs-segmented-rotation-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+            ("journal", "snapshot"),
+            ("nextmanifest", "snapshot"),
+            ("nextsegment", "snapshot"),
+            ("nextjournal", "snapshot"),
+        ] {
+            cli(
+                &bin,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &bin,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let bind = |app: &str, table: &str| {
+            Session::open(db.join("apps").join(app).join("connection"))
+                .unwrap()
+                .bind(table)
+                .unwrap()
+        };
+        let wep = bind("witness", "current").endpoint().clone();
+        let ep = |app: &str| bind(app, "snapshot").endpoint().clone();
+        let pep = ep("manifest");
+        let sep = ep("segment");
+        let jep = ep("journal");
+        let np = ep("nextmanifest");
+        let ns = ep("nextsegment");
+        let nj = ep("nextjournal");
+        start(&mut lab, &bin, &db, &wep.socket);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for e in [&pep, &sep, &jep, &np, &ns, &nj] {
+            while UnixStream::connect(&e.socket).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let witness = || {
+            NativeWitnessStore::new(
+                bind("witness", "current"),
+                &wep,
+                "lab.segmented.rotation".into(),
+                7,
+            )
+            .unwrap()
+        };
+        let rack = |app: &str, e: &Endpoint| NativeSnapshot::new(bind(app, "snapshot"), e).unwrap();
+        let payload = (0..CHUNK + 33).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let original = DurableRecord {
+            key: KEY.into(),
+            revision: 18942,
+            sequence: 19001,
+            digest: record_digest(18942, 19001, &payload),
+            payload,
+        };
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.rotation".into(),
+            generation: 7,
+            sequence: original.sequence,
+            digest: original.digest,
+        };
+        let mut authority = witness();
+        authority.initialize(&expected).unwrap();
+        let publication = rack("manifest", &pep);
+        let racks = vec![rack("segment", &sep)];
+        let journal = rack("journal", &jep);
+        let mut import = SegmentedImport::begin(
+            &authority,
+            &publication,
+            &racks,
+            &original,
+            expected.clone(),
+        )
+        .unwrap();
+        for _ in 0..8 {
+            if import.advance().unwrap() == Progress::Ready {
+                break;
+            }
+        }
+        let base_pin = import.finish().unwrap();
+        let mut runtime = SegmentedRuntimeDurable::open(
+            authority,
+            publication,
+            racks,
+            journal,
+            expected.clone(),
+            base_pin,
+            None,
+        )
+        .unwrap();
+        let mut change = original.payload.clone();
+        change.extend_from_slice(b"rotation anchor");
+        let rotated = runtime.put(KEY, 18943, &change).unwrap();
+        let next_expected = PublisherBoundWitness {
+            publisher: expected.publisher.clone(),
+            generation: 7,
+            sequence: rotated.sequence,
+            digest: rotated.digest,
+        };
+        let publication = rack("nextmanifest", &np);
+        let racks = vec![rack("nextsegment", &ns)];
+        let journal = rack("nextjournal", &nj);
+        let crossed = rack("journal", &jep);
+        assert!(
+            runtime
+                .prepare_rotation(&publication, &racks, &crossed)
+                .is_err()
+        );
+        assert_eq!(runtime.get(KEY).unwrap().unwrap(), rotated);
+        // The original witness stays current during explicit rotation.
+        std::thread::sleep(Duration::from_secs(61));
+        let mut rotation = runtime
+            .prepare_rotation(&publication, &racks, &journal)
+            .unwrap();
+        for _ in 0..8 {
+            if rotation.advance().unwrap() == Progress::Ready {
+                break;
+            }
+        }
+        let pin = rotation.finish().unwrap();
+        assert!(runtime.get(KEY).is_err());
+        drop(runtime);
+        let mut rotated_runtime = SegmentedRuntimeDurable::open(
+            witness(),
+            publication,
+            racks,
+            journal,
+            next_expected,
+            pin,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rotated_runtime.get(KEY).unwrap().unwrap(), rotated);
+        change.extend_from_slice(b"new journal");
+        let final_record = rotated_runtime.put(KEY, 18944, &change).unwrap();
+        assert_eq!(final_record.sequence, rotated.sequence + 1);
+        assert_eq!(rotated_runtime.get(KEY).unwrap().unwrap(), final_record);
+        // Preserve the old Rack data; its former witness can no longer serve.
+        assert!(
+            rack("manifest", &pep)
+                .read(1, &mut Requests::new())
+                .unwrap()
+                .is_some()
+        );
+        println!(
+            "SEGMENTED_RUNTIME_ROTATION_PASS exact current checkpoint, disjoint pinned target, closed old instance and new journal write"
+        );
+    }
+
+    #[test]
     #[ignore = "requires an exact qualified canonical GRID CLI; disposable synthetic lab only"]
     fn native_snapshot_sigkill_and_stale_or_corrupt_refusal() {
         let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));

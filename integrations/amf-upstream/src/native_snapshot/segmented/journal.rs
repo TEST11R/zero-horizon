@@ -326,6 +326,57 @@ impl SegmentedRuntimeDurable {
         opened.verify()?;
         Ok(opened)
     }
+    /// Explicit offline re-anchoring to independently pre-enrolled disjoint
+    /// target Racks. Old storage is retained. This closes this runtime instance
+    /// before staging; no process or live service is stopped automatically.
+    pub fn prepare_rotation<'a>(
+        &'a mut self,
+        publication: &'a NativeSnapshot,
+        racks: &'a [NativeSnapshot],
+        new_journal: &NativeSnapshot,
+    ) -> Result<super::SegmentedImport<'a>, DurableError> {
+        self.verify()?;
+        let (w, p, rs) =
+            super::scopes(&self.authority, publication, racks).map_err(durable_error)?;
+        let j = Scope::from_endpoint(new_journal.session.endpoint()).map_err(durable_error)?;
+        let current_scopes = std::iter::once(&self.base.manifest.publication)
+            .chain(self.base.manifest.segments.iter().map(|s| &s.scope))
+            .chain(std::iter::once(&self.journal_scope))
+            .collect::<Vec<_>>();
+        for proposed in std::iter::once(&p)
+            .chain(rs.iter())
+            .chain(std::iter::once(&j))
+        {
+            if proposed.building != w.building
+                || proposed.flat == w.flat
+                || proposed.principal == w.principal
+                || current_scopes
+                    .iter()
+                    .any(|old| old.flat == proposed.flat || old.principal == proposed.principal)
+            {
+                return Err(DurableError::WitnessRejected);
+            }
+        }
+        if std::iter::once(&p)
+            .chain(rs.iter())
+            .any(|s| s.flat == j.flat || s.principal == j.principal)
+        {
+            return Err(DurableError::WitnessRejected);
+        }
+        super::empty(new_journal, &mut Requests::new()).map_err(durable_error)?;
+        let expected = expected_for(&self.base_expected, &self.cached);
+        let import = super::SegmentedImport::begin(
+            &self.authority,
+            publication,
+            racks,
+            &self.cached,
+            expected,
+        )
+        .map_err(durable_error)?;
+        self.poisoned = true;
+        Ok(import)
+    }
+
     fn verify_base(&self) -> Result<(), SnapshotError> {
         verify_generations(&self.base.manifest, &self.racks, &mut Requests::new())?;
         self.publication
