@@ -350,11 +350,21 @@ impl NativeSnapshot {
         row: u64,
         req: &mut Requests,
     ) -> Result<Option<(u64, String, Vec<u8>)>, SnapshotError> {
+        self.read_with_client_failure(row, req, &mut None)
+    }
+    fn read_with_client_failure(
+        &self,
+        row: u64,
+        req: &mut Requests,
+        failure: &mut Option<&'static str>,
+    ) -> Result<Option<(u64, String, Vec<u8>)>, SnapshotError> {
         match self
             .session
             .read(req.next()?, row, &[0, 1])
-            .map_err(|_| SnapshotError::Unavailable)?
-        {
+            .map_err(|error| {
+                *failure = Some(client_failure_category(error));
+                SnapshotError::Unavailable
+            })? {
             Outcome::Missing => Ok(None),
             Outcome::Data { version, bytes } => {
                 let values = decode_scalars(&bytes).map_err(|_| SnapshotError::Malformed)?;
@@ -879,6 +889,24 @@ pub struct NativeRuntimeDurable<W: zh_platform::durable::SsdbWitnessPublisher + 
     steps_since_anchor: u8,
     cold_read_pace: Option<ColdReadPace>,
     poisoned: bool,
+}
+
+fn client_failure_category(error: libssdb::client::Error) -> &'static str {
+    use libssdb::client::Error;
+    match error {
+        Error::Connect(e) | Error::Exchange(e) => match e.kind() {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => "transport_timeout",
+            _ => "transport_failure",
+        },
+        Error::Busy => "listener_busy",
+        Error::Rejected => "authority_or_budget_refusal",
+        Error::Protocol => "protocol",
+        Error::Peer => "peer",
+        Error::Profile => "profile",
+        Error::Request => "request",
+        Error::Clock => "clock",
+        Error::Config => "configuration",
+    }
 }
 
 fn durable_error(error: SnapshotError) -> zh_platform::durable::DurableError {
@@ -1467,8 +1495,22 @@ impl NativeWitnessStore {
         Option<(u64, zh_platform::durable::PublisherBoundWitness)>,
         zh_platform::durable::DurableError,
     > {
+        self.observe_with_client_failure(req, &mut None)
+    }
+    fn observe_with_client_failure(
+        &self,
+        req: &mut Requests,
+        failure: &mut Option<&'static str>,
+    ) -> Result<
+        Option<(u64, zh_platform::durable::PublisherBoundWitness)>,
+        zh_platform::durable::DurableError,
+    > {
         use zh_platform::durable::{DurableError as D, PublisherBoundWitness};
-        let Some((version, key, b)) = self.cell.read(1, req).map_err(durable_error)? else {
+        let Some((version, key, b)) = self
+            .cell
+            .read_with_client_failure(1, req, failure)
+            .map_err(durable_error)?
+        else {
             return Ok(None);
         };
         let prefix = 10 + self.publisher.len();
@@ -1984,6 +2026,7 @@ mod tests {
         assert_eq!(diagnostic.error, first);
         assert_eq!(diagnostic.segment_index, 0);
         assert_eq!(diagnostic.operation, "witness_before_step");
+        assert_eq!(diagnostic.client_failure, Some("transport_failure"));
         assert_eq!(import.advance(), Err(SnapshotError::WriteUnknown));
         assert_eq!(import.failure_context(), Some(diagnostic));
         drop(import);

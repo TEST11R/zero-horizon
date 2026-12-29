@@ -177,6 +177,24 @@ fn current(
     }
     Ok(())
 }
+fn current_with_context(
+    authority: &NativeWitnessStore,
+    expected: &PublisherBoundWitness,
+    context: &mut FailureContext,
+) -> Result<(), SnapshotError> {
+    let mut client_failure = None;
+    let observed = authority
+        .observe_with_client_failure(&mut Requests::new(), &mut client_failure)
+        .map_err(|_| {
+            context.client_failure = client_failure.or(Some("witness_invalid_or_unavailable"));
+            SnapshotError::Scope
+        })?;
+    if observed.as_ref().map(|(_, value)| value) != Some(expected) {
+        context.client_failure = Some("witness_missing_or_mismatched");
+        return Err(SnapshotError::Scope);
+    }
+    Ok(())
+}
 impl Manifest {
     fn validate(
         &self,
@@ -311,23 +329,7 @@ impl FailureContext {
     }
 
     fn client(&mut self, error: libssdb::client::Error, reported: SnapshotError) -> SnapshotError {
-        use libssdb::client::Error;
-        self.client_failure = Some(match error {
-            Error::Connect(e) | Error::Exchange(e) => match e.kind() {
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-                    "transport_timeout"
-                }
-                _ => "transport_failure",
-            },
-            Error::Busy => "listener_busy",
-            Error::Rejected => "authority_or_budget_refusal",
-            Error::Protocol => "protocol",
-            Error::Peer => "peer",
-            Error::Profile => "profile",
-            Error::Request => "request",
-            Error::Clock => "clock",
-            Error::Config => "configuration",
-        });
+        self.client_failure = Some(super::client_failure_category(error));
         reported
     }
 }
@@ -452,7 +454,7 @@ impl<'a> SegmentedImport<'a> {
             return Ok(Progress::Ready);
         }
         context.operation("witness_before_step");
-        current(self.authority, &self.expected)?;
+        current_with_context(self.authority, &self.expected, context)?;
         let rack = &self.racks[self.index];
         let seg = &self.manifest.segments[self.index];
         let count = seg.length.div_ceil(CHUNK);
@@ -509,7 +511,7 @@ impl<'a> SegmentedImport<'a> {
             view.verify_current(req.next()?)
                 .map_err(|e| context.client(e, SnapshotError::Stale))?;
             context.operation("witness_after_observe");
-            current(self.authority, &self.expected)?;
+            current_with_context(self.authority, &self.expected, context)?;
             if page.next_after.is_none() {
                 if self.chunk == count {
                     return Ok(self.done_segment(view.generation()));
@@ -525,7 +527,8 @@ impl<'a> SegmentedImport<'a> {
         for chunk in start..end {
             context.next_chunk = chunk;
             context.operation("witness_before_chunk");
-            current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
+            current_with_context(self.authority, &self.expected, context)
+                .map_err(|_| SnapshotError::WriteUnknown)?;
             let a = seg.offset + chunk * CHUNK;
             let b = (a + CHUNK).min(seg.offset + seg.length);
             let k = key(self.manifest.revision, self.index, chunk);
@@ -611,7 +614,8 @@ impl<'a> SegmentedImport<'a> {
         now.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
             .map_err(|e| context.client(e, SnapshotError::WriteUnknown))?;
         context.operation("witness_after_write");
-        current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
+        current_with_context(self.authority, &self.expected, context)
+            .map_err(|_| SnapshotError::WriteUnknown)?;
         self.chunk = end;
         self.generation = Some(generation);
         if end == count {
