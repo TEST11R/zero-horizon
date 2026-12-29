@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Unprivileged CPU-native canonical GRID staging, not installation or a release signature.
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def git(source, *args):
+    return subprocess.check_output(["git", "-C", str(source), *args], text=True).strip()
+
+
+
+GRID_REVISION = "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+
+def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, evidence, evidence_pin):
+    """CPU-only canonical GRID staging. No local store, signing or activation."""
+    assert isinstance(ssdb_pin, str) and len(ssdb_pin) == 64
+    assert all(c in "0123456789abcdef" for c in ssdb_pin)
+    assert ssdb is not None and ssdb.is_absolute() and ssdb.resolve(strict=True) == ssdb
+    assert ssdb.is_file() and not ssdb.is_symlink() and sha(ssdb) == ssdb_pin
+    assert isinstance(evidence_pin,str) and len(evidence_pin)==64 and all(c in "0123456789abcdef" for c in evidence_pin)
+    assert evidence is not None and evidence.is_absolute() and evidence.resolve(strict=True)==evidence
+    assert evidence.is_file() and not evidence.is_symlink() and evidence.stat().st_size<=65536
+    proof_bytes=evidence.read_bytes()
+    assert hashlib.sha256(proof_bytes).hexdigest()==evidence_pin and len(proof_bytes)<=65536
+    engine_proof=json.loads(proof_bytes)
+    assert isinstance(engine_proof,dict) and engine_proof.get("format")=="ssdb-native-build-v1"
+    assert engine_proof.get("source_revision")==GRID_REVISION
+    assert engine_proof.get("source_tree")=="5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    assert engine_proof.get("binary_sha256")==ssdb_pin
+    assert engine_proof.get("strict_clippy") is True and engine_proof.get("release_verified") is True
+    assert isinstance(engine_proof.get("tests_passed"),int) and engine_proof["tests_passed"]>=148
+    variants = [
+        ("integrations/amf-upstream/Cargo.toml", "zero-horizon-amf-upstream",
+         ["external-auth", "native-durable"], ("mini-horizon-runtime-amf",), True),
+        ("components/mini-horizon/Cargo.toml", "mini-horizon-v2", [],
+         ("mini-horizon-local-pair", "zh-module-worker", "mini-horizon-host",
+          "mini-horizon-app-install", "mini-horizon-mcp"), False),
+    ]
+    built = {}
+    for relative, package, features, names, no_default in variants:
+        manifest = source / relative
+        lockfile = manifest.with_name("Cargo.lock")
+        assert manifest.is_file() and lockfile.is_file()
+        cmd = ["cargo", "build", "--locked", "--offline", "--release",
+               "--manifest-path", str(manifest), "--target-dir", str(target),
+               "--package", package, "--message-format=json"]
+        if no_default:
+            cmd.append("--no-default-features")
+        if features:
+            cmd += ["--features", ",".join(features)]
+        for name in names:
+            cmd += ["--bin", name]
+        result = subprocess.run(cmd, cwd=source, capture_output=True, text=True, timeout=240)
+        if result.returncode:
+            raise RuntimeError("selected native platform build failed: " + result.stderr[-2000:])
+        found = {}
+        for line in result.stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            name = event.get("target", {}).get("name")
+            if event.get("reason") != "compiler-artifact" or not event.get("executable") or name not in names:
+                continue
+            assert name not in found and package in event["package_id"]
+            artifact = Path(event["executable"]).resolve(strict=True)
+            assert artifact.is_relative_to(target) and artifact.name == name
+            found[name] = artifact, {
+                "package_id": event["package_id"], "manifest": relative,
+                "manifest_sha256": sha(manifest), "lock_sha256": sha(lockfile),
+                "features": features, "sha256": sha(artifact),
+            }
+        assert set(found) == set(names)
+        assert not set(built).intersection(found)
+        built.update(found)
+    # Use the actual native-only locked Terminal recipe, separate from its
+    # public local-development workspace. This never starts a listener.
+    import tempfile
+    app = source / "apps/arcum-terminal-v4"
+    native_lock = app / "Cargo.native.lock"
+    native_manifest = app / "Cargo.native.toml"
+    native_host_manifest = app / "crates/arcum-zh-host/Cargo.native.toml"
+    assert all(x.is_file() for x in (native_lock,native_manifest,native_host_manifest))
+    with tempfile.TemporaryDirectory(prefix=".zh-native-terminal-", dir=target.parent) as work:
+        env = {**os.environ, "ARCUM_NATIVE_OFFLINE":"1", "CARGO_TARGET_DIR":str(target)}
+        result = subprocess.run(["sh",str(app/"scripts/build-native-grid.sh"),str(Path(work)/"build")],
+                                cwd=source,env=env,capture_output=True,text=True,timeout=240)
+        if result.returncode:
+            raise RuntimeError("selected native Terminal build failed: " + result.stderr[-2000:])
+        for name in ("arcum-zh-host","zh-t4-worker"):
+            artifact=(target/"release"/name).resolve(strict=True)
+            assert artifact.is_relative_to(target) and artifact.name==name
+            built[name]=artifact,{"package_id":"arcum-zh-host native-grid",
+                "manifest":"apps/arcum-terminal-v4/Cargo.native.toml",
+                "manifest_sha256":sha(native_manifest),"host_manifest_sha256":sha(native_host_manifest),
+                "lock_sha256":sha(native_lock),"features":["native-grid"],"sha256":sha(artifact)}
+    assert sha(ssdb)==ssdb_pin
+    assert sha(evidence)==evidence_pin
+    built["ssdb"]=ssdb,{"source_revision":GRID_REVISION,"source_tree":engine_proof["source_tree"],"build_evidence_sha256":evidence_pin,"sha256":ssdb_pin}
+    assert git(source,"rev-parse","HEAD")==commit
+    assert git(source,"rev-parse","HEAD^{tree}")==tree
+    assert not git(source,"status","--porcelain")
+    # All selected builds and pins are complete before creating the stage.
+    stage.mkdir(mode=0o700)
+    bin_dir=stage/"bin";bin_dir.mkdir(mode=0o700)
+    for name,(artifact,record) in built.items():
+        dest=bin_dir/name;shutil.copyfile(artifact,dest);dest.chmod(0o755)
+        assert sha(dest)==record["sha256"]
+    scripts={}
+    for name,relative in [
+        ("zero-horizon-terminal-v4","scripts/zero-horizon-terminal-v4"),
+        ("zero-horizon-tls-proxy","scripts/zero-horizon-tls-proxy"),
+        ("zero-horizon-panel","scripts/zero-horizon-panel"),
+        ("verify-phase8-lab.py","scripts/lab/verify-phase8-lab.py")]:
+        body=subprocess.check_output(["git","-C",str(source),"show","HEAD:"+relative])
+        dest=bin_dir/name;dest.write_bytes(body);dest.chmod(0o755);scripts[name]=sha(dest)
+    receipt={"label":"AI work, NOT RELEASE, not independently reviewed by a human specialist",
+        "mode":"platform-owned-native-grid","commit":commit,"tree":tree,
+        "canonical_grid_revision":GRID_REVISION,
+        "artifacts":{name:record for name,(_,record) in built.items()},
+        "launcher_sha256":scripts,"release_signed":False,"activation_authorized":False,
+        "anp_production_ready":False}
+    with (stage/"build-receipt.json").open("x") as out:
+        json.dump(receipt,out,indent=2,sort_keys=True);out.write("\n")
+    print(json.dumps(receipt,sort_keys=True))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, type=Path)
+    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid",))
+    parser.add_argument("--target", required=True, type=Path)
+    parser.add_argument("--stage", required=True, type=Path)
+    parser.add_argument("--native-ssdb", required=True, type=Path)
+    parser.add_argument("--native-ssdb-sha256", required=True)
+    parser.add_argument("--native-ssdb-evidence", required=True, type=Path)
+    parser.add_argument("--native-ssdb-evidence-sha256", required=True)
+    args = parser.parse_args()
+    assert os.geteuid() != 0, "do not run build/staging as root"
+    source = args.source.resolve(strict=True)
+    target = args.target.resolve()
+    stage = args.stage.absolute()
+    assert not stage.exists() and not stage.is_symlink()
+    assert stage.parent.resolve(strict=True) == stage.parent
+    assert not git(source, "status", "--porcelain"), "source checkout must be clean"
+    commit = git(source, "rev-parse", "HEAD")
+    tree = git(source, "rev-parse", "HEAD^{tree}")
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / ".zh-terminal-host-mode"
+    try:
+        with marker.open("x") as out:
+            out.write(args.mode + "\n")
+    except FileExistsError:
+        assert marker.read_text().strip() == args.mode, "refuse cross-variant target reuse"
+    stage_platform_native(source,target,stage,commit,tree,args.native_ssdb,args.native_ssdb_sha256,args.native_ssdb_evidence,args.native_ssdb_evidence_sha256)
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("optimized Python is unsupported for checked staging")
+    os.umask(0o077)
+    main()
