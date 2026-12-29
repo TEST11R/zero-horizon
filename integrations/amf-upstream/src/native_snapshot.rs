@@ -16,6 +16,33 @@ const CHUNK: usize = 8192;
 const MAX_CHUNKS: usize = MAX_PAYLOAD_BYTES.div_ceil(CHUNK);
 const HEAD_LEN: usize = 8 + 8 + 8 + 8 + 32;
 
+// Canonical GRID 2e42809 storage codec caps each Rack snapshot at 8 MiB,
+// including record and receipt metadata. A raw payload at or above that
+// bound cannot fit even in an empty Rack. Never begin a doomed partial
+// single-Rack import or raise the canonical cap to accommodate it.
+const SINGLE_RACK_RAW_LIMIT: usize = 8 * 1024 * 1024;
+
+pub fn ensure_initial_import_capacity(payload_len: usize) -> Result<(), SnapshotError> {
+    if payload_len >= SINGLE_RACK_RAW_LIMIT {
+        return Err(SnapshotError::Limit);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn initial_import_refuses_impossible_single_rack_payload_before_writes() {
+    assert!(ensure_initial_import_capacity(SINGLE_RACK_RAW_LIMIT - 1).is_ok());
+    assert_eq!(
+        ensure_initial_import_capacity(SINGLE_RACK_RAW_LIMIT),
+        Err(SnapshotError::Limit)
+    );
+    assert_eq!(
+        ensure_initial_import_capacity(20_635_145),
+        Err(SnapshotError::Limit)
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapshotError {
     Scope,
@@ -1085,6 +1112,7 @@ impl NativeSnapshot {
         {
             return Err(SnapshotError::Scope);
         }
+        ensure_initial_import_capacity(record.payload.len())?;
         let mut head = Head::from_record(record)?;
         head.migrated_base = true;
         if expected.publisher.is_empty()
