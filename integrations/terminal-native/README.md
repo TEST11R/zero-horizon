@@ -34,7 +34,7 @@ Run `bash check-pagination.sh` in a trusted offline build with the pinned
 dependency available. This compile-only probe checks both Session method
 shapes. Success alone cannot establish correct engine semantics.
 
-Pinned canonical GRID revision: `14ef3273e997a7dce9cd962081d3b00a1b4000d1` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
+Pinned canonical GRID revision: `e7c21aa5dca566471b6ec91f299e61f5851ae51e` (work/filtered-text-continuation-20261229, based on CP407). Its native negotiation adds exact server-filtered text equality pages without changing legacy Record operations. No parallel store is introduced.
 
 ERA ARM64 offline Rust 1.89: 147 canonical regression tests passed (initial parallel graph-walk assertion passed alone and in the full serial intake suite), strict workspace Clippy, format, public docs and optimized release passed. Final real Unix-engine focused test passed. This integration crate was validated against the exact recovered canonical source via a disposable local path dependency: five boundary tests, strict Clippy and the two-method pagination compile probe passed. Git dependency resolution and whole Terminal host integration are not yet qualified; no live changes.
 
@@ -46,3 +46,5 @@ policy. Reject stale or crossed continuations. Enforce row, byte and work
 limits server-side. A full bounded result must either fit or fail explicitly.
 Never convert a truncated response into a complete result or retry uncertain
 commits. Exercise those invariants on the canonical engine before integration.
+
+The follow-up canonical revision preserves the original eight-byte response framing allowance in aggregate matches; its real Unix boundary regression and strict workspace Clippy passed.
