@@ -2,6 +2,8 @@
 //! AI work, NOT RELEASE, not independently reviewed by a human specialist.
 //! No provisioning, new database, new authority, automatic retry or serving.
 pub mod journal;
+#[cfg(feature = "external-auth")]
+pub mod owner_config;
 
 use super::{
     CHUNK, Head, KEY, MAX_PAYLOAD_BYTES, NativeSnapshot, NativeWitnessStore, Requests,

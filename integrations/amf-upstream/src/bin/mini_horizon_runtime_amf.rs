@@ -2,6 +2,13 @@
 //! canonical external Auth and AMF backend. No additional service listener.
 use std::{path::PathBuf, process::ExitCode};
 
+fn recovery_selector(a: &str) -> bool {
+    a == "--trusted-native-recovery-config"
+        || a.starts_with("--trusted-native-recovery-config=")
+        || a == "--trusted-segmented-recovery-config"
+        || a.starts_with("--trusted-segmented-recovery-config=")
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let first = args.next();
@@ -113,48 +120,73 @@ fn main() -> ExitCode {
         };
     }
     #[cfg(feature = "native-durable")]
-    let (recovery_path, recovery_digest) = {
-        if args.first().map(String::as_str) != Some("--trusted-native-recovery-config")
-            || args.len() < 3
+    let (segmented_recovery, recovery_path, recovery_digest) = {
+        let selected = args.first().map(String::as_str);
+        if !matches!(
+            selected,
+            Some("--trusted-native-recovery-config" | "--trusted-segmented-recovery-config")
+        ) || args.len() < 3
         {
             eprintln!(
-                "native-durable build requires trusted recovery config and independent digest"
+                "native-durable build requires an explicit trusted recovery mode, config and independent digest"
             );
             return ExitCode::from(2);
         }
+        let segmented = selected == Some("--trusted-segmented-recovery-config");
         let config_path = PathBuf::from(&args[1]);
         let digest = args[2].clone();
         drop(args.drain(..3));
-        (config_path, digest)
+        if args.iter().any(|a| recovery_selector(a)) {
+            eprintln!("multiple recovery selectors refused");
+            return ExitCode::from(2);
+        }
+        (segmented, config_path, digest)
     };
     #[cfg(not(feature = "native-durable"))]
-    if args.iter().any(|a| {
-        a == "--trusted-native-recovery-config"
-            || a.starts_with("--trusted-native-recovery-config=")
-    }) {
+    if args.iter().any(|a| recovery_selector(a)) {
         eprintln!("native recovery support is not compiled; refusing local fallback");
         return ExitCode::from(1);
     }
     let check = args.as_slice() == ["--check-amf"];
+    let recovery_only =
+        cfg!(feature = "native-durable") && args.as_slice() == ["--check-segmented-recovery"];
+    #[cfg(feature = "native-durable")]
+    if recovery_only && !segmented_recovery {
+        eprintln!("explicit segmented recovery selector required");
+        return ExitCode::from(2);
+    }
     let enabled = args
         .windows(2)
         .any(|w| w[0] == "--platform-amf" && w[1] == "enabled")
         || args.iter().any(|a| a == "--platform-amf=enabled");
-    if !check && !enabled {
+    if !check && !enabled && !recovery_only {
         eprintln!("explicit platform AMF enable selection required");
         return ExitCode::from(2);
     }
     #[cfg(feature = "native-durable")]
-    let recovered = match zero_horizon_amf_upstream::startup::prepare_recovered_runtime(
-        &recovery_path,
-        &recovery_digest,
-    ) {
+    let recovered = match if segmented_recovery {
+        zero_horizon_amf_upstream::native_snapshot::segmented::owner_config::prepare_runtime(
+            &recovery_path,
+            &recovery_digest,
+        )
+    } else {
+        zero_horizon_amf_upstream::startup::prepare_recovered_runtime(
+            &recovery_path,
+            &recovery_digest,
+        )
+    } {
         Ok(recovered) => recovered,
         Err(error) => {
             eprintln!("native recovery startup refused: {error}");
             return ExitCode::from(1);
         }
     };
+    if recovery_only {
+        println!(
+            "Segmented native recovery and current journal preflight passed; AMF and serving not activated."
+        );
+        return ExitCode::SUCCESS;
+    }
     let gateway = match zero_horizon_amf_upstream::startup::prepare(&path) {
         Ok(gateway) => gateway,
         Err(error) => {

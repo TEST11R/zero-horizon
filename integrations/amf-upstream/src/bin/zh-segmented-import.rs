@@ -3,142 +3,25 @@
 //! No service start, enrollment, signing, private-key publication or activation.
 #[cfg(all(feature = "external-auth", feature = "native-durable"))]
 mod operator {
-    use libssdb::client::{Endpoint, Session};
     use serde::Deserialize;
     use std::{
         collections::VecDeque,
-        fs::{self, File, Metadata},
-        io::Read,
-        os::unix::fs::MetadataExt,
-        path::{Path, PathBuf},
+        path::PathBuf,
         time::{Duration, Instant},
     };
     use zero_horizon_amf_upstream::native_snapshot::{
         ColdReadPace, NativeSnapshot, NativeWitnessStore,
-        segmented::{Progress, SEGMENT_BYTES, SegmentedImport, recover},
+        segmented::{
+            Progress, SEGMENT_BYTES, SegmentedImport,
+            owner_config::{
+                MAX_CONFIG, Mount, hex32, open_mount, read_empty_expected, read_expected,
+            },
+            recover,
+        },
     };
     use zh_platform::durable::{
         MAX_PAYLOAD_BYTES, PublisherBoundWitness, recover_checkpointed_runtime_record,
     };
-    const MAX_CONFIG: usize = 16 * 1024;
-    const MAX_CONNECTION: u64 = 64 * 1024;
-
-    fn same_file(a: &Metadata, b: &Metadata) -> bool {
-        a.dev() == b.dev()
-            && a.ino() == b.ino()
-            && a.len() == b.len()
-            && a.mtime() == b.mtime()
-            && a.mtime_nsec() == b.mtime_nsec()
-            && a.ctime() == b.ctime()
-            && a.ctime_nsec() == b.ctime_nsec()
-            && a.uid() == b.uid()
-            && a.mode() == b.mode()
-            && a.nlink() == b.nlink()
-    }
-
-    struct PrivateFile {
-        file: File,
-        path: PathBuf,
-        initial: Metadata,
-    }
-    impl PrivateFile {
-        fn open(path: &Path, max: u64) -> Result<Self, &'static str> {
-            Self::open_with_empty(path, max, false)
-        }
-        fn open_with_empty(path: &Path, max: u64, allow_empty: bool) -> Result<Self, &'static str> {
-            let uid = rustix::process::geteuid().as_raw();
-            if !path.is_absolute() || fs::canonicalize(path).ok().as_deref() != Some(path) {
-                return Err("trusted provisioning path denied");
-            }
-            let parent = path.parent().ok_or("trusted provisioning path denied")?;
-            let scope = fs::symlink_metadata(parent)
-                .map_err(|_| "trusted provisioning directory unavailable")?;
-            if !scope.is_dir() || scope.uid() != uid || scope.mode() & 0o7777 != 0o700 {
-                return Err("trusted provisioning requires an owner-private directory");
-            }
-            let fd = rustix::fs::open(
-                path,
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC
-                    | rustix::fs::OFlags::NONBLOCK,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|_| "trusted provisioning file unavailable")?;
-            let file = File::from(fd);
-            let initial = file
-                .metadata()
-                .map_err(|_| "trusted provisioning metadata unavailable")?;
-            if !initial.is_file()
-                || initial.uid() != uid
-                || initial.mode() & 0o7777 != 0o600
-                || initial.nlink() != 1
-                || (!allow_empty && initial.len() == 0)
-                || initial.len() > max
-            {
-                return Err("trusted provisioning file identity or size denied");
-            }
-            let held = Self {
-                file,
-                path: path.to_owned(),
-                initial,
-            };
-            if !held.unchanged() {
-                return Err("trusted provisioning file changed");
-            }
-            Ok(held)
-        }
-        fn unchanged(&self) -> bool {
-            self.file
-                .metadata()
-                .ok()
-                .zip(fs::symlink_metadata(&self.path).ok())
-                .is_some_and(|(held, named)| {
-                    same_file(&self.initial, &held) && same_file(&held, &named)
-                })
-        }
-        fn read(mut self, max: usize) -> Result<Vec<u8>, &'static str> {
-            let mut raw = Vec::new();
-            (&mut self.file)
-                .take(max as u64 + 1)
-                .read_to_end(&mut raw)
-                .map_err(|_| "trusted provisioning read failed")?;
-            if raw.len() > max || raw.len() as u64 != self.initial.len() || !self.unchanged() {
-                return Err("trusted provisioning file changed or oversized");
-            }
-            Ok(raw)
-        }
-    }
-
-    fn read_expected(path: &Path, max: usize, digest: &str) -> Result<Vec<u8>, &'static str> {
-        let raw = PrivateFile::open(path, max as u64)?.read(max)?;
-        if digest.len() != 64 || amf_contracts::sha256_digest(&raw) != digest {
-            return Err("owner input digest mismatch");
-        }
-        Ok(raw)
-    }
-    fn hex32(s: &str) -> Result<[u8; 32], &'static str> {
-        if s.len() != 64
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err("invalid pinned digest");
-        }
-        let mut result = [0; 32];
-        for (i, b) in result.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16)
-                .map_err(|_| "invalid pinned digest")?;
-        }
-        Ok(result)
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Mount {
-        connection_file: PathBuf,
-        connection_sha256: String,
-        table: String,
-    }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Plan {
@@ -161,34 +44,6 @@ mod operator {
         #[serde(default)]
         manifest_pin: Option<String>,
     }
-    fn open_mount(m: &Mount) -> Result<(Session, Endpoint), &'static str> {
-        let raw = read_expected(
-            &m.connection_file,
-            MAX_CONNECTION as usize,
-            &m.connection_sha256,
-        )?;
-        let ep = Endpoint::read(&m.connection_file).map_err(|_| "segmented descriptor refused")?;
-        let key = PrivateFile::open(&ep.key, 32)?;
-        if key.initial.len() != 32 {
-            return Err("segmented key refused");
-        }
-        let session = Session::open(&m.connection_file).map_err(|_| "segmented session refused")?;
-        if session.endpoint() != &ep
-            || !key.unchanged()
-            || read_expected(
-                &m.connection_file,
-                MAX_CONNECTION as usize,
-                &m.connection_sha256,
-            )? != raw
-        {
-            return Err("segmented descriptor or key changed");
-        }
-        let bound = session
-            .bind(&m.table)
-            .map_err(|_| "segmented table refused")?;
-        let pinned = bound.endpoint().clone();
-        Ok((bound, pinned))
-    }
     fn checkpoint(p: &Plan) -> Result<zh_platform::durable::DurableRecord, &'static str> {
         let r = &p.source_backup_directory;
         let snap = read_expected(
@@ -197,10 +52,7 @@ mod operator {
             &p.snapshot_sha256,
         )?;
         let floor = read_expected(&r.join("floor"), 64, &p.floor_sha256)?;
-        let log = PrivateFile::open_with_empty(&r.join("append.log"), 0, true)?.read(0)?;
-        if amf_contracts::sha256_digest(&log) != p.empty_log_sha256 {
-            return Err("checkpoint log pin refused");
-        }
+        let log = read_empty_expected(&r.join("append.log"), &p.empty_log_sha256)?;
         recover_checkpointed_runtime_record(&snap, &floor, &log).map_err(|_| "checkpoint refused")
     }
     pub fn run() -> Result<(), &'static str> {
