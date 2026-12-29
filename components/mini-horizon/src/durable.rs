@@ -46,6 +46,87 @@ pub struct PublisherBoundWitness {
     pub digest: [u8; 32],
 }
 
+// AI work, NOT RELEASE, not independently reviewed by a human specialist.
+// Only the file store changes representation. Public records, signatures and
+// witnesses continue to use the exact original bytes.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DiskRecord<'a> {
+    Legacy(&'a DurableRecord),
+    Text {
+        key: &'a str,
+        revision: u64,
+        sequence: u64,
+        payload: TextV2,
+        digest: &'a [u8; 32],
+    },
+}
+
+fn disk_record(record: &DurableRecord) -> DiskRecord<'_> {
+    if record.key == SNAPSHOT_KEY
+        && let Ok(text) = std::str::from_utf8(&record.payload)
+        && text.len() >= 64
+        && text.starts_with('{')
+        && !text.bytes().any(|b| b < 32)
+    {
+        // For this subset even escaped quotes cost less than decimal arrays.
+        return DiskRecord::Text {
+            key: &record.key,
+            revision: record.revision,
+            sequence: record.sequence,
+            payload: TextV2 {
+                utf8_v2: text.to_owned(),
+            },
+            digest: &record.digest,
+        };
+    }
+    DiskRecord::Legacy(record)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextV2 {
+    utf8_v2: String,
+}
+
+// Decode decimal arrays directly, without an untagged intermediate tree of
+// JSON values for millions of bytes. The versioned object is the compact encoding.
+fn disk_payload<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<u8>, D::Error> {
+    struct Payload;
+    impl<'de> serde::de::Visitor<'de> for Payload {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("snapshot text or a byte array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(byte) = seq.next_element::<u8>()? {
+                bytes.push(byte);
+            }
+            Ok(bytes)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Vec<u8>, A::Error> {
+            let text = TextV2::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(text.utf8_v2.into_bytes())
+        }
+    }
+    de.deserialize_any(Payload)
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "DurableRecord")]
+struct StoredRecord {
+    key: String,
+    revision: u64,
+    sequence: u64,
+    #[serde(deserialize_with = "disk_payload")]
+    payload: Vec<u8>,
+    digest: [u8; 32],
+}
+
+#[derive(Deserialize)]
+struct ReadRecord(#[serde(with = "StoredRecord")] DurableRecord);
+
 /// Durable key/value store with monotonic revisions and tamper detection.
 pub trait DurableStore {
     fn put(
@@ -210,7 +291,16 @@ impl FileDurableStore {
     }
 
     pub fn snapshot_bytes(&self) -> Result<Vec<u8>, DurableError> {
-        serde_json::to_vec(&self.records).map_err(|_| DurableError::Io)
+        let records: BTreeMap<_, _> = self
+            .records
+            .iter()
+            .map(|(k, r)| (k, disk_record(r)))
+            .collect();
+        let bytes = serde_json::to_vec(&records).map_err(|_| DurableError::Io)?;
+        if bytes.len() > MAX_PAYLOAD_BYTES {
+            return Err(DurableError::LimitReached);
+        }
+        Ok(bytes)
     }
 
     fn snapshot_path(&self) -> PathBuf {
@@ -233,7 +323,9 @@ impl FileDurableStore {
             if sequence < self.floor {
                 return Err(DurableError::RolledBack);
             }
-            self.records = serde_json::from_slice(&payload).map_err(|_| DurableError::Tampered)?;
+            let records: BTreeMap<String, ReadRecord> =
+                serde_json::from_slice(&payload).map_err(|_| DurableError::Tampered)?;
+            self.records = records.into_iter().map(|(k, r)| (k, r.0)).collect();
             self.sequence = sequence;
             verify_records(&self.records)?;
         }
@@ -246,7 +338,7 @@ impl FileDurableStore {
                 if sequence <= last {
                     return Err(DurableError::RolledBack);
                 }
-                let record: DurableRecord =
+                let ReadRecord(record) =
                     serde_json::from_slice(&payload).map_err(|_| DurableError::Tampered)?;
                 verify_record(&record)?;
                 if record.sequence != sequence {
@@ -285,16 +377,20 @@ impl DurableStore for FileDurableStore {
                 return Err(DurableError::RolledBack);
             }
         }
-        self.sequence = self.sequence.saturating_add(1);
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(DurableError::LimitReached)?;
         let record = DurableRecord {
             key: key.to_owned(),
             revision,
-            sequence: self.sequence,
+            sequence,
             payload: payload.to_vec(),
-            digest: digest_payload(key, revision, self.sequence, payload),
+            digest: digest_payload(key, revision, sequence, payload),
         };
-        let encoded = serde_json::to_vec(&record).map_err(|_| DurableError::Io)?;
-        append_frame(&self.log_path(), self.sequence, &encoded)?;
+        let encoded = serde_json::to_vec(&disk_record(&record)).map_err(|_| DurableError::Io)?;
+        append_frame(&self.log_path(), sequence, &encoded)?;
+        self.sequence = sequence;
         self.records.insert(key.to_owned(), record.clone());
         Ok(record)
     }
