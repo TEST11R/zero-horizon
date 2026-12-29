@@ -1824,6 +1824,177 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "external-auth")]
+    #[test]
+    #[ignore = "requires pinned native segmented CLI and disposable canonical GRID"]
+    fn actual_segmented_operator_cli_stage_finish_verify() {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use zh_platform::durable::{FileDurableStore, PublisherBoundWitness};
+        let engine = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified GRID"));
+        let operator =
+            PathBuf::from(std::env::var_os("ARCUM_SEGMENTED_BIN").expect("qualified operator"));
+        let hashes = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+        assert_eq!(hashes(&engine), std::env::var("ARCUM_SSDB_SHA256").unwrap());
+        assert_eq!(
+            hashes(&operator),
+            std::env::var("ARCUM_SEGMENTED_BIN_SHA256").unwrap()
+        );
+        let root = std::env::temp_dir().join(format!("zhs-segcli-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&engine, &["init", dbs]);
+        for (app, table) in [
+            ("witness", "current"),
+            ("manifest", "snapshot"),
+            ("segment", "snapshot"),
+        ] {
+            cli(
+                &engine,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &engine,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let descriptor = |app: &str| db.join("apps").join(app).join("connection");
+        let bind =
+            |app: &str, table: &str| Session::open(descriptor(app)).unwrap().bind(table).unwrap();
+        let wep = bind("witness", "current").endpoint().clone();
+        let pep = bind("manifest", "snapshot").endpoint().clone();
+        let sep = bind("segment", "snapshot").endpoint().clone();
+        start(&mut lab, &engine, &db, &wep.socket);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for ep in [&pep, &sep] {
+            while UnixStream::connect(&ep.socket).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let backup = root.join("checkpoint");
+        fs::DirBuilder::new().mode(0o700).create(&backup).unwrap();
+        let mut local = FileDurableStore::open(&backup).unwrap();
+        let payload = (0..CHUNK * 2 + 19)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let record = local.put(KEY, 18942, &payload).unwrap();
+        local.checkpoint().unwrap();
+        drop(local);
+        for name in ["snapshot", "floor", "append.log"] {
+            fs::set_permissions(backup.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let old = [
+            hashes(&backup.join("snapshot")),
+            hashes(&backup.join("floor")),
+            hashes(&backup.join("append.log")),
+        ];
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.operator".into(),
+            generation: 7,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        let mut authority = NativeWitnessStore::new(
+            bind("witness", "current"),
+            &wep,
+            expected.publisher.clone(),
+            7,
+        )
+        .unwrap();
+        authority.initialize(&expected).unwrap();
+        let publication = NativeSnapshot::new(bind("manifest", "snapshot"), &pep).unwrap();
+        let mount = |app: &str, table: &str| {
+            let p = descriptor(app);
+            serde_json::json!({"connection_file":p,"connection_sha256":hashes(&p),"table":table})
+        };
+        let mut plan = serde_json::json!({"format":"zh-native-segmented-import-v1","publisher":expected.publisher,
+            "enrollment_generation":7,"expected_sequence":record.sequence,"expected_digest":hex::encode(record.digest),
+            "source_backup_directory":backup,"snapshot_sha256":old[0],"floor_sha256":old[1],"empty_log_sha256":old[2],
+            "witness":mount("witness","current"),"publication":mount("manifest","snapshot"),"segments":[mount("segment","snapshot")],
+            "max_steps":1,"steps_per_window":4,"window_seconds":61,"permit_finalize":false});
+        let write = |name: &str, value: &serde_json::Value| {
+            let p = root.join(name);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)
+                .unwrap()
+                .write_all(&serde_json::to_vec(value).unwrap())
+                .unwrap();
+            let sha = hashes(&p);
+            (p, sha)
+        };
+        let call = |mode: &str, p: &Path, sha: &str| {
+            Command::new(&operator)
+                .arg(mode)
+                .arg(p)
+                .arg(sha)
+                .output()
+                .unwrap()
+        };
+        let (first, pin) = write("stage.json", &plan);
+        assert!(!call("finish", &first, &pin).status.success());
+        assert!(!call("stage", &first, &"0".repeat(64)).status.success());
+        let result = call("stage", &first, &pin);
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("head_not_published=true"));
+        assert!(publication.read(1, &mut Requests::new()).unwrap().is_none());
+        plan["max_steps"] = serde_json::json!(8);
+        plan["permit_finalize"] = serde_json::json!(true);
+        let (finish, pin) = write("finish.json", &plan);
+        let result = call("finish", &finish, &pin);
+        assert!(
+            result.status.success(),
+            "actual segmented finish refused: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        let manifest = stdout
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("manifest_sha256="))
+            .unwrap();
+        assert_eq!(manifest.len(), 64);
+        plan["manifest_pin"] = serde_json::json!(manifest);
+        let (verify, pin) = write("verify.json", &plan);
+        let result = call("verify", &verify, &pin);
+        assert!(
+            result.status.success(),
+            "actual segmented verify refused: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("SEGMENTED_VERIFIED"));
+        plan["manifest_pin"] = serde_json::json!("0".repeat(64));
+        let (bad, pin) = write("bad.json", &plan);
+        assert!(!call("verify", &bad, &pin).status.success());
+        assert_eq!(
+            old,
+            [
+                hashes(&backup.join("snapshot")),
+                hashes(&backup.join("floor")),
+                hashes(&backup.join("append.log"))
+            ]
+        );
+        println!(
+            "NATIVE_SEGMENTED_OPERATOR_PASS actual pinned CLI stage/finish/verify, wrong pins and unauthorized finish denied, source checkpoint unchanged"
+        );
+    }
+
     #[test]
     #[ignore = "requires an exact qualified canonical GRID CLI; disposable synthetic lab only"]
     fn native_snapshot_sigkill_and_stale_or_corrupt_refusal() {
