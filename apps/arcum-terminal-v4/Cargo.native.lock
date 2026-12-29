@@ -605,7 +605,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libssdb"
 version = "0.1.0"
-source = "git+https://github.com/TEST11R/ssdb-grid?rev=2e42809b6bc81d92618fc3add7f74e2e6f01724f#2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+source = "git+https://github.com/TEST11R/ssdb-grid?rev=a1bad442dc705457b856f17a1f7124bac0dcef78#a1bad442dc705457b856f17a1f7124bac0dcef78"
 dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.3.4",

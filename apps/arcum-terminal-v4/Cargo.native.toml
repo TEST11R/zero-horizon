@@ -19,7 +19,7 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 # Canonical native build only. The public local-development manifest is separate.
-libssdb = { git = "https://github.com/TEST11R/ssdb-grid", rev = "2e42809b6bc81d92618fc3add7f74e2e6f01724f", default-features = false }
+libssdb = { git = "https://github.com/TEST11R/ssdb-grid", rev = "a1bad442dc705457b856f17a1f7124bac0dcef78", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
