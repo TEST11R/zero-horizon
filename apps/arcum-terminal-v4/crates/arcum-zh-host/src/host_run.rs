@@ -22,7 +22,27 @@ pub(crate) type HostAmfBuilder = Box<
         + Send,
 >;
 
+// Only the bundled development store implements Terminal's pagination API.
+// Reject native requests before any workspace, identity or key creation.
+fn check_store_mode(mode: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    match mode.and_then(std::ffi::OsStr::to_str) {
+        None if mode.is_none() => Ok(()),
+        Some("local-development") => Ok(()),
+        _ => Err("Terminal store unavailable: native pagination and current recovery evidence required".into()),
+    }
+}
+
+#[test]
+fn never_provision_local_for_native_or_unknown_mode() {
+    for mode in ["native", "ssdb-grid", "", "local"] {
+        assert!(check_store_mode(Some(mode.as_ref())).is_err());
+    }
+    assert!(check_store_mode(None).is_ok());
+    assert!(check_store_mode(Some("local-development".as_ref())).is_ok());
+}
+
 pub(crate) fn run(amf: Option<HostAmfBuilder>) -> Result<(), String> {
+    check_store_mode(env::var_os("ZH_T4_STORE_MODE").as_deref())?;
     let state = PathBuf::from(env_or("ZH_T4_STATE", "/var/lib/zero-horizon/terminal-v4"));
     let user_bind = env_or("ZH_T4_USER_BIND", "127.0.0.1:18792");
     let admin_bind = env_or("ZH_T4_ADMIN_BIND", "127.0.0.1:18793");

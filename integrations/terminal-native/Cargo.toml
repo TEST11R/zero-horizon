@@ -1,0 +1,13 @@
+# AI work, NOT RELEASE, not independently reviewed by a human specialist.
+[package]
+name = "zh-terminal-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+libssdb = { git = "https://github.com/TEST11R/arcum-amf", rev = "438372e5575727fbe212f33ef7aef908ac63fab4", features = ["client"] }
+serde_json = "1"
+sha2 = "=0.10.9"
