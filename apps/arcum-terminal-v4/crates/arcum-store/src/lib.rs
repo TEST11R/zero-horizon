@@ -46,11 +46,10 @@ pub enum StoreError {
 
 // The canonical build advertises its filtered Match continuation capability.
 // The historical local client retains its separate compatibility profile.
-const TERMINAL_OPTIONS: u64 = INTEGER_RANGE | PROJECTION_PAGE | NATIVE_MATCH_PAGE_OPTION;
 #[cfg(feature = "native-grid")]
-const NATIVE_MATCH_PAGE_OPTION: u64 = libssdb::FILTERED_MATCH_PAGE;
+const TERMINAL_OPTIONS: u64 = INTEGER_RANGE | PROJECTION_PAGE | libssdb::FILTERED_MATCH_PAGE;
 #[cfg(not(feature = "native-grid"))]
-const NATIVE_MATCH_PAGE_OPTION: u64 = 0;
+const TERMINAL_OPTIONS: u32 = INTEGER_RANGE | PROJECTION_PAGE;
 
 pub fn terminal_contract() -> Result<libssdb::UpgradePlan, StoreError> {
     libssdb::plan(AppTarget {
