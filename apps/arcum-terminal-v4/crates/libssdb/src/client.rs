@@ -344,7 +344,9 @@ impl Session {
             file.write_all(&raw)?;
             file.sync_all()?;
         }
-        fs::rename(tmp, path)?;
+        fs::rename(tmp, &path)?;
+        // Persist the replacement directory entry before acknowledging a write.
+        std::fs::File::open(path.parent().ok_or(Error::Decode)?)?.sync_all()?;
         Ok(())
     }
 

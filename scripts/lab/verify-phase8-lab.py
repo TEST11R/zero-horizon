@@ -74,9 +74,14 @@ def verify(src, dst, public):
     require(digest(key) == KEY)
     sig = read(src, SIG, 64)
     manifest = read(src, "SHA256SUMS", 4096)
-    require(digest(sig) == SIGNATURE and digest(manifest) == MANIFEST)
+    require(len(sig) == 64 and digest(sig) == SIGNATURE and digest(manifest) == MANIFEST)
     for name, data in (("owner.pub", key), (SIG, sig), ("SHA256SUMS", manifest)):
         (dst / name).write_bytes(data)
+    der = subprocess.check_output(
+        ["/usr/bin/openssl", "pkey", "-pubin", "-in", "owner.pub", "-outform", "DER"],
+        cwd=dst, env={}, timeout=5, stderr=subprocess.DEVNULL)
+    require(len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100"))
+    require(digest(der[12:]) == "0f9442f3f967dd995eaf787556c345c46a605da3ed67ec325f4eefa08e126700")
     subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-pubin",
                     "-inkey", "owner.pub", "-rawin", "-in", "SHA256SUMS", "-sigfile", SIG],
                    cwd=dst, env={}, check=True, timeout=5, stdout=subprocess.DEVNULL,
@@ -90,6 +95,8 @@ def verify(src, dst, public):
         path.write_bytes(data)
         require(path.read_bytes() == data)
         path.chmod(0o500 if name in EXEC else 0o400)
+    subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
+                   cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
 
 
 def stage(source, parent, public=PUBLIC):

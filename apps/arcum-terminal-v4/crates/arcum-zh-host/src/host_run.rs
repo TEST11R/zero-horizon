@@ -292,7 +292,27 @@ fn platform_amf_client_for(
     })
 }
 
+// IPC denial does not identify which policy or storage check failed. Keep
+// the 15s inspection cadence and all checks. Bound only the journal noise.
+fn inspection_log_due(last: &mut Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(300)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[test]
+fn inspection_denials_are_bounded() {
+    let mut last = None;
+    let start = std::time::Instant::now();
+    for i in 0..=600 {
+        assert_eq!(inspection_log_due(&mut last, start + Duration::from_secs(i)), i % 300 == 0);
+    }
+}
+
 fn publish_observations(cfg: HostConfig, bind: String) {
+    let mut last = None;
     loop {
         match invoke_system_status(&cfg).and_then(|status| signed_observation(&cfg, &status)) {
             Ok(observation) => {
@@ -300,7 +320,12 @@ fn publish_observations(cfg: HostConfig, bind: String) {
                     eprintln!("arcum-zh-host: observation publish: {err}");
                 }
             }
-            Err(err) => eprintln!("arcum-zh-host: system inspection: {err}"),
+            Err(err) => {
+                if inspection_log_due(&mut last, std::time::Instant::now()) {
+                    let reason = if err == "denied" { "denied" } else { "inspection or signing failed" };
+                    eprintln!("arcum-zh-host: system inspection: {reason} (no observation sent, logging at most once per 300s)");
+                }
+            }
         }
         thread::sleep(Duration::from_secs(15));
     }

@@ -250,7 +250,21 @@ pub fn provision(
 ) -> Result<HostIds, String> {
     chmod_dir(state).map_err(|e| e.to_string())?;
     let ids_path = state.join("ids.json");
-    if ids_path.exists() && state.join("bridge.json").exists() {
+    // A partial restore is never an invitation to issue replacement identities.
+    let present = |name: &str| state.join(name).try_exists().map_err(|e| e.to_string());
+    let existing = present("ids.json")?;
+    if existing != present("bridge.json")? {
+        return Err("incomplete Terminal identity pair".into());
+    }
+    if !existing {
+        for marker in ["host-identity", "vault.key", "admin.json", "db-ship", "db-admin",
+                       "db-commercial", "db-radio", "db-vault"] {
+            if present(marker)? {
+                return Err("Terminal state exists without identity pair".into());
+            }
+        }
+    }
+    if existing {
         let ids: HostIds = serde_json::from_slice(&fs::read(&ids_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         // New-format state must have a consistent persisted local identity.
@@ -2232,6 +2246,50 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn recovery_sigkill_reopen() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Command;
+        use std::time::Duration;
+        let open = |dir: &Path| provision(dir, "https://127.0.0.1:39444",
+            "https://127.0.0.1:39445", "127.0.0.1:39444", "127.0.0.1:39445");
+        const CHILD: &str = "ZH_RECOVERY_TEST_CHILD";
+        if let Ok(id) = std::env::var(CHILD) {
+            let dir = std::env::temp_dir().join(format!("zh-recovery-{}", Uuid::parse_str(&id).unwrap()));
+            fs::create_dir(&dir).unwrap();
+            let ids = open(&dir).unwrap();
+            let ready = (std::process::id(), ids.ship, ids.master, ids.resource, ids.generation,
+                         count_local_ship_inventory(&dir, &ids).unwrap());
+            fs::write(dir.join("ready.tmp"), serde_json::to_vec(&ready).unwrap()).unwrap();
+            fs::rename(dir.join("ready.tmp"), dir.join("ready")).unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            panic!("parent did not terminate fixture");
+        }
+        let id = Uuid::new_v4();
+        let dir = std::env::temp_dir().join(format!("zh-recovery-{id}"));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, id.to_string()).spawn().unwrap();
+        for _ in 0..500 {
+            if dir.join("ready").exists() || child.try_wait().unwrap().is_some() { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ready = fs::read(dir.join("ready"));
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let key = fs::read(dir.join("vault.key")).unwrap();
+        let ids = open(&dir).unwrap();
+        assert_eq!(ready.unwrap(), serde_json::to_vec(&(child.id(), ids.ship, ids.master,
+            ids.resource, ids.generation, count_local_ship_inventory(&dir, &ids).unwrap())).unwrap());
+        assert_eq!(key, fs::read(dir.join("vault.key")).unwrap());
+        fs::remove_file(dir.join("bridge.json")).unwrap();
+        assert!(open(&dir).is_err());
+        fs::remove_file(dir.join("ids.json")).unwrap();
+        assert!(open(&dir).is_err());
+        assert!(!dir.join("ids.json").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
