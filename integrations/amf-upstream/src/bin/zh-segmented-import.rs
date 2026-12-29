@@ -203,10 +203,13 @@ mod operator {
                 let first = *recent.front().ok_or("segmented pace refused")?;
                 std::thread::sleep(window.saturating_sub(now.duration_since(first)));
             }
-            match import
-                .advance()
-                .map_err(|_| "segmented staging refused; close and explicitly reconcile")?
-            {
+            let progress = import.advance().map_err(|_| {
+                if let Some(context) = import.failure_context() {
+                    eprintln!("segmented refused: {context:?}");
+                }
+                "segmented staging refused; close and explicitly reconcile"
+            })?;
+            match progress {
                 Progress::SegmentComplete => complete += 1,
                 Progress::Ready => return Ok((complete, true)),
                 _ => {}

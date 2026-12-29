@@ -242,6 +242,46 @@ enum Phase {
     Poisoned,
 }
 
+/// Safe diagnostics for a single failed attempt. The authoritative
+/// SnapshotError remains unchanged and a poisoned attempt is never retried.
+/// No descriptor, key, payload, digest, or raw transport message is logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailureContext {
+    pub segment_index: usize,
+    pub next_chunk: usize,
+    pub operation: &'static str,
+    pub client_failure: Option<&'static str>,
+    pub error: SnapshotError,
+}
+
+impl FailureContext {
+    fn operation(&mut self, operation: &'static str) {
+        self.operation = operation;
+        self.client_failure = None;
+    }
+
+    fn client(&mut self, error: libssdb::client::Error, reported: SnapshotError) -> SnapshotError {
+        use libssdb::client::Error;
+        self.client_failure = Some(match error {
+            Error::Connect(e) | Error::Exchange(e) => match e.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    "transport_timeout"
+                }
+                _ => "transport_failure",
+            },
+            Error::Busy => "listener_busy",
+            Error::Rejected => "authority_or_budget_refusal",
+            Error::Protocol => "protocol",
+            Error::Peer => "peer",
+            Error::Profile => "profile",
+            Error::Request => "request",
+            Error::Clock => "clock",
+            Error::Config => "configuration",
+        });
+        reported
+    }
+}
+
 /// Each call is one bounded page or batch. Caller must pace calls under the
 /// original canonical authority window; a refusal is sticky, never retried.
 pub struct SegmentedImport<'a> {
@@ -256,6 +296,7 @@ pub struct SegmentedImport<'a> {
     chunk: usize,
     generation: Option<u64>,
     phase: Phase,
+    failure: Option<FailureContext>,
 }
 impl<'a> SegmentedImport<'a> {
     pub fn begin(
@@ -314,6 +355,7 @@ impl<'a> SegmentedImport<'a> {
             chunk: 0,
             generation: None,
             phase: Phase::Observe,
+            failure: None,
         })
     }
     fn done_segment(&mut self, generation: u64) -> Progress {
@@ -332,20 +374,34 @@ impl<'a> SegmentedImport<'a> {
             Progress::SegmentComplete
         }
     }
-    pub fn advance(&mut self) -> Result<Progress, SnapshotError> {
-        let result = self.advance_inner();
-        if result.is_err() {
-            self.phase = Phase::Poisoned
-        }
-        result
+    pub fn failure_context(&self) -> Option<FailureContext> {
+        self.failure
     }
-    fn advance_inner(&mut self) -> Result<Progress, SnapshotError> {
+
+    pub fn advance(&mut self) -> Result<Progress, SnapshotError> {
         if self.phase == Phase::Poisoned {
             return Err(SnapshotError::WriteUnknown);
         }
+        let mut context = FailureContext {
+            segment_index: self.index,
+            next_chunk: self.chunk,
+            operation: "advance",
+            client_failure: None,
+            error: SnapshotError::Unavailable,
+        };
+        let result = self.advance_inner(&mut context);
+        if let Err(error) = result {
+            context.error = error;
+            self.failure = Some(context);
+            self.phase = Phase::Poisoned;
+        }
+        result
+    }
+    fn advance_inner(&mut self, context: &mut FailureContext) -> Result<Progress, SnapshotError> {
         if self.phase == Phase::Ready {
             return Ok(Progress::Ready);
         }
+        context.operation("witness_before_step");
         current(self.authority, &self.expected)?;
         let rack = &self.racks[self.index];
         let seg = &self.manifest.segments[self.index];
@@ -355,10 +411,12 @@ impl<'a> SegmentedImport<'a> {
             return Err(SnapshotError::Limit);
         }
         let mut req = Requests::new();
+        context.operation("target_stamp");
         let view = rack
             .session
             .projection_snapshot(req.next()?)
-            .map_err(|_| SnapshotError::Unavailable)?;
+            .map_err(|e| context.client(e, SnapshotError::Unavailable))?;
+        context.operation("target_stamp_scope");
         if view.schema_revision() != seg.scope.schema
             || self.generation.is_some_and(|g| g != view.generation())
         {
@@ -369,11 +427,14 @@ impl<'a> SegmentedImport<'a> {
         let after = if start == 0 { None } else { Some(start as u64) };
         let end = (start + max).min(count);
         if self.phase == Phase::Observe {
+            context.operation("observe_target_page");
             let page = view
                 .page(req.next()?, &[0, 1], after, max as u8)
-                .map_err(|_| SnapshotError::Unavailable)?;
+                .map_err(|e| context.client(e, SnapshotError::Unavailable))?;
+            context.operation("observe_exact_rows");
             for row in &page.rows {
                 let n = self.chunk;
+                context.next_chunk = n;
                 let data = exact_chunk(
                     seg,
                     self.manifest.revision,
@@ -394,8 +455,10 @@ impl<'a> SegmentedImport<'a> {
             }) {
                 return Err(SnapshotError::Malformed);
             }
+            context.operation("observe_generation_readback");
             view.verify_current(req.next()?)
-                .map_err(|_| SnapshotError::Stale)?;
+                .map_err(|e| context.client(e, SnapshotError::Stale))?;
+            context.operation("witness_after_observe");
             current(self.authority, &self.expected)?;
             if page.next_after.is_none() {
                 if self.chunk == count {
@@ -405,14 +468,18 @@ impl<'a> SegmentedImport<'a> {
             }
             return Ok(Progress::Observed);
         }
+        context.operation("prewrite_generation");
         view.verify_current(req.next()?)
-            .map_err(|_| SnapshotError::Stale)?;
+            .map_err(|e| context.client(e, SnapshotError::Stale))?;
         let mut generation = view.generation();
         for chunk in start..end {
+            context.next_chunk = chunk;
+            context.operation("witness_before_chunk");
             current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
             let a = seg.offset + chunk * CHUNK;
             let b = (a + CHUNK).min(seg.offset + seg.length);
             let k = key(self.manifest.revision, self.index, chunk);
+            context.operation("insert_chunk");
             let got = rack
                 .session
                 .insert(
@@ -423,19 +490,23 @@ impl<'a> SegmentedImport<'a> {
                         ScalarRef::Bytes(&self.record.payload[a..b]),
                     ],
                 )
-                .map_err(|_| SnapshotError::WriteUnknown)?;
+                .map_err(|e| context.client(e, SnapshotError::WriteUnknown))?;
+            context.operation("insert_generation");
             if generation.checked_add(1) != Some(got) {
                 return Err(SnapshotError::WriteUnknown);
             }
             generation = got;
         }
+        context.operation("postwrite_stamp");
         let now = rack
             .session
             .projection_snapshot(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
-            .map_err(|_| SnapshotError::WriteUnknown)?;
+            .map_err(|e| context.client(e, SnapshotError::WriteUnknown))?;
+        context.operation("postwrite_stamp_scope");
         if now.generation() != generation || now.schema_revision() != seg.scope.schema {
             return Err(SnapshotError::WriteUnknown);
         }
+        context.operation("postwrite_exact_page");
         let page = now
             .page(
                 req.next().map_err(|_| SnapshotError::WriteUnknown)?,
@@ -443,16 +514,19 @@ impl<'a> SegmentedImport<'a> {
                 after,
                 max as u8,
             )
-            .map_err(|_| SnapshotError::WriteUnknown)?;
+            .map_err(|e| context.client(e, SnapshotError::WriteUnknown))?;
+        context.operation("postwrite_page_count");
         if page.rows.len() != end - start {
             return Err(SnapshotError::WriteUnknown);
         }
         // A full canonical projection page can carry a cursor at exact EOF.
         // Verify the signed empty tail before accepting newly staged rows.
         if let Some(cursor) = page.next_after {
+            context.operation("postwrite_tail_cursor");
             if cursor != end as u64 {
                 return Err(SnapshotError::WriteUnknown);
             }
+            context.operation("postwrite_empty_tail");
             let tail = now
                 .page(
                     req.next().map_err(|_| SnapshotError::WriteUnknown)?,
@@ -460,12 +534,14 @@ impl<'a> SegmentedImport<'a> {
                     Some(cursor),
                     1,
                 )
-                .map_err(|_| SnapshotError::WriteUnknown)?;
+                .map_err(|e| context.client(e, SnapshotError::WriteUnknown))?;
             if !tail.rows.is_empty() || tail.next_after.is_some() {
                 return Err(SnapshotError::WriteUnknown);
             }
         }
         for (chunk, row) in (start..end).zip(page.rows) {
+            context.next_chunk = chunk;
+            context.operation("postwrite_chunk_equality");
             let data = exact_chunk(
                 seg,
                 self.manifest.revision,
@@ -481,8 +557,10 @@ impl<'a> SegmentedImport<'a> {
                 return Err(SnapshotError::WriteUnknown);
             }
         }
+        context.operation("postwrite_generation_readback");
         now.verify_current(req.next().map_err(|_| SnapshotError::WriteUnknown)?)
-            .map_err(|_| SnapshotError::WriteUnknown)?;
+            .map_err(|e| context.client(e, SnapshotError::WriteUnknown))?;
+        context.operation("witness_after_write");
         current(self.authority, &self.expected).map_err(|_| SnapshotError::WriteUnknown)?;
         self.chunk = end;
         self.generation = Some(generation);

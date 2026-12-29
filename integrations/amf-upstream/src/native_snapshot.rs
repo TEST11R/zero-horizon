@@ -1679,6 +1679,181 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "large exact synthetic segmented GRID test; explicit operator pacing and disposable storage required"]
+    fn actual_segmented_full_size_native_scale() {
+        use super::segmented::{Progress, SEGMENT_BYTES, SegmentedImport, recover};
+        use zh_platform::durable::PublisherBoundWitness;
+        let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+        assert_eq!(
+            format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+            std::env::var("ARCUM_SSDB_SHA256").unwrap()
+        );
+        let size: usize = std::env::var("ARCUM_SEGMENTED_SCALE_BYTES")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(size > SEGMENT_BYTES && size <= 20_635_145);
+        let names = (0..size.div_ceil(SEGMENT_BYTES))
+            .map(|i| format!("segment{i}"))
+            .collect::<Vec<_>>();
+        let root = std::env::temp_dir().join(format!("zhs-segmented-scale-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut lab = Lab {
+            root: root.clone(),
+            child: None,
+        };
+        let db = root.join("db");
+        let dbs = db.to_str().unwrap();
+        cli(&bin, &["init", dbs]);
+        for (app, table) in [("witness", "current"), ("manifest", "snapshot")]
+            .into_iter()
+            .chain(names.iter().map(|name| (name.as_str(), "snapshot")))
+        {
+            cli(
+                &bin,
+                &[
+                    "enroll",
+                    dbs,
+                    app,
+                    "private",
+                    "wake_maximum=100",
+                    "records=64",
+                    "request_bytes=16384",
+                    "output_bytes=65536",
+                ],
+            );
+            cli(
+                &bin,
+                &["table", dbs, app, "create", table, "!text", "bytes"],
+            );
+        }
+        let bind = |app: &str, table: &str| {
+            Session::open(db.join("apps").join(app).join("connection"))
+                .unwrap()
+                .bind(table)
+                .unwrap()
+        };
+        let wep = bind("witness", "current").endpoint().clone();
+        let pep = bind("manifest", "snapshot").endpoint().clone();
+        let seps = names
+            .iter()
+            .map(|name| bind(name, "snapshot").endpoint().clone())
+            .collect::<Vec<_>>();
+        start(&mut lab, &bin, &db, &wep.socket);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for ep in std::iter::once(&pep).chain(seps.iter()) {
+            while UnixStream::connect(&ep.socket).is_err() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let payload = (0..size)
+            .map(|n| (n.wrapping_mul(67).wrapping_add(n / 251) % 256) as u8)
+            .collect::<Vec<_>>();
+        let record = DurableRecord {
+            key: KEY.into(),
+            revision: 18942,
+            sequence: 19001,
+            digest: record_digest(18942, 19001, &payload),
+            payload,
+        };
+        let expected = PublisherBoundWitness {
+            publisher: "lab.segmented.scale".into(),
+            generation: 7,
+            sequence: record.sequence,
+            digest: record.digest,
+        };
+        let mut authority = NativeWitnessStore::new(
+            bind("witness", "current"),
+            &wep,
+            expected.publisher.clone(),
+            expected.generation,
+        )
+        .unwrap();
+        authority.initialize(&expected).unwrap();
+        let publication = NativeSnapshot::new(bind("manifest", "snapshot"), &pep).unwrap();
+        let racks = names
+            .iter()
+            .zip(&seps)
+            .map(|(name, ep)| NativeSnapshot::new(bind(name, "snapshot"), ep).unwrap())
+            .collect::<Vec<_>>();
+        let mut import =
+            SegmentedImport::begin(&authority, &publication, &racks, &record, expected.clone())
+                .unwrap();
+        let mut recent = std::collections::VecDeque::<Instant>::new();
+        let window = Duration::from_secs(61);
+        let mut completed = 0;
+        let mut ready = false;
+        println!(
+            "SEGMENTED_SCALE_START payload_bytes={size} racks={} original_wake_maximum=100",
+            racks.len()
+        );
+        for _ in 0..4096 {
+            loop {
+                let now = Instant::now();
+                while recent
+                    .front()
+                    .is_some_and(|x| now.duration_since(*x) >= window)
+                {
+                    recent.pop_front();
+                }
+                if recent.len() < 4 {
+                    recent.push_back(now);
+                    break;
+                }
+                std::thread::sleep(
+                    window.saturating_sub(now.duration_since(*recent.front().unwrap())),
+                );
+            }
+            let progress = import.advance().unwrap_or_else(|error| {
+                eprintln!("SEGMENTED_SCALE_FAILURE {error:?} {:?}",import.failure_context());
+                // Synthetic lab only. Record aggregate ciphertext file counts
+                // and sizes, never contents or key paths; release the fixture
+                // normally after capturing the exact unknown-operation context.
+                for name in ["witness", "manifest"].into_iter().chain(names.iter().map(String::as_str)) {
+                    let app = db.join("apps").join(name);
+                    for kind in ["flat","ledger"] {
+                        let (files,bytes) = fs::read_dir(app.join(kind)).unwrap()
+                            .filter_map(Result::ok)
+                            .filter_map(|entry| entry.metadata().ok())
+                            .filter(|meta|meta.is_file())
+                            .fold((0usize,0u64),|(f,b),meta|(f+1,b+meta.len()));
+                        eprintln!("SEGMENTED_SCALE_RACK_METRIC fixture_rack={name} kind={kind} files={files} bytes={bytes}");
+                    }
+                }
+                panic!("full-size qualification refused; explicit reconciliation required");
+            });
+            match progress {
+                Progress::SegmentComplete => {
+                    completed += 1;
+                    println!(
+                        "SEGMENTED_SCALE_SEGMENT_COMPLETE {completed}/{}",
+                        racks.len()
+                    );
+                }
+                Progress::Ready => {
+                    ready = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(ready);
+        assert!(publication.read(1, &mut Requests::new()).unwrap().is_none());
+        std::thread::sleep(Duration::from_secs(61));
+        let pin = import.finish().unwrap();
+        let pace = ColdReadPace::new(40, 61).unwrap();
+        assert_eq!(
+            recover(&authority, &publication, &racks, &expected, pin, Some(pace)).unwrap(),
+            record
+        );
+        println!(
+            "SEGMENTED_SCALE_PASS payload_bytes={size} racks={} exact witness and manifest; no publication before final, native readback verified",
+            racks.len()
+        );
+    }
+
+    #[test]
     #[ignore = "requires exact qualified canonical GRID CLI; disposable offline segmented lab only"]
     fn actual_segmented_native_restart_resume_and_generation_refusal() {
         use super::segmented::{Progress, SegmentedImport, recover};
@@ -1781,13 +1956,20 @@ mod tests {
         assert_eq!(import.advance(), Ok(Progress::Observed));
         assert_eq!(import.advance(), Ok(Progress::Staged));
         assert!(publication.read(1, &mut Requests::new()).unwrap().is_none());
+        let mut child = lab.child.take().unwrap();
+        child.kill().unwrap();
+        assert!(!child.wait().unwrap().success());
+        let first = import.advance().unwrap_err();
+        let diagnostic = import.failure_context().unwrap();
+        assert_eq!(diagnostic.error, first);
+        assert_eq!(diagnostic.segment_index, 0);
+        assert_eq!(diagnostic.operation, "witness_before_step");
+        assert_eq!(import.advance(), Err(SnapshotError::WriteUnknown));
+        assert_eq!(import.failure_context(), Some(diagnostic));
         drop(import);
         drop(racks);
         drop(publication);
         drop(authority);
-        let mut child = lab.child.take().unwrap();
-        child.kill().unwrap();
-        assert!(!child.wait().unwrap().success());
         start(&mut lab, &bin, &db, &wep.socket);
         await_other();
         std::thread::sleep(Duration::from_secs(61));

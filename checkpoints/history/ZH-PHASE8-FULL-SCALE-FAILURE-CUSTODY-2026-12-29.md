@@ -1,0 +1,9 @@
+# Segmented native failure custody and full-size reproducer
+
+AI work, NOT RELEASE, not independently reviewed by a human specialist.
+
+A first real synthetic 20,635,145-byte, five-Rack native import under wake_maximum=100, record/page and request/output limits unchanged, stopped after two completed Racks with sticky WriteUnknown (exit 101, disk guard 0, safely closed; 3930.19 seconds). This is a failed full-size qualification, not a pass.
+
+The native segmented importer now retains a redacted first-failure context (operation, segment/chunk, normalized client error). Any failed attempt remains poisoned; subsequent calls refuse without replacing first diagnostics. All prior witness, generation, exact row, and readback checks remain. Offline CLI reports only that context, never raw descriptors, payload or keys. Real three-Rack regression staged, SIGKILLed the engine, observed sticky failure, explicitly reopened under the same independent pin, published, recovered exact content, and denied wrong pin and changed generation. PASS 70.69s, strict native release Clippy. The previously unpublished full-size test is now included as an explicit ignored native test with redacted aggregate ciphertext file/byte counts for every disposable fixture Rack on refusal. Latest exact test binary SHA256 98aab8c994edfb7bc4fcecf23db0683bda1508ef5330d8205fef186fc6c831cf, strict Clippy and compile-only check passed; new guarded full-size reproduction is active, not yet qualified.
+
+No changes to canonical engine policy, client timeout, storage capacity, wake/request/output budgets, or live state. Existing SSDB native incremental storage already used for fresh Racks; no redundant storage mode introduced. Independent critical Vault, actual live native backup/restore and full-scale qualification remain open.
