@@ -15,3 +15,11 @@ Additional exact prior witnessed-package engine and operator rotation qualificat
 At 15:13 UTC the independent 20,635,145-byte full-size five-Rack recovery had completed five real witnessed migrations and two segments, and was still running. Original wake and audit limits unchanged; no full-size pass claim.
 
 Existing installed ERA services independently verified 15:14 UTC: pinned TLS 39443 HTTP200, 39444 HTTP200, signed-in Terminal Bridge HTTP200 after login303, 39445 HTTP200. Existing service PIDs remained unchanged, so this is prior live health, not activation of the new package. The old live inspection denial's specific root cause remains unproven. Current consistent native backup, independent critical Vault/RECORDER authority, full-size recovery completion, lab signature and explicit activation remain gated. No production ANP, no live replacement.
+
+## 15:27 UTC supplemental exact-package qualification
+
+The selected 329f8ef staged operator `d9a37456f64329e683c4870863770198a05072836b5feae339d9563005c74d81` and exact engine `1af1713da044ccef498f5c75e125e372b074da7ec03528920ac5574a72f743c5` completed the actual owner-pinned rotation integration test in 392.72s (one pass, no failures). Real stage, resume, publication, disjoint target, old instance closure, new journal mutation and old-scope refusal. Log SHA256 `9850674bade1b23a6554fe61ffc4141bcb7177004ef4ab6cffed7c38d89b8ee8`; own temporary test fixture removed after retaining evidence. This closes the rotation artifact discrepancy in the earlier note.
+
+Both the selected unsigned candidate and the two previous owned unsigned candidates now have explicit read/write ACL for sentinelx and zbuild only; all checksum members verified as each builder, no execute bits, and manifest bytes unchanged. No changes to earlier signed packages or public trust. Supplementary live checks: User /health HTTP200, Admin login 303 and signed-in /v4/admin HTTP200, with pinned TLS. Existing installations only; no activation.
+
+The independent larger recovery has advanced to step 256 with six witnessed migrations, still running under the original storage/audit/wake limits. Independent critical Vault release, consistent current native backup, final recovery completion and owner lab signature remain gated.
