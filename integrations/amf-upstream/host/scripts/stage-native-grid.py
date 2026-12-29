@@ -52,6 +52,31 @@ STARTUP_FIXED_FULL_SIZE_LOG = "49371ef381165a45f7f211d03bbad2673ed913186d5b89a3f
 
 LEGACY_VALIDATOR_MANIFEST = "23a43977e6baa2ba72daf0683bb832061a5497a8fd3db7b981847184a3d392f4"
 LEGACY_VALIDATOR_LOCK = "1dc883f29cee564ce0b782421a14341ec1c827d59e3d9b61a8a9cc51816d7377"
+# Separate exact critical-fence proof-only build. No active Vault release.
+CRITICAL_GRID_REVISION = "4529e4f618468b5bec02406d74128338e5d9983f"
+CRITICAL_GRID_TREE = "aca96cec7d863b06c87d2f77202ec6410ac58ca8"
+CRITICAL_GRID_BINARY = "22916efce528cf509b45944eb475ff00b6e39b8878465a4de3517f33f484208e"
+CRITICAL_STAGE_BINARY = "32477263ea6abccd09e1cc5331946ef75b9170b7aa8fa57d11d94874ebb70935"
+CRITICAL_ENGINE_EVIDENCE = "7a8e7e898c66a1b563b01cbd6639ca054ee1d96fdc62085ee6eb5609200260c8"
+CRITICAL_ROUTE_LOG = "77f776925607b8af5c074a415a87541b9f85e08be9f04d04bc0979964fcf87ff"
+CRITICAL_ADOPTION_LOG = "77f776925607b8af5c074a415a87541b9f85e08be9f04d04bc0979964fcf87ff"
+CRITICAL_EXPORT_LOG = "88c0197ec00fb725595aa5fff7c5b3179744aa29007067c09f6e943735a4d616"
+CRITICAL_FULL_TEST_LOG = "77f776925607b8af5c074a415a87541b9f85e08be9f04d04bc0979964fcf87ff"
+CRITICAL_TESTS = 398
+CRITICAL_FENCE_CLI_LOG = "17106363ba5be431e9095dcc497ed4530bb54a8270e3056ce0684a0f048e2be0"
+CRITICAL_ZERO_READBACK_LOG = "d0fe326f27370ad88ff802b2283f7a850724168287f7319e4b427f0aa3c99562"
+
+def legacy_selection(critical):
+    if critical:
+        return (CRITICAL_GRID_REVISION, CRITICAL_GRID_TREE, CRITICAL_GRID_BINARY,
+                CRITICAL_STAGE_BINARY, CRITICAL_ENGINE_EVIDENCE, CRITICAL_TESTS,
+                CRITICAL_FULL_TEST_LOG, CRITICAL_ROUTE_LOG, CRITICAL_ADOPTION_LOG,
+                CRITICAL_EXPORT_LOG)
+    return (LEGACY_GRID_REVISION, LEGACY_GRID_TREE, LEGACY_GRID_BINARY,
+            LEGACY_STAGE_BINARY, LEGACY_ENGINE_EVIDENCE, LEGACY_TESTS,
+            LEGACY_FULL_TEST_LOG, LEGACY_ROUTE_LOG, LEGACY_ADOPTION_LOG,
+            LEGACY_EXPORT_LOG)
+
 GRID_HISTORY_CLIENT_REVISION = "a1bad442dc705457b856f17a1f7124bac0dcef78"
 GRID_REPOSITORY = "https://github.com/TEST11R/ssdb-grid"
 
@@ -92,12 +117,14 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     engine_proof=json.loads(proof_bytes)
     assert isinstance(engine_proof,dict) and engine_proof.get("format")=="ssdb-native-build-v1"
     assert mode in ("platform-owned-native-grid","platform-owned-native-witnessed-grid",
-                    "platform-owned-native-witnessed-startup-grid", "platform-owned-native-witnessed-legacy-grid")
-    legacy = mode == "platform-owned-native-witnessed-legacy-grid"
+                    "platform-owned-native-witnessed-startup-grid", "platform-owned-native-witnessed-legacy-grid", "platform-owned-native-witnessed-critical-fence-grid")
+    critical = mode == "platform-owned-native-witnessed-critical-fence-grid"
+    legacy = critical or mode == "platform-owned-native-witnessed-legacy-grid"
+    legacy_revision, legacy_tree, legacy_engine, legacy_cli, legacy_evidence, legacy_tests, legacy_full_log, legacy_route_log, legacy_adoption_log, legacy_export_log = legacy_selection(critical)
     startup = mode == "platform-owned-native-witnessed-startup-grid"
     witnessed = mode != "platform-owned-native-grid"
-    revision = LEGACY_GRID_REVISION if legacy else STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
-    expected_tree = LEGACY_GRID_TREE if legacy else STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    revision = legacy_revision if legacy else STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else GRID_REVISION
+    expected_tree = legacy_tree if legacy else STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
     assert engine_proof.get("source_revision")==revision
     assert engine_proof.get("source_tree")==expected_tree
     if witnessed and not legacy:
@@ -114,22 +141,28 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
         assert engine_proof.get("full_size_verified") is False
 
     if legacy:
-        assert evidence_pin == LEGACY_ENGINE_EVIDENCE and ssdb_pin == LEGACY_GRID_BINARY
+        assert evidence_pin == legacy_evidence and ssdb_pin == legacy_engine
         assert legacy_stage is not None and legacy_stage.is_absolute() and legacy_stage.resolve(strict=True) == legacy_stage
         assert legacy_stage.is_file() and not legacy_stage.is_symlink()
-        assert legacy_stage_pin == LEGACY_STAGE_BINARY and sha(legacy_stage) == legacy_stage_pin
+        assert legacy_stage_pin == legacy_cli and sha(legacy_stage) == legacy_stage_pin
         assert engine_proof.get("legacy_stage_binary_sha256") == legacy_stage_pin
-        assert engine_proof.get("tests_passed") == LEGACY_TESTS
-        assert engine_proof.get("full_test_log_sha256") == LEGACY_FULL_TEST_LOG
+        assert engine_proof.get("tests_passed") == legacy_tests
+        assert engine_proof.get("full_test_log_sha256") == legacy_full_log
         assert engine_proof.get("legacy_route_qualified") is True
         assert engine_proof.get("ordinary_route_fixture_only") is True and engine_proof.get("actual_live_legacy_replica_adopted") is False
         assert engine_proof.get("critical_vault_qualified") is False and engine_proof.get("activation_authorized") is False
         assert engine_proof.get("release_signed") is False
-        assert engine_proof.get("legacy_route_test_log_sha256") == LEGACY_ROUTE_LOG
-        assert engine_proof.get("legacy_adoption_cli_test_log_sha256") == LEGACY_ADOPTION_LOG
-        assert engine_proof.get("legacy_export_test_log_sha256") == LEGACY_EXPORT_LOG
+        assert engine_proof.get("legacy_route_test_log_sha256") == legacy_route_log
+        assert engine_proof.get("legacy_adoption_cli_test_log_sha256") == legacy_adoption_log
+        assert engine_proof.get("legacy_export_test_log_sha256") == legacy_export_log
         assert engine_proof.get("full_size_verified") is False
         assert engine_proof.get("startup_fixed_full_size_log_sha256") == STARTUP_FIXED_FULL_SIZE_LOG
+        if critical:
+            assert engine_proof.get("critical_fence_quarantine_verified") is True
+            assert engine_proof.get("critical_fence_readback_verified") is True
+            assert engine_proof.get("critical_fence_cli_verified") is True
+            assert engine_proof.get("critical_fence_cli_log_sha256") == CRITICAL_FENCE_CLI_LOG
+            assert engine_proof.get("critical_zero_readback_log_sha256") == CRITICAL_ZERO_READBACK_LOG
     else:
         assert legacy_stage is None and legacy_stage_pin is None
     assert engine_proof.get("binary_sha256")==ssdb_pin
@@ -252,16 +285,21 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
                                 peer_failure_test_log_sha256=STARTUP_PEER_LOG,
                                 migration_test_payload_bytes=65555, full_size_verified=False)
     if legacy:
-        assert sha(legacy_stage) == LEGACY_STAGE_BINARY
+        assert sha(legacy_stage) == legacy_cli
         built["ssdb"][1].update(legacy_route_qualified=True, ordinary_route_fixture_only=True,
                                 actual_live_legacy_replica_adopted=False, critical_vault_qualified=False,
-                                legacy_route_test_log_sha256=LEGACY_ROUTE_LOG,
-                                legacy_adoption_cli_test_log_sha256=LEGACY_ADOPTION_LOG,
-                                legacy_export_test_log_sha256=LEGACY_EXPORT_LOG,
-                                full_test_log_sha256=LEGACY_FULL_TEST_LOG, tests_passed=LEGACY_TESTS,
+                                legacy_route_test_log_sha256=legacy_route_log,
+                                legacy_adoption_cli_test_log_sha256=legacy_adoption_log,
+                                legacy_export_test_log_sha256=legacy_export_log,
+                                full_test_log_sha256=legacy_full_log, tests_passed=legacy_tests,
                                 full_size_verified=False, startup_fixed_full_size_log_sha256=STARTUP_FIXED_FULL_SIZE_LOG)
         built["ssdb-legacy-stage"] = legacy_stage, {"source_revision": revision, "source_tree": expected_tree,
-            "build_evidence_sha256": evidence_pin, "sha256": LEGACY_STAGE_BINARY}
+            "build_evidence_sha256": evidence_pin, "sha256": legacy_cli}
+        if critical:
+            built["ssdb"][1].update(critical_fence_quarantine_verified=True,
+                critical_fence_readback_verified=True, critical_fence_cli_verified=True,
+                critical_fence_cli_log_sha256=CRITICAL_FENCE_CLI_LOG,
+                critical_zero_readback_log_sha256=CRITICAL_ZERO_READBACK_LOG)
     assert git(source,"rev-parse","HEAD")==commit
     assert git(source,"rev-parse","HEAD^{tree}")==tree
     assert not git(source,"status","--porcelain")
@@ -282,6 +320,10 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
                       ("verify-phase8-legacy-replica.py","scripts/lab/verify-phase8-legacy-replica.py"),
                       ("stage-phase8-legacy-native-config.py","scripts/lab/stage-phase8-legacy-native-config.py"),
                       ("prepare-phase8-legacy-native-plan.py","scripts/lab/prepare-phase8-legacy-native-plan.py")]
+    if critical:
+        launchers += [("capture-phase8-rollback.py", "scripts/lab/capture-phase8-rollback.py"),
+                      ("ssdb-evidence.py", "scripts/lab/ssdb-evidence.py"),
+                      ("verify-phase8-critical-fence.py", "scripts/lab/verify-phase8-critical-fence.py")]
     for name,relative in launchers:
         body=subprocess.check_output(["git","-C",str(source),"show","HEAD:"+relative])
         dest=bin_dir/name;dest.write_bytes(body);dest.chmod(0o755);scripts[name]=sha(dest)
@@ -300,7 +342,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
-    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid","platform-owned-native-witnessed-startup-grid","platform-owned-native-witnessed-legacy-grid"))
+    parser.add_argument("--mode", required=True, choices=("platform-owned-native-grid","platform-owned-native-witnessed-grid","platform-owned-native-witnessed-startup-grid","platform-owned-native-witnessed-legacy-grid", "platform-owned-native-witnessed-critical-fence-grid"))
     parser.add_argument("--target", required=True, type=Path)
     parser.add_argument("--stage", required=True, type=Path)
     parser.add_argument("--native-ssdb", required=True, type=Path)

@@ -36,6 +36,9 @@ LEGACY_EXEC = NATIVE_EXEC | {"ssdb-legacy-stage", "prepare-phase8-legacy-replica
 LEGACY_FILES = LEGACY_EXEC | {"build-receipt.json", "build.log"}
 LEGACY_ARTIFACTS = NATIVE_ARTIFACTS | {"ssdb-legacy-stage", "validate_staged_configuration", "probe_ordinary_recovery"}
 LEGACY_LAUNCHERS = LEGACY_EXEC - LEGACY_ARTIFACTS
+CRITICAL_EXEC = LEGACY_EXEC | {"capture-phase8-rollback.py", "ssdb-evidence.py", "verify-phase8-critical-fence.py"}
+CRITICAL_FILES = CRITICAL_EXEC | {"build-receipt.json", "build.log"}
+CRITICAL_LAUNCHERS = CRITICAL_EXEC - LEGACY_ARTIFACTS
 NATIVE_HISTORY_CLIENT = "a1bad442dc705457b856f17a1f7124bac0dcef78"
 WITNESSED_GRID_REVISION = "feb8a6a4d1d66f9e7a914f0d2aee5bcb59f51335"
 WITNESSED_GRID_TREE = "5801423e0f4ef8d4becdcfd3173b09f97869be6d"
@@ -63,6 +66,31 @@ LEGACY_FULL_TEST_LOG = "cd378b314e0a0c86013e8e82264754026f9b23b973522e835d2749ae
 LEGACY_TESTS = 395
 LEGACY_VALIDATOR_MANIFEST = "23a43977e6baa2ba72daf0683bb832061a5497a8fd3db7b981847184a3d392f4"
 LEGACY_VALIDATOR_LOCK = "1dc883f29cee564ce0b782421a14341ec1c827d59e3d9b61a8a9cc51816d7377"
+# Separate exact critical-fence proof-only build. No active Vault release.
+CRITICAL_GRID_REVISION = "4529e4f618468b5bec02406d74128338e5d9983f"
+CRITICAL_GRID_TREE = "aca96cec7d863b06c87d2f77202ec6410ac58ca8"
+CRITICAL_GRID_BINARY = "22916efce528cf509b45944eb475ff00b6e39b8878465a4de3517f33f484208e"
+CRITICAL_STAGE_BINARY = "32477263ea6abccd09e1cc5331946ef75b9170b7aa8fa57d11d94874ebb70935"
+CRITICAL_ENGINE_EVIDENCE = "7a8e7e898c66a1b563b01cbd6639ca054ee1d96fdc62085ee6eb5609200260c8"
+CRITICAL_ROUTE_LOG = "77f776925607b8af5c074a415a87541b9f85e08be9f04d04bc0979964fcf87ff"
+CRITICAL_ADOPTION_LOG = "77f776925607b8af5c074a415a87541b9f85e08be9f04d04bc0979964fcf87ff"
+CRITICAL_EXPORT_LOG = "88c0197ec00fb725595aa5fff7c5b3179744aa29007067c09f6e943735a4d616"
+CRITICAL_FULL_TEST_LOG = "77f776925607b8af5c074a415a87541b9f85e08be9f04d04bc0979964fcf87ff"
+CRITICAL_TESTS = 398
+CRITICAL_FENCE_CLI_LOG = "17106363ba5be431e9095dcc497ed4530bb54a8270e3056ce0684a0f048e2be0"
+CRITICAL_ZERO_READBACK_LOG = "d0fe326f27370ad88ff802b2283f7a850724168287f7319e4b427f0aa3c99562"
+
+def legacy_selection(critical):
+    if critical:
+        return (CRITICAL_GRID_REVISION, CRITICAL_GRID_TREE, CRITICAL_GRID_BINARY,
+                CRITICAL_STAGE_BINARY, CRITICAL_ENGINE_EVIDENCE, CRITICAL_TESTS,
+                CRITICAL_FULL_TEST_LOG, CRITICAL_ROUTE_LOG, CRITICAL_ADOPTION_LOG,
+                CRITICAL_EXPORT_LOG)
+    return (LEGACY_GRID_REVISION, LEGACY_GRID_TREE, LEGACY_GRID_BINARY,
+            LEGACY_STAGE_BINARY, LEGACY_ENGINE_EVIDENCE, LEGACY_TESTS,
+            LEGACY_FULL_TEST_LOG, LEGACY_ROUTE_LOG, LEGACY_ADOPTION_LOG,
+            LEGACY_EXPORT_LOG)
+
 STARTUP_FIXED_FULL_SIZE_LOG = "49371ef381165a45f7f211d03bbad2673ed913186d5b89a3f83190d526116f09"
 
 
@@ -115,13 +143,15 @@ def valid_git_pin(pin):
 
 def verify_native_receipt(receipt, observed, profile="native-grid"):
     """Verify build-only custody; neither this nor a lab signature grants activation."""
-    require(profile in ("native-grid", "native-witnessed-grid", "native-witnessed-startup-grid", "native-witnessed-legacy-grid"))
-    legacy = profile == "native-witnessed-legacy-grid"
+    require(profile in ("native-grid", "native-witnessed-grid", "native-witnessed-startup-grid", "native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
+    critical = profile == "native-witnessed-critical-fence-grid"
+    legacy = critical or profile == "native-witnessed-legacy-grid"
+    legacy_revision, legacy_tree, legacy_engine, legacy_cli, legacy_evidence, legacy_tests, legacy_full_log, legacy_route_log, legacy_adoption_log, legacy_export_log = legacy_selection(critical)
     startup = profile == "native-witnessed-startup-grid"
     witnessed = profile != "native-grid"
-    mode = "platform-owned-native-witnessed-legacy-grid" if legacy else "platform-owned-native-witnessed-startup-grid" if startup else "platform-owned-native-witnessed-grid" if witnessed else "platform-owned-native-grid"
-    revision = LEGACY_GRID_REVISION if legacy else STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
-    tree = LEGACY_GRID_TREE if legacy else STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
+    mode = "platform-owned-native-witnessed-critical-fence-grid" if critical else "platform-owned-native-witnessed-legacy-grid" if legacy else "platform-owned-native-witnessed-startup-grid" if startup else "platform-owned-native-witnessed-grid" if witnessed else "platform-owned-native-grid"
+    revision = legacy_revision if legacy else STARTUP_GRID_REVISION if startup else WITNESSED_GRID_REVISION if witnessed else "2e42809b6bc81d92618fc3add7f74e2e6f01724f"
+    tree = legacy_tree if legacy else STARTUP_GRID_TREE if startup else WITNESSED_GRID_TREE if witnessed else "5a81d9b94b60434992d8c502dadcd757aef6ae2f"
     require(isinstance(receipt, dict) and receipt.get("mode") == mode
             and valid_git_pin(receipt.get("commit")) and valid_git_pin(receipt.get("tree"))
             and receipt.get("canonical_grid_revision") == revision
@@ -129,14 +159,14 @@ def verify_native_receipt(receipt, observed, profile="native-grid"):
             and receipt.get("release_signed") is False
             and receipt.get("activation_authorized") is False
             and receipt.get("anp_production_ready") is False)
-    require(set(observed) >= (LEGACY_EXEC if legacy else NATIVE_EXEC))
+    require(set(observed) >= (CRITICAL_EXEC if critical else LEGACY_EXEC if legacy else NATIVE_EXEC))
     artifacts = receipt.get("artifacts")
     require(isinstance(artifacts, dict) and set(artifacts) == (LEGACY_ARTIFACTS if legacy else NATIVE_ARTIFACTS))
     for name, record in artifacts.items():
         require(isinstance(record, dict) and record.get("sha256") == observed[name])
     launchers = receipt.get("launcher_sha256")
-    require(isinstance(launchers, dict) and set(launchers) == (LEGACY_LAUNCHERS if legacy else NATIVE_LAUNCHERS))
-    require(all(launchers[name] == observed[name] for name in (LEGACY_LAUNCHERS if legacy else NATIVE_LAUNCHERS)))
+    require(isinstance(launchers, dict) and set(launchers) == (CRITICAL_LAUNCHERS if critical else LEGACY_LAUNCHERS if legacy else NATIVE_LAUNCHERS))
+    require(all(launchers[name] == observed[name] for name in (CRITICAL_LAUNCHERS if critical else LEGACY_LAUNCHERS if legacy else NATIVE_LAUNCHERS)))
     require(all(artifacts[name].get("features") == ["external-auth", "native-durable"]
                 for name in ("mini-horizon-runtime-amf", "zh-segmented-import")))
     require(all(artifacts[name].get("features") == ["native-grid"]
@@ -158,25 +188,31 @@ def verify_native_receipt(receipt, observed, profile="native-grid"):
                     and validator.get("grid_client_revision") == NATIVE_HISTORY_CLIENT
                     and validator.get("manifest_sha256") == LEGACY_VALIDATOR_MANIFEST
                     and validator.get("lock_sha256") == LEGACY_VALIDATOR_LOCK)
-        require(observed["ssdb"] == LEGACY_GRID_BINARY
-                and observed["ssdb-legacy-stage"] == LEGACY_STAGE_BINARY
-                and engine.get("source_revision") == LEGACY_GRID_REVISION
-                and engine.get("source_tree") == LEGACY_GRID_TREE
-                and engine.get("build_evidence_sha256") == LEGACY_ENGINE_EVIDENCE
-                and engine.get("tests_passed") == LEGACY_TESTS
-                and engine.get("full_test_log_sha256") == LEGACY_FULL_TEST_LOG
+        require(observed["ssdb"] == legacy_engine
+                and observed["ssdb-legacy-stage"] == legacy_cli
+                and engine.get("source_revision") == legacy_revision
+                and engine.get("source_tree") == legacy_tree
+                and engine.get("build_evidence_sha256") == legacy_evidence
+                and engine.get("tests_passed") == legacy_tests
+                and engine.get("full_test_log_sha256") == legacy_full_log
                 and engine.get("legacy_route_qualified") is True
                 and engine.get("ordinary_route_fixture_only") is True
                 and engine.get("actual_live_legacy_replica_adopted") is False
                 and engine.get("critical_vault_qualified") is False
-                and engine.get("legacy_route_test_log_sha256") == LEGACY_ROUTE_LOG
-                and engine.get("legacy_adoption_cli_test_log_sha256") == LEGACY_ADOPTION_LOG
-                and engine.get("legacy_export_test_log_sha256") == LEGACY_EXPORT_LOG
+                and engine.get("legacy_route_test_log_sha256") == legacy_route_log
+                and engine.get("legacy_adoption_cli_test_log_sha256") == legacy_adoption_log
+                and engine.get("legacy_export_test_log_sha256") == legacy_export_log
                 and engine.get("full_size_verified") is False
                 and engine.get("startup_fixed_full_size_log_sha256") == STARTUP_FIXED_FULL_SIZE_LOG
-                and cli.get("source_revision") == LEGACY_GRID_REVISION
-                and cli.get("source_tree") == LEGACY_GRID_TREE
-                and cli.get("build_evidence_sha256") == LEGACY_ENGINE_EVIDENCE)
+                and cli.get("source_revision") == legacy_revision
+                and cli.get("source_tree") == legacy_tree
+                and cli.get("build_evidence_sha256") == legacy_evidence)
+        if critical:
+            require(engine.get("critical_fence_quarantine_verified") is True
+                    and engine.get("critical_fence_readback_verified") is True
+                    and engine.get("critical_fence_cli_verified") is True
+                    and engine.get("critical_fence_cli_log_sha256") == CRITICAL_FENCE_CLI_LOG
+                    and engine.get("critical_zero_readback_log_sha256") == CRITICAL_ZERO_READBACK_LOG)
     if startup:
         require(artifacts["ssdb"].get("build_evidence_sha256") == STARTUP_ENGINE_EVIDENCE
                 and artifacts["ssdb"].get("startup_regressions_passed") == 3
@@ -189,9 +225,9 @@ def verify_native_receipt(receipt, observed, profile="native-grid"):
 
 def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, profile="legacy"):
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
-    require(profile in ("legacy", "native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid"))
-    files = LEGACY_FILES if profile == "native-witnessed-legacy-grid" else NATIVE_FILES if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else FILES
-    executable = LEGACY_EXEC if profile == "native-witnessed-legacy-grid" else NATIVE_EXEC if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else EXEC
+    require(profile in ("legacy", "native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
+    files = CRITICAL_FILES if profile == "native-witnessed-critical-fence-grid" else LEGACY_FILES if profile == "native-witnessed-legacy-grid" else NATIVE_FILES if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else FILES
+    executable = CRITICAL_EXEC if profile == "native-witnessed-critical-fence-grid" else LEGACY_EXEC if profile == "native-witnessed-legacy-grid" else NATIVE_EXEC if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid") else EXEC
     names = set(os.listdir(src))
     required = files | {SIG, "SHA256SUMS"}
     # Unsigned annotations are never copied or interpreted.
@@ -227,7 +263,7 @@ def verify(src, dst, public, *, manifest_pin=MANIFEST, signature_pin=SIGNATURE, 
         require(path.read_bytes() == data)
         path.chmod(0o500 if name in executable else 0o400)
         observed[name] = digest(data)
-    if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid"):
+    if profile in ("native-grid","native-witnessed-grid","native-witnessed-startup-grid","native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"):
         verify_native_receipt(json.loads((dst / "build-receipt.json").read_text()), observed,profile)
     subprocess.run(["/usr/bin/sha256sum", "--check", "--strict", "--status", "SHA256SUMS"],
                    cwd=dst, env={}, check=True, timeout=15, stderr=subprocess.DEVNULL)
@@ -344,7 +380,7 @@ def current_candidate_check(path, manifest_pin, signature_pin, profile, *, publi
     """Check the explicitly selected candidate, not a historical build."""
     require(valid_pin(manifest_pin) and valid_pin(signature_pin))
     require(profile in ("legacy", "native-grid", "native-witnessed-grid",
-                        "native-witnessed-startup-grid", "native-witnessed-legacy-grid"))
+                        "native-witnessed-startup-grid", "native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
     fd = directory(path)
     try:
         require(digest(read(fd, "SHA256SUMS", 4096)) == manifest_pin)
@@ -529,7 +565,7 @@ def preflight(argv):
                 "candidate-signature-sha256", "backup", "backup-manifest-sha256"):
         p.add_argument("--" + arg)
     p.add_argument("--candidate-profile", choices=("legacy", "native-grid",
-                   "native-witnessed-grid", "native-witnessed-startup-grid", "native-witnessed-legacy-grid"))
+                   "native-witnessed-grid", "native-witnessed-startup-grid", "native-witnessed-legacy-grid", "native-witnessed-critical-fence-grid"))
     args = p.parse_args(argv)
     if not exact_group(args.candidate, args.candidate_manifest_sha256,
                        args.candidate_signature_sha256, args.candidate_profile):
@@ -589,9 +625,12 @@ if __name__ == "__main__":
         elif len(sys.argv) == 6 and sys.argv[1] == "--era-witnessed-legacy-lab-pinned":
             print(stage(sys.argv[2], sys.argv[3], manifest_pin=sys.argv[4],
                         signature_pin=sys.argv[5], profile="native-witnessed-legacy-grid"))
+        elif len(sys.argv) == 6 and sys.argv[1] == "--era-witnessed-critical-fence-lab-pinned":
+            print(stage(Path(sys.argv[2]), Path(sys.argv[3]), manifest_pin=sys.argv[4],
+                        signature_pin=sys.argv[5], profile="native-witnessed-critical-fence-grid"))
         else:
             sys.exit("usage: --era-lab-only ABSOLUTE_CANDIDATE PRIVATE_PARENT or "
-                     "--era-lab-pinned|--era-native-lab-pinned|--era-witnessed-native-lab-pinned|--era-witnessed-startup-lab-pinned|--era-witnessed-legacy-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
+                     "--era-lab-pinned|--era-native-lab-pinned|--era-witnessed-native-lab-pinned|--era-witnessed-startup-lab-pinned|--era-witnessed-legacy-lab-pinned|--era-witnessed-critical-fence-lab-pinned ABSOLUTE_CANDIDATE PRIVATE_PARENT MANIFEST_PIN SIGNATURE_PIN")
     except (OSError, ValueError, subprocess.SubprocessError):
         sys.exit("lab verification refused")
 
