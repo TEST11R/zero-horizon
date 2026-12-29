@@ -503,7 +503,7 @@ def preflight(argv):
         ("selected candidate" if args.candidate else "historical candidate", candidate),
         ("historical artifact coverage", artifact_coverage),
         ("historical worker supplement", worker_coverage),
-        ("retained OS dependencies", os_coverage),
+        ("historical retained OS dependencies", os_coverage),
         ("configuration", lambda: config_check(args)),
         ("native SSDB", lambda: native_check(args)),
         ("selected rollback inventory" if args.backup else "historical online rollback files",
