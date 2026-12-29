@@ -1762,3 +1762,291 @@ fn native_gateway_vault_reference_survives_sigkill() {
     assert_eq!(recovered.list_connectors(&ctx).unwrap(), [record]);
     println!("PASS native Gateway reference survived SIGKILL; pilot denied, legacy connector disabled, revision advanced");
 }
+
+#[test]
+fn native_phase8_enrollment_and_audit_survive_sigkill() {
+    use arcum_domain::{
+        enrollment::InstallClaim,
+        execution_authority::Capability,
+        inventory::ResourceType,
+        server::{AgentAuditEvent, AgentEventKind, Observation, ServerMetrics},
+    };
+    use arcum_store::{
+        route_registry::RouteRegistry,
+        ship_authority::{
+            automation::ShipAutomationStore,
+            enrollment::ShipEnrollmentStore,
+            runtime_registry::{Catalog, ShipRuntimeRegistry},
+            ShipAuthorityReader, FENCE_ID, MEMBERSHIP_COLUMNS, MEMBERSHIP_TABLE,
+        },
+    };
+    use std::collections::HashSet;
+    use std::os::unix::net::UnixStream;
+    let bin = PathBuf::from(std::env::var_os("ARCUM_SSDB_BIN").expect("qualified CLI"));
+    let expected = std::env::var("ARCUM_SSDB_SHA256").expect("qualified CLI digest");
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        format!("{:x}", Sha256::digest(fs::read(&bin).unwrap())),
+        expected
+    );
+    let parent = PathBuf::from(std::env::var_os("ARCUM_MAP_LAB").expect("private disposable lab"))
+        .join(format!("p8-{}", &Uuid::new_v4().simple().to_string()[..12]));
+    fs::create_dir(&parent).unwrap();
+    let db = parent.join("db");
+    let dbs = db.to_str().unwrap();
+    run(&bin, &["init", dbs]);
+    let mut args = vec![
+        "enroll".to_string(),
+        dbs.into(),
+        "ship".into(),
+        "private".into(),
+    ];
+    args.extend(ENROLL_POLICY.iter().map(|(k, v)| format!("{k}={v}")));
+    run(&bin, &args.iter().map(String::as_str).collect::<Vec<_>>());
+    let mut table = vec!["table", dbs, "ship", "create", MEMBERSHIP_TABLE];
+    table.extend(MEMBERSHIP_COLUMNS);
+    run(&bin, &table);
+    let connection = db.join("apps/ship/connection");
+    let ep = Endpoint::read(&connection).unwrap();
+    let mut engine = Engine {
+        bin: bin.clone(),
+        db: db.clone(),
+        process: None,
+    };
+    let launch = |engine: &mut Engine| {
+        engine.process = Some(
+            Command::new(&bin)
+                .args(["serve", dbs])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(
+                    fs::File::create(parent.join("engine.log")).unwrap(),
+                ))
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while UnixStream::connect(&ep.socket).is_err() {
+            assert!(engine
+                .process
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .unwrap()
+                .is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let kill = |engine: &mut Engine| {
+        let mut c = engine.process.take().unwrap();
+        c.kill().unwrap();
+        assert!(!c.wait().unwrap().success());
+    };
+    launch(&mut engine);
+    let ship = Uuid::new_v4();
+    let user = Uuid::new_v4();
+    let ra = route(ship, &ep);
+    let registry = RouteRegistry::validate(vec![ra]).unwrap();
+    let session = Session::open(&connection)
+        .unwrap()
+        .bind(MEMBERSHIP_TABLE)
+        .unwrap();
+    let owner = ship.to_string();
+    let pilot = user.to_string();
+    let mid = Uuid::new_v4().to_string();
+    session
+        .insert(
+            *Uuid::new_v4().as_bytes(),
+            2,
+            &[
+                ScalarRef::Text(&mid),
+                ScalarRef::Text(&owner),
+                ScalarRef::Text(&pilot),
+                ScalarRef::Text("MASTER"),
+                ScalarRef::Text("ACTIVE"),
+                ScalarRef::Integer(1),
+            ],
+        )
+        .unwrap();
+    session
+        .insert(
+            *Uuid::new_v4().as_bytes(),
+            1,
+            &[
+                ScalarRef::Text(FENCE_ID),
+                ScalarRef::Text(&owner),
+                ScalarRef::Text("3"),
+                ScalarRef::Text("FENCE"),
+                ScalarRef::Text("ACTIVE"),
+                ScalarRef::Integer(1),
+            ],
+        )
+        .unwrap();
+    let context = || {
+        ShipAuthorityReader::open(&registry, ra.scope, &connection)
+            .unwrap()
+            .memberships(ra.scope)
+            .unwrap()
+            .select(user)
+            .unwrap()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ctx = context();
+    let store = ShipEnrollmentStore::open(&registry, ra.scope, &connection).unwrap();
+    let automation = ShipAutomationStore::open(&registry, ra.scope, &connection).unwrap();
+    let runtime = ShipRuntimeRegistry::open(&registry, ra.scope, &connection).unwrap();
+    let key = arcum_domain::generate_connector_key();
+    let token = store.issue_phase8_install(&ctx, 1, now + 600, now).unwrap();
+    let mut claim = InstallClaim {
+        token,
+        name: "synthetic-native-phase8".into(),
+        existing_resource: None,
+        request: Uuid::new_v4(),
+        generation_id: Uuid::new_v4(),
+        connector: Uuid::new_v4(),
+        public_key: key.verifying_key().to_bytes(),
+        signature: vec![],
+    };
+    claim.signature = arcum_domain::sign_connector(&key, &claim.signing_bytes().unwrap()).to_vec();
+    let receipt = store.redeem_phase8_install(claim.clone(), now).unwrap();
+    assert!(receipt.receipt.ceiling.read_only);
+    assert!(receipt
+        .receipt
+        .ceiling
+        .capabilities
+        .contains(&Capability::FilesRead));
+    assert!(!receipt
+        .receipt
+        .ceiling
+        .capabilities
+        .contains(&Capability::FilesWrite));
+    let ev = automation.list_events(&ctx, 100).unwrap();
+    assert!(ev
+        .iter()
+        .any(|e| e.id == claim.request && e.topic == "server.enrolled"));
+    let types = HashSet::from([ResourceType {
+        id: "server".into(),
+        version: 1,
+    }]);
+    let relations = HashSet::new();
+    let cat = Catalog {
+        types: &types,
+        relations: &relations,
+        tools: &[],
+        issuers: &[],
+    };
+    let mut sample = Observation {
+        ship,
+        resource: receipt.resource,
+        connector: receipt.receipt.connector,
+        generation: receipt.receipt.generation,
+        observed_at: now,
+        kernel: "synthetic".into(),
+        architecture: "aarch64".into(),
+        metrics: ServerMetrics {
+            uptime_seconds: 42,
+            logical_cpu_count: 2,
+            memory_total_bytes: 100,
+            memory_available_bytes: 50,
+            cpu_total_ticks: 100,
+            cpu_idle_ticks: 60,
+            load_milli: [0, 0, 0],
+        },
+        signature: vec![],
+    };
+    sample.signature =
+        arcum_domain::sign_connector(&key, &sample.signing_bytes().unwrap()).to_vec();
+    runtime
+        .verify_server_observation(user, &cat, &sample, now)
+        .unwrap();
+    let mut audit = AgentAuditEvent {
+        id: Uuid::new_v4(),
+        ship,
+        resource: receipt.resource,
+        connector: receipt.receipt.connector,
+        generation: receipt.receipt.generation,
+        observed_at: now,
+        kind: AgentEventKind::Audit,
+        code: "agent.lab_native_restart".into(),
+        detail_digest: Some([42; 32]),
+        signature: vec![],
+    };
+    audit.signature = arcum_domain::sign_connector(&key, &audit.signing_bytes().unwrap()).to_vec();
+    runtime.record_agent_audit(user, &cat, &audit, now).unwrap();
+    drop((store, automation, runtime, session));
+    kill(&mut engine);
+    launch(&mut engine);
+    let ctx = context();
+    let store = ShipEnrollmentStore::open(&registry, ra.scope, &connection).unwrap();
+    let automation = ShipAutomationStore::open(&registry, ra.scope, &connection).unwrap();
+    let runtime = ShipRuntimeRegistry::open(&registry, ra.scope, &connection).unwrap();
+    assert_eq!(
+        store.phase8_install_receipt(claim.clone(), now).unwrap(),
+        receipt
+    );
+    assert!(store.redeem_phase8_install(claim.clone(), now).is_err());
+    assert!(
+        store
+            .phase8_identity_view(&ctx, receipt.resource, now)
+            .unwrap()
+            .active
+    );
+    assert!(automation
+        .list_events(&ctx, 100)
+        .unwrap()
+        .iter()
+        .any(|e| e.id == claim.request && e.topic == "server.enrolled"));
+    assert!(runtime
+        .list_agent_audit(&ctx)
+        .unwrap()
+        .iter()
+        .any(|e| e.id == audit.id));
+    assert!(runtime.record_agent_audit(user, &cat, &audit, now).is_err());
+    let revoke = Uuid::new_v4();
+    store
+        .revoke_phase8_install(
+            &ctx,
+            receipt.resource,
+            receipt.receipt.generation_id,
+            revoke,
+            now,
+        )
+        .unwrap();
+    drop((store, automation, runtime));
+    kill(&mut engine);
+    launch(&mut engine);
+    let ctx = context();
+    let store = ShipEnrollmentStore::open(&registry, ra.scope, &connection).unwrap();
+    let automation = ShipAutomationStore::open(&registry, ra.scope, &connection).unwrap();
+    let runtime = ShipRuntimeRegistry::open(&registry, ra.scope, &connection).unwrap();
+    assert!(
+        !store
+            .phase8_identity_view(&ctx, receipt.resource, now)
+            .unwrap()
+            .active
+    );
+    assert!(store.phase8_install_receipt(claim, now).is_err());
+    assert!(automation
+        .list_events(&ctx, 100)
+        .unwrap()
+        .iter()
+        .any(|e| e.id == revoke && e.topic == "server.enrollment_revoked"));
+    assert!(runtime
+        .list_agent_audit(&ctx)
+        .unwrap()
+        .iter()
+        .any(|e| e.id == audit.id));
+    audit.id = Uuid::new_v4();
+    audit.signature = arcum_domain::sign_connector(&key, &audit.signing_bytes().unwrap()).to_vec();
+    assert!(runtime.record_agent_audit(user, &cat, &audit, now).is_err());
+    assert!(runtime
+        .verify_server_observation(user, &cat, &sample, now)
+        .is_err());
+    drop((store, automation, runtime));
+    drop(engine);
+    fs::remove_dir_all(&parent).unwrap();
+    println!("NATIVE-PHASE8-ENROLLMENT-AUDIT-SIGKILL-PASS exact signed identity, enrollment event and audit survived; revocation and replay denied after second crash");
+}
