@@ -290,6 +290,29 @@ def candidate_check(path):
         os.close(fd)
 
 
+def current_candidate_check(path, manifest_pin, signature_pin, profile, *, public=PUBLIC):
+    """Check the explicitly selected candidate, not a historical build."""
+    require(valid_pin(manifest_pin) and valid_pin(signature_pin))
+    require(profile in ("legacy", "native-grid", "native-witnessed-grid",
+                        "native-witnessed-startup-grid"))
+    fd = directory(path)
+    try:
+        require(digest(read(fd, "SHA256SUMS", 4096)) == manifest_pin)
+        if SIG not in os.listdir(fd):
+            return "signature missing; not qualified"
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+            verify(fd, Path(tmp), public, manifest_pin=manifest_pin,
+                   signature_pin=signature_pin, profile=profile)
+        return "signature and files verified, lab only"
+    finally:
+        os.close(fd)
+
+
+def exact_group(*values):
+    """Explicit evidence selections must be complete or absent."""
+    return all(values) or not any(values)
+
+
 def config_check(args):
     require(args.config and args.config_sha256)
     path = Path(args.config)
@@ -452,15 +475,39 @@ def preflight(argv):
         p.add_argument("--" + arg)
     p.add_argument("--generation", type=int)
     p.add_argument("--source-epoch", type=int)
+    for arg in ("candidate", "candidate-manifest-sha256",
+                "candidate-signature-sha256", "backup", "backup-manifest-sha256"):
+        p.add_argument("--" + arg)
+    p.add_argument("--candidate-profile", choices=("legacy", "native-grid",
+                   "native-witnessed-grid", "native-witnessed-startup-grid"))
     args = p.parse_args(argv)
+    if not exact_group(args.candidate, args.candidate_manifest_sha256,
+                       args.candidate_signature_sha256, args.candidate_profile):
+        p.error("candidate path, profile and both independent digest pins are required together")
+    if not exact_group(args.backup, args.backup_manifest_sha256):
+        p.error("backup path and independent manifest digest are required together")
+    if args.candidate:
+        if not (valid_pin(args.candidate_manifest_sha256)
+                and valid_pin(args.candidate_signature_sha256)):
+            p.error("invalid candidate digest pin")
+        candidate = lambda: current_candidate_check(
+            args.candidate, args.candidate_manifest_sha256,
+            args.candidate_signature_sha256, args.candidate_profile)
+    else:
+        candidate = lambda: candidate_check(CANDIDATE)
+    if args.backup and not valid_pin(args.backup_manifest_sha256):
+        p.error("invalid backup manifest digest pin")
+    backup = args.backup or BACKUP
+    backup_pin = args.backup_manifest_sha256 or BACKUP_PIN
     checks = [
-        ("candidate", lambda: candidate_check(CANDIDATE)),
-        ("artifact coverage", artifact_coverage),
-        ("worker supplement", worker_coverage),
+        ("selected candidate" if args.candidate else "historical candidate", candidate),
+        ("historical artifact coverage", artifact_coverage),
+        ("historical worker supplement", worker_coverage),
         ("retained OS dependencies", os_coverage),
         ("configuration", lambda: config_check(args)),
         ("native SSDB", lambda: native_check(args)),
-        ("online rollback files", lambda: f"{rollback_inventory(BACKUP, BACKUP_PIN)} hashes matched"),
+        ("selected rollback inventory" if args.backup else "historical online rollback files",
+         lambda: f"{rollback_inventory(backup, backup_pin)} hashes matched; consistency unqualified"),
     ]
     for label, check in checks:
         try:

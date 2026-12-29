@@ -53,6 +53,22 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not (out/v["SIG"]).exists()
     subprocess.run(["/usr/bin/openssl","pkeyutl","-sign","-inkey",str(key),"-rawin","-in",str(out/"SHA256SUMS"),"-out",str(out/v["SIG"])],check=True)
     sig_pin=digest((out/v["SIG"]).read_bytes())
+    # Preflight must select the supplied exact package, never old hardcoded
+    # evidence, and must not interpret a missing signature as qualification.
+    check=v["current_candidate_check"]
+    profile="native-witnessed-startup-grid"
+    sig=out/v["SIG"]; signature=sig.read_bytes(); sig.unlink()
+    assert check(out,manifest_pin,sig_pin,profile,public=pub)=="signature missing; not qualified"
+    sig.write_bytes(signature)
+    assert check(out,manifest_pin,sig_pin,profile,public=pub)=="signature and files verified, lab only"
+    reject(lambda:check(out,"0"*64,sig_pin,profile,public=pub))
+    reject(lambda:check(out,manifest_pin,"0"*64,profile,public=pub))
+    reject(lambda:check(out,manifest_pin,sig_pin,"native-grid",public=pub))
+    assert v["exact_group"](None,None,None,None)
+    assert v["exact_group"](out,manifest_pin,sig_pin,profile)
+    assert not v["exact_group"](out,None,sig_pin,profile)
+    assert not v["exact_group"](None,manifest_pin,sig_pin,profile)
+
     reject(lambda:v["stage"](out,root,pub,manifest_pin=manifest_pin,signature_pin=sig_pin,profile="native-grid"))
     dst=v["stage"](out,root,pub,manifest_pin=manifest_pin,signature_pin=sig_pin,profile="native-witnessed-startup-grid")
     assert digest((dst/"ssdb").read_bytes())==v["STARTUP_GRID_BINARY"]
