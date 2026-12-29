@@ -26,11 +26,11 @@ zero-horizon-panel zero-horizon-terminal-v4 zero-horizon-tls-proxy zh-module-wor
 FILES = EXEC | set("STATUS build.log build.sh clients.log clients.sh modes.log".split())
 # A distinct explicit profile for the canonical recovery build. A legacy
 # manifest cannot be reinterpreted as this profile or vice versa.
-NATIVE_EXEC = EXEC | {"ssdb", "zh-t4-worker", "verify-phase8-lab.py"}
+NATIVE_EXEC = EXEC | {"ssdb", "zh-t4-worker", "zh-segmented-import", "verify-phase8-lab.py"}
 NATIVE_FILES = NATIVE_EXEC | {"build-receipt.json", "build.log"}
 NATIVE_ARTIFACTS = set("""arcum-zh-host zh-t4-worker ssdb mini-horizon-app-install
 mini-horizon-host mini-horizon-local-pair mini-horizon-mcp
-mini-horizon-runtime-amf zh-module-worker""".split())
+mini-horizon-runtime-amf zh-module-worker zh-segmented-import""".split())
 NATIVE_LAUNCHERS = NATIVE_EXEC - NATIVE_ARTIFACTS
 PUBLIC = "/var/lib/zeromium-lab/checkpoints/grok/owner-key-LAB/owner-ed25519.pub"
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
@@ -95,7 +95,8 @@ def verify_native_receipt(receipt, observed):
     launchers = receipt.get("launcher_sha256")
     require(isinstance(launchers, dict) and set(launchers) == NATIVE_LAUNCHERS)
     require(all(launchers[name] == observed[name] for name in NATIVE_LAUNCHERS))
-    require(artifacts["mini-horizon-runtime-amf"].get("features") == ["external-auth", "native-durable"])
+    require(all(artifacts[name].get("features") == ["external-auth", "native-durable"]
+                for name in ("mini-horizon-runtime-amf", "zh-segmented-import")))
     require(artifacts["arcum-zh-host"].get("features") == ["native-grid"]
             and artifacts["zh-t4-worker"].get("features") == ["native-grid"])
     require(artifacts["ssdb"].get("source_revision") == receipt["canonical_grid_revision"]

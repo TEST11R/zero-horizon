@@ -43,7 +43,7 @@ def stage_platform_native(source, target, stage, commit, tree, ssdb, ssdb_pin, e
     assert isinstance(engine_proof.get("tests_passed"),int) and engine_proof["tests_passed"]>=148
     variants = [
         ("integrations/amf-upstream/Cargo.toml", "zero-horizon-amf-upstream",
-         ["external-auth", "native-durable"], ("mini-horizon-runtime-amf",), True),
+         ["external-auth", "native-durable"], ("mini-horizon-runtime-amf", "zh-segmented-import"), True),
         ("components/mini-horizon/Cargo.toml", "mini-horizon-v2", [],
          ("mini-horizon-local-pair", "zh-module-worker", "mini-horizon-host",
           "mini-horizon-app-install", "mini-horizon-mcp"), False),

@@ -42,6 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
                "release_signed":False,"activation_authorized":False,"anp_production_ready":False,
                "artifacts":{name:{"sha256":digest((source/name).read_bytes())} for name in v["NATIVE_ARTIFACTS"]}}
     receipt["artifacts"]["mini-horizon-runtime-amf"]["features"]=["external-auth","native-durable"]
+    receipt["artifacts"]["zh-segmented-import"]["features"]=["external-auth","native-durable"]
     for name in ("arcum-zh-host","zh-t4-worker"):
         receipt["artifacts"][name]["features"]=["native-grid"]
     receipt["artifacts"]["ssdb"]["source_revision"]=GRID
